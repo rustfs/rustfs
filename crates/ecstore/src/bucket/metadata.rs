@@ -2195,6 +2195,32 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
     bucket: &str,
     parse: bool,
 ) -> Result<(BucketMetadata, bool)> {
+    load_bucket_metadata_inner(api, bucket, parse, SidecarPolicy::Strict).await
+}
+
+enum SidecarPolicy {
+    Strict,
+    VectorRecovery,
+}
+
+/// Read a persisted Vector bucket for directory recovery without populating the cache.
+/// An interrupted creation or retired generation may lack its sidecar. Such records
+/// can only guide cleanup and must never authorize a foreground operation.
+///
+/// # Errors
+/// Returns storage and validation errors, including a missing sidecar for a live
+/// generation. Absent metadata returns `Ok(None)`.
+pub async fn load_vector_bucket_metadata_for_recovery(api: Arc<ECStore>, bucket: &str) -> Result<Option<BucketMetadata>> {
+    let (metadata, persisted) = load_bucket_metadata_inner(api, bucket, true, SidecarPolicy::VectorRecovery).await?;
+    Ok(persisted.then_some(metadata))
+}
+
+async fn load_bucket_metadata_inner(
+    api: Arc<ECStore>,
+    bucket: &str,
+    parse: bool,
+    sidecar_policy: SidecarPolicy,
+) -> Result<(BucketMetadata, bool)> {
     let (metadata_res, incarnation_res) = tokio::join!(
         read_bucket_metadata(api.clone(), bucket).boxed(),
         load_bucket_incarnation(api.clone(), bucket).boxed(),
@@ -2224,8 +2250,11 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
             bm.bucket_incarnation_id = incarnation;
             bm.bucket_incarnation_sidecar = true;
         } else if !bm.bucket_incarnation_id.is_nil() {
-            let allow_missing_sidecar = bm.is_uncommitted_creation_intent()
-                || crate::bucket::retirement::is_retired(api.clone(), bucket, bm.bucket_incarnation_id).await?;
+            let allow_missing_sidecar = matches!(sidecar_policy, SidecarPolicy::VectorRecovery)
+                && is_canonical_vector_storage_bucket_id(bucket)
+                && bm.bucket_kind()? == BucketKind::Vector
+                && (bm.is_uncommitted_creation_intent()
+                    || crate::bucket::retirement::is_retired(api, bucket, bm.bucket_incarnation_id).await?);
             if !allow_missing_sidecar {
                 return Err(Error::other(format!(
                     "bucket incarnation sidecar is missing for new-format metadata: {bucket}"

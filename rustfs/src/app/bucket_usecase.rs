@@ -1016,8 +1016,9 @@ impl DefaultBucketUsecase {
         storage_id: &str,
     ) -> Result<(), BucketResolveError> {
         let (context, store, backend) = self.vector_catalog_backend()?;
-        let metadata = match managed::get_bucket_metadata(&store, storage_id).await {
-            Ok(metadata) => metadata,
+        let metadata = match managed::load_vector_bucket_metadata_for_recovery(store.clone(), storage_id).await {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return Ok(()),
             Err(err) if is_managed_bucket_absent_error(&err) => return Ok(()),
             Err(err) => return Err(err.into()),
         };
@@ -1290,8 +1291,8 @@ impl DefaultBucketUsecase {
                     return Ok(VectorBucketRecoveryOutcome::ActiveInFlight);
                 }
                 let storage_id = handle.storage_bucket_id().as_str();
-                match managed::get_bucket_metadata(&store, storage_id).await {
-                    Ok(metadata)
+                match managed::load_vector_bucket_metadata_for_recovery(store.clone(), storage_id).await {
+                    Ok(Some(metadata))
                         if !metadata.is_uncommitted_vector_creation_intent()?
                             && !store
                                 .is_bucket_incarnation_retired(storage_id, handle.incarnation().as_uuid())

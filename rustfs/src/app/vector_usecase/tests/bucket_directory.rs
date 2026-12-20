@@ -1236,6 +1236,7 @@ fn vector_list_buckets_acceptance_matrix_prefix_pagination_read_bounds_and_ident
 fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_without_sidecar() {
     run_large_stack_test("vector-bucket-missing-sidecar-recovery", || async {
         use super::bucket::{VectorBucketPauseGuard, VectorBucketPausePoint};
+        use crate::app::storage_api::managed::load_vector_bucket_metadata_for_recovery;
         use crate::table_catalog::{
             TableCatalogObjectBackend as _, VectorBucketDirectoryPhase, allocate_vector_bucket_handle,
             lookup_vector_bucket_directory_entry, reserve_vector_bucket,
@@ -1279,6 +1280,10 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
             .await
             .expect_err("committed non-retired bucket without sidecar must fail closed");
         assert!(fg_err.to_string().contains("sidecar is missing"), "unexpected foreground error: {fg_err}");
+        let recovery_error = load_vector_bucket_metadata_for_recovery(cluster.store.clone(), committed_id)
+            .await
+            .expect_err("recovery must reject a live generation without its sidecar");
+        assert!(recovery_error.to_string().contains("sidecar is missing"), "{recovery_error}");
 
         // (a) Half-written uncommitted `.metadata.bin` creation intent WITHOUT `.bucket-incarnation`.
         let intent_public = BucketPublicName::try_new("half-created-no-sidecar".to_owned()).unwrap();
@@ -1309,11 +1314,16 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
             .delete_object(".rustfs.sys", &format!("buckets/{intent_id}/.bucket-incarnation"))
             .await
             .unwrap();
-        let loaded_intent = cluster
+        let intent_error = cluster
             .store
             .get_bucket_metadata_from_disk(intent_id)
             .await
-            .expect("uncommitted creation intent without sidecar loads for crash recovery");
+            .expect_err("foreground reads must reject an intent without its sidecar");
+        assert!(intent_error.to_string().contains("sidecar is missing"), "{intent_error}");
+        let loaded_intent = load_vector_bucket_metadata_for_recovery(cluster.store.clone(), intent_id)
+            .await
+            .expect("read interrupted creation")
+            .expect("persisted creation intent");
         assert!(loaded_intent.is_uncommitted_vector_creation_intent().unwrap());
         assert_eq!(loaded_intent.bucket_incarnation_id, intent_handle.incarnation().as_uuid());
 
@@ -1407,6 +1417,12 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
                 .await
                 .unwrap()
         );
+        let retired_error = cluster
+            .store
+            .get_bucket_metadata_from_disk(&retired_id)
+            .await
+            .expect_err("foreground reads must reject retired metadata without its sidecar");
+        assert!(retired_error.to_string().contains("sidecar is missing"), "{retired_error}");
         let pending_deleting = lookup_vector_bucket_directory_entry(&backend, &account, region, &retired_public)
             .await
             .unwrap()

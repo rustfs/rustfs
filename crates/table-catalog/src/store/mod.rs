@@ -1186,7 +1186,7 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         match self.delete_object_if_match_fenced(bucket, object, expected_etag, fence).await {
             Ok(()) | Err(TableCatalogStoreError::NotFound(_)) => fence.ensure_held(),
             Err(TableCatalogStoreError::Conflict(err)) => {
-                if self.read_object_unlocked_limited(bucket, object, 16).await?.is_none() {
+                if self.object_metadata_unlocked(bucket, object).await?.is_none() {
                     fence.ensure_held()
                 } else {
                     Err(TableCatalogStoreError::Conflict(err))

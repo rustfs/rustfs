@@ -1768,8 +1768,9 @@ pub(crate) mod managed {
         AccountNamespaceId, BUCKET_TAGGING_CONFIG, BucketHandle, BucketIdentityError, BucketIncarnation,
         BucketIncarnationFenceGuard, BucketKind, BucketMetadata, BucketPublicName, ConfigState, ManagedBucketConfigMutation,
         ManagedBucketPrecheckError, ManagedObjectAccess, ManagedObjectOperation, StorageBucketId,
-        acquire_bucket_incarnation_fence, get_bucket_metadata, make_reserved_vector_bucket,
-        mutate_managed_bucket_config_with_precheck, recover_managed_bucket_cleanup, validate_bucket_incarnation_fence,
+        acquire_bucket_incarnation_fence, get_bucket_metadata, load_vector_bucket_metadata_for_recovery,
+        make_reserved_vector_bucket, mutate_managed_bucket_config_with_precheck, recover_managed_bucket_cleanup,
+        validate_bucket_incarnation_fence,
     };
     pub(crate) use crate::storage::storage_api::managed::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
     pub(crate) use crate::storage::storage_api::managed::{DeleteAccounting, HealOpts};

@@ -276,6 +276,8 @@ impl VectorBucketDirectorySnapshot {
     }
 }
 
+type ActiveCleanups = Arc<parking_lot::Mutex<BTreeMap<(String, Uuid), usize>>>;
+
 /// Per-node / per-AppContext boot and active-reservation tracker so interrupted
 /// local creations can be recovered immediately on drop while active local or
 /// peer creations stay protected from premature takeover.
@@ -286,7 +288,7 @@ pub struct VectorBucketDirectoryRuntime {
     pub startup: tokio::sync::OnceCell<()>,
     lease_duration: RwLock<StdDuration>,
     active_reservations: Arc<parking_lot::Mutex<BTreeSet<Uuid>>>,
-    active_cleanups: Arc<parking_lot::Mutex<BTreeSet<(String, Uuid)>>>,
+    active_cleanups: ActiveCleanups,
 }
 
 impl Default for VectorBucketDirectoryRuntime {
@@ -302,7 +304,7 @@ impl VectorBucketDirectoryRuntime {
             startup: tokio::sync::OnceCell::new(),
             lease_duration: RwLock::new(lease_duration),
             active_reservations: Arc::new(parking_lot::Mutex::new(BTreeSet::new())),
-            active_cleanups: Arc::new(parking_lot::Mutex::new(BTreeSet::new())),
+            active_cleanups: ActiveCleanups::default(),
         }
     }
 
@@ -333,7 +335,7 @@ impl VectorBucketDirectoryRuntime {
 
     pub fn register_active_cleanup(&self, handle: &BucketHandle) -> ActiveVectorBucketCleanupGuard {
         let key = (handle.storage_bucket_id().as_str().to_owned(), handle.incarnation().as_uuid());
-        self.active_cleanups.lock().insert(key.clone());
+        *self.active_cleanups.lock().entry(key.clone()).or_default() += 1;
         ActiveVectorBucketCleanupGuard {
             key,
             active: Arc::clone(&self.active_cleanups),
@@ -342,7 +344,7 @@ impl VectorBucketDirectoryRuntime {
 
     pub fn is_active_cleanup(&self, handle: &BucketHandle) -> bool {
         let key = (handle.storage_bucket_id().as_str().to_owned(), handle.incarnation().as_uuid());
-        self.active_cleanups.lock().contains(&key)
+        self.active_cleanups.lock().contains_key(&key)
     }
 
     /// Determines whether a `Reserved` directory record belongs to an abandoned
@@ -379,12 +381,18 @@ impl Drop for ActiveVectorBucketReservationGuard {
 
 pub struct ActiveVectorBucketCleanupGuard {
     key: (String, Uuid),
-    active: Arc<parking_lot::Mutex<BTreeSet<(String, Uuid)>>>,
+    active: ActiveCleanups,
 }
 
 impl Drop for ActiveVectorBucketCleanupGuard {
     fn drop(&mut self) {
-        self.active.lock().remove(&self.key);
+        let mut active = self.active.lock();
+        if let Some(count) = active.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -1125,6 +1133,54 @@ mod tests {
 
     fn test_account() -> AccountNamespaceId {
         AccountNamespaceId::empty()
+    }
+
+    #[test]
+    fn cleanup_stays_active_until_the_last_guard_for_the_generation_drops() {
+        let runtime = VectorBucketDirectoryRuntime::default();
+        let handle = allocate_vector_bucket_handle(
+            test_account(),
+            "us-east-1".to_owned(),
+            BucketPublicName::try_new("overlapping-cleanup".to_owned()).expect("valid public name"),
+        )
+        .expect("allocate bucket");
+        let deleting = runtime.register_active_cleanup(&handle);
+        let competing = runtime.register_active_cleanup(&handle);
+        drop(competing);
+        assert!(runtime.is_active_cleanup(&handle));
+        drop(deleting);
+        assert!(!runtime.is_active_cleanup(&handle));
+    }
+
+    #[tokio::test]
+    async fn fenced_delete_preserves_conflict_for_a_live_directory_record_and_accepts_absence() {
+        let backend = TestCatalogObjectBackend::default();
+        let account = test_account();
+        let region = "us-east-1";
+        let name = BucketPublicName::try_new("cleanup-conflict".to_owned()).expect("valid public name");
+        let handle = allocate_vector_bucket_handle(account.clone(), region.to_owned(), name.clone()).expect("allocate bucket");
+        let reserved = reserve_vector_bucket(&backend, &handle, Uuid::new_v4(), Uuid::new_v4(), StdDuration::ZERO)
+            .await
+            .expect("reserve bucket");
+        let path = vector_bucket_directory_entry_path(&account, region, &name).expect("directory path");
+        let fence = TableCatalogObjectMutationFence::default();
+        let conflict = backend
+            .delete_object_unlocked_if_match_fenced(RUSTFS_META_BUCKET, &path, "stale-etag", vec![], &fence)
+            .await;
+        assert!(matches!(conflict, Err(TableCatalogStoreError::Conflict(_))), "{conflict:?}");
+        verify_vector_bucket_snapshot(&backend, &reserved)
+            .await
+            .expect("live record remains unchanged");
+
+        let etag = reserved.etag().expect("reservation ETag");
+        backend
+            .delete_object_if_match(RUSTFS_META_BUCKET, &path, etag)
+            .await
+            .expect("peer cleanup");
+        backend
+            .delete_object_unlocked_if_match_fenced(RUSTFS_META_BUCKET, &path, etag, vec![], &fence)
+            .await
+            .expect("already deleted record");
     }
 
     #[tokio::test]

@@ -1443,15 +1443,14 @@ impl ECStore {
                 if current_store.id != state.store.id {
                     return Err(Error::PreconditionFailed);
                 }
-                let (metadata, persisted) =
-                    crate::bucket::metadata::load_bucket_metadata_parse_with_presence(state.store.clone(), bucket, true).await?;
+                let metadata =
+                    crate::bucket::metadata::load_vector_bucket_metadata_for_recovery(state.store.clone(), bucket).await?;
                 let present = match self.ensure_bucket_volume_absent_on_all_sets(bucket).await {
                     Ok(()) => false,
                     Err(Error::BucketExists(_)) => true,
                     Err(error) => return Err(error),
                 };
-                let mut sidecar_present = metadata.bucket_incarnation_sidecar;
-                if persisted {
+                let has_metadata_or_sidecar = if let Some(metadata) = metadata {
                     if abort_creation {
                         metadata.validate_managed_creation_intent(identity)?;
                     } else {
@@ -1465,6 +1464,7 @@ impl ECStore {
                         metadata.validate_managed_bucket_delete_identity_for_recovery(identity, allow_retired_without_sidecar)?;
                         metadata.validate_managed_authoritative_configs()?;
                     }
+                    true
                 } else {
                     if present {
                         return Err(Error::ConfigNotFound);
@@ -1474,7 +1474,6 @@ impl ECStore {
                     if current.is_some_and(|id| id != incarnation) {
                         return Err(Error::PreconditionFailed);
                     }
-                    sidecar_present = current.is_some();
                     if current.is_none() {
                         if abort_creation {
                             if authorize.await? {
@@ -1486,14 +1485,15 @@ impl ECStore {
                             return Err(Error::PreconditionFailed);
                         }
                     }
-                }
+                    current.is_some()
+                };
                 if present {
                     self.ensure_managed_bucket_empty(bucket, &state).await?;
                 }
                 // Creation checks its reservation under the same lifecycle lock.
                 // A delayed creator cannot write an intent after this conditional claim.
                 if !authorize.await? {
-                    if !persisted && !present && !sidecar_present {
+                    if !has_metadata_or_sidecar && !present {
                         return Ok(true);
                     }
                     return Err(Error::PreconditionFailed);

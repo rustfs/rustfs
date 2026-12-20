@@ -2275,7 +2275,9 @@ pub(crate) fn get_bucket_metadata<'a>(bucket: &'a str) -> BoxFuture<'a, Result<A
 pub(crate) mod managed {
     pub(crate) use super::BucketMetadata;
     pub(crate) use super::ecstore_bucket::metadata::{BUCKET_TAGGING_CONFIG, ConfigState};
-    pub(crate) use super::ecstore_bucket::metadata::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
+    pub(crate) use super::ecstore_bucket::metadata::{
+        BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session, load_vector_bucket_metadata_for_recovery,
+    };
     pub(crate) use super::storage_contracts::DeleteAccounting;
     use super::storage_contracts::MakeBucketOptions;
     pub(crate) use super::storage_contracts::bucket::{
