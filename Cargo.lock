@@ -9592,9 +9592,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-core"
-version = "2.2.3"
+version = "2.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c41463ad0e05b5bc3a77d55fddacfab58808ecefad3962ea3584690bba7c19"
+checksum = "8b854008723c90b3e6cfec13fbe97bd1e85d4af31c16045e057e52a0613bf020"
 
 [[package]]
 name = "qrcode-decode"
@@ -9627,9 +9627,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-image"
-version = "2.2.3"
+version = "2.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "932f48e85f570464b4cfe1acbce66c74df3a5de612a3fd2e63a84dedc59e4430"
+checksum = "f55dcd2966629fdafcaad52d927851f8ed9ff12995601197381abf9098c3d9f4"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9637,9 +9637,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-parse"
-version = "2.2.3"
+version = "2.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddfd45aa8174436c098b136231d17f4ddd9a24504c2ad4f8feb9f5deda17599d"
+checksum = "ce82a05c11b4930565b8061a1fd2ce9cbb90bb4dc076a5b6d981404498166a39"
 
 [[package]]
 name = "qrcode-pdf"
@@ -9663,9 +9663,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-render"
-version = "2.2.3"
+version = "2.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "616c25272b5f350896ce0ed78a98e9a698fa57c8e531928a70375c35f5d90765"
+checksum = "a71367936cac6b85212c4962c4fdd9b4378d3aed9591a63ced6081880b27cdf6"
 dependencies = [
  "qrcode-core",
 ]
