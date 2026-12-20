@@ -941,10 +941,12 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn diagnostics(&self) -> &Arc<VectorDiagnostics> {
         &self.diagnostics
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn budgets(&self) -> &Arc<VectorMaintenanceBudgets> {
         &self.budgets
     }
