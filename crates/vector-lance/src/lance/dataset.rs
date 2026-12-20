@@ -557,19 +557,27 @@ pub(super) fn get_with_observation<'a>(
     projection: VectorProjection,
 ) -> BoxFuture<'a, Result<(Vec<ProjectedVector>, bool), DatasetError>> {
     Box::pin(async move {
-        let use_key_index = dataset
+        if keys.is_empty() || dataset.count_rows(None).await? == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let has_live_key_index = dataset
             .load_indices()
             .await?
             .iter()
-            .any(|index| index.name == KEY_BTREE_INDEX_NAME);
+            .any(|index| index.name == KEY_BTREE_INDEX_NAME && index_covers_live_fragments(dataset, index));
         let mut scanner = dataset.scan();
         scanner
             .project(&projection.columns())?
-            .use_scalar_index(use_key_index)
+            .use_scalar_index(has_live_key_index)
             .filter_expr(key_filter(keys));
-        let batch = scanner.try_into_batch().await?;
-        let records = decode_records(&batch, projection)?;
-        Ok((records, use_key_index))
+        let (plan, mut stream) = execute_scanner_with_plan(&scanner, None).await?;
+        let mut records = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            records.extend(decode_records(&batch, projection)?);
+        }
+        drop(stream);
+        let used_key_index = has_live_key_index && plan_uses_scalar_index(plan.as_ref());
+        Ok((records, used_key_index))
     })
 }
 
@@ -894,6 +902,25 @@ pub(super) async fn execute_scanner_with_plan(
 ///   the child scanned dataset rows, or `children == 0` when the child searched only an auxiliary
 ///   index such as unfiltered `ANNSubIndexExec`), so `children_rows.max(own_dataset_rows)` counts
 ///   each examined dataset row once per scan pass.
+pub(super) fn index_covers_live_fragments(dataset: &Dataset, index_metadata: &lance_table::format::IndexMetadata) -> bool {
+    let Some(covered) = index_metadata.fragment_bitmap.as_ref() else {
+        return false;
+    };
+    dataset.get_fragments().into_iter().any(|fragment| {
+        fragment.metadata().num_rows() != Some(0) && u32::try_from(fragment.id()).is_ok_and(|id| covered.contains(id))
+    })
+}
+
+pub(super) fn plan_uses_ann_index(node: &dyn lance::deps::datafusion::physical_plan::ExecutionPlan) -> bool {
+    matches!(node.name(), "ANNSubIndexExec" | "ANNIVFPartitionExec" | "ANNIvfBatchExec")
+        || node.children().iter().any(|child| plan_uses_ann_index(child.as_ref()))
+}
+
+pub(super) fn plan_uses_scalar_index(node: &dyn lance::deps::datafusion::physical_plan::ExecutionPlan) -> bool {
+    matches!(node.name(), "ScalarIndexExec" | "MaterializeIndexExec")
+        || node.children().iter().any(|child| plan_uses_scalar_index(child.as_ref()))
+}
+
 pub(super) fn plan_dataset_rows_read(node: &dyn lance::deps::datafusion::physical_plan::ExecutionPlan) -> u64 {
     let children_rows = node
         .children()
@@ -1396,8 +1423,8 @@ fn ann_query_matches<'a>(
             base_candidate_k.min(rows)
         };
         if candidate_k == 0 {
-            return Ok(AnnExecutionOutcome::Hit {
-                matches: Vec::new(),
+            return Ok(AnnExecutionOutcome::Fallback {
+                reason: VectorQueryFallbackReason::IndexUncovered,
                 rows_read: 0,
             });
         }
@@ -1425,6 +1452,14 @@ fn ann_query_matches<'a>(
                 scanner.filter_expr(filter_expr(filter));
             }
             let (plan, mut stream) = execute_scanner_with_plan(&scanner, None).await?;
+            if !plan_uses_ann_index(plan.as_ref()) {
+                drop(stream);
+                rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()));
+                return Ok(AnnExecutionOutcome::Fallback {
+                    reason: VectorQueryFallbackReason::IndexUncovered,
+                    rows_read,
+                });
+            }
             let mut candidates = Vec::with_capacity(candidate_k);
             let mut ids = BTreeSet::new();
             let mut yielded_rows: u64 = 0;
@@ -2268,5 +2303,202 @@ mod unit_tests {
         assert_eq!(counter_delta(&second_pass_metrics, "key_btree", "eligible"), 0);
         assert_eq!(counter_delta(&second_pass_metrics, "key_btree", "already_covered"), 1);
         assert_eq!(counter_delta(&second_pass_metrics, "ivf_flat", "numeric_ineligible"), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_disjoint_and_empty_ann_and_key_btree_indexes_never_report_index_used() {
+        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState};
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use lance::index::{CreateIndexBuilder, vector::VectorIndexParams};
+        use lance_index::{IndexType, scalar::ScalarIndexParams, vector::ivf::builder::IvfBuildParams};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let mut spec = test_spec(&[]);
+        let rows: Vec<_> = (0..64)
+            .map(|i| VectorRecord {
+                key: format!("vec-{i:03}"),
+                data: vec![(i + 1) as f32, 0.5, 0.25],
+                metadata: Some(
+                    json!({ "body": format!("backfill document {i}") })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = Dataset::write(reader, dir.path().join("stale_indices.lance").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let handler = dataset.commit_handler().clone();
+
+        let ann_params = VectorIndexParams::with_ivf_flat_params(
+            "l2".try_into().unwrap(),
+            IvfBuildParams {
+                max_iters: 4,
+                sample_rate: 4,
+                ..IvfBuildParams::new(2)
+            },
+        );
+        CreateIndexBuilder::new(&mut dataset, &[VECTOR_COLUMN], IndexType::IvfFlat, &ann_params)
+            .name(super::super::files::ANN_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .await
+            .unwrap();
+        CreateIndexBuilder::new(&mut dataset, &[KEY_COLUMN], IndexType::BTree, &ScalarIndexParams::default())
+            .name(KEY_BTREE_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .await
+            .unwrap();
+
+        let indices = dataset.load_indices().await.unwrap();
+        assert!(
+            indices
+                .iter()
+                .any(|idx| idx.name == super::super::files::ANN_INDEX_NAME && index_covers_live_fragments(&dataset, idx))
+        );
+        assert!(
+            indices
+                .iter()
+                .any(|idx| idx.name == KEY_BTREE_INDEX_NAME && index_covers_live_fragments(&dataset, idx))
+        );
+
+        // 1. Live covered snapshot: KeyBtree uses ScalarIndexExec, empty keys returns false, ANN uses ANNSubIndexExec/ANNIVFPartitionExec.
+        let proj = VectorProjection {
+            data: true,
+            metadata: false,
+        };
+        let (empty_get, empty_key_used) = get_with_observation(&dataset, &[], proj).await.unwrap();
+        assert!(empty_get.is_empty());
+        assert!(!empty_key_used, "empty key lookup must never report key index used");
+
+        let lookup_keys = vec!["vec-017".to_owned()];
+        let (live_get, live_key_used) = get_with_observation(&dataset, &lookup_keys, proj).await.unwrap();
+        assert_eq!(live_get.len(), 1);
+        assert_eq!(live_get[0].key, "vec-017");
+        assert!(live_key_used, "live covered KeyBtree lookup must execute ScalarIndexExec");
+
+        let ann_completed = AtomicUsize::new(0);
+        let ann_ready = AnnProofResolution::Ready {
+            partitions: 2,
+            kind: VectorIndexKind::IvfFlat,
+        };
+        let (live_matches, live_obs) = query_matches_with_observation(
+            &dataset,
+            &[64.0, 0.5, 0.25],
+            &spec,
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_matches.len(), 3);
+        assert_eq!(live_matches[0].key, "vec-063");
+        assert!(live_obs.index_used);
+        assert_eq!(live_obs.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(ann_completed.load(Ordering::SeqCst), 1);
+
+        // 2. Rewrite all live fragments via TextBuild backfill (`text_build_batch` + `put`) so `fragment_bitmap`
+        //    on both ANN and KeyBtree becomes completely disjoint from `dataset.get_fragments()`.
+        spec.search.fields.insert("body".to_owned(), Some("en".to_owned()));
+        let max_frag_id = dataset.manifest().max_fragment_id().unwrap_or(0);
+        let text_batch = text_build_batch(&dataset, max_frag_id, &spec, Instant::now() + Duration::from_secs(30), || Ok(()))
+            .await
+            .unwrap()
+            .expect("text_build_batch must produce rewrite batch for all 64 rows");
+        let rewritten = put(Arc::new(dataset), text_batch, handler.clone()).await.unwrap();
+
+        let stale_indices = rewritten.load_indices().await.unwrap();
+        assert!(
+            stale_indices
+                .iter()
+                .any(|idx| idx.name == super::super::files::ANN_INDEX_NAME),
+            "stale ANN index metadata still exists before rebuild"
+        );
+        assert!(
+            stale_indices.iter().any(|idx| idx.name == KEY_BTREE_INDEX_NAME),
+            "stale KeyBtree index metadata still exists before rebuild"
+        );
+        assert!(
+            !stale_indices.iter().any(|idx| index_covers_live_fragments(&rewritten, idx)),
+            "all live fragments were rewritten so neither index covers any live fragment"
+        );
+
+        let (rewritten_get, rewritten_key_used) = get_with_observation(&rewritten, &lookup_keys, proj).await.unwrap();
+        assert_eq!(rewritten_get.len(), 1);
+        assert_eq!(rewritten_get[0].key, "vec-017");
+        assert!(
+            !rewritten_key_used,
+            "disjoint KeyBtree fragment_bitmap must report key_index_used = false"
+        );
+
+        // Even if `AnnProofResolution::Ready` is passed directly into `query_matches_with_observation`,
+        // `ann_query_matches` inspects the physical `ExecutionPlan` (catching Lance's flat `KNNVectorDistanceExec`
+        // fallback without `ANNSubIndexExec`/`ANNIVFPartitionExec`) and refuses to report `index_used = true`!
+        let (stale_matches, stale_obs) = query_matches_with_observation(
+            &rewritten,
+            &[64.0, 0.5, 0.25],
+            &spec,
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale_matches.len(), 3);
+        assert_eq!(stale_matches[0].key, "vec-063");
+        assert!(!stale_obs.index_used, "stale non-covering ANN index must report index_used = false");
+        assert!(stale_obs.index_built);
+        assert_eq!(stale_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(stale_obs.fallback_reason, VectorQueryFallbackReason::IndexUncovered);
+        assert_eq!(
+            ann_completed.load(Ordering::SeqCst),
+            1,
+            "ann_completed must not increment on flat brute-force fallback"
+        );
+
+        // 3. Delete all rows (`candidate_k == 0` while index metadata remains on the manifest):
+        //    both QueryVectors and GetVectors must report `index_used = false`.
+        let all_keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+        let emptied = delete(Arc::new(rewritten), &all_keys, handler)
+            .await
+            .unwrap()
+            .expect("deleting all 64 rows must commit an empty dataset");
+        assert_eq!(emptied.count_rows(None).await.unwrap(), 0);
+        assert!(!emptied.load_indices().await.unwrap().is_empty());
+
+        let (empty_matches, empty_obs) = query_matches_with_observation(
+            &emptied,
+            &[64.0, 0.5, 0.25],
+            &spec,
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert!(empty_matches.is_empty());
+        assert!(
+            !empty_obs.index_used,
+            "empty dataset with candidate_k == 0 must never report index_used = true"
+        );
+        assert!(empty_obs.index_built);
+        assert_eq!(empty_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(empty_obs.fallback_reason, VectorQueryFallbackReason::IndexUncovered);
+        assert_eq!(empty_obs.rows_read, 0);
+
+        let (emptied_get, emptied_key_used) = get_with_observation(&emptied, &lookup_keys, proj).await.unwrap();
+        assert!(emptied_get.is_empty());
+        assert!(!emptied_key_used);
     }
 }

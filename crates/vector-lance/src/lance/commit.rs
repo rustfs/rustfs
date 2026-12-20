@@ -1341,6 +1341,15 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 });
             };
             let kind = super::files::classify_ann_index_kind(current_index);
+            let covers_live = indices
+                .iter()
+                .any(|idx| idx.name == super::files::ANN_INDEX_NAME && dataset::index_covers_live_fragments(&self.dataset, idx));
+            if !covers_live || self.dataset.count_rows(None).await? == 0 {
+                return Ok(dataset::AnnProofResolution::Fallback {
+                    kind,
+                    reason: VectorQueryFallbackReason::IndexUncovered,
+                });
+            }
             if self.descriptor_numeric_eligible == Some(false) {
                 return Ok(dataset::AnnProofResolution::Fallback {
                     kind,

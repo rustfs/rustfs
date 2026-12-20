@@ -1894,3 +1894,316 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         meter_provider.shutdown().unwrap();
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn stale_non_covering_and_empty_ann_indexes_never_report_index_used_in_service_metrics() {
+    run_large_stack_test("vector-observability-stale-and-empty-index-coverage", || async {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = MetricsAccumulator::new(recorder.snapshotter());
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let fixture = Fixture::new().await;
+        let diagnostics = fixture.service.diagnostics().clone();
+
+        let bucket = format!("obs-stale-idx-{}", Uuid::new_v4().simple());
+        fixture
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({ "vectorBucketName": bucket })).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let Response::CreateIndex(created) = fixture
+            .execute(Request::CreateIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": bucket,
+                    "indexName": "stale.coverage",
+                    "dataType": "float32",
+                    "dimension": 4,
+                    "distanceMetric": "cosine",
+                    "indexMode": "ENHANCED"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected CreateIndexOutput");
+        };
+        let index_arn = created.index_arn;
+
+        for batch_start in (0..1024).step_by(256) {
+            let batch: Vec<Value> = (batch_start..batch_start + 256)
+                .map(|i| {
+                    let v = unit_vector_4d(i);
+                    json!({
+                        "key": format!("item-{i:04}"),
+                        "data": { "float32": v },
+                        "metadata": { "body": format!("backfill doc {i}") }
+                    })
+                })
+                .collect();
+            fixture
+                .execute(Request::PutVectors(
+                    serde_json::from_value(json!({ "indexArn": index_arn, "vectors": batch })).unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let maint_config = VectorMaintenanceRuntimeConfig {
+            enabled: true,
+            execution_account: fixture.credentials.access_key.clone(),
+            diagnostics: Some(diagnostics.clone()),
+            ..VectorMaintenanceRuntimeConfig::default()
+        };
+        let (backend, exec_ctx, budgets) = maintenance_execution_env(&fixture, &maint_config).await;
+        let (catalog, entry_before_enroll) = fixture.index_entry(&index_arn).await;
+        let res_id = entry_before_enroll.head().resource_identity().clone();
+        let before_enroll_head = crate::table_catalog::VectorMaintenanceHeadV1::from_entry(&entry_before_enroll).unwrap();
+        if *before_enroll_head.entry_version() == 3 {
+            let enroll_id = crate::table_catalog::vector_maintenance_enroll_commit_id(&res_id, &before_enroll_head).unwrap();
+            let prep_ctrl = crate::table_catalog::VectorMaintenanceControl::new(
+                CancellationToken::new(),
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                budgets.clone(),
+            )
+            .with_diagnostics(diagnostics.clone());
+            let _ = execute_vector_maintenance_action(
+                (*catalog).clone(),
+                VectorMaintenancePreparationAction::EnrollCurrent {
+                    expected: Box::new(entry_before_enroll),
+                    commit_id: enroll_id,
+                },
+                VectorMaintenanceExecutionContext {
+                    identity: exec_ctx.identity.clone(),
+                    source: exec_ctx.source.clone(),
+                    executor: exec_ctx.executor.clone(),
+                },
+                prep_ctrl,
+            )
+            .await
+            .unwrap();
+        }
+        let (_, enrolled_entry) = fixture.index_entry(&index_arn).await;
+        let maint_resource = VectorMaintenanceResourceV1::try_new(
+            enrolled_entry.head().resource_identity(),
+            enrolled_entry.head().namespace(),
+            enrolled_entry.head().name(),
+        )
+        .unwrap();
+        let ann_spec = VectorMaintenanceSemanticSpec::try_new(
+            maint_resource,
+            VectorMaintenanceKind::AnnBuild,
+            VectorMaintenanceOrigin::Periodic,
+            VectorMaintenanceInputV1::try_new(
+                Some(crate::table_catalog::VectorMaintenanceHeadV1::from_entry(&enrolled_entry).unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            exec_ctx.identity.clone(),
+            None,
+            maint_config.job_policy().unwrap(),
+        )
+        .unwrap();
+        let mut scheduler =
+            VectorMaintenanceScheduler::new(maint_config, backend, exec_ctx.source, exec_ctx.executor, exec_ctx.identity, None)
+                .unwrap();
+        let shutdown = CancellationToken::new();
+        let prep_budget = crate::table_catalog::VectorMaintenanceDiscoveryBudget::new(
+            shutdown.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            NonZeroUsize::new(64).unwrap(),
+        );
+        let ann_target = scheduler
+            .prepare_target(crate::table_catalog::VectorMaintenanceTarget::NewJob(Box::new(ann_spec)), &prep_budget)
+            .await
+            .unwrap()
+            .expect("AnnBuild target");
+        assert!(scheduler.push_test_target(ann_target).unwrap());
+        assert_eq!(scheduler.start_ready(&shutdown).await.unwrap(), 1);
+        let _ = scheduler.drain().await;
+
+        // Baseline: live covered ANN index hits cleanly.
+        fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 4,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let q_covered = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_covered.mode, VectorQueryMode::Ann);
+        assert!(q_covered.index_used);
+        assert_eq!(q_covered.index_state, VectorQueryIndexState::QueryUsedIndex);
+
+        // 1. Rewrite all live fragments via TextBuild backfill so ANN fragment_bitmap covers 0 live fragments.
+        fixture
+            .execute(Request::UpdateMetadataConfiguration(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "add": { "textSearchConfigurations": [{ "metadataKey": "body", "language": "en" }] }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let Response::GetIndex(info) = fixture
+                .execute(Request::GetIndex(serde_json::from_value(json!({ "indexArn": index_arn })).unwrap()))
+                .await
+                .unwrap()
+            else {
+                panic!("expected GetIndexOutput");
+            };
+            let building = info
+                .index
+                .metadata_configuration
+                .as_ref()
+                .unwrap()
+                .text_search_configurations
+                .iter()
+                .any(|c| c.status.as_deref() == Some("BUILDING"));
+            if !building {
+                break;
+            }
+            fixture.text_build_batch(&index_arn).await;
+        }
+
+        let ann_queries_before = counter_value(
+            &snapshotter,
+            METRIC_VECTOR_QUERIES_TOTAL,
+            &[
+                ("mode", "ann"),
+                ("outcome", "success"),
+                ("index_used", "true"),
+                ("index_state", "query_used_index"),
+                ("fallback_reason", "none"),
+            ],
+        );
+        fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 4,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let q_stale = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_stale.mode, VectorQueryMode::ExactScan);
+        assert!(!q_stale.index_used);
+        assert!(q_stale.index_built);
+        assert_eq!(q_stale.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(q_stale.fallback_reason, VectorQueryFallbackReason::IndexUncovered);
+        assert_eq!(q_stale.rows_read, 1024);
+        assert_eq!(
+            counter_value(
+                &snapshotter,
+                METRIC_VECTOR_QUERIES_TOTAL,
+                &[
+                    ("mode", "ann"),
+                    ("outcome", "success"),
+                    ("index_used", "true"),
+                    ("index_state", "query_used_index"),
+                    ("fallback_reason", "none"),
+                ],
+            ),
+            ann_queries_before,
+            "stale non-covering ANN index must never increment mode=ann / index_used=true"
+        );
+        assert_eq!(
+            counter_value(
+                &snapshotter,
+                METRIC_VECTOR_QUERIES_TOTAL,
+                &[
+                    ("mode", "exact_scan"),
+                    ("outcome", "success"),
+                    ("index_used", "false"),
+                    ("index_state", "build_completed_unused"),
+                    ("fallback_reason", "index_uncovered"),
+                ],
+            ),
+            1
+        );
+
+        let key_false_before = counter_value(
+            &snapshotter,
+            METRIC_VECTOR_KEY_LOOKUPS_TOTAL,
+            &[("outcome", "success"), ("index_used", "false")],
+        );
+        fixture
+            .execute(Request::GetVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "keys": ["item-0010"],
+                    "returnData": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            counter_value(
+                &snapshotter,
+                METRIC_VECTOR_KEY_LOOKUPS_TOTAL,
+                &[("outcome", "success"), ("index_used", "false")],
+            ),
+            key_false_before + 1
+        );
+
+        // 2. Delete all rows (`candidate_k == 0` while index metadata remains) -> QueryVectors must report index_used="false".
+        for batch_start in (0..1024).step_by(256) {
+            let keys: Vec<String> = (batch_start..batch_start + 256).map(|i| format!("item-{i:04}")).collect();
+            fixture
+                .execute(Request::DeleteVectors(
+                    serde_json::from_value(json!({ "indexArn": index_arn, "keys": keys })).unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+        let Response::QueryVectors(empty_out) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 4,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected QueryVectorsOutput");
+        };
+        assert!(empty_out.vectors.is_empty());
+        let q_empty = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_empty.mode, VectorQueryMode::ExactScan);
+        assert!(!q_empty.index_used);
+        assert!(q_empty.index_built);
+        assert_eq!(q_empty.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(q_empty.fallback_reason, VectorQueryFallbackReason::IndexUncovered);
+        assert_eq!(q_empty.rows_read, 0);
+        assert_eq!(
+            counter_value(
+                &snapshotter,
+                METRIC_VECTOR_QUERIES_TOTAL,
+                &[
+                    ("mode", "exact_scan"),
+                    ("outcome", "success"),
+                    ("index_used", "false"),
+                    ("index_state", "build_completed_unused"),
+                    ("fallback_reason", "index_uncovered"),
+                ],
+            ),
+            2
+        );
+    });
+}

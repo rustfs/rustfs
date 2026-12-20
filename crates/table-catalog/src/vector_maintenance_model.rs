@@ -1100,6 +1100,11 @@ impl VectorMaintenanceJobV1 {
         self.attempt > 1 || self.text_retry_generation > 0
     }
 
+    pub(crate) fn can_retry_after(&self, attempt: u16) -> bool {
+        attempt < self.policy.max_attempts
+            || (self.kind == VectorMaintenanceKind::TextBuild && self.text_retry_generation < u64::MAX)
+    }
+
     pub(crate) fn text_retry_at(&self) -> TableCatalogStoreResult<OffsetDateTime> {
         let exponent = self
             .text_retry_generation

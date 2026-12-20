@@ -49,7 +49,8 @@ pub const METRIC_VECTOR_QUERY_DURATION_SECONDS: &str = "rustfs_vector_query_dura
 ///   predicate or unindexed delta fragments) and `R` is `take_rows` exact float64 rerank rows (`C`).
 /// - **ANN fallback (`mode="exact_scan", fallback_reason!="none"`)**:
 ///   - Pre-probe fallbacks (`dataset_numeric_ineligible`, `query_numeric_ineligible`,
-///     `invalid_index_partitions`) skip the ANN probe (`0` probe rows) and report `N + H`.
+///     `invalid_index_partitions`, `index_uncovered`) skip the ANN probe (`0` probe rows) and
+///     report `N + H`.
 ///   - Mid-probe fallbacks (`ann_candidate_invalid`, `insufficient_candidates`,
 ///     `candidate_boundary_tie`, `rerank_verification_failed`) sum all dataset rows examined by
 ///     attempted ANN probes and partial rerank `take_rows` chunks before fallback triggered, **plus**
@@ -272,6 +273,7 @@ pub enum VectorQueryFallbackReason {
     DatasetNumericIneligible,
     QueryNumericIneligible,
     InvalidIndexPartitions,
+    IndexUncovered,
     AnnCandidateInvalid,
     InsufficientCandidates,
     CandidateBoundaryTie,
@@ -279,11 +281,12 @@ pub enum VectorQueryFallbackReason {
 }
 
 impl VectorQueryFallbackReason {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::None,
         Self::DatasetNumericIneligible,
         Self::QueryNumericIneligible,
         Self::InvalidIndexPartitions,
+        Self::IndexUncovered,
         Self::AnnCandidateInvalid,
         Self::InsufficientCandidates,
         Self::CandidateBoundaryTie,
@@ -296,6 +299,7 @@ impl VectorQueryFallbackReason {
             Self::DatasetNumericIneligible => "dataset_numeric_ineligible",
             Self::QueryNumericIneligible => "query_numeric_ineligible",
             Self::InvalidIndexPartitions => "invalid_index_partitions",
+            Self::IndexUncovered => "index_uncovered",
             Self::AnnCandidateInvalid => "ann_candidate_invalid",
             Self::InsufficientCandidates => "insufficient_candidates",
             Self::CandidateBoundaryTie => "candidate_boundary_tie",

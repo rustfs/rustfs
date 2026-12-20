@@ -642,7 +642,16 @@ pub struct VectorMaintenanceExecutionContext<B: TableCatalogObjectBackend> {
 #[cfg(any(test, feature = "test-support"))]
 use super::fault_observation::{self, VectorMaintenanceObservedPhase as ObservedPhase};
 
-fn classify_unfinished_failure(
+pub(super) const fn lane_from_kind(kind: Option<VectorMaintenanceKind>) -> VectorMaintenanceLane {
+    match kind {
+        Some(VectorMaintenanceKind::TextBuild | VectorMaintenanceKind::Compaction | VectorMaintenanceKind::AnnBuild) => {
+            VectorMaintenanceLane::Compute
+        }
+        _ => VectorMaintenanceLane::Control,
+    }
+}
+
+pub(super) fn classify_unfinished_failure(
     reason: VectorMaintenanceFailureCode,
     can_retry: bool,
 ) -> (VectorMaintenanceTaskOutcome, VectorMaintenanceFailureCode) {
@@ -662,8 +671,39 @@ fn classify_unfinished_failure(
     }
 }
 
+fn classify_durable_job_state(
+    state: VectorMaintenanceJobState,
+    observed_no_work: bool,
+    can_retry: bool,
+    failure_reason: Option<VectorMaintenanceFailureCode>,
+) -> (VectorMaintenanceTaskOutcome, Option<VectorMaintenanceFailureCode>) {
+    match state {
+        VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::PartialRecovered => {
+            if observed_no_work {
+                (VectorMaintenanceTaskOutcome::NoWork, None)
+            } else {
+                (VectorMaintenanceTaskOutcome::Completed, None)
+            }
+        }
+        VectorMaintenanceJobState::RetryScheduled => (
+            VectorMaintenanceTaskOutcome::RetryScheduled,
+            Some(failure_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome)),
+        ),
+        VectorMaintenanceJobState::RecoveryRequired => {
+            let reason = failure_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome);
+            let (out, code) = classify_unfinished_failure(reason, can_retry);
+            (out, Some(code))
+        }
+        VectorMaintenanceJobState::Failed | VectorMaintenanceJobState::ManualReview => (
+            VectorMaintenanceTaskOutcome::Failed,
+            Some(failure_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome)),
+        ),
+        VectorMaintenanceJobState::Queued | VectorMaintenanceJobState::Running => (VectorMaintenanceTaskOutcome::Skipped, None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn record_worker_execution_diagnostic(
+pub(super) fn record_worker_execution_diagnostic(
     control: &VectorMaintenanceControl,
     resource: VectorDiagnosticResourceRef,
     worker_boot_id: Option<Uuid>,
@@ -848,6 +888,7 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
                 return early_result;
             }
         };
+        control = control.with_expected_kind(VectorMaintenanceKind::TextBuild);
         control.text_batch_fence = Some(fence.clone());
         let result = execute_vector_maintenance_job(store.clone(), resource.clone(), job_id, worker, context, control).await;
         if result.as_ref().is_err_and(VectorMaintenanceExecutionError::is_admission_stop) {
@@ -891,11 +932,13 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
         let diag_control = control.clone();
         let diag_resource =
             VectorDiagnosticResourceRef::from_maintenance_resource(diag_control.diagnostics().instance_id(), &resource);
-        let mut task_kind = VectorMaintenanceTaskType::Preparation;
-        let mut task_lane = VectorMaintenanceLane::Control;
-        let mut can_retry = false;
+        let initial_kind = control.expected_kind();
+        let mut task_kind = VectorMaintenanceTaskType::from_kind(initial_kind);
+        let mut task_lane = lane_from_kind(initial_kind);
+        let mut can_retry = initial_kind == Some(VectorMaintenanceKind::TextBuild);
         let mut observed_no_work = false;
         let mut durable_state: Option<VectorMaintenanceJobState> = None;
+        let mut durable_failure: Option<VectorMaintenanceFailureCode> = None;
         let mut unknown_reason: Option<VectorMaintenanceFailureCode> = None;
 
         let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
@@ -923,17 +966,8 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
                 .ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into()))?;
             let kind = *snapshot.job().kind();
             task_kind = VectorMaintenanceTaskType::from_kind(Some(kind));
-            task_lane = match kind {
-                VectorMaintenanceKind::TextBuild | VectorMaintenanceKind::Compaction | VectorMaintenanceKind::AnnBuild => {
-                    VectorMaintenanceLane::Compute
-                }
-                VectorMaintenanceKind::CommitRecovery
-                | VectorMaintenanceKind::CreateRecovery
-                | VectorMaintenanceKind::DeleteRecovery
-                | VectorMaintenanceKind::HistoryGc
-                | VectorMaintenanceKind::OrphanGc => VectorMaintenanceLane::Control,
-            };
-            can_retry = *snapshot.job().attempt() < snapshot.job().policy().max_attempts;
+            task_lane = lane_from_kind(Some(kind));
+            can_retry = snapshot.job().can_retry_after(*snapshot.job().attempt());
             if snapshot.job().resource() != &resource {
                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
             }
@@ -973,7 +1007,7 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
                 }
                 Err(error) => return Err(error.into()),
             };
-            can_retry = work.lease().attempt() < work.snapshot().job().policy().max_attempts;
+            can_retry = work.snapshot().job().can_retry_after(work.lease().attempt());
             let is_retry = work.snapshot().job().is_retry_attempt();
             if is_retry {
                 crate::vector_observability::record_vector_maintenance_retry(task_kind);
@@ -1113,6 +1147,7 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
             {
                 Ok(finished) => {
                     durable_state = Some(*finished.job().state());
+                    durable_failure = *finished.job().failure();
                     can_retry |= finished.job().next_retry_at().is_some();
                     #[cfg(any(test, feature = "test-support"))]
                     fault_observation::durable_job(&finished);
@@ -1153,6 +1188,8 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
                         )
                     {
                         durable_state = Some(*recovered.job().state());
+                        durable_failure = *recovered.job().failure();
+                        can_retry |= recovered.job().next_retry_at().is_some();
                         #[cfg(any(test, feature = "test-support"))]
                         fault_observation::durable_job(&recovered);
                         return match diagnostic {
@@ -1172,46 +1209,29 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
         }
         .await;
 
-        let (outcome_label, failure_code) = match &result {
-            Ok(VectorMaintenanceWorkerResult::Finished(state)) => {
-                durable_state = Some(*state);
-                match state {
-                    VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::PartialRecovered => {
-                        if observed_no_work {
-                            (VectorMaintenanceTaskOutcome::NoWork, None)
-                        } else {
-                            (VectorMaintenanceTaskOutcome::Completed, None)
-                        }
-                    }
-                    VectorMaintenanceJobState::RetryScheduled => (
-                        VectorMaintenanceTaskOutcome::RetryScheduled,
-                        Some(unknown_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome)),
-                    ),
-                    VectorMaintenanceJobState::RecoveryRequired => {
-                        let reason = unknown_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome);
-                        let (out, code) = classify_unfinished_failure(reason, can_retry);
-                        (out, Some(code))
-                    }
-                    VectorMaintenanceJobState::Failed | VectorMaintenanceJobState::ManualReview => (
-                        VectorMaintenanceTaskOutcome::Failed,
-                        Some(unknown_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome)),
-                    ),
-                    VectorMaintenanceJobState::Queued | VectorMaintenanceJobState::Running => {
-                        (VectorMaintenanceTaskOutcome::Skipped, None)
-                    }
+        let (outcome_label, failure_code) = if let Some(state) = durable_state {
+            let reason = durable_failure
+                .or(unknown_reason)
+                .or_else(|| result.as_ref().err().map(VectorMaintenanceExecutionError::category));
+            classify_durable_job_state(state, observed_no_work, can_retry, reason)
+        } else {
+            match &result {
+                Ok(VectorMaintenanceWorkerResult::Finished(state)) => {
+                    durable_state = Some(*state);
+                    classify_durable_job_state(*state, observed_no_work, can_retry, durable_failure.or(unknown_reason))
                 }
-            }
-            Ok(VectorMaintenanceWorkerResult::TextRetry { .. }) => (VectorMaintenanceTaskOutcome::RetryScheduled, None),
-            Ok(VectorMaintenanceWorkerResult::Replay(_) | VectorMaintenanceWorkerResult::Skipped(_)) => {
-                (VectorMaintenanceTaskOutcome::Skipped, None)
-            }
-            Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::NextTarget { .. }) => {
-                (VectorMaintenanceTaskOutcome::Completed, None)
-            }
-            Err(error) => {
-                let reason = unknown_reason.unwrap_or_else(|| error.category());
-                let (out, code) = classify_unfinished_failure(reason, can_retry);
-                (out, Some(code))
+                Ok(VectorMaintenanceWorkerResult::TextRetry { .. }) => (VectorMaintenanceTaskOutcome::RetryScheduled, None),
+                Ok(VectorMaintenanceWorkerResult::Replay(_) | VectorMaintenanceWorkerResult::Skipped(_)) => {
+                    (VectorMaintenanceTaskOutcome::Skipped, None)
+                }
+                Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::NextTarget { .. }) => {
+                    (VectorMaintenanceTaskOutcome::Completed, None)
+                }
+                Err(error) => {
+                    let reason = unknown_reason.unwrap_or_else(|| error.category());
+                    let (out, code) = classify_unfinished_failure(reason, can_retry);
+                    (out, Some(code))
+                }
             }
         };
 

@@ -1184,7 +1184,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     .text_build_requests
                     .clone()
                     .filter(|_| slot.target.kind() == Some(VectorMaintenanceKind::TextBuild));
-                let control = VectorMaintenanceControl::new(
+                let target_kind = slot.target.kind();
+                let mut control = VectorMaintenanceControl::new(
                     cancellation.child_token(),
                     Instant::now() + self.config.execution_admission_budget,
                     self.budgets.clone(),
@@ -1192,6 +1193,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 .with_diagnostics(self.diagnostics.clone())
                 .with_queue_wait(queue_wait)
                 .with_text_progress(text_notify.is_some());
+                if let Some(kind) = target_kind {
+                    control = control.with_expected_kind(kind);
+                }
                 let continuation = text_notify
                     .zip(control.text_progress.clone())
                     .map(|(requests, progress)| (requests, slot.target.resource.clone(), progress));
@@ -1239,8 +1243,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
                     let mut allow_resource_continuation = true;
                     let result = async {
-                        control.check_admission()?;
                         if let VectorMaintenanceQueuedAction::AdvanceResource(stage) = target.action {
+                            control.check_admission()?;
                             let budget = VectorMaintenanceDiscoveryBudget::new(
                                 control.stop_new_work.clone(),
                                 control.admission_deadline.min(Instant::now() + pass_admission_budget),
@@ -1270,8 +1274,38 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                 target: Box::new(queued.with_continuation(Some(next_stage))),
                             });
                         }
-                        let store =
-                            ObjectTableCatalogStore::for_vector_scope(backend, target.resource.bucket().to_handle()?).await?;
+                        let store_started = std::time::Instant::now();
+                        let store = match async {
+                            let handle = target.resource.bucket().to_handle()?;
+                            ObjectTableCatalogStore::for_vector_scope(backend, handle).await
+                        }
+                        .await
+                        {
+                            Ok(store) => store,
+                            Err(store_err) => {
+                                let exec_err = VectorMaintenanceExecutionError::from(store_err);
+                                let target_kind = target.kind();
+                                let can_retry = target_kind == Some(VectorMaintenanceKind::TextBuild);
+                                let (outcome, code) = super::worker::classify_unfinished_failure(exec_err.category(), can_retry);
+                                let diag_resource =
+                                    crate::vector_observability::VectorDiagnosticResourceRef::from_maintenance_resource(
+                                        control.diagnostics().instance_id(),
+                                        &target.resource,
+                                    );
+                                super::worker::record_worker_execution_diagnostic(
+                                    &control,
+                                    diag_resource,
+                                    Some(worker.worker_boot_id()),
+                                    VectorMaintenanceTaskType::from_kind(target_kind),
+                                    target.lane(),
+                                    store_started,
+                                    outcome,
+                                    None,
+                                    Some(code),
+                                );
+                                return Err(exec_err);
+                            }
+                        };
                         match target.action {
                             VectorMaintenanceQueuedAction::TextBuild(checkpoint)
                             | VectorMaintenanceQueuedAction::TextRetry(checkpoint, _) => {
@@ -3664,5 +3698,522 @@ mod vector_queue_tests {
             prepare_target_failure_code(&TableCatalogStoreError::Unavailable("quorum".into())),
             VectorMaintenanceFailureCode::StorageUnavailable
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn worker_diagnostic_respects_durable_state_on_heartbeat_error_and_finish_readback() {
+        use crate::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
+        use crate::vector_observability::VectorMaintenanceTaskOutcome;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleHeartbeatSource {
+            fail_admission: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl VectorMaintenanceSource for ToggleHeartbeatSource {
+            async fn check_admission(&self, _: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
+                if self.fail_admission.load(Ordering::SeqCst) {
+                    Err(TableCatalogStoreError::Unavailable("heartbeat admission transient error".into()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn authorize_preparation(
+                &self,
+                _: &VectorMaintenanceExecutionIdentityV1,
+                _: &VectorMaintenanceResourceV1,
+            ) -> TableCatalogStoreResult<()> {
+                Ok(())
+            }
+
+            async fn next_targets(
+                &self,
+                _: Option<&VectorMaintenanceDiscoveryCursor>,
+                _: NonZeroUsize,
+                _: &VectorMaintenanceDiscoveryBudget,
+            ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+                Ok(VectorMaintenanceTargetPage {
+                    targets: vec![],
+                    failures: vec![],
+                    next_cursor: None,
+                })
+            }
+        }
+
+        struct SucceedAfterHeartbeatError {
+            source: Arc<ToggleHeartbeatSource>,
+        }
+
+        #[async_trait::async_trait]
+        impl<B: TableCatalogObjectBackend> VectorMaintenanceExecutor<B> for SucceedAfterHeartbeatError {
+            async fn recover_native(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+
+            async fn execute(
+                &self,
+                store: Arc<ObjectTableCatalogStore<B>>,
+                work: VectorMaintenanceWork,
+                control: VectorMaintenanceControl,
+            ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
+                // Trigger a heartbeat failure, wait for coordinate_vector_execution to cancel stop_new_work,
+                // then still finish with a valid outcome so finish_vector_maintenance_job persists Succeeded
+                // before execute_vector_maintenance_job returns Err(heartbeat_diagnostic).
+                self.source.fail_admission.store(true, Ordering::SeqCst);
+                control.stop_new_work.cancelled().await;
+                let res_id = work.snapshot().job().resource().identity().unwrap();
+                let ns = Namespace::parse(work.snapshot().job().resource().namespace()).unwrap();
+                let name = CatalogName::parse(work.snapshot().job().resource().name()).unwrap();
+                let observed = store.read_vector_maintenance_resource(&res_id, &ns, &name).await.unwrap();
+                Ok(VectorMaintenanceExecutionOutcome::NoWork {
+                    observed: Box::new(observed),
+                    reason: VectorMaintenanceNoWorkReason::NoCandidates,
+                })
+            }
+
+            async fn prepare(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenancePreparationAction,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+        }
+
+        struct TerminalStateBeforeFinishExecutor {
+            source: Arc<ToggleHeartbeatSource>,
+            terminal_state: VectorMaintenanceJobState,
+        }
+
+        #[async_trait::async_trait]
+        impl<B: TableCatalogObjectBackend> VectorMaintenanceExecutor<B> for TerminalStateBeforeFinishExecutor {
+            async fn recover_native(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+
+            async fn execute(
+                &self,
+                store: Arc<ObjectTableCatalogStore<B>>,
+                work: VectorMaintenanceWork,
+                control: VectorMaintenanceControl,
+            ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
+                // Trigger heartbeat failure AND simulate an accepted terminal Succeeded/Failed/ManualReview record on disk
+                // so finish_vector_maintenance_job errors on revision mismatch and FinishReadback observes the
+                // durable terminal state while returning Err(heartbeat_diagnostic) with attempt=1 < max_attempts=3!
+                self.source.fail_admission.store(true, Ordering::SeqCst);
+                control.stop_new_work.cancelled().await;
+                let res_id = work.snapshot().job().resource().identity().unwrap();
+                let job_id = *work.snapshot().job().job_id();
+                let path = store.paths.vector_maintenance_job_path(&res_id, job_id).unwrap();
+                let current = store.read_vector_maintenance_job(&res_id, job_id).await.unwrap().unwrap();
+                let mut raw: serde_json::Value = serde_json::to_value(current.job()).unwrap();
+                raw["revision"] = serde_json::json!(Uuid::new_v4());
+                raw["finished_at"] = serde_json::json!(raw["updated_at"].clone());
+                match self.terminal_state {
+                    VectorMaintenanceJobState::Succeeded => {
+                        control.record_index_build_completed(crate::vector_observability::VectorIndexKind::IvfFlat);
+                        raw["state"] = serde_json::json!("SUCCEEDED");
+                        raw["failure"] = serde_json::Value::Null;
+                        let sample_ref = &work.snapshot().job().input().base_head().as_ref().unwrap().binding().metadata;
+                        raw["result_ref"] = serde_json::to_value(sample_ref).unwrap();
+                    }
+                    VectorMaintenanceJobState::Failed => {
+                        raw["state"] = serde_json::json!("FAILED");
+                        raw["failure"] = serde_json::json!("RETRY_EXHAUSTED");
+                    }
+                    VectorMaintenanceJobState::ManualReview => {
+                        raw["state"] = serde_json::json!("MANUAL_REVIEW");
+                        raw["failure"] = serde_json::json!("PARTIAL_PUBLICATION");
+                    }
+                    other => panic!("unexpected terminal test state {other:?}"),
+                }
+                let updated: VectorMaintenanceJobV1 = serde_json::from_value(raw).unwrap();
+                let bytes = crate::vector_maintenance_model::encode_vector_maintenance_record(&updated).unwrap();
+                let lock = store.backend.acquire_write_lock(store.catalog_bucket(), &path).await.unwrap();
+                let fence = TableCatalogObjectMutationFence::from_signals([lock.lock_lost_signal()]);
+                store
+                    .backend
+                    .put_object_unlocked_fenced(
+                        store.catalog_bucket(),
+                        &path,
+                        bytes,
+                        crate::store::TableCatalogPutPrecondition::Any,
+                        lock.write_commit_guards(),
+                        &fence,
+                    )
+                    .await
+                    .unwrap();
+                Err(TableCatalogStoreError::Unavailable("executor lost response".into()).into())
+            }
+
+            async fn prepare(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenancePreparationAction,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+        }
+
+        run_native_vector_delete_test("vector-worker-durable-state-precedence", || async {
+            let (store, entry, _fixture) = native_vector_index_fixture().await;
+            let entry = VectorCatalogEntry::from_entry(entry).unwrap();
+            let head = entry.head();
+            let res_id = head.resource_identity().clone();
+            let head_v1 = VectorMaintenanceHeadV1::from_entry(&entry).unwrap();
+            let enroll_id = vector_maintenance_enroll_commit_id(&res_id, &head_v1).unwrap();
+            store.enroll_vector_maintenance(&entry, enroll_id).await.unwrap();
+            let (_, enrolled) = store
+                .begin_vector_operation(&head_v1.binding().bucket.to_handle().unwrap(), head.namespace(), head.name())
+                .await
+                .unwrap();
+            let enrolled_head = VectorMaintenanceHeadV1::from_entry(&enrolled).unwrap();
+            let resource = VectorMaintenanceResourceV1::try_new(&res_id, head.namespace(), head.name()).unwrap();
+            let diagnostics = Arc::new(VectorDiagnostics::default());
+            let budgets = VectorMaintenanceBudgets::new(&VectorMaintenanceRuntimeConfig::default(), None).unwrap();
+
+            // 1. Durably Succeeded (NoWork) + Err(heartbeat_diagnostic) -> records NoWork (never RetryScheduled/Failed)!
+            let spec_1 = VectorMaintenanceSemanticSpec::try_new(
+                resource.clone(),
+                VectorMaintenanceKind::AnnBuild,
+                VectorMaintenanceOrigin::Periodic,
+                VectorMaintenanceInputV1::try_new(Some(enrolled_head.clone()), None, None).unwrap(),
+                execution_identity(),
+                None,
+                VectorMaintenancePolicyV1::try_new(120, 1, 2, 1, 300).unwrap(),
+            )
+            .unwrap();
+            let job_1 = store
+                .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(spec_1).unwrap())
+                .await
+                .unwrap();
+            let source_1 = Arc::new(ToggleHeartbeatSource {
+                fail_admission: AtomicBool::new(false),
+            });
+            let res_1 = execute_vector_maintenance_job(
+                store.clone(),
+                resource.clone(),
+                *job_1.job().job_id(),
+                VectorMaintenanceWorker::try_new("hb-succ-worker".into(), Uuid::new_v4(), execution_identity()).unwrap(),
+                VectorMaintenanceExecutionContext {
+                    identity: execution_identity(),
+                    source: source_1.clone(),
+                    executor: Arc::new(SucceedAfterHeartbeatError { source: source_1 }),
+                },
+                VectorMaintenanceControl::new(
+                    CancellationToken::new(),
+                    Instant::now() + StdDuration::from_secs(60),
+                    budgets.clone(),
+                )
+                .with_diagnostics(diagnostics.clone())
+                .with_expected_kind(VectorMaintenanceKind::AnnBuild),
+            )
+            .await;
+            assert!(res_1.is_err(), "worker still surfaces heartbeat diagnostic error to caller");
+            let snap = diagnostics.snapshot();
+            let rec_1 = snap.maintenance.last().unwrap();
+            assert_eq!(rec_1.durable_state, Some(VectorMaintenanceJobState::Succeeded));
+            assert_eq!(rec_1.outcome, VectorMaintenanceTaskOutcome::NoWork);
+            assert_eq!(rec_1.failure_code, None);
+
+            // 2. Durably Succeeded (Completed), Failed, & ManualReview via FinishReadback + Err(heartbeat_diagnostic)
+            //    while attempt=1 < max_attempts -> records Completed / Failed (NEVER RetryScheduled)!
+            for (max_attempts, terminal_state, expected_outcome, expected_code) in [
+                (3_u16, VectorMaintenanceJobState::Succeeded, VectorMaintenanceTaskOutcome::Completed, None),
+                (
+                    4_u16,
+                    VectorMaintenanceJobState::Failed,
+                    VectorMaintenanceTaskOutcome::Failed,
+                    Some(VectorMaintenanceFailureCode::RetryExhausted),
+                ),
+                (
+                    5_u16,
+                    VectorMaintenanceJobState::ManualReview,
+                    VectorMaintenanceTaskOutcome::Failed,
+                    Some(VectorMaintenanceFailureCode::PartialPublication),
+                ),
+            ] {
+                let spec = VectorMaintenanceSemanticSpec::try_new(
+                    resource.clone(),
+                    VectorMaintenanceKind::AnnBuild,
+                    VectorMaintenanceOrigin::Periodic,
+                    VectorMaintenanceInputV1::try_new(Some(enrolled_head.clone()), None, None).unwrap(),
+                    execution_identity(),
+                    None,
+                    VectorMaintenancePolicyV1::try_new(120, 1, max_attempts, 1, 300).unwrap(),
+                )
+                .unwrap();
+                let job = store
+                    .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(spec).unwrap())
+                    .await
+                    .unwrap();
+                let source = Arc::new(ToggleHeartbeatSource {
+                    fail_admission: AtomicBool::new(false),
+                });
+                let res = execute_vector_maintenance_job(
+                    store.clone(),
+                    resource.clone(),
+                    *job.job().job_id(),
+                    VectorMaintenanceWorker::try_new(format!("hb-term-{max_attempts}"), Uuid::new_v4(), execution_identity())
+                        .unwrap(),
+                    VectorMaintenanceExecutionContext {
+                        identity: execution_identity(),
+                        source: source.clone(),
+                        executor: Arc::new(TerminalStateBeforeFinishExecutor { source, terminal_state }),
+                    },
+                    VectorMaintenanceControl::new(
+                        CancellationToken::new(),
+                        Instant::now() + StdDuration::from_secs(60),
+                        budgets.clone(),
+                    )
+                    .with_diagnostics(diagnostics.clone())
+                    .with_expected_kind(VectorMaintenanceKind::AnnBuild),
+                )
+                .await;
+                assert!(res.is_err());
+                let snap = diagnostics.snapshot();
+                let rec = snap.maintenance.last().unwrap();
+                assert_eq!(rec.durable_state, Some(terminal_state));
+                assert_eq!(
+                    rec.outcome, expected_outcome,
+                    "durable terminal {terminal_state:?} must classify as {expected_outcome:?}, never RetryScheduled"
+                );
+                assert_eq!(rec.failure_code, expected_code);
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn worker_pre_read_failures_attribute_actual_task_kind_lane_and_text_build_max_attempts_retry() {
+        use crate::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
+        use crate::vector_observability::VectorMaintenanceTaskOutcome;
+
+        struct AdmissionFailSource {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl VectorMaintenanceSource for AdmissionFailSource {
+            async fn check_admission(&self, _: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
+                // Odd calls occur inside execute_vector_maintenance_job pre-read admission after start_ready succeeds.
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 == 1 {
+                    Err(TableCatalogStoreError::Unavailable("pre-read admission unavailable".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            async fn authorize_preparation(
+                &self,
+                _: &VectorMaintenanceExecutionIdentityV1,
+                _: &VectorMaintenanceResourceV1,
+            ) -> TableCatalogStoreResult<()> {
+                Ok(())
+            }
+            async fn next_targets(
+                &self,
+                _: Option<&VectorMaintenanceDiscoveryCursor>,
+                _: NonZeroUsize,
+                _: &VectorMaintenanceDiscoveryBudget,
+            ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+                Ok(VectorMaintenanceTargetPage {
+                    targets: vec![],
+                    failures: vec![],
+                    next_cursor: None,
+                })
+            }
+        }
+
+        struct FailExecutor;
+        #[async_trait::async_trait]
+        impl<B: TableCatalogObjectBackend> VectorMaintenanceExecutor<B> for FailExecutor {
+            async fn recover_native(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Err(TableCatalogStoreError::Unavailable("transient native recovery error".into()).into())
+            }
+            async fn execute(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
+                Err(TableCatalogStoreError::Unavailable("transient execute error".into()).into())
+            }
+            async fn prepare(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenancePreparationAction,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+        }
+
+        run_native_vector_delete_test("vector-worker-preread-and-text-retry", || async {
+            let (store, entry, _fixture) = native_vector_index_fixture().await;
+            let entry = VectorCatalogEntry::from_entry(entry).unwrap();
+            let head = entry.head();
+            let res_id = head.resource_identity().clone();
+            let resource = VectorMaintenanceResourceV1::try_new(&res_id, head.namespace(), head.name()).unwrap();
+            let diagnostics = Arc::new(VectorDiagnostics::default());
+            let config = VectorMaintenanceRuntimeConfig {
+                diagnostics: Some(diagnostics.clone()),
+                max_attempts: std::num::NonZeroU16::new(1).unwrap(),
+                ..enabled_config()
+            };
+
+            // (a) Pre-read admission failure on queued AnnBuild and TextBuild via scheduler ->
+            //     must record task_kind="ann_build" / "text_build" and lane="compute" (NEVER "preparation" / "control")!
+            let mut fail_scheduler = VectorMaintenanceScheduler::new(
+                config.clone(),
+                store.backend.clone(),
+                Arc::new(AdmissionFailSource {
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }),
+                Arc::new(FailExecutor),
+                execution_identity(),
+                None,
+            )
+            .unwrap();
+            let ann_queued = VectorMaintenanceQueuedTarget::new(
+                resource.clone(),
+                VectorMaintenanceQueuedAction::Job {
+                    job_id: Uuid::new_v4(),
+                    kind: VectorMaintenanceKind::AnnBuild,
+                    not_before: None,
+                },
+            );
+            assert!(fail_scheduler.push_test_target(ann_queued).unwrap());
+            let token = CancellationToken::new();
+            assert_eq!(fail_scheduler.start_ready(&token).await.unwrap(), 1);
+            let _ = fail_scheduler.drain().await;
+
+            let ann_rec = diagnostics.snapshot().maintenance.last().cloned().unwrap();
+            assert_eq!(ann_rec.task_kind, VectorMaintenanceTaskType::AnnBuild);
+            assert_eq!(ann_rec.lane, "compute");
+
+            let text_job_queued = VectorMaintenanceQueuedTarget::new(
+                resource.clone(),
+                VectorMaintenanceQueuedAction::Job {
+                    job_id: Uuid::new_v4(),
+                    kind: VectorMaintenanceKind::TextBuild,
+                    not_before: None,
+                },
+            );
+            assert!(fail_scheduler.push_test_target(text_job_queued).unwrap());
+            assert_eq!(fail_scheduler.start_ready(&token).await.unwrap(), 1);
+            let _ = fail_scheduler.drain().await;
+
+            let text_preread_rec = diagnostics.snapshot().maintenance.last().cloned().unwrap();
+            assert_eq!(text_preread_rec.task_kind, VectorMaintenanceTaskType::TextBuild);
+            assert_eq!(text_preread_rec.lane, "compute");
+            assert_eq!(text_preread_rec.outcome, VectorMaintenanceTaskOutcome::RetryScheduled);
+            drop(fail_scheduler);
+
+            // (b) TextBuild at `attempt == max_attempts` (max_attempts = 1, claimed lease attempt = 1) where
+            //     post-claim admission fails BEFORE finish_vector_maintenance_job is ever reached (`durable_state == None`):
+            //     `can_retry_after` must respect `text_retry_generation` rotation and classify `StorageUnavailable`
+            //     as `RetryScheduled`!
+            struct FailAfterClaimSource {
+                calls: std::sync::atomic::AtomicUsize,
+            }
+            #[async_trait::async_trait]
+            impl VectorMaintenanceSource for FailAfterClaimSource {
+                async fn check_admission(&self, _: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
+                    if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 {
+                        Err(TableCatalogStoreError::Unavailable("post-claim admission unavailable".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+                async fn authorize_preparation(
+                    &self,
+                    _: &VectorMaintenanceExecutionIdentityV1,
+                    _: &VectorMaintenanceResourceV1,
+                ) -> TableCatalogStoreResult<()> {
+                    Ok(())
+                }
+                async fn next_targets(
+                    &self,
+                    _: Option<&VectorMaintenanceDiscoveryCursor>,
+                    _: NonZeroUsize,
+                    _: &VectorMaintenanceDiscoveryBudget,
+                ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+                    Ok(VectorMaintenanceTargetPage {
+                        targets: vec![],
+                        failures: vec![],
+                        next_cursor: None,
+                    })
+                }
+            }
+
+            let head_v1 = VectorMaintenanceHeadV1::from_entry(&entry).unwrap();
+            let text_spec = VectorMaintenanceSemanticSpec::try_new(
+                resource.clone(),
+                VectorMaintenanceKind::TextBuild,
+                VectorMaintenanceOrigin::MetadataUpdate,
+                VectorMaintenanceInputV1::try_new(Some(head_v1), None, None).unwrap(),
+                execution_identity(),
+                None,
+                config.job_policy().unwrap(),
+            )
+            .unwrap();
+            let text_job = store
+                .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(text_spec).unwrap())
+                .await
+                .unwrap();
+            let budgets = VectorMaintenanceBudgets::new(&config, None).unwrap();
+            assert!(text_job.job().can_retry_after(1));
+            let batch = store.begin_vector_text_batch(&res_id).await.unwrap();
+            let mut text_ctrl =
+                VectorMaintenanceControl::new(CancellationToken::new(), Instant::now() + StdDuration::from_secs(60), budgets)
+                    .with_diagnostics(diagnostics.clone());
+            text_ctrl.text_batch_fence = Some(TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]));
+            let res = execute_vector_maintenance_job(
+                store.clone(),
+                resource,
+                *text_job.job().job_id(),
+                VectorMaintenanceWorker::try_new("text-max-attempt".into(), Uuid::new_v4(), execution_identity()).unwrap(),
+                VectorMaintenanceExecutionContext {
+                    identity: execution_identity(),
+                    source: Arc::new(FailAfterClaimSource {
+                        calls: std::sync::atomic::AtomicUsize::new(0),
+                    }),
+                    executor: Arc::new(FailExecutor),
+                },
+                text_ctrl,
+            )
+            .await;
+            drop(batch);
+            assert!(res.is_err());
+            let text_rec = diagnostics.snapshot().maintenance.last().cloned().unwrap();
+            assert_eq!(text_rec.durable_state, None);
+            assert_eq!(text_rec.task_kind, VectorMaintenanceTaskType::TextBuild);
+            assert_eq!(text_rec.lane, "compute");
+            assert_eq!(text_rec.attempt, Some(1));
+            assert_eq!(
+                text_rec.outcome,
+                VectorMaintenanceTaskOutcome::RetryScheduled,
+                "TextBuild at attempt == max_attempts must record RetryScheduled due to text_retry_generation rotation"
+            );
+        });
     }
 }

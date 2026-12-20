@@ -347,10 +347,54 @@ pub enum VectorMaintenanceLane {
 }
 
 #[derive(Debug, Default)]
+struct VectorMaintenanceBudgetAccountingState {
+    reserved_memory_bytes: u64,
+    peak_memory_bytes: u64,
+    in_flight_io: u64,
+}
+
+#[derive(Debug, Default)]
 struct VectorMaintenanceBudgetAccounting {
-    reserved_memory_bytes: AtomicU64,
-    peak_memory_bytes: AtomicU64,
-    in_flight_io: AtomicU64,
+    state: parking_lot::Mutex<VectorMaintenanceBudgetAccountingState>,
+}
+
+impl VectorMaintenanceBudgetAccounting {
+    fn reserved_memory_bytes(&self) -> u64 {
+        self.state.lock().reserved_memory_bytes
+    }
+
+    fn peak_memory_bytes(&self) -> u64 {
+        self.state.lock().peak_memory_bytes
+    }
+
+    fn in_flight_io(&self) -> u64 {
+        self.state.lock().in_flight_io
+    }
+
+    fn on_memory_reserved(&self, granted_bytes: u64) {
+        let mut state = self.state.lock();
+        state.reserved_memory_bytes = state.reserved_memory_bytes.saturating_add(granted_bytes);
+        state.peak_memory_bytes = state.peak_memory_bytes.max(state.reserved_memory_bytes);
+        publish_vector_maintenance_memory_gauges(state.reserved_memory_bytes, state.peak_memory_bytes);
+    }
+
+    fn on_memory_released(&self, granted_bytes: u64) {
+        let mut state = self.state.lock();
+        state.reserved_memory_bytes = state.reserved_memory_bytes.saturating_sub(granted_bytes);
+        publish_vector_maintenance_memory_gauges(state.reserved_memory_bytes, state.peak_memory_bytes);
+    }
+
+    fn on_io_acquired(&self) {
+        let mut state = self.state.lock();
+        state.in_flight_io = state.in_flight_io.saturating_add(1);
+        publish_vector_maintenance_io_in_flight(state.in_flight_io);
+    }
+
+    fn on_io_released(&self) {
+        let mut state = self.state.lock();
+        state.in_flight_io = state.in_flight_io.saturating_sub(1);
+        publish_vector_maintenance_io_in_flight(state.in_flight_io);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -452,13 +496,7 @@ impl Drop for VectorMaintenanceMemoryReservation {
         if let Some(task) = &self.task {
             task.on_memory_released(self.granted_bytes);
         }
-        let current = self
-            .accounting
-            .reserved_memory_bytes
-            .fetch_sub(self.granted_bytes, Ordering::AcqRel)
-            .saturating_sub(self.granted_bytes);
-        let peak = self.accounting.peak_memory_bytes.load(Ordering::Acquire);
-        publish_vector_maintenance_memory_gauges(current, peak);
+        self.accounting.on_memory_released(self.granted_bytes);
     }
 }
 
@@ -470,8 +508,7 @@ pub struct VectorMaintenanceIoPermit {
 
 impl Drop for VectorMaintenanceIoPermit {
     fn drop(&mut self) {
-        let current = self.accounting.in_flight_io.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-        publish_vector_maintenance_io_in_flight(current);
+        self.accounting.on_io_released();
     }
 }
 
@@ -507,15 +544,15 @@ impl VectorMaintenanceBudgets {
     }
 
     pub fn reserved_memory_bytes(&self) -> u64 {
-        self.accounting.reserved_memory_bytes.load(Ordering::Acquire)
+        self.accounting.reserved_memory_bytes()
     }
 
     pub fn peak_memory_bytes(&self) -> u64 {
-        self.accounting.peak_memory_bytes.load(Ordering::Acquire)
+        self.accounting.peak_memory_bytes()
     }
 
     pub fn in_flight_io(&self) -> u64 {
-        self.accounting.in_flight_io.load(Ordering::Acquire)
+        self.accounting.in_flight_io()
     }
 
     fn try_reserve_memory_for_task(
@@ -540,13 +577,7 @@ impl VectorMaintenanceBudgets {
             VectorMaintenanceBudgetError::Unavailable
         })?;
         let granted_bytes = u64::from(units).saturating_mul(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES);
-        let current = self
-            .accounting
-            .reserved_memory_bytes
-            .fetch_add(granted_bytes, Ordering::AcqRel)
-            .saturating_add(granted_bytes);
-        let prev_peak = self.accounting.peak_memory_bytes.fetch_max(current, Ordering::AcqRel);
-        publish_vector_maintenance_memory_gauges(current, prev_peak.max(current));
+        self.accounting.on_memory_reserved(granted_bytes);
         if let Some(task) = &task {
             task.on_memory_reserved(granted_bytes);
         }
@@ -600,8 +631,7 @@ impl VectorMaintenanceBudgets {
             .clone()
             .try_acquire_owned()
             .map_err(|_| VectorMaintenanceBudgetError::Unavailable)?;
-        let current = self.accounting.in_flight_io.fetch_add(1, Ordering::AcqRel) + 1;
-        publish_vector_maintenance_io_in_flight(current);
+        self.accounting.on_io_acquired();
         Ok(VectorMaintenanceIoPermit {
             _permit: permit,
             accounting: self.accounting.clone(),
@@ -673,6 +703,7 @@ pub struct VectorMaintenanceControl {
     dispatch: Option<Arc<VectorMaintenanceDispatchGuard>>,
     pub(super) text_batch_fence: Option<TableCatalogObjectMutationFence>,
     pub(super) text_progress: Option<Arc<std::sync::OnceLock<(Uuid, u64)>>>,
+    expected_kind: Option<VectorMaintenanceKind>,
     telemetry: Arc<VectorMaintenanceTaskTelemetry>,
     diagnostics: Arc<VectorDiagnostics>,
     queue_wait_ns: u64,
@@ -687,10 +718,20 @@ impl VectorMaintenanceControl {
             dispatch: None,
             text_batch_fence: None,
             text_progress: None,
+            expected_kind: None,
             telemetry: Arc::default(),
             diagnostics: crate::vector_observability::global_vector_diagnostics(),
             queue_wait_ns: 0,
         }
+    }
+
+    pub fn with_expected_kind(mut self, kind: VectorMaintenanceKind) -> Self {
+        self.expected_kind = Some(kind);
+        self
+    }
+
+    pub fn expected_kind(&self) -> Option<VectorMaintenanceKind> {
+        self.expected_kind
     }
 
     pub fn with_diagnostics(mut self, diagnostics: Arc<VectorDiagnostics>) -> Self {
@@ -837,12 +878,11 @@ impl VectorMaintenanceControl {
                 permit = self.budgets.io.clone().acquire_owned() => permit.map_err(|_| VectorMaintenanceBudgetError::Unavailable)?,
             };
             record_vector_maintenance_io_wait(wait_started.elapsed().as_secs_f64());
-            let current = self.budgets.accounting.in_flight_io.fetch_add(1, Ordering::AcqRel) + 1;
+            self.budgets.accounting.on_io_acquired();
             let permit = VectorMaintenanceIoPermit {
                 _permit: permit,
                 accounting: self.budgets.accounting.clone(),
             };
-            publish_vector_maintenance_io_in_flight(current);
             self.check_admission()?;
             Ok(permit)
         })
@@ -1102,5 +1142,167 @@ mod vector_tests {
         assert!(budgets.try_acquire_io().is_err());
         drop(io);
         assert!(budgets.try_acquire_io().is_ok());
+    }
+
+    #[test]
+    fn concurrent_memory_and_io_budget_gauges_settle_at_zero_and_monotonic_peak() {
+        use crate::vector_observability::{
+            METRIC_VECTOR_MAINTENANCE_IO_IN_FLIGHT, METRIC_VECTOR_MAINTENANCE_MEMORY_PEAK_BYTES,
+            METRIC_VECTOR_MAINTENANCE_MEMORY_RESERVED_BYTES,
+        };
+        use metrics::{Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+        use std::sync::Barrier;
+
+        #[derive(Default)]
+        struct SharedGaugeCell {
+            bits: AtomicU64,
+            monotonic_regressions: AtomicU64,
+            enforce_monotonic: bool,
+        }
+
+        impl GaugeFn for SharedGaugeCell {
+            fn increment(&self, value: f64) {
+                let _ = self
+                    .bits
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some((f64::from_bits(cur) + value).to_bits()));
+            }
+
+            fn decrement(&self, value: f64) {
+                let _ = self
+                    .bits
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some((f64::from_bits(cur) - value).to_bits()));
+            }
+
+            fn set(&self, value: f64) {
+                let prev = f64::from_bits(self.bits.swap(value.to_bits(), Ordering::AcqRel));
+                if self.enforce_monotonic && value < prev {
+                    self.monotonic_regressions.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        struct BudgetGaugeRecorder {
+            reserved: Arc<SharedGaugeCell>,
+            peak: Arc<SharedGaugeCell>,
+            io_in_flight: Arc<SharedGaugeCell>,
+            other: Arc<SharedGaugeCell>,
+        }
+
+        impl BudgetGaugeRecorder {
+            fn new() -> Self {
+                Self {
+                    reserved: Arc::default(),
+                    peak: Arc::new(SharedGaugeCell {
+                        bits: AtomicU64::new(0.0_f64.to_bits()),
+                        monotonic_regressions: AtomicU64::new(0),
+                        enforce_monotonic: true,
+                    }),
+                    io_in_flight: Arc::default(),
+                    other: Arc::default(),
+                }
+            }
+
+            fn reserved_bytes(&self) -> f64 {
+                f64::from_bits(self.reserved.bits.load(Ordering::Acquire))
+            }
+
+            fn peak_bytes(&self) -> f64 {
+                f64::from_bits(self.peak.bits.load(Ordering::Acquire))
+            }
+
+            fn io_in_flight(&self) -> f64 {
+                f64::from_bits(self.io_in_flight.bits.load(Ordering::Acquire))
+            }
+
+            fn peak_regressions(&self) -> u64 {
+                self.peak.monotonic_regressions.load(Ordering::Acquire)
+            }
+        }
+
+        impl Recorder for BudgetGaugeRecorder {
+            fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+            fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
+                Counter::noop()
+            }
+
+            fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+                let cell = match key.name() {
+                    METRIC_VECTOR_MAINTENANCE_MEMORY_RESERVED_BYTES => self.reserved.clone(),
+                    METRIC_VECTOR_MAINTENANCE_MEMORY_PEAK_BYTES => self.peak.clone(),
+                    METRIC_VECTOR_MAINTENANCE_IO_IN_FLIGHT => self.io_in_flight.clone(),
+                    _ => self.other.clone(),
+                };
+                Gauge::from_arc(cell)
+            }
+
+            fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+                Histogram::noop()
+            }
+        }
+
+        let config = VectorMaintenanceRuntimeConfig {
+            memory_bytes: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+            io_concurrency: NonZeroUsize::new(16).unwrap(),
+            ..Default::default()
+        };
+        let budgets = VectorMaintenanceBudgets::new(&config, None).unwrap();
+        let recorder = Arc::new(BudgetGaugeRecorder::new());
+        let threads = 8usize;
+        let rounds = 400usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        std::thread::scope(|scope| {
+            for tid in 0..threads {
+                let budgets = budgets.clone();
+                let recorder = recorder.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    metrics::with_local_recorder(recorder.as_ref(), || {
+                        for round in 0..rounds {
+                            barrier.wait();
+                            let units = ((tid + round) % 4 + 1) as u64;
+                            let bytes = units * VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES;
+                            let mem_a = budgets.try_reserve_memory(bytes).unwrap();
+                            let io_a = budgets.try_acquire_io().unwrap();
+                            let mem_b = budgets.try_reserve_memory(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES).unwrap();
+                            drop(mem_a);
+                            let io_b = budgets.try_acquire_io().unwrap();
+                            drop(io_a);
+                            drop(mem_b);
+                            drop(io_b);
+
+                            let synced = barrier.wait();
+                            if synced.is_leader() {
+                                assert_eq!(budgets.reserved_memory_bytes(), 0);
+                                assert_eq!(budgets.in_flight_io(), 0);
+                                assert_eq!(
+                                    recorder.reserved_bytes(),
+                                    0.0,
+                                    "exported memory_reserved_bytes gauge stuck non-zero while idle at round {round}"
+                                );
+                                assert_eq!(
+                                    recorder.io_in_flight(),
+                                    0.0,
+                                    "exported io_in_flight gauge stuck non-zero while idle at round {round}"
+                                );
+                                assert_eq!(
+                                    recorder.peak_regressions(),
+                                    0,
+                                    "exported memory_peak_bytes gauge regressed backwards under concurrent reserve/drop"
+                                );
+                                assert_eq!(recorder.peak_bytes(), budgets.peak_memory_bytes() as f64);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+
+        assert!(budgets.peak_memory_bytes() >= 2 * VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES);
+        assert_eq!(recorder.peak_bytes(), budgets.peak_memory_bytes() as f64);
+        assert_eq!(recorder.peak_regressions(), 0);
     }
 }
