@@ -49,6 +49,7 @@ const ORPHAN_PROBE_CONCURRENCY: usize = 32;
 const MAX_V1_LEDGER_BATCH: usize = 64;
 const EVENT_QUOTA_LEDGER_SETTLEMENT: &str = "quota_ledger_settlement";
 const EVENT_QUOTA_ADMISSION: &str = "quota_admission";
+const EVENT_QUOTA_REPLICA_REPAIR: &str = "quota_replica_repair";
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_QUOTA: &str = "quota";
 
@@ -2684,6 +2685,114 @@ fn select_returned_grants(shard: &QuotaShardLedger, needed: u64) -> Result<(Vec<
     Ok((returned, credit))
 }
 
+impl ECStore {
+    /// Repair readable quota replicas missed while a peer was away. Cached
+    /// configuration selects objects only. Read repair revalidates the current
+    /// version under its normal locks and never bootstraps or settles a ledger.
+    pub async fn repair_quota_replicas_on_startup(
+        self: &Arc<Self>,
+        cancel: &tokio_util::sync::CancellationToken,
+        admission: Option<&Arc<rustfs_concurrency::adaptive::NodeAdmission>>,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Ok(metadata) = self.cached_bucket_metadata().await else { return };
+        let mut buckets = metadata
+            .into_iter()
+            .filter_map(|meta| {
+                let quota = meta.quota_config.as_ref()?;
+                if !quota.uses_durable_reservations() || meta.bucket_incarnation_id.is_nil() {
+                    return None;
+                }
+                let limit = quota.get_quota_limit()?;
+                let sharded = quota.uses_sharded_reservations();
+                Some((meta, sharded, limit))
+            })
+            .peekable();
+        if cancel.is_cancelled() || buckets.peek().is_none() {
+            return;
+        }
+
+        // Take the startup election lock before any per-object repair lock.
+        // Concurrent restarts share one pass instead of queuing another scan.
+        let name = format!("{CONFIG_PREFIX}/quota-ledger/.startup-repair");
+        let Ok(lock) = self.new_ns_lock(RUSTFS_META_BUCKET, &name).await else { return };
+        let Ok(owner) = lock.get_write_lock_quiet(Duration::from_millis(50)).await else { return };
+        let active = || !cancel.is_cancelled() && !owner.is_lock_lost();
+        let opts = rustfs_heal_contracts::heal_channel::HealOpts {
+            read_repair: true,
+            ..Default::default()
+        };
+        let mut failures = 0usize;
+        let mut repair = async |object: &str| {
+            if active()
+                && !matches!(
+                    self.heal_object_with_proof(RUSTFS_META_BUCKET, object, "", &opts).await,
+                    Ok(result) if result.error.is_none()
+                )
+            {
+                failures += 1;
+            }
+        };
+        for (meta, sharded, limit) in buckets {
+            if !active() {
+                break;
+            }
+            let _permit = match admission {
+                None => None,
+                Some(admission) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    permit = admission.acquire() => Some(permit),
+                },
+            };
+            let id = meta.bucket_incarnation_id;
+            let revision = meta.quota_config_updated_at;
+            let base = ledger_object(&meta.name);
+            if !sharded {
+                if let Ok(ledger) = load_ledger_locked(Arc::clone(self), &base).await
+                    && ledger.matches(id, revision)
+                {
+                    repair(&base).await;
+                }
+                continue;
+            }
+            let path = allocator_object(&base, id, revision);
+            let Ok(allocator) = load_allocator_locked(Arc::clone(self), &path).await else { continue };
+            if !allocator.matches(id, revision, limit) {
+                continue;
+            }
+            repair(&path).await;
+            for index in 0..SHARDED_LEDGER_COUNT {
+                if !active() {
+                    break;
+                }
+                if !allocator.grants.values().any(|grant| grant.shard_index == index) {
+                    continue;
+                }
+                let path = shard_object(&base, index, id, revision);
+                if let Ok((_, false)) =
+                    load_current_shard_locked(Arc::clone(self), &path, id, revision, index, MissingShard::Snapshot, &allocator)
+                        .await
+                {
+                    repair(&path).await;
+                }
+            }
+        }
+        if failures > 0 {
+            warn!(
+                event = EVENT_QUOTA_REPLICA_REPAIR,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_QUOTA,
+                state = "incomplete",
+                failures,
+                "Quota replica repair incomplete"
+            );
+        }
+    }
+}
+
 /// Best-effort read-only snapshot of durable accounted quota usage from the
 /// bucket's reservation ledger (v1 single ledger or v2 sharded ledgers).
 pub(crate) fn read_durable_accounted_usage<'a>(
@@ -5274,6 +5383,101 @@ mod tests {
             metadata_guard: std::sync::Weak::new(),
             refunded: tokio::sync::watch::channel(()).0,
         });
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn startup_repairs_readable_stale_quota_replicas_v1() {
+        assert_quota_replica_repair(false).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn startup_repairs_readable_stale_quota_replicas_v2() {
+        assert_quota_replica_repair(true).await;
+    }
+
+    async fn assert_quota_replica_repair(sharded: bool) {
+        use crate::disk::STORAGE_FORMAT_FILE;
+        use tokio_util::sync::CancellationToken;
+
+        let (dirs, job) = if sharded {
+            sharded_reconciliation_fixture(128).await
+        } else {
+            reconciliation_fixture(128).await
+        };
+        if !sharded {
+            job.run().await.expect("bootstrap v1");
+        }
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "seed", 11, &opts).await.expect("first growth");
+        // V1 can publish before its tracked settlement writes the final ledger.
+        assert!(job.store.ctx.wait_for_detached_mutations(Duration::from_secs(10)).await);
+        drain_reconciliation_scheduler(&job).await;
+        if !sharded {
+            let settled = read_test_ledger_synchronized(&job).await;
+            assert_eq!(settled.accounted_usage, 11);
+            assert!(settled.reservations.is_empty());
+        }
+        let base = ledger_object(&job.bucket);
+        let records = if sharded {
+            vec![
+                allocator_object(&base, job.bucket_incarnation, job.quota_revision),
+                shard_object(&base, shard_index("seed"), job.bucket_incarnation, job.quota_revision),
+            ]
+        } else {
+            vec![base]
+        };
+        let disk = job.store.pools[0].disk_set[0].disks.read().await[0].clone().expect("disk");
+        let version = async |object: &str| {
+            disk.read_version("", RUSTFS_META_BUCKET, object, "", &Default::default())
+                .await
+                .expect("readable replica")
+                .mod_time
+                .expect("record version")
+        };
+        let mut stale = Vec::new();
+        for object in &records {
+            let path = dirs[0].path().join(RUSTFS_META_BUCKET).join(object).join(STORAGE_FORMAT_FILE);
+            let bytes = tokio::fs::read(&path).await.expect("initial metadata");
+            stale.push((path, bytes, version(object).await));
+        }
+        put_test_object(&job, "seed", 128, &opts).await.expect("fill quota");
+        assert!(job.store.ctx.wait_for_detached_mutations(Duration::from_secs(10)).await);
+        drain_reconciliation_scheduler(&job).await;
+        if !sharded {
+            let settled = read_test_ledger_synchronized(&job).await;
+            assert_eq!(settled.accounted_usage, 128);
+            assert!(settled.reservations.is_empty());
+        }
+        let mut current = Vec::new();
+        for (object, (path, bytes, old)) in records.iter().zip(&stale) {
+            let latest = version(object).await;
+            assert!(latest > *old, "record did not advance: {object}");
+            current.push(latest);
+            tokio::fs::write(path, bytes).await.expect("restore stale replica");
+        }
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        job.store.repair_quota_replicas_on_startup(&cancelled, None).await;
+        for (object, (_, _, old)) in records.iter().zip(&stale) {
+            assert_eq!(version(object).await, *old, "cancelled repair touched a replica");
+        }
+        job.store
+            .repair_quota_replicas_on_startup(&CancellationToken::new(), None)
+            .await;
+        for (object, expected) in records.iter().zip(current) {
+            assert_eq!(version(object).await, expected, "stale replica after rejoin: {object}");
+        }
+        assert!(matches!(
+            put_test_object(&job, "extra", 1, &opts).await,
+            Err(StorageError::QuotaExceeded {
+                current: 128,
+                limit: 128
+            })
+        ));
+        drain_reconciliation_scheduler(&job).await;
     }
 
     #[tokio::test]

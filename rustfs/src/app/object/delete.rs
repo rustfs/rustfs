@@ -537,7 +537,7 @@ fn is_delete_objects_not_found(error: &EcstoreError) -> bool {
 /// a 1000-key batch from serializing while capping the disk fanout pressure.
 const DELETE_OBJECTS_PRE_STAT_CONCURRENCY: usize = 16;
 
-/// Plain deletes get authoritative metadata for accounting, retention and tier
+/// Plain and explicit-version deletes get authoritative metadata for accounting, retention and tier
 /// cleanup under the storage write lock. An advisory read would take a second
 /// namespace lock per request entry, including duplicates of a busy key.
 fn can_skip_delete_objects_pre_stat(
@@ -546,9 +546,15 @@ fn can_skip_delete_objects_pre_stat(
     accounting_creates_delete_marker: bool,
     has_entry_condition: bool,
 ) -> bool {
-    !bucket_lock_enabled
-        && ((delete_creates_delete_marker(opts) && accounting_creates_delete_marker)
-            || (!opts.versioned && opts.version_id.is_none() && opts.http_preconditions.is_none() && !has_entry_condition))
+    if bucket_lock_enabled || opts.http_preconditions.is_some() || has_entry_condition {
+        return false;
+    }
+    if opts.version_id.is_some() {
+        // The set reads the requested version under the write lock, including
+        // its retention and tier metadata. Avoid a second distributed lookup.
+        return opts.versioned && !opts.version_suspended && !opts.synthetic_version_id && !accounting_creates_delete_marker;
+    }
+    !opts.versioned || (delete_creates_delete_marker(opts) && accounting_creates_delete_marker)
 }
 
 fn complete_delete_noop(
@@ -1101,9 +1107,10 @@ impl DefaultObjectUsecase {
             apply_bucket_generation_guard(&envelope, &bucket, &mut storage_delete_opts)?;
             let incarnation_id = storage_delete_opts.expected_bucket_incarnation_id;
             let storage_started = std::time::Instant::now();
-            let (dobjs, errs, accounting) = store
-                .delete_objects_with_tier_delete_journal_and_accounting(&bucket, object_to_delete.clone(), storage_delete_opts)
-                .await;
+            let (dobjs, errs, accounting) = tracing::Instrument::instrument(
+                store.delete_objects_with_tier_delete_journal_and_accounting(&bucket, object_to_delete.clone(), storage_delete_opts),
+                tracing::trace_span!(target: crate::app::storage_api::diagnostic::DELETE_TIMING_TARGET, "delete_request", request_id = %request_context.request_id),
+            ).await;
             let storage_elapsed_ms = storage_started.elapsed().as_millis();
             let storage_error_counts = delete_objects_storage_error_counts(&object_to_delete, &errs);
             let failed_object_count = storage_error_counts.values().sum::<usize>();

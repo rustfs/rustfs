@@ -70,7 +70,7 @@ use tokio::time::{Duration, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument as _, debug, error, info, warn};
 use uuid::Uuid;
 
 #[cfg(feature = "e2e-test-hooks")]
@@ -2559,6 +2559,11 @@ impl Node for NodeService {
 
     async fn load_policy(&self, request: Request<LoadPolicyRequest>) -> Result<Response<LoadPolicyResponse>, Status> {
         verify_node_mutation_body(&request, "load policy")?;
+        let span = tracing::debug_span!(target: "rustfs_diag_iam_policy", "load_policy_rpc",
+            request_id = request.metadata().get(rustfs_utils::http::headers::REQUEST_ID_HEADER)
+                .and_then(|id| id.to_str().ok()).unwrap_or_default(),
+            policy = %request.get_ref().policy_name);
+        debug!(target: "rustfs_diag_iam_policy", parent: &span, "LoadPolicy handler entered");
         let request = request.into_inner();
         let policy = request.policy_name;
         if policy.is_empty() {
@@ -2576,7 +2581,8 @@ impl Node for NodeService {
             }));
         };
 
-        let resp = iam_sys.load_policy(&policy).await;
+        let resp = iam_sys.load_policy(&policy).instrument(span.clone()).await;
+        debug!(target: "rustfs_diag_iam_policy", parent: &span, ok = resp.is_ok(), "LoadPolicy handler finished");
         if let Err(err) = resp {
             return Ok(Response::new(LoadPolicyResponse {
                 error_code: None,

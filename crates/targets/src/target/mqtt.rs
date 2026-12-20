@@ -24,8 +24,7 @@ use crate::{
     store::{Key, Store},
     target::{
         ChannelTargetType, EntityTarget, QueuedPayload, QueuedPayloadMeta, TargetDeliveryCounters, TargetDeliverySnapshot,
-        TargetType, build_queued_payload_with_records, mark_target_disconnected_on_connectivity_error, open_target_queue_store,
-        persist_queued_payload_to_store, redacted_secret,
+        TargetType, build_queued_payload_with_records, open_target_queue_store, persist_queued_payload_to_store, redacted_secret,
     },
 };
 use arc_swap::ArcSwap;
@@ -539,6 +538,7 @@ where
     args: MQTTArgs,
     client: Arc<Mutex<Option<AsyncClient>>>,
     store: Option<Box<dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync>>,
+    // The event loop owns session state. A publish from an old session can fail after the next CONNACK.
     connected: Arc<AtomicBool>,
     bg_task_manager: Arc<BgTaskManager>,
     /// TLS fingerprint tracking for inline fallback path.
@@ -810,7 +810,6 @@ where
                     error = %err,
                     "mqtt delivery state"
                 );
-                mark_target_disconnected_on_connectivity_error(&self.connected, &err);
                 return Err(err);
             }
             Err(_) => {
@@ -855,7 +854,6 @@ where
                     error = %e,
                     "mqtt delivery state"
                 );
-                mark_target_disconnected_on_connectivity_error(&self.connected, &err);
                 Err(err)
             }
             Err(_) => {
@@ -868,7 +866,6 @@ where
                     state = "publish_confirm_timeout",
                     "mqtt delivery state"
                 );
-                mark_target_disconnected_on_connectivity_error(&self.connected, &err);
                 Err(err)
             }
         }
@@ -1829,6 +1826,31 @@ mod tests {
             target.connected.load(Ordering::SeqCst),
             "local admission pressure is not evidence that the MQTT session disconnected"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unacknowledged_publish_keeps_a_live_session_connected() {
+        let target = MQTTTarget::<String>::new("mqtt:test".to_string(), base_mqtt_args()).expect("target should build");
+        let (client, _event_loop) = AsyncClient::builder(MqttOptions::new("mqtt-timeout-test", ("localhost", 1883)))
+            .capacity(1)
+            .build();
+        *target.client.lock().await = Some(client);
+        target.connected.store(true, Ordering::SeqCst);
+        let meta = QueuedPayloadMeta::new(
+            rustfs_s3_types::EventName::ObjectCreatedPut,
+            "bucket".to_string(),
+            "object".to_string(),
+            "application/json",
+            2,
+        );
+
+        let error = target
+            .send_body(b"{}".to_vec(), &meta)
+            .await
+            .expect_err("a publish without a PUBACK should hit the confirmation deadline");
+
+        assert!(matches!(error, TargetError::Timeout(message) if message.contains("publish acknowledgement")));
+        assert!(target.connected.load(Ordering::SeqCst));
     }
 
     #[test]

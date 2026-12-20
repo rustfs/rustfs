@@ -1037,6 +1037,10 @@ impl BucketMetadata {
                 let policy: BucketPolicy =
                     serde_json::from_slice(&policy_json).map_err(|_| invalid("Invalid bucket policy JSON"))?;
                 policy.is_valid().map_err(|error| invalid(&error.to_string()))?;
+                let mut document = serde_json::from_slice(&policy_json)?;
+                if BucketPolicy::normalize_cors_actions(&mut document) {
+                    return Ok(serde_json::to_vec(&document)?);
+                }
                 return Ok(policy_json);
             }
             ManagedBucketConfigMutation::DeletePolicy => return Ok(Vec::new()),
