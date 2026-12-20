@@ -4261,9 +4261,7 @@ impl BucketMetadataSys {
     pub async fn get_authoritative_tagging_config(&self, bucket: &str) -> Result<Option<Tagging>> {
         let bm = match self.get_metadata_authority(bucket).await? {
             BucketMetadataAuthority::Authoritative(bm) => bm,
-            BucketMetadataAuthority::Fabricated => {
-                return Err(Error::other(format!("bucket tagging metadata is not authoritative: {bucket}")));
-            }
+            BucketMetadataAuthority::Fabricated => return Err(Error::other("bucket tagging metadata is not authoritative")),
             BucketMetadataAuthority::MissingBucket => return Err(Error::ConfigNotFound),
         };
 
