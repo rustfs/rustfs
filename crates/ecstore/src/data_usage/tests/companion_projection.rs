@@ -85,7 +85,14 @@ async fn strict_snapshot_observations_require_visible_current_all_source_travers
     save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
     let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
     assert_eq!(view.usage.buckets_usage[name].size, 100);
-    assert!(view.observed_buckets.is_empty(), "the carried certificate wins");
+    assert_eq!(view.usage.buckets_usage[name].usage_value_state, Some(BucketUsageValueState::Carried));
+    assert_eq!(
+        (view.observed_buckets[name].objects, view.observed_buckets[name].size),
+        (25, 250),
+        "the newer observation is exposed beside the carried certificate"
+    );
+    assert_eq!(view.observed_buckets[name].sources, 1);
+    assert_eq!(view.usage.objects_total_size, 100);
 
     root.buckets_usage.clear();
     root.bucket_sizes.clear();
@@ -144,6 +151,170 @@ async fn strict_snapshot_observations_require_visible_current_all_source_travers
     let recreated = load_admin_usage_snapshot(store, &allowed).await.unwrap();
     assert!(recreated.observed_buckets.is_empty());
     assert_eq!(recreated.unmeasured_buckets, allowed);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_snapshot_exposes_newer_companion_observation_beside_carried_certificate() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let name = "hot-carried-companion";
+    let allowed = [String::from(name)];
+    store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+    let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+    let root = companion_snapshot(name, id);
+    let baseline = root.snapshot_identity();
+    let save = |path: &'static str, value: &DataUsageInfo| save_config(store.clone(), path, serde_json::to_vec(value).unwrap());
+    let mut primary = root.clone();
+    primary.usage_snapshot_bucket_observations.clear();
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &primary).await.unwrap();
+
+    let mut observed = root;
+    observed.usage_snapshot_observational = true;
+    observed.usage_snapshot_pending_buckets.clear();
+    observed.usage_snapshot_pending_bucket_count = 0;
+    observed.scanner_cycle = Some(10);
+    observed.last_update = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(60));
+    observed.usage_snapshot_authoritative_baseline = Some(baseline);
+    let identity = observed.snapshot_identity();
+    observed
+        .usage_snapshot_bucket_observations
+        .get_mut(name)
+        .unwrap()
+        .snapshot_identity = identity;
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &observed).await.unwrap();
+
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+    assert_eq!(view.usage.buckets_usage[name].usage_value_state, Some(BucketUsageValueState::Carried));
+    assert_eq!(view.usage.buckets_usage[name].usage_certification.map(|c| c.cycle), Some(3));
+    assert_eq!((view.observed_buckets[name].objects, view.observed_buckets[name].size), (25, 250));
+    assert_eq!(view.observed_buckets[name].completed_at, SystemTime::UNIX_EPOCH + Duration::from_secs(40));
+    assert_eq!(view.observed_buckets[name].sources, 1);
+    assert!(view.unmeasured_buckets.is_empty());
+    assert_eq!(view.usage.objects_total_size, 100);
+
+    let mut stale = observed;
+    stale.usage_snapshot_bucket_observations.get_mut(name).unwrap().sources[0].scanner_cycle = 3;
+    stale.buckets_usage.clear();
+    stale.bucket_sizes.clear();
+    stale.buckets_count = 0;
+    stale.calculate_totals();
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &stale).await.unwrap();
+    let view = load_admin_usage_snapshot(store, &allowed).await.unwrap();
+    assert!(view.observed_buckets.is_empty(), "an observation at the certificate cycle is not newer");
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_snapshot_multisource_observation_requires_source_newer_than_certificate() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let name = "multisource-hot";
+    let allowed = [String::from(name)];
+    store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+    let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+    let mut root = companion_snapshot(name, id);
+    let second_state = DataUsageSnapshotSetState {
+        pool_index: 0,
+        set_index: 1,
+        ..root.usage_snapshot_set_states[0].clone()
+    };
+    root.usage_snapshot_set_states.push(second_state);
+    let observation = root.usage_snapshot_bucket_observations.get_mut(name).unwrap();
+    observation.sources[0].scanner_cycle = 2;
+    observation.sources[0].completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(25);
+    let mut second_source = observation.sources[0].clone();
+    second_source.set_index = 1;
+    second_source.scanner_cycle = 4;
+    second_source.completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(40);
+    observation.sources.push(second_source);
+    observation.completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(25);
+    let save = |path: &'static str, value: &DataUsageInfo| save_config(store.clone(), path, serde_json::to_vec(value).unwrap());
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
+
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+    let observed = &view.observed_buckets[name];
+    assert_eq!((observed.objects, observed.size), (25, 250));
+    assert_eq!(observed.completed_at, SystemTime::UNIX_EPOCH + Duration::from_secs(25));
+    assert_eq!(observed.sources, 2);
+    assert_eq!(observed.newest_source, (2, 4));
+    let progress = observed.scan_progress().expect("multisource completed progress");
+    assert_eq!((progress.sources_observed, progress.sources_total), (2, 2));
+    assert_eq!(progress.updated_at, 25_000);
+
+    root.usage_snapshot_bucket_observations.get_mut(name).unwrap().sources[1].scanner_cycle = 3;
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
+    let view = load_admin_usage_snapshot(store, &allowed).await.unwrap();
+    assert!(
+        view.observed_buckets.is_empty(),
+        "sources at or below the certificate cycle are not newer"
+    );
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_snapshot_prefers_newer_source_generation_over_frozen_completion_time() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let name = "frozen-completion-hot";
+    let allowed = [String::from(name)];
+    store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+    let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+    let mut raw = companion_snapshot(name, id);
+    raw.scanner_cycle = Some(14);
+    raw.usage_snapshot_set_states[0].scanner_cycle = Some(14);
+    let raw_identity = raw.snapshot_identity();
+    let baseline = raw_identity;
+    let observation = raw.usage_snapshot_bucket_observations.get_mut(name).unwrap();
+    observation.sources[0].scanner_cycle = 12;
+    observation.sources[0].completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(17);
+    observation.completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(17);
+    observation.snapshot_identity = raw_identity;
+    let save = |path: &'static str, value: &DataUsageInfo| save_config(store.clone(), path, serde_json::to_vec(value).unwrap());
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &raw).await.unwrap();
+
+    let mut companion = raw;
+    companion.usage_snapshot_observational = true;
+    companion.usage_snapshot_pending_buckets.clear();
+    companion.usage_snapshot_pending_bucket_count = 0;
+    companion.scanner_cycle = Some(15);
+    companion.last_update = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(60));
+    companion.usage_snapshot_authoritative_baseline = Some(baseline);
+    let companion_identity = companion.snapshot_identity();
+    let observation = companion.usage_snapshot_bucket_observations.get_mut(name).unwrap();
+    observation.usage.objects_count = 26;
+    observation.usage.size = 260;
+    observation.snapshot_identity = companion_identity;
+    observation.sources[0].scanner_cycle = 13;
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &companion).await.unwrap();
+
+    let view = load_admin_usage_snapshot(store, &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+    assert_eq!(view.usage.buckets_usage[name].usage_certification.map(|c| c.cycle), Some(3));
+    let observed = &view.observed_buckets[name];
+    assert_eq!(
+        (observed.objects, observed.size),
+        (26, 260),
+        "the newer source generation wins even with the same frozen completion time"
+    );
+    assert_eq!(observed.completed_at, SystemTime::UNIX_EPOCH + Duration::from_secs(17));
+    assert_eq!(observed.newest_source, (2, 13));
 }
 
 #[test]

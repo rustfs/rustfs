@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 #[path = "tests/prepared_commit.rs"]
 pub(crate) mod prepared_commit;
+#[path = "tests/vector_index_list_prefix.rs"]
+mod vector_index_list_prefix;
 
 #[test]
 fn table_data_plane_index_miss_scan_rejects_catalogs_above_its_object_limit() {

@@ -769,3 +769,264 @@ async fn peer_watch_token_rotation_keeps_stable_coverage_plan_and_resumes_cursor
     dir.close().expect("remove watch rotation fixture");
     assert!(!path.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn wide_compacted_directory_resumes_past_odd_and_even_cycles_under_live_writes() {
+    // Charge progress and exercise real drain deadlines without sleeping between 10,040 directories.
+    fn wide_budget(owner: &CancellationToken) -> Arc<ScannerCycleBudget> {
+        let mut budget = ScannerCycleBudget::new_with_progress_tracking(owner, ScannerCycleBudgetConfig::default());
+        Arc::get_mut(&mut budget).expect("fresh cycle budget").unpaced_for_tests = true;
+        budget.use_production_drain_grace_for_tests();
+        budget
+    }
+
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+
+    // Match issue #10677: a bucket with a compacted wide directory (>10,000 child dirs)
+    // alongside smaller buckets, receiving live S3 writes during every scanner cycle.
+    const WIDE_BUCKET: &str = "loki";
+    const WIDE_CHILDREN: usize = 10_040;
+    const OBJECT_STRIDE: usize = 100;
+    const SLICE_OBJECTS: u64 = 22;
+
+    for small in ["small-a", "small-b", "small-c"] {
+        store
+            .make_bucket(small, &MakeBucketOptions::default())
+            .await
+            .expect("small bucket");
+        put(&store, small, "item", 16).await;
+    }
+    store
+        .make_bucket(WIDE_BUCKET, &MakeBucketOptions::default())
+        .await
+        .expect("wide bucket");
+    let mut seeded_objects = 0u64;
+    for idx in (0..WIDE_CHILDREN).step_by(OBJECT_STRIDE) {
+        put(&store, WIDE_BUCKET, &format!("fake/{idx:05}/chunk"), 16).await;
+        seeded_objects += 1;
+    }
+    let disk_root = store.pools[0].disk_set[0].disks.read().await[0]
+        .as_ref()
+        .expect("local disk")
+        .path()
+        .to_path_buf();
+    let fake_root = disk_root.join(WIDE_BUCKET).join("fake");
+    tokio::task::spawn_blocking(move || {
+        for idx in 0..WIDE_CHILDREN {
+            if idx % OBJECT_STRIDE == 0 {
+                continue;
+            }
+            std::fs::create_dir_all(fake_root.join(format!("{idx:05}"))).expect("seed child dir");
+        }
+    })
+    .await
+    .expect("seed wide directory");
+
+    let set = store.pools[0].disk_set[0].clone();
+    let cache_name = path_join_buf(&[WIDE_BUCKET, DATA_USAGE_CACHE_NAME]);
+    let cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+
+    let mut starting_plan = None;
+    let mut previous_through: Option<String> = None;
+    let mut compacted_cycles = 0usize;
+    let mut partial_cycles = 0usize;
+    let mut live_writes = 0u64;
+    let mut reached_eof = false;
+    let mut last_cycle = 0u64;
+
+    for cycle in 1..=10 {
+        last_cycle = cycle;
+        let owner = CancellationToken::new();
+        let budget = wide_budget(&owner);
+
+        // Once the cycle has scanned into `loki/fake`, inject a live S3 write into an
+        // existing child directory (invalidating the bucket watch without modifying
+        // `fake/`'s own directory stamp) and fire a runtime cycle deadline.
+        let watcher_budget = Arc::clone(&budget);
+        let watcher_store = Arc::clone(&store);
+        let watcher = tokio::spawn(async move {
+            let mut wrote = false;
+            loop {
+                if watcher_budget.token().is_cancelled() {
+                    return wrote;
+                }
+                let scanned = watcher_budget.progress().0;
+                if !wrote && scanned >= 6 {
+                    put(&watcher_store, WIDE_BUCKET, &format!("fake/09900/live-chunk-{cycle}"), 16).await;
+                    wrote = true;
+                }
+                if scanned >= SLICE_OBJECTS {
+                    watcher_budget.cancel_for_runtime();
+                    return wrote;
+                }
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+        });
+
+        let (updates, mut receiver) = mpsc::channel(1);
+        let cycle_result = tokio::time::timeout(
+            Duration::from_secs(60),
+            nsscanner_with_storage_status_scoped(
+                store.as_ref(),
+                ScannerCycleRequest {
+                    owner_ctx: owner,
+                    ctx: budget.token(),
+                    budget: Arc::clone(&budget),
+                    updates,
+                    want_cycle: cycle,
+                    leader_epoch: 21,
+                    scan_mode: HealScanMode::Normal,
+                    scan_scope: ScannerBucketScanScope::default(),
+                    persisted_usage_baseline: None,
+                    completed_bucket_baseline: Ok(None),
+                    observed_usage_candidate: None,
+                    requires_full_scan: true,
+                    service_cohort: Some(Arc::clone(&cohort)),
+                    resolved_scope_observer: None,
+                    post_walk_hook: None,
+                    post_walk_gate: None,
+                    peer_observations: None,
+                },
+            ),
+        )
+        .await
+        .expect("bounded wide cycle")
+        .expect("scanner cycle");
+        while receiver.recv().await.is_some() {}
+        budget.token().cancel();
+        let cycle_wrote = watcher.await.expect("watcher task");
+        if cycle_wrote {
+            live_writes += 1;
+        }
+
+        let mut cache = DataUsageCache::default();
+        cache.load(set.clone(), &cache_name).await.expect("wide bucket cache");
+
+        if !cache.has_scan_position() {
+            assert!(
+                !cache.info.snapshot_complete,
+                "a sweep that experienced live writes must record an observation, never falsely certify"
+            );
+            let observation = cache.completed_bucket_observation().unwrap_or_else(|| {
+                panic!(
+                    "completed mixed sweep must record a bucket observation: cycle={cycle}, status={:?}, reason={:?}, \
+                     budget_progress={:?}, cycle_wrote={cycle_wrote}, next_cycle={}, partial_cycles={partial_cycles}, \
+                     progress={:?}, failed_objects={}, size_reconciliation={}, observations={:?}, flattened={:?}",
+                    cycle_result.status,
+                    budget.reason(),
+                    budget.progress(),
+                    cache.info.next_cycle,
+                    cache.info.scan_progress,
+                    cache.info.failed_objects.len(),
+                    cache.info.size_reconciliation.len(),
+                    cache.info.scan_bucket_observations.keys().collect::<Vec<_>>(),
+                    cache
+                        .checked_flatten_complete_scope(WIDE_BUCKET)
+                        .map(|e| (e.objects, e.failed_objects)),
+                )
+            });
+            assert!(
+                observation.entry.objects >= usize::try_from(seeded_objects).expect("seeded"),
+                "observed count {} must include all {seeded_objects} seeded objects",
+                observation.entry.objects
+            );
+            reached_eof = true;
+            break;
+        }
+
+        partial_cycles += 1;
+        let progress = cache.info.scan_progress.expect("in-progress sweep plan");
+        let first_plan = *starting_plan.get_or_insert(progress.started_plan);
+        assert_eq!(progress.started_plan, first_plan, "cycle {cycle} lost its started_plan");
+        if cycle >= 2 {
+            assert_ne!(
+                progress.requested_plan, first_plan,
+                "cycle {cycle} (odd/even) must stay mixed once live writes invalidated the starting watch"
+            );
+        }
+
+        if let Some(fake_cp) = cache
+            .info
+            .scan_directory_work
+            .iter()
+            .find(|cp| cp.parent() == format!("{WIDE_BUCKET}/fake"))
+        {
+            compacted_cycles += 1;
+            let cp_json = serde_json::to_value(fake_cp).expect("serialize checkpoint");
+            let through = cp_json["aggregate"]["through"]
+                .as_str()
+                .expect("compacted aggregate.through")
+                .to_owned();
+            if let Some(prev) = &previous_through {
+                assert!(through > *prev, "cycle {cycle} must resume monotonically past {prev}, got {through}");
+            }
+            previous_through = Some(through);
+        } else {
+            assert_eq!(
+                cycle, 1,
+                "cycle {cycle} must retain the compacted {WIDE_BUCKET}/fake directory checkpoint"
+            );
+            assert!(
+                cache.validated_scan_frontier().is_some(),
+                "cycle 1 must persist a validated frontier before compacted directory checkpoints begin"
+            );
+        }
+    }
+
+    assert!(reached_eof, "wide directory sweep must reach EOF instead of oscillating every 2 cycles");
+    assert!(
+        compacted_cycles >= 3,
+        "regression test must advance the compacted fake/ checkpoint across >= 3 odd/even cycles, got {compacted_cycles}"
+    );
+    assert!(
+        partial_cycles >= 4,
+        "regression test must exercise >= 4 partial cycles (odd + even transitions), got {partial_cycles}"
+    );
+    assert!(live_writes >= 4, "live writes must occur during cycles, got {live_writes}");
+
+    // Now stop live writes and run one quiet cycle: it must certify the exact object count.
+    let quiet_owner = CancellationToken::new();
+    let quiet_budget = wide_budget(&quiet_owner);
+    let (updates, mut receiver) = mpsc::channel(1);
+    let quiet_result = tokio::time::timeout(
+        Duration::from_secs(60),
+        nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: quiet_owner,
+                ctx: quiet_budget.token(),
+                budget: quiet_budget,
+                updates,
+                want_cycle: last_cycle + 1,
+                leader_epoch: 21,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: Some(cohort),
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        ),
+    )
+    .await
+    .expect("quiet cycle")
+    .expect("quiet scanner cycle");
+    let usage = receiver.recv().await.expect("quiet cycle must publish certified usage");
+    assert!(receiver.recv().await.is_none());
+    assert_eq!(quiet_result.status, ScannerCycleStatus::Complete);
+    assert_eq!(usage.buckets_usage[WIDE_BUCKET].objects_count, seeded_objects + live_writes);
+
+    clear_dirty_usage_buckets_for_tests();
+    drop(set);
+    drop(store);
+    let path = dir.path().to_path_buf();
+    dir.close().expect("remove wide directory fixture");
+    assert!(!path.exists());
+}

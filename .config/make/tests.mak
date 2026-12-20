@@ -71,6 +71,7 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_doc_paths.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_cloud_compute_skill.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_kms_format_versions.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test/test_s3vectors_dual_compat.py
 	./scripts/check_embedded_secrets.sh --self-test
 	./scripts/check_s3s_footprint.sh --self-test
 	./scripts/test_check_test_count_ratchet.sh

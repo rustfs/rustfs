@@ -14,6 +14,29 @@ const PHYSICAL_READ_COST: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
     static SLOW_DIRECTORY: (PathBuf, Cell<usize>);
+    static BEFORE_VERIFY_CURRENT_HOOK: std::cell::RefCell<Option<(String, Box<dyn FnOnce() + Send>)>>;
+    static FORCED_UNFINISHED_FOLDER: std::cell::RefCell<Option<String>>;
+}
+
+pub(in crate::scanner_folder) fn run_before_verify_current_hook(folder_name: &str) {
+    let _ = BEFORE_VERIFY_CURRENT_HOOK.try_with(|slot| {
+        let should_fire = slot.borrow().as_ref().is_some_and(|(target, _)| target == folder_name);
+        if should_fire && let Some((_, hook)) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+pub(in crate::scanner_folder) fn take_forced_unfinished_listing(folder_name: &str) -> bool {
+    FORCED_UNFINISHED_FOLDER
+        .try_with(|slot| {
+            let matches = slot.borrow().as_deref() == Some(folder_name);
+            if matches {
+                *slot.borrow_mut() = None;
+            }
+            matches
+        })
+        .unwrap_or(false)
 }
 
 pub(in crate::scanner_folder) fn is_slow_directory(path: &str) -> bool {
@@ -1396,10 +1419,1086 @@ async fn changed_directory_listing_clears_its_physical_receipt() {
         .expect("replace physical directory");
     tokio::fs::create_dir(&path).await.expect("create successor directory");
     let error = directory.verify_current().await.expect_err("the old listing is invalid");
-    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert!(directory_cursor::is_directory_changed_io_error(&error));
     drop(directory);
     assert!(
         saved.lock().expect("receipt").is_none(),
         "an invalid listing cannot retain a resumable receipt"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpoint_scope() {
+    use super::super::directory_cursor::{DirectoryScope, ScannerDirectory, forget_bucket, is_parked};
+    use crate::scanner_io::ScannerUsageWatchProof;
+    use crate::storage_api::scanner_io::ScannerUsageWatchKnown;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&disk_root, 16).await;
+    let disk = open_fixture_disk(&disk_root).await;
+    let path = disk_root.join("bucket");
+    let path_str = path.to_str().expect("fixture path");
+    let incarnation = cache.info.scan_identity.expect("identity").bucket_incarnation;
+    let plan_1 = cache.info.scan_progress.expect("initial progress").started_plan;
+    let plan_2 = crate::DataUsageScanPlanDigest([77; 32]);
+    let make_watch = |revision: u64| {
+        let owner = Uuid::from_u128(1);
+        ScannerUsageWatchProof {
+            version: 1,
+            bucket: "bucket".into(),
+            bucket_incarnation: incarnation,
+            structure: plan_1,
+            peers: BTreeMap::from([(
+                owner,
+                ScannerUsageWatchKnown {
+                    owner_id: owner,
+                    session_id: Uuid::from_u128(2),
+                    watch_id: Uuid::from_u128(3 + u128::from(revision)),
+                    bucket_incarnation: incarnation,
+                    revision,
+                    inflight: 0,
+                    coverage_version: 1,
+                    coverage_epoch: 1,
+                    lease_remaining_ms: 600_000,
+                },
+            )]),
+        }
+    };
+    let watch_1 = make_watch(1);
+    let watch_2 = make_watch(2);
+    assert!(watch_1.is_well_formed() && watch_2.is_well_formed());
+    assert_ne!(watch_1.digest(), watch_2.digest());
+
+    // Cycle 1: clean watched start; read 4 entries and park on runtime budget.
+    cache.info.next_cycle = 1;
+    cache.info.scan_usage_watch = Some(watch_1.clone());
+    let scope_1 = DirectoryScope::new(&disk, &cache, FolderScanMode::Namespace, None).expect("scope 1");
+    let parent_1 = CancellationToken::new();
+    let budget_1 = ScannerCycleBudget::new_with_progress_tracking(&parent_1, ScannerCycleBudgetConfig::default());
+    let saved_1 = Arc::new(std::sync::Mutex::new(None));
+    let mut dir_1 = ScannerDirectory::open(path_str, "bucket", Some(scope_1), budget_1.clone(), Some(saved_1.clone()))
+        .await
+        .expect("open cycle 1");
+    for _ in 0..4 {
+        assert!(dir_1.peek_entry().await.expect("peek 1").is_some());
+        dir_1.accept_entry();
+    }
+    budget_1.cancel_for_runtime();
+    drop(dir_1);
+    assert!(is_parked(path_str), "cycle 1 listing must park on runtime budget");
+    let cp_1 = saved_1.lock().expect("slot 1").clone().expect("cycle 1 checkpoint");
+    cache.info.scan_directory_work = vec![cp_1.clone()];
+    assert!(cache.has_scan_position());
+
+    // Negative fence: clean opener with a different watch must not reuse parked clean listing.
+    let mut wrong_watch_cache = cache.clone();
+    wrong_watch_cache.info.next_cycle = 2;
+    wrong_watch_cache.info.scan_usage_watch = Some(watch_2.clone());
+    let wrong_watch_scope =
+        DirectoryScope::new(&disk, &wrong_watch_cache, FolderScanMode::Namespace, None).expect("wrong watch scope");
+    let parent_w = CancellationToken::new();
+    let budget_w = ScannerCycleBudget::new_with_progress_tracking(&parent_w, ScannerCycleBudgetConfig::default());
+    let dir_wrong = ScannerDirectory::open(path_str, "bucket", Some(wrong_watch_scope), budget_w, None)
+        .await
+        .expect("open wrong watch");
+    assert!(
+        !dir_wrong.continues_stream(),
+        "a clean sweep with a different watch digest must not adopt a parked clean listing"
+    );
+    drop(dir_wrong);
+
+    // Negative fence: a later mixed sweep under a different watch (e.g. after
+    // an earlier sweep parked on this disk and later completed on another disk
+    // without clearing this disk's PARKED entry) must never hijack the stale
+    // PARKED listing or skip its already-acked entries.
+    for (label, cross_watch) in [("different watch_2", Some(watch_2.clone())), ("unwatched None", None)] {
+        let mut repark_for_hijack = cache.clone();
+        repark_for_hijack.info.scan_directory_work.clear();
+        let repark_scope = DirectoryScope::new(&disk, &repark_for_hijack, FolderScanMode::Namespace, None).expect("repark scope");
+        let repark_parent = CancellationToken::new();
+        let repark_budget = ScannerCycleBudget::new_with_progress_tracking(&repark_parent, ScannerCycleBudgetConfig::default());
+        let mut repark_dir = ScannerDirectory::open(path_str, "bucket", Some(repark_scope), repark_budget.clone(), None)
+            .await
+            .expect("repark cycle 1");
+        for _ in 0..4 {
+            assert!(repark_dir.peek_entry().await.expect("peek repark").is_some());
+            repark_dir.accept_entry();
+        }
+        repark_budget.cancel_for_runtime();
+        drop(repark_dir);
+        assert!(is_parked(path_str), "stale watch_1 listing must be parked before {label}");
+
+        let mut cross_mixed = cache.clone();
+        cross_mixed.info.next_cycle = 2;
+        cross_mixed.info.scan_progress = Some(crate::DataUsageScanProgress {
+            started_plan: plan_1,
+            requested_plan: plan_2,
+        });
+        cross_mixed.info.scan_usage_watch = cross_watch;
+        cross_mixed.info.scan_directory_work.clear();
+        cross_mixed.info.scan_resume_after = Some("bucket/0003".to_string());
+        let cross_scope = DirectoryScope::new(&disk, &cross_mixed, FolderScanMode::Namespace, None).expect("cross mixed scope");
+        let cross_parent = CancellationToken::new();
+        let cross_budget = ScannerCycleBudget::new_with_progress_tracking(&cross_parent, ScannerCycleBudgetConfig::default());
+        let mut dir_cross = ScannerDirectory::open(path_str, "bucket", Some(cross_scope), cross_budget, None)
+            .await
+            .expect("open cross-watch mixed");
+        assert!(
+            !dir_cross.continues_stream(),
+            "mixed sweep with {label} must not adopt a stale parked listing from watch_1"
+        );
+        let mut full_entries = 0usize;
+        while dir_cross.peek_entry().await.expect("peek cross-watch mixed").is_some() {
+            dir_cross.accept_entry();
+            full_entries += 1;
+        }
+        assert_eq!(
+            full_entries, 16,
+            "cross-watch mixed sweep ({label}) must read all 16 entries without skipping"
+        );
+    }
+
+    // Re-park cycle 1 cleanly before verifying clean -> mixed reuse + recorder scope refresh.
+    let mut repark_cache = cache.clone();
+    repark_cache.info.scan_directory_work.clear();
+    let scope_1b = DirectoryScope::new(&disk, &repark_cache, FolderScanMode::Namespace, None).expect("scope 1b");
+    let parent_1b = CancellationToken::new();
+    let budget_1b = ScannerCycleBudget::new_with_progress_tracking(&parent_1b, ScannerCycleBudgetConfig::default());
+    let saved_1b = Arc::new(std::sync::Mutex::new(None));
+    let mut dir_1b = ScannerDirectory::open(path_str, "bucket", Some(scope_1b), budget_1b.clone(), Some(saved_1b.clone()))
+        .await
+        .expect("reopen cycle 1");
+    for _ in 0..4 {
+        assert!(dir_1b.peek_entry().await.expect("peek 1b").is_some());
+        dir_1b.accept_entry();
+    }
+    budget_1b.cancel_for_runtime();
+    drop(dir_1b);
+    let cp_1b = saved_1b.lock().expect("slot 1b").clone().expect("cycle 1b checkpoint");
+
+    // Cycle 2: mixed coverage (plan_1 -> plan_2, keeping starting watch_1 per
+    // io_cache.rs:1846-1848) must reuse PARKED listing and refresh recorder.scope
+    // so the saved checkpoint is signed with mixed scope under watch_1.
+    let mut mixed_cache = cache.clone();
+    mixed_cache.info.next_cycle = 2;
+    mixed_cache.info.scan_progress = Some(crate::DataUsageScanProgress {
+        started_plan: plan_1,
+        requested_plan: plan_2,
+    });
+    mixed_cache.info.scan_usage_watch = Some(watch_1.clone());
+    mixed_cache.info.scan_directory_work = vec![cp_1b.clone()];
+    let scope_2 = DirectoryScope::new(&disk, &mixed_cache, FolderScanMode::Namespace, None).expect("scope 2");
+    let parent_2 = CancellationToken::new();
+    let budget_2 = ScannerCycleBudget::new_with_progress_tracking(&parent_2, ScannerCycleBudgetConfig::default());
+    let saved_2 = Arc::new(std::sync::Mutex::new(Some(cp_1b)));
+    let mut dir_2 = ScannerDirectory::open(path_str, "bucket", Some(scope_2), budget_2.clone(), Some(saved_2.clone()))
+        .await
+        .expect("open cycle 2");
+    assert!(
+        dir_2.continues_stream(),
+        "clean -> mixed transition with the same started_plan and starting watch must reuse the parked listing"
+    );
+    for _ in 0..4 {
+        assert!(dir_2.peek_entry().await.expect("peek 2").is_some());
+        dir_2.accept_entry();
+    }
+    budget_2.cancel_for_runtime();
+    drop(dir_2);
+    assert!(is_parked(path_str), "cycle 2 listing must re-park on runtime budget");
+    let cp_2 = saved_2.lock().expect("slot 2").clone().expect("cycle 2 refreshed checkpoint");
+
+    // Negative fence: a clean sweep cannot adopt a parked mixed listing.
+    let mut clean_after_mixed = mixed_cache.clone();
+    clean_after_mixed.info.next_cycle = 3;
+    clean_after_mixed.info.scan_progress = Some(crate::DataUsageScanProgress {
+        started_plan: plan_1,
+        requested_plan: plan_1,
+    });
+    clean_after_mixed.info.scan_usage_watch = Some(watch_1.clone());
+    let clean_scope = DirectoryScope::new(&disk, &clean_after_mixed, FolderScanMode::Namespace, None).expect("clean scope");
+    let parent_c = CancellationToken::new();
+    let budget_c = ScannerCycleBudget::new_with_progress_tracking(&parent_c, ScannerCycleBudgetConfig::default());
+    let dir_clean = ScannerDirectory::open(path_str, "bucket", Some(clean_scope), budget_c, None)
+        .await
+        .expect("open clean after mixed");
+    assert!(!dir_clean.continues_stream(), "a clean sweep must never adopt a parked mixed listing");
+    drop(dir_clean);
+
+    // Negative fence (cold restore without PARKED): a mixed sweep with a different
+    // watch_2 must not adopt cp_2 saved under watch_1.
+    let mut cross_cold_cache = mixed_cache.clone();
+    cross_cold_cache.info.next_cycle = 3;
+    cross_cold_cache.info.scan_usage_watch = Some(watch_2);
+    cross_cold_cache.info.scan_directory_work = vec![cp_2.clone()];
+    forget_bucket(&disk, &mixed_cache.info);
+    assert!(!is_parked(path_str));
+    let cross_cold_scope =
+        DirectoryScope::new(&disk, &cross_cold_cache, FolderScanMode::Namespace, None).expect("cross cold scope");
+    let cross_cold_parent = CancellationToken::new();
+    let cross_cold_budget =
+        ScannerCycleBudget::new_with_progress_tracking(&cross_cold_parent, ScannerCycleBudgetConfig::default());
+    let dir_cross_cold = ScannerDirectory::open(
+        path_str,
+        "bucket",
+        Some(cross_cold_scope),
+        cross_cold_budget,
+        Some(Arc::new(std::sync::Mutex::new(Some(cp_2.clone())))),
+    )
+    .await
+    .expect("cold open cross-watch mixed");
+    assert!(
+        !dir_cross_cold.continues_stream(),
+        "cold restore must reject a mixed checkpoint saved under a different usage watch"
+    );
+    drop(dir_cross_cold);
+
+    // Cycle 3 (cold restore without PARKED): mixed sweep keeping starting watch_1 adopts cp_2
+    // saved by the reused recorder and finishes the remaining 8 entries without restarting.
+    let mut cycle_3_cache = mixed_cache.clone();
+    cycle_3_cache.info.next_cycle = 3;
+    cycle_3_cache.info.scan_usage_watch = Some(watch_1);
+    cycle_3_cache.info.scan_directory_work = vec![cp_2.clone()];
+    forget_bucket(&disk, &cycle_3_cache.info);
+    assert!(!is_parked(path_str));
+    let scope_3 = DirectoryScope::new(&disk, &cycle_3_cache, FolderScanMode::Namespace, None).expect("scope 3");
+    let parent_3 = CancellationToken::new();
+    let budget_3 = ScannerCycleBudget::new_with_progress_tracking(&parent_3, ScannerCycleBudgetConfig::default());
+    let saved_3 = Arc::new(std::sync::Mutex::new(Some(cp_2)));
+    let mut dir_3 = ScannerDirectory::open(path_str, "bucket", Some(scope_3), budget_3, Some(saved_3))
+        .await
+        .expect("cold open cycle 3");
+    assert!(
+        dir_3.continues_stream(),
+        "cold restore must adopt the mixed checkpoint whose recorder.scope was refreshed on parked reuse"
+    );
+    let mut remaining = 0usize;
+    while dir_3.peek_entry().await.expect("peek 3").is_some() {
+        dir_3.accept_entry();
+        remaining += 1;
+    }
+    assert_eq!(remaining, 8, "cycle 3 must read only the remaining 8 of 16 entries");
+    assert_eq!(dir_3.folder_count(), Some(16));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn insert_after_eof(root: &std::path::Path, key: &str) -> Box<dyn FnOnce() + Send> {
+    let object = root.join("bucket").join(key);
+    let metadata = metadata_for_object_version("bucket", key, Some(Uuid::from_u128(999)));
+    Box::new(move || {
+        std::fs::create_dir(&object).expect("create concurrent object");
+        std::fs::write(object.join(STORAGE_FORMAT_FILE), metadata).expect("commit concurrent object");
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn live_root_mutation_during_traversal_records_uncertified_observation() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&disk_root, 16).await;
+    // Seed an old-cache child that is absent on disk; live mutation must skip
+    // AbandonedFolders healing on the concurrently mutated bucket root.
+    cache.replace(
+        "bucket/stale-abandoned-child",
+        "bucket",
+        DataUsageEntry {
+            objects: 1,
+            size: 1,
+            ..Default::default()
+        },
+    );
+    let source = cache.info.source.expect("fixture source");
+    let identity = cache.info.scan_identity.expect("fixture identity");
+    let plan = crate::DataUsageScanPlanDigest([31; 32]);
+    let result = BEFORE_VERIFY_CURRENT_HOOK
+        .scope(
+            std::cell::RefCell::new(Some(("bucket".to_owned(), insert_after_eof(&disk_root, "live-mpu-object")))),
+            scan_one_restart_round(&disk_root, cache, Default::default()),
+        )
+        .await;
+    assert!(!result.finished);
+    let partial = result.outcome;
+    assert!(
+        !partial.info.snapshot_complete,
+        "a traversal whose directory changed mid-walk must never certify snapshot_complete"
+    );
+    assert!(
+        partial.info.scan_plan_digest.is_none(),
+        "an uncertified mutated sweep must require a fresh verification pass"
+    );
+    let observation = partial
+        .completed_bucket_observation()
+        .expect("a change after EOF must record an uncertified observation");
+    assert_eq!((observation.entry.objects, observation.entry.size), (16, 16));
+    assert_ne!(
+        observation.started_plan, observation.requested_plan,
+        "recorded observation must carry mixed/unverified plan provenance"
+    );
+
+    // Next quiet cycle without concurrent directory writes must re-verify from
+    // the beginning, count the newly committed object (17 total), certify, and
+    // clear the companion observation.
+    let mut next_cache = partial;
+    assert_eq!(
+        next_cache.prepare_bucket_checkpoint("bucket", 2, 0, source, plan, identity),
+        crate::data_usage_define::DataUsageCachePrepareOutcome::Reset,
+        "an uncertified completed observation must start a clean verification pass from scratch"
+    );
+    assert!(
+        next_cache.completed_bucket_observation().is_some(),
+        "preparing the clean verification pass must retain the recorded companion observation"
+    );
+    let result = scan_one_restart_round(&disk_root, next_cache, Default::default()).await;
+    assert!(result.finished, "quiet follow-up pass must certify");
+    let complete = result.outcome;
+    let total = complete.checked_flatten("bucket").expect("certified bucket root");
+    assert_eq!((total.objects, total.size), (17, 17));
+    assert!(complete.info.snapshot_complete);
+    assert!(
+        complete.completed_bucket_observation().is_none(),
+        "certifying the bucket must clear the temporary companion observation"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn compacted_child_directory_mutation_isolates_without_hard_bucket_failure() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let cache = seed_flat_bucket(&disk_root, 4).await;
+    // Create a nested prefix child under a pre-compacted root entry so queue_walk
+    // propagates the unfinished listing to scan_data_folder.
+    let nested_meta = metadata_for_object_version("bucket", "stream/seg-0001", Some(Uuid::from_u128(501)));
+    write_test_object_metadata_bytes(&disk_root, "bucket", "stream/seg-0001", &nested_meta).await;
+
+    let source = cache.info.source.expect("fixture source");
+    let identity = cache.info.scan_identity.expect("fixture identity");
+    let plan = crate::DataUsageScanPlanDigest([31; 32]);
+    let prior = BEFORE_VERIFY_CURRENT_HOOK
+        .scope(
+            std::cell::RefCell::new(Some(("bucket".to_owned(), insert_after_eof(&disk_root, "late")))),
+            scan_one_restart_round(&disk_root, cache, Default::default()),
+        )
+        .await;
+    assert!(!prior.finished);
+    let mut resumed = prior.outcome;
+    let observed_at = resumed
+        .completed_bucket_observation()
+        .expect("prior observation")
+        .completed_at;
+    resumed.prepare_bucket_checkpoint("bucket", 2, 0, source, plan, identity);
+    resumed.replace(
+        "bucket",
+        "",
+        DataUsageEntry {
+            compacted: true,
+            ..Default::default()
+        },
+    );
+
+    let result = FORCED_UNFINISHED_FOLDER
+        .scope(
+            std::cell::RefCell::new(Some("bucket/stream".to_owned())),
+            scan_one_restart_round(&disk_root, resumed, Default::default()),
+        )
+        .await;
+    assert!(!result.finished);
+    let partial = result.outcome;
+    assert!(!partial.info.snapshot_complete);
+    assert!(partial.info.scan_plan_digest.is_none());
+    assert!(!partial.has_scan_position());
+    assert_eq!(
+        partial
+            .completed_bucket_observation()
+            .expect("retained observation")
+            .completed_at,
+        observed_at,
+        "prior valid bucket observation must remain available across transient directory churn"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn multi_quantum_resume_preserves_live_directory_mutation_taint_across_budget_split() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let cache = seed_flat_bucket(&disk_root, 0).await;
+    for prefix in ["a", "b"] {
+        for idx in 0..8u128 {
+            let key = format!("{prefix}/obj-{idx:02}");
+            let meta = metadata_for_object_version("bucket", &key, Some(Uuid::from_u128(1000 + idx)));
+            write_test_object_metadata_bytes(&disk_root, "bucket", &key, &meta).await;
+        }
+    }
+
+    let source = cache.info.source.expect("fixture source");
+    let plan = crate::DataUsageScanPlanDigest([31; 32]);
+    let mut identity = cache.info.scan_identity.expect("fixture identity");
+    let disk = open_fixture_disk(&disk_root).await;
+
+    // Quantum 1 stops mid-way inside child prefix `bucket/a` so `bucket/a` has a saved
+    // resume cursor / parked directory scope on Quantum 2.
+    let parent1 = CancellationToken::new();
+    let budget1 = ScannerCycleBudget::new_with_progress_tracking(
+        &parent1,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(3),
+            ..Default::default()
+        },
+    );
+    let Err(ScannerError::PartialCache(q1_partial)) = scan_data_folder(
+        budget1.token(),
+        budget1,
+        vec![disk.clone()],
+        disk.clone(),
+        cache,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+    )
+    .await
+    else {
+        panic!("Quantum 1 must stop mid-prefix inside bucket/a");
+    };
+    assert!(q1_partial.has_scan_position());
+    assert_eq!(q1_partial.info.scan_progress.expect("initial plan").started_plan, plan);
+
+    // Match the runtime tier registry generation stamped by `scan_data_folder` (just like
+    // production `prepare_bucket_checkpoint_with_coverage` does across quanta).
+    if let Some(tier_gen) = q1_partial.info.tier_registry_generation {
+        identity.tier_registry_generation = tier_gen;
+    }
+
+    // Quantum 2 resumes `bucket/a` (which now opens an indexed `DirectoryScope`), mutates
+    // `bucket/a` right before its post-EOF `verify_current()`, commits `bucket/a` and advances
+    // `coverage_frontier`, then hits budget stop inside sibling `bucket/b`.
+    let mut q2_input = DataUsageCache::unmarshal(&q1_partial.marshal_msg().expect("marshal q1")).expect("unmarshal q1");
+    q2_input.info.scan_identity = Some(identity);
+    assert_eq!(
+        q2_input.prepare_bucket_checkpoint("bucket", 1, 0, source, plan, identity),
+        crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
+    );
+    let live_meta = metadata_for_object_version("bucket", "a/live-obj-99", Some(Uuid::from_u128(1999)));
+    let disk_root_for_hook = disk_root.clone();
+    let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let obj_dir = disk_root_for_hook.join("bucket").join("a").join("live-obj-99");
+        std::fs::create_dir_all(&obj_dir).expect("create concurrent object in a/");
+        std::fs::write(obj_dir.join(STORAGE_FORMAT_FILE), &live_meta).expect("write concurrent metadata");
+    });
+
+    let parent2 = CancellationToken::new();
+    let budget2 = ScannerCycleBudget::new_with_progress_tracking(
+        &parent2,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(10),
+            ..Default::default()
+        },
+    );
+    let q2_res = BEFORE_VERIFY_CURRENT_HOOK
+        .scope(
+            std::cell::RefCell::new(Some(("bucket/a".to_owned(), hook))),
+            scan_data_folder(
+                budget2.token(),
+                budget2,
+                vec![disk.clone()],
+                disk.clone(),
+                q2_input,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            ),
+        )
+        .await;
+
+    let Err(ScannerError::PartialCache(q2_partial)) = q2_res else {
+        panic!("Quantum 2 must exit with PartialCache after sibling budget split: {q2_res:?}");
+    };
+    assert!(
+        q2_partial.has_scan_position(),
+        "Quantum 2 must persist a durable resume position after completing child a/"
+    );
+    // Read just the fields understood by a pre-upgrade scanner. An additive
+    // marker alone cannot prevent those readers from certifying a stale prefix.
+    #[derive(serde::Deserialize)]
+    struct LegacyInfo {
+        scan_progress: crate::DataUsageScanProgress,
+    }
+    let legacy: LegacyInfo = rmp_serde::from_slice(&rmp_serde::to_vec(&q2_partial.info).expect("encode checkpoint info"))
+        .expect("legacy checkpoint info");
+    assert_ne!(legacy.scan_progress.started_plan, plan);
+    assert_eq!(legacy.scan_progress.requested_plan, plan);
+
+    // Quantum 3 round-trips through on-disk MessagePack serialization and resumes in the
+    // SAME cycle with ZERO further mutations; it reuses cached `bucket/a` and finishes `bucket/b`.
+    let mut q3_input = DataUsageCache::unmarshal(&q2_partial.marshal_msg().expect("marshal q2")).expect("unmarshal q2");
+    assert_eq!(q3_input.info.scan_progress, Some(legacy.scan_progress));
+    assert_eq!(
+        q3_input.prepare_bucket_checkpoint("bucket", 1, 0, source, plan, identity),
+        crate::data_usage_define::DataUsageCachePrepareOutcome::Reused,
+        "Quantum 3 must reuse Quantum 2's checkpoint in the same cycle"
+    );
+    assert_eq!(q3_input.info.scan_progress, Some(legacy.scan_progress));
+
+    let parent3 = CancellationToken::new();
+    let budget3 = ScannerCycleBudget::new_with_progress_tracking(&parent3, ScannerCycleBudgetConfig::default());
+    let q3_res = scan_data_folder(
+        budget3.token(),
+        budget3,
+        vec![disk.clone()],
+        disk.clone(),
+        q3_input,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+    )
+    .await;
+
+    let Err(ScannerError::PartialCache(q3_partial)) = q3_res else {
+        panic!("Quantum 3 resuming a mutated Quantum 2 checkpoint MUST NOT falsely certify snapshot_complete: {q3_res:?}");
+    };
+    assert!(!q3_partial.info.snapshot_complete);
+    assert_eq!(q3_partial.info.scan_progress.expect("fresh sweep").started_plan, plan);
+    assert!(!q3_partial.has_scan_position());
+    assert!(q3_partial.info.scan_observation_recorded_this_turn);
+    assert_eq!(
+        q3_partial
+            .completed_bucket_observation()
+            .expect("mixed observation")
+            .entry
+            .objects,
+        16
+    );
+
+    // Quantum 4 starts fresh from scratch with no mutations and certifies all 17 objects (8 + 1 + 8).
+    let mut q4_input = DataUsageCache::unmarshal(&q3_partial.marshal_msg().expect("marshal q3")).expect("unmarshal q3");
+    assert_eq!(
+        q4_input.prepare_bucket_checkpoint("bucket", 2, 0, source, plan, identity),
+        crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
+    );
+    assert!(
+        !q4_input.has_scan_position(),
+        "Quantum 4 must start a fresh full verification pass from the beginning"
+    );
+    assert_eq!(
+        q4_input.info.scan_progress.map(|p| (p.started_plan, p.requested_plan)),
+        Some((plan, plan))
+    );
+    let parent4 = CancellationToken::new();
+    let budget4 = ScannerCycleBudget::new_with_progress_tracking(&parent4, ScannerCycleBudgetConfig::default());
+    let certified = scan_data_folder(
+        budget4.token(),
+        budget4,
+        vec![disk.clone()],
+        disk,
+        q4_input,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+    )
+    .await
+    .expect("quiet verification pass after mutated multi-quantum sweep must certify");
+    assert!(certified.info.snapshot_complete);
+    let total = certified.checked_flatten("bucket").expect("certified root");
+    assert_eq!((total.objects, total.size), (17, 17));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn live_directory_mutation_preserves_unseen_failed_objects_and_size_reconciliation_debt() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&disk_root, 4).await;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix clock")
+        .as_secs();
+    cache
+        .info
+        .failed_objects
+        .insert("bucket/unseen-failed-obj".to_owned(), now_secs);
+    cache.info.size_reconciliation.insert(
+        "bucket/unseen-reconcile-obj".to_owned(),
+        crate::data_usage_define::SizeReconciliationEntry {
+            key: "bucket/unseen-reconcile-obj".to_owned(),
+            bucket: "bucket".to_owned(),
+            object: "unseen-reconcile-obj".to_owned(),
+            reason: "untrusted_logical_size".to_owned(),
+            first_seen: now_secs,
+            attempts: 1,
+            ..Default::default()
+        },
+    );
+    let disk = open_fixture_disk(&disk_root).await;
+
+    let hook: Box<dyn FnOnce() + Send> = Box::new({
+        let bucket_dir = disk_root.join("bucket");
+        move || {
+            let marker = bucket_dir.join(".rustfs-touch-debt-probe");
+            std::fs::write(&marker, b"x").expect("touch marker");
+            std::fs::remove_file(&marker).expect("remove marker");
+        }
+    });
+
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+    let result = BEFORE_VERIFY_CURRENT_HOOK
+        .scope(
+            std::cell::RefCell::new(Some(("bucket".to_owned(), hook))),
+            scan_data_folder(
+                budget.token(),
+                budget,
+                vec![disk.clone()],
+                disk,
+                cache,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            ),
+        )
+        .await;
+
+    let Err(ScannerError::PartialCache(partial)) = result else {
+        panic!("mutated sweep with pre-existing debt must return PartialCache: {result:?}");
+    };
+    assert!(!partial.info.snapshot_complete);
+    assert!(
+        partial.info.failed_objects.contains_key("bucket/unseen-failed-obj"),
+        "a mutated sweep must never prune unseen failed_objects debt"
+    );
+    assert!(
+        partial.info.size_reconciliation.contains_key("bucket/unseen-reconcile-obj"),
+        "a mutated sweep must never prune unseen size_reconciliation debt"
+    );
+    assert!(
+        partial.completed_bucket_observation().is_none(),
+        "a mutated sweep carrying unresolved debt must not record a clean observation"
+    );
+    assert!(!partial.info.scan_observation_recorded_this_turn);
+}
+
+#[test]
+fn typed_directory_changed_error_distinguishes_raw_interrupted() {
+    let typed = directory_cursor::directory_changed_io_error("scanner directory changed during traversal");
+    assert_eq!(typed.kind(), std::io::ErrorKind::Interrupted);
+    assert!(directory_cursor::is_directory_changed_io_error(&typed));
+
+    let raw_eintr = std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR");
+    assert!(!directory_cursor::is_directory_changed_io_error(&raw_eintr));
+
+    let bare_interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
+    assert!(!directory_cursor::is_directory_changed_io_error(&bare_interrupted));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod live_mutation {
+    use super::*;
+
+    async fn fixture(root: &std::path::Path) -> DataUsageCache {
+        let mut cache = seed_flat_bucket(root, 4).await;
+        let tier = runtime_tier_registry_for_cycle(1, 0).await;
+        cache
+            .info
+            .scan_identity
+            .as_mut()
+            .expect("fixture identity")
+            .tier_registry_generation = tier.generation;
+        cache.info.tier_registry_generation = Some(tier.generation);
+        cache
+    }
+
+    fn resume(cache: &mut DataUsageCache, cycle: u64, plan: crate::DataUsageScanPlanDigest) {
+        let identity = cache.info.scan_identity.expect("fixture identity");
+        let source = cache.info.source.expect("fixture source");
+        assert_eq!(
+            cache.prepare_bucket_checkpoint("bucket", cycle, 0, source, plan, identity),
+            crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
+        );
+        crate::scanner_io::bind_usage_watch_to_checkpoint(cache, None, plan);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn mutated_prefix_stays_uncertified_across_replica_handoff_and_compacted_resume() {
+        check_mutated_prefix(1, crate::DataUsageScanPlanDigest([31; 32])).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn cross_cycle_mutation_preserves_durable_progress_under_a_new_requested_plan() {
+        check_mutated_prefix(2, crate::DataUsageScanPlanDigest([42; 32])).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn first_live_mutation_after_clean_replica_handoff_preserves_dormant_source_and_progress() {
+        for (cycle, plan) in [
+            (1, crate::DataUsageScanPlanDigest([31; 32])),
+            (2, crate::DataUsageScanPlanDigest([42; 32])),
+        ] {
+            check_first_mutation_after_clean_replica_handoff(cycle, plan).await;
+        }
+    }
+
+    async fn check_first_mutation_after_clean_replica_handoff(cycle: u64, plan: crate::DataUsageScanPlanDigest) {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().join("disk");
+        let peer = temp.path().join("peer");
+        let cache = fixture(&root).await;
+        populate_first_prefix(&root).await;
+        seed_flat_bucket(&peer, 4).await;
+        populate_first_prefix(&peer).await;
+
+        let initial_plan = cache.info.scan_progress.expect("initial plan").started_plan;
+
+        // Quantum 1 (Replica A): complete `bucket/aaa` (10 objects) cleanly with zero
+        // mutations, then stop on budget in a later root entry so `bucket/aaa` is sealed.
+        let first_a = scan_one_replica_round(
+            &root,
+            Some(&peer),
+            cache,
+            ScannerCycleBudgetConfig {
+                max_objects: Some(11),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!first_a.finished);
+        let mut cache = first_a.outcome;
+        assert!(
+            cache
+                .validated_scan_frontier()
+                .is_some_and(|through| scan_frontier_covers_path("bucket/aaa", through)),
+            "Replica A must hold a clean coverage frontier covering bucket/aaa"
+        );
+        assert!(cache.info.scan_mutation_origin.is_none());
+        let original = cache.info.scan_directory_source.clone().expect("Replica A source");
+
+        // Quantum 2 (Replica B): hand off cleanly to `peer` (parking Replica A's linked
+        // `SourceTree` in `scan_source_trees[original]`) and pause mid-enumeration inside
+        // `peer`'s `bucket/aaa` so `peer` owns an active directory stamp.
+        resume(&mut cache, 1, initial_plan);
+        let first_b = scan_one_replica_round(
+            &peer,
+            Some(&root),
+            cache,
+            ScannerCycleBudgetConfig {
+                max_entries: Some(12),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!first_b.finished);
+        cache = first_b.outcome;
+        assert!(cache.info.scan_source_trees.contains_key(&original));
+        assert!(cache.raw_enumeration_page_index_for_parent("bucket/aaa").is_some());
+        assert_eq!(cache.info.scan_progress.expect("clean handoff").started_plan, initial_plan);
+
+        // Quantum 3 (Replica B): resume on `peer` (same-cycle or cross-cycle), trigger the
+        // FIRST post-EOF live mutation in `bucket/aaa` across both replicas, and hit budget
+        // stop in a sibling. Replica A's dormant `SourceTree` must be downgraded (not cleared)
+        // and `durable_scan_progress().advanced_from(&before)` must hold.
+        resume(&mut cache, cycle, plan);
+        let before = cache.durable_scan_progress();
+        let mut dropped_dormant = cache.clone();
+        dropped_dormant.info.scan_source_trees.remove(&original);
+        assert!(
+            !dropped_dormant.durable_scan_progress().advanced_from(&before),
+            "before mutation, dropping Replica A from scan_source_trees must fail advanced_from"
+        );
+
+        let peer_disk = open_fixture_disk(&peer).await;
+        let root_disk = open_fixture_disk(&root).await;
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(
+            &owner,
+            ScannerCycleBudgetConfig {
+                max_objects: Some(12),
+                ..Default::default()
+            },
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let force = crate::scanner_io::tests::checkpoint_retry::force("bucket", 1);
+        let mutate_peer = insert_after_eof(&peer, "aaa/late");
+        let mutate_root = insert_after_eof(&root, "aaa/late");
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            mutate_peer();
+            mutate_root();
+        });
+        let mutated_b = BEFORE_VERIFY_CURRENT_HOOK
+            .scope(
+                std::cell::RefCell::new(Some(("bucket/aaa".to_owned(), hook))),
+                scan_data_folder_scoped(
+                    budget.token(),
+                    budget,
+                    vec![peer_disk.clone(), root_disk],
+                    peer_disk,
+                    cache,
+                    None,
+                    HealScanMode::Normal,
+                    SCANNER_SLEEPER.clone(),
+                    None,
+                    Some(tx),
+                    None,
+                ),
+            )
+            .await;
+        drop(force);
+        let Err(ScannerError::PartialCache(partial)) = mutated_b else {
+            panic!("expected a budget checkpoint on Replica B after first live mutation");
+        };
+        let mut cache = DataUsageCache::unmarshal(&partial.marshal_msg().expect("save checkpoint")).expect("reload checkpoint");
+        let progress = cache.info.scan_progress.expect("downgraded sweep");
+        assert_eq!(progress.started_plan, initial_plan.unverified_after_mutation());
+        assert_eq!(progress.requested_plan, plan);
+        assert_eq!(cache.info.scan_mutation_origin, Some(initial_plan));
+        assert!(
+            cache.info.scan_source_trees.contains_key(&original),
+            "first live mutation on Replica B must downgrade and retain Replica A's parked SourceTree"
+        );
+        assert!(
+            cache.durable_scan_progress().advanced_from(&before),
+            "first live mutation after clean replica handoff lost durable progress on cycle {cycle}"
+        );
+
+        let mut saw_periodic = false;
+        while let Ok(periodic) = rx.try_recv() {
+            if periodic.info.scan_progress == Some(progress) {
+                assert!(
+                    periodic.info.scan_source_trees.contains_key(&original),
+                    "periodic checkpoint after first mutation must retain downgraded dormant SourceTree"
+                );
+                assert!(periodic.durable_scan_progress().advanced_from(&before));
+                saw_periodic = true;
+            }
+        }
+        assert!(saw_periodic, "expected periodic checkpoint after first live mutation on Replica B");
+
+        // Quantum 4 (Replica A): hand back to Replica A. It must reuse its downgraded
+        // 10-object `bucket/aaa` frontier (observing 14 objects rather than recounting 15),
+        // refuse to certify `snapshot_complete`, and record the 14-object mixed observation.
+        resume(&mut cache, cycle, plan);
+        let tail = scan_one_replica_round(&root, Some(&peer), cache, Default::default()).await;
+        assert!(!tail.finished && !tail.outcome.info.snapshot_complete);
+        let mut cache = tail.outcome;
+        assert_eq!(
+            cache.completed_bucket_observation().expect("mixed observation").entry.objects,
+            14,
+            "Replica A must reuse its parked 10-object aaa/ coverage + 4 root objects"
+        );
+        assert!(!cache.has_scan_position());
+        assert!(cache.info.scan_mutation_origin.is_none());
+
+        // Quantum 5 (Replica A): clean verification pass from scratch counts all 15 objects and certifies.
+        resume(&mut cache, cycle, plan);
+        let clean = scan_one_restart_round(&root, cache, Default::default()).await;
+        assert!(clean.finished && clean.outcome.info.snapshot_complete);
+        assert_eq!(clean.outcome.checked_flatten("bucket").expect("clean root").objects, 15);
+        assert!(clean.outcome.completed_bucket_observation().is_none());
+    }
+
+    async fn check_mutated_prefix(cycle: u64, plan: crate::DataUsageScanPlanDigest) {
+        for compacted in [false, true] {
+            let width = if compacted { 5 } else { usize::MAX };
+            super::super::super::TEST_FORCE_COMPACTION_WIDTH
+                .scope(width, check_resumed_prefix(compacted, cycle, plan))
+                .await;
+        }
+    }
+
+    async fn check_resumed_prefix(compacted: bool, cycle: u64, plan: crate::DataUsageScanPlanDigest) {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().join("disk");
+        let cache = fixture(&root).await;
+        populate_first_prefix(&root).await;
+        // Interrupt enumeration inside the first prefix so it owns a directory stamp.
+        let first = scan_one_restart_round(
+            &root,
+            cache,
+            ScannerCycleBudgetConfig {
+                max_entries: Some(12),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!first.finished);
+        let mut cache = first.outcome;
+        let started = cache.info.scan_progress.expect("initial plan").started_plan;
+        resume(&mut cache, cycle, plan);
+        let resumed = cache.info.scan_progress.expect("resumed plan");
+        assert_eq!((resumed.started_plan, resumed.requested_plan), (started, plan));
+        assert_eq!(started != plan, cycle != 1);
+        assert!(cache.raw_enumeration_page_index_for_parent("bucket/aaa").is_some());
+        let before = cache.durable_scan_progress();
+
+        // Change the prefix after EOF, then exhaust the budget in a later sibling.
+        let disk = open_fixture_disk(&root).await;
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(
+            &owner,
+            ScannerCycleBudgetConfig {
+                max_objects: Some(12),
+                ..Default::default()
+            },
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let force = crate::scanner_io::tests::checkpoint_retry::force("bucket", 1);
+        let second = BEFORE_VERIFY_CURRENT_HOOK
+            .scope(
+                std::cell::RefCell::new(Some(("bucket/aaa".to_owned(), insert_after_eof(&root, "aaa/late")))),
+                scan_data_folder_scoped(
+                    budget.token(),
+                    budget,
+                    vec![disk.clone()],
+                    disk,
+                    cache,
+                    None,
+                    HealScanMode::Normal,
+                    SCANNER_SLEEPER.clone(),
+                    None,
+                    Some(tx),
+                    None,
+                ),
+            )
+            .await;
+        drop(force);
+        let Err(ScannerError::PartialCache(partial)) = second else {
+            panic!("expected a budget checkpoint after the mutation");
+        };
+        let mut cache = DataUsageCache::unmarshal(&partial.marshal_msg().expect("save checkpoint")).expect("reload checkpoint");
+        assert!(
+            cache.durable_scan_progress().advanced_from(&before),
+            "lost durable progress on cycle {cycle}, compacted={compacted}"
+        );
+        assert!(cache.completed_bucket_observation().is_none());
+        let progress = cache.info.scan_progress.expect("saved sweep");
+        assert_eq!(progress.started_plan, started.unverified_after_mutation());
+        assert_eq!(cache.info.scan_mutation_origin, Some(started));
+        assert_eq!(progress.requested_plan, plan);
+        assert_ne!(progress.started_plan, progress.requested_plan);
+        let mut saw_periodic = false;
+        while let Ok(periodic) = rx.try_recv() {
+            if periodic
+                .validated_scan_frontier()
+                .is_some_and(|through| scan_frontier_covers_path("bucket/aaa", through))
+                || periodic
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|d| d.covers_bound_path(&periodic.info, "bucket/aaa"))
+            {
+                assert_eq!(periodic.info.scan_progress, Some(progress));
+                assert_eq!(periodic.info.scan_mutation_origin, Some(started));
+                saw_periodic = true;
+            }
+        }
+        assert!(saw_periodic, "a periodic checkpoint must cover the changed prefix");
+        let peer = temp.path().join("peer");
+        if compacted {
+            assert!(
+                cache
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|d| d.covers_bound_path(&cache.info, "bucket/aaa"))
+            );
+        } else {
+            assert!(
+                cache
+                    .validated_scan_frontier()
+                    .is_some_and(|through| scan_frontier_covers_path("bucket/aaa", through))
+            );
+            // A changed root can discard its directory receipt before a pacing
+            // stop. On the peer, all remaining positions then belong to the
+            // parked source tree until this disk is selected again.
+            cache.info.scan_directory_work.clear();
+            let original = cache.info.scan_directory_source.clone().expect("original source");
+            seed_flat_bucket(&peer, 4).await;
+            populate_first_prefix(&peer).await;
+            resume(&mut cache, cycle, plan);
+            let switched = scan_one_replica_round(
+                &peer,
+                Some(&root),
+                cache,
+                ScannerCycleBudgetConfig {
+                    max_entries: Some(12),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(!switched.finished);
+            cache = switched.outcome;
+            assert!(cache.info.scan_source_trees.contains_key(&original));
+            assert_eq!(cache.info.scan_progress, Some(progress));
+            resume(&mut cache, cycle, plan);
+            let peer_before = cache.durable_scan_progress();
+            let peer_result = BEFORE_VERIFY_CURRENT_HOOK
+                .scope(
+                    std::cell::RefCell::new(Some(("bucket/aaa".to_owned(), insert_after_eof(&peer, "aaa/late")))),
+                    scan_one_replica_round(
+                        &peer,
+                        Some(&root),
+                        cache,
+                        ScannerCycleBudgetConfig {
+                            max_objects: Some(12),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .await;
+            assert!(!peer_result.finished);
+            cache = peer_result.outcome;
+            assert!(
+                cache.info.scan_source_trees.contains_key(&original),
+                "a second mutation discarded the parked replica"
+            );
+            assert!(cache.durable_scan_progress().advanced_from(&peer_before));
+            assert_eq!(cache.info.scan_progress, Some(progress));
+        }
+        resume(&mut cache, cycle, plan);
+        if compacted && started != plan {
+            // Without a producer watch, a changed request restarts a compacted
+            // walk at its pivot. Only membership survives that restart.
+            assert!(cache.info.scan_directory_work.iter().any(DirectoryCheckpoint::is_circular));
+            assert!(
+                cache
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .all(|d| d.progress(&cache.info).is_none())
+            );
+            let recount = scan_one_restart_round(&root, cache, Default::default()).await;
+            assert!(recount.finished && recount.outcome.info.snapshot_complete);
+            assert!(recount.outcome.info.scan_mutation_origin.is_none());
+            assert_eq!(recount.outcome.checked_flatten("bucket").expect("recounted root").objects, 15);
+            assert!(recount.outcome.completed_bucket_observation().is_none());
+            return;
+        }
+        let tail = scan_one_replica_round(&root, (!compacted).then_some(peer.as_path()), cache, Default::default()).await;
+        assert!(!tail.finished && !tail.outcome.info.snapshot_complete);
+        let mut cache = tail.outcome;
+        assert_eq!(cache.completed_bucket_observation().expect("mixed observation").entry.objects, 14);
+        assert!(!cache.has_scan_position());
+        assert!(cache.info.scan_mutation_origin.is_none());
+        resume(&mut cache, cycle, plan);
+        let clean = scan_one_restart_round(&root, cache, Default::default()).await;
+        assert!(clean.finished && clean.outcome.info.snapshot_complete);
+        assert_eq!(clean.outcome.checked_flatten("bucket").expect("clean root").objects, 15);
+        assert!(clean.outcome.completed_bucket_observation().is_none());
+    }
+
+    async fn populate_first_prefix(root: &std::path::Path) {
+        for n in 0..10 {
+            let key = format!("aaa/obj-{n:04}");
+            let data = metadata_for_object_version("bucket", &key, Some(Uuid::from_u128(100 + n)));
+            write_test_object_metadata_bytes(root, "bucket", &key, &data).await;
+        }
+    }
 }

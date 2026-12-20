@@ -432,6 +432,7 @@ fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
     let action_eligible = match action {
         Action::S3Action(
             S3Action::GetObjectAction
+            | S3Action::GetIncompleteUploadAction
             | S3Action::GetObjectVersionAction
             | S3Action::GetObjectTaggingAction
             | S3Action::GetObjectVersionTaggingAction

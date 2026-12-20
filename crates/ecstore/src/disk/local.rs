@@ -135,8 +135,22 @@ use tokio::time::{Instant, Sleep, interval_at, timeout};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// Validate the namespace guards shared by local and simulated file appends.
+pub(crate) fn validate_append_scope(root: &Path, io_root: &Path, volume: &str, path: &str) -> Result<()> {
+    multipart_staging::reject_native_control_write(root, io_root, volume, path)?;
+    multipart_staging::reject_reserved_anchor(path)?;
+    multipart_staging::reject_noncanonical_scope(root, io_root, volume, path)?;
+    pool_meta_native::reject_raw_path(root, volume, path)?;
+    if volume == RUSTFS_META_MULTIPART_BUCKET {
+        return Err(DiskError::ConditionalDeleteConflict);
+    }
+    Ok(())
+}
+
 // Bound outstanding filesystem jobs and metadata buffers per disk request.
 const PART_METADATA_READ_CONCURRENCY: usize = 8;
+// Bound the per-disk memory of paths whose append directory chain is known durable.
+const APPEND_DIRECTORY_SYNC_CACHE_LIMIT: usize = 4096;
 
 // Keep independent forward transactions bounded without reordering aliases,
 // parent/child keys, rollback, or legacy operations.
@@ -1898,6 +1912,11 @@ async fn remove_version_delete_markers(
         }
     }
     Ok(())
+}
+
+enum DeleteBatchPreparation<'a> {
+    Parallel(usize),
+    Guarded(&'a CurrentDeleteGeneration),
 }
 
 struct DeleteVersionMutation {
@@ -9367,6 +9386,7 @@ pub struct LocalDisk {
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
     volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
+    append_directory_synced: Arc<ParkingLotMutex<HashSet<PathBuf>>>,
     #[cfg(unix)]
     pool_meta_durable_head: ParkingLotMutex<Option<pool_meta_native::DurableHeadReceipt>>,
 }
@@ -10288,6 +10308,7 @@ impl LocalDisk {
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
             volume_mutation_fences: volume_mutation_fence_registry(&root),
+            append_directory_synced: Arc::new(ParkingLotMutex::new(HashSet::new())),
             #[cfg(unix)]
             pool_meta_durable_head: ParkingLotMutex::new(None),
         };
@@ -11413,6 +11434,7 @@ impl LocalDisk {
     ) -> Vec<Option<Error>> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         let concurrency = delete_version_batch_concurrency(&versions, &opts);
+        let batch_width = concurrency.min(versions.len());
         let mut errors = vec![None; versions.len()];
         let mut pending = stream::iter(
             versions
@@ -11423,7 +11445,14 @@ impl LocalDisk {
                     let options = &opts;
                     async move {
                         let error = self
-                            .delete_versions_internal(volume, &version.name, &version.versions, options, owner)
+                            .delete_versions_guarded_internal(
+                                volume,
+                                &version.name,
+                                &version.versions,
+                                options,
+                                owner,
+                                (batch_width > 1).then_some(DeleteBatchPreparation::Parallel(batch_width)),
+                            )
                             .await
                             .err();
                         (index, error)
@@ -11464,7 +11493,7 @@ impl LocalDisk {
                     &version.group.versions,
                     &opts,
                     namespace_owner.clone(),
-                    Some(&version.expected_current),
+                    Some(DeleteBatchPreparation::Guarded(&version.expected_current)),
                 )
                 .await
                 .err(),
@@ -11724,6 +11753,7 @@ impl LocalDisk {
                         metadata_lock,
                         volume_lock: volume_lock_opt,
                     }),
+                    1,
                 )
                 .await?
         {
@@ -12884,6 +12914,7 @@ impl LocalDisk {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // debug!("delete_file {:?}\n base_path:{:?}", &delete_path, &base_path);
+            invalidate_append_directory_synced(&self.append_directory_synced, delete_path);
 
             if is_root_path(base_path) || is_root_path(delete_path) {
                 // debug!("delete_file skip {:?}", &delete_path);
@@ -13098,6 +13129,7 @@ impl LocalDisk {
                 .await?;
             }
 
+            invalidate_append_directory_synced(&self.append_directory_synced, delete_path);
             // debug!("delete_file done {:?}", &delete_path);
             Ok(())
         })
@@ -13582,6 +13614,7 @@ impl LocalDisk {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn delete_versions_internal(
         &self,
         volume: &str,
@@ -13601,7 +13634,7 @@ impl LocalDisk {
         fis: &[FileInfo],
         opts: &DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
-        expected_current: Option<&CurrentDeleteGeneration>,
+        preparation: Option<DeleteBatchPreparation<'_>>,
     ) -> Result<()> {
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
@@ -13655,10 +13688,14 @@ impl LocalDisk {
             .await;
         }
 
-        // With the delete log on, DeleteObjects keys take the fused fast path
-        // of DeleteObject (one version, no generation guard), so they log too.
-        if self.delete_log.is_some()
-            && expected_current.is_none()
+        // Reuse DeleteObject's preparation and receipt for one version per
+        // key. Guarded deletes must compare the generation before staging.
+        let (expected_current, batch_width) = match preparation {
+            Some(DeleteBatchPreparation::Guarded(expected)) => (Some(expected), 1),
+            Some(DeleteBatchPreparation::Parallel(width)) => (None, width),
+            None => (None, 1),
+        };
+        if expected_current.is_none()
             && let [fi] = fis
             && let Some(rollback_dir) = opts.old_data_dir
             && let Some(()) = self
@@ -13670,6 +13707,7 @@ impl LocalDisk {
                     rollback_dir,
                     namespace_owner.clone(),
                     None,
+                    batch_width,
                 )
                 .await?
         {
@@ -17264,6 +17302,13 @@ fn control_file_matches(mut file: impl std::io::Read, mut expected: Option<&[u8]
     }
 }
 
+fn invalidate_append_directory_synced(cache: &ParkingLotMutex<HashSet<PathBuf>>, path: &Path) {
+    let mut synced = cache.lock();
+    if !synced.is_empty() {
+        synced.retain(|cached| !cached.starts_with(path));
+    }
+}
+
 #[async_trait::async_trait]
 impl DiskAPI for LocalDisk {
     async fn list_multipart_index_roots(
@@ -17543,6 +17588,61 @@ impl DiskAPI for LocalDisk {
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
         crate::hp_guard!("LocalDisk::write_all");
         self.write_all_public(volume, path, data).await
+    }
+
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        validate_append_scope(&self.root, self.io_root(), volume, path)?;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+        if !skip_access_checks(volume) {
+            cached_access(&volume_dir)
+                .await
+                .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
+        }
+        check_path_length(file_path.to_string_lossy().as_ref())?;
+        let parent = file_path.parent().map(Path::to_path_buf).ok_or(DiskError::InvalidPath)?;
+        let root = self.publication_root.clone();
+        let publication_volume_dir = volume_dir.clone();
+        let crash_key = path.to_owned();
+        let append_directory_synced = Arc::clone(&self.append_directory_synced);
+        self.io_backend.invalidate_cached_fd(volume, path).await;
+        let result = self
+            .blocking_queue
+            .run_fsync_cancellable(move |is_cancelled| {
+                if is_cancelled() {
+                    return Err(std::io::Error::other("blocking namespace operation cancelled"));
+                }
+                os::record_native_publication(&file_path);
+                let directories = os::mkdir_all_below_existing_base_std(&parent, &publication_volume_dir, &root)?;
+                dir_listing_cache::with_namespace_change([file_path.as_path()], || {
+                    let directories_synced = append_directory_synced.lock().contains(&file_path);
+                    let mut file = root.open_append(&file_path)?;
+                    std::io::Write::write_all(&mut file, data.as_ref())?;
+                    if crash_inject::should_crash_at(CrashPoint::AppendAfterWriteBeforeFsync, &crash_key) {
+                        return Err(std::io::Error::other("injected append crash after write before fsync"));
+                    }
+                    file.sync_data()?;
+                    drop(file);
+                    if !directories_synced {
+                        #[cfg(unix)]
+                        os::fsync_directory_guard_std(&directories, &parent, &publication_volume_dir)?;
+                        #[cfg(not(unix))]
+                        {
+                            let _ = &directories;
+                            os::fsync_dir_std(&parent)?;
+                        }
+                        let mut synced = append_directory_synced.lock();
+                        if synced.len() >= APPEND_DIRECTORY_SYNC_CACHE_LIMIT {
+                            synced.clear();
+                        }
+                        synced.insert(file_path.clone());
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        self.io_backend.invalidate_cached_fd(volume, path).await;
+        result.map_err(to_file_error)?;
+        Ok(())
     }
 
     async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
@@ -20426,6 +20526,7 @@ impl DiskAPI for LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
         let p = self.io_get_bucket_path(volume)?;
+        invalidate_append_directory_synced(&self.append_directory_synced, &p);
         let volume_mutation_guard = Arc::new(os::disk_volume_mutation_lock(&self.root, volume).write_owned().await);
 
         // Fence any in-flight native `make_volume` worker for this volume: wait for

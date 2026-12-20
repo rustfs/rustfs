@@ -11,6 +11,33 @@ pub struct ObservedBucketUsage {
     pub objects: u64,
     pub size: u64,
     pub completed_at: SystemTime,
+    /// Number of expected logical sources in the verified traversal.
+    #[serde(skip)]
+    pub sources: u64,
+    /// Newest `(scanner_epoch, scanner_cycle)` among the contributing sources.
+    #[serde(skip)]
+    pub newest_source: (u64, u64),
+}
+
+impl ObservedBucketUsage {
+    /// Show the verified observation as completed scan progress without replacing totals.
+    pub fn scan_progress(&self) -> Option<BucketScanProgress> {
+        let updated_at = u64::try_from(self.completed_at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        if updated_at == 0 || self.sources == 0 {
+            return None;
+        }
+        Some(BucketScanProgress {
+            stage: rustfs_data_usage::BucketScanStage::Completed,
+            updated_at,
+            objects: Some(self.objects),
+            size: Some(self.size),
+            sources_observed: self.sources,
+            sources_total: self.sources,
+            partial: false,
+            converged: true,
+            blocker: None,
+        })
+    }
 }
 
 /// Response-only view of persisted usage. Estimates are separate from certified totals.
@@ -89,10 +116,6 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT,
     )
     .await;
-    let mut observed_buckets = HashMap::new();
-    if healthy {
-        collect_observed_buckets(&raw, &incarnations, None, &mut observed_buckets);
-    }
     // Check initial eligibility on unfiltered durable history. A timed-out or
     // unauthorized identity must never turn an existing row into a first scan.
     let mut initial_scan_progress = if history_available && initial_snapshot_available(&raw, source) {
@@ -100,6 +123,10 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     } else {
         HashMap::new()
     };
+    let mut observed_buckets = HashMap::new();
+    if healthy {
+        collect_observed_buckets(&raw, &incarnations, None, &mut observed_buckets);
+    }
     let usage = project_completed_bucket_usage(raw, source, certified, &incarnations, buckets)?;
     initial_scan_progress.retain(|bucket, _| !usage.buckets_usage.contains_key(bucket));
     let mut unmeasured_buckets = buckets
@@ -109,9 +136,14 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         .collect::<Vec<_>>();
     unmeasured_buckets.sort();
     unmeasured_buckets.dedup();
+    let certifications = usage
+        .buckets_usage
+        .iter()
+        .filter_map(|(bucket, row)| row.usage_certification.map(|certificate| (bucket.clone(), certificate)))
+        .collect::<HashMap<_, _>>();
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     if healthy
-        && !unmeasured_buckets.is_empty()
+        && !buckets.is_empty()
         && let Ok(Ok(Some(companion))) = tokio::time::timeout_at(deadline, load_observed_data_usage_snapshot(store.clone())).await
         && companion.usage_snapshot_authoritative_baseline == Some(baseline)
     {
@@ -123,7 +155,11 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         incarnations.extend(current_admin_bucket_incarnations(store, missing, deadline).await);
         collect_observed_buckets(&companion, &incarnations, Some(baseline), &mut observed_buckets);
     }
-    observed_buckets.retain(|bucket, _| !usage.buckets_usage.contains_key(bucket));
+    observed_buckets.retain(|bucket, observed| {
+        certifications
+            .get(bucket)
+            .is_none_or(|certificate| observed.newest_source > (certificate.epoch, certificate.cycle))
+    });
     Ok(AdminUsageSnapshot {
         usage,
         snapshot_view: true,
@@ -140,9 +176,15 @@ fn collect_observed_buckets(
     rows: &mut HashMap<String, ObservedBucketUsage>,
 ) {
     for (bucket, observation) in snapshot.verified_bucket_observations(incarnations, observed_against) {
+        let newest_source = observation
+            .sources
+            .iter()
+            .map(|source| (source.scanner_epoch, source.scanner_cycle))
+            .max()
+            .unwrap_or_default();
         if rows
             .get(bucket)
-            .is_none_or(|previous| observation.completed_at > previous.completed_at)
+            .is_none_or(|previous| (newest_source, observation.completed_at) > (previous.newest_source, previous.completed_at))
         {
             rows.insert(
                 bucket.clone(),
@@ -150,6 +192,8 @@ fn collect_observed_buckets(
                     objects: observation.usage.objects_count,
                     size: observation.usage.size,
                     completed_at: observation.completed_at,
+                    sources: u64::try_from(observation.sources.len()).unwrap_or(u64::MAX),
+                    newest_source,
                 },
             );
         }

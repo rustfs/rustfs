@@ -369,11 +369,55 @@ fn smoke_fuzz_iam_policy_eval() {
                 assert!(Policy::parse_config(input).is_err(), "{name} must be rejected by Policy::parse_config");
                 verified_seeds += 1;
             }
+            "seed-cors-action-aliases.json" => {
+                let policy =
+                    Policy::parse_config(input).unwrap_or_else(|err| panic!("{name} must parse AWS/RustFS CORS aliases: {err}"));
+                rt.block_on(async {
+                    let groups = Some(vec!["ops".to_string()]);
+                    let claims: HashMap<String, Value> = HashMap::from([("sub".to_string(), json!("alice"))]);
+                    let conds = iam_conditions("10.42.0.9", "alice");
+
+                    let get_cors = Args {
+                        account: "alice",
+                        groups: &groups,
+                        action: Action::S3Action(S3Action::GetBucketCorsAction),
+                        bucket: "prod-bkt",
+                        conditions: &conds,
+                        is_owner: false,
+                        object: "",
+                        claims: &claims,
+                        deny_only: false,
+                    };
+                    assert!(
+                        policy.is_allowed(&get_cors).await,
+                        "{name} must allow GetBucketCorsAction granted via s3:GetBucketCORS"
+                    );
+
+                    let delete_cors = Args {
+                        action: Action::S3Action(S3Action::DeleteBucketCorsAction),
+                        ..get_cors.clone()
+                    };
+                    assert!(
+                        policy.is_allowed(&delete_cors).await,
+                        "{name} must allow DeleteBucketCorsAction granted via s3:DeleteBucketCORS"
+                    );
+
+                    let put_cors = Args {
+                        action: Action::S3Action(S3Action::PutBucketCorsAction),
+                        ..get_cors
+                    };
+                    assert!(
+                        !policy.is_allowed(&put_cors).await,
+                        "{name} must let s3:PutBucketCors Deny override s3:PutBucketCORS Allow"
+                    );
+                });
+                verified_seeds += 1;
+            }
             _ => {}
         }
         rustfs_fuzz::fuzz_iam_policy_eval(input);
     }
-    assert_eq!(verified_seeds, 4, "expected all 4 committed IAM seeds to be verified");
+    assert_eq!(verified_seeds, 5, "expected all 5 committed IAM seeds to be verified");
 
     let mut corpus = synthetic_corpus(0x1A40_9011_0003, 64);
     // Explicit Deny + Allow collision seed
@@ -925,5 +969,16 @@ fn smoke_fuzz_delete_legacy_ambiguous_issue_9669() {
     }
     for input in synthetic_corpus(0x9669_DEAD_BEEF, 96) {
         rustfs_fuzz::fuzz_delete_legacy_ambiguous(&input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_multipart_list_parts_quorum_issue_10678() {
+    let committed = committed_corpus("fuzz_multipart_list_parts_quorum");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_multipart_list_parts_quorum(input);
+    }
+    for input in synthetic_corpus(0x1067_8EC2_EC04, 128) {
+        rustfs_fuzz::fuzz_multipart_list_parts_quorum(&input);
     }
 }

@@ -50,6 +50,8 @@ jobs:
       actions: read
       packages: write
       security-events: write
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       COMPLETE_RUN: ${{ inputs.complete_run_id }}
@@ -72,6 +74,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y skopeo
           aws --version
+      - name: Install pinned Cosign
+        run: |
+          bash scripts/release/install_cosign.sh "$RUNNER_TEMP/cosign"
+          echo "COSIGN_BIN=$RUNNER_TEMP/cosign" >> "$GITHUB_ENV"
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: rustfs
@@ -91,7 +97,40 @@ jobs:
           install -m 600 "$HOME/.docker/config.json" "$RUNNER_TEMP/registry-auth.json"
           echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/registry-auth.json" >> "$GITHUB_ENV"
       - name: Promote verified version
+        id: promote
         run: python3 scripts/release/publish.py version --run-id "$COMPLETE_RUN" --digest "$MANIFEST_SHA" --directory sealed
+      - name: Attest musl image provenance
+        if: steps.promote.outputs.provenance_musl_needed == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: attestation/subject-musl.txt
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: attestation/provenance-predicate.json
+          create-storage-record: false
+      - name: Attest glibc image provenance
+        if: steps.promote.outputs.provenance_gnu_needed == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: attestation/subject-gnu.txt
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: attestation/provenance-predicate.json
+          create-storage-record: false
+      - name: Attest musl image SBOM
+        if: steps.promote.outputs.sbom_musl_needed == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: attestation/subject-musl.txt
+          sbom-path: sealed/rustfs-${{ needs.verify.outputs.version }}.sbom.cdx.json
+          create-storage-record: false
+      - name: Attest glibc image SBOM
+        if: steps.promote.outputs.sbom_gnu_needed == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: attestation/subject-gnu.txt
+          sbom-path: sealed/rustfs-${{ needs.verify.outputs.version }}.sbom.cdx.json
+          create-storage-record: false
+      - name: Finalize verified publication
+        run: python3 scripts/release/publish.py finalize --run-id "$COMPLETE_RUN" --digest "$MANIFEST_SHA" --directory sealed
       - name: Publish accepted musl amd64 scan
         uses: github/codeql-action/upload-sarif@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4
         with:
@@ -129,6 +168,7 @@ jobs:
       contents: write
       actions: read
       packages: write
+      attestations: read
     env:
       GH_TOKEN: ${{ github.token }}
       COMPLETE_RUN: ${{ inputs.complete_run_id }}
@@ -151,6 +191,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y skopeo
           aws --version
+      - name: Install pinned Cosign
+        run: |
+          bash scripts/release/install_cosign.sh "$RUNNER_TEMP/cosign"
+          echo "COSIGN_BIN=$RUNNER_TEMP/cosign" >> "$GITHUB_ENV"
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: rustfs

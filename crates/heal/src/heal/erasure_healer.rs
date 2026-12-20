@@ -63,6 +63,23 @@ const NEW_VERSION_SKIP_GRACE_SECS: u64 = 60;
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 const DEFAULT_REPLACEMENT_PAGE_OBJECT_CONCURRENCY: usize = 2;
 const REPLACEMENT_OBJECT_MAX_RETRIES: u32 = 2;
+/// Cluster configuration (IAM, server and service settings) kept in the system
+/// bucket. User bucket passes never list it, so replacement heals it explicitly.
+const SYSTEM_CONFIG_PREFIX: &str = "config/";
+
+// Only ordinary, individually deletable IAM entries can be stale after a
+// quorum delete. In particular, never excuse missing startup configuration.
+fn deletable_iam_entry(object: &str) -> bool {
+    let Some(path) = object.strip_prefix("config/iam/") else { return false };
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("users"), Some(name), Some("identity.json"), None) | (Some("policies"), Some(name), Some("policy.json"), None) => {
+            !name.is_empty()
+        }
+        (Some("policydb"), Some("users"), Some(file), None) => file.strip_suffix(".json").is_some_and(|name| !name.is_empty()),
+        _ => false,
+    }
+}
 
 fn should_skip_new_version(mod_time_unix_nanos: Option<i128>, started_at_secs: u64) -> bool {
     let Some(mod_time_unix_nanos) = mod_time_unix_nanos else {
@@ -1007,6 +1024,18 @@ impl ErasureSetHealer {
                 checkpoint_manager,
             )
             .await?;
+            self.heal_replacement_system_config(
+                set_disk_id,
+                &mut ErasureSetPassCounters {
+                    processed_objects: &mut processed_objects,
+                    successful_objects: &mut successful_objects,
+                    failed_objects: &mut failed_objects,
+                    skipped_objects: &mut skipped_objects,
+                },
+                resume_manager,
+                checkpoint_manager,
+            )
+            .await?;
         }
 
         if !unresolved_delete_recovery && resume_manager.get_state().await.delete_recovery_rescan_pending {
@@ -1388,6 +1417,385 @@ impl ErasureSetHealer {
                     },
                     disposition,
                     detail: Some("Pool metadata repair has no canonical object receipt".to_string()),
+                },
+                u32::from(!matches!(checkpoint_outcome, CheckpointObjectOutcome::Processed)),
+            )
+        });
+        self.record_checkpoint_outcome(checkpoint_manager, outcome_record, canonical)
+            .await?;
+        resume_manager
+            .update_progress_with_bytes(
+                *counters.processed_objects,
+                *counters.successful_objects,
+                *counters.failed_objects,
+                *counters.skipped_objects,
+                bytes_processed,
+            )
+            .await?;
+        resume_manager
+            .set_skipped_version_counts(skipped_new_versions, skipped_ilm_expired)
+            .await?;
+        if counter_unknown {
+            resume_manager.mark_counter_unknown().await?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the cluster configuration under `.rustfs.sys/config/` on the
+    /// replacement targets before the generation can complete.
+    ///
+    /// The bucket pass covers user buckets and `pool.bin` only. IAM and server
+    /// configuration live in the system bucket, and some objects are read only
+    /// at startup (`config/iam/format.json`), so read repair never restores them
+    /// on a replaced drive. Once a second drive of the set is replaced, such an
+    /// object falls below read quorum and every IAM write fails. The source
+    /// walk lists what the set's other drives hold, so each object is healed by
+    /// the set that owns it. A listing those drives cannot prove complete is
+    /// a skip: the replacement stays incomplete and retries rather than
+    /// verifying without its configuration.
+    async fn heal_replacement_system_config(
+        &self,
+        set_disk_id: &str,
+        counters: &mut ErasureSetPassCounters<'_>,
+        resume_manager: &ResumeManager,
+        checkpoint_manager: &CheckpointManager,
+    ) -> Result<()> {
+        let target_endpoints = if self.pool_metadata_target_endpoints.is_empty() {
+            self.target_endpoints.as_ref()
+        } else {
+            self.pool_metadata_target_endpoints.as_ref()
+        };
+        let target_scoped_recreate = !self.heal_opts.dry_run && self.heal_opts.recreate && !target_endpoints.is_empty();
+        if self.replacement_task_id.is_none() && !target_scoped_recreate {
+            return Ok(());
+        }
+        if target_endpoints.is_empty() {
+            return Err(Error::TaskExecutionFailed {
+                message: "Replacement system configuration heal requires target endpoints".to_string(),
+            });
+        }
+
+        let mut token: Option<String> = None;
+        loop {
+            if self.cancel_token.is_cancelled() {
+                return Err(Error::TaskCancelled);
+            }
+            let page = self
+                .storage
+                .list_versions_for_replacement_heal_page(
+                    set_disk_id,
+                    RUSTFS_META_BUCKET,
+                    SYSTEM_CONFIG_PREFIX,
+                    token.as_deref(),
+                    target_endpoints,
+                )
+                .await;
+            let (items, next, truncated) = match page {
+                Ok(page) => page,
+                Err(err @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(err),
+                Err(err) => {
+                    return self
+                        .skip_incomplete_system_config_listing(set_disk_id, &err, counters, resume_manager)
+                        .await;
+                }
+            };
+            for item in items {
+                if self.cancel_token.is_cancelled() {
+                    return Err(Error::TaskCancelled);
+                }
+                self.heal_replacement_system_config_object(
+                    set_disk_id,
+                    &item.name,
+                    item.version_id.as_deref(),
+                    target_endpoints,
+                    counters,
+                    resume_manager,
+                    checkpoint_manager,
+                )
+                .await?;
+            }
+            token = next_heal_listing_token(RUSTFS_META_BUCKET, SYSTEM_CONFIG_PREFIX, next, truncated)?;
+            if token.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Count a system configuration listing the source drives could not prove
+    /// complete as one skipped item, so the pass ends incomplete and the
+    /// replacement retries instead of verifying.
+    async fn skip_incomplete_system_config_listing(
+        &self,
+        set_disk_id: &str,
+        err: &Error,
+        counters: &mut ErasureSetPassCounters<'_>,
+        resume_manager: &ResumeManager,
+    ) -> Result<()> {
+        warn!(
+            target: "rustfs::heal::erasure_healer",
+            event = EVENT_HEAL_ERASURE_BUCKET_STATE,
+            component = LOG_COMPONENT_HEAL,
+            subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+            set_disk_id,
+            bucket = RUSTFS_META_BUCKET,
+            prefix = SYSTEM_CONFIG_PREFIX,
+            state = "transient_skip",
+            error = %err,
+            "Replacement system configuration listing incomplete"
+        );
+        let telemetry_unknown = !increment_counter(counters.skipped_objects);
+        let bytes_processed = {
+            let mut progress = self.progress.write().await;
+            let bytes_processed = progress.bytes_processed;
+            progress.update_object_progress(
+                *counters.processed_objects,
+                *counters.successful_objects,
+                *counters.failed_objects,
+                *counters.skipped_objects,
+                bytes_processed,
+            );
+            if telemetry_unknown {
+                progress.mark_unknown();
+            }
+            bytes_processed
+        };
+        resume_manager
+            .update_progress_with_bytes(
+                *counters.processed_objects,
+                *counters.successful_objects,
+                *counters.failed_objects,
+                *counters.skipped_objects,
+                bytes_processed,
+            )
+            .await?;
+        if telemetry_unknown {
+            resume_manager.mark_counter_unknown().await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn heal_replacement_system_config_object(
+        &self,
+        set_disk_id: &str,
+        object: &str,
+        version_id: Option<&str>,
+        target_endpoints: &[String],
+        counters: &mut ErasureSetPassCounters<'_>,
+        resume_manager: &ResumeManager,
+        checkpoint_manager: &CheckpointManager,
+    ) -> Result<()> {
+        let object_key = format!("{RUSTFS_META_BUCKET}/{object}");
+        let checkpoint_key = compose_key(&object_key, version_id);
+        if checkpoint_manager.is_object_settled(&checkpoint_key).await {
+            return Ok(());
+        }
+
+        self.verify_replacement_identity_fence("system configuration").await?;
+        resume_manager
+            .set_current_item(Some(RUSTFS_META_BUCKET.to_string()), Some(object.to_string()))
+            .await?;
+
+        // A replacement must never delete system configuration to make
+        // progress, even when a scoped recreate requests dangling cleanup.
+        let config_opts = HealOpts {
+            remove: false,
+            ..self.heal_opts
+        };
+        let (item, error) = self
+            .storage
+            .heal_object(RUSTFS_META_BUCKET, object, version_id, &config_opts)
+            .await
+            .unwrap_or_else(|err| (HealResultItem::default(), Some(err)));
+        let object_size = result_object_size_u64(&item);
+        let result = match error {
+            None if target_outcomes_complete(&item, target_endpoints) => {
+                match self
+                    .storage
+                    .replacement_targets_have_version(RUSTFS_META_BUCKET, object, version_id, &config_opts, target_endpoints)
+                    .await
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(Error::transient_skip(format!(
+                        "Skipped replacement system configuration heal for {object} because target readback did not confirm the committed version"
+                    ))),
+                    Err(err) => Err(Error::transient_skip(format!(
+                        "Skipped replacement system configuration heal for {object} because target readback failed: {err}"
+                    ))),
+                }
+            }
+            None => Err(Error::transient_skip(format!(
+                "Skipped replacement system configuration heal for {object} because a replacement target was not committed"
+            ))),
+            Some(err @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(err),
+            Some(err) => {
+                if matches!(
+                    err,
+                    Error::Storage(super::EcstoreError::ErasureReadQuorum | super::EcstoreError::InsufficientReadQuorum(..))
+                ) && deletable_iam_entry(object)
+                    && version_id.is_none_or(|id| id.is_empty() || uuid::Uuid::parse_str(id).is_ok_and(|id| id.is_nil()))
+                {
+                    match self
+                        .storage
+                        .replacement_iam_remnant(object, &config_opts, target_endpoints)
+                        .await
+                    {
+                        Ok(true) => {
+                            // A resumed pass must recheck the key in case a new write has established quorum.
+                            debug!(
+                                target: "rustfs::heal::erasure_healer",
+                                event = EVENT_HEAL_ERASURE_OBJECT_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                                state = "iam_remnant",
+                                set_disk_id,
+                                "Replacement left subquorum IAM metadata in place"
+                            );
+                            return Ok(());
+                        }
+                        Err(stop @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(stop),
+                        // An inconclusive probe leaves the original quorum error for
+                        // the pass-level readiness check and bounded retry.
+                        Ok(false) | Err(_) => {}
+                    }
+                }
+                match Self::classify_heal_object_error(&err) {
+                    HealObjectOutcome::Absent => Ok(()),
+                    HealObjectOutcome::DanglingDeleteDeferred { retry_not_before } => {
+                        Err(Error::DanglingDeleteDeferred { retry_not_before })
+                    }
+                    HealObjectOutcome::Transient => Err(Error::transient_skip(format!(
+                        "Skipped replacement system configuration heal for {object} due to transient error: {err}"
+                    ))),
+                    HealObjectOutcome::Failed => Err(err),
+                }
+            }
+        };
+
+        let mut bytes_processed = self.progress.read().await.bytes_processed;
+        let mut telemetry_unknown = false;
+        let checkpoint_outcome = match result {
+            Ok(()) => {
+                telemetry_unknown |= !increment_counter(counters.successful_objects);
+                telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
+                debug!(
+                    target: "rustfs::heal::erasure_healer",
+                    event = EVENT_HEAL_ERASURE_OBJECT_STATE,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                    set_disk_id,
+                    bucket = RUSTFS_META_BUCKET,
+                    object,
+                    state = "healed",
+                    "Replacement system configuration healed"
+                );
+                CheckpointObjectOutcome::Processed
+            }
+            Err(err) if matches!(err, Error::TransientSkip { .. } | Error::DanglingDeleteDeferred { .. }) => {
+                let message = err.to_string();
+                telemetry_unknown |= !increment_counter(counters.skipped_objects);
+                telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
+                warn!(
+                    target: "rustfs::heal::erasure_healer",
+                    event = EVENT_HEAL_ERASURE_OBJECT_STATE,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                    set_disk_id,
+                    bucket = RUSTFS_META_BUCKET,
+                    object,
+                    state = "transient_skip",
+                    error = %message,
+                    "Replacement system configuration heal skipped due to transient error"
+                );
+                match err {
+                    Error::DanglingDeleteDeferred { retry_not_before } => {
+                        CheckpointObjectOutcome::DeferredDanglingDelete { retry_not_before }
+                    }
+                    _ => CheckpointObjectOutcome::Skipped,
+                }
+            }
+            Err(err) => {
+                telemetry_unknown |= !increment_counter(counters.failed_objects);
+                telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
+                warn!(
+                    target: "rustfs::heal::erasure_healer",
+                    event = EVENT_HEAL_ERASURE_OBJECT_STATE,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                    set_disk_id,
+                    bucket = RUSTFS_META_BUCKET,
+                    object,
+                    state = "failed",
+                    error = %err,
+                    "Replacement system configuration heal failed"
+                );
+                CheckpointObjectOutcome::Failed
+            }
+        };
+
+        telemetry_unknown |= !increment_counter(counters.processed_objects);
+        let (outcome_record, counter_unknown, skipped_new_versions, skipped_ilm_expired) = {
+            let mut progress = self.progress.write().await;
+            progress.set_current_object(Some(object_key.clone()));
+            progress.update_object_progress(
+                *counters.processed_objects,
+                *counters.successful_objects,
+                *counters.failed_objects,
+                *counters.skipped_objects,
+                bytes_processed,
+            );
+            if telemetry_unknown {
+                progress.mark_unknown();
+            }
+            (
+                CheckpointObjectOutcomeRecord {
+                    object: checkpoint_key,
+                    outcome: checkpoint_outcome,
+                    successful: progress.objects_healed,
+                    failed: progress.objects_failed,
+                    skipped: progress.skipped_objects,
+                    bytes: progress.bytes_processed,
+                    skipped_new_versions: progress.skipped_new_versions,
+                    skipped_ilm_expired: progress.skipped_ilm_expired,
+                    counter_unknown: progress.counter_unknown,
+                },
+                progress.counter_unknown,
+                progress.skipped_new_versions,
+                progress.skipped_ilm_expired,
+            )
+        };
+        let canonical = self.admin_task.as_ref().map(|_| {
+            use super::outcome::{
+                HealDeferredReason, HealFailureClass, HealObjectDisposition, HealObjectIdentity, HealObjectKind,
+                HealObjectOutcome,
+            };
+            let disposition = match checkpoint_outcome {
+                CheckpointObjectOutcome::Processed => HealObjectDisposition::Unknown,
+                CheckpointObjectOutcome::Skipped => HealObjectDisposition::Deferred {
+                    reason: HealDeferredReason::TransientExistenceCheck,
+                    retry_not_before: None,
+                },
+                CheckpointObjectOutcome::DeferredDanglingDelete { retry_not_before } => HealObjectDisposition::Deferred {
+                    reason: HealDeferredReason::DanglingDeleteGrace,
+                    retry_not_before: UNIX_EPOCH.checked_add(Duration::from_secs(retry_not_before)),
+                },
+                CheckpointObjectOutcome::Failed => HealObjectDisposition::Failed(HealFailureClass::Permanent),
+            };
+            (
+                HealObjectOutcome {
+                    deep_check_observed: false,
+                    quorum_selected_data_dir: None,
+                    identity: HealObjectIdentity {
+                        kind: HealObjectKind::Metadata,
+                        bucket: RUSTFS_META_BUCKET.to_string(),
+                        object: object.to_string(),
+                        version_id: version_id.map(str::to_string),
+                        bucket_incarnation_id: None,
+                        pool_index: self.heal_opts.pool,
+                        set_index: self.heal_opts.set,
+                    },
+                    disposition,
+                    detail: Some("System configuration repair has no canonical object receipt".to_string()),
                 },
                 u32::from(!matches!(checkpoint_outcome, CheckpointObjectOutcome::Processed)),
             )
@@ -2707,6 +3115,12 @@ mod resume_loop_tests {
         bucket_discovery_error: Mutex<Option<EcstoreError>>,
         bucket_discovery_scopes: Mutex<Vec<Option<crate::heal::storage_api::storage::DiskSetSelector>>>,
         bucket_pages: Mutex<HashMap<String, Page>>,
+        /// Fail every source listing, as when too few source drives answer.
+        fail_replacement_listing: AtomicBool,
+        iam_remnant: AtomicBool,
+        iam_probe_error: Mutex<Option<Error>>,
+        /// Replacement targets passed to each source listing.
+        replacement_listing_targets: Mutex<Vec<Vec<String>>>,
         incarnations: Mutex<HashMap<String, uuid::Uuid>>,
         receipts: Mutex<HashMap<String, Option<crate::heal::outcome::HealObjectDisposition>>>,
         receipt_mismatch: Mutex<Option<&'static str>>,
@@ -2808,6 +3222,8 @@ mod resume_loop_tests {
                 .lock()
                 .expect("bucket pages")
                 .keys()
+                // Like the real store, never report the system bucket as a user bucket.
+                .filter(|name| name.as_str() != RUSTFS_META_BUCKET)
                 .map(|name| BucketInfo {
                     name: name.clone(),
                     ..Default::default()
@@ -2985,6 +3401,14 @@ mod resume_loop_tests {
             self.validate_bucket_incarnation(bucket, Some(expected)).await?;
             self.heal_replacement_bucket_metadata(bucket, opts, targets).await
         }
+        async fn replacement_iam_remnant(&self, _object: &str, opts: &HealOpts, targets: &[String]) -> Result<bool> {
+            assert!(!opts.remove);
+            assert_eq!(targets, ["replacement-a"]);
+            if let Some(error) = self.iam_probe_error.lock().expect("IAM probe fault").take() {
+                return Err(error);
+            }
+            Ok(self.iam_remnant.load(Ordering::SeqCst))
+        }
         async fn replacement_targets_have_version(
             &self,
             _bucket: &str,
@@ -3019,6 +3443,13 @@ mod resume_loop_tests {
             if self.fail_listing.load(Ordering::SeqCst) || self.fail_listing_buckets.lock().unwrap().contains(bucket) {
                 return Err(Error::other("injected listing failure"));
             }
+            if bucket == RUSTFS_META_BUCKET {
+                // System configuration is listed only when a test places it there.
+                return Ok(match self.bucket_pages.lock().expect("bucket pages").get(bucket).cloned() {
+                    Some(p) if continuation_token.is_none() => (p.items, p.next, p.truncated),
+                    _ => (Vec::new(), None, false),
+                });
+            }
             let key = continuation_token.map(str::to_string);
             let page = self.pages.lock().unwrap().get(&key).cloned().or_else(|| {
                 continuation_token
@@ -3040,6 +3471,24 @@ mod resume_loop_tests {
             include: bool,
         ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
             self.list_objects_for_heal_page(bucket, prefix, token, include).await
+        }
+        async fn list_versions_for_replacement_heal_page(
+            &self,
+            set_disk_id: &str,
+            bucket: &str,
+            prefix: &str,
+            token: Option<&str>,
+            replacement_targets: &[String],
+        ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
+            self.replacement_listing_targets
+                .lock()
+                .expect("replacement listing targets")
+                .push(replacement_targets.to_vec());
+            if self.fail_replacement_listing.load(Ordering::SeqCst) {
+                return Err(Error::other("injected source listing below read quorum"));
+            }
+            self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, token, false)
+                .await
         }
         async fn get_disk_for_resume(&self, _id: &str) -> Result<DiskStore> {
             self.admin_disk
@@ -3928,6 +4377,317 @@ mod resume_loop_tests {
         assert!(!state.completed);
         assert_eq!(state.retry_count, 1);
         assert_eq!(env.storage.calls(), vec![(POOL_META_NAME.to_string(), None)]);
+    }
+
+    const IAM_FORMAT: &str = "config/iam/format.json";
+    const SERVER_CONFIG: &str = "config/config.json";
+
+    /// An automatic replacement healer whose bucket pass is empty and whose
+    /// system bucket lists the given configuration objects.
+    async fn system_config_replacement(objects: &[&str]) -> (Env, ErasureSetHealer, String) {
+        let env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        let task_id = ResumeUtils::generate_task_id();
+        ResumeManager::new_replacement_intent(
+            env.healer.disk.clone(),
+            task_id.clone(),
+            "pool_0_set_0".to_string(),
+            vec!["b".to_string()],
+            vec!["replacement-a".to_string()],
+            vec![crate::heal::resume::ReplacementTargetIdentity {
+                endpoint: "replacement-a".to_string(),
+                canonical_path: "/mnt/replacement-a".to_string(),
+                physical_device_ids: vec!["device-a".to_string()],
+                filesystem_identity: "1:2:3".to_string(),
+            }],
+        )
+        .await
+        .expect("replacement intent should persist");
+        env.storage
+            .set_result(POOL_META_NAME, None, replacement_target_ok_result("replacement-a", POOL_META_NAME));
+        for object in objects {
+            env.storage
+                .set_result(object, None, replacement_target_ok_result("replacement-a", object));
+        }
+        env.storage.bucket_pages.lock().expect("system bucket listing").insert(
+            RUSTFS_META_BUCKET.to_string(),
+            Page {
+                items: objects.iter().map(|object| item(object, None, false)).collect(),
+                next: None,
+                truncated: false,
+            },
+        );
+        let healer = ErasureSetHealer::new(
+            env.storage.clone(),
+            Arc::new(RwLock::new(HealProgress::new())),
+            CancellationToken::new(),
+            env.healer.disk.clone(),
+            HealOpts::default(),
+            HealRequestSource::AutoHeal,
+        )
+        .with_replacement_targets(vec!["replacement-a".to_string()], Some(task_id.clone()));
+        (env, healer, task_id)
+    }
+
+    #[tokio::test]
+    async fn replacement_system_config_omits_only_proven_iam_remnants() {
+        let stale = [
+            "config/iam/users/alice/identity.json",
+            "config/iam/policydb/users/alice.json",
+            "config/iam/policies/read/policy.json",
+        ];
+        let (env, mut healer, task_id) = system_config_replacement(&[stale[0], stale[1], stale[2], IAM_FORMAT]).await;
+        healer.heal_opts.remove = true;
+        env.storage.iam_remnant.store(true, Ordering::SeqCst);
+        for key in stale {
+            env.storage
+                .set_outcome(key, None, HealOutcome::StorageError(EcstoreError::ErasureReadQuorum));
+        }
+        healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect("an isolated IAM copy does not block format repair");
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("retained intent")
+            .get_state()
+            .await;
+        assert_eq!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(state.retry_count, 0);
+        assert_eq!(env.storage.calls().last(), Some(&(IAM_FORMAT.to_string(), None)));
+        assert_eq!(
+            healer.progress.read().await.objects_healed,
+            2,
+            "only pool.bin and format.json were healed"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_system_config_probe_preserves_cancellation_and_timeout() {
+        let identity = "config/iam/users/alice/identity.json";
+        for stop in [Error::TaskCancelled, Error::TaskTimeout] {
+            let (env, healer, _) = system_config_replacement(&[identity, IAM_FORMAT]).await;
+            env.storage
+                .set_outcome(identity, None, HealOutcome::StorageError(EcstoreError::ErasureReadQuorum));
+            let expected = std::mem::discriminant(&stop);
+            *env.storage.iam_probe_error.lock().expect("IAM probe fault") = Some(stop);
+            let error = healer
+                .heal_erasure_set(&["b".to_owned()], "pool_0_set_0")
+                .await
+                .expect_err("probe interrupted");
+            assert_eq!(std::mem::discriminant(&error), expected);
+            assert_eq!(env.storage.calls().last(), Some(&(identity.to_owned(), None)));
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_system_config_preserves_unproven_quorum_failures() {
+        let identity = "config/iam/users/alice/identity.json";
+        for (key, evidence, error) in [
+            (identity, false, EcstoreError::ErasureReadQuorum),
+            (identity, true, EcstoreError::DiskNotFound),
+            (IAM_FORMAT, true, EcstoreError::ErasureReadQuorum),
+            (SERVER_CONFIG, true, EcstoreError::ErasureReadQuorum),
+        ] {
+            let (env, healer, task_id) = system_config_replacement(&[key]).await;
+            env.storage.iam_remnant.store(evidence, Ordering::SeqCst);
+            env.storage.set_outcome(key, None, HealOutcome::StorageError(error));
+            healer
+                .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+                .await
+                .expect_err("ambiguous failures must be retried");
+            let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+                .await
+                .expect("retained intent")
+                .get_state()
+                .await;
+            assert_eq!(state.retry_count, 1);
+            assert!(!state.completed);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_system_config_probe_failure_preserves_pass_and_retry_budget() {
+        let identity = "config/iam/users/alice/identity.json";
+        for unready in [true, false] {
+            let (env, healer, task_id) = system_config_replacement(&[identity, IAM_FORMAT]).await;
+            env.storage
+                .set_outcome(identity, None, HealOutcome::StorageError(EcstoreError::ErasureReadQuorum));
+            *env.storage.iam_probe_error.lock().expect("IAM probe fault") = Some(Error::Storage(EcstoreError::DiskNotFound));
+            env.storage.replacement_targets_unready.store(unready, Ordering::SeqCst);
+            let error = healer
+                .heal_erasure_set(&["b".to_owned()], "pool_0_set_0")
+                .await
+                .expect_err("unproven IAM metadata must retry");
+            assert_eq!(
+                env.storage.calls().last(),
+                Some(&(IAM_FORMAT.to_owned(), None)),
+                "finish the remaining configuration repairs"
+            );
+            assert_eq!(matches!(error, Error::ReplacementTargetNotReady(_)), unready);
+            let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+                .await
+                .expect("retained replacement")
+                .get_state()
+                .await;
+            assert_eq!(state.replacement_retry_waiting_for_target, unready);
+            assert_eq!(state.retry_count, u32::from(!unready));
+            assert!(!state.completed);
+            let checkpoint = CheckpointManager::load_from_disk(env.healer.disk.clone(), &task_id)
+                .await
+                .expect("rewound checkpoint");
+            assert!(checkpoint.get_checkpoint().await.skipped_objects.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_heals_system_configuration_before_completion() {
+        let (env, healer, task_id) = system_config_replacement(&[IAM_FORMAT, SERVER_CONFIG]).await;
+
+        healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect("replacement should rebuild and verify system configuration");
+
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("verified replacement keeps its marker")
+            .get_state()
+            .await;
+        assert_eq!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(
+            env.storage.calls(),
+            vec![
+                (POOL_META_NAME.to_string(), None),
+                (IAM_FORMAT.to_string(), None),
+                (SERVER_CONFIG.to_string(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_system_configuration_readback_failure_schedules_retry() {
+        let (env, healer, task_id) = system_config_replacement(&[IAM_FORMAT]).await;
+        env.storage.set_replacement_commit_evidence(IAM_FORMAT, None, false);
+
+        let error = healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect_err("an unconfirmed configuration object must keep the replacement incomplete");
+
+        assert!(error.to_string().contains("Replacement erasure set heal incomplete"));
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("replacement retry state must remain")
+            .get_state()
+            .await;
+        assert!(!state.completed);
+        assert_ne!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(state.retry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn replacement_system_configuration_failure_keeps_replacement_incomplete() {
+        let (env, healer, task_id) = system_config_replacement(&[IAM_FORMAT]).await;
+        env.storage.set_outcome(IAM_FORMAT, None, HealOutcome::Transient);
+
+        healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect_err("a configuration object below quorum must not complete the replacement");
+
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("replacement retry state must remain")
+            .get_state()
+            .await;
+        assert!(!state.completed);
+        assert_ne!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+    }
+
+    #[tokio::test]
+    async fn replacement_system_configuration_incomplete_listing_schedules_retry() {
+        let (env, healer, task_id) = system_config_replacement(&[IAM_FORMAT]).await;
+        env.storage.fail_replacement_listing.store(true, Ordering::SeqCst);
+
+        let error = healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect_err("a configuration listing the sources cannot complete must keep the replacement incomplete");
+
+        assert!(error.to_string().contains("Replacement erasure set heal incomplete"));
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("replacement retry state must remain")
+            .get_state()
+            .await;
+        assert!(!state.completed);
+        assert_ne!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(state.retry_count, 1);
+        assert_eq!(env.storage.calls(), vec![(POOL_META_NAME.to_string(), None)]);
+    }
+
+    #[tokio::test]
+    async fn replacement_without_system_configuration_completes() {
+        let (env, healer, task_id) = system_config_replacement(&[]).await;
+
+        healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect("a complete listing with no configuration has nothing to rebuild");
+
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("verified replacement keeps its marker")
+            .get_state()
+            .await;
+        assert_eq!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(env.storage.calls(), vec![(POOL_META_NAME.to_string(), None)]);
+        assert_eq!(
+            *env.storage
+                .replacement_listing_targets
+                .lock()
+                .expect("replacement listing targets"),
+            vec![vec!["replacement-a".to_string()]],
+            "the source listing must leave the replacement target out"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_ignores_system_configuration_deleted_since_listing() {
+        let (env, healer, task_id) = system_config_replacement(&[IAM_FORMAT, SERVER_CONFIG]).await;
+        env.storage.set_outcome(SERVER_CONFIG, None, HealOutcome::FileNotFound);
+
+        healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect("an object deleted since the listing has nothing left to rebuild");
+
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("verified replacement keeps its marker")
+            .get_state()
+            .await;
+        assert_eq!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+    }
+
+    #[tokio::test]
+    async fn ordinary_heal_does_not_walk_system_configuration() {
+        let env = make_env().await;
+        env.storage.bucket_pages.lock().expect("system bucket listing").insert(
+            RUSTFS_META_BUCKET.to_string(),
+            Page {
+                items: vec![item(IAM_FORMAT, None, false)],
+                next: None,
+                truncated: false,
+            },
+        );
+
+        env.healer
+            .execute_heal_with_resume(&["b".to_string()], "pool_0_set_0", &env.resume, &env.checkpoint)
+            .await
+            .expect("an ordinary heal pass completes");
+
+        assert!(env.storage.calls().is_empty());
     }
 
     #[tokio::test]

@@ -240,7 +240,7 @@ pub(crate) struct ScannerPublicationLeaseEntry {
 pub(crate) struct NamespaceCommitGuard {
     ctx: Arc<InstanceContext>,
     counted: bool,
-    _usage_watch: super::usage_watch::UsageWatchMutationGuard,
+    _usage_watch: Option<super::usage_watch::UsageWatchMutationGuard>,
 }
 
 impl Drop for NamespaceCommitGuard {
@@ -1044,6 +1044,13 @@ impl InstanceContext {
     }
 
     pub(crate) fn begin_namespace_commit_for_bucket(self: &Arc<Self>, bucket: &str) -> Arc<NamespaceCommitGuard> {
+        if crate::bucket::utils::is_meta_bucketname(bucket) {
+            return Arc::new(NamespaceCommitGuard {
+                ctx: Arc::clone(self),
+                counted: false,
+                _usage_watch: None,
+            });
+        }
         self.begin_namespace_commit_scoped(Some(bucket))
     }
 
@@ -1061,7 +1068,7 @@ impl InstanceContext {
         Arc::new(NamespaceCommitGuard {
             ctx: Arc::clone(self),
             counted,
-            _usage_watch: usage_watch,
+            _usage_watch: Some(usage_watch),
         })
     }
 
@@ -2213,6 +2220,56 @@ mod tests {
             assert_eq!(ctx.namespace_commit_generation(), u64::MAX);
             assert_eq!(ctx.namespace_commits.load(Ordering::Acquire), count);
         }
+    }
+
+    #[test]
+    fn meta_bucket_namespace_commits_do_not_advance_scanner_generation() {
+        let ctx = Arc::new(InstanceContext::new());
+        let owner = Uuid::new_v4();
+        let incarnation = Uuid::new_v4();
+        let watch = ctx
+            .usage_watches
+            .observe(
+                owner,
+                &crate::runtime::usage_watch::ScannerUsageWatchRequest {
+                    bucket: "user-bucket".to_string(),
+                    bucket_incarnation: incarnation,
+                    session_id: None,
+                    watch_id: None,
+                    release: false,
+                },
+            )
+            .expect("user bucket watch installs");
+
+        for meta_bucket in [crate::disk::RUSTFS_META_BUCKET, ".rustfs.sys/buckets/user-bucket"] {
+            let guard = ctx.begin_namespace_commit_for_bucket(meta_bucket);
+            assert!(!ctx.namespace_commits_pending(), "{meta_bucket} must stay uncounted");
+            assert_eq!(ctx.namespace_commit_generation(), 0, "{meta_bucket} must not bump generation");
+            drop(guard);
+            assert_eq!(ctx.namespace_commit_generation(), 0, "{meta_bucket} drop must not bump generation");
+        }
+
+        let after_meta = ctx
+            .usage_watches
+            .observe(
+                owner,
+                &crate::runtime::usage_watch::ScannerUsageWatchRequest {
+                    bucket: "user-bucket".to_string(),
+                    bucket_incarnation: incarnation,
+                    session_id: Some(watch.session_id),
+                    watch_id: Some(watch.watch_id),
+                    release: false,
+                },
+            )
+            .expect("meta-bucket commits must not invalidate user watches");
+        assert_eq!(after_meta.revision, watch.revision);
+
+        let user_guard = ctx.begin_namespace_commit_for_bucket("user-bucket");
+        assert!(ctx.namespace_commits_pending());
+        assert_eq!(ctx.namespace_commit_generation(), 1);
+        drop(user_guard);
+        assert!(!ctx.namespace_commits_pending());
+        assert_eq!(ctx.namespace_commit_generation(), 2);
     }
 
     #[tokio::test(start_paused = true)]

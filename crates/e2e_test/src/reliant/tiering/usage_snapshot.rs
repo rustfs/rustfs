@@ -22,8 +22,15 @@ async fn wait_for_certified(hot: &RustFSTestEnvironment, bucket: &str, objects: 
     loop {
         let view = snapshot(hot).await?;
         let row = &view["buckets_usage"][bucket];
-        if row["objects_count"] == objects && row["size"] == bytes && row["usage_certification"].is_object() {
-            assert!(view["observed_buckets"][bucket].is_null());
+        if row["objects_count"] == objects
+            && row["size"] == bytes
+            && row["usage_value_state"] == "certified"
+            && row["usage_certification"].is_object()
+        {
+            // A newer verified observation may appear separately beside a certified row.
+            if let Some(observed) = view["observed_buckets"].get(bucket).filter(|value| !value.is_null()) {
+                assert!(observed["objects"].as_u64().is_some() && observed["size"].as_u64().is_some(), "{view}");
+            }
             return Ok(());
         }
         if start.elapsed() > WAIT {

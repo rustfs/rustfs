@@ -53,6 +53,19 @@ fn test_is_reserved_ip() {
 }
 
 #[test]
+fn test_is_reserved_ip_covers_all_of_shared_address_space() {
+    // 100.64.0.0/10 runs from 100.64.0.0 to 100.127.255.255 (RFC 6598).
+    for ip in ["100.64.0.1", "100.65.0.1", "100.100.100.100", "100.127.255.254"] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert!(IpUtils::is_reserved_ip(&ip), "{ip} is in 100.64.0.0/10");
+    }
+    for ip in ["100.63.255.255", "100.128.0.0"] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert!(!IpUtils::is_reserved_ip(&ip), "{ip} is outside 100.64.0.0/10");
+    }
+}
+
+#[test]
 fn test_is_private_ip() {
     assert!(IpUtils::is_private_ip(&"10.0.0.1".parse().unwrap()));
     assert!(IpUtils::is_private_ip(&"10.255.255.254".parse().unwrap()));

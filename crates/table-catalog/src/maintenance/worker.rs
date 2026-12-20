@@ -445,7 +445,19 @@ pub enum VectorMaintenanceExecutionError {
 
 impl VectorMaintenanceExecutionError {
     pub(super) fn is_admission_stop(&self) -> bool {
-        matches!(self, Self::Budget(VectorMaintenanceBudgetError::Stopped))
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(err) = current {
+            if matches!(err.downcast_ref::<Self>(), Some(Self::Budget(VectorMaintenanceBudgetError::Stopped)))
+                || matches!(
+                    err.downcast_ref::<VectorMaintenanceBudgetError>(),
+                    Some(VectorMaintenanceBudgetError::Stopped)
+                )
+            {
+                return true;
+            }
+            current = err.source();
+        }
+        false
     }
 
     fn executor_diagnostic(self, heartbeat: Option<Self>) -> Self {
@@ -470,6 +482,9 @@ impl VectorMaintenanceExecutionError {
     }
 
     pub fn category(&self) -> VectorMaintenanceFailureCode {
+        if self.is_admission_stop() {
+            return VectorMaintenanceFailureCode::Interrupted;
+        }
         match self {
             Self::Budget(VectorMaintenanceBudgetError::Stopped) => VectorMaintenanceFailureCode::Interrupted,
             Self::Budget(_) => VectorMaintenanceFailureCode::CapacityExceeded,
@@ -609,6 +624,9 @@ pub enum VectorMaintenanceWorkerResult {
         not_before: OffsetDateTime,
         diagnostic: Option<Box<VectorMaintenanceExecutionError>>,
     },
+    NextTarget {
+        target: Box<super::periodic::VectorMaintenanceQueuedTarget>,
+    },
     Finished(VectorMaintenanceJobState),
     Replay(VectorMaintenanceJobState),
     Skipped(VectorMaintenanceNotEligible),
@@ -623,6 +641,126 @@ pub struct VectorMaintenanceExecutionContext<B: TableCatalogObjectBackend> {
 
 #[cfg(any(test, feature = "test-support"))]
 use super::fault_observation::{self, VectorMaintenanceObservedPhase as ObservedPhase};
+
+pub(super) const fn lane_from_kind(kind: Option<VectorMaintenanceKind>) -> VectorMaintenanceLane {
+    match kind {
+        Some(VectorMaintenanceKind::TextBuild | VectorMaintenanceKind::Compaction | VectorMaintenanceKind::AnnBuild) => {
+            VectorMaintenanceLane::Compute
+        }
+        _ => VectorMaintenanceLane::Control,
+    }
+}
+
+pub(super) fn classify_unfinished_failure(
+    reason: VectorMaintenanceFailureCode,
+    can_retry: bool,
+) -> (VectorMaintenanceTaskOutcome, VectorMaintenanceFailureCode) {
+    if reason == VectorMaintenanceFailureCode::Interrupted {
+        (VectorMaintenanceTaskOutcome::Interrupted, reason)
+    } else if can_retry
+        && !matches!(
+            reason,
+            VectorMaintenanceFailureCode::IdentityDenied
+                | VectorMaintenanceFailureCode::CorruptRecord
+                | VectorMaintenanceFailureCode::RetryExhausted
+        )
+    {
+        (VectorMaintenanceTaskOutcome::RetryScheduled, reason)
+    } else {
+        (VectorMaintenanceTaskOutcome::Failed, reason)
+    }
+}
+
+fn classify_durable_job_state(
+    state: VectorMaintenanceJobState,
+    observed_no_work: bool,
+    can_retry: bool,
+    failure_reason: Option<VectorMaintenanceFailureCode>,
+) -> (VectorMaintenanceTaskOutcome, Option<VectorMaintenanceFailureCode>) {
+    match state {
+        VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::PartialRecovered => {
+            if observed_no_work {
+                (VectorMaintenanceTaskOutcome::NoWork, None)
+            } else {
+                (VectorMaintenanceTaskOutcome::Completed, None)
+            }
+        }
+        VectorMaintenanceJobState::RetryScheduled => (
+            VectorMaintenanceTaskOutcome::RetryScheduled,
+            Some(failure_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome)),
+        ),
+        VectorMaintenanceJobState::RecoveryRequired => {
+            let reason = failure_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome);
+            let (out, code) = classify_unfinished_failure(reason, can_retry);
+            (out, Some(code))
+        }
+        VectorMaintenanceJobState::Failed | VectorMaintenanceJobState::ManualReview => (
+            VectorMaintenanceTaskOutcome::Failed,
+            Some(failure_reason.unwrap_or(VectorMaintenanceFailureCode::UnknownOutcome)),
+        ),
+        VectorMaintenanceJobState::Queued | VectorMaintenanceJobState::Running => (VectorMaintenanceTaskOutcome::Skipped, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_worker_execution_diagnostic(
+    control: &VectorMaintenanceControl,
+    resource: VectorDiagnosticResourceRef,
+    worker_boot_id: Option<Uuid>,
+    task_kind: VectorMaintenanceTaskType,
+    lane: VectorMaintenanceLane,
+    started: std::time::Instant,
+    outcome: VectorMaintenanceTaskOutcome,
+    durable_state: Option<VectorMaintenanceJobState>,
+    failure_code: Option<VectorMaintenanceFailureCode>,
+) {
+    let telemetry = control.telemetry().snapshot();
+    let duration_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    control.diagnostics().record_maintenance(VectorMaintenanceDiagnosticInput {
+        resource,
+        worker_boot_id,
+        job_id: telemetry.job_id,
+        attempt: telemetry.attempt,
+        is_retry: telemetry.is_retry,
+        base_generation: telemetry.base_generation,
+        published_generation: telemetry.published_generation,
+        manifest_version: telemetry.manifest_version,
+        task_kind,
+        lane,
+        outcome,
+        durable_state,
+        failure_code,
+        index_build_eligibility: telemetry.index_eligibility,
+        completed_index_kinds: telemetry.completed_indices,
+        completed_batches: telemetry.completed_batches,
+        queue_wait_ns: control.queue_wait_ns(),
+        duration_ns,
+        peak_memory_bytes: telemetry.peak_memory_bytes,
+        io_read_ops: telemetry.io_read_ops,
+        io_read_bytes: telemetry.io_read_bytes,
+        io_write_ops: telemetry.io_write_ops,
+        io_write_bytes: telemetry.io_write_bytes,
+    });
+}
+
+fn preparation_action_resource_ref(
+    instance_id: Option<Uuid>,
+    action: &VectorMaintenancePreparationAction,
+) -> VectorDiagnosticResourceRef {
+    match action {
+        VectorMaintenancePreparationAction::InspectRetirementRecovery { resource, .. }
+        | VectorMaintenancePreparationAction::PrepareRecovery { resource, .. }
+        | VectorMaintenancePreparationAction::PrepareGc { resource, .. } => {
+            VectorDiagnosticResourceRef::from_maintenance_resource(instance_id, resource)
+        }
+        VectorMaintenancePreparationAction::EnrollCurrent { expected, .. } => {
+            VectorDiagnosticResourceRef::from_identity(instance_id, expected.head().resource_identity())
+        }
+        VectorMaintenancePreparationAction::EnrollDeleted { resource, .. } => {
+            VectorDiagnosticResourceRef::from_identity(instance_id, resource)
+        }
+    }
+}
 
 /// Execute one bounded metadata build batch at a queued checkpoint.
 /// A concurrent write may advance the head without changing that checkpoint. The
@@ -642,48 +780,115 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
     mut control: VectorMaintenanceControl,
 ) -> BoxFuture<'static, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> {
     Box::pin(async move {
-        control.check_admission()?;
-        context.source.check_admission(&context.identity).await?;
-        let identity = resource.identity()?;
-        let namespace = Namespace::parse(resource.namespace()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
-        let name = CatalogName::parse(resource.name()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
-        let batch = store.begin_vector_text_batch(&identity).await?;
-        let fence = TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]);
-        fence.ensure_held()?;
-        control.check_admission()?;
-        let observed = store.read_vector_maintenance_resource(&identity, &namespace, &name).await?;
-        let Some(head) = observed.head().filter(|head| *head.state() == TableCatalogEntryState::Active) else {
-            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
-        };
-        if context.source.text_build_checkpoint(head)? != Some(checkpoint) {
-            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
-        }
-        let semantic = VectorMaintenanceSemanticSpec::try_new(
-            resource.clone(),
-            VectorMaintenanceKind::TextBuild,
-            VectorMaintenanceOrigin::MetadataUpdate,
-            VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)?,
-            context.identity.clone(),
-            None,
-            policy,
-        )?;
-        fence.ensure_held()?;
-        control.check_admission()?;
-        let job = store
-            .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(semantic)?)
-            .await?;
-        let job_id = *job.job().job_id();
+        let started = std::time::Instant::now();
+        let worker_boot_id = Some(worker.worker_boot_id());
+        let diag_resource =
+            VectorDiagnosticResourceRef::from_maintenance_resource(control.diagnostics().instance_id(), &resource);
         let retry = |not_before, diagnostic| VectorMaintenanceWorkerResult::TextRetry {
             resource: Box::new(resource.clone()),
             checkpoint,
             not_before,
             diagnostic,
         };
-        if let Some(due) = text_build_retry_deadline(job.job())?
-            && due > OffsetDateTime::now_utc()
-        {
-            return Ok(retry(due, None));
+        let setup: Result<_, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> = async {
+            control
+                .check_admission()
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            context
+                .source
+                .check_admission(&context.identity)
+                .await
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let identity = resource
+                .identity()
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let namespace = Namespace::parse(resource.namespace())
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(TableCatalogStoreError::Invalid(e.to_string()))))?;
+            let name = CatalogName::parse(resource.name())
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(TableCatalogStoreError::Invalid(e.to_string()))))?;
+            let batch = store
+                .begin_vector_text_batch(&identity)
+                .await
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let fence = TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]);
+            fence
+                .ensure_held()
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            control
+                .check_admission()
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let observed = store
+                .read_vector_maintenance_resource(&identity, &namespace, &name)
+                .await
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let Some(head) = observed.head().filter(|head| *head.state() == TableCatalogEntryState::Active) else {
+                return Err(Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)));
+            };
+            if context
+                .source
+                .text_build_checkpoint(head)
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?
+                != Some(checkpoint)
+            {
+                return Err(Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)));
+            }
+            let semantic = VectorMaintenanceSemanticSpec::try_new(
+                resource.clone(),
+                VectorMaintenanceKind::TextBuild,
+                VectorMaintenanceOrigin::MetadataUpdate,
+                VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)
+                    .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?,
+                context.identity.clone(),
+                None,
+                policy,
+            )
+            .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            fence
+                .ensure_held()
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            control
+                .check_admission()
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let spec =
+                VectorMaintenanceJobSpec::from_semantic(semantic).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let job = store
+                .create_vector_maintenance_job(spec)
+                .await
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            if let Some(due) = text_build_retry_deadline(job.job()).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?
+                && due > OffsetDateTime::now_utc()
+            {
+                return Err(Ok(retry(due, None)));
+            }
+            Ok((identity, batch, fence, *job.job().job_id()))
         }
+        .await;
+        let (identity, batch, fence, job_id) = match setup {
+            Ok(ready) => ready,
+            Err(early_result) => {
+                let (outcome, failure_code) = match &early_result {
+                    Ok(VectorMaintenanceWorkerResult::TextRetry { .. }) => (VectorMaintenanceTaskOutcome::RetryScheduled, None),
+                    Ok(_) => (VectorMaintenanceTaskOutcome::Skipped, None),
+                    Err(error) => {
+                        let (out, code) = classify_unfinished_failure(error.category(), true);
+                        (out, Some(code))
+                    }
+                };
+                record_worker_execution_diagnostic(
+                    &control,
+                    diag_resource,
+                    worker_boot_id,
+                    VectorMaintenanceTaskType::TextBuild,
+                    VectorMaintenanceLane::Compute,
+                    started,
+                    outcome,
+                    None,
+                    failure_code,
+                );
+                return early_result;
+            }
+        };
+        control = control.with_expected_kind(VectorMaintenanceKind::TextBuild);
         control.text_batch_fence = Some(fence.clone());
         let result = execute_vector_maintenance_job(store.clone(), resource.clone(), job_id, worker, context, control).await;
         if result.as_ref().is_err_and(VectorMaintenanceExecutionError::is_admission_stop) {
@@ -722,229 +927,326 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
     control: VectorMaintenanceControl,
 ) -> BoxFuture<'static, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> {
     Box::pin(async move {
-        let VectorMaintenanceExecutionContext {
-            identity,
-            source,
-            executor,
-        } = context;
-        if control.dispatch_guard().is_ok() {
-            return Err(TableCatalogStoreError::Invalid("maintenance worker requires an unowned control".into()).into());
-        }
-        let _record_memory =
-            control.reserve_memory((2 * VECTOR_MAINTENANCE_RECORD_MAX_BYTES + 8 * VECTOR_MAINTENANCE_JOB_MAX_BYTES) as u64)?;
-        let store = Arc::new(store);
-        control.check_admission()?;
-        source.check_admission(&identity).await?;
-        let resource_identity = resource.identity()?;
-        let namespace =
-            Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-        let name =
-            CatalogName::parse(resource.name().clone()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-        let snapshot = store
-            .read_vector_maintenance_job(&resource_identity, job_id)
-            .await?
-            .ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into()))?;
-        if snapshot.job().resource() != &resource {
-            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
-        }
-        if snapshot.job().execution_identity() != &identity {
-            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::IdentityDenied));
-        }
-        control.check_admission()?;
-        let observed = store
-            .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
-            .await?;
-        if *snapshot.job().kind() == VectorMaintenanceKind::TextBuild && control.text_batch_fence.is_none() {
-            // Periodic recovery only resolves stale results. Execution always enters
-            // through execute_vector_text_build with the resource batch lock.
-            if snapshot.job().input().base_head().as_ref() == observed.head() {
+        let started = std::time::Instant::now();
+        let worker_boot_id = Some(worker.worker_boot_id());
+        let diag_control = control.clone();
+        let diag_resource =
+            VectorDiagnosticResourceRef::from_maintenance_resource(diag_control.diagnostics().instance_id(), &resource);
+        let initial_kind = control.expected_kind();
+        let mut task_kind = VectorMaintenanceTaskType::from_kind(initial_kind);
+        let mut task_lane = lane_from_kind(initial_kind);
+        let mut can_retry = initial_kind == Some(VectorMaintenanceKind::TextBuild);
+        let mut observed_no_work = false;
+        let mut durable_state: Option<VectorMaintenanceJobState> = None;
+        let mut durable_failure: Option<VectorMaintenanceFailureCode> = None;
+        let mut unknown_reason: Option<VectorMaintenanceFailureCode> = None;
+
+        let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
+            let VectorMaintenanceExecutionContext {
+                identity,
+                source,
+                executor,
+            } = context;
+            if control.dispatch_guard().is_ok() {
+                return Err(TableCatalogStoreError::Invalid("maintenance worker requires an unowned control".into()).into());
+            }
+            let _record_memory = control
+                .reserve_memory((2 * VECTOR_MAINTENANCE_RECORD_MAX_BYTES + 8 * VECTOR_MAINTENANCE_JOB_MAX_BYTES) as u64)?;
+            let store = Arc::new(store);
+            control.check_admission()?;
+            source.check_admission(&identity).await?;
+            let resource_identity = resource.identity()?;
+            let namespace =
+                Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let name = CatalogName::parse(resource.name().clone())
+                .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let snapshot = store
+                .read_vector_maintenance_job(&resource_identity, job_id)
+                .await?
+                .ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into()))?;
+            let kind = *snapshot.job().kind();
+            task_kind = VectorMaintenanceTaskType::from_kind(Some(kind));
+            task_lane = lane_from_kind(Some(kind));
+            can_retry = snapshot.job().can_retry_after(*snapshot.job().attempt());
+            if snapshot.job().resource() != &resource {
                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
             }
-            source.authorize_preparation(&identity, &resource).await?;
-        }
-        let condition = VectorMaintenanceClaimCondition::from_snapshot(&snapshot, observed);
-        control.check_admission()?;
-        source.check_admission(&identity).await?;
-        #[cfg(any(test, feature = "test-support"))]
-        fault_observation::phase(ObservedPhase::Claim);
-        let work = match store
-            .claim_vector_maintenance_job(&resource_identity, job_id, condition, worker, Uuid::new_v4())
-            .await?
-        {
-            VectorMaintenanceClaimOutcome::Acquired(work) => *work,
-            VectorMaintenanceClaimOutcome::Replay(snapshot) => {
-                return Ok(VectorMaintenanceWorkerResult::Replay(*snapshot.job().state()));
+            if snapshot.job().execution_identity() != &identity {
+                return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::IdentityDenied));
             }
-            VectorMaintenanceClaimOutcome::NotEligible(reason) => return Ok(VectorMaintenanceWorkerResult::Skipped(reason)),
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            fault_observation::claimed(&work);
-            fault_observation::phase(ObservedPhase::NativeRecovery);
-        }
-        // No worker-owned lifecycle, dispatch, GC, authorizer, or heartbeat exists during native replay.
-        // The same admitted callback must drain even when cancellation stops subsequent admissions.
-        let recovery_error: Option<VectorMaintenanceExecutionError> = match control.check_admission() {
-            Err(error) => Some(error.into()),
-            Ok(()) => {
-                source.check_admission(&identity).await?;
-                coordinate_vector_native_recovery(
-                    executor.recover_native(store.clone(), work.clone(), control.clone()),
-                    control.clone(),
-                )
-                .await
-                .err()
+            control.check_admission()?;
+            let observed = store
+                .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
+                .await?;
+            if kind == VectorMaintenanceKind::TextBuild && control.text_batch_fence.is_none() {
+                // Periodic recovery only resolves stale results. Execution always enters
+                // through execute_vector_text_build with the resource batch lock.
+                if snapshot.job().input().base_head().as_ref() == observed.head() {
+                    return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                }
+                source.authorize_preparation(&identity, &resource).await?;
             }
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            if let Some(error) = &recovery_error {
-                fault_observation::diagnostic(ObservedPhase::NativeRecovery, error);
-            }
-            fault_observation::phase(ObservedPhase::Readmission);
-        }
-        // Revoke new admissions on identity changes. An expired lease remains unresolved and cannot
-        // establish that a prior native operation ended. begin_dispatch validates the current lease.
-        source.check_admission(&identity).await?;
-        let guard = Arc::new(store.begin_vector_maintenance_dispatch(work.lease()).await?);
-        let current = store.read_vector_maintenance_job_with_guard(&guard).await?;
-        if current.job().resource() != &resource || current.job().execution_identity() != &identity {
-            return Err(
-                TableCatalogStoreError::Conflict("maintenance resource or identity changed after recovery".into()).into(),
-            );
-        }
-        source.check_admission(&identity).await?;
-        let policy = work.snapshot().job().policy();
-        let heartbeat_interval = std::time::Duration::from_secs(*policy.heartbeat_interval_seconds());
-        let revision = *current.job().revision();
-        let lease = work.lease().clone();
-        let control = control.with_dispatch(guard.clone());
-        let (outcome, diagnostic) = if let Some(error) = recovery_error {
-            (
-                VectorMaintenanceExecutionOutcome::Unknown {
-                    reason: error.category(),
-                },
-                Some(error),
-            )
-        } else if control.check_admission().is_err() {
-            (
-                VectorMaintenanceExecutionOutcome::Unknown {
-                    reason: VectorMaintenanceFailureCode::Interrupted,
-                },
-                None,
-            )
-        } else {
+            let condition = VectorMaintenanceClaimCondition::from_snapshot(&snapshot, observed);
+            control.check_admission()?;
+            source.check_admission(&identity).await?;
             #[cfg(any(test, feature = "test-support"))]
-            fault_observation::phase(ObservedPhase::Executor);
-            let result = coordinate_vector_execution(
-                executor.execute(store.clone(), work, control.clone()),
-                |revision| {
-                    let store = &store;
-                    let guard = &guard;
-                    let source = &source;
-                    let identity = &identity;
-                    async move {
-                        source.check_admission(identity).await?;
-                        guard.check_held()?;
-                        store
-                            .heartbeat_vector_maintenance_job(guard, revision)
-                            .await
-                            .map(|snapshot| *snapshot.job().revision())
-                    }
-                },
-                control,
-                heartbeat_interval,
-                revision,
-            )
-            .await;
-            // The coordinator serializes revision changes; the final read also resolves a lost response.
-            let _latest_heartbeat_revision = result.revision;
-            let diagnostic = result.heartbeat_error.map(|error| {
-                let error = VectorMaintenanceExecutionError::Catalog(error);
-                #[cfg(any(test, feature = "test-support"))]
-                fault_observation::diagnostic(ObservedPhase::Heartbeat, &error);
-                error
-            });
-            match result.output {
-                Ok(outcome) => (outcome, diagnostic),
-                Err(error) => (
+            fault_observation::phase(ObservedPhase::Claim);
+            let work = match store
+                .claim_vector_maintenance_job(&resource_identity, job_id, condition, worker, Uuid::new_v4())
+                .await
+            {
+                Ok(VectorMaintenanceClaimOutcome::Acquired(work)) => *work,
+                Ok(VectorMaintenanceClaimOutcome::Replay(snapshot)) => {
+                    return Ok(VectorMaintenanceWorkerResult::Replay(*snapshot.job().state()));
+                }
+                Ok(VectorMaintenanceClaimOutcome::NotEligible(reason)) => {
+                    return Ok(VectorMaintenanceWorkerResult::Skipped(reason));
+                }
+                Err(TableCatalogStoreError::Conflict(_)) => {
+                    return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            can_retry = work.snapshot().job().can_retry_after(work.lease().attempt());
+            let is_retry = work.snapshot().job().is_retry_attempt();
+            if is_retry {
+                crate::vector_observability::record_vector_maintenance_retry(task_kind);
+            }
+            let base_gen = work
+                .snapshot()
+                .job()
+                .input()
+                .base_head()
+                .as_ref()
+                .map(|head| *head.generation());
+            control.bind_claimed_job(*work.snapshot().job().job_id(), work.lease().attempt(), is_retry, base_gen);
+
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                fault_observation::claimed(&work);
+                fault_observation::phase(ObservedPhase::NativeRecovery);
+            }
+            // No worker-owned lifecycle, dispatch, GC, authorizer, or heartbeat exists during native replay.
+            // The same admitted callback must drain even when cancellation stops subsequent admissions.
+            let recovery_error: Option<VectorMaintenanceExecutionError> = match control.check_admission() {
+                Err(error) => Some(error.into()),
+                Ok(()) => {
+                    source.check_admission(&identity).await?;
+                    coordinate_vector_native_recovery(
+                        executor.recover_native(store.clone(), work.clone(), control.clone()),
+                        control.clone(),
+                    )
+                    .await
+                    .err()
+                }
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                if let Some(error) = &recovery_error {
+                    fault_observation::diagnostic(ObservedPhase::NativeRecovery, error);
+                }
+                fault_observation::phase(ObservedPhase::Readmission);
+            }
+            // Revoke new admissions on identity changes. An expired lease remains unresolved and cannot
+            // establish that a prior native operation ended. begin_dispatch validates the current lease.
+            source.check_admission(&identity).await?;
+            let guard = Arc::new(store.begin_vector_maintenance_dispatch(work.lease()).await?);
+            let current = store.read_vector_maintenance_job_with_guard(&guard).await?;
+            if current.job().resource() != &resource || current.job().execution_identity() != &identity {
+                return Err(
+                    TableCatalogStoreError::Conflict("maintenance resource or identity changed after recovery".into()).into(),
+                );
+            }
+            source.check_admission(&identity).await?;
+            let policy = work.snapshot().job().policy();
+            let heartbeat_interval = std::time::Duration::from_secs(*policy.heartbeat_interval_seconds());
+            let revision = *current.job().revision();
+            let lease = work.lease().clone();
+            let control = control.with_dispatch(guard.clone());
+            let (outcome, diagnostic) = if let Some(error) = recovery_error {
+                (
                     VectorMaintenanceExecutionOutcome::Unknown {
                         reason: error.category(),
                     },
-                    Some(error.executor_diagnostic(diagnostic)),
-                ),
-            }
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        fault_observation::phase(ObservedPhase::FinishRead);
-        guard.check_held()?;
-        // Refresh after the serialized heartbeat; never race terminal publication against it.
-        // The admitted owner records its exact completed result even after new admissions are revoked.
-        let latest = store.read_vector_maintenance_job_with_guard(&guard).await?;
-        if *latest.job().attempt() != lease.attempt() || latest.job().execution_identity() != &identity {
-            return Err(TableCatalogStoreError::Conflict("maintenance attempt changed before finish".into()).into());
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        fault_observation::phase(ObservedPhase::Finish);
-        match store
-            .finish_vector_maintenance_job(&guard, *latest.job().revision(), outcome)
-            .await
-        {
-            Ok(finished) => {
+                    Some(error),
+                )
+            } else if control.check_admission().is_err() {
+                (
+                    VectorMaintenanceExecutionOutcome::Unknown {
+                        reason: VectorMaintenanceFailureCode::Interrupted,
+                    },
+                    None,
+                )
+            } else {
                 #[cfg(any(test, feature = "test-support"))]
-                fault_observation::durable_job(&finished);
-                match diagnostic {
-                    Some(error) => {
-                        #[cfg(any(test, feature = "test-support"))]
-                        fault_observation::returning_diagnostic();
-                        Err(error)
-                    }
-                    None => Ok(VectorMaintenanceWorkerResult::Finished(*finished.job().state())),
-                }
-            }
-            Err(error) => {
-                let error = VectorMaintenanceExecutionError::Catalog(error);
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    fault_observation::capture(ObservedPhase::Finish, &error);
-                    fault_observation::phase(ObservedPhase::FinishReadback);
-                }
-                // One accurate read can recognize an accepted terminal write whose response was lost.
-                let recovered = store
-                    .read_vector_maintenance_job_with_guard(&guard)
-                    .await
-                    .map_err(VectorMaintenanceExecutionError::Catalog);
-                #[cfg(any(test, feature = "test-support"))]
-                if let Err(error) = &recovered {
-                    fault_observation::capture(ObservedPhase::FinishReadback, error);
-                }
-                if let Ok(recovered) = recovered
-                    && *recovered.job().attempt() == lease.attempt()
-                    && recovered.job().execution_identity() == &identity
-                    && matches!(
-                        recovered.job().state(),
-                        VectorMaintenanceJobState::Succeeded
-                            | VectorMaintenanceJobState::Failed
-                            | VectorMaintenanceJobState::ManualReview
-                            | VectorMaintenanceJobState::PartialRecovered
-                    )
-                {
+                fault_observation::phase(ObservedPhase::Executor);
+                let result = coordinate_vector_execution(
+                    executor.execute(store.clone(), work, control.clone()),
+                    |revision| {
+                        let store = &store;
+                        let guard = &guard;
+                        let source = &source;
+                        let identity = &identity;
+                        async move {
+                            source.check_admission(identity).await?;
+                            guard.check_held()?;
+                            store
+                                .heartbeat_vector_maintenance_job(guard, revision)
+                                .await
+                                .map(|snapshot| *snapshot.job().revision())
+                        }
+                    },
+                    control,
+                    heartbeat_interval,
+                    revision,
+                )
+                .await;
+                // The coordinator serializes revision changes; the final read also resolves a lost response.
+                let _latest_heartbeat_revision = result.revision;
+                let diagnostic = result.heartbeat_error.map(|error| {
+                    let error = VectorMaintenanceExecutionError::Catalog(error);
                     #[cfg(any(test, feature = "test-support"))]
-                    fault_observation::durable_job(&recovered);
-                    return match diagnostic {
+                    fault_observation::diagnostic(ObservedPhase::Heartbeat, &error);
+                    error
+                });
+                match result.output {
+                    Ok(outcome) => (outcome, diagnostic),
+                    Err(error) => (
+                        VectorMaintenanceExecutionOutcome::Unknown {
+                            reason: error.category(),
+                        },
+                        Some(error.executor_diagnostic(diagnostic)),
+                    ),
+                }
+            };
+            match &outcome {
+                VectorMaintenanceExecutionOutcome::NoWork { .. } => observed_no_work = true,
+                VectorMaintenanceExecutionOutcome::Completed { result } => {
+                    if result.effect == VectorMaintenanceResultEffect::NoWork {
+                        observed_no_work = true;
+                    }
+                }
+                VectorMaintenanceExecutionOutcome::Unknown { reason } => {
+                    unknown_reason = Some(*reason);
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            fault_observation::phase(ObservedPhase::FinishRead);
+            guard.check_held()?;
+            // Refresh after the serialized heartbeat; never race terminal publication against it.
+            // The admitted owner records its exact completed result even after new admissions are revoked.
+            let latest = store.read_vector_maintenance_job_with_guard(&guard).await?;
+            if *latest.job().attempt() != lease.attempt() || latest.job().execution_identity() != &identity {
+                return Err(TableCatalogStoreError::Conflict("maintenance attempt changed before finish".into()).into());
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            fault_observation::phase(ObservedPhase::Finish);
+            match store
+                .finish_vector_maintenance_job(&guard, *latest.job().revision(), outcome)
+                .await
+            {
+                Ok(finished) => {
+                    durable_state = Some(*finished.job().state());
+                    durable_failure = *finished.job().failure();
+                    can_retry |= finished.job().next_retry_at().is_some();
+                    #[cfg(any(test, feature = "test-support"))]
+                    fault_observation::durable_job(&finished);
+                    match diagnostic {
                         Some(error) => {
                             #[cfg(any(test, feature = "test-support"))]
                             fault_observation::returning_diagnostic();
                             Err(error)
                         }
-                        None => Ok(VectorMaintenanceWorkerResult::Finished(*recovered.job().state())),
-                    };
+                        None => Ok(VectorMaintenanceWorkerResult::Finished(*finished.job().state())),
+                    }
                 }
-                #[cfg(any(test, feature = "test-support"))]
-                fault_observation::phase(ObservedPhase::Finish);
-                Err(error)
+                Err(error) => {
+                    let error = VectorMaintenanceExecutionError::Catalog(error);
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        fault_observation::capture(ObservedPhase::Finish, &error);
+                        fault_observation::phase(ObservedPhase::FinishReadback);
+                    }
+                    // One accurate read can recognize an accepted terminal write whose response was lost.
+                    let recovered = store
+                        .read_vector_maintenance_job_with_guard(&guard)
+                        .await
+                        .map_err(VectorMaintenanceExecutionError::Catalog);
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Err(error) = &recovered {
+                        fault_observation::capture(ObservedPhase::FinishReadback, error);
+                    }
+                    if let Ok(recovered) = recovered
+                        && *recovered.job().attempt() == lease.attempt()
+                        && recovered.job().execution_identity() == &identity
+                        && matches!(
+                            recovered.job().state(),
+                            VectorMaintenanceJobState::Succeeded
+                                | VectorMaintenanceJobState::Failed
+                                | VectorMaintenanceJobState::ManualReview
+                                | VectorMaintenanceJobState::PartialRecovered
+                        )
+                    {
+                        durable_state = Some(*recovered.job().state());
+                        durable_failure = *recovered.job().failure();
+                        can_retry |= recovered.job().next_retry_at().is_some();
+                        #[cfg(any(test, feature = "test-support"))]
+                        fault_observation::durable_job(&recovered);
+                        return match diagnostic {
+                            Some(error) => {
+                                #[cfg(any(test, feature = "test-support"))]
+                                fault_observation::returning_diagnostic();
+                                Err(error)
+                            }
+                            None => Ok(VectorMaintenanceWorkerResult::Finished(*recovered.job().state())),
+                        };
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    fault_observation::phase(ObservedPhase::Finish);
+                    Err(error)
+                }
             }
         }
+        .await;
+
+        let (outcome_label, failure_code) = if let Some(state) = durable_state {
+            let reason = durable_failure
+                .or(unknown_reason)
+                .or_else(|| result.as_ref().err().map(VectorMaintenanceExecutionError::category));
+            classify_durable_job_state(state, observed_no_work, can_retry, reason)
+        } else {
+            match &result {
+                Ok(VectorMaintenanceWorkerResult::Finished(state)) => {
+                    durable_state = Some(*state);
+                    classify_durable_job_state(*state, observed_no_work, can_retry, durable_failure.or(unknown_reason))
+                }
+                Ok(VectorMaintenanceWorkerResult::TextRetry { .. }) => (VectorMaintenanceTaskOutcome::RetryScheduled, None),
+                Ok(VectorMaintenanceWorkerResult::Replay(_) | VectorMaintenanceWorkerResult::Skipped(_)) => {
+                    (VectorMaintenanceTaskOutcome::Skipped, None)
+                }
+                Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::NextTarget { .. }) => {
+                    (VectorMaintenanceTaskOutcome::Completed, None)
+                }
+                Err(error) => {
+                    let reason = unknown_reason.unwrap_or_else(|| error.category());
+                    let (out, code) = classify_unfinished_failure(reason, can_retry);
+                    (out, Some(code))
+                }
+            }
+        };
+
+        record_worker_execution_diagnostic(
+            &diag_control,
+            diag_resource,
+            worker_boot_id,
+            task_kind,
+            task_lane,
+            started,
+            outcome_label,
+            durable_state,
+            failure_code,
+        );
+        result
     })
 }
 
@@ -957,83 +1259,127 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
     control: VectorMaintenanceControl,
 ) -> BoxFuture<'static, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> {
     Box::pin(async move {
-        let VectorMaintenanceExecutionContext {
-            identity,
-            source,
-            executor,
-        } = context;
-        let _record_memory = control.reserve_memory((6 * VECTOR_MAINTENANCE_RECORD_MAX_BYTES) as u64)?;
-        let store = Arc::new(store);
-        control.check_admission()?;
-        source.check_admission(&identity).await?;
-        source.authorize_preparation(&identity, &resource).await?;
-        let resource_identity = resource.identity()?;
-        let namespace =
-            Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-        let name =
-            CatalogName::parse(resource.name().clone()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-        let expected: CatalogMetadataRef = (&expected).try_into()?;
-        control.check_admission()?;
-        let snapshot = store
-            .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
-            .await?;
-        if snapshot.observed_object() != &expected {
-            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
-        }
-        match kind {
-            super::periodic::VectorMaintenancePreparationKind::Current => {
-                control.check_admission()?;
-                let bucket = resource.bucket().to_handle()?;
-                let (guard, entry) = store.begin_vector_operation(&bucket, &namespace, &name).await?;
-                let head = VectorMaintenanceHeadV1::from_entry(&entry)?;
-                if entry.head().resource_identity() != &resource_identity || snapshot.head() != Some(&head) {
-                    return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
-                }
-                if *head.entry_version() != 3 {
-                    return Ok(VectorMaintenanceWorkerResult::Skipped(
-                        VectorMaintenanceNotEligible::MaintenanceEnrollmentRequired,
-                    ));
-                }
-                guard.check_held()?;
-                drop(guard);
-                let commit_id = vector_maintenance_enroll_commit_id(&resource_identity, &head)?;
-                control.check_admission()?;
-                source.authorize_preparation(&identity, &resource).await?;
-                control.check_admission()?;
-                #[cfg(any(test, feature = "test-support"))]
-                fault_observation::phase(ObservedPhase::Preparation);
-                executor
-                    .prepare(
-                        store.clone(),
-                        VectorMaintenancePreparationAction::EnrollCurrent {
-                            expected: Box::new(entry),
-                            commit_id,
-                        },
-                        control.clone(),
-                    )
-                    .await?;
+        let started = std::time::Instant::now();
+        let diag_control = control.clone();
+        let diag_resource =
+            VectorDiagnosticResourceRef::from_maintenance_resource(diag_control.diagnostics().instance_id(), &resource);
+        let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
+            let VectorMaintenanceExecutionContext {
+                identity,
+                source,
+                executor,
+            } = context;
+            let _record_memory = control.reserve_memory((6 * VECTOR_MAINTENANCE_RECORD_MAX_BYTES) as u64)?;
+            let store = Arc::new(store);
+            control.check_admission()?;
+            source.check_admission(&identity).await?;
+            source.authorize_preparation(&identity, &resource).await?;
+            let resource_identity = resource.identity()?;
+            let namespace =
+                Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let name = CatalogName::parse(resource.name().clone())
+                .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let expected: CatalogMetadataRef = (&expected).try_into()?;
+            control.check_admission()?;
+            let snapshot = store
+                .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
+                .await?;
+            if snapshot.observed_object() != &expected {
+                return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
             }
-            super::periodic::VectorMaintenancePreparationKind::Deleted => {
-                let update_id = vector_maintenance_enroll_deleted_update_id(&resource_identity, &expected)?;
-                control.check_admission()?;
-                source.authorize_preparation(&identity, &resource).await?;
-                control.check_admission()?;
-                #[cfg(any(test, feature = "test-support"))]
-                fault_observation::phase(ObservedPhase::Preparation);
-                executor
-                    .prepare(
-                        store.clone(),
-                        VectorMaintenancePreparationAction::EnrollDeleted {
-                            resource: resource_identity,
-                            expected_intent: expected,
-                            update_id,
-                        },
-                        control.clone(),
-                    )
-                    .await?;
+            match kind {
+                super::periodic::VectorMaintenancePreparationKind::Current => {
+                    control.check_admission()?;
+                    let bucket = resource.bucket().to_handle()?;
+                    let (guard, entry) = store.begin_vector_operation(&bucket, &namespace, &name).await?;
+                    let head = VectorMaintenanceHeadV1::from_entry(&entry)?;
+                    if entry.head().resource_identity() != &resource_identity || snapshot.head() != Some(&head) {
+                        return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                    }
+                    if *head.entry_version() != 3 {
+                        return Ok(VectorMaintenanceWorkerResult::Skipped(
+                            VectorMaintenanceNotEligible::MaintenanceEnrollmentRequired,
+                        ));
+                    }
+                    guard.check_held()?;
+                    drop(guard);
+                    let commit_id = vector_maintenance_enroll_commit_id(&resource_identity, &head)?;
+                    control.check_admission()?;
+                    source.authorize_preparation(&identity, &resource).await?;
+                    control.check_admission()?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    fault_observation::phase(ObservedPhase::Preparation);
+                    match executor
+                        .prepare(
+                            store.clone(),
+                            VectorMaintenancePreparationAction::EnrollCurrent {
+                                expected: Box::new(entry),
+                                commit_id,
+                            },
+                            control.clone(),
+                        )
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
+                            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                super::periodic::VectorMaintenancePreparationKind::Deleted => {
+                    let update_id = vector_maintenance_enroll_deleted_update_id(&resource_identity, &expected)?;
+                    control.check_admission()?;
+                    source.authorize_preparation(&identity, &resource).await?;
+                    control.check_admission()?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    fault_observation::phase(ObservedPhase::Preparation);
+                    match executor
+                        .prepare(
+                            store.clone(),
+                            VectorMaintenancePreparationAction::EnrollDeleted {
+                                resource: resource_identity,
+                                expected_intent: expected,
+                                update_id,
+                            },
+                            control.clone(),
+                        )
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
+                            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
+            Ok(VectorMaintenanceWorkerResult::Prepared)
         }
-        Ok(VectorMaintenanceWorkerResult::Prepared)
+        .await;
+
+        let (outcome, failure_code) = match &result {
+            Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::Finished(_)) => {
+                (VectorMaintenanceTaskOutcome::Completed, None)
+            }
+            Ok(_) => (VectorMaintenanceTaskOutcome::Skipped, None),
+            Err(error) => {
+                let (out, code) = classify_unfinished_failure(error.category(), false);
+                (out, Some(code))
+            }
+        };
+        record_worker_execution_diagnostic(
+            &diag_control,
+            diag_resource,
+            None,
+            VectorMaintenanceTaskType::Preparation,
+            VectorMaintenanceLane::Control,
+            started,
+            outcome,
+            None,
+            failure_code,
+        );
+        result
     })
 }
 
@@ -1044,20 +1390,67 @@ pub fn execute_vector_maintenance_action<B: TableCatalogObjectBackend>(
     control: VectorMaintenanceControl,
 ) -> BoxFuture<'static, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> {
     Box::pin(async move {
-        let VectorMaintenanceExecutionContext {
-            identity,
-            source,
-            executor,
-        } = context;
-        control.check_admission()?;
-        source.check_admission(&identity).await?;
-        control.check_admission()?;
-        // The fixed preparation executor checks current action-specific permissions and
-        // revalidates the exact source/head while holding the real Catalog protections.
-        #[cfg(any(test, feature = "test-support"))]
-        fault_observation::phase(ObservedPhase::Preparation);
-        executor.prepare(Arc::new(store), action, control).await?;
-        Ok(VectorMaintenanceWorkerResult::Prepared)
+        let started = std::time::Instant::now();
+        let diag_control = control.clone();
+        let diag_resource = preparation_action_resource_ref(diag_control.diagnostics().instance_id(), &action);
+        let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
+            let VectorMaintenanceExecutionContext {
+                identity,
+                source,
+                executor,
+            } = context;
+            control.check_admission()?;
+            source.check_admission(&identity).await?;
+            control.check_admission()?;
+            let is_prepare_or_gc = matches!(
+                action,
+                VectorMaintenancePreparationAction::PrepareRecovery { .. } | VectorMaintenancePreparationAction::PrepareGc { .. }
+            );
+            let is_inspection = matches!(action, VectorMaintenancePreparationAction::InspectRetirementRecovery { .. });
+            // The fixed preparation executor checks current action-specific permissions and
+            // revalidates the exact source/head while holding the real Catalog protections.
+            #[cfg(any(test, feature = "test-support"))]
+            fault_observation::phase(ObservedPhase::Preparation);
+            match executor.prepare(Arc::new(store), action, control).await {
+                Ok(()) => Ok(VectorMaintenanceWorkerResult::Prepared),
+                Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(ref message)))
+                    if is_prepare_or_gc
+                        || (is_inspection
+                            && matches!(
+                                message.as_str(),
+                                "retirement inspection job state or identity changed"
+                                    | "retirement recovery job changed"
+                                    | "retirement recovery observation changed"
+                                    | "retirement recovery conditional update changed"
+                            )) =>
+                {
+                    Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        .await;
+
+        let (outcome, failure_code) = match &result {
+            Ok(VectorMaintenanceWorkerResult::Prepared) => (VectorMaintenanceTaskOutcome::Completed, None),
+            Ok(_) => (VectorMaintenanceTaskOutcome::Skipped, None),
+            Err(error) => {
+                let (out, code) = classify_unfinished_failure(error.category(), false);
+                (out, Some(code))
+            }
+        };
+        record_worker_execution_diagnostic(
+            &diag_control,
+            diag_resource,
+            None,
+            VectorMaintenanceTaskType::Preparation,
+            VectorMaintenanceLane::Control,
+            started,
+            outcome,
+            None,
+            failure_code,
+        );
+        result
     })
 }
 

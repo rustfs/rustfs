@@ -43,7 +43,6 @@ use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, warn};
 
-type ShardReadFuture<'a> = Pin<Box<dyn Future<Output = (usize, ShardReadCost, Result<ShardBuf, Error>, bool)> + Send + 'a>>;
 type OwnedShardReadFuture<'a, R> =
     Pin<Box<dyn Future<Output = (usize, ShardReadCost, Result<ShardBuf, Error>, Option<BitrotReader<R>>, bool)> + Send + 'a>>;
 pub(crate) type DeferredReaderReopener<R> = Arc<dyn Fn(usize) -> Option<BitrotReader<R>> + Send + Sync>;
@@ -504,53 +503,47 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_shard<'a, R>(
+async fn read_shard<R>(
     index: usize,
     read_cost: ShardReadCost,
-    reader: &'a mut Option<BitrotReader<R>>,
+    reader: &mut Option<BitrotReader<R>>,
     recycled_buf: Option<ShardBuf>,
     shard_size: usize,
     data_shards: usize,
     read_timeout: Duration,
     metrics_path: Option<&'static str>,
-) -> ShardReadFuture<'a>
+) -> (usize, ShardReadCost, Result<ShardBuf, Error>, bool)
 where
-    R: crate::erasure::coding::ShardSource + 'a,
+    R: crate::erasure::coding::ShardSource,
 {
-    let role = shard_role(index, data_shards);
-    if let Some(reader) = reader {
-        Box::pin(async move {
-            let (result, should_retire) = read_shard_result(
+    let Some(reader) = reader else {
+        if let Some(path) = metrics_path {
+            rustfs_io_metrics::record_get_object_shard_read_observation(
+                path,
                 index,
-                read_cost,
-                reader,
-                recycled_buf,
-                shard_size,
-                data_shards,
-                read_timeout,
-                metrics_path,
-            )
-            .await;
-            (index, read_cost, result, should_retire)
-        })
-    } else {
-        Box::pin(async move {
-            if let Some(path) = metrics_path {
-                rustfs_io_metrics::record_get_object_shard_read_observation(
-                    path,
-                    index,
-                    role,
-                    read_cost.as_str(),
-                    GET_SHARD_READ_OUTCOME_MISSING,
-                    GET_SHARD_READ_ERROR_MISSING,
-                    0,
-                    0.0,
-                    0.0,
-                );
-            }
-            (index, read_cost, Err(Error::FileNotFound), false)
-        })
-    }
+                shard_role(index, data_shards),
+                read_cost.as_str(),
+                GET_SHARD_READ_OUTCOME_MISSING,
+                GET_SHARD_READ_ERROR_MISSING,
+                0,
+                0.0,
+                0.0,
+            );
+        }
+        return (index, read_cost, Err(Error::FileNotFound), false);
+    };
+    let (result, should_retire) = read_shard_result(
+        index,
+        read_cost,
+        reader,
+        recycled_buf,
+        shard_size,
+        data_shards,
+        read_timeout,
+        metrics_path,
+    )
+    .await;
+    (index, read_cost, result, should_retire)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1821,7 +1814,7 @@ where
             let read_cost = self.read_costs.get(idx).copied().unwrap_or(ShardReadCost::Unknown);
             let recycled_buf = Some(self.buffers.take(idx, shard_size));
             scheduled += 1;
-            let (i, _read_cost, result, _should_retire) = read_shard(
+            let (i, _read_cost, result, _should_retire) = Box::pin(read_shard(
                 idx,
                 read_cost,
                 &mut self.readers[idx],
@@ -1830,7 +1823,7 @@ where
                 data_shards,
                 read_timeout,
                 metrics_path,
-            )
+            ))
             .await;
             completed += 1;
             match result {
@@ -2340,7 +2333,7 @@ where
             if self.readers[idx].is_some() && !self.engaged[idx] && self.try_engage_parity(idx, current_stripe) {
                 let read_cost = self.read_costs.get(idx).copied().unwrap_or(ShardReadCost::Unknown);
                 let recycled_buf = Some(self.buffers.take(idx, shard_len));
-                let (i, _cost, result, _should_retire) = read_shard(
+                let (i, _cost, result, _should_retire) = Box::pin(read_shard(
                     idx,
                     read_cost,
                     &mut self.readers[idx],
@@ -2349,7 +2342,7 @@ where
                     self.data_shards,
                     self.read_timeout,
                     self.metrics_path,
-                )
+                ))
                 .await;
                 match result {
                     Ok(buf) => {

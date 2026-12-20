@@ -508,7 +508,7 @@ async fn test_bucket_cors_write_is_visible_on_peer_before_response() -> Result<(
             .headers()
             .get("access-control-allow-headers")
             .and_then(|value| value.to_str().ok()),
-        Some("x-another-header,x-could-be-anything"),
+        Some("X-Another-Header, x-could-be-anything"),
         "a wildcard rule must return only the headers requested by this preflight"
     );
     assert!(

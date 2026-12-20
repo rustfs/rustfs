@@ -1163,7 +1163,10 @@ impl HealStorageAPI for MockStorage {
         if bucket == "heal-quorum-cooldown-regression" {
             return Ok((HealResultItem::default(), Some(Error::Storage(EcstoreError::ErasureReadQuorum))));
         }
-        if matches!(bucket, "retry-transition" | "completed-retention-retry-cancel") {
+        if matches!(
+            bucket,
+            "retry-transition" | owned_workers::RETRY_BUCKET | "completed-retention-retry-cancel"
+        ) {
             return Ok((
                 HealResultItem::default(),
                 Some(Error::Storage(EcstoreError::InsufficientReadQuorum(
@@ -7332,6 +7335,64 @@ async fn configured_task_timeout_applies_only_when_request_timeout_is_absent() {
 }
 
 #[tokio::test]
+async fn automatic_erasure_set_heal_keeps_its_own_retry_budget_past_the_task_deadline() {
+    let manager = HealManager::new_without_root_recovery_for_test(
+        Arc::new(MockStorage),
+        Some(HealConfig {
+            task_timeout: Duration::ZERO,
+            ..Default::default()
+        }),
+    );
+    manager.config.write().await.mainline_throttle_enable = false;
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: "pool_0_set_1".to_string(),
+        },
+        HealOptions {
+            pool_index: Some(0),
+            set_index: Some(1),
+            ..HealOptions::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task_id = request.id.clone();
+    manager
+        .queued_pool_metadata
+        .lock()
+        .insert(task_id.clone(), vec![("http://node-a:9000/disk".to_string(), Uuid::new_v4())]);
+    manager
+        .submit_heal_request(request)
+        .await
+        .expect("automatic erasure-set heal should be queued");
+
+    process_manager_queue_once(&manager).await;
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if manager
+                .heal_queue
+                .lock()
+                .await
+                .requests()
+                .any(|queued| queued.id == task_id && queued.retry_attempts == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("automatic erasure-set heal should reach its own transient retry instead of the generic deadline");
+    assert!(
+        !matches!(manager.get_task_status(&task_id).await, Ok(HealTaskStatus::Timeout)),
+        "the generic task deadline must not abort an automatic erasure-set heal"
+    );
+    manager.cancel_task(&task_id).await.expect("cancel the queued retry");
+}
+
+#[tokio::test]
 async fn test_force_start_bypasses_duplicate_and_full_admission() {
     let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
     let manager = HealManager::new_without_root_recovery_for_test(
@@ -7697,11 +7758,22 @@ fn run_node_admission_task_retry(source: HealRequestSource) {
 #[test]
 #[serial_test::serial]
 fn node_admission_scanner_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(module_path!(), "node_admission_scanner_task_stays_retryable_and_finishes_after_recovery") {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::Scanner);
 }
 
 #[test]
 #[serial_test::serial]
 fn node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery",
+    ) {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::ReadRepair);
 }

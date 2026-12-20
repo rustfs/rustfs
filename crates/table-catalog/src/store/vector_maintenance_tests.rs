@@ -33,6 +33,50 @@ async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
 }
 
 #[tokio::test]
+async fn vector_maintenance_authorization_reads_one_resource_revision() {
+    let fixture = prepared_v3_fixture().await;
+    let entry = VectorCatalogEntry::from_entry(fixture.entry.clone()).expect("active index");
+    let head = entry.head();
+    let identity = head.resource_identity();
+    let namespace = head.namespace();
+    let name = head.name();
+    let store = &fixture.store;
+    let before = store
+        .read_vector_maintenance_resource(identity, namespace, name)
+        .await
+        .expect("original revision");
+    let path = before.observed_object().object_key().as_str();
+    let pause = fixture.backend.pause_next_read(RUSTFS_META_BUCKET, path).await;
+    // Replace the revision after the backend captured its bytes. A second
+    // read within this authorization would conflict with the first one.
+    let refresh = async {
+        pause.wait_started().await;
+        fixture
+            .backend
+            .seed_object(RUSTFS_META_BUCKET, path, serde_json::to_vec(&fixture.entry).unwrap())
+            .await;
+        pause.release();
+    };
+    let (authorization, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(store.read_vector_maintenance_authorization(identity, namespace, name), refresh)
+    })
+    .await
+    .expect("authorization reached the protected read");
+    let authorization = authorization.expect("authorize a coherent revision");
+    assert_eq!(authorization.resource(), &before);
+    assert_eq!(authorization.definition(), entry.definition());
+    let after = store
+        .read_vector_maintenance_authorization(identity, namespace, name)
+        .await
+        .expect("next authorization refreshes the revision");
+    assert_ne!(after.resource().observed_object(), before.observed_object());
+    assert!(matches!(
+        store.maintenance_read_ref(before.observed_object()).await,
+        Err(TableCatalogStoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
 async fn text_build_reclaims_an_expired_lease_only_for_the_same_unpublished_v3_head() {
     recover_interrupted_text_build(None, true).await;
 }
@@ -96,6 +140,7 @@ async fn recover_interrupted_text_build(publication: Option<CommitLogStatus>, ex
     let VectorMaintenanceClaimOutcome::Acquired(first) = claim(&queued).await.expect("first claim") else {
         panic!("expected first claim");
     };
+    assert!(!first.snapshot().job().is_retry_attempt());
     assert!(matches!(
         claim(first.snapshot()).await.expect("live competitor"),
         VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::Owned)
@@ -246,6 +291,7 @@ async fn recover_interrupted_text_build(publication: Option<CommitLogStatus>, ex
         };
         assert_eq!(next.lease().job_id(), spec.job_id);
         assert_eq!(next.lease().attempt(), job.attempt % 2 + 1);
+        assert!(next.snapshot().job().is_retry_attempt());
         assert_eq!(
             next.snapshot().job.text_retry_generation,
             job.text_retry_generation + u64::from(job.attempt == 2)
@@ -2043,21 +2089,24 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
                 .prepare_vector_retirement(&operation, evidence, vec![target])
                 .await
                 .unwrap();
-            let spec = VectorMaintenanceJobSpec::from_semantic(
-                VectorMaintenanceSemanticSpec::try_new(
-                    resource_record.clone(),
-                    VectorMaintenanceKind::HistoryGc,
-                    VectorMaintenanceOrigin::Periodic,
-                    VectorMaintenanceInputV1::try_new(snapshot.head.clone(), None, Some(prepared.plan_ref().into())).unwrap(),
-                    VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [8; 16]).unwrap(),
-                    None,
-                    VectorMaintenancePolicyV1::default(),
+            let gc_spec = |kind| {
+                VectorMaintenanceJobSpec::from_semantic(
+                    VectorMaintenanceSemanticSpec::try_new(
+                        resource_record.clone(),
+                        kind,
+                        VectorMaintenanceOrigin::Periodic,
+                        VectorMaintenanceInputV1::try_new(snapshot.head.clone(), None, Some(prepared.plan_ref().into())).unwrap(),
+                        VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [8; 16]).unwrap(),
+                        None,
+                        VectorMaintenancePolicyV1::default(),
+                    )
+                    .unwrap(),
                 )
-                .unwrap(),
-            )
-            .unwrap();
+                .unwrap()
+            };
             drop(operation);
-            let work = claim_native_job(&store, spec).await;
+            let superseded = claim_native_job(&store, gc_spec(VectorMaintenanceKind::OrphanGc)).await;
+            let work = claim_native_job(&store, gc_spec(VectorMaintenanceKind::HistoryGc)).await;
             let dispatch = store.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
             let auth = store
                 .publish_vector_retirement(
@@ -2076,7 +2125,37 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
                     .unwrap()
                     .is_some()
             );
+            let no_work = |reason| VectorMaintenanceExecutionOutcome::NoWork {
+                observed: Box::new(snapshot.clone()),
+                reason,
+            };
+            // The publisher still owes its retirement work. A second GC that
+            // observed the old tip can only finish as superseded.
+            assert!(matches!(
+                store
+                    .finish_vector_maintenance_job(
+                        &dispatch,
+                        *work.snapshot().job.revision(),
+                        no_work(VectorMaintenanceNoWorkReason::Superseded),
+                    )
+                    .await,
+                Err(TableCatalogStoreError::Conflict(_))
+            ));
             drop(dispatch);
+            let other = store.begin_vector_maintenance_dispatch(superseded.lease()).await.unwrap();
+            let revision = *superseded.snapshot().job.revision();
+            assert!(matches!(
+                store
+                    .finish_vector_maintenance_job(&other, revision, no_work(VectorMaintenanceNoWorkReason::NoCandidates),)
+                    .await,
+                Err(TableCatalogStoreError::Conflict(_))
+            ));
+            let finish =
+                || store.finish_vector_maintenance_job(&other, revision, no_work(VectorMaintenanceNoWorkReason::Superseded));
+            let terminal = finish().await.expect("another GC extended the same deletion");
+            assert_eq!(terminal.job.state, VectorMaintenanceJobState::Succeeded);
+            assert_eq!(finish().await.expect("replay the same observed revision"), terminal);
+            drop(other);
             // The native backend removes the exact fixture body after its retirement became authoritative.
             store
                 .backend
@@ -3011,4 +3090,362 @@ async fn vector_history_retries_interrupted_evidence_without_replacing_shared_pa
     assert_eq!(fixture.backend.put_attempt_count(RUSTFS_META_BUCKET, &partial[0]).await, 1);
     assert_eq!(fixture.backend.put_attempt_count(RUSTFS_META_BUCKET, &second).await, 2);
     assert_eq!(store.load_retirement_evidence(&object.data).await.expect("read all pages"), evidence);
+}
+
+#[test]
+fn vector_maintenance_kind_partitions_necessary_and_performance_optimization() {
+    for kind in [
+        VectorMaintenanceKind::TextBuild,
+        VectorMaintenanceKind::CommitRecovery,
+        VectorMaintenanceKind::CreateRecovery,
+        VectorMaintenanceKind::DeleteRecovery,
+        VectorMaintenanceKind::HistoryGc,
+        VectorMaintenanceKind::OrphanGc,
+    ] {
+        assert!(kind.is_necessary_maintenance(), "{kind:?} must be necessary maintenance");
+        assert!(!kind.is_performance_optimization(), "{kind:?} must not be optimization");
+    }
+    for kind in [VectorMaintenanceKind::AnnBuild, VectorMaintenanceKind::Compaction] {
+        assert!(kind.is_performance_optimization(), "{kind:?} must be optimization");
+        assert!(!kind.is_necessary_maintenance(), "{kind:?} must not be necessary maintenance");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_catalog_recovery_and_gc_inspection_recover_expired_leases_safely() {
+    use crate::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
+    run_native_vector_delete_test("vector-pr01-recovery-takeover", || async {
+        let (store, original, _fixture) = native_vector_index_fixture().await;
+        let entry = VectorCatalogEntry::from_entry(original).unwrap();
+        let resource = entry.head().resource_identity().clone();
+        let entry = store
+            .enroll_vector_maintenance(
+                &entry,
+                vector_maintenance_enroll_commit_id(&resource, &VectorMaintenanceHeadV1::from_entry(&entry).unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
+        let resource_record =
+            VectorMaintenanceResourceV1::try_new(&resource, entry.head().namespace(), entry.head().name()).unwrap();
+        let identity = VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [12; 16]).unwrap();
+
+        // Prepare an OrphanGc retirement plan and test unpublished + published-completed inspection recovery.
+        let (operation, _) = store
+            .begin_vector_operation(resource.vector_bucket().unwrap(), entry.head().namespace(), entry.head().name())
+            .await
+            .unwrap();
+        let key = format!("{}data/orphan-pr01.bin", resource.dataset_prefix());
+        let mut reader = PutObjReader::from_vec(b"orphan-pr01".to_vec());
+        store
+            .backend
+            .store
+            .put_object(
+                resource.storage_bucket_id(),
+                &key,
+                &mut reader,
+                &ObjectOptions {
+                    mod_time: Some(OffsetDateTime::now_utc() - Duration::seconds(1800)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let metadata = store
+            .backend
+            .object_metadata(resource.storage_bucket_id(), &key)
+            .await
+            .unwrap()
+            .unwrap();
+        let target =
+            VectorRetirementTargetV1::from_object_metadata(&resource, CatalogObjectKey::try_new(key.clone()).unwrap(), &metadata)
+                .unwrap();
+        let evidence = VectorRetirementEvidenceV1::try_new(
+            resource_record.clone(),
+            VectorMaintenanceHeadV1::from_entry(&entry).unwrap(),
+            None,
+            vec![entry.head().metadata().into()],
+            vec![entry.head().metadata().into()],
+            Vec::new(),
+            VectorHistoryRetentionV1::All,
+        )
+        .unwrap();
+        let prepared = store
+            .prepare_vector_retirement(&operation, evidence, vec![target])
+            .await
+            .unwrap();
+        drop(operation);
+
+        let policy = VectorMaintenancePolicyV1::try_new(120, 30, 3, 1, 300).unwrap();
+        let gc_spec = VectorMaintenanceJobSpec::from_semantic(
+            VectorMaintenanceSemanticSpec::try_new(
+                resource_record.clone(),
+                VectorMaintenanceKind::OrphanGc,
+                VectorMaintenanceOrigin::Periodic,
+                VectorMaintenanceInputV1::try_new(
+                    Some(VectorMaintenanceHeadV1::from_entry(&entry).unwrap()),
+                    None,
+                    Some(prepared.plan_ref().into()),
+                )
+                .unwrap(),
+                identity.clone(),
+                None,
+                policy.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let gc_job_id = gc_spec.job_id;
+        let work_a = claim_native_job(&store, gc_spec).await;
+        let dispatch_a = store.begin_vector_maintenance_dispatch(work_a.lease()).await.unwrap();
+        let interrupted_gc = store
+            .finish_vector_maintenance_job(
+                &dispatch_a,
+                *work_a.snapshot().job.revision(),
+                VectorMaintenanceExecutionOutcome::Unknown {
+                    reason: VectorMaintenanceFailureCode::Interrupted,
+                },
+            )
+            .await
+            .unwrap();
+        drop(dispatch_a);
+        assert_eq!(interrupted_gc.job.state, VectorMaintenanceJobState::RecoveryRequired);
+
+        // Unpublished OrphanGc inspection resolves cleanly to RetryScheduled.
+        let unpublished_inspection = store
+            .inspect_vector_retirement_job_recovery(&resource, gc_job_id, interrupted_gc.job.revision, &identity)
+            .await
+            .unwrap();
+        assert!(unpublished_inspection.published_progress().is_none());
+        assert!(unpublished_inspection.requests().is_empty());
+        let resolved_retry = store
+            .resolve_vector_retirement_job_recovery(unpublished_inspection, Vec::new(), None)
+            .await
+            .unwrap();
+        let mut retry_gc = resolved_retry.job;
+        assert_eq!(retry_gc.state, VectorMaintenanceJobState::RetryScheduled);
+        retry_gc.next_retry_at = Some(maintenance_format_time(OffsetDateTime::now_utc() - Duration::seconds(1)));
+        let gc_path = store.paths.vector_maintenance_job_path(&resource, gc_job_id).unwrap();
+        store
+            .backend
+            .put_object(
+                RUSTFS_META_BUCKET,
+                &gc_path,
+                encode_vector_maintenance_record(&retry_gc).unwrap(),
+                TableCatalogPutPrecondition::IfMatch(resolved_retry.etag),
+            )
+            .await
+            .unwrap();
+
+        let retry_snap = store
+            .read_vector_maintenance_job(&resource, gc_job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let current_res = store
+            .read_vector_maintenance_resource(&resource, entry.head().namespace(), entry.head().name())
+            .await
+            .unwrap();
+        let worker_b = VectorMaintenanceWorker::try_new("worker-b".into(), Uuid::new_v4(), identity.clone()).unwrap();
+        let VectorMaintenanceClaimOutcome::Acquired(work_b) = store
+            .claim_vector_maintenance_job(
+                &resource,
+                gc_job_id,
+                VectorMaintenanceClaimCondition::from_snapshot(&retry_snap, current_res),
+                worker_b.clone(),
+                Uuid::new_v4(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("worker B must claim RetryScheduled OrphanGc at attempt 2");
+        };
+        assert_eq!(work_b.lease().attempt(), 2);
+        let dispatch_b = store.begin_vector_maintenance_dispatch(work_b.lease()).await.unwrap();
+        let auth = store
+            .publish_vector_retirement(
+                &dispatch_b,
+                prepared,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                CatalogCommitId::try_new(Uuid::new_v4().to_string()).unwrap(),
+            )
+            .await
+            .unwrap();
+        let progress = store.read_vector_retirement_progress(&dispatch_b, &auth).await.unwrap();
+        let dispatch_id = Uuid::new_v4();
+        let VectorRetirementDispatchAdmission::Ready(_) = store
+            .begin_vector_retirement_delete(&dispatch_b, &auth, 0, progress.revision, dispatch_id)
+            .await
+            .unwrap()
+        else {
+            panic!("admit delete");
+        };
+        let in_flight = store.read_vector_retirement_progress(&dispatch_b, &auth).await.unwrap();
+        let completed_progress = store
+            .record_vector_retirement_delete(
+                &dispatch_b,
+                &auth,
+                0,
+                dispatch_id,
+                in_flight.revision,
+                VectorRetirementDeleteObservation::Committed(VectorDeleteAccountingV1::try_new(Some(11), None, true).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed_progress.state, VectorRetirementProgressState::Completed);
+
+        // Simulate worker B crashing before finish_vector_maintenance_job (Running with expired lease).
+        let running_snap = store
+            .read_vector_maintenance_job(&resource, gc_job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(dispatch_b);
+        let mut expired_gc = running_snap.job.clone();
+        let past_exp = OffsetDateTime::now_utc() - Duration::seconds(2);
+        let past_hb = past_exp - Duration::seconds(expired_gc.policy.lease_timeout_seconds as i64);
+        expired_gc.created_at = maintenance_format_time(past_hb);
+        expired_gc.updated_at = maintenance_format_time(past_hb);
+        let lease = expired_gc.lease.as_mut().unwrap();
+        lease.claimed_at = maintenance_format_time(past_hb);
+        lease.heartbeat_at = maintenance_format_time(past_hb);
+        lease.expires_at = maintenance_format_time(past_exp);
+        store
+            .backend
+            .put_object(
+                RUSTFS_META_BUCKET,
+                &gc_path,
+                encode_vector_maintenance_record(&expired_gc).unwrap(),
+                TableCatalogPutPrecondition::IfMatch(running_snap.etag),
+            )
+            .await
+            .unwrap();
+
+        let completed_inspection = store
+            .inspect_vector_retirement_job_recovery(&resource, gc_job_id, expired_gc.revision, &identity)
+            .await
+            .unwrap();
+        assert_eq!(
+            completed_inspection.published_progress().unwrap().state,
+            VectorRetirementProgressState::Completed
+        );
+        let finished_gc = store
+            .resolve_vector_retirement_job_recovery(completed_inspection, Vec::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(finished_gc.job.state, VectorMaintenanceJobState::Succeeded);
+
+        // Delete the index and test catalog-only DeleteRecovery(DeleteIntent) expired-lease takeover & backoff.
+        let (del_guard, current_entry) = store
+            .begin_vector_operation(resource.vector_bucket().unwrap(), entry.head().namespace(), entry.head().name())
+            .await
+            .unwrap();
+        store
+            .delete_vector_index_with_guard(
+                &del_guard,
+                &current_entry,
+                CatalogCommitId::try_new(Uuid::new_v4().to_string()).unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(del_guard);
+
+        let deleted_res = store
+            .read_vector_maintenance_resource(&resource, entry.head().namespace(), entry.head().name())
+            .await
+            .unwrap();
+        let source_copy = store
+            .copy_vector_maintenance_source(&resource, deleted_res.source_intent().unwrap())
+            .await
+            .unwrap();
+        let del_spec = VectorMaintenanceJobSpec::from_semantic(
+            VectorMaintenanceSemanticSpec::try_new(
+                resource_record,
+                VectorMaintenanceKind::DeleteRecovery,
+                VectorMaintenanceOrigin::Recovery,
+                VectorMaintenanceInputV1::try_new(
+                    deleted_res.head().cloned(),
+                    Some(
+                        VectorMaintenanceSourceV1::try_new(VectorMaintenanceSourceKind::DeleteIntent, (&source_copy).into())
+                            .unwrap(),
+                    ),
+                    None,
+                )
+                .unwrap(),
+                identity.clone(),
+                None,
+                VectorMaintenancePolicyV1::try_new(120, 30, 3, 10, 300).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let del_job_id = del_spec.job_id;
+        let del_work_1 = claim_native_job(&store, del_spec).await;
+        assert_eq!(del_work_1.lease().attempt(), 1);
+        let del_dispatch_1 = store.begin_vector_maintenance_dispatch(del_work_1.lease()).await.unwrap();
+        let del_interrupted = store
+            .finish_vector_maintenance_job(
+                &del_dispatch_1,
+                *del_work_1.snapshot().job.revision(),
+                VectorMaintenanceExecutionOutcome::Unknown {
+                    reason: VectorMaintenanceFailureCode::StorageUnavailable,
+                },
+            )
+            .await
+            .unwrap();
+        drop(del_dispatch_1);
+        assert_eq!(del_interrupted.job.state, VectorMaintenanceJobState::RecoveryRequired);
+
+        // Before 10s retry backoff expires, claiming returns NotDue.
+        assert!(matches!(
+            store
+                .claim_vector_maintenance_job(
+                    &resource,
+                    del_job_id,
+                    VectorMaintenanceClaimCondition::from_snapshot(&del_interrupted, deleted_res.clone()),
+                    worker_b.clone(),
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap(),
+            VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::NotDue)
+        ));
+
+        // Once backoff has elapsed, Worker B takes over attempt 2 cleanly.
+        let mut due_del = del_interrupted.job.clone();
+        due_del.created_at = maintenance_format_time(OffsetDateTime::now_utc() - Duration::seconds(30));
+        due_del.updated_at = maintenance_format_time(OffsetDateTime::now_utc() - Duration::seconds(15));
+        let del_path = store.paths.vector_maintenance_job_path(&resource, del_job_id).unwrap();
+        store
+            .backend
+            .put_object(
+                RUSTFS_META_BUCKET,
+                &del_path,
+                encode_vector_maintenance_record(&due_del).unwrap(),
+                TableCatalogPutPrecondition::IfMatch(del_interrupted.etag),
+            )
+            .await
+            .unwrap();
+        let due_snap = store
+            .read_vector_maintenance_job(&resource, del_job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let VectorMaintenanceClaimOutcome::Acquired(del_work_2) = store
+            .claim_vector_maintenance_job(
+                &resource,
+                del_job_id,
+                VectorMaintenanceClaimCondition::from_snapshot(&due_snap, deleted_res),
+                worker_b,
+                Uuid::new_v4(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("worker B must take over catalog-only DeleteRecovery at attempt 2");
+        };
+        assert_eq!(del_work_2.lease().attempt(), 2);
+        assert_eq!(del_work_2.lease().worker_id(), "worker-b");
+    });
 }

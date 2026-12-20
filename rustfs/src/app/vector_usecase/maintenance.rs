@@ -13,9 +13,9 @@ mod recovery;
 mod runtime;
 mod source;
 
-#[cfg(test)]
-pub(crate) use runtime::run_text_build_batch;
 pub(crate) use runtime::spawn;
+#[cfg(test)]
+pub(crate) use runtime::{execution_context, run_text_build_batch};
 
 use crate::app::object::ManagedMaintenanceIdentityRef;
 use crate::error::ApiError;
@@ -681,6 +681,26 @@ fn managed_encryption(encryption: &VectorEffectiveEncryptionV1) -> ManagedEncryp
 }
 
 fn maintenance_execution_error(error: impl std::error::Error + Send + Sync + 'static) -> VectorMaintenanceExecutionError {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(err) = current {
+        if matches!(
+            err.downcast_ref::<VectorMaintenanceExecutionError>(),
+            Some(VectorMaintenanceExecutionError::Budget(
+                crate::table_catalog::VectorMaintenanceBudgetError::Stopped
+            ))
+        ) || matches!(
+            err.downcast_ref::<crate::vector::lance::LanceManifestError>(),
+            Some(crate::vector::lance::LanceManifestError::Budget(
+                crate::table_catalog::VectorMaintenanceBudgetError::Stopped
+            ))
+        ) || matches!(
+            err.downcast_ref::<crate::table_catalog::VectorMaintenanceBudgetError>(),
+            Some(crate::table_catalog::VectorMaintenanceBudgetError::Stopped)
+        ) {
+            return VectorMaintenanceExecutionError::Budget(crate::table_catalog::VectorMaintenanceBudgetError::Stopped);
+        }
+        current = err.source();
+    }
     VectorMaintenanceExecutionError::Executor {
         category: VectorMaintenanceFailureCode::StorageUnavailable,
         source: Box::new(error),

@@ -24,13 +24,27 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const TABLE_LIST_RAW_PAGE_SIZE: i32 = 1000;
-const TABLE_LIST_RAW_PAGE_SIZE_USIZE: usize = 1000;
-const TABLE_LIST_MAX_RAW_PAGES: usize = 16;
+const TABLE_LIST_LIMITS: TableListLimits = TableListLimits {
+    raw_page_size: 1000,
+    max_raw_pages: 16,
+};
+const S3_MAX_OBJECT_KEY_BYTES: usize = 1024;
 const LIST_OBJECTS_V2_OPERATION: &str = "ListObjectsV2";
 const LIST_OBJECTS_V2_INCLUDE_DELETED_OPERATION: &str = "ListObjectsV2:include-deleted";
 const LIST_OBJECT_VERSIONS_OPERATION: &str = "ListObjectVersions";
 const LIST_MULTIPART_UPLOADS_OPERATION: &str = "ListMultipartUploads";
+
+#[derive(Clone, Copy)]
+struct TableListLimits {
+    raw_page_size: usize,
+    max_raw_pages: usize,
+}
+
+impl TableListLimits {
+    fn object_page_size(self) -> i32 {
+        i32::try_from(self.raw_page_size).unwrap_or(i32::MAX)
+    }
+}
 
 enum ObjectListEntry {
     Object,
@@ -84,6 +98,64 @@ fn list_objects_v2_operation(incl_deleted: bool) -> &'static str {
     } else {
         LIST_OBJECTS_V2_OPERATION
     }
+}
+
+/// Storage marker that sorts after every valid object key under `prefix`
+/// without passing any key from another prefix.
+///
+/// Extending `prefix` with `char::MAX` beyond the maximum S3 key length
+/// produces a marker greater than every valid key that starts with `prefix`
+/// and impossible to be an object key itself. Resuming a raw listing at this
+/// marker skips the remaining keys folded into an emitted common prefix, while
+/// the first key outside that prefix still sorts after the marker.
+fn common_prefix_skip_marker(prefix: &str) -> String {
+    let mut marker = String::with_capacity(prefix.len().max(S3_MAX_OBJECT_KEY_BYTES + 1) + 4);
+    marker.push_str(prefix);
+    while marker.len() <= S3_MAX_OBJECT_KEY_BYTES {
+        marker.push(char::MAX);
+    }
+    marker
+}
+
+fn advance_key_marker(marker: &mut Option<String>, target: &str) {
+    if marker.as_deref().is_none_or(|current| current < target) {
+        *marker = Some(target.to_owned());
+    }
+}
+
+fn advance_position_marker(marker: &mut Option<String>, secondary_marker: &mut Option<String>, target: &str) {
+    match marker
+        .as_deref()
+        .map_or(std::cmp::Ordering::Less, |current| current.cmp(target))
+    {
+        std::cmp::Ordering::Less => {
+            *marker = Some(target.to_owned());
+            *secondary_marker = None;
+        }
+        std::cmp::Ordering::Equal => *secondary_marker = None,
+        std::cmp::Ordering::Greater => {}
+    }
+}
+
+fn record_skip_marker(skip_marker: &mut Option<String>, prefix: &str) -> String {
+    let marker = common_prefix_skip_marker(prefix);
+    if skip_marker.as_deref().is_none_or(|current| current < marker.as_str()) {
+        *skip_marker = Some(marker.clone());
+    }
+    marker
+}
+
+fn next_raw_position(
+    scanned_marker: Option<String>,
+    scanned_secondary_marker: Option<String>,
+    skip_marker: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if let Some(skip_marker) = skip_marker
+        && scanned_marker.as_deref().is_none_or(|scanned| scanned < skip_marker.as_str())
+    {
+        return (Some(skip_marker), None);
+    }
+    (scanned_marker, scanned_secondary_marker)
 }
 
 fn object_list_entry(object: &ObjectInfo, prefix: &str, delimiter: Option<&str>) -> Option<ObjectListEntry> {
@@ -147,6 +219,15 @@ pub(crate) async fn list_objects_v2(
     access: &TableDataPlaneListAccess,
     request: ListObjectsV2Request<'_>,
 ) -> S3Result<ListObjectsV2Info<ObjectInfo>> {
+    list_objects_v2_with_limits(store, access, request, TABLE_LIST_LIMITS).await
+}
+
+async fn list_objects_v2_with_limits(
+    store: Arc<ECStore>,
+    access: &TableDataPlaneListAccess,
+    request: ListObjectsV2Request<'_>,
+    limits: TableListLimits,
+) -> S3Result<ListObjectsV2Info<ObjectInfo>> {
     let ListObjectsV2Request {
         bucket,
         prefix,
@@ -184,7 +265,7 @@ pub(crate) async fn list_objects_v2(
         emitted_prefixes.insert(common_prefix.clone());
     }
 
-    for page_index in 0..TABLE_LIST_MAX_RAW_PAGES {
+    for page_index in 0..limits.max_raw_pages {
         // Table cursors store literal object names, not ecstore continuation tokens.
         let raw = store
             .clone()
@@ -193,7 +274,7 @@ pub(crate) async fn list_objects_v2(
                 prefix,
                 None,
                 None,
-                TABLE_LIST_RAW_PAGE_SIZE,
+                limits.object_page_size(),
                 false,
                 marker.clone().or_else(|| raw_start_after.take()),
                 incl_deleted,
@@ -203,6 +284,7 @@ pub(crate) async fn list_objects_v2(
 
         let mut marker_after_visible = marker.clone();
         let mut marker_after_scanned = marker.clone();
+        let mut skip_marker = None;
         let mut found_more = false;
         for object in raw.objects {
             let object_name = object.name.clone();
@@ -211,13 +293,12 @@ pub(crate) async fn list_objects_v2(
             let Some(entry) = object_list_entry(&object, prefix, delimiter) else {
                 continue;
             };
-            if matches!(&entry, ObjectListEntry::Prefix(prefix) if common_prefix_floor.is_some_and(|floor| prefix.as_str() <= floor))
+            if let ObjectListEntry::Prefix(entry_prefix) = &entry
+                && (common_prefix_floor.is_some_and(|floor| entry_prefix.as_str() <= floor)
+                    || emitted_prefixes.contains(entry_prefix))
             {
-                marker_after_visible.clone_from(&next_marker);
-                continue;
-            }
-            if matches!(&entry, ObjectListEntry::Prefix(prefix) if emitted_prefixes.contains(prefix)) {
-                marker_after_visible.clone_from(&next_marker);
+                let bound = record_skip_marker(&mut skip_marker, entry_prefix);
+                advance_key_marker(&mut marker_after_visible, &bound);
                 continue;
             }
             if !access.allows_object(&object_name) {
@@ -229,10 +310,11 @@ pub(crate) async fn list_objects_v2(
                     marker_after_visible.clone_from(&next_marker);
                     last_visible_common_prefix = None;
                 }
-                ObjectListEntry::Prefix(prefix) if objects.len() + prefixes.len() < max_keys => {
-                    emitted_prefixes.insert(prefix.clone());
-                    prefixes.push(prefix);
-                    marker_after_visible.clone_from(&next_marker);
+                ObjectListEntry::Prefix(entry_prefix) if objects.len() + prefixes.len() < max_keys => {
+                    let bound = record_skip_marker(&mut skip_marker, &entry_prefix);
+                    emitted_prefixes.insert(entry_prefix.clone());
+                    prefixes.push(entry_prefix);
+                    advance_key_marker(&mut marker_after_visible, &bound);
                     last_visible_common_prefix = prefixes.last().cloned();
                 }
                 _ => {
@@ -269,11 +351,12 @@ pub(crate) async fn list_objects_v2(
                 ..Default::default()
             });
         }
-        if marker_after_scanned == marker {
+        let (next_marker, _) = next_raw_position(marker_after_scanned, None, skip_marker);
+        if next_marker == marker {
             return Err(table_list_scan_limit_error());
         }
-        marker = marker_after_scanned;
-        if page_index + 1 == TABLE_LIST_MAX_RAW_PAGES {
+        marker = next_marker;
+        if page_index + 1 == limits.max_raw_pages {
             if !opaque_cursor_supported {
                 return Err(table_list_scan_limit_error());
             }
@@ -306,6 +389,15 @@ pub(crate) async fn list_object_versions(
     access: &TableDataPlaneListAccess,
     request: ListObjectVersionsRequest<'_>,
 ) -> S3Result<ListObjectVersionsInfo<ObjectInfo>> {
+    list_object_versions_with_limits(store, access, request, TABLE_LIST_LIMITS).await
+}
+
+async fn list_object_versions_with_limits(
+    store: Arc<ECStore>,
+    access: &TableDataPlaneListAccess,
+    request: ListObjectVersionsRequest<'_>,
+    limits: TableListLimits,
+) -> S3Result<ListObjectVersionsInfo<ObjectInfo>> {
     let ListObjectVersionsRequest {
         bucket,
         prefix,
@@ -335,10 +427,10 @@ pub(crate) async fn list_object_versions(
         emitted_prefixes.insert(common_prefix.clone());
     }
 
-    for page_index in 0..TABLE_LIST_MAX_RAW_PAGES {
+    for page_index in 0..limits.max_raw_pages {
         let raw = store
             .clone()
-            .list_object_versions(bucket, prefix, marker.clone(), version_marker.clone(), None, TABLE_LIST_RAW_PAGE_SIZE)
+            .list_object_versions(bucket, prefix, marker.clone(), version_marker.clone(), None, limits.object_page_size())
             .await
             .map_err(ApiError::from)?;
 
@@ -346,6 +438,7 @@ pub(crate) async fn list_object_versions(
         let mut version_after_visible = version_marker.clone();
         let mut marker_after_scanned = marker.clone();
         let mut version_after_scanned = version_marker.clone();
+        let mut skip_marker = None;
         let mut found_more = false;
         for object in raw.objects {
             let object_name = object.name.clone();
@@ -361,15 +454,12 @@ pub(crate) async fn list_object_versions(
             let Some(entry) = object_list_entry(&object, prefix, delimiter) else {
                 continue;
             };
-            if matches!(&entry, ObjectListEntry::Prefix(prefix) if common_prefix_floor.is_some_and(|floor| prefix.as_str() <= floor))
+            if let ObjectListEntry::Prefix(entry_prefix) = &entry
+                && (common_prefix_floor.is_some_and(|floor| entry_prefix.as_str() <= floor)
+                    || emitted_prefixes.contains(entry_prefix))
             {
-                marker_after_visible.clone_from(&next_marker);
-                version_after_visible.clone_from(&next_version);
-                continue;
-            }
-            if matches!(&entry, ObjectListEntry::Prefix(prefix) if emitted_prefixes.contains(prefix)) {
-                marker_after_visible.clone_from(&next_marker);
-                version_after_visible.clone_from(&next_version);
+                let bound = record_skip_marker(&mut skip_marker, entry_prefix);
+                advance_position_marker(&mut marker_after_visible, &mut version_after_visible, &bound);
                 continue;
             }
             if !access.allows_object(&object_name) {
@@ -382,11 +472,11 @@ pub(crate) async fn list_object_versions(
                     version_after_visible.clone_from(&next_version);
                     last_visible_common_prefix = None;
                 }
-                ObjectListEntry::Prefix(prefix) if objects.len() + prefixes.len() < max_keys => {
-                    emitted_prefixes.insert(prefix.clone());
-                    prefixes.push(prefix);
-                    marker_after_visible.clone_from(&next_marker);
-                    version_after_visible.clone_from(&next_version);
+                ObjectListEntry::Prefix(entry_prefix) if objects.len() + prefixes.len() < max_keys => {
+                    let bound = record_skip_marker(&mut skip_marker, &entry_prefix);
+                    emitted_prefixes.insert(entry_prefix.clone());
+                    prefixes.push(entry_prefix);
+                    advance_position_marker(&mut marker_after_visible, &mut version_after_visible, &bound);
                     last_visible_common_prefix = prefixes.last().cloned();
                 }
                 _ => {
@@ -423,12 +513,13 @@ pub(crate) async fn list_object_versions(
                 ..Default::default()
             });
         }
-        if marker_after_scanned == marker && version_after_scanned == version_marker {
+        let (next_marker, next_version_marker) = next_raw_position(marker_after_scanned, version_after_scanned, skip_marker);
+        if next_marker == marker && next_version_marker == version_marker {
             return Err(table_list_scan_limit_error());
         }
-        marker = marker_after_scanned;
-        version_marker = version_after_scanned;
-        if page_index + 1 == TABLE_LIST_MAX_RAW_PAGES {
+        marker = next_marker;
+        version_marker = next_version_marker;
+        if page_index + 1 == limits.max_raw_pages {
             let token = access.encode_cursor(
                 LIST_OBJECT_VERSIONS_OPERATION,
                 prefix,
@@ -457,6 +548,15 @@ pub(crate) async fn list_multipart_uploads(
     store: Arc<ECStore>,
     access: &TableDataPlaneListAccess,
     request: ListMultipartUploadsRequest<'_>,
+) -> S3Result<ListMultipartsInfo> {
+    list_multipart_uploads_with_limits(store, access, request, TABLE_LIST_LIMITS).await
+}
+
+async fn list_multipart_uploads_with_limits(
+    store: Arc<ECStore>,
+    access: &TableDataPlaneListAccess,
+    request: ListMultipartUploadsRequest<'_>,
+    limits: TableListLimits,
 ) -> S3Result<ListMultipartsInfo> {
     let ListMultipartUploadsRequest {
         bucket,
@@ -494,7 +594,7 @@ pub(crate) async fn list_multipart_uploads(
         emitted_prefixes.insert(common_prefix.clone());
     }
 
-    for page_index in 0..TABLE_LIST_MAX_RAW_PAGES {
+    for page_index in 0..limits.max_raw_pages {
         let raw = store
             .list_multipart_uploads_for_bucket_incarnation(
                 bucket,
@@ -502,7 +602,7 @@ pub(crate) async fn list_multipart_uploads(
                 marker.clone(),
                 upload_marker.clone(),
                 None,
-                TABLE_LIST_RAW_PAGE_SIZE_USIZE,
+                limits.raw_page_size,
                 expected_incarnation_id,
             )
             .await
@@ -512,6 +612,7 @@ pub(crate) async fn list_multipart_uploads(
         let mut upload_after_visible = upload_marker.clone();
         let mut marker_after_scanned = marker.clone();
         let mut upload_after_scanned = upload_marker.clone();
+        let mut skip_marker = None;
         let mut found_more = false;
         for upload in raw.uploads {
             let object_name = upload.object.clone();
@@ -522,15 +623,12 @@ pub(crate) async fn list_multipart_uploads(
             let Some(entry) = multipart_list_entry(upload, prefix, delimiter) else {
                 continue;
             };
-            if matches!(&entry, MultipartListEntry::Prefix(prefix) if common_prefix_floor.is_some_and(|floor| prefix.as_str() <= floor))
+            if let MultipartListEntry::Prefix(entry_prefix) = &entry
+                && (common_prefix_floor.is_some_and(|floor| entry_prefix.as_str() <= floor)
+                    || emitted_prefixes.contains(entry_prefix))
             {
-                marker_after_visible.clone_from(&next_marker);
-                upload_after_visible.clone_from(&next_upload);
-                continue;
-            }
-            if matches!(&entry, MultipartListEntry::Prefix(prefix) if emitted_prefixes.contains(prefix)) {
-                marker_after_visible.clone_from(&next_marker);
-                upload_after_visible.clone_from(&next_upload);
+                let bound = record_skip_marker(&mut skip_marker, entry_prefix);
+                advance_position_marker(&mut marker_after_visible, &mut upload_after_visible, &bound);
                 continue;
             }
             if !access.allows_object(&object_name) {
@@ -543,11 +641,11 @@ pub(crate) async fn list_multipart_uploads(
                     upload_after_visible.clone_from(&next_upload);
                     last_visible_common_prefix = None;
                 }
-                MultipartListEntry::Prefix(prefix) if uploads.len() + common_prefixes.len() < max_uploads => {
-                    emitted_prefixes.insert(prefix.clone());
-                    common_prefixes.push(prefix);
-                    marker_after_visible.clone_from(&next_marker);
-                    upload_after_visible.clone_from(&next_upload);
+                MultipartListEntry::Prefix(entry_prefix) if uploads.len() + common_prefixes.len() < max_uploads => {
+                    let bound = record_skip_marker(&mut skip_marker, &entry_prefix);
+                    emitted_prefixes.insert(entry_prefix.clone());
+                    common_prefixes.push(entry_prefix);
+                    advance_position_marker(&mut marker_after_visible, &mut upload_after_visible, &bound);
                     last_visible_common_prefix = common_prefixes.last().cloned();
                 }
                 _ => {
@@ -594,12 +692,13 @@ pub(crate) async fn list_multipart_uploads(
                 ..Default::default()
             });
         }
-        if marker_after_scanned == marker && upload_after_scanned == upload_marker {
+        let (next_marker, next_upload_marker) = next_raw_position(marker_after_scanned, upload_after_scanned, skip_marker);
+        if next_marker == marker && next_upload_marker == upload_marker {
             return Err(table_list_scan_limit_error());
         }
-        marker = marker_after_scanned;
-        upload_marker = upload_after_scanned;
-        if page_index + 1 == TABLE_LIST_MAX_RAW_PAGES {
+        marker = next_marker;
+        upload_marker = next_upload_marker;
+        if page_index + 1 == limits.max_raw_pages {
             let token = access.encode_cursor(
                 &format!("{LIST_MULTIPART_UPLOADS_OPERATION}:{expected_incarnation_id}"),
                 prefix,
@@ -631,9 +730,32 @@ pub(crate) async fn list_multipart_uploads(
 
 #[cfg(test)]
 mod tests {
-    use super::{MultipartListEntry, ObjectListEntry, multipart_list_entry, object_list_entry};
+    use super::{
+        MultipartListEntry, ObjectListEntry, S3_MAX_OBJECT_KEY_BYTES, common_prefix_skip_marker, multipart_list_entry,
+        object_list_entry,
+    };
     use crate::app::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
     use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartInfo;
+
+    #[test]
+    fn common_prefix_skip_marker_bounds_every_valid_key_under_the_prefix() {
+        let prefix = "warehouse/iceberg/ns-a/";
+        let marker = common_prefix_skip_marker(prefix);
+        assert!(marker.len() > S3_MAX_OBJECT_KEY_BYTES);
+        assert!(marker.starts_with(prefix));
+
+        let mut maximal_key = prefix.to_owned();
+        while maximal_key.len() + char::MAX.len_utf8() <= S3_MAX_OBJECT_KEY_BYTES {
+            maximal_key.push(char::MAX);
+        }
+        let padded_key = format!("{prefix}data/part-00000.parquet");
+        let sibling_key = "warehouse/iceberg/ns-a0/data/part-00000.parquet";
+        for key in [padded_key.as_str(), maximal_key.as_str()] {
+            assert!(key.len() <= S3_MAX_OBJECT_KEY_BYTES);
+            assert!(key < marker.as_str(), "the marker must pass every key under the prefix: {key:?}");
+        }
+        assert!(sibling_key > marker.as_str(), "the marker must stay before the next sibling prefix");
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -693,6 +815,419 @@ mod tests {
             token = page.next_continuation_token;
         }
         assert!(token.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_table_list_skips_the_rest_of_an_emitted_prefix_past_the_raw_page_cap() {
+        use super::{ListObjectsV2Request, TableListLimits, list_objects_v2_with_limits};
+        use crate::app::storage_api::bucket_usecase::access::{TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess};
+        use crate::app::storage_api::test::StoragePutObjReader;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::app::storage_api::test::contract::object::ObjectIO as _;
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("table-prefix-skip-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        let keys = (0..6).map(|index| format!("warehouse/iceberg/ns-a/data/{index:05}")).chain([
+            "warehouse/iceberg/ns-b/data/one".to_owned(),
+            "warehouse/iceberg/ns-c/data/one".to_owned(),
+        ]);
+        for key in keys {
+            store
+                .put_object(&bucket, &key, &mut StoragePutObjReader::from_vec(vec![1]), &Default::default())
+                .await
+                .expect("seed object");
+        }
+        let access = TableDataPlaneListAccess::test_listing_fixture(&bucket);
+        let expected_prefixes = [
+            "warehouse/iceberg/ns-a/",
+            "warehouse/iceberg/ns-b/",
+            "warehouse/iceberg/ns-c/",
+        ];
+        let limits = TableListLimits {
+            raw_page_size: 1,
+            max_raw_pages: 4,
+        };
+        let page = list_objects_v2_with_limits(
+            store.clone(),
+            &access,
+            ListObjectsV2Request {
+                bucket: &bucket,
+                prefix: "warehouse/iceberg/",
+                continuation_token: None,
+                delimiter: Some("/"),
+                max_keys: 1000,
+                start_after: None,
+                incl_deleted: false,
+                opaque_cursor_supported: true,
+            },
+            limits,
+        )
+        .await
+        .expect("list visible warehouse prefixes");
+        assert_eq!(page.prefixes, expected_prefixes);
+        assert!(page.objects.is_empty());
+        assert!(!page.is_truncated);
+        assert!(page.next_continuation_token.is_none());
+
+        let mut token = None;
+        let mut seen_prefixes = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 3, "protected prefix pagination did not terminate");
+            let page = list_objects_v2_with_limits(
+                store.clone(),
+                &access,
+                ListObjectsV2Request {
+                    bucket: &bucket,
+                    prefix: "warehouse/iceberg/",
+                    continuation_token: token.as_deref(),
+                    delimiter: Some("/"),
+                    max_keys: 2,
+                    start_after: None,
+                    incl_deleted: false,
+                    opaque_cursor_supported: true,
+                },
+                limits,
+            )
+            .await
+            .expect("list next protected warehouse prefix page");
+            assert!(page.objects.is_empty());
+            seen_prefixes.extend(page.prefixes);
+            match page.next_continuation_token {
+                Some(next) => {
+                    assert!(page.is_truncated);
+                    assert!(next.starts_with(TABLE_DATA_PLANE_LIST_CURSOR_PREFIX));
+                    assert!(!next.contains("warehouse/iceberg/"));
+                    token = Some(next);
+                }
+                None => {
+                    assert!(!page.is_truncated);
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen_prefixes, expected_prefixes);
+        assert_eq!(pages, 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_table_list_filters_delimited_prefixes_and_paginates_with_opaque_cursors() {
+        use super::{ListObjectsV2Request, list_objects_v2};
+        use crate::app::storage_api::bucket_usecase::access::{TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess};
+        use crate::app::storage_api::test::StoragePutObjReader;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::app::storage_api::test::contract::object::ObjectIO as _;
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("table-delimited-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        #[cfg(not(windows))]
+        let cache_shaped_prefix = "tables/table-id/c[rustfs_cache:v2,return:]/";
+        #[cfg(windows)]
+        let cache_shaped_prefix = "tables/table-id/c[rustfs_cache-v2,return-]/";
+        let keys = [
+            format!("{cache_shaped_prefix}one"),
+            "tables/table-id/a/one".to_string(),
+            "tables/table-id/a/two".to_string(),
+            "tables/table-id/b/one".to_string(),
+            "tables/table-id/d/one".to_string(),
+            "tables/zz-denied/a/one".to_string(),
+            ".rustfs-table/warehouses/default/namespaces/test/tables/denied/metadata/00001.metadata.json".to_string(),
+            "ordinary/one".to_string(),
+        ];
+        for key in keys {
+            store
+                .put_object(&bucket, &key, &mut StoragePutObjReader::from_vec(vec![1]), &Default::default())
+                .await
+                .expect("seed object");
+        }
+        let access = TableDataPlaneListAccess::test_listing_fixture(&bucket);
+        fn request<'a>(
+            bucket: &'a str,
+            prefix: &'a str,
+            delimiter: Option<&'a str>,
+            continuation_token: Option<&'a str>,
+            max_keys: i32,
+            start_after: Option<&'a str>,
+        ) -> ListObjectsV2Request<'a> {
+            ListObjectsV2Request {
+                bucket,
+                prefix,
+                continuation_token,
+                delimiter,
+                max_keys,
+                start_after,
+                incl_deleted: false,
+                opaque_cursor_supported: true,
+            }
+        }
+
+        let root = list_objects_v2(store.clone(), &access, request(&bucket, "", Some("/"), None, 100, None))
+            .await
+            .expect("list root with delimiter");
+        assert_eq!(root.prefixes, ["ordinary/", "tables/"]);
+        assert!(root.objects.is_empty());
+        assert!(!root.is_truncated);
+
+        let visible = list_objects_v2(store.clone(), &access, request(&bucket, "tables/", Some("/"), None, 100, None))
+            .await
+            .expect("list visible table prefixes");
+        assert_eq!(visible.prefixes, ["tables/table-id/"]);
+        assert!(visible.objects.is_empty());
+        assert!(!visible.is_truncated);
+
+        let denied = list_objects_v2(store.clone(), &access, request(&bucket, "tables/zz-denied/", Some("/"), None, 100, None))
+            .await
+            .expect("list denied table prefixes");
+        assert!(denied.objects.is_empty());
+        assert!(denied.prefixes.is_empty());
+        assert!(!denied.is_truncated);
+
+        let after_floor = list_objects_v2(
+            store.clone(),
+            &access,
+            request(&bucket, "tables/table-id/", Some("/"), None, 100, Some("tables/table-id/b/0")),
+        )
+        .await
+        .expect("list after the common prefix floor");
+        assert_eq!(after_floor.prefixes, [cache_shaped_prefix, "tables/table-id/d/"]);
+        assert!(after_floor.objects.is_empty());
+        assert!(!after_floor.is_truncated);
+
+        let mut token = None;
+        let mut seen_prefixes = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 4, "protected table prefix pagination did not terminate");
+            let page = list_objects_v2(
+                store.clone(),
+                &access,
+                request(&bucket, "tables/table-id/", Some("/"), token.as_deref(), 1, None),
+            )
+            .await
+            .expect("list next protected prefix page");
+            assert!(page.objects.is_empty());
+            seen_prefixes.extend(page.prefixes);
+            match page.next_continuation_token {
+                Some(next) => {
+                    assert!(page.is_truncated);
+                    assert!(next.starts_with(TABLE_DATA_PLANE_LIST_CURSOR_PREFIX));
+                    assert!(!next.contains("tables/table-id/"));
+                    token = Some(next);
+                }
+                None => {
+                    assert!(!page.is_truncated);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            seen_prefixes,
+            [
+                "tables/table-id/a/",
+                "tables/table-id/b/",
+                cache_shaped_prefix,
+                "tables/table-id/d/"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_version_listing_filters_delimited_prefixes_and_paginates_with_opaque_cursors() {
+        use super::{ListObjectVersionsRequest, TableListLimits, list_object_versions_with_limits};
+        use crate::app::storage_api::bucket_usecase::access::{TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess};
+        use crate::app::storage_api::test::StoragePutObjReader;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::app::storage_api::test::contract::object::ObjectIO as _;
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("table-versions-delimited-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        for key in [
+            "tables/table-id/a/one",
+            "tables/table-id/a/two",
+            "tables/table-id/b/one",
+            "tables/zz-denied/a/one",
+        ] {
+            store
+                .put_object(&bucket, key, &mut StoragePutObjReader::from_vec(vec![1]), &Default::default())
+                .await
+                .expect("seed object");
+        }
+        let access = TableDataPlaneListAccess::test_listing_fixture(&bucket);
+        let limits = TableListLimits {
+            raw_page_size: 1,
+            max_raw_pages: 2,
+        };
+        let visible = list_object_versions_with_limits(
+            store.clone(),
+            &access,
+            ListObjectVersionsRequest {
+                bucket: &bucket,
+                prefix: "tables/",
+                key_marker: None,
+                version_id_marker: None,
+                delimiter: Some("/"),
+                max_keys: 100,
+            },
+            limits,
+        )
+        .await
+        .expect("list visible version prefixes");
+        assert_eq!(visible.prefixes, ["tables/table-id/"]);
+        assert!(visible.objects.is_empty());
+        assert!(!visible.is_truncated);
+
+        let mut key_marker = None;
+        let mut version_marker = None;
+        let mut seen_prefixes = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 4, "protected version prefix pagination did not terminate");
+            let page = list_object_versions_with_limits(
+                store.clone(),
+                &access,
+                ListObjectVersionsRequest {
+                    bucket: &bucket,
+                    prefix: "tables/table-id/",
+                    key_marker: key_marker.as_deref(),
+                    version_id_marker: version_marker.as_deref(),
+                    delimiter: Some("/"),
+                    max_keys: 1,
+                },
+                limits,
+            )
+            .await
+            .expect("list next protected version prefix page");
+            assert!(page.objects.is_empty());
+            seen_prefixes.extend(page.prefixes);
+            match page.next_marker {
+                Some(next) => {
+                    assert!(page.is_truncated);
+                    assert_eq!(page.next_version_idmarker.as_deref(), Some(next.as_str()));
+                    assert!(next.starts_with(TABLE_DATA_PLANE_LIST_CURSOR_PREFIX));
+                    key_marker = Some(next.clone());
+                    version_marker = Some(next);
+                }
+                None => {
+                    assert!(!page.is_truncated);
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen_prefixes, ["tables/table-id/a/", "tables/table-id/b/"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_multipart_listing_filters_delimited_prefixes_and_paginates_with_opaque_cursors() {
+        use super::{ListMultipartUploadsRequest, TableListLimits, list_multipart_uploads_with_limits};
+        use crate::app::storage_api::bucket_usecase::access::{TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess};
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::app::storage_api::test::contract::multipart::MultipartOperations as _;
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("table-uploads-delimited-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        for key in [
+            "tables/table-id/a/one",
+            "tables/table-id/a/two",
+            "tables/table-id/b/one",
+            "tables/zz-denied/a/one",
+        ] {
+            store
+                .new_multipart_upload(&bucket, key, &Default::default())
+                .await
+                .expect("stage multipart upload");
+        }
+        let expected_incarnation_id = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("resolve test bucket incarnation");
+        let access = TableDataPlaneListAccess::test_listing_fixture(&bucket);
+        let limits = TableListLimits {
+            raw_page_size: 1,
+            max_raw_pages: 2,
+        };
+        let visible = list_multipart_uploads_with_limits(
+            store.clone(),
+            &access,
+            ListMultipartUploadsRequest {
+                bucket: &bucket,
+                prefix: "tables/",
+                key_marker: None,
+                upload_id_marker: None,
+                delimiter: Some("/"),
+                max_uploads: 100,
+                expected_incarnation_id,
+            },
+            limits,
+        )
+        .await
+        .expect("list visible multipart prefixes");
+        assert_eq!(visible.common_prefixes, ["tables/table-id/"]);
+        assert!(visible.uploads.is_empty());
+        assert!(!visible.is_truncated);
+
+        let mut key_marker = None;
+        let mut upload_marker = None;
+        let mut seen_prefixes = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 4, "protected multipart prefix pagination did not terminate");
+            let page = list_multipart_uploads_with_limits(
+                store.clone(),
+                &access,
+                ListMultipartUploadsRequest {
+                    bucket: &bucket,
+                    prefix: "tables/table-id/",
+                    key_marker: key_marker.as_deref(),
+                    upload_id_marker: upload_marker.as_deref(),
+                    delimiter: Some("/"),
+                    max_uploads: 1,
+                    expected_incarnation_id,
+                },
+                limits,
+            )
+            .await
+            .expect("list next protected multipart prefix page");
+            assert!(page.uploads.is_empty());
+            seen_prefixes.extend(page.common_prefixes);
+            match page.next_key_marker {
+                Some(next) => {
+                    assert!(page.is_truncated);
+                    assert_eq!(page.next_upload_id_marker.as_deref(), Some(next.as_str()));
+                    assert!(next.starts_with(TABLE_DATA_PLANE_LIST_CURSOR_PREFIX));
+                    key_marker = Some(next.clone());
+                    upload_marker = Some(next);
+                }
+                None => {
+                    assert!(!page.is_truncated);
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen_prefixes, ["tables/table-id/a/", "tables/table-id/b/"]);
     }
 
     #[test]

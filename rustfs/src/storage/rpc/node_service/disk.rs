@@ -2537,10 +2537,12 @@ impl NodeService {
         if request.get_ref().operation.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
             return Err(Status::resource_exhausted("delete recovery operation exceeds payload limit"));
         }
-        let body = rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("delete recovery request length cannot be represented"))?;
+        let sha256 = hash_canonical_body(|sink| {
+            rustfs_protos::write_canonical_recover_delete_transaction_request_body(request.get_ref(), sink)
+        })
+        .map_err(|_| Status::invalid_argument("delete recovery request length cannot be represented"))?;
         // This additive protocol has no digestless rolling-upgrade exception.
-        verify_tonic_canonical_body_digest(&request, &body)
+        verify_tonic_canonical_body_sha256(&request, sha256)
             .map_err(|_| Status::permission_denied("delete recovery requires body-bound v2 authentication"))?;
         let request = request.into_inner();
         let protocol_version = request.protocol_version;
@@ -2572,6 +2574,15 @@ impl NodeService {
                         .is_none_or(|count| count > 1000) =>
             {
                 return Err(Status::invalid_argument("recoverable batch delete exceeds 1000 object/version requests"));
+            }
+            DeleteRecoveryRpcOperation::ProbeEmptyBoundedBatch { objects }
+                if objects.is_empty()
+                    || objects.len() > DeleteRecoveryRpcOperation::MAX_EMPTY_PROBES
+                    || objects.iter().any(|(key, limit)| {
+                        key.is_empty() || key.starts_with('/') || !(1..=DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES).contains(limit)
+                    }) =>
+            {
+                return Err(Status::invalid_argument("invalid bounded delete probe batch"));
             }
             DeleteRecoveryRpcOperation::DiscoverBounded { max_entries, .. }
                 if *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES =>
@@ -2685,6 +2696,19 @@ impl NodeService {
                             .into_iter()
                             .map(|error| error.map(|error| error.peer_wire_code()))
                             .collect(),
+                    ))
+                }
+                DeleteRecoveryRpcOperation::ProbeEmptyBoundedBatch { objects } => {
+                    let volume = &request.volume;
+                    let disk = &disk;
+                    let probes = objects.into_iter().map(|(object, limit)| async move {
+                        match disk.discover_delete_transactions_bounded(volume, &object, limit).await {
+                            Ok(page) => (object, page.visited, page.complete && page.transactions.is_empty()),
+                            Err(_) => (object, 0, false),
+                        }
+                    });
+                    Ok(DeleteRecoveryRpcReply::ProbedEmptyBoundedBatch(
+                        futures_util::future::join_all(probes).await,
                     ))
                 }
                 DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk

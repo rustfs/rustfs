@@ -61,6 +61,7 @@ ALL_TARGETS = (
     "fuzz_lifecycle_version_selection",
     "fuzz_list_objects_v1_marker",
     "fuzz_multipart_checksum",
+    "fuzz_multipart_list_parts_quorum",
     "fuzz_multipart_read_ranges",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
@@ -109,6 +110,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "fuzz_lifecycle_version_selection": ("crates/ecstore/**", "crates/filemeta/**", "crates/lifecycle/**"),
     "fuzz_list_objects_v1_marker": ("crates/ecstore/**", "rustfs/src/app/bucket_usecase/list_objects.rs"),
     "fuzz_multipart_checksum": ("crates/ecstore/**", "crates/rio/**", "crates/utils/**"),
+    "fuzz_multipart_list_parts_quorum": ("crates/ecstore/src/set_disk/**", "crates/filemeta/**"),
     "fuzz_multipart_read_ranges": ("crates/filemeta/**", "crates/storage-api/**"),
     "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
     "fuzz_s3_sigv4_and_xml": (
@@ -442,6 +444,18 @@ class SelectTargetsTests(unittest.TestCase):
         self.assertTrue(result["applicable"])
         self.assertEqual(result["targets"], ["peer_ip_snapshot"])
         self.assertFalse(result["run_mutants"])
+
+    def test_replication_paths_select_expired_retention_target(self) -> None:
+        for path in ("crates/replication/src/object.rs", "crates/ecstore/src/bucket/replication/replication_resyncer.rs"):
+            with self.subTest(path=path):
+                result = select_from_changed_files(
+                    event_name="pull_request",
+                    mode="smoke",
+                    max_total_time=60,
+                    registered=list(ALL_TARGETS),
+                    changed_files=[path],
+                )
+                self.assertIn("replication_expired_retention", result["targets"])
 
     def test_heal_contracts_changes_select_background_admission(self) -> None:
         result = select_from_changed_files(

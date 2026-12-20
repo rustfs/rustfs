@@ -1251,6 +1251,17 @@ mod object_lock_tests {
             "{}",
             String::from_utf8_lossy(&cfg_body)
         );
+
+        let cfg_retry = gateway
+            .call(sign_v2(
+                Method::PUT,
+                format!("http://localhost/{bucket}?versioning"),
+                versioning_xml,
+                true,
+                TestGateway::SECRET_KEY,
+            ))
+            .await;
+        assert_eq!(cfg_retry.status(), StatusCode::OK);
     }
 }
 

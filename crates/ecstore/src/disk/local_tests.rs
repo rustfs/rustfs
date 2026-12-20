@@ -82,6 +82,93 @@ async fn lazy_truncate_writer_consumes_native_history_before_first_open() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn append_file_synced_fsyncs_every_created_directory_in_the_chain() {
+    let dir = tempfile::tempdir().expect("native disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+    let path = ".heal/mrf/admissions/admission-test.bin";
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"first"))
+        .await
+        .expect("first append should create the segment");
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"second"))
+        .await
+        .expect("second append should extend the segment");
+    assert_eq!(
+        disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read appended segment"),
+        Bytes::from_static(b"firstsecond")
+    );
+    let mut current = dir.path().join(RUSTFS_META_BUCKET);
+    assert!(os::fsync_dir_recorder::was_fsynced(&current), "base volume directory must be synced");
+    for component in [".heal", "mrf", "admissions"] {
+        current.push(component);
+        assert!(
+            os::fsync_dir_recorder::was_fsynced(&current),
+            "newly created {component} directory entry must be synced"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn append_file_synced_resyncs_recreated_directories_after_delete() {
+    let dir = tempfile::tempdir().expect("native disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+    let path = ".heal/mrf/admissions/admission-recreated.bin";
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"first"))
+        .await
+        .expect("first append should create and sync the segment directory chain");
+    let admissions = dir.path().join(RUSTFS_META_BUCKET).join(".heal/mrf/admissions");
+    let syncs_before_delete = os::fsync_dir_recorder::count_at(&admissions);
+    disk.delete(RUSTFS_META_BUCKET, path, DeleteOptions::default())
+        .await
+        .expect("delete the segment and prune its empty parent directories");
+    assert!(!admissions.exists(), "empty parent directories must be pruned");
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"second"))
+        .await
+        .expect("append after delete should recreate the segment");
+    assert!(
+        os::fsync_dir_recorder::count_at(&admissions) > syncs_before_delete,
+        "recreating the same path after its parent directories were removed must sync the directory chain again"
+    );
+    assert_eq!(
+        disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read recreated segment"),
+        Bytes::from_static(b"second")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn append_file_synced_retries_directory_sync_after_failed_creation() {
+    let dir = tempfile::tempdir().expect("native disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+    let path = ".heal/mrf/admissions/admission-retry.bin";
+    let admissions = dir.path().join(RUSTFS_META_BUCKET).join(".heal/mrf/admissions");
+    os::fsync_dir_recorder::set_failure(&admissions, io::ErrorKind::Other);
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"first"))
+        .await
+        .expect_err("first directory sync must fail after creating the segment");
+    let _ = os::fsync_dir_recorder::take_failure(&admissions);
+    let syncs_after_failure = os::fsync_dir_recorder::count_at(&admissions);
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"second"))
+        .await
+        .expect("retry should succeed once directory sync recovers");
+    assert!(
+        os::fsync_dir_recorder::count_at(&admissions) > syncs_after_failure,
+        "retry must fsync the directory chain even though the segment file already exists"
+    );
+    assert_eq!(
+        disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read appended segment"),
+        Bytes::from_static(b"firstsecond")
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn borrowed_open_cancellation_retains_started_history_before_execution() {
     use std::sync::mpsc;

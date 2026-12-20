@@ -318,8 +318,6 @@ async fn admin_erasure_recreated_bucket_cannot_rebind_checkpoint() {
     assert_eq!(restarted.get_outcome().await.counters.healed, 1);
 }
 
-// Durable checkpoints use an independent fsync runtime, so this path needs real
-// time. The in-memory admin_object tests cover retry timing with a paused clock.
 #[tokio::test]
 async fn admin_erasure_dispositions_do_not_invent_success_and_retries_count_once() {
     let (_temp, storage) = fixture().await;
@@ -332,10 +330,29 @@ async fn admin_erasure_dispositions_do_not_invent_success_and_retries_count_once
     storage.set_outcome("gone", Some("null"), HealOutcome::VersionNotFound);
     storage.set_outcome("offline", Some("null"), HealOutcome::Transient);
     let task = HealTask::from_request(request(), storage.clone());
-    let error = task
-        .execute()
-        .await
-        .expect_err("unhealed objects must retain the failed task status");
+    // Keep real time for the independent checkpoint fsync runtime. Only
+    // advance the clock when the in-memory storage reports a retryable call.
+    let execution = task.execute();
+    tokio::pin!(execution);
+    let error = loop {
+        tokio::select! {
+            result = &mut execution => break result.expect_err("unhealed objects must retain the failed task status"),
+            _ = storage.heal_started.notified() => {
+                let calls = storage.calls();
+                // Notifications can coalesce when both objects are in flight.
+                let pending = ["gone", "offline"].into_iter()
+                    .map(|key| calls.iter().filter(|(name, _)| name == key).count())
+                    .map(|count| u32::try_from(count).expect("fixture call count fits"))
+                    .filter(|count| (1..=MAX_BUCKET_OBJECT_HEAL_RETRIES).contains(count))
+                    .max();
+                if let Some(attempt) = pending {
+                    tokio::time::pause();
+                    tokio::time::advance(HealTask::bucket_object_retry_delay(&task.id, attempt)).await;
+                    tokio::time::resume();
+                }
+            }
+        }
+    };
     let outcome = task.get_outcome().await;
     let c = &outcome.counters;
     assert_eq!(
