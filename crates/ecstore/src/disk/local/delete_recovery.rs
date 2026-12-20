@@ -1223,6 +1223,31 @@ pub(super) fn missing_marker_preserves_child_prefix(journal: &DeleteRecoveryJour
             .all(|request| request.deleted && request.version_id.is_some_and(|id| !id.is_nil()))
 }
 
+// After restoring markers, rollback removes and syncs the backup and
+// target before retiring PREPARED. Recognize only that exact set of IDs.
+// This permits inspection, not settlement: replay still needs the successor
+// decision and the creation quorum for every marker.
+fn published_marker_rollback(journal: &DeleteRecoveryJournal, current: &FileMeta) -> bool {
+    if !(2..=1000).contains(&journal.requests.len())
+        || current.versions.len() != journal.requests.len()
+        || !journal.data_dirs.is_empty()
+        || journal.bucket_incarnation.is_none_or(|id| id.is_nil())
+        || !journal.original_versions.iter().any(|v| !v.deleted)
+    {
+        return false;
+    }
+    let mut ids = HashSet::with_capacity(journal.requests.len());
+    for r in &journal.requests {
+        if r.deleted || r.mark_deleted || r.tier_free_version() || !r.version_id.is_some_and(|id| !id.is_nil() && ids.insert(id))
+        {
+            return false;
+        }
+    }
+    current.versions.iter().all(|v| {
+        v.header.version_type == rustfs_filemeta::VersionType::Delete && v.header.version_id.is_some_and(|id| ids.remove(&id))
+    })
+}
+
 enum RecoveryDataDirectory {
     Journal,
     Original,
@@ -1295,6 +1320,7 @@ pub(super) fn inspection_with_markers_bounded(
             && before.is_none()
             && target.is_none()
             && current_digest == journal.as_ref().and_then(|j| j.target_digest));
+    let current_meta = current.as_deref().map(FileMeta::load).transpose()?;
     if let Some(journal) = &journal {
         if (!finished
             && journal.target_digest != target_digest
@@ -1302,7 +1328,10 @@ pub(super) fn inspection_with_markers_bounded(
                 && !committed
                 && before.is_none()
                 && journal.original_digest.is_some()
-                && current_digest == journal.original_digest))
+                && (current_digest == journal.original_digest
+                    || current_meta
+                        .as_ref()
+                        .is_some_and(|meta| published_marker_rollback(journal, meta)))))
             || target_digest.is_some_and(|hash| journal.target_digest != Some(hash))
             || backup_digest.is_some_and(|hash| journal.original_digest != Some(hash))
         {
@@ -1312,7 +1341,6 @@ pub(super) fn inspection_with_markers_bounded(
             FileMeta::load(bytes)?;
         }
     }
-    let current_meta = current.as_deref().map(FileMeta::load).transpose()?;
     let before_meta = before.as_deref().map(FileMeta::load).transpose()?;
     // A live reference identifies this key's directory but cannot authorize a
     // staged shard. Journal provenance also detects overlap with a later generation.

@@ -115,13 +115,15 @@ pub(super) fn plan(groups: &Groups, incarnation: Uuid, drives: usize) -> Option<
                 let marker = marker_identity(j, incarnation)?;
                 let key = marker.version_id.filter(|v| !v.is_nil())?;
                 if targets.contains(&key) {
-                    if !j.requests.first()?.is_canonical_delete_marker()
+                    let request = j.requests.first()?;
+                    if !request.is_canonical_delete_marker()
+                        || request.delete_marker_incarnation().is_some_and(|id| id != incarnation)
                         || j.predecessors.contains(&prepared)
                         || candidate.as_ref().is_some_and(|(m, _)| m != &marker)
                     {
                         return None;
                     }
-                    candidate = Some((marker, j.requests.first()?));
+                    candidate = Some((marker, request));
                     votes += 1;
                 } else if !purged.contains(&marker) {
                     return None;

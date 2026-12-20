@@ -7657,6 +7657,17 @@ mod tests {
         let mut groups = snapshot().await;
         assert!(successor::plan(&groups, inc, 6).is_some());
         assert!(successor::plan(&groups, Uuid::new_v4(), 6).is_none());
+        // Reject foreign marker receipts before adopting the later purge.
+        let mut foreign = groups.clone();
+        let other = Uuid::new_v4();
+        for j in foreign.values_mut().flatten().filter_map(|c| c.journal.as_mut()) {
+            for request in &mut j.requests {
+                if request.mark_deleted && request.version_id == Some(pending[0]) {
+                    request.set_delete_marker_incarnation(other);
+                }
+            }
+        }
+        assert!(successor::plan(&foreign, inc, 6).is_none());
         // Losing just one decision vote or a causal edge must veto adoption.
         groups.get_mut(&successor).unwrap()[2].state = DeleteRecoveryState::NewPrepared;
         assert!(successor::plan(&groups, inc, 6).is_none());
@@ -7696,7 +7707,53 @@ mod tests {
         let encoded = rmp_serde::to_vec_named(&action).unwrap();
         let decoded: DeleteRecoveryAction = rustfs_protos::decode_delete_recovery_payload(&encoded).unwrap();
         assert_eq!(action, decoded);
-        // Lose the coordinator after only one disk has completed marker rollback.
+        // Simulate a crash after syncing backup and target cleanup but before
+        // unlinking PREPARED. Restore only that file after the failed unlink.
+        #[cfg(not(windows))]
+        {
+            use crate::disk::os::prepared_publication_test_hooks as hooks;
+            let rollback = disks[1]
+                .get_object_path_for_io_if_local(bucket, "object")
+                .unwrap()
+                .unwrap()
+                .join(prepared.to_string());
+            let proof = rollback.join("delete-prepared");
+            let saved = rollback.join("saved-preparation");
+            let source = proof.clone();
+            let destination = saved.clone();
+            let _hook = hooks::install_at(hooks::Stage::Remove, &proof, move || {
+                std::fs::rename(source, destination).unwrap();
+            });
+            let state = &groups[&prepared][1];
+            assert!(state.journal.as_ref().unwrap().target_digest.is_some());
+            disks[1]
+                .settle_delete_transaction(bucket, "object", prepared, state.fingerprint, action.clone())
+                .await
+                .unwrap_err();
+            assert!(!rollback.join("xl.meta.bkp").exists());
+            assert!(!rollback.join("delete-target").exists());
+            std::fs::rename(saved, &proof).unwrap();
+            // The same number of markers with one unrelated ID is still corrupt.
+            let bytes = std::fs::read(&proof).unwrap();
+            let mut unrelated = state.journal.clone().unwrap();
+            unrelated.requests[0].version_id = Some(Uuid::new_v4());
+            std::fs::write(&proof, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+            assert_eq!(
+                disks[1]
+                    .inspect_delete_transaction(bucket, "object", prepared)
+                    .await
+                    .unwrap_err(),
+                DiskError::FileCorrupt
+            );
+            std::fs::write(&proof, bytes).unwrap();
+            let retry = disks[1]
+                .inspect_delete_transaction(bucket, "object", prepared)
+                .await
+                .expect("inspect the interrupted marker rollback");
+            assert_eq!(retry.state, DeleteRecoveryState::NewPrepared);
+            assert_eq!(retry.current_versions.len(), pending.len());
+        }
+        // Only one disk finishes rollback before the coordinator restarts.
         let done = disks[0]
             .settle_delete_transaction(bucket, "object", prepared, fingerprint, decoded)
             .await
