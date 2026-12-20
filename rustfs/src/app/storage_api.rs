@@ -1763,7 +1763,7 @@ pub(crate) mod admin_usecase {
 }
 
 pub(crate) mod managed {
-    pub(crate) use crate::storage::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation;
+    pub(crate) use crate::storage::storage_api::managed::delete_managed_bucket_with_precheck_preparation_and_finalize;
     pub(crate) use crate::storage::storage_api::managed::{
         AccountNamespaceId, BUCKET_TAGGING_CONFIG, BucketHandle, BucketIdentityError, BucketIncarnation,
         BucketIncarnationFenceGuard, BucketKind, BucketMetadata, BucketPublicName, ConfigState, ManagedBucketConfigMutation,

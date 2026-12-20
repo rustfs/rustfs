@@ -1174,6 +1174,28 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         fence.ensure_held()
     }
 
+    async fn delete_object_unlocked_if_match_fenced(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected_etag: &str,
+        _write_guards: Vec<WriteCommitGuard>,
+        fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<()> {
+        fence.ensure_held()?;
+        match self.delete_object_if_match_fenced(bucket, object, expected_etag, fence).await {
+            Ok(()) | Err(TableCatalogStoreError::NotFound(_)) => fence.ensure_held(),
+            Err(TableCatalogStoreError::Conflict(err)) => {
+                if self.read_object_unlocked_limited(bucket, object, 16).await?.is_none() {
+                    fence.ensure_held()
+                } else {
+                    Err(TableCatalogStoreError::Conflict(err))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn delete_object(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<()>;
 
     async fn delete_object_if_match(&self, bucket: &str, object: &str, expected_etag: &str) -> TableCatalogStoreResult<()>;
@@ -2671,6 +2693,37 @@ where
             Ok(_) => fence.ensure_held(),
             Err(err) if is_missing_storage_error(&err) => fence.ensure_held(),
             Err(err) => Err(storage_error_to_catalog("delete fenced catalog object", err)),
+        }
+    }
+
+    async fn delete_object_unlocked_if_match_fenced(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected_etag: &str,
+        write_guards: Vec<WriteCommitGuard>,
+        fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<()> {
+        fence.ensure_held()?;
+        if write_guards.is_empty() {
+            return Err(TableCatalogStoreError::Internal("catalog delete has no namespace owner".to_string()));
+        }
+        let mut options = ObjectOptions {
+            no_lock: true,
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(expected_etag.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fence.add_to_object_options(&mut options);
+        for guard in &write_guards {
+            options.add_write_commit_guard(guard);
+        }
+        match self.store.delete_object(bucket, object, options).await {
+            Ok(_) => fence.ensure_held(),
+            Err(err) if is_missing_storage_error(&err) => fence.ensure_held(),
+            Err(err) => Err(storage_error_to_catalog("conditionally delete fenced catalog object", err)),
         }
     }
 

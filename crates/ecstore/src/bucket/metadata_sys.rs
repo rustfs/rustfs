@@ -3522,8 +3522,15 @@ impl BucketMetadataSys {
             load_bucket_metadata_parse_with_presence(self.object_store(), bucket, true),
         )
         .await?;
+        // Crash-tolerant loads of half-written uncommitted creation intents or
+        // half-retired buckets without `.bucket-incarnation` are reserved for
+        // cleanup/recovery and must never populate the live metadata cache;
+        // deferring them to `fabricated_metadata` routes foreground callers
+        // through `migrate_legacy_metadata` (which reports `MissingBucket` when
+        // no volume exists and fails closed if a physical volume is present).
+        let cacheable_persisted = persisted && (bm.bucket_incarnation_sidecar || bm.bucket_incarnation_id.is_nil());
         match mode {
-            MetadataLoadMode::Initial if persisted => {
+            MetadataLoadMode::Initial if cacheable_persisted => {
                 let bm = Arc::new(bm);
                 let _publish_guard = self
                     .lock_metadata_publish(bucket, namespace_guard, "initial bucket metadata publish")
@@ -3545,7 +3552,7 @@ impl BucketMetadataSys {
                 }
             }
             MetadataLoadMode::Refresh => {
-                self.publish_if_unchanged(bucket, expected, bm, persisted, namespace_guard)
+                self.publish_if_unchanged(bucket, expected, bm, cacheable_persisted, namespace_guard)
                     .await?;
             }
         }
@@ -3873,9 +3880,9 @@ impl BucketMetadataSys {
         self.revoke_pending_bucket_creation(&bm.name).await;
         bm.bucket_creation_committed = true;
         bm.bucket_creation_commit_record_present = true;
-        bm.save_with_store_committed(self.object_store()).await?;
         save_bucket_incarnation(self.object_store(), &bm.name, bm.bucket_incarnation_id).await?;
         bm.bucket_incarnation_sidecar = true;
+        bm.save_with_store_committed(self.object_store()).await?;
         self.set(bm.name.clone(), Arc::new(bm)).await;
         Ok(())
     }
@@ -3884,9 +3891,9 @@ impl BucketMetadataSys {
         self.revoke_pending_bucket_creation(&bm.name).await;
         bm.bucket_creation_committed = false;
         bm.bucket_creation_commit_record_present = true;
-        bm.save_with_store(self.object_store()).await?;
         save_bucket_incarnation(self.object_store(), &bm.name, bm.bucket_incarnation_id).await?;
         bm.bucket_incarnation_sidecar = true;
+        bm.save_with_store(self.object_store()).await?;
         // A pending creation intent must not enter the authoritative cache. The
         // caller publishes it only after physical creation and commit-marker write.
         Ok(())

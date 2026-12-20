@@ -576,6 +576,40 @@ fn record_vector_bucket_list_stats(stats: VectorBucketListStats) {
     }
 }
 
+#[cfg(test)]
+type LegacyVectorBucketImportHook = Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+static LEGACY_VECTOR_BUCKET_IMPORT_HOOK: std::sync::Mutex<Option<LegacyVectorBucketImportHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct LegacyVectorBucketImportHookGuard;
+
+#[cfg(test)]
+impl LegacyVectorBucketImportHookGuard {
+    pub(crate) fn install<F, Fut>(hook: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut slot = LEGACY_VECTOR_BUCKET_IMPORT_HOOK
+            .lock()
+            .expect("legacy vector bucket import hook");
+        assert!(slot.is_none(), "legacy vector bucket import hook already installed");
+        *slot = Some(Arc::new(move |storage_id| Box::pin(hook(storage_id))));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LegacyVectorBucketImportHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = LEGACY_VECTOR_BUCKET_IMPORT_HOOK.lock() {
+            *slot = None;
+        }
+    }
+}
+
 /// Storage key used by releases predating the ordered directory.
 pub(crate) fn legacy_vector_storage_bucket_id(
     account: &AccountNamespaceId,
@@ -676,6 +710,14 @@ fn acquire_managed_bucket_incarnation_fence_checked<'a>(
             {
                 match managed::get_bucket_metadata(store, bucket_id).await {
                     Err(meta_err) if is_managed_bucket_absent_error(&meta_err) => {
+                        Err(StorageError::BucketNotFound(bucket_id.to_owned()))
+                    }
+                    Ok(_)
+                        if store
+                            .is_bucket_incarnation_retired(bucket_id, expected)
+                            .await
+                            .unwrap_or(false) =>
+                    {
                         Err(StorageError::BucketNotFound(bucket_id.to_owned()))
                     }
                     Ok(_) | Err(_) => Err(error),
@@ -959,6 +1001,14 @@ impl DefaultBucketUsecase {
         .boxed()
     }
 
+    pub(crate) fn register_active_vector_bucket_cleanup(
+        &self,
+        identity: &BucketHandle,
+    ) -> Result<crate::table_catalog::ActiveVectorBucketCleanupGuard, BucketResolveError> {
+        let context = self.context.as_ref().ok_or(BucketResolveError::CapabilityUnavailable)?;
+        Ok(context.vector_bucket_directory_runtime().register_active_cleanup(identity))
+    }
+
     async fn import_legacy_vector_bucket(
         &self,
         account: &AccountNamespaceId,
@@ -971,6 +1021,18 @@ impl DefaultBucketUsecase {
             Err(err) if is_managed_bucket_absent_error(&err) => return Ok(()),
             Err(err) => return Err(err.into()),
         };
+        if metadata.is_uncommitted_vector_creation_intent()? {
+            return Ok(());
+        }
+        if store
+            .is_bucket_incarnation_retired(storage_id, metadata.bucket_incarnation_id)
+            .await?
+        {
+            return Ok(());
+        }
+        if !metadata.matches_vector_deployment(account, region)? {
+            return Ok(());
+        }
         let handle = metadata.bucket_handle(account, region)?;
         self.validate_vector_bucket_handle(&handle)?;
         if legacy_vector_storage_bucket_id(account, region, handle.public_name())?.as_str() != storage_id
@@ -978,16 +1040,55 @@ impl DefaultBucketUsecase {
         {
             return Err(BucketResolveError::IdentityMismatch);
         }
-        let guard = self.acquire_bucket_handle_guard(&handle).await?;
-        let snapshot = self.read_managed_bucket_metadata(&handle, &guard).await?;
-        crate::table_catalog::import_legacy_vector_bucket(
+        #[cfg(test)]
+        {
+            let hook = LEGACY_VECTOR_BUCKET_IMPORT_HOOK
+                .lock()
+                .expect("legacy vector bucket import hook")
+                .clone();
+            if let Some(hook) = hook {
+                hook(storage_id.to_owned()).await;
+            }
+        }
+        let guard = match self.acquire_bucket_handle_guard(&handle).await {
+            Ok(guard) => guard,
+            Err(BucketResolveError::MissingIdentity) => return Ok(()),
+            Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let snapshot = match self.read_managed_bucket_metadata(&handle, &guard).await {
+            Ok(snapshot) => snapshot,
+            Err(BucketResolveError::MissingIdentity) => return Ok(()),
+            Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        match crate::table_catalog::import_legacy_vector_bucket(
             &backend,
             &handle,
             snapshot.created,
             context.vector_bucket_directory_runtime().boot_id(),
         )
         .await
-        .map_err(StorageError::other)?;
+        {
+            Ok(()) | Err(crate::table_catalog::TableCatalogStoreError::NotFound(_)) => {}
+            Err(
+                err @ (crate::table_catalog::TableCatalogStoreError::AlreadyExists(_)
+                | crate::table_catalog::TableCatalogStoreError::Conflict(_)),
+            ) => {
+                if store
+                    .is_bucket_incarnation_retired(storage_id, handle.incarnation().as_uuid())
+                    .await?
+                    || matches!(
+                        managed::get_bucket_metadata(&store, storage_id).await,
+                        Err(meta_err) if is_managed_bucket_absent_error(&meta_err)
+                    )
+                {
+                    return Ok(());
+                }
+                return Err(StorageError::other(err).into());
+            }
+            Err(err) => return Err(StorageError::other(err).into()),
+        }
         if guard.is_lock_lost() {
             return Err(StorageError::PreconditionFailed.into());
         }
@@ -1160,7 +1261,8 @@ impl DefaultBucketUsecase {
             let handle = reservation.bucket_handle();
             self.validate_vector_bucket_handle(handle)?;
             let (context, store, backend) = self.vector_catalog_backend()?;
-            let current = crate::table_catalog::lookup_vector_bucket_directory_entry(
+            let runtime = context.vector_bucket_directory_runtime();
+            let Some(current) = crate::table_catalog::lookup_vector_bucket_directory_entry(
                 &backend,
                 handle.account_namespace_id(),
                 handle.region(),
@@ -1168,16 +1270,20 @@ impl DefaultBucketUsecase {
             )
             .await
             .map_err(StorageError::other)?
-            .ok_or(BucketResolveError::MissingIdentity)?;
+            else {
+                return Ok(VectorBucketRecoveryOutcome::CleanedUp);
+            };
             if current.bucket_handle() != handle || current.record.reservation_id != reservation.record.reservation_id {
                 return Err(StorageError::PreconditionFailed.into());
             }
             if current.is_committed() {
                 return Ok(VectorBucketRecoveryOutcome::Published(handle.clone()));
             }
+            if runtime.is_active_reservation(current.record.reservation_id) || runtime.is_active_cleanup(handle) {
+                return Ok(VectorBucketRecoveryOutcome::ActiveInFlight);
+            }
             if current.record.phase == Phase::Reserved {
-                if !context
-                    .vector_bucket_directory_runtime()
+                if !runtime
                     .is_reservation_abandoned(&current.record, time::OffsetDateTime::now_utc(), single_node_restart)
                     .map_err(StorageError::other)?
                 {
@@ -1185,13 +1291,56 @@ impl DefaultBucketUsecase {
                 }
                 let storage_id = handle.storage_bucket_id().as_str();
                 match managed::get_bucket_metadata(&store, storage_id).await {
-                    Ok(metadata) if !metadata.is_uncommitted_vector_creation_intent()? => {
-                        let guard = self.acquire_bucket_handle_guard(handle).await?;
-                        let validated = self.read_managed_bucket_metadata(handle, &guard).await?;
-                        let published = crate::table_catalog::publish_vector_bucket(&backend, &current, validated.created)
-                            .await
-                            .map_err(StorageError::other)?;
-                        return Ok(VectorBucketRecoveryOutcome::Published(published.handle));
+                    Ok(metadata)
+                        if !metadata.is_uncommitted_vector_creation_intent()?
+                            && !store
+                                .is_bucket_incarnation_retired(storage_id, handle.incarnation().as_uuid())
+                                .await? =>
+                    {
+                        let published = async {
+                            let guard = self.acquire_bucket_handle_guard(handle).await?;
+                            let validated = self.read_managed_bucket_metadata(handle, &guard).await?;
+                            crate::table_catalog::publish_vector_bucket(&backend, &current, validated.created)
+                                .await
+                                .map_err(|err| match err {
+                                    crate::table_catalog::TableCatalogStoreError::NotFound(_) => {
+                                        BucketResolveError::MissingIdentity
+                                    }
+                                    crate::table_catalog::TableCatalogStoreError::Conflict(_) => {
+                                        StorageError::PreconditionFailed.into()
+                                    }
+                                    other => StorageError::other(other).into(),
+                                })
+                        }
+                        .await;
+                        match published {
+                            Ok(published) => return Ok(VectorBucketRecoveryOutcome::Published(published.handle)),
+                            Err(BucketResolveError::MissingIdentity) => {}
+                            Err(BucketResolveError::Storage(err))
+                                if is_managed_bucket_absent_error(&err) || matches!(err, StorageError::PreconditionFailed) =>
+                            {
+                                let Some(latest) = crate::table_catalog::lookup_vector_bucket_directory_entry(
+                                    &backend,
+                                    handle.account_namespace_id(),
+                                    handle.region(),
+                                    handle.public_name(),
+                                )
+                                .await
+                                .map_err(StorageError::other)?
+                                else {
+                                    return Ok(VectorBucketRecoveryOutcome::CleanedUp);
+                                };
+                                if latest.bucket_handle() != handle
+                                    || latest.record.reservation_id != reservation.record.reservation_id
+                                {
+                                    return Err(StorageError::PreconditionFailed.into());
+                                }
+                                if latest.is_committed() {
+                                    return Ok(VectorBucketRecoveryOutcome::Published(latest.handle));
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                     Ok(_) => {}
                     Err(error) if is_managed_bucket_absent_error(&error) => {}
@@ -1199,25 +1348,39 @@ impl DefaultBucketUsecase {
                 }
             }
 
-            let mut pending = None;
-            managed::recover_managed_bucket_cleanup(
+            let _active_cleanup = runtime.register_active_cleanup(handle);
+            let pending = std::sync::Mutex::new(None);
+            let pending_slot = &pending;
+            let cleaned_up = managed::recover_managed_bucket_cleanup(
                 &store,
                 handle,
                 current.record.phase != Phase::Deleting,
                 Box::pin(async {
-                    pending = Some(
-                        crate::table_catalog::begin_vector_bucket_cleanup(&backend, &current)
+                    match crate::table_catalog::begin_vector_bucket_cleanup_if_present(&backend, &current)
+                        .await
+                        .map_err(StorageError::other)?
+                    {
+                        Some(claimed) => {
+                            *pending_slot.lock().expect("pending vector bucket recovery cleanup") = Some(claimed);
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    }
+                }),
+                Box::pin(async {
+                    let pending = pending_slot.lock().expect("pending vector bucket recovery cleanup").take();
+                    if let Some(pending) = pending {
+                        crate::table_catalog::finish_vector_bucket_cleanup(&backend, &pending)
                             .await
-                            .map_err(StorageError::other)?,
-                    );
+                            .map_err(StorageError::other)?;
+                    }
                     Ok(())
                 }),
             )
             .await?;
-            let pending = pending.ok_or(StorageError::PreconditionFailed)?;
-            crate::table_catalog::finish_vector_bucket_cleanup(&backend, &pending)
-                .await
-                .map_err(StorageError::other)?;
+            if !cleaned_up {
+                return Ok(VectorBucketRecoveryOutcome::ActiveInFlight);
+            }
             Ok(VectorBucketRecoveryOutcome::CleanedUp)
         }
         .boxed()

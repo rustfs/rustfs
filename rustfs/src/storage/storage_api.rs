@@ -2338,9 +2338,10 @@ pub(crate) mod managed {
         store: &'a ECStore,
         identity: &'a BucketHandle,
         abort_creation: bool,
-        authorize: super::BoxFuture<'a, Result<()>>,
-    ) -> super::BoxFuture<'a, Result<()>> {
-        store.recover_managed_bucket_cleanup(identity, abort_creation, authorize)
+        authorize: super::BoxFuture<'a, Result<bool>>,
+        finalize: super::BoxFuture<'a, Result<()>>,
+    ) -> super::BoxFuture<'a, Result<bool>> {
+        store.recover_managed_bucket_cleanup(identity, abort_creation, authorize, finalize)
     }
 
     #[cfg(test)]
@@ -2376,11 +2377,12 @@ pub(crate) mod managed {
         })
     }
 
-    pub(crate) fn delete_managed_bucket_with_precheck_and_preparation<'a, P, PFut, F, Fut, E>(
+    pub(crate) fn delete_managed_bucket_with_precheck_preparation_and_finalize<'a, P, PFut, F, Fut, Fin, FinFut, E>(
         store: &'a Arc<ECStore>,
         identity: &'a BucketHandle,
         precheck: P,
         prepare: F,
+        finalize: Fin,
     ) -> super::BoxFuture<'a, core::result::Result<(), ManagedBucketPrecheckError<E, StorageError>>>
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
@@ -2388,10 +2390,12 @@ pub(crate) mod managed {
         E: Send + 'a,
         F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send + 'a,
         Fut: std::future::Future<Output = Result<()>> + Send + 'a,
+        Fin: FnOnce() -> FinFut + Send + 'a,
+        FinFut: std::future::Future<Output = Result<()>> + Send + 'a,
     {
         Box::pin(async move {
             store
-                .delete_managed_bucket_with_precheck_and_preparation(identity, precheck, prepare)
+                .delete_managed_bucket_with_precheck_preparation_and_finalize(identity, precheck, prepare, finalize)
                 .await
         })
     }

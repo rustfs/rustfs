@@ -440,6 +440,9 @@ impl DefaultVectorUsecase {
             let store = buckets
                 .checked_vector_store(identity)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
+            let _active_cleanup = buckets
+                .register_active_vector_bucket_cleanup(identity)
+                .map_err(ManagedBucketPrecheckError::Storage)?;
             #[cfg(test)]
             let mut diagnostic = crate::table_catalog::CatalogRetirementDeleteProbe::begin(identity, store.id);
             let binding = buckets
@@ -456,15 +459,16 @@ impl DefaultVectorUsecase {
                 .map_err(crate::app::bucket_usecase::BucketResolveError::Storage)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
             let prepared_identity = identity.clone();
-            let mut pending = None;
-            let cleanup = &mut pending;
+            let pending = std::sync::Mutex::new(None);
+            let pending_slot = &pending;
             let prepare_backend = &backend;
+            let finalize_backend = &backend;
             let cleanup_instance_id = store.id;
             #[cfg(test)]
             diagnostic.managed_started();
             #[cfg(test)]
             let mut callback_diagnostic = diagnostic.callback();
-            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation(
+            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_preparation_and_finalize(
                 &store,
                 identity,
                 precheck,
@@ -489,11 +493,10 @@ impl DefaultVectorUsecase {
                         if guard.is_lock_lost() {
                             return Err(StorageError::PreconditionFailed);
                         }
-                        *cleanup = Some(
-                            crate::table_catalog::begin_vector_bucket_cleanup(prepare_backend, &binding)
-                                .await
-                                .map_err(StorageError::other)?,
-                        );
+                        let claimed = crate::table_catalog::begin_vector_bucket_cleanup(prepare_backend, &binding)
+                            .await
+                            .map_err(StorageError::other)?;
+                        *pending_slot.lock().expect("pending vector bucket cleanup") = Some(claimed);
                         #[cfg(test)]
                         maybe_pause_vector_bucket(&prepared_identity, VectorBucketPausePoint::AfterDeletePreparation).await;
                         Ok(())
@@ -503,19 +506,25 @@ impl DefaultVectorUsecase {
                     callback_diagnostic.returned(&result);
                     result
                 },
+                move || async move {
+                    #[cfg(test)]
+                    maybe_pause_vector_bucket(identity, VectorBucketPausePoint::AfterPhysicalDelete).await;
+                    let pending = pending_slot
+                        .lock()
+                        .expect("pending vector bucket cleanup")
+                        .take()
+                        .ok_or(StorageError::PreconditionFailed)?;
+                    crate::table_catalog::finish_vector_bucket_cleanup(finalize_backend, &pending)
+                        .await
+                        .map_err(StorageError::other)
+                },
             )
             .await;
             match result {
                 Ok(()) => {
                     #[cfg(test)]
                     diagnostic.managed_returned(&Ok::<(), StorageError>(()));
-                    #[cfg(test)]
-                    maybe_pause_vector_bucket(identity, VectorBucketPausePoint::AfterPhysicalDelete).await;
-                    let pending =
-                        pending.ok_or_else(|| ManagedBucketPrecheckError::Storage(StorageError::PreconditionFailed.into()))?;
-                    crate::table_catalog::finish_vector_bucket_cleanup(&backend, &pending)
-                        .await
-                        .map_err(|error| ManagedBucketPrecheckError::Storage(StorageError::other(error).into()))
+                    Ok(())
                 }
                 Err(ManagedBucketPrecheckError::Storage(error)) => {
                     let probe_result = Err::<(), StorageError>(error);
