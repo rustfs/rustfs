@@ -396,7 +396,7 @@ fn admin_request_id(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn admin_remote_addr(req: &AdminRequest) -> Option<String> {
-    req.remote_addr().map(|addr| addr.to_string())
+    req.policy_source_addr().map(|addr| addr.to_string())
 }
 
 fn log_manual_transition_rejected(reason: &str, request_id: &str, actor: &str, remote_addr: &str) {
