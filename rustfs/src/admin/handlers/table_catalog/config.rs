@@ -41,16 +41,23 @@ impl Operation for EnableTableBucketHandler {
         let store = table_catalog_store_from_backend(backend.clone())?;
         let publication = TableCommitObjectBackend::preauthorized(backend);
         let response = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &warehouse).await?;
-        crate::app::bucket_usecase::notify_table_bucket_metadata_reload(warehouse.clone(), "enable table bucket", app_context)
-            .await;
+        let reload = crate::app::bucket_usecase::notify_table_bucket_metadata_reload(
+            warehouse.clone(),
+            "enable table bucket",
+            app_context,
+        );
         // A pending enablement already protects the bucket; a background completer finishes it.
+        // A busy or unreachable peer would hold this broadcast as long as it held the drain, so
+        // it does not delay the answer; the completer reloads every peer again when it finishes.
         let status = if response.enablement_pending {
+            tokio::spawn(reload);
             crate::app::table_usecase::bucket_config::spawn_table_bucket_enablement_completer(
                 std::sync::Arc::new(store),
                 warehouse.clone(),
             );
             StatusCode::ACCEPTED
         } else {
+            reload.await;
             StatusCode::OK
         };
         build_json_response(status, &response)

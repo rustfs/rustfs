@@ -315,8 +315,8 @@ pub(crate) fn notify_table_bucket_metadata_reload(
 }
 
 /// Reloads `bucket`'s metadata on every peer and waits until each has drained the
-/// ordinary-bucket writes it admitted, so table-bucket enablement can finish that drain before
-/// it releases its publication fence.
+/// ordinary-bucket writes it admitted, so table-bucket enablement activates the catalog only
+/// after every node has finished them.
 ///
 /// # Errors
 ///

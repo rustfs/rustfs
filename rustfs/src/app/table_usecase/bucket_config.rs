@@ -317,15 +317,35 @@ where
             }
             match complete_table_bucket_enablement(store.as_ref(), &bucket).await {
                 Ok(TableBucketEnablement::Active) => {
-                    tracing::info!(bucket = %bucket, result = "completed", "table bucket enablement completed in the background");
+                    tracing::info!(
+                        event = "table_bucket_enablement",
+                        component = "table_catalog",
+                        result = "completed",
+                        bucket = %bucket,
+                        "table bucket enablement completed in the background"
+                    );
                     return;
                 }
                 Ok(TableBucketEnablement::Inactive) => return,
                 Ok(TableBucketEnablement::Pending(reason)) => {
-                    tracing::debug!(bucket = %bucket, result = "pending", reason = %reason, "table bucket enablement still pending");
+                    tracing::debug!(
+                        event = "table_bucket_enablement",
+                        component = "table_catalog",
+                        result = "pending",
+                        bucket = %bucket,
+                        reason = %reason,
+                        "table bucket enablement still pending"
+                    );
                 }
                 Err(err) => {
-                    tracing::debug!(bucket = %bucket, result = "error", error = %err, "table bucket enablement attempt failed");
+                    tracing::debug!(
+                        event = "table_bucket_enablement",
+                        component = "table_catalog",
+                        result = "error",
+                        bucket = %bucket,
+                        error = %err,
+                        "table bucket enablement attempt failed"
+                    );
                 }
             }
             tokio::time::sleep(delay).await;
@@ -335,35 +355,51 @@ where
     true
 }
 
+const TABLE_BUCKET_ENABLEMENT_RESUME_ATTEMPTS: u32 = 10;
+const TABLE_BUCKET_ENABLEMENT_RESUME_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Restarts a completer for every table bucket whose enablement was still pending when this
 /// node last stopped.
+///
+/// It walks the table-bucket catalog entries rather than every bucket, so its cost follows the
+/// number of table buckets. The walk moves past an entry before decoding it, so one unreadable
+/// entry is skipped; a listing failure, for example before the catalog is readable during
+/// startup, is retried with backoff.
 pub(crate) fn spawn_pending_table_bucket_enablement_resume(object_store: std::sync::Arc<ECStore>) {
-    use crate::app::storage_api::table_usecase::contract::bucket::BucketOperations as _;
     tokio::spawn(async move {
-        let buckets = match object_store
-            .list_bucket(&crate::app::storage_api::table_usecase::contract::bucket::BucketOptions::default())
-            .await
-        {
-            Ok(buckets) => buckets,
-            Err(err) => {
-                tracing::warn!(result = "failed", error = %err, "could not list buckets to resume pending table bucket enablements");
-                return;
-            }
-        };
-        let store = match table_catalog_store_from_backend(crate::table_catalog::EcStoreTableCatalogObjectBackend::new(
-            std::sync::Arc::clone(&object_store),
-        )) {
-            Ok(store) => std::sync::Arc::new(store),
-            Err(err) => {
-                tracing::warn!(result = "failed", error = %err, "could not open the table catalog to resume pending table bucket enablements");
-                return;
-            }
-        };
-        for bucket in buckets {
-            if object_store.table_bucket_enabled(&bucket.name).await.unwrap_or(false)
-                && table_bucket_still_enabling(store.as_ref(), &bucket.name).await
-            {
-                spawn_table_bucket_enablement_completer(std::sync::Arc::clone(&store), bucket.name);
+        let store = std::sync::Arc::new(crate::table_catalog::ObjectTableCatalogStore::new(
+            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(std::sync::Arc::clone(&object_store)),
+        ));
+        let mut cursor = None;
+        let mut failures = 0;
+        let mut delay = TABLE_BUCKET_ENABLEMENT_RETRY_INITIAL_DELAY;
+        loop {
+            let before = cursor.clone();
+            match store.next_table_bucket_for_rename_recovery(&mut cursor).await {
+                Ok(Some(entry)) => {
+                    if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling
+                        && object_store.table_bucket_enabled(&entry.table_bucket).await.unwrap_or(false)
+                    {
+                        spawn_table_bucket_enablement_completer(std::sync::Arc::clone(&store), entry.table_bucket);
+                    }
+                }
+                Ok(None) => return,
+                Err(_) if cursor != before => {}
+                Err(err) => {
+                    failures += 1;
+                    if failures >= TABLE_BUCKET_ENABLEMENT_RESUME_ATTEMPTS {
+                        tracing::warn!(
+                            event = "table_bucket_enablement",
+                            component = "table_catalog",
+                            result = "failed",
+                            error = %err,
+                            "could not scan for pending table bucket enablements"
+                        );
+                        return;
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(TABLE_BUCKET_ENABLEMENT_RESUME_MAX_DELAY);
+                }
             }
         }
     });

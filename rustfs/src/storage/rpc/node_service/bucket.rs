@@ -90,7 +90,8 @@ impl NodeService {
             match reload_bucket_metadata(store.clone(), &bucket).await {
                 Ok(()) => {
                     // A reload that shows a table bucket may come from its enablement, which
-                    // waits for this node's ordinary-bucket writes before it releases its fence.
+                    // activates the bucket's catalog only after this node's ordinary-bucket
+                    // writes admitted before the marker have finished.
                     if let Err(err) =
                         crate::storage::authorization::drain_ordinary_bucket_writers_after_reload(&store, &bucket).await
                     {

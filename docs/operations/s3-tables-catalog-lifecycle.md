@@ -17,7 +17,7 @@ A signed `PUT /iceberg/v1/buckets/{warehouse}`, or creating a table bucket, turn
 
 If an ordinary write runs past the object lock acquire timeout, or a server is unreachable, the request returns `202 Accepted` with `enablement-pending: true`. The reserved catalog prefix is already protected, while reads and writes of other objects keep working without delay. Namespace and table operations return `503 ServiceUnavailable` until enablement finishes. The server finishes enablement in the background as soon as the earlier writes have completed or failed and every server responds, retrying while a server is unreachable; a restarted server resumes it, and a later enable request or catalog operation also finishes it. To cancel a pending enablement, disable the bucket; deleting a table bucket requires a finished enablement.
 
-Do not enable table buckets during a rolling upgrade from a release that fences every write: an older server enabling a bucket does not wait for writes admitted by upgraded servers. Older servers reject an enabling catalog entry, so their catalog requests for that bucket fail until enablement finishes.
+Do not enable table buckets during a rolling upgrade from a release that fences every write: an older server enabling a bucket does not wait for writes admitted by upgraded servers. Older servers reject an enabling catalog entry, so their catalog requests for that bucket fail until enablement finishes. Before rolling back to such a release, finish or cancel every pending enablement: an older server cannot read, use or disable a bucket whose catalog entry is still enabling.
 
 ## Clean Up Deleted Empty Tables
 
