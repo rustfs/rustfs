@@ -1684,7 +1684,7 @@ impl SetDisks {
                             };
                             disk.try_finish_and_finalize_prepared_delete_batch(
                                 bucket,
-                                &finish_items,
+                                finish_items,
                                 batch_owner,
                                 work_budget,
                                 states,

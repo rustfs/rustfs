@@ -61,6 +61,7 @@ ALL_TARGETS = (
     "fuzz_lifecycle_version_selection",
     "fuzz_list_objects_v1_marker",
     "fuzz_multipart_checksum",
+    "fuzz_multipart_list_parts_quorum",
     "fuzz_multipart_read_ranges",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
@@ -109,6 +110,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "fuzz_lifecycle_version_selection": ("crates/ecstore/**", "crates/filemeta/**", "crates/lifecycle/**"),
     "fuzz_list_objects_v1_marker": ("crates/ecstore/**", "rustfs/src/app/bucket_usecase/list_objects.rs"),
     "fuzz_multipart_checksum": ("crates/ecstore/**", "crates/rio/**", "crates/utils/**"),
+    "fuzz_multipart_list_parts_quorum": ("crates/ecstore/src/set_disk/**", "crates/filemeta/**"),
     "fuzz_multipart_read_ranges": ("crates/filemeta/**", "crates/storage-api/**"),
     "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
     "fuzz_s3_sigv4_and_xml": (
