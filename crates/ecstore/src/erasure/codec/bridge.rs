@@ -414,25 +414,48 @@ mod tests {
 
     #[test]
     fn reconstruct_verifies_sources_across_descriptor_boundary() {
-        let data = (0..1025)
-            .map(|index| u8::try_from((index * 29 + 17) % 251).expect("bounded byte"))
-            .collect::<Vec<_>>();
+        verify_reconstructed_sources(None);
+    }
+
+    #[test]
+    fn reconstruct_verifies_sources_on_large_shards() {
+        verify_reconstructed_sources(Some(512 * 1024));
+    }
+
+    fn verify_reconstructed_sources(large_shard_len: Option<usize>) {
         for (data_shards, parity_shards) in [(8, 8), (9, 8)] {
-            let erasure = Erasure::new(data_shards, parity_shards, 2048);
+            let (block_size, data_len) = large_shard_len
+                .map(|shard_len| (shard_len * data_shards, shard_len * data_shards))
+                .unwrap_or((2048, 1025));
+            let data = (0..data_len)
+                .map(|index| u8::try_from((index * 29 + 17) % 251).expect("bounded byte"))
+                .collect::<Vec<_>>();
+            let erasure = Erasure::new(data_shards, parity_shards, block_size);
             let expected = encoded_shards(&erasure, &data);
+            let shard_len = expected[0].as_ref().expect("data shard").len();
+            if let Some(large_shard_len) = large_shard_len {
+                assert_eq!(shard_len, large_shard_len);
+            }
             let engine = RustfsCodecDecodeEngine::new(&erasure).expect("decode engine");
+            let mut workspace = engine.prepare_workspace(shard_len).expect("decode workspace");
+
             let mut shards = expected.clone();
             shards[0] = None;
             shards[data_shards] = None;
-            reconstruct_with(&engine, &mut shards).expect("restore missing data and parity");
+            engine
+                .reconstruct_into(&mut shards, &mut workspace)
+                .expect("restore missing data and parity");
             assert_eq!(shards, expected, "every restored byte must match at width {}", shards.len());
 
             let mut corrupt = expected;
             corrupt[0] = None;
             corrupt[data_shards] = None;
-            corrupt[data_shards + 1].as_mut().expect("surplus parity present")[0] ^= 1;
-            let error = reconstruct_with(&engine, &mut corrupt).expect_err("corrupt surplus source must fail closed");
+            corrupt[data_shards + 1].as_mut().expect("surplus parity present")[shard_len - 1] ^= 1;
+            let error = engine
+                .reconstruct_into(&mut corrupt, &mut workspace)
+                .expect_err("corrupt surplus source must fail closed");
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "inconsistent read source shards");
         }
     }
 

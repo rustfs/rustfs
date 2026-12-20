@@ -8964,7 +8964,7 @@ async fn completion_replay_requires_write_quorum_after_uncertain_publication() {
     for (disk_count, parity) in [(4, 2), (16, 4)] {
         let (_dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity(disk_count, 0, parity).await;
         let bucket = "multipart-uncertain-replay";
-        let object = "object";
+        let object = "multipart-uncertain-replay-object";
         make_bucket_on_all(&disks, bucket).await;
         let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[], &ObjectOptions::default()).await;
         let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload);
@@ -9134,7 +9134,7 @@ async fn complete_multipart_keeps_part_meta_when_commit_fails_for_retry() {
 
     let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-commit-retry-bucket";
-    let object = "object";
+    let object = "multipart-commit-retry-object";
     for disk in &disk_stores {
         disk.make_volume(bucket).await.expect("bucket volume should be created");
     }
@@ -14049,4 +14049,31 @@ async fn complete_multipart_upload_returns_checksum_mismatch_for_full_object_and
         .await
         .expect("unconfigured upload with empty-buffer CRC32 should preserve legacy compatibility");
     assert_eq!(completed_plain.size, i64::try_from(payload.len()).expect("test payload length fits i64"));
+}
+
+#[test]
+fn composite_completion_requires_each_part_checksum_but_full_object_does_not() {
+    let parts = [
+        CompletePart {
+            part_num: 1,
+            checksum_crc32: Some("AAAAAA==".to_owned()),
+            ..Default::default()
+        },
+        CompletePart {
+            part_num: 2,
+            ..Default::default()
+        },
+    ];
+    let err = require_composite_part_checksums(rustfs_rio::ChecksumType::CRC32, &parts)
+        .expect_err("composite completion with a missing part checksum must fail");
+    assert!(
+        err.to_string().contains("It was missing for part 2 in the request."),
+        "unexpected error: {err}"
+    );
+
+    let full_object = rustfs_rio::ChecksumType::from_string_with_obj_type("CRC32", "FULL_OBJECT");
+    require_composite_part_checksums(full_object, &parts)
+        .expect("FULL_OBJECT uploads do not require per-part completion checksums");
+    require_composite_part_checksums(rustfs_rio::ChecksumType::CRC64_NVME, &parts)
+        .expect("CRC64NVME uploads are full-object and do not require per-part completion checksums");
 }

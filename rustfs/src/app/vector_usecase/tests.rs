@@ -481,6 +481,39 @@ fn vector_candidate_reader_releases_completed_attempt_before_lifecycle_writer() 
 
 #[test]
 #[serial_test::serial]
+fn vector_bucket_cors_policy_returns_compatible_action_names() {
+    run_large_stack_test("vector-bucket-cors-policy", || async {
+        let fixture = Fixture::new().await;
+        let bucket = format!("vectors-{}", Uuid::new_v4().simple());
+        let target = json!({"vectorBucketName": bucket});
+        fixture
+            .execute(Request::CreateVectorBucket(serde_json::from_value(target.clone()).expect("create input")))
+            .await
+            .expect("create vector bucket");
+        let mut policy = json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Deny", "Principal": "*", "Action": "S3:deletebucketcors", "Resource": "*"}]
+        });
+        let input = json!({"vectorBucketName": bucket, "policy": policy.to_string()});
+        fixture
+            .execute(Request::PutVectorBucketPolicy(serde_json::from_value(input).expect("put input")))
+            .await
+            .expect("put vector bucket policy");
+        let response = fixture
+            .execute(Request::GetVectorBucketPolicy(serde_json::from_value(target).expect("get input")))
+            .await
+            .expect("get vector bucket policy");
+        let Response::GetVectorBucketPolicy(output) = response else {
+            panic!("expected GetVectorBucketPolicy response");
+        };
+        policy["Statement"][0]["Action"] = json!("s3:DeleteBucketCors");
+        let stored = output.policy.expect("stored vector bucket policy");
+        assert_eq!(serde_json::from_str::<Value>(&stored).expect("policy JSON"), policy);
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_bucket_policy_and_tags_use_current_iam_and_exact_identity() {
     run_large_stack_test("vector-app-bucket-config", || async {
         let fixture = Fixture::new().await;

@@ -271,6 +271,16 @@ CompleteMultipartUpload. The patched tests assert rejection without replacing
 object contents, successful creation after a delete marker, and the existing
 `If-Match` checks. No conditional-write tests are excluded.
 
+### Composite multipart checksum completion
+
+AWS S3 requires `CompleteMultipartUpload` to echo each part's checksum for
+`COMPOSITE` checksummed multipart uploads. The upstream `_multipart_upload_checksum`
+helper uploads each part with `ChecksumAlgorithm='SHA256'` but omits the returned
+`ChecksumSHA256` from the completion part list. The patch adds the returned part
+checksum to each completion entry so the gated
+`test_get_multipart_checksum_object_attributes` exercises the AWS completion
+contract.
+
 ### Bucket policy status
 
 The three policy status cases distinguish a missing policy from a private one.
@@ -288,6 +298,21 @@ for every bucket, so setup and teardown of unrelated tests failed once RustFS
 matched the AWS rejection. The patch removes that header from the first cleanup
 call; the existing retry after waiting out object-lock retention still uses it
 for locked objects.
+
+### GetObjectAttributes contract
+
+AWS S3 returns only `PartsCount` in `ObjectParts` for a multipart object that
+never declared a checksum algorithm, and returns the bare composite digest
+without the `-N` part-count suffix from `GetObjectAttributes`. The patch aligns
+the multipart object-attribute tests with those responses while keeping the
+checksummed-part assertions and the `PartsCount` check intact.
+
+RustFS's gateway DTO still requires `MaxParts` and `IsTruncated`, so its
+count-only responses include the validated effective `MaxParts` and
+`IsTruncated=false` alongside `PartsCount`; omitting those two elements needs
+the gateway model change tracked in rustfs/rustfs#10716. The gateway wire test
+asserts this temporary shape while the s3-tests patch avoids requiring the
+gateway-only placeholders.
 
 ### Custom Configuration Files
 

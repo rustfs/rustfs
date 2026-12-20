@@ -15,6 +15,7 @@
 use super::*;
 use futures::FutureExt as _;
 use rustfs_lifecycle::parse_lifecycle_date;
+use rustfs_policy::policy::BucketPolicy;
 use rustfs_s3_types::s3_error;
 
 pub const SITE_REPLICATION_PEER_BUCKET_OPS_PATH: &str = "/rustfs/admin/v3/site-replication/peer/bucket-ops";
@@ -116,25 +117,21 @@ pub fn append_bootstrap_bucket_item(
     Ok(())
 }
 
+fn compatible_bucket_policy(mut policy: Value) -> Value {
+    BucketPolicy::normalize_cors_actions(&mut policy);
+    policy
+}
+
 pub fn append_bootstrap_bucket_items(
     plan: &mut SiteReplicationBootstrapPlan,
     bucket: &SRBucketInfo,
     replicate_ilm_expiry: bool,
 ) -> S3Result<()> {
-    append_bootstrap_bucket_item(
-        &mut plan.bucket_items,
-        bucket,
-        "policy",
-        bucket.policy.clone().map(|value| value.to_string()),
-        bucket.policy_updated_at,
-        |item, value| {
-            item.policy =
-                Some(serde_json::from_str(&value).map_err(|e| {
-                    s3_error!(InvalidRequest, "invalid bucket policy for bootstrap bucket `{}`: {e}", item.bucket)
-                })?);
-            Ok(())
-        },
-    )?;
+    if let Some(policy) = &bucket.policy {
+        let mut item = bootstrap_bucket_meta_item(bucket, "policy", bucket.policy_updated_at);
+        item.policy = Some(compatible_bucket_policy(policy.clone()));
+        plan.bucket_items.push(item);
+    }
     append_bootstrap_bucket_item(
         &mut plan.bucket_items,
         bucket,
@@ -1060,6 +1057,7 @@ pub fn encode_bucket_meta_wire_value(value: Option<String>) -> Option<String> {
 }
 
 pub fn encode_bucket_meta_wire_item(mut item: SRBucketMeta) -> SRBucketMeta {
+    item.policy = item.policy.map(compatible_bucket_policy);
     item.versioning = encode_bucket_meta_wire_value(item.versioning);
     item.tags = encode_bucket_meta_wire_value(item.tags);
     item.object_lock_config = encode_bucket_meta_wire_value(item.object_lock_config);
@@ -1092,7 +1090,9 @@ fn populate_sr_bucket_info_from_metadata<'a>(
     metadata: &'a BucketMetadataSnapshot,
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
-        entry.policy = raw_config_to_string(&metadata.policy_config_json).and_then(|raw| serde_json::from_str(&raw).ok());
+        entry.policy = raw_config_to_string(&metadata.policy_config_json)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .map(compatible_bucket_policy);
         entry.versioning = raw_config_to_base64(&metadata.versioning_config_xml);
         entry.tags = raw_config_to_base64(&metadata.tagging_config_xml);
         entry.object_lock_config = raw_config_to_base64(&metadata.object_lock_config_xml);

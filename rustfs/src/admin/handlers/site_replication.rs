@@ -80,7 +80,7 @@ use rustfs_madmin::{
     TimedErrStats, WorkerStat,
 };
 use rustfs_policy::policy::{
-    Policy,
+    BucketPolicy, Policy,
     action::{Action, AdminAction},
 };
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
@@ -6689,7 +6689,10 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
         let data = match item.r#type.as_str() {
             "policy" => item
                 .policy
-                .map(|policy| serde_json::to_vec(&policy))
+                .map(|mut policy| {
+                    BucketPolicy::normalize_cors_actions(&mut policy);
+                    serde_json::to_vec(&policy)
+                })
                 .transpose()
                 .map_err(|e| s3_error!(InvalidRequest, "invalid bucket policy: {}", e))?,
             "quota-config" => item

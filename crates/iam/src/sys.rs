@@ -807,7 +807,7 @@ where
             if !self.has_watcher() {
                 for r in notify_iam_load_policy(name).await {
                     if let Some(err) = r.err {
-                        warn!("notify load_policy failed: {}", err);
+                        warn!(peer = %r.host, error = %err, "notify load_policy failed");
                     }
                 }
             }
@@ -2040,7 +2040,7 @@ where
             if !self.has_watcher() {
                 for r in notify_iam_load_policy_mapping(name, user_type.to_u64(), is_group).await {
                     if let Some(err) = r.err {
-                        warn!("notify load_policy failed: {}", err);
+                        warn!(peer = %r.host, error = %err, "notify load_policy_mapping failed");
                     }
                 }
             }

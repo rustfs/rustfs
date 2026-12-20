@@ -1145,6 +1145,9 @@ impl ApiError {
                 format!("This multipart upload requires a checksum in {header}."),
             );
         }
+        if let Some(message) = err.multipart_completion_part_checksum_message() {
+            return (S3ErrorCode::InvalidRequest, message);
+        }
         if let StorageError::Io(io_err) = err
             && let Some(inner) = io_err.get_ref()
         {
