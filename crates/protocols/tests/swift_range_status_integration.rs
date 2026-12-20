@@ -166,6 +166,29 @@ fn unsatisfiable_ranges_return_416_for_regular_slo_and_dlo_objects() {
         assert_eq!(headers.get("content-range").and_then(|v| v.to_str().ok()), Some("bytes 0-9/10"));
         assert_eq!(body.as_ref(), b"0123456789");
 
+        for ignored in [
+            "items=0-5",
+            "bytes=abc-def",
+            "bytes=5-2",
+            "bytes= 0-5",
+            "bytes=0-1, 4-5",
+            "bytes=100-200, 0-1",
+        ] {
+            let (status, headers, body) = get_with_range(ignored).await;
+            assert_eq!(status, StatusCode::OK, "invalid/ignored Range must return 200: {ignored}");
+            assert!(headers.get("content-range").is_none(), "{ignored}");
+            assert_eq!(headers.get("content-length").and_then(|v| v.to_str().ok()), Some("10"));
+            assert_eq!(body.as_ref(), b"0123456789");
+        }
+
+        for huge in ["bytes=0-18446744073709551615", "bytes=-18446744073709551615"] {
+            let (status, headers, body) = get_with_range(huge).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "u64 range must clamp: {huge}");
+            assert_eq!(headers.get("content-range").and_then(|v| v.to_str().ok()), Some("bytes 0-9/10"));
+            assert_eq!(headers.get("content-length").and_then(|v| v.to_str().ok()), Some("10"));
+            assert_eq!(body.as_ref(), b"0123456789");
+        }
+
         // SLO aggregate: an unsatisfiable Range must return 416 for the aggregate size.
         let (status, slo_object_headers, _) = send_swift_http(
             Method::PUT,
@@ -212,6 +235,13 @@ fn unsatisfiable_ranges_return_416_for_regular_slo_and_dlo_objects() {
             .expect("SLO GET with unsatisfiable range");
         assert_eq!(slo_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(slo_range.headers().get("content-range").and_then(|v| v.to_str().ok()), Some("bytes */10"));
+        let mut ignored_range_headers = HeaderMap::new();
+        ignored_range_headers.insert("range", "items=0-5".parse().expect("range header"));
+        let slo_ignored = handle_slo_get(&account, container, "slo-object", &ignored_range_headers, &Some(creds.clone()))
+            .await
+            .expect("SLO GET with ignored range");
+        assert_eq!(slo_ignored.status(), StatusCode::OK);
+        assert_eq!(slo_ignored.headers().get("content-length").and_then(|v| v.to_str().ok()), Some("10"));
 
         // DLO aggregate: segments are discovered from the prefix and total 10 bytes.
         for (name, data) in [("dlo-segs/001", b"abcde".as_slice()), ("dlo-segs/002", b"fghij".as_slice())] {

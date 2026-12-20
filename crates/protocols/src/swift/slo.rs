@@ -208,59 +208,12 @@ fn calculate_segments_for_range(
     Ok(result)
 }
 
-/// Parse Range header (e.g., "bytes=0-1023")
+#[cfg(test)]
 fn parse_range_header(range_str: &str, total_size: u64) -> Result<(u64, u64), SwiftError> {
-    if !range_str.starts_with("bytes=") {
-        return Err(SwiftError::BadRequest("Invalid Range header format".to_string()));
+    match object::parse_range_request(range_str, total_size) {
+        object::RangeRequest::Satisfied { start, end, .. } => Ok((start, end)),
+        _ => Err(SwiftError::BadRequest("Invalid Range header".to_string())),
     }
-
-    // A range can never be satisfied against an empty aggregate. Guard here so the
-    // `total_size - 1` arithmetic below cannot underflow (which would wrap to a bogus
-    // Content-Range in release builds and panic in debug builds).
-    if total_size == 0 {
-        return Err(SwiftError::BadRequest("Cannot satisfy Range request on empty object".to_string()));
-    }
-
-    let range_part = &range_str[6..];
-    let parts: Vec<&str> = range_part.split('-').collect();
-
-    if parts.len() != 2 {
-        return Err(SwiftError::BadRequest("Invalid Range header format".to_string()));
-    }
-
-    let (start, end) = if parts[0].is_empty() {
-        // Suffix range (last N bytes): bytes=-500
-        let suffix: u64 = parts[1]
-            .parse()
-            .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-        if suffix >= total_size {
-            (0, total_size - 1)
-        } else {
-            (total_size - suffix, total_size - 1)
-        }
-    } else {
-        // Regular range: bytes=0-999 or bytes=0-
-        let start = parts[0]
-            .parse()
-            .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-
-        let end = if parts[1].is_empty() {
-            total_size - 1
-        } else {
-            let parsed: u64 = parts[1]
-                .parse()
-                .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-            std::cmp::min(parsed, total_size - 1)
-        };
-
-        (start, end)
-    };
-
-    if start > end {
-        return Err(SwiftError::BadRequest("Invalid Range: start > end".to_string()));
-    }
-
-    Ok((start, end))
 }
 
 /// Handle PUT /v1/{account}/{container}/{object}?multipart-manifest=put
@@ -400,10 +353,13 @@ pub async fn handle_slo_get(
         match value
             .to_str()
             .ok()
-            .and_then(|r| parse_range_header(r, manifest.total_size()).ok())
+            .map(|r| object::parse_range_request(r, manifest.total_size()))
         {
-            Some(range) => Some(range),
-            None => return super::handler::range_not_satisfiable_response(manifest.total_size()),
+            Some(object::RangeRequest::Satisfied { start, end, .. }) => Some((start, end)),
+            Some(object::RangeRequest::Unsatisfiable) => {
+                return super::handler::range_not_satisfiable_response(manifest.total_size());
+            }
+            Some(object::RangeRequest::Ignored) | None => None,
         }
     } else {
         None
