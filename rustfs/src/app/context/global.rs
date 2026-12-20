@@ -88,6 +88,7 @@ pub struct AppContext {
     object_retention_admission: Option<Arc<AdaptiveAdmission>>,
     table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
     vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
+    vector_diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
 }
 
 impl AppContext {
@@ -103,6 +104,7 @@ impl AppContext {
         // object's cached body instead of leaving it resident until TTL
         // (ODC-26, backlog#1131).
         crate::app::object_data_cache::register_object_data_cache_mutation_hook(Arc::clone(&object_data_cache));
+        let instance_id = object_store.id;
 
         Self {
             object_store,
@@ -141,6 +143,7 @@ impl AppContext {
             object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),
+            vector_diagnostics: Arc::new(crate::table_catalog::VectorDiagnostics::new(Some(instance_id))),
         }
     }
 
@@ -160,6 +163,7 @@ impl AppContext {
         let mut next = self.clone();
         next.region = object_store.clone();
         next.object_store = object_store.clone();
+        next.vector_diagnostics = Arc::new(crate::table_catalog::VectorDiagnostics::new(Some(object_store.id)));
         if next.iam.is_ready() {
             next.iam.handle().rebind_store(object_store);
         }
@@ -180,6 +184,10 @@ impl AppContext {
 
     pub(crate) fn vector_numeric_proof_cache(&self) -> Arc<crate::vector::lance::LanceNumericProofCache> {
         self.vector_numeric_proof_cache.clone()
+    }
+
+    pub(crate) fn vector_diagnostics(&self) -> Arc<crate::table_catalog::VectorDiagnostics> {
+        self.vector_diagnostics.clone()
     }
 
     pub(crate) fn table_catalog_registration_cache(&self) -> crate::table_catalog::TableCatalogRegistrationCache {
@@ -368,6 +376,7 @@ pub(super) struct AppContextTestInterfaces {
 #[cfg(test)]
 impl AppContext {
     pub(super) fn with_test_interfaces(object_store: Arc<ECStore>, interfaces: AppContextTestInterfaces) -> Self {
+        let instance_id = object_store.id;
         Self {
             object_store,
             iam: interfaces.iam,
@@ -405,6 +414,7 @@ impl AppContext {
             object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),
+            vector_diagnostics: Arc::new(crate::table_catalog::VectorDiagnostics::new(Some(instance_id))),
         }
     }
 

@@ -220,6 +220,56 @@ impl Recorder {
         retired += usize::from(Self::remove_cached_metric(&self.cached_histograms, key, "histogram"));
         retired
     }
+
+    /// Total number of distinct `(metric_name, labels)` series currently cached across
+    /// counters, gauges, and histograms.
+    pub fn cached_series_count(&self) -> usize {
+        let counters = self.cached_counters.read().unwrap_or_else(|e| e.into_inner()).len();
+        let gauges = self.cached_gauges.read().unwrap_or_else(|e| e.into_inner()).len();
+        let histograms = self.cached_histograms.read().unwrap_or_else(|e| e.into_inner()).len();
+        counters + gauges + histograms
+    }
+
+    /// Snapshot of all distinct `(metric_name, sorted_labels)` series keys registered on this recorder.
+    pub fn cached_series_keys(&self) -> Vec<(String, Vec<(String, String)>)> {
+        let mut out = Vec::new();
+        let mut collect = |keys: Vec<Key>| {
+            for key in keys {
+                let mut labels: Vec<(String, String)> = key
+                    .labels()
+                    .map(|label| (label.key().to_owned(), label.value().to_owned()))
+                    .collect();
+                labels.sort();
+                out.push((key.name().to_owned(), labels));
+            }
+        };
+        collect(
+            self.cached_counters
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect(),
+        );
+        collect(
+            self.cached_gauges
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect(),
+        );
+        collect(
+            self.cached_histograms
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect(),
+        );
+        out.sort();
+        out
+    }
 }
 
 fn remember_global_recorder(recorder: &Recorder) {
