@@ -38,8 +38,8 @@ impl Scope {
             && self.mode == current.mode
             && self.prefixes == current.prefixes
             && self.progress.started_plan == current.progress.started_plan
-            && ((self.progress == current.progress && self.watch == current.watch)
-                || current.progress.started_plan != current.progress.requested_plan)
+            && self.watch == current.watch
+            && (self.progress == current.progress || current.progress.started_plan != current.progress.requested_plan)
     }
     pub(super) fn new(owner: &DirectoryScope) -> Self {
         let mode = match owner.mode {
@@ -463,7 +463,7 @@ pub(in crate::scanner_folder) type Saved = Arc<Mutex<Option<DirectoryCheckpoint>
 
 pub(super) struct Recorder {
     pub(super) slot: Saved,
-    scope: Scope,
+    pub(super) scope: Scope,
     parent: String,
     physical: Option<Physical>,
     pub(super) anchor: Option<native_io::DirectoryAnchor>,

@@ -33,6 +33,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) mod scoped;
+mod successor;
 
 const DISCOVERY_PAGE_SIZE: u32 = 128;
 const RAW_DISCOVERY_CONCURRENCY: usize = 4;
@@ -179,6 +180,10 @@ pub(crate) struct DeleteRecoveryContext<'a> {
     /// generation; every other caller keeps treating it as ambiguous residue.
     pub discard_superseded_write_backups: bool,
     pub namespace_owner: Option<Arc<dyn Send + Sync>>,
+    /// Caller lock/scope guards retained for on-disk recovery without eagerly
+    /// advancing `namespace_commit_generation` when discovery finds no pending
+    /// delete transactions.
+    pub deferred_lock_owner: Option<Arc<dyn Send + Sync>>,
     pub transaction_guard: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
     pub recovery_ticket: Option<crate::store::delete_recovery_runtime::DeleteRecoveryTicket>,
     pub published_hint: Option<(Uuid, &'a [Result<DeleteRecoveryInspection>])>,
@@ -200,6 +205,7 @@ impl<'a> DeleteRecoveryContext<'a> {
             repair_marker_source: false,
             discard_superseded_write_backups: false,
             namespace_owner: None,
+            deferred_lock_owner: None,
             transaction_guard: None,
             recovery_ticket: None,
             published_hint: None,
@@ -1278,7 +1284,8 @@ impl SetDisks {
             .namespace_owner
             .take()
             .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-        context.namespace_owner = Some(Arc::new((owner, Arc::clone(&transaction_guard))));
+        let deferred_lock_owner = context.deferred_lock_owner.take();
+        context.namespace_owner = Some(Arc::new((owner, deferred_lock_owner, Arc::clone(&transaction_guard))));
         let can_commit = context.can_commit;
         let can_try_fast_path = !skip_fast_path
             && disks.len() == self.set_drive_count
@@ -1768,11 +1775,8 @@ impl SetDisks {
             && let Some(guard) = bucket_ns_guard
         {
             if !context.dry_run {
-                let namespace_owner = context
-                    .namespace_owner
-                    .clone()
-                    .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-                context.namespace_owner = Some(Arc::new((namespace_owner, Arc::clone(guard))));
+                let prev = context.deferred_lock_owner.take();
+                context.deferred_lock_owner = Some(Arc::new((prev, Arc::clone(guard))));
             }
             let can_commit = context.can_commit;
             let fence = || can_commit() && !guard.is_lock_lost();
@@ -1867,11 +1871,8 @@ impl SetDisks {
                 .map_err(DiskError::other)?,
         );
         if !context.dry_run {
-            let namespace_owner = context
-                .namespace_owner
-                .clone()
-                .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-            context.namespace_owner = Some(Arc::new((namespace_owner, guard.clone())));
+            let prev = context.deferred_lock_owner.take();
+            context.deferred_lock_owner = Some(Arc::new((prev, guard.clone())));
         }
         let can_commit = context.can_commit;
         let fence = || can_commit() && !guard.is_lock_lost();
@@ -1944,13 +1945,6 @@ impl SetDisks {
         let outer_can_commit = context.can_commit;
         let can_commit_guard = || outer_can_commit() && !transaction_guard.is_lock_lost();
         let can_commit: &(dyn Fn() -> bool + Sync) = &can_commit_guard;
-        if !context.dry_run {
-            let owner = context
-                .namespace_owner
-                .take()
-                .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-            context.namespace_owner = Some(Arc::new((owner, Arc::clone(&transaction_guard))));
-        }
         let DeleteRecoveryContext {
             incarnation,
             work_budget,
@@ -1962,6 +1956,7 @@ impl SetDisks {
             repair_marker_source,
             discard_superseded_write_backups,
             namespace_owner,
+            deferred_lock_owner,
             published_hint,
             can_commit: _,
             recovery_ticket: _,
@@ -2072,6 +2067,12 @@ impl SetDisks {
             return Ok(DeleteRecoverySummary {
                 discovered: transactions.len(),
                 pending: 1,
+                no_transactions_at_quorum,
+                ..Default::default()
+            });
+        }
+        if transactions.is_empty() {
+            return Ok(DeleteRecoverySummary {
                 no_transactions_at_quorum,
                 ..Default::default()
             });
@@ -2314,13 +2315,31 @@ impl SetDisks {
                             .is_some_and(|journal| copy.current_digest != journal.target_digest)
                 })
         });
-        let namespace_owner = if dry_run {
+        let namespace_owner: Option<Arc<dyn Send + Sync>> = if dry_run {
             None
         } else {
-            Some(namespace_owner.unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket)))
+            let commit_owner = namespace_owner.unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
+            Some(Arc::new((commit_owner, deferred_lock_owner, Arc::clone(&transaction_guard))))
         };
         if !dry_run && metadata_may_change {
             self.invalidate_get_object_metadata_cache(bucket, object).await;
+        }
+        // Adoption and marker rollback each need a fresh inspection. Keep
+        // the receipts until ordinary recovery settles the remaining groups.
+        if complete_inventory && classify_generation_conflicts
+            && let Some(plan) = incarnation.and_then(|id| successor::plan(&all_states, id, self.set_drive_count))
+        {
+            if !dry_run {
+                let result = Box::pin(plan.advance(
+                    &mut all_states, &disks, bucket, can_commit,
+                    RecoveryWorkScope { namespace_owner: namespace_owner.as_ref(), budget: work_budget.as_deref() },
+                    &mut summary,
+                )).await;
+                self.invalidate_get_object_metadata_cache(bucket, object).await;
+                result?;
+            }
+            summary.pending += 1;
+            return Ok(summary);
         }
         let authorities = all_states
             .values()
@@ -7528,6 +7547,250 @@ mod tests {
         }
     }
 
+    async fn successor_marker(disks: &[DiskStore], bucket: &str, incarnation: Uuid, skip: Option<usize>) -> Uuid {
+        let marker = Uuid::new_v4();
+        let tx = Uuid::new_v4();
+        let request = FileInfo {
+            name: "object".into(),
+            version_id: Some(marker),
+            mod_time: Some(time::OffsetDateTime::now_utc()),
+            deleted: true,
+            mark_deleted: true,
+            ..Default::default()
+        };
+        for (i, disk) in disks.iter().enumerate() {
+            if Some(i) == skip {
+                continue;
+            }
+            disk.delete_version_recoverable(
+                bucket,
+                "object",
+                request.clone(),
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    delete_recovery_bucket_incarnation: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("prepare creation");
+            publish(disk, bucket, tx).await;
+        }
+        marker
+    }
+
+    async fn successor_batch(disks: &[DiskStore], bucket: &str, incarnation: Uuid, ids: &[Uuid], commit: bool) -> Uuid {
+        let tx = Uuid::new_v4();
+        for disk in disks {
+            let versions = ids
+                .iter()
+                .map(|id| FileInfo {
+                    name: "object".into(),
+                    version_id: Some(*id),
+                    ..Default::default()
+                })
+                .collect();
+            let results = disk
+                .delete_versions_recoverable_with_namespace_owner(
+                    bucket,
+                    vec![crate::disk::FileInfoVersions {
+                        name: "object".into(),
+                        versions,
+                        ..Default::default()
+                    }],
+                    DeleteOptions {
+                        old_data_dir: Some(tx),
+                        recoverable_delete: true,
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await;
+            assert_eq!(results, vec![None]);
+            if commit {
+                publish(disk, bucket, tx).await;
+            }
+        }
+        tx
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_successor_batch_preserves_only_undecided_markers() {
+        let bucket = "purged-source";
+        let (_dirs, store, disks) = fixture_with_drive_count(bucket, 6).await;
+        let data = put(&store, bucket, &[42; 4096], true).await.unwrap();
+        let inc = store.bucket_incarnation_id_from_disk(bucket).await.unwrap();
+        let mut pending = Vec::new();
+        for i in 0..16 {
+            pending.push(successor_marker(&disks, bucket, inc, (i < 2).then_some(0)).await);
+        }
+        let mut committed = vec![data];
+        for i in 0..47 {
+            committed.push(successor_marker(&disks, bucket, inc, (i == 0).then_some(1)).await);
+        }
+        let prepared = successor_batch(&disks, bucket, inc, &pending, false).await;
+        committed.push(successor_marker(&disks[2..], bucket, inc, None).await);
+        let successor = successor_batch(&disks[2..], bucket, inc, &committed, true).await;
+        let set = &store.pools[0].disk_set[0];
+        let recover = |dry_run| {
+            let mut context = DeleteRecoveryContext::new(Some(inc), &|| true);
+            context.classify_generation_conflicts = true;
+            context.dry_run = dry_run;
+            set.recover_delete_object(bucket, "object", context)
+        };
+        let snapshot = || async {
+            let mut groups = BTreeMap::new();
+            for id in discover(&disks[2], bucket, Some("object")).await.unwrap() {
+                let mut copies = Vec::new();
+                for disk in &disks {
+                    copies.push(
+                        disk.inspect_delete_transaction(bucket, "object", id.transaction)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                groups.insert(id.transaction, copies);
+            }
+            groups
+        };
+        let mut groups = snapshot().await;
+        assert!(successor::plan(&groups, inc, 6).is_some());
+        assert!(successor::plan(&groups, Uuid::new_v4(), 6).is_none());
+        // Reject foreign marker receipts before adopting the later purge.
+        let mut foreign = groups.clone();
+        let other = Uuid::new_v4();
+        for j in foreign.values_mut().flatten().filter_map(|c| c.journal.as_mut()) {
+            for request in &mut j.requests {
+                if request.mark_deleted && request.version_id == Some(pending[0]) {
+                    request.set_delete_marker_incarnation(other);
+                }
+            }
+        }
+        assert!(successor::plan(&foreign, inc, 6).is_none());
+        // Losing just one decision vote or a causal edge must veto adoption.
+        groups.get_mut(&successor).unwrap()[2].state = DeleteRecoveryState::NewPrepared;
+        assert!(successor::plan(&groups, inc, 6).is_none());
+        groups.get_mut(&successor).unwrap()[2].state = DeleteRecoveryState::QuorumCommitted;
+        groups.get_mut(&successor).unwrap()[2]
+            .journal
+            .as_mut()
+            .unwrap()
+            .predecessors
+            .clear();
+        assert!(successor::plan(&groups, inc, 6).is_none());
+        let before = groups[&prepared][0].fingerprint;
+        assert_eq!(recover(true).await.unwrap().pending, 1);
+        assert_eq!(
+            disks[0]
+                .inspect_delete_transaction(bucket, "object", prepared)
+                .await
+                .unwrap()
+                .fingerprint,
+            before
+        );
+
+        // First complete the successor. No payload may reappear, even during replay.
+        assert_eq!(recover(false).await.unwrap().pending, 1);
+        let groups = snapshot().await;
+        assert!(
+            groups[&successor]
+                .iter()
+                .all(|c| c.state == DeleteRecoveryState::CommitFinished && c.current_versions.is_empty())
+        );
+        let plan = successor::plan(&groups, inc, 6).unwrap();
+        let fingerprint = groups[&prepared][0].fingerprint;
+        let action = DeleteRecoveryAction::RollbackMarkersAfterPurge {
+            successor,
+            markers: plan.markers,
+        };
+        let encoded = rmp_serde::to_vec_named(&action).unwrap();
+        let decoded: DeleteRecoveryAction = rustfs_protos::decode_delete_recovery_payload(&encoded).unwrap();
+        assert_eq!(action, decoded);
+        // Simulate a crash after syncing backup and target cleanup but before
+        // unlinking PREPARED. Restore only that file after the failed unlink.
+        #[cfg(not(windows))]
+        {
+            use crate::disk::os::prepared_publication_test_hooks as hooks;
+            let rollback = disks[1]
+                .get_object_path_for_io_if_local(bucket, "object")
+                .unwrap()
+                .unwrap()
+                .join(prepared.to_string());
+            let proof = rollback.join("delete-prepared");
+            let saved = rollback.join("saved-preparation");
+            let source = proof.clone();
+            let destination = saved.clone();
+            let _hook = hooks::install_at(hooks::Stage::Remove, &proof, move || {
+                std::fs::rename(source, destination).unwrap();
+            });
+            let state = &groups[&prepared][1];
+            assert!(state.journal.as_ref().unwrap().target_digest.is_some());
+            disks[1]
+                .settle_delete_transaction(bucket, "object", prepared, state.fingerprint, action.clone())
+                .await
+                .unwrap_err();
+            assert!(!rollback.join("xl.meta.bkp").exists());
+            assert!(!rollback.join("delete-target").exists());
+            std::fs::rename(saved, &proof).unwrap();
+            // The same number of markers with one unrelated ID is still corrupt.
+            let bytes = std::fs::read(&proof).unwrap();
+            let mut unrelated = state.journal.clone().unwrap();
+            unrelated.requests[0].version_id = Some(Uuid::new_v4());
+            std::fs::write(&proof, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+            assert_eq!(
+                disks[1]
+                    .inspect_delete_transaction(bucket, "object", prepared)
+                    .await
+                    .unwrap_err(),
+                DiskError::FileCorrupt
+            );
+            std::fs::write(&proof, bytes).unwrap();
+            let retry = disks[1]
+                .inspect_delete_transaction(bucket, "object", prepared)
+                .await
+                .expect("inspect the interrupted marker rollback");
+            assert_eq!(retry.state, DeleteRecoveryState::NewPrepared);
+            assert_eq!(retry.current_versions.len(), pending.len());
+        }
+        // Only one disk finishes rollback before the coordinator restarts.
+        let done = disks[0]
+            .settle_delete_transaction(bucket, "object", prepared, fingerprint, decoded)
+            .await
+            .unwrap();
+        assert_eq!(done.state, DeleteRecoveryState::Absent);
+        assert_eq!(
+            disks[0]
+                .settle_delete_transaction(bucket, "object", prepared, fingerprint, action)
+                .await
+                .unwrap_err(),
+            DiskError::OutdatedXLMeta
+        );
+        assert_eq!(recover(false).await.unwrap().rolled_back, 1);
+        let settled = recover(false).await.unwrap();
+        assert_eq!((settled.pending, settled.blocked), (0, 0));
+        for disk in &disks {
+            let state = disk.inspect_delete_transaction(bucket, "object", prepared).await.unwrap();
+            assert_eq!(state.current_versions, done.current_versions);
+            assert_eq!(state.current_versions.len(), pending.len());
+            assert!(
+                state
+                    .current_versions
+                    .iter()
+                    .all(|v| v.deleted && v.version_id.is_some_and(|id| pending.contains(&id)))
+            );
+            assert_eq!(state.state, DeleteRecoveryState::Absent);
+        }
+        assert_eq!(
+            set.recover_delete_object(bucket, "object", DeleteRecoveryContext::new(Some(inc), &|| true))
+                .await
+                .unwrap()
+                .discovered,
+            0
+        );
+    }
+
     #[tokio::test]
     async fn delete_recovery_finishes_marker_gc_after_all_drives_applied_it() {
         let bucket = "recover-applied-marker";
@@ -10613,5 +10876,83 @@ mod tests {
                 "background recovery must finalize deferred proof for {key}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn healthy_object_heal_and_empty_delete_recovery_do_not_advance_namespace_generation() {
+        use crate::storage_api_contracts::heal::HealOperations as _;
+        let bucket = "healthy-heal-ns-gen";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        let object = "fake/0001/chunk";
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"healthy-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed healthy object");
+        // Drain the seeded PUT's post-ACK commit tail before sampling the baseline generation.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.ctx.namespace_commits_pending() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "seeded PUT post-ACK namespace commit tail must drain"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let before = store.ctx.namespace_commit_generation();
+        let empty_recovery = store
+            .recover_delete_transactions_at_incarnation(bucket, Some(object), None, &HealOpts::default())
+            .await
+            .expect("empty delete recovery check should succeed");
+        assert!(empty_recovery.is_none(), "healthy object has no pending delete transactions");
+        assert_eq!(
+            store.ctx.namespace_commit_generation(),
+            before,
+            "empty delete recovery discovery must not advance namespace_commit_generation"
+        );
+
+        let (_heal_result, heal_err) = store
+            .heal_object(bucket, object, "", &HealOpts::default())
+            .await
+            .expect("healthy object heal check should succeed");
+        assert!(heal_err.is_none(), "healthy object heal check should report no error");
+        assert_eq!(
+            store.ctx.namespace_commit_generation(),
+            before,
+            "no-op healthy object heal must not advance namespace_commit_generation or disrupt scanner coverage"
+        );
+
+        // An actual pending delete transaction still acquires a namespace commit guard on settlement.
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let delete_opts = DeleteOptions {
+            old_data_dir: Some(Uuid::new_v4()),
+            recoverable_delete: true,
+            delete_recovery_bucket_incarnation: Some(incarnation),
+            ..Default::default()
+        };
+        disks[0]
+            .delete_version(bucket, object, FileInfo::default(), false, delete_opts)
+            .await
+            .expect("prepare single-drive delete transaction");
+
+        let _recovered = store
+            .recover_delete_transactions_at_incarnation(bucket, Some(object), None, &HealOpts::default())
+            .await
+            .expect("pending delete transaction recovery should succeed");
+        assert!(
+            store.ctx.namespace_commit_generation() > before,
+            "settling a real pending delete transaction must still advance namespace_commit_generation"
+        );
+        assert!(
+            !store.ctx.namespace_commits_pending(),
+            "namespace commit guard must drop after delete recovery settlement completes"
+        );
     }
 }

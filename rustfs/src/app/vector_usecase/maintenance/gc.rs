@@ -873,6 +873,8 @@ impl MaintenanceExecutor {
             .map_err(maintenance_execution_error)?;
             let app = self.app.clone();
             let state = self.gc_state.clone();
+            let task_kind = VectorMaintenanceTaskType::from_kind(Some(*work.snapshot().job().kind()));
+            let telemetry_control = control.clone();
             // The admitted mutation and its receipt recording retain their real owners and budget
             // even when the application waiter disappears.
             tokio::spawn(async move {
@@ -920,6 +922,8 @@ impl MaintenanceExecutor {
                     .await?;
                 if complete {
                     state.completed.lock().remove(&dispatch_id);
+                    telemetry_control.record_io_write(0);
+                    telemetry_control.record_completed_batch(task_kind);
                 }
                 if let Some(error) = error {
                     return Err(maintenance_execution_error(error));
@@ -980,7 +984,7 @@ fn run_admitted_native_recovery(
     key: String,
     incarnation: Uuid,
     admission: NativeRecoveryAudit,
-    io: OwnedSemaphorePermit,
+    io: VectorMaintenanceIoPermit,
     operation: Option<(VectorMaintenanceRecoveryOperation, Arc<CompletionResources>)>,
 ) -> BoxFuture<'static, Result<(), VectorMaintenanceExecutionError>> {
     async move {

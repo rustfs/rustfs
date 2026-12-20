@@ -374,6 +374,52 @@ fn replica_delete_fanout_state<'a>(
     .boxed()
 }
 
+const BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK: &str =
+    "x-amz-bypass-governance-retention is only applicable to Object Lock enabled buckets.";
+
+pub(crate) fn bypass_governance_header_present(headers: &http::HeaderMap) -> bool {
+    // Match the gateway profile's header decoding: a lone empty header value is
+    // absent. Any non-empty value (including `false`) still requests the header.
+    let all = headers.get_all(rustfs_utils::http::AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE);
+    let mut values = all.iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return true;
+    }
+    !value.as_bytes().is_empty()
+}
+
+pub(crate) fn reject_bypass_governance_on_engine_bucket(headers: &http::HeaderMap) -> S3Result<()> {
+    // Engine-bound buckets have no Object Lock state, so the header is never
+    // applicable there. Keep the same empty-header-as-absent contract.
+    if bypass_governance_header_present(headers) {
+        return Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_object_lock_for_bypass_governance(bucket: &str, headers: &http::HeaderMap) -> S3Result<()> {
+    if !bypass_governance_header_present(headers) {
+        return Ok(());
+    }
+    match load_bucket_object_lock_config_state(bucket).await? {
+        metadata_sys::ObjectLockConfigState::Configured { .. } => Ok(()),
+        metadata_sys::ObjectLockConfigState::ConfirmedAbsent => Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK,
+        )),
+        metadata_sys::ObjectLockConfigState::Fabricated => Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InternalError,
+            "Failed to load Object Lock configuration",
+        )),
+    }
+}
+
 /// Whether this delete may clear GOVERNANCE retention on the addressed version.
 ///
 /// An explicit bypass header was already authorized for `s3:BypassGovernanceRetention`
@@ -895,6 +941,7 @@ impl DefaultObjectUsecase {
                 return result;
             }
             envelope.install_bucket_generation(bucket_generation?);
+            require_object_lock_for_bypass_governance(&bucket, envelope.headers()).await?;
             let bucket_lock_enabled = object_lock_checks_required(&bucket).await;
 
             let delete_config_snapshot = Arc::new(
@@ -1387,6 +1434,11 @@ impl DefaultObjectUsecase {
             return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
         };
         validate_bucket_exists(&store, &bucket).await?;
+        // Verify the captured generation guard and the bypass-governance applicability
+        // before taking the recursive-delete lock or loading bucket configuration.
+        let mut generation_guard_probe = ObjectOptions::default();
+        apply_bucket_generation_guard(&envelope, &bucket, &mut generation_guard_probe)?;
+        require_object_lock_for_bypass_governance(&bucket, envelope.headers()).await?;
 
         // Lock order is bucket lifecycle, then object/commit locks in storage.
         // Keep this guard alive through the physical delete: a preflight without

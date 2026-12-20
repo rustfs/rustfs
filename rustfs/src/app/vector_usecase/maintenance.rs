@@ -15,9 +15,9 @@ mod source;
 
 #[cfg(test)]
 pub(super) use runtime::run_directory_pass;
-#[cfg(test)]
-pub(crate) use runtime::run_text_build_batch;
 pub(crate) use runtime::{ensure_directory_initialized, spawn};
+#[cfg(test)]
+pub(crate) use runtime::{execution_context, run_text_build_batch};
 
 use crate::app::object::ManagedMaintenanceIdentityRef;
 use crate::error::ApiError;

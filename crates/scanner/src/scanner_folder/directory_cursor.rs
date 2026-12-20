@@ -137,10 +137,11 @@ impl DirectoryScope {
             && self.bucket == other.bucket
             && self.source == other.source
             && self.identity == other.identity
-            && self.progress == other.progress
             && self.mode == other.mode
-            && self.watch == other.watch
             && self.prefix_scope == other.prefix_scope
+            && self.progress.started_plan == other.progress.started_plan
+            && self.watch == other.watch
+            && (self.progress == other.progress || other.progress.started_plan != other.progress.requested_plan)
             && (other.continuing || self.owner == other.owner)
     }
 }
@@ -566,6 +567,7 @@ impl ScannerDirectory {
         if let (Some(slot), Some(durable_scope)) = (saved, durable_scope) {
             if let Some(recorder) = &mut listing.work.recorder {
                 recorder.slot = slot;
+                recorder.scope = durable_scope;
             } else {
                 let recorder = Recorder::new(slot, directory_name, durable_scope, endpoint, physical, previous.as_ref());
 

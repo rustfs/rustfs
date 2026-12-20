@@ -39,6 +39,7 @@ futures = { workspace = true }
 hex-simd = { workspace = true }
 lance = { workspace = true }
 lance-core = { workspace = true }
+lance-datafusion = { workspace = true }
 lance-file = { workspace = true }
 lance-index = { workspace = true }
 lance-io = { workspace = true }
@@ -63,6 +64,8 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+metrics = { workspace = true }
+metrics-util = { workspace = true, features = ["debugging"] }
 proptest = { workspace = true }
 rustfs-gateway = { workspace = true }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }

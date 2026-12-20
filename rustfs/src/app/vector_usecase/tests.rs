@@ -8,6 +8,7 @@ mod delete_bucket;
 mod http_socket;
 mod index_metadata;
 mod list_indexes_prefix;
+mod observability_acceptance;
 mod request_context;
 mod sdk_acceptance;
 
@@ -125,7 +126,7 @@ impl Fixture {
         self.service.execute_authorized(admitted, request).await
     }
 
-    async fn index_entry(&self, arn: &str) -> (Arc<Catalog>, crate::table_catalog::VectorCatalogEntry) {
+    pub(super) async fn index_entry(&self, arn: &str) -> (Arc<Catalog>, crate::table_catalog::VectorCatalogEntry) {
         let request = Request::GetIndex(serde_json::from_value(json!({"indexArn":arn})).unwrap());
         let authorized = self.service.admit(self.verified(request)).await.expect("authorize GetIndex");
         let RequestTarget::Index { index, .. } = &authorized.target else {
@@ -142,7 +143,7 @@ impl Fixture {
 
     // Each invocation opens the current Catalog record and starts a fresh worker.
     // Returning after its commit gives the caller a deterministic checkpoint.
-    async fn text_build_batch(&self, arn: &str) {
+    pub(super) async fn text_build_batch(&self, arn: &str) {
         use crate::table_catalog::{VectorMaintenanceJobState, VectorMaintenanceWorkerResult};
         let (catalog, entry) = self.index_entry(arn).await;
         let result = maintenance::run_text_build_batch(self.app.clone(), catalog, &entry)
