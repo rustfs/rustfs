@@ -154,15 +154,7 @@ stays on the internode HTTP connection; only the data moves over the rails.
   file). The buffer reaches the decoder as a zero-copy `Bytes`.
 - `RUSTFS_NIXL_INTERNODE_DEPTH` (default `4`) chunk requests run per stream;
   a chunk is one staging chunk (`RUSTFS_NIXL_CHUNK_BYTES`).
-- Shard writes: the writing node stages the file's bytes in registered
-  buffers and, once the file is complete (or every four buffers for a large
-  file), sends a signed `PUT /rustfs/rpc/write_file_nixl` naming them
-  (`nixl_buffers`, in file order), its agent, the metadata digest and a
-  one-time `nixl_nonce`. The disk's node records the nonce (a replay is
-  refused), pulls every buffer with a NIXL READ and writes it through the
-  same disk writer as the TCP path (create, or append for later segments),
-  checks the declared size on the last segment and flushes. The buffers
-  return to the writer's pool only after the node answered.
+- Each remote shard writer stages up to one chunk or 1 MiB, whichever is smaller, in private memory. This lets sibling writers finish each erasure stripe even when they outnumber the registered chunks. To send a segment, the writer copies the staged bytes into one registered chunk and sends a signed `PUT /rustfs/rpc/write_file_nixl` with the descriptor in `nixl_buffers`, its agent, the metadata digest and a one-time `nixl_nonce`. The disk's node rejects nonce replays, pulls the data with a NIXL READ and writes it through the same disk writer as the TCP path. It creates the file on the first segment, appends later segments, checks the declared length on the last segment and finishes the disk writer before acknowledging each segment. The sender returns the chunk to the pool after verifying the acknowledged byte count. A transfer with an uncertain outcome keeps its chunk out of the pool for two minutes.
 - Shard reads and writes require NIXL on both peers. After a non-inline EC:0 upload, the owning peer reads its staged shard locally and returns the verification result over the control channel. Directory walks, scanner requests and format metadata use the control transport, including during first startup.
 - A receive buffer whose request was abandoned (a dropped reader, chunks past
   the end of the file) stays out of the pool for two minutes, longer than
