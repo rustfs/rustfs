@@ -184,10 +184,11 @@ impl KmsAdminAudit {
     /// Build the audit state for an authenticated admin request from the owned
     /// request envelope.
     ///
-    /// The peer address is the one the authorization gate was given, so the
-    /// audit trail and the policy decision agree on where the request came from.
+    /// The source address is the verified client address the authorization gate
+    /// evaluated (the trusted proxy client when present, otherwise the peer), so
+    /// the audit trail and the policy decision agree on where the request came from.
     pub(super) fn from_envelope(envelope: &RequestEnvelope, cred: &Credentials) -> Self {
-        let source_ip = envelope.remote_addr().map(|addr| addr.ip().to_string());
+        let source_ip = envelope.policy_source_addr().map(|addr| addr.ip().to_string());
         let request_id = envelope.request_context().map(|context| context.request_id.clone());
 
         Self::new(
@@ -508,6 +509,27 @@ mod tests {
             Some("root-account")
         );
         assert!(owned.additional_context.contains_key(CONTEXT_REQUEST_ID));
+    }
+
+    #[test]
+    fn from_envelope_prefers_verified_proxy_client_ip() {
+        let proxy: std::net::SocketAddr = "10.0.0.5:4455".parse().expect("proxy address");
+        let client: std::net::SocketAddr = "203.0.113.7:7890".parse().expect("client address");
+        let mut extensions = http::Extensions::new();
+        extensions.insert(Some(crate::server::RemoteAddr(proxy)));
+        extensions.insert(rustfs_trusted_proxies::ClientInfo::direct(client));
+        let cred = Credentials {
+            access_key: "AKIAOPERATOR".to_string(),
+            parent_user: "root-account".to_string(),
+            ..Default::default()
+        };
+
+        let request = crate::admin::operation::test_support::TestRequest::new(http::Method::POST, "/rustfs/admin/v3/kms/key")
+            .extensions(extensions)
+            .build();
+        let from_envelope = KmsAdminAudit::from_envelope(request.envelope(), &cred);
+
+        assert_eq!(from_envelope.context().source_ip.as_deref(), Some("203.0.113.7"));
     }
 
     fn tag<'a>(entry: &'a AuditEntry, name: &str) -> Option<&'a Value> {

@@ -1681,7 +1681,7 @@ impl Operation for HealHandler {
                 .map_err(|_| s3_error!(InvalidRequest, "replacement retry request too large or unreadable"))?;
             return retry_replacement(&body).await;
         }
-        let client_address = req.remote_addr().map(|addr| addr.to_string()).unwrap_or_default();
+        let client_address = req.policy_source_addr().map(|addr| addr.to_string()).unwrap_or_default();
         let app_context = app_context_from_envelope(req.envelope());
         let mut input = req.take_body();
         let bytes = match input.store_all_limited(MAX_HEAL_REQUEST_SIZE).await {
