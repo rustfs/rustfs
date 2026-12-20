@@ -141,6 +141,14 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
             "ver-typed-archive",
             "ver-restore-quota-live",
             "ver-restore-quota-archive",
+            "ver-restore-over-limit-live",
+            "ver-restore-over-limit-archive",
+            "ver-restore-absent-live",
+            "ver-restore-absent-archive",
+            "ver-acl-live",
+            "ver-acl-archive",
+            "ver-missing-live",
+            "ver-missing-archive",
         ] {
             let bucket = scope_mapper.swift_to_s3_bucket(scope_container, project_id);
             env.make_bucket(&bucket, false).await;
@@ -586,10 +594,9 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.as_ref(), b"v1", "failed archive must leave the live object unchanged");
 
-        // Regression: a versioned DELETE restoring at quota-count/quota-bytes
-        // limits must not fail additive upload admission and delete the live
-        // object. Version restoration replaces the live object, so it is exempt
-        // from additive upload quota admission.
+        // Versioned DELETE restore goes through the normal copy path: overwriting
+        // an existing live object discounts its size/count, so restoring at the
+        // same byte size and object count still fits the quota.
         let (status, _, _) = send_swift_request(
             Method::POST,
             &format!("/v1/{account_name}/ver-restore-quota-live"),
@@ -632,12 +639,255 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         assert_eq!(
             status,
             StatusCode::NO_CONTENT,
-            "versioned restore at quota limits must succeed: {}",
+            "versioned overwrite restore at equal size and count must fit quota: {}",
             String::from_utf8_lossy(&body)
         );
         let (status, _, body) = send_swift_request(Method::GET, &restore_quota_path, &[], &[], Some(creds.clone()), None).await;
         assert_eq!(status, StatusCode::OK, "versioned restore must not delete the live object");
         assert_eq!(body.as_ref(), b"v1", "versioned DELETE must restore the previous archived version");
+
+        // A restore that grows a live object past quota-bytes must be rejected
+        // instead of bypassing quota admission, and must leave both the live
+        // object and its archived version intact.
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-restore-over-limit-live"),
+            &[("x-versions-location", "ver-restore-over-limit-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let over_limit_path = format!("/v1/{account_name}/ver-restore-over-limit-live/obj.txt");
+        let large_payload = vec![b'a'; 900];
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &over_limit_path,
+            &[("content-length", "900")],
+            &large_payload,
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &over_limit_path, &[("content-length", "1")], b"b", Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::CREATED);
+        container::update_container_metadata(
+            &account_name,
+            "ver-restore-over-limit-live",
+            &creds,
+            MetadataUpdate::default().set("quota-bytes", "500"),
+        )
+        .await
+        .expect("set quota on over-limit live container");
+        let (status, _, body) = send_swift_request(Method::DELETE, &over_limit_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "restore exceeding quota-bytes must be rejected: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, _, body) = send_swift_request(Method::GET, &over_limit_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"b", "rejected restore must leave the small live object unchanged");
+        assert_eq!(
+            versioning::list_object_versions(
+                &account_name,
+                "ver-restore-over-limit-live",
+                "obj.txt",
+                "ver-restore-over-limit-archive",
+                &creds,
+            )
+            .await
+            .expect("list archived versions after rejected over-limit restore")
+            .len(),
+            1,
+            "rejected over-limit restore must keep the archived version"
+        );
+
+        // Restoring an archive entry for an absent live key must also pass
+        // quota-count and quota-bytes admission, not recreate the key past quota.
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-restore-absent-live"),
+            &[("x-versions-location", "ver-restore-absent-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let absent_path = format!("/v1/{account_name}/ver-restore-absent-live/obj.txt");
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &absent_path, &[("content-length", "2")], b"v1", Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::CREATED);
+        versioning::archive_current_version(
+            &account_name,
+            "ver-restore-absent-live",
+            "obj.txt",
+            "ver-restore-absent-archive",
+            &creds,
+        )
+        .await
+        .expect("archive version for absent-live restore test");
+        object::delete_object(&account_name, "ver-restore-absent-live", "obj.txt", &creds)
+            .await
+            .expect("remove live key while keeping archive entry");
+        let occupied_path = format!("/v1/{account_name}/ver-restore-absent-live/occupied.txt");
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &occupied_path, &[("content-length", "1")], b"x", Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::CREATED);
+        container::update_container_metadata(
+            &account_name,
+            "ver-restore-absent-live",
+            &creds,
+            MetadataUpdate::default().set("quota-count", "1").set("quota-bytes", "100"),
+        )
+        .await
+        .expect("set count quota on absent-live restore container");
+        let (status, _, body) = send_swift_request(Method::DELETE, &absent_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "absent-key restore exceeding quota-count must be rejected: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            object::head_object(&account_name, "ver-restore-absent-live", "obj.txt", &creds)
+                .await
+                .is_err(),
+            "quota-count-rejected restore must not recreate the live key"
+        );
+
+        container::update_container_metadata(
+            &account_name,
+            "ver-restore-absent-live",
+            &creds,
+            MetadataUpdate::default().set("quota-count", "2").set("quota-bytes", "1"),
+        )
+        .await
+        .expect("set byte quota on absent-live restore container");
+        let (status, _, body) = send_swift_request(Method::DELETE, &absent_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "absent-key restore exceeding quota-bytes must be rejected: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            object::head_object(&account_name, "ver-restore-absent-live", "obj.txt", &creds)
+                .await
+                .is_err(),
+            "quota-bytes-rejected restore must not recreate the live key"
+        );
+        assert_eq!(
+            versioning::list_object_versions(
+                &account_name,
+                "ver-restore-absent-live",
+                "obj.txt",
+                "ver-restore-absent-archive",
+                &creds,
+            )
+            .await
+            .expect("list archived versions after rejected absent-live restores")
+            .len(),
+            1,
+            "rejected absent-key restores must keep the archived version"
+        );
+
+        // TempURL PUT must enforce the archive container's write ACL before
+        // archiving, matching authenticated PUT behavior.
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-acl-live"),
+            &[("x-versions-location", "ver-acl-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let acl_live_path = format!("/v1/{account_name}/ver-acl-live/obj.txt");
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &acl_live_path, &[("content-length", "2")], b"v1", Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-acl-archive"),
+            &[("x-container-write", "AUTH_a_different_project")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "restrict archive container write ACL");
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &acl_live_path, &[("content-length", "2")], b"v2", Some(creds.clone()), None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "authenticated PUT to a write-restricted archive must be denied"
+        );
+        let acl_put_uri = signed_uri(&acl_live_path, key, "PUT", future_expires);
+        let (status, _, body) =
+            send_swift_request(Method::PUT, &acl_put_uri, &[("content-length", "2")], b"v2", None, None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "TempURL PUT must enforce archive container write ACLs: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, _, body) = send_swift_request(Method::GET, &acl_live_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"v1", "ACL-denied TempURL PUT must leave the live object unchanged");
+        assert!(
+            versioning::list_object_versions(&account_name, "ver-acl-live", "obj.txt", "ver-acl-archive", &creds)
+                .await
+                .expect("list archive versions after ACL-denied TempURL PUT")
+                .is_empty(),
+            "ACL-denied TempURL PUT must not archive the current version"
+        );
+
+        // TempURL PUT must not mask a missing archive container when the live key is absent.
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-missing-live"),
+            &[("x-versions-location", "ver-missing-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _, _) = send_swift_request(
+            Method::DELETE,
+            &format!("/v1/{account_name}/ver-missing-archive"),
+            &[],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "delete archive container");
+        let missing_live_path = format!("/v1/{account_name}/ver-missing-live/new.txt");
+        let missing_put_uri = signed_uri(&missing_live_path, key, "PUT", future_expires);
+        let (status, _, body) =
+            send_swift_request(Method::PUT, &missing_put_uri, &[("content-length", "2")], b"v1", None, None).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "TempURL PUT with a missing archive container must fail: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            matches!(
+                object::head_object(&account_name, "ver-missing-live", "new.txt", &creds).await,
+                Err(rustfs_protocols::swift::SwiftError::NotFound(_))
+            ),
+            "TempURL PUT with a missing archive container must not write the live object"
+        );
     }));
     runtime.block_on(handle).expect("TempURL integration task panicked");
 }

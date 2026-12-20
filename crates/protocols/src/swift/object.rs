@@ -1308,35 +1308,6 @@ pub async fn copy_object(
         dst_object,
         credentials,
         headers,
-        true,
-    )
-    .await
-}
-
-/// Restore copy used by Swift versioning. Version restoration replaces the
-/// live object rather than adding a new one, so it is exempt from additive
-/// upload quota admission while still updating the usage overlay.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn copy_object_for_restore(
-    src_account: &str,
-    src_container: &str,
-    src_object: &str,
-    dst_account: &str,
-    dst_container: &str,
-    dst_object: &str,
-    credentials: &Credentials,
-    headers: &HeaderMap,
-) -> SwiftResult<String> {
-    copy_object_with_quota(
-        src_account,
-        src_container,
-        src_object,
-        dst_account,
-        dst_container,
-        dst_object,
-        credentials,
-        headers,
-        false,
     )
     .await
 }
@@ -1351,7 +1322,6 @@ async fn copy_object_with_quota(
     dst_object: &str,
     credentials: &Credentials,
     headers: &HeaderMap,
-    enforce_upload_quota: bool,
 ) -> SwiftResult<String> {
     // 1. Validate source account access and get project_id
     let src_project_id = validate_account_access(src_account, credentials)?;
@@ -1457,40 +1427,32 @@ async fn copy_object_with_quota(
     // 13. Atomically reserve destination container quota. Overwriting an
     // existing destination does not add an object and only needs the positive
     // byte delta, so quota admission matches the post-write usage overlay.
-    let (quota_guard, overwrite_etag) = if enforce_upload_quota {
-        let (existing_destination_size, existing_destination_etag) = if is_self_copy {
-            (Some(src_plaintext_size), valid_overwrite_etag(locked_info.etag.as_deref()))
-        } else {
-            let lookup_opts = SwiftObjectOptions::default();
-            match map_copy_destination_lookup(store.get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts).await)? {
-                Some((size, etag)) => (Some(size), etag),
-                None => (None, None),
-            }
-        };
-        let (reserve_bytes, reserve_objects) = match existing_destination_size {
-            Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
-            None => (src_plaintext_size, 1),
-        };
-        let quota_guard =
-            super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials)
-                .await?;
-        // Fence the overwrite discount under an active quota with the destination
-        // ETag observed above. Without it a concurrent DELETE + PUT between lookup
-        // and commit could let the copy bypass both quota-count and quota-bytes.
-        let overwrite_etag = if quota_guard.is_active() && existing_destination_size.is_some() {
-            Some(existing_destination_etag.ok_or_else(|| {
-                SwiftError::InternalServerError(
-                    "Destination object is missing a valid ETag required to fence quota overwrite".to_string(),
-                )
-            })?)
-        } else {
-            None
-        };
-        (quota_guard, overwrite_etag)
+    let (existing_destination_size, existing_destination_etag) = if is_self_copy {
+        (Some(src_plaintext_size), valid_overwrite_etag(locked_info.etag.as_deref()))
     } else {
-        // Version restoration replaces the live object and is exempt from additive
-        // upload quota admission.
-        (QuotaReservationGuard::noop(), None)
+        let lookup_opts = SwiftObjectOptions::default();
+        match map_copy_destination_lookup(store.get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts).await)? {
+            Some((size, etag)) => (Some(size), etag),
+            None => (None, None),
+        }
+    };
+    let (reserve_bytes, reserve_objects) = match existing_destination_size {
+        Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
+        None => (src_plaintext_size, 1),
+    };
+    let quota_guard =
+        super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials).await?;
+    // Fence the overwrite discount under an active quota with the destination
+    // ETag observed above. Without it a concurrent DELETE + PUT between lookup
+    // and commit could let the copy bypass both quota-count and quota-bytes.
+    let overwrite_etag = if quota_guard.is_active() && existing_destination_size.is_some() {
+        Some(existing_destination_etag.ok_or_else(|| {
+            SwiftError::InternalServerError(
+                "Destination object is missing a valid ETag required to fence quota overwrite".to_string(),
+            )
+        })?)
+    } else {
+        None
     };
 
     // 14. Open the authorized source stream and write through the unified write path

@@ -1473,15 +1473,13 @@ async fn handle_object_put(
     let quota_guard = super::quota::reserve_upload_quota(account, container, object_size, 1, credentials).await?;
 
     // Archive the current version before overwriting a versioned object, the
-    // same way an authenticated object PUT does.
+    // same way an authenticated object PUT does. Archiving writes to the
+    // archive container, which carries its own ACLs independent of the live
+    // container, so require write access there before archiving (and before
+    // treating an absent live object as a reason to skip the archive check).
     if let Some(archive_container) = super::container::get_versions_location(account, container, credentials).await? {
-        match object::head_object(account, container, object, credentials).await {
-            Ok(_) => {
-                super::versioning::archive_current_version(account, container, object, &archive_container, credentials).await?;
-            }
-            Err(SwiftError::NotFound(_)) => {}
-            Err(err) => return Err(err),
-        }
+        check_container_acl(account, &archive_container, credentials, true, headers).await?;
+        super::versioning::archive_current_version(account, container, object, &archive_container, credentials).await?;
     }
 
     // Convert HTTP body to AsyncRead stream using StreamReader

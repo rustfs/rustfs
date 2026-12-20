@@ -364,7 +364,7 @@ pub async fn restore_previous_version(
     // Restore through Swift's object copy path so the archived snapshot is read
     // with its metadata/encryption state and written through the normal object writer,
     // preserving typed Swift errors instead of flattening them to 500.
-    super::object::copy_object_for_restore(
+    super::object::copy_object(
         account,
         archive_container,
         newest_version,
