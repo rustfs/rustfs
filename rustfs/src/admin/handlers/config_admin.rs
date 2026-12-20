@@ -817,7 +817,7 @@ fn load_active_server_config() -> BoxFuture<'static, S3Result<ServerConfig>> {
     })
 }
 
-fn load_server_config_snapshot_from_store() -> BoxFuture<'static, S3Result<AdminServerConfigSnapshot>> {
+pub(crate) fn load_server_config_snapshot_from_store() -> BoxFuture<'static, S3Result<AdminServerConfigSnapshot>> {
     Box::pin(async move {
         let store = object_store()?;
         read_admin_server_config_snapshot(store)
@@ -1953,7 +1953,7 @@ fn config_preflight_subsystems(sub_system: Option<&str>) -> Vec<&str> {
     sub_systems
 }
 
-fn preflight_config_intent(sub_system: Option<&str>) -> BoxFuture<'_, S3Result<()>> {
+pub(crate) fn preflight_config_intent(sub_system: Option<&str>) -> BoxFuture<'_, S3Result<()>> {
     Box::pin(async move {
         for sub_system in config_preflight_subsystems(sub_system) {
             preflight_dynamic_config_reload(sub_system).await?;
@@ -2105,7 +2105,7 @@ fn reconcile_committed_config(sub_system: Option<String>, persisted: bool) -> Bo
     })
 }
 
-fn commit_server_config_transaction(
+pub(crate) fn commit_server_config_transaction(
     config: ServerConfig,
     snapshot: AdminServerConfigSnapshot,
     sub_system: Option<String>,
