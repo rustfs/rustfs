@@ -4046,9 +4046,11 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 plan_sink_segments(offset, length, erasure_block_size, segments.max_segments, segments.min_segment_bytes);
             (ranges.len() >= 2).then_some(ranges)
         });
+        let mut sink_taken = false;
         let downstream = match (caller_sink, segment_ranges) {
             (Some(sink), Some(ranges)) => match sink.take_segments() {
                 Some(segments) => {
+                    sink_taken = true;
                     drop(wd);
                     LegacyProducerDownstream::Segments(segments, ranges)
                 }
@@ -4056,6 +4058,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             },
             (Some(sink), None) => match sink.take() {
                 Some(writer) => {
+                    sink_taken = true;
                     drop(wd);
                     LegacyProducerDownstream::Writer(writer)
                 }
@@ -4067,10 +4070,11 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // The producer is otherwise detached from the returned reader. Tie its
         // lifetime to the source stream so a cancelled copy (or an abandoned
         // GET) releases in-flight shard opens, response bodies, and the read
-        // lock immediately instead of waiting for a disk timeout. Segment
-        // producers always get a token so one failed segment stops the rest.
+        // lock immediately instead of waiting for a disk timeout. Any taken
+        // caller sink bypasses `wd`, so both sequential and segmented sink
+        // producers always need a token to stop on reader drop.
         let mut producer_cancellation = crate::set_disk::get_object_read_cancellation();
-        if producer_cancellation.is_none() && matches!(downstream, LegacyProducerDownstream::Segments(..)) {
+        if producer_cancellation.is_none() && (sink_taken || matches!(downstream, LegacyProducerDownstream::Segments(..))) {
             producer_cancellation = Some(CancellationToken::new());
         }
         if let Some(cancellation) = producer_cancellation.as_ref() {
@@ -4209,47 +4213,66 @@ async fn run_legacy_producer_segment(
     // The read future is boxed so the producer future stays pointer-sized:
     // `get_object_reader` builds one producer per arm (and per segment), and
     // embedding the whole read pipeline inline there overflows a 2 MiB stack.
-    let read = crate::set_disk::with_get_object_read_policy(
-        context.read_policy,
-        SetDisks::get_object_with_shuffled_fileinfo(
-            &context.bucket,
-            &context.object,
-            Arc::clone(&context.erasure_cache),
-            offset,
-            length,
-            &mut writer,
-            &context.fi,
-            Arc::clone(&context.files),
-            Arc::clone(&context.disks),
-            context.set_index,
-            context.pool_index,
-            context.skip_verify,
-            context.suppress_read_repair,
-            false,
-            false,
-            GET_OBJECT_PATH_LEGACY_DUPLEX,
-            context.object_class,
-            context.size_bucket,
-        ),
-    )
-    .boxed();
-    let read = async move {
-        match emitter {
-            Some(emitter) => crate::erasure::codec::shard_emit::with_shard_emitter(emitter, read).await,
-            None => read.await,
+    let mut producer_result = {
+        let read = crate::set_disk::with_get_object_read_policy(
+            context.read_policy,
+            SetDisks::get_object_with_shuffled_fileinfo(
+                &context.bucket,
+                &context.object,
+                Arc::clone(&context.erasure_cache),
+                offset,
+                length,
+                &mut writer,
+                &context.fi,
+                Arc::clone(&context.files),
+                Arc::clone(&context.disks),
+                context.set_index,
+                context.pool_index,
+                context.skip_verify,
+                context.suppress_read_repair,
+                false,
+                false,
+                GET_OBJECT_PATH_LEGACY_DUPLEX,
+                context.object_class,
+                context.size_bucket,
+            ),
+        )
+        .boxed();
+        let read = async move {
+            match emitter {
+                Some(emitter) => crate::erasure::codec::shard_emit::with_shard_emitter(emitter, read).await,
+                None => read.await,
+            }
+        };
+        tokio::select! {
+            biased;
+            result = read => result,
+            _ = async {
+                if let Some(cancellation) = context.cancellation.as_ref() {
+                    cancellation.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Err(Error::OperationCanceled),
         }
     };
-    let producer_result = tokio::select! {
-        biased;
-        result = read => result,
-        _ = async {
-            if let Some(cancellation) = context.cancellation.as_ref() {
-                cancellation.cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => Err(Error::OperationCanceled),
-    };
+    if let Ok(written) = producer_result {
+        if context.cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            producer_result = Err(Error::OperationCanceled);
+        } else {
+            producer_result = tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(cancellation) = context.cancellation.as_ref() {
+                        cancellation.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => Err(Error::OperationCanceled),
+                res = tokio::io::AsyncWriteExt::shutdown(&mut writer) => res.map(|()| written).map_err(Error::Io),
+            };
+        }
+    }
     if let Err(e) = &producer_result
         && !matches!(e, Error::OperationCanceled)
     {
@@ -4508,6 +4531,157 @@ mod get_object_sink_bounds_tests {
             .expect("wait for producer completion");
         assert!(pipe_drain.is_empty(), "pipe carries only completion when sink is used");
         assert_eq!(*exact_recorded.0.lock().expect("sink buffer lock"), payload);
+    }
+
+    #[tokio::test]
+    async fn dropping_single_segment_sink_reader_cancels_detached_producer_without_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingSingleSegmentSink {
+            block_on_write: bool,
+            entered: Arc<tokio::sync::Notify>,
+            shutdown_called: Arc<AtomicBool>,
+            is_dropped: Arc<AtomicBool>,
+            dropped: Arc<tokio::sync::Notify>,
+        }
+
+        impl Drop for BlockingSingleSegmentSink {
+            fn drop(&mut self) {
+                self.is_dropped.store(true, Ordering::SeqCst);
+                self.dropped.notify_waiters();
+            }
+        }
+
+        impl tokio::io::AsyncWrite for BlockingSingleSegmentSink {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if self.block_on_write {
+                    self.entered.notify_waiters();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(Ok(buf.len()))
+                }
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                if self.block_on_write {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    self.entered.notify_waiters();
+                    std::task::Poll::Pending
+                }
+            }
+        }
+
+        let (_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "sink-single-segment-cancel";
+        let object = "plain.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let payload = b"rustfs-single-segment-sink-cancel-".repeat(32_768);
+        let mut upload = PutObjReader::from_vec(payload.clone());
+        set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut upload,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("upload fixture object");
+
+        // Case 1: reader dropped while single-segment producer is parked in `poll_write`.
+        let entered_write = Arc::new(tokio::sync::Notify::new());
+        let write_entered_waiter = entered_write.notified();
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let is_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let dropped_waiter = dropped.notified();
+        let sink = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(BlockingSingleSegmentSink {
+            block_on_write: true,
+            entered: Arc::clone(&entered_write),
+            shutdown_called: Arc::clone(&shutdown_called),
+            is_dropped: Arc::clone(&is_dropped),
+            dropped: Arc::clone(&dropped),
+        })))
+        .with_max_bytes(payload.len() as u64);
+        let opts = ObjectOptions {
+            get_object_sink: Some(sink.clone()),
+            ..Default::default()
+        };
+        let reader = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+            .await
+            .expect("open single-segment sink reader");
+        assert!(sink.is_taken(), "single-segment sink must be taken");
+        drop(opts);
+        drop(sink);
+        tokio::time::timeout(std::time::Duration::from_secs(5), write_entered_waiter)
+            .await
+            .expect("producer must enter poll_write");
+
+        drop(reader);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped_waiter)
+            .await
+            .expect("dropping reader must cancel detached single-segment producer promptly");
+        assert!(is_dropped.load(Ordering::SeqCst));
+        assert!(
+            !shutdown_called.load(Ordering::SeqCst),
+            "cancelled single-segment producer must not flush/shutdown the sink"
+        );
+
+        // Case 2: reader dropped while single-segment producer is parked in `poll_shutdown`.
+        let entered_shutdown = Arc::new(tokio::sync::Notify::new());
+        let shutdown_entered_waiter = entered_shutdown.notified();
+        let shutdown_called_2 = Arc::new(AtomicBool::new(false));
+        let is_dropped_2 = Arc::new(AtomicBool::new(false));
+        let dropped_2 = Arc::new(tokio::sync::Notify::new());
+        let dropped_waiter_2 = dropped_2.notified();
+        let sink_2 = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(BlockingSingleSegmentSink {
+            block_on_write: false,
+            entered: Arc::clone(&entered_shutdown),
+            shutdown_called: Arc::clone(&shutdown_called_2),
+            is_dropped: Arc::clone(&is_dropped_2),
+            dropped: Arc::clone(&dropped_2),
+        })))
+        .with_max_bytes(payload.len() as u64);
+        let opts_2 = ObjectOptions {
+            get_object_sink: Some(sink_2.clone()),
+            ..Default::default()
+        };
+        let reader_2 = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts_2)
+            .await
+            .expect("open second single-segment sink reader");
+        drop(opts_2);
+        drop(sink_2);
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_entered_waiter)
+            .await
+            .expect("producer must enter poll_shutdown");
+
+        drop(reader_2);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped_waiter_2)
+            .await
+            .expect("dropping reader must cancel pending poll_shutdown promptly");
+        assert!(is_dropped_2.load(Ordering::SeqCst));
     }
 }
 
