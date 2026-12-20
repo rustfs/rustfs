@@ -19209,6 +19209,7 @@ mod tests {
     mod multipart_transport_tests {
         use super::super::super::replication_filemeta_boundary::ObjectPartInfo;
         use super::*;
+        use crate::bucket::endpoint_upload_slots::EndpointUploadSlots;
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
         use std::convert::Infallible;
@@ -19289,10 +19290,11 @@ mod tests {
                 ranges: StdMutex::new(Vec::new()),
                 full_reads: std::sync::atomic::AtomicUsize::new(0),
             };
-            let slots = Arc::new(Semaphore::new(1));
-            let mut target = test_target_client("http://127.0.0.1:1".to_string());
+            let target_url = "http://127.0.0.1:1";
+            let slots = Arc::new(EndpointUploadSlots::new(target_url.to_string(), 1));
+            let mut target = test_target_client(target_url.to_string());
             Arc::get_mut(&mut target).expect("test target is uniquely owned").upload_slots = Some(Arc::clone(&slots));
-            let held = Arc::clone(&slots).acquire_owned().await.expect("test takes the only slot");
+            let held = slots.acquire().await.expect("test takes the only slot");
 
             let opts = ObjectOptions::default();
             let open = open_upload_source(&source, &target, "source", "object", &opts);
@@ -19312,7 +19314,7 @@ mod tests {
             reader.expect("source opens once a slot is free");
             assert!(slot.is_some(), "the upload holds its slot");
             assert_eq!(source.full_reads.load(Ordering::Relaxed), 1);
-            assert_eq!(slots.available_permits(), 0, "the slot stays taken while the upload runs");
+            assert_eq!(slots.available(), 0, "the slot stays taken while the upload runs");
         }
 
         #[derive(Debug)]
