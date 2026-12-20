@@ -53,14 +53,18 @@
 
 use super::account::validate_account_access;
 use super::container::ContainerMapper;
-use super::object::{ObjectKeyMapper, SwiftObjectOptions as ObjectOptions, head_object};
+use super::object::{ObjectKeyMapper, head_object};
 use super::resolve_swift_object_store_handle;
-use super::storage_api::versioning::{ListOperations as _, ObjectOperations as _};
+use super::storage_api::container::{BucketOperations as _, BucketOptions};
+use super::storage_api::error::is_swift_bucket_not_found;
+use super::storage_api::versioning::ListOperations as _;
 use super::{SwiftError, SwiftResult};
 use rustfs_credentials::Credentials;
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 const LOG_COMPONENT_PROTOCOLS: &str = "protocols";
 const LOG_SUBSYSTEM_SWIFT_VERSIONING: &str = "swift_versioning";
@@ -128,6 +132,25 @@ fn next_version_unix_nanos() -> u64 {
             Err(actual) => observed = actual,
         }
     }
+}
+
+/// Whether an archived Swift object name is a version of `container/object`.
+///
+/// Version names are `{timestamp}/{container}/{object}`; matching the whole
+/// path after the timestamp avoids treating another object's version as this
+/// object's when one name is a suffix of the other.
+fn version_name_matches(swift_name: &str, container: &str, object: &str) -> bool {
+    let Some((timestamp, path)) = swift_name.split_once('/') else {
+        return false;
+    };
+    let Some((seconds, fraction)) = timestamp.split_once('.') else {
+        return false;
+    };
+    !seconds.is_empty()
+        && !fraction.is_empty()
+        && seconds.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction.bytes().all(|byte| byte.is_ascii_digit())
+        && path.strip_prefix(container).and_then(|rest| rest.strip_prefix('/')) == Some(object)
 }
 
 /// Archive the current version of an object before overwriting
@@ -205,62 +228,33 @@ pub async fn archive_current_version(
         "swift versioning archive state changed"
     );
 
-    // Validate account and get project_id
-    let project_id = validate_account_access(account, credentials)?;
-
-    // Map containers to S3 buckets
-    let mapper = ContainerMapper::default();
-    let source_bucket = mapper.swift_to_s3_bucket(container, &project_id);
-    let archive_bucket = mapper.swift_to_s3_bucket(archive_container, &project_id);
-
-    // Map object names to S3 keys
-    let source_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-    let version_key = ObjectKeyMapper::swift_to_s3_key(&version_name)?;
-
-    // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
-    // Copy object to archive using S3's copy_object operation
-    // This is more efficient than GET + PUT for large objects
-    let opts = ObjectOptions::default();
-
-    // Get source object info for copy operation
-    let mut src_info = store.get_object_info(&source_bucket, &source_key, &opts).await.map_err(|e| {
+    // Copy through Swift's object copy path so the source snapshot is read with
+    // its metadata/encryption state and written through the normal object writer.
+    // The storage-level copy_object path requires a caller-supplied PutObjReader.
+    super::object::copy_object(
+        account,
+        container,
+        object,
+        account,
+        archive_container,
+        &version_name,
+        credentials,
+        &http::HeaderMap::new(),
+    )
+    .await
+    .map_err(|e| {
         error!(
             event = EVENT_SWIFT_VERSIONING_ARCHIVE_STATE,
             component = LOG_COMPONENT_PROTOCOLS,
             subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
-            result = "source_info_failed",
-            source_bucket = %source_bucket,
-            source_key = %source_key,
-            archive_bucket = %archive_bucket,
-            version_key = %version_key,
+            result = "copy_failed",
+            archive_container = %archive_container,
+            version_name = %version_name,
             error = %e,
             "swift versioning archive state changed"
         );
-        SwiftError::InternalServerError(format!("Failed to get object info for archiving: {}", e))
+        e
     })?;
-
-    store
-        .copy_object(&source_bucket, &source_key, &archive_bucket, &version_key, &mut src_info, &opts, &opts)
-        .await
-        .map_err(|e| {
-            error!(
-                event = EVENT_SWIFT_VERSIONING_ARCHIVE_STATE,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
-                result = "copy_failed",
-                source_bucket = %source_bucket,
-                source_key = %source_key,
-                archive_bucket = %archive_bucket,
-                version_key = %version_key,
-                error = %e,
-                "swift versioning archive state changed"
-            );
-            SwiftError::InternalServerError(format!("Failed to archive version: {}", e))
-        })?;
 
     debug!(
         event = EVENT_SWIFT_VERSIONING_ARCHIVE_STATE,
@@ -348,88 +342,49 @@ pub async fn restore_previous_version(
         "swift versioning restore state changed"
     );
 
-    // Validate account and get project_id
-    let project_id = validate_account_access(account, credentials)?;
-
-    // Map containers to S3 buckets
-    let mapper = ContainerMapper::default();
-    let target_bucket = mapper.swift_to_s3_bucket(container, &project_id);
-    let archive_bucket = mapper.swift_to_s3_bucket(archive_container, &project_id);
-
-    // Map object names to S3 keys
-    let target_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-    let version_key = ObjectKeyMapper::swift_to_s3_key(newest_version)?;
-
-    // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
-    let opts = ObjectOptions::default();
-
-    // Get version object info for copy operation
-    let mut version_info = store
-        .get_object_info(&archive_bucket, &version_key, &opts)
-        .await
-        .map_err(|e| {
-            error!(
-                event = EVENT_SWIFT_VERSIONING_RESTORE_STATE,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
-                result = "version_info_failed",
-                archive_bucket = %archive_bucket,
-                version_key = %version_key,
-                target_bucket = %target_bucket,
-                target_key = %target_key,
-                error = %e,
-                "swift versioning restore state changed"
-            );
-            SwiftError::InternalServerError(format!("Failed to get version info for restore: {}", e))
-        })?;
-
-    // Copy version back to original location
-    store
-        .copy_object(
-            &archive_bucket,
-            &version_key,
-            &target_bucket,
-            &target_key,
-            &mut version_info,
-            &opts,
-            &opts,
-        )
-        .await
-        .map_err(|e| {
-            error!(
-                event = EVENT_SWIFT_VERSIONING_RESTORE_STATE,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
-                result = "copy_failed",
-                archive_bucket = %archive_bucket,
-                version_key = %version_key,
-                target_bucket = %target_bucket,
-                target_key = %target_key,
-                error = %e,
-                "swift versioning restore state changed"
-            );
-            SwiftError::InternalServerError(format!("Failed to restore version: {}", e))
-        })?;
-
-    // Delete the version from archive after successful restore
-    store.delete_object(&archive_bucket, &version_key, opts).await.map_err(|e| {
+    // Restore through Swift's object copy path so the archived snapshot is read
+    // with its metadata/encryption state and written through the normal object writer.
+    super::object::copy_object(
+        account,
+        archive_container,
+        newest_version,
+        account,
+        container,
+        object,
+        credentials,
+        &http::HeaderMap::new(),
+    )
+    .await
+    .map_err(|e| {
         error!(
             event = EVENT_SWIFT_VERSIONING_RESTORE_STATE,
             component = LOG_COMPONENT_PROTOCOLS,
             subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
-            result = "archive_cleanup_failed",
-            archive_bucket = %archive_bucket,
-            version_key = %version_key,
+            result = "copy_failed",
+            archive_container = %archive_container,
+            version_name = %newest_version,
             error = %e,
             "swift versioning restore state changed"
         );
-        // Don't fail the restore if deletion fails - object is restored
-        SwiftError::InternalServerError(format!("Version restored but cleanup failed: {}", e))
+        e
     })?;
+
+    // Delete the restored archive entry through the Swift object delete path so
+    // archive usage overlay and expiration tracking are updated consistently.
+    // The live object is already restored, so a cleanup failure is logged but
+    // must not make the caller treat the restore as failed.
+    if let Err(e) = super::object::delete_object(account, archive_container, newest_version, credentials).await {
+        warn!(
+            event = EVENT_SWIFT_VERSIONING_RESTORE_STATE,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
+            result = "archive_cleanup_failed",
+            archive_container = %archive_container,
+            version_name = %newest_version,
+            error = %e,
+            "swift versioning restore state changed"
+        );
+    }
 
     debug!(
         event = EVENT_SWIFT_VERSIONING_RESTORE_STATE,
@@ -501,51 +456,80 @@ pub async fn list_object_versions(
         return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
     };
 
-    // Build prefix for listing versions
-    // We want all objects matching: {timestamp}/{container}/{object}
-    // So prefix is: {container}/{object}
-    // But we need to include the timestamp part, so we list all and filter
-
-    // List all objects in archive container with a prefix
-    // Since versions are stored as {timestamp}/{container}/{object}, we can't use
-    // a simple prefix. We need to list all and filter.
-    let list_result = store
-        .list_objects_v2(
-            &archive_bucket,
-            "",    // No prefix - we'll filter manually
-            None,  // No continuation token
-            None,  // No delimiter
-            1000,  // Max keys
-            false, // Don't fetch owner
-            None,  // No start_after
-            false, // Don't include deleted
-        )
+    // Verify the archive container exists before listing. List backends may
+    // collapse an absent bucket into an empty page, which would make restore
+    // report "no versions" and let versioned DELETE remove the live object.
+    store
+        .get_bucket_info(&archive_bucket, &BucketOptions::default())
         .await
         .map_err(|e| {
             error!(
                 event = EVENT_SWIFT_VERSIONING_LIST_STATE,
                 component = LOG_COMPONENT_PROTOCOLS,
                 subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
-                result = "archive_list_failed",
+                result = "archive_check_failed",
                 archive_bucket = %archive_bucket,
                 error = %e,
                 "swift versioning list state changed"
             );
-            SwiftError::InternalServerError(format!("Failed to list versions: {}", e))
+            if is_swift_bucket_not_found(&e) {
+                SwiftError::NotFound("Archive container not found".to_string())
+            } else {
+                SwiftError::InternalServerError("Failed to list versions".to_string())
+            }
         })?;
 
-    // Filter for this specific object and extract version names
+    // Versions are stored as {timestamp}/{container}/{object}, so the archive
+    // cannot be listed with a prefix. Page through the archive and match the
+    // stored path exactly after the timestamp component.
     let mut versions: Vec<String> = Vec::new();
-    let suffix = format!("/{}/{}", container, object);
+    let mut continuation_token: Option<String> = None;
+    let mut seen_tokens = HashSet::new();
 
-    for obj_info in list_result.objects {
-        // Convert S3 key back to Swift object name
-        let swift_name = ObjectKeyMapper::s3_to_swift_name(&obj_info.name);
+    loop {
+        let list_result = Arc::clone(&store)
+            .list_objects_v2(&archive_bucket, "", continuation_token.clone(), None, 1000, false, None, false)
+            .await
+            .map_err(|e| {
+                error!(
+                    event = EVENT_SWIFT_VERSIONING_LIST_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
+                    result = "archive_list_failed",
+                    archive_bucket = %archive_bucket,
+                    error = %e,
+                    "swift versioning list state changed"
+                );
+                if is_swift_bucket_not_found(&e) {
+                    SwiftError::NotFound("Archive container not found".to_string())
+                } else {
+                    SwiftError::InternalServerError("Failed to list versions".to_string())
+                }
+            })?;
 
-        // Check if this is a version of our object
-        if swift_name.ends_with(&suffix) {
-            versions.push(swift_name);
+        for obj_info in list_result.objects {
+            // Convert S3 key back to Swift object name
+            let swift_name = ObjectKeyMapper::s3_to_swift_name(&obj_info.name);
+
+            if version_name_matches(&swift_name, container, object) {
+                versions.push(swift_name);
+            }
         }
+
+        if !list_result.is_truncated {
+            break;
+        }
+        let Some(next_token) = list_result.next_continuation_token.filter(|token| !token.is_empty()) else {
+            return Err(SwiftError::InternalServerError(
+                "Archive listing was truncated without a continuation token".to_string(),
+            ));
+        };
+        if !seen_tokens.insert(next_token.clone()) {
+            return Err(SwiftError::InternalServerError(
+                "Archive listing returned a repeated continuation token".to_string(),
+            ));
+        }
+        continuation_token = Some(next_token);
     }
 
     // Sort by timestamp (newest first)
@@ -659,6 +643,24 @@ mod tests {
 
         // Should preserve the path structure
         assert!(version.ends_with("/my-container/path/to/object.txt"));
+    }
+
+    #[test]
+    fn test_version_name_matching_requires_exact_path_and_timestamp() {
+        let version = generate_version_name("photos", "cat.jpg");
+        assert!(version_name_matches(&version, "photos", "cat.jpg"));
+        assert!(!version_name_matches(&version, "photos", "dog.jpg"));
+        assert!(!version_name_matches(&version, "videos", "cat.jpg"));
+
+        let other_object = format!("{}/other/x/photos/cat.jpg", "9999999999.000000000");
+        assert!(
+            !version_name_matches(&other_object, "photos", "cat.jpg"),
+            "a version of another object ending in /photos/cat.jpg must not match"
+        );
+        let nested_container = format!("{}/photos/2024/cat.jpg", "9999999999.000000000");
+        assert!(version_name_matches(&nested_container, "photos/2024", "cat.jpg"));
+        let non_version = "not-a-timestamp/photos/cat.jpg";
+        assert!(!version_name_matches(non_version, "photos", "cat.jpg"));
     }
 
     #[test]

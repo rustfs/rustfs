@@ -747,18 +747,21 @@ async fn handle_authenticated_request(
 
                     // Check if versioning is enabled for this container
                     if let Some(archive_container) = container::get_versions_location(&account, &container, &credentials).await? {
-                        // Check if object already exists (need to archive it)
-                        if object::head_object(&account, &container, &object, &credentials).await.is_ok() {
-                            // Archive current version before overwriting
-                            super::versioning::archive_current_version(
-                                &account,
-                                &container,
-                                &object,
-                                &archive_container,
-                                &credentials,
-                            )
-                            .await?;
-                        }
+                        // Archiving writes to the archive container, which carries
+                        // its own ACLs independent of the live container ACL checked above.
+                        check_container_acl(&account, &archive_container, &credentials, true, &headers).await?;
+                        // Archive the current version before overwriting. The archive
+                        // helper is a no-op when no live object exists and propagates
+                        // transient lookup/archive failures instead of silently
+                        // overwriting without preserving the previous version.
+                        super::versioning::archive_current_version(
+                            &account,
+                            &container,
+                            &object,
+                            &archive_container,
+                            &credentials,
+                        )
+                        .await?;
                     }
 
                     // Regular object upload - stream directly without buffering entire body in memory
@@ -1002,27 +1005,23 @@ async fn handle_authenticated_request(
                     // Check if versioning is enabled
                     if let Some(archive_container) = container::get_versions_location(&account, &container, &credentials).await? {
                         // Versioning enabled - follow Swift versioning DELETE flow:
-                        // 1. Archive current version (if it exists)
-                        // 2. Restore previous version from archive
-                        // 3. If no previous version exists, delete the object
+                        // 1. Restore the newest archived (previous) version over the current one
+                        // 2. If no previous version exists, delete the current object
+                        //
+                        // Restore lists and reads from the archive container, and
+                        // successful restores delete the archive entry, so require
+                        // both archive read and write ACLs in addition to the live
+                        // container write ACL checked above.
+                        check_container_acl(&account, &archive_container, &credentials, false, &headers).await?;
+                        check_container_acl(&account, &archive_container, &credentials, true, &headers).await?;
 
-                        // Step 1: Archive current version before doing anything else
-                        // This preserves the current object in version history
-                        let object_exists = object::head_object(&account, &container, &object, &credentials).await.is_ok();
-
-                        if object_exists {
-                            // Archive current version to preserve it
-                            super::versioning::archive_current_version(
-                                &account,
-                                &container,
-                                &object,
-                                &archive_container,
-                                &credentials,
-                            )
-                            .await?;
-                        }
-
-                        // Step 2: Try to restore previous version from archive
+                        // The current version is removed by the DELETE itself, so archiving it
+                        // first would make it the newest archived version and restore it right
+                        // back instead of the real previous version.
+                        //
+                        // Step 1: Try to restore previous version from archive.
+                        // Propagate restore failures: falling through to delete_object
+                        // would destroy the live object (or a freshly restored copy).
                         let restored = super::versioning::restore_previous_version(
                             &account,
                             &container,
@@ -1030,23 +1029,13 @@ async fn handle_authenticated_request(
                             &archive_container,
                             &credentials,
                         )
-                        .await
-                        .unwrap_or_else(|e| {
-                            // Log restore error but don't fail the DELETE
-                            tracing::warn!(
-                                event = EVENT_SWIFT_TEMPURL_STATE,
-                                component = LOG_COMPONENT_PROTOCOLS,
-                                subsystem = LOG_SUBSYSTEM_SWIFT_HANDLER,
-                                result = "restore_after_delete_failed",
-                                error = %e,
-                                "swift tempurl state changed"
-                            );
-                            false
-                        });
+                        .await?;
 
-                        // Step 3: If no version was restored, delete the object
-                        // (This handles the case where object exists but has no archived versions)
-                        if !restored && object_exists {
+                        // Step 2: If no version was restored, delete the object.
+                        // delete_object is idempotent for an absent object, so no
+                        // preflight head_object (which would swallow transient errors)
+                        // is needed.
+                        if !restored {
                             object::delete_object(&account, &container, &object, &credentials).await?;
                         }
                     } else {
@@ -1553,6 +1542,7 @@ fn swift_error_to_response(error: SwiftError) -> Response<Body> {
         SwiftError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.as_str()),
         SwiftError::Conflict(msg) => (StatusCode::CONFLICT, msg.as_str()),
         SwiftError::LengthRequired(msg) => (StatusCode::LENGTH_REQUIRED, msg.as_str()),
+        SwiftError::PreconditionFailed(msg) => (StatusCode::PRECONDITION_FAILED, msg.as_str()),
         SwiftError::RequestEntityTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.as_str()),
         SwiftError::UnprocessableEntity(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.as_str()),
         SwiftError::TooManyRequests { .. } => (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded"),

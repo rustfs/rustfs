@@ -33,6 +33,8 @@ pub enum SwiftError {
     Conflict(String),
     /// 411 Length Required
     LengthRequired(String),
+    /// 412 Precondition Failed
+    PreconditionFailed(String),
     /// 413 Request Entity Too Large (Payload Too Large)
     RequestEntityTooLarge(String),
     /// 422 Unprocessable Entity
@@ -56,6 +58,7 @@ impl fmt::Display for SwiftError {
             SwiftError::NotFound(msg) => write!(f, "Not Found: {}", msg),
             SwiftError::Conflict(msg) => write!(f, "Conflict: {}", msg),
             SwiftError::LengthRequired(msg) => write!(f, "Length Required: {}", msg),
+            SwiftError::PreconditionFailed(msg) => write!(f, "Precondition Failed: {}", msg),
             SwiftError::RequestEntityTooLarge(msg) => write!(f, "Request Entity Too Large: {}", msg),
             SwiftError::UnprocessableEntity(msg) => write!(f, "Unprocessable Entity: {}", msg),
             SwiftError::TooManyRequests { retry_after, .. } => {
@@ -79,6 +82,7 @@ impl SwiftError {
             SwiftError::NotFound(_) => StatusCode::NOT_FOUND,
             SwiftError::Conflict(_) => StatusCode::CONFLICT,
             SwiftError::LengthRequired(_) => StatusCode::LENGTH_REQUIRED,
+            SwiftError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             SwiftError::RequestEntityTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             SwiftError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             SwiftError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,

@@ -222,6 +222,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             "quota-dlo",
             "quota-copy-src",
             "quota-copy-dst",
+            "quota-copy-overwrite",
             "acl-readonly",
             "acl-writable",
             "acl-user-scoped",
@@ -737,6 +738,132 @@ async fn scenario_copy_object_destination_quota(account: &str, creds: &Credentia
     let mut read_back = Vec::new();
     reader.stream.read_to_end(&mut read_back).await.expect("read after self-copy");
     assert_eq!(read_back, vec![0x22u8; 200]);
+
+    // Overwriting an existing destination under an active quota uses the byte
+    // delta and the observed-ETag precondition. A 400B source copied over the
+    // 200B destination adds only 200B; a full 400B reservation would exceed
+    // the 500B quota (200 + 400 > 500).
+    put_object(
+        account,
+        "quota-copy-src",
+        "medium.bin",
+        creds,
+        Cursor::new(vec![0x33u8; 400]),
+        &headers_with_len(400),
+    )
+    .await
+    .expect("put medium source");
+    copy_object(
+        account,
+        "quota-copy-src",
+        "medium.bin",
+        account,
+        "quota-copy-dst",
+        "copied-small.bin",
+        creds,
+        &HeaderMap::new(),
+    )
+    .await
+    .expect("overwrite COPY within quota delta must succeed");
+    let mut reader = get_object(account, "quota-copy-dst", "copied-small.bin", creds, None)
+        .await
+        .expect("GET after overwrite COPY");
+    let mut read_back = Vec::new();
+    reader
+        .stream
+        .read_to_end(&mut read_back)
+        .await
+        .expect("read after overwrite COPY");
+    assert_eq!(read_back, vec![0x33u8; 400], "overwrite COPY content must replace destination");
+
+    // Same-size overwrite reserves zero bytes and must still satisfy the
+    // destination ETag precondition.
+    put_object(
+        account,
+        "quota-copy-src",
+        "same-size.bin",
+        creds,
+        Cursor::new(vec![0x44u8; 400]),
+        &headers_with_len(400),
+    )
+    .await
+    .expect("put same-size source");
+    copy_object(
+        account,
+        "quota-copy-src",
+        "same-size.bin",
+        account,
+        "quota-copy-dst",
+        "copied-small.bin",
+        creds,
+        &HeaderMap::new(),
+    )
+    .await
+    .expect("same-size overwrite COPY must succeed");
+    let mut reader = get_object(account, "quota-copy-dst", "copied-small.bin", creds, None)
+        .await
+        .expect("GET after same-size overwrite COPY");
+    let mut read_back = Vec::new();
+    reader
+        .stream
+        .read_to_end(&mut read_back)
+        .await
+        .expect("read after same-size overwrite COPY");
+    assert_eq!(read_back, vec![0x44u8; 400]);
+
+    // Object-count quota: overwriting an existing object reserves no additional
+    // object, while copying to a new key still fails at quota-count=1.
+    update_container_metadata(account, "quota-copy-overwrite", creds, MetadataUpdate::default().set("quota-count", "1"))
+        .await
+        .expect("set quota-copy-overwrite metadata");
+    copy_object(
+        account,
+        "quota-copy-src",
+        "small.bin",
+        account,
+        "quota-copy-overwrite",
+        "dst.bin",
+        creds,
+        &HeaderMap::new(),
+    )
+    .await
+    .expect("first COPY fits count=1 quota");
+    copy_object(
+        account,
+        "quota-copy-src",
+        "same-size.bin",
+        account,
+        "quota-copy-overwrite",
+        "dst.bin",
+        creds,
+        &HeaderMap::new(),
+    )
+    .await
+    .expect("overwriting COPY must reserve no object count");
+    assert_eq!(
+        head_object(account, "quota-copy-overwrite", "dst.bin", creds)
+            .await
+            .expect("HEAD overwritten quota object")
+            .size,
+        400
+    );
+    let err = copy_object(
+        account,
+        "quota-copy-src",
+        "small.bin",
+        account,
+        "quota-copy-overwrite",
+        "other.bin",
+        creds,
+        &HeaderMap::new(),
+    )
+    .await
+    .expect_err("new COPY object must exceed count=1 quota");
+    assert!(matches!(err, SwiftError::RequestEntityTooLarge(_)));
+    assert!(matches!(
+        head_object(account, "quota-copy-overwrite", "other.bin", creds).await,
+        Err(SwiftError::NotFound(_))
+    ));
 
     // Credential-less DLO registration and put_object_with_metadata must fail closed
     // with 401 Unauthorized rather than bypassing container quotas.

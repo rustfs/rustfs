@@ -54,7 +54,10 @@ use super::container::ContainerMapper;
 use super::expiration_worker::{track_object_expiration, untrack_object_expiration};
 use super::quota::QuotaReservationGuard;
 use super::sse;
-use super::storage_api::object::{BucketOperations, BucketOptions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _};
+use super::storage_api::error::{SwiftStorageError, is_swift_bucket_not_found, is_swift_object_not_found};
+use super::storage_api::object::{
+    BucketOperations, BucketOptions, HTTPPreconditions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _,
+};
 use super::{
     SwiftError, SwiftResult, SwiftWriteCommitGuard, SwiftWriteCompletion, SwiftWritePlan, acquire_swift_self_copy_lock,
     prepare_swift_get_object_reader, record_swift_bucket_object_delete_memory, record_swift_bucket_object_write_memory,
@@ -411,6 +414,53 @@ fn sanitize_storage_error<E: std::fmt::Display>(operation: &str, error: E) -> Sw
     SwiftError::InternalServerError(format!("{} operation failed", operation))
 }
 
+/// Return an ETag that can safely fence a conditional overwrite.
+///
+/// Empty values disable `HTTPPreconditions::if_match_value()`, and `*` matches
+/// any current destination, so neither can fence the overwrite discount.
+fn valid_overwrite_etag(etag: Option<&str>) -> Option<String> {
+    let trimmed = etag?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unquoted = trimmed.trim_matches('"').trim();
+    if unquoted.is_empty() || unquoted == "*" {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn map_put_object_error(
+    error: SwiftStorageError,
+    size_exceeded: bool,
+    stream_limit: u64,
+    overwrite_fence_active: bool,
+) -> SwiftError {
+    if size_exceeded {
+        return SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit));
+    }
+    if matches!(&error, SwiftStorageError::PreconditionFailed)
+        || (overwrite_fence_active
+            && matches!(&error, SwiftStorageError::ObjectNotFound(..) | SwiftStorageError::VersionNotFound(..)))
+    {
+        return SwiftError::PreconditionFailed("Destination object changed during overwrite".to_string());
+    }
+    sanitize_storage_error("Object upload", error)
+}
+
+/// Classify a destination lookup for server-side copy. Only genuine object
+/// absence removes the overwrite discount; transient storage failures must
+/// propagate instead of being treated as a missing destination (which would
+/// turn them into bogus quota rejections).
+fn map_copy_destination_lookup(lookup: Result<SwiftObjectInfo, SwiftStorageError>) -> SwiftResult<Option<(u64, Option<String>)>> {
+    match lookup {
+        Ok(info) if !info.delete_marker => Ok(Some((logical_object_size_u64(&info), valid_overwrite_etag(info.etag.as_deref())))),
+        Ok(_) => Ok(None),
+        Err(err) if is_swift_object_not_found(&err) => Ok(None),
+        Err(err) => Err(sanitize_storage_error("Destination object lookup", err)),
+    }
+}
+
 /// Upload an object to Swift storage (PUT)
 ///
 /// Maps Swift container/object to S3 bucket/key and stores the object.
@@ -632,6 +682,8 @@ where
         .map_err(|e| {
             if size_exceeded.load(Ordering::Acquire) {
                 SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit))
+            } else if matches!(&e, SwiftStorageError::PreconditionFailed) {
+                SwiftError::PreconditionFailed("Destination object changed during overwrite".to_string())
             } else {
                 sanitize_storage_error("Object upload", e)
             }
@@ -694,6 +746,7 @@ where
         known_size,
         existing_reservation,
         None,
+        None,
     )
     .await
 }
@@ -710,6 +763,7 @@ async fn put_object_with_metadata_and_options<R>(
     metadata: &HashMap<String, String>,
     known_size: Option<u64>,
     existing_reservation: Option<QuotaReservationGuard>,
+    overwrite_etag: Option<String>,
     self_copy_guard: Option<&SwiftWriteCommitGuard>,
 ) -> SwiftResult<String>
 where
@@ -760,7 +814,7 @@ where
     // already verified it and holds a self-copy lock that could share a lock key with `bucket`).
     if self_copy_guard.is_none() {
         store.get_bucket_info(&bucket, &BucketOptions::default()).await.map_err(|e| {
-            if e.to_string().contains("does not exist") {
+            if is_swift_bucket_not_found(&e) {
                 SwiftError::NotFound(format!("Container '{}' not found", container))
             } else {
                 sanitize_storage_error("Container verification", e)
@@ -799,6 +853,13 @@ where
         no_lock: self_copy_guard.is_some(),
         ..Default::default()
     };
+    let overwrite_fence_active = overwrite_etag.is_some();
+    if let Some(expected_etag) = overwrite_etag {
+        opts.http_preconditions = Some(HTTPPreconditions {
+            if_match: Some(expected_etag),
+            ..Default::default()
+        });
+    }
     if let Some(guard) = self_copy_guard {
         opts.add_write_commit_guard(guard);
         opts.write_completion = SwiftWriteCompletion::TailDrained;
@@ -823,13 +884,7 @@ where
     let obj_info = store
         .put_object(&bucket, &s3_key, &mut put_reader, &opts)
         .await
-        .map_err(|e| {
-            if size_exceeded.load(Ordering::Acquire) {
-                SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit))
-            } else {
-                sanitize_storage_error("Object upload", e)
-            }
-        })?;
+        .map_err(|e| map_put_object_error(e, size_exceeded.load(Ordering::Acquire), stream_limit, overwrite_fence_active))?;
 
     let committed_size = logical_object_size_u64(&obj_info);
     quota_guard
@@ -1209,8 +1264,7 @@ pub async fn copy_object(
     // same-object copies whose key matches the bucket name cannot collide on lock keys.
     let bucket_opts = BucketOptions::default();
     let _dst_bucket_info = store.get_bucket_info(&dst_bucket, &bucket_opts).await.map_err(|e| {
-        let err_str = e.to_string();
-        if err_str.contains("does not exist") || err_str.contains("not found") {
+        if is_swift_bucket_not_found(&e) {
             SwiftError::NotFound(format!("Destination container '{}' not found", dst_container))
         } else {
             sanitize_storage_error("Destination container verification", e)
@@ -1240,8 +1294,7 @@ pub async fn copy_object(
     let prepared = prepare_swift_get_object_reader(&store, &src_bucket, &src_s3_key, None, HeaderMap::new(), &src_opts)
         .await
         .map_err(|e| {
-            let err_str = e.to_string();
-            if err_str.contains("does not exist") || err_str.contains("not found") {
+            if is_swift_bucket_not_found(&e) || is_swift_object_not_found(&e) {
                 SwiftError::NotFound(format!("Source object '{}' not found in container '{}'", src_object, src_container))
             } else {
                 sanitize_storage_error("Source object read", e)
@@ -1284,11 +1337,36 @@ pub async fn copy_object(
     sse::strip_source_encryption_metadata(&mut new_metadata);
     validate_metadata(&new_metadata)?;
 
-    // 13. Atomically reserve destination container quota (self-copy overwrites in place
-    // with zero net size/count delta while still failing if already over quota).
-    let (reserve_bytes, reserve_objects) = if is_self_copy { (0, 0) } else { (src_plaintext_size, 1) };
+    // 13. Atomically reserve destination container quota. Overwriting an
+    // existing destination does not add an object and only needs the positive
+    // byte delta, so quota admission matches the post-write usage overlay.
+    let (existing_destination_size, existing_destination_etag) = if is_self_copy {
+        (Some(src_plaintext_size), valid_overwrite_etag(locked_info.etag.as_deref()))
+    } else {
+        let lookup_opts = SwiftObjectOptions::default();
+        match map_copy_destination_lookup(store.get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts).await)? {
+            Some((size, etag)) => (Some(size), etag),
+            None => (None, None),
+        }
+    };
+    let (reserve_bytes, reserve_objects) = match existing_destination_size {
+        Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
+        None => (src_plaintext_size, 1),
+    };
     let quota_guard =
         super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials).await?;
+    // Fence the overwrite discount under an active quota with the destination
+    // ETag observed above. Without it a concurrent DELETE + PUT between lookup
+    // and commit could let the copy bypass both quota-count and quota-bytes.
+    let overwrite_etag = if quota_guard.is_active() && existing_destination_size.is_some() {
+        Some(existing_destination_etag.ok_or_else(|| {
+            SwiftError::InternalServerError(
+                "Destination object is missing a valid ETag required to fence quota overwrite".to_string(),
+            )
+        })?)
+    } else {
+        None
+    };
 
     // 14. Open the authorized source stream and write through the unified write path
     // so plaintext, SSE decrypt, destination default SSE re-encryption, size bounds,
@@ -1308,6 +1386,7 @@ pub async fn copy_object(
         &new_metadata,
         Some(src_plaintext_size),
         Some(quota_guard),
+        overwrite_etag,
         self_copy_guard.as_ref(),
     ))
     .await
@@ -1588,6 +1667,198 @@ pub fn format_content_range(start: i64, end: i64, total: i64) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn copy_destination_lookup_propagates_non_not_found_errors() {
+        let missing = map_copy_destination_lookup(Err(SwiftStorageError::FileNotFound))
+            .expect("not-found lookup is classified as no existing destination");
+        assert!(missing.is_none());
+
+        let failed = map_copy_destination_lookup(Err(SwiftStorageError::other(std::io::Error::other(
+            "injected transient lookup failure",
+        ))));
+        assert!(
+            matches!(failed, Err(SwiftError::InternalServerError(_))),
+            "transient destination lookup errors must propagate instead of becoming quota rejections"
+        );
+    }
+
+    #[test]
+    fn copy_destination_lookup_rejects_unusable_overwrite_etags() {
+        for etag in ["", "   ", "*", "\"*\"", " \"*\" ", "\"\""] {
+            let info = SwiftObjectInfo {
+                etag: Some(etag.to_string()),
+                ..Default::default()
+            };
+            let (_, mapped) = map_copy_destination_lookup(Ok(info))
+                .expect("existing destination lookup should succeed")
+                .expect("non-delete-marker destination should be returned");
+            assert!(mapped.is_none(), "ETag {etag:?} must not be accepted as an overwrite fence");
+        }
+
+        let valid = SwiftObjectInfo {
+            etag: Some("\"abc123\"".to_string()),
+            ..Default::default()
+        };
+        let (_, mapped) = map_copy_destination_lookup(Ok(valid))
+            .expect("existing destination lookup should succeed")
+            .expect("non-delete-marker destination should be returned");
+        assert_eq!(mapped.as_deref(), Some("\"abc123\""));
+    }
+
+    #[test]
+    fn put_object_overwrite_fence_maps_missing_destination_to_precondition_failed() {
+        for error in [
+            SwiftStorageError::PreconditionFailed,
+            SwiftStorageError::ObjectNotFound("bucket".to_string(), "object".to_string()),
+            SwiftStorageError::VersionNotFound("bucket".to_string(), "object".to_string(), "version".to_string()),
+        ] {
+            assert!(
+                matches!(map_put_object_error(error, false, 1024, true), SwiftError::PreconditionFailed(_)),
+                "overwrite fence mismatch or disappearance must map to PreconditionFailed"
+            );
+        }
+
+        let sanitized = map_put_object_error(
+            SwiftStorageError::ObjectNotFound("secret-bucket".to_string(), "object".to_string()),
+            false,
+            1024,
+            false,
+        );
+        assert!(matches!(sanitized, SwiftError::InternalServerError(_)));
+        assert!(!sanitized.to_string().contains("secret-bucket"));
+
+        let transient = map_put_object_error(
+            SwiftStorageError::other(std::io::Error::other("injected transient failure")),
+            false,
+            1024,
+            true,
+        );
+        assert!(matches!(transient, SwiftError::InternalServerError(_)));
+
+        let oversized = map_put_object_error(SwiftStorageError::PreconditionFailed, true, 10, true);
+        assert!(matches!(oversized, SwiftError::RequestEntityTooLarge(_)));
+    }
+
+    #[test]
+    fn overwrite_fence_rejects_stale_etag_and_deleted_destination() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(16 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("build overwrite fence runtime");
+        let handle = runtime.spawn(Box::pin(async {
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .prefix("swift_overwrite_fence")
+                .disk_count(1)
+                .build()
+                .await;
+            let project_id = "swiftfenceproj";
+            let account = format!("AUTH_{project_id}");
+            let mapper = ContainerMapper::default();
+            let bucket = mapper.swift_to_s3_bucket("fence-container", project_id);
+            env.make_bucket(&bucket, false).await;
+
+            let mut claims = HashMap::new();
+            claims.insert("keystone_project_id".to_string(), serde_json::json!(project_id));
+            claims.insert("keystone_roles".to_string(), serde_json::json!(["member"]));
+            let creds = Credentials {
+                access_key: format!("keystone:{project_id}"),
+                claims: Some(claims),
+                ..Default::default()
+            };
+            let metadata = HashMap::new();
+
+            let first_etag = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"first".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("seed destination object");
+            assert!(!first_etag.is_empty(), "seed destination must have an ETag");
+
+            let stale = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"second".to_vec()),
+                &metadata,
+                Some(6),
+                None,
+                Some("00000000000000000000000000000000".to_string()),
+                None,
+            )
+            .await
+            .expect_err("stale overwrite fence must fail");
+            assert!(
+                matches!(stale, SwiftError::PreconditionFailed(_)),
+                "stale ETag mismatch must map to PreconditionFailed, got {stale:?}"
+            );
+
+            delete_object(&account, "fence-container", "dst.bin", &creds)
+                .await
+                .expect("delete destination object");
+            let deleted = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"third".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                Some(first_etag),
+                None,
+            )
+            .await
+            .expect_err("destination deleted after lookup must fail the overwrite fence");
+            assert!(
+                matches!(deleted, SwiftError::PreconditionFailed(_)),
+                "deleted destination must map to PreconditionFailed, got {deleted:?}"
+            );
+
+            let seed_etag = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"third".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("reseed destination object");
+            let fenced_etag = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"four!".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                Some(seed_etag),
+                None,
+            )
+            .await
+            .expect("matching ETag fence must allow overwrite");
+            assert!(!fenced_etag.is_empty(), "fenced overwrite must return an ETag");
+        }));
+        runtime.block_on(handle).expect("overwrite fence task panicked");
+    }
 
     #[test]
     fn test_validate_object_name_valid() {
