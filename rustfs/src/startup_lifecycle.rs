@@ -246,14 +246,14 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             iam_bootstrap = ?iam_bootstrap,
             "RustFS server ready"
         );
-        if let Err(error) = publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await
+        let ready_result = publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await;
+        #[cfg(feature = "swift")]
+        if ready_result.is_err()
+            && let Some(handle) = swift_expiration_worker.take()
         {
-            #[cfg(feature = "swift")]
-            if let Some(handle) = swift_expiration_worker.take() {
-                rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
-            }
-            return Err(error);
+            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
         }
+        ready_result?;
         startup_runtime_sources::publish_init_time_now().await;
         let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
 
