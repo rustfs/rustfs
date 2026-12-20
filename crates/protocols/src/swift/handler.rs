@@ -52,6 +52,27 @@ fn trusted_client_ip<B>(req: &Request<B>) -> Option<IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
+fn container_acl_patch(
+    headers: &http::HeaderMap,
+    set_header: &str,
+    remove_header: &str,
+) -> Result<container::ContainerAclPatch, SwiftError> {
+    if headers.contains_key(remove_header) {
+        return Ok(container::ContainerAclPatch::Clear);
+    }
+    let Some(value) = headers.get(set_header) else {
+        return Ok(container::ContainerAclPatch::Keep);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| SwiftError::BadRequest(format!("Invalid {set_header} header")))?;
+    if value.trim().is_empty() {
+        Ok(container::ContainerAclPatch::Clear)
+    } else {
+        Ok(container::ContainerAclPatch::Set(value.to_string()))
+    }
+}
+
 fn has_query_param(query: Option<&str>, name: &str) -> bool {
     let Some(query) = query else {
         return false;
@@ -67,6 +88,45 @@ fn query_param_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> 
         let (key, value) = segment.split_once('=')?;
         (key == name).then_some(value)
     })
+}
+
+/// Parsed query parameters for a Swift container object listing.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ContainerListParams {
+    limit: Option<i32>,
+    marker: Option<String>,
+    end_marker: Option<String>,
+    prefix: Option<String>,
+    delimiter: Option<String>,
+}
+
+fn decode_query_value(value: &str) -> String {
+    urlencoding::decode(value)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| value.to_string())
+}
+
+fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
+    let mut params = ContainerListParams::default();
+    let Some(query) = query else {
+        return params;
+    };
+
+    for param in query.split('&') {
+        let Some((name, value)) = param.split_once('=') else {
+            continue;
+        };
+        match name {
+            "limit" => params.limit = decode_query_value(value).parse().ok(),
+            "marker" => params.marker = Some(decode_query_value(value)),
+            "end_marker" => params.end_marker = Some(decode_query_value(value)),
+            "prefix" => params.prefix = Some(decode_query_value(value)),
+            "delimiter" => params.delimiter = Some(decode_query_value(value)),
+            _ => {}
+        }
+    }
+
+    params
 }
 
 /// The request body as the Swift handlers read it: the body the server hands
@@ -468,39 +528,24 @@ async fn handle_authenticated_request(
                     // Check read ACL
                     check_container_acl(&account, &container, &credentials, false, &headers).await?;
 
-                    // Parse query parameters for listing
-                    let mut limit: Option<i32> = None;
-                    let mut marker: Option<String> = None;
-                    let mut end_marker: Option<String> = None;
-                    let mut prefix: Option<String> = None;
-                    let mut delimiter: Option<String> = None;
-
-                    if let Some(query) = uri_query {
-                        for param in query.split('&') {
-                            let parts: Vec<&str> = param.split('=').collect();
-                            if parts.len() == 2 {
-                                match parts[0] {
-                                    "limit" => limit = parts[1].parse().ok(),
-                                    "marker" => marker = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string()),
-                                    "end_marker" => {
-                                        end_marker = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string())
-                                    }
-                                    "prefix" => prefix = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string()),
-                                    "delimiter" => {
-                                        delimiter = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string())
-                                    }
-                                    _ => {} // Ignore unknown parameters
-                                }
-                            }
-                        }
-                    }
+                    // Parse query parameters for listing. Use split_once so
+                    // values may contain '=' (e.g. prefix=a=b or delimiter==).
+                    let params = parse_container_list_params(uri_query);
 
                     // List objects in container
-                    let mut objects =
-                        container::list_objects(&account, &container, &credentials, limit, marker, prefix, delimiter).await?;
+                    let mut objects = container::list_objects(
+                        &account,
+                        &container,
+                        &credentials,
+                        params.limit,
+                        params.marker,
+                        params.prefix,
+                        params.delimiter,
+                    )
+                    .await?;
 
                     // Apply end_marker filtering if provided
-                    if let Some(end) = end_marker {
+                    if let Some(end) = params.end_marker {
                         objects.retain(|obj| obj.name < end);
                     }
 
@@ -614,31 +659,17 @@ async fn handle_authenticated_request(
                         container::disable_versioning(&account, &container, &credentials).await?;
                     }
 
-                    // Check for ACL headers
-                    let read_acl = headers.get("x-container-read").and_then(|h| h.to_str().ok());
-                    let write_acl = headers.get("x-container-write").and_then(|h| h.to_str().ok());
-
-                    if read_acl.is_some() || write_acl.is_some() {
-                        // Set or update ACLs
-                        container::set_container_acl(&account, &container, read_acl, write_acl, &credentials).await?;
-                    } else if headers.contains_key("x-remove-container-read") || headers.contains_key("x-remove-container-write")
+                    // Check for ACL headers. Swift container POST is additive:
+                    // a request carrying only one ACL header must leave the
+                    // other side's stored grant intact, while an empty value or
+                    // explicit X-Remove-Container-* header clears the side it
+                    // names. Apply both sides atomically under the tagging lock.
+                    let read_patch = container_acl_patch(&headers, "x-container-read", "x-remove-container-read")?;
+                    let write_patch = container_acl_patch(&headers, "x-container-write", "x-remove-container-write")?;
+                    if !matches!(read_patch, container::ContainerAclPatch::Keep)
+                        || !matches!(write_patch, container::ContainerAclPatch::Keep)
                     {
-                        // Remove ACLs
-                        let remove_read = headers.contains_key("x-remove-container-read");
-                        let remove_write = headers.contains_key("x-remove-container-write");
-
-                        // Get current ACLs
-                        let current_acl = container::get_container_acl(&account, &container, &credentials).await.ok();
-
-                        // Extract header values with proper lifetimes
-                        let read_header_value = current_acl.as_ref().and_then(|acl| acl.read_to_header());
-                        let write_header_value = current_acl.as_ref().and_then(|acl| acl.write_to_header());
-
-                        let new_read = if remove_read { None } else { read_header_value.as_deref() };
-
-                        let new_write = if remove_write { None } else { write_header_value.as_deref() };
-
-                        container::set_container_acl(&account, &container, new_read, new_write, &credentials).await?;
+                        container::patch_container_acl(&account, &container, read_patch, write_patch, &credentials).await?;
                     }
 
                     // Update container metadata. Additive, per Swift: items the
@@ -812,12 +843,15 @@ async fn handle_authenticated_request(
                     let info = object::head_object(&account, &container, &object, &credentials).await?;
                     let object_size = info.get_actual_size().unwrap_or(info.size);
 
-                    // Parse and validate Range header, returning 416 for invalid ranges
-                    let parsed_range = if let Some(rh) = range_header {
-                        match object::parse_range_header(rh) {
-                            Ok(r) => Some(r),
-                            Err(_) => {
-                                // Invalid range - return 416 Range Not Satisfiable
+                    // Parse and validate Range header against the object size:
+                    // invalid/multi-range headers are ignored (200), unsatisfiable
+                    // byte ranges return 416, satisfied ranges return 206.
+                    let (parsed_range, resolved_range) = if let Some(rh) = range_header {
+                        match object::parse_range_request(rh, u64::try_from(object_size).unwrap_or(0)) {
+                            object::RangeRequest::Satisfied { spec, start, end } => (Some(spec), Some((start, end))),
+                            object::RangeRequest::Ignored => (None, None),
+                            object::RangeRequest::Unsatisfiable => {
+                                // Valid but unsatisfiable range - return 416 Range Not Satisfiable
                                 let trans_id = generate_trans_id();
                                 let mut response = Response::builder()
                                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -846,11 +880,11 @@ async fn handle_authenticated_request(
                             }
                         }
                     } else {
-                        None
+                        (None, None)
                     };
 
                     // Determine status code based on range presence
-                    let status = if parsed_range.is_some() {
+                    let status = if resolved_range.is_some() {
                         StatusCode::PARTIAL_CONTENT
                     } else {
                         StatusCode::OK
@@ -867,28 +901,12 @@ async fn handle_authenticated_request(
                         .header("x-openstack-request-id", trans_id);
 
                     // Set Content-Length and range-specific headers
-                    if status == StatusCode::PARTIAL_CONTENT {
-                        // For partial content, we need to calculate the actual byte range
-                        // and set proper Content-Range and Content-Length headers
-                        response = response.header("accept-ranges", "bytes");
-                        if let Some(rh) = range_header {
-                            // Parse Range header and calculate actual byte range
-                            if let Some((start, end)) = parse_range_header(rh, u64::try_from(object_size).unwrap_or(0)) {
-                                let length = end - start + 1;
-                                response = response
-                                    .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
-                                    .header("content-length", length.to_string());
-                            } else {
-                                // Invalid range - return full object with 200 OK
-                                response = response
-                                    .status(StatusCode::OK)
-                                    .header("content-length", object_size.to_string());
-                            }
-                        } else {
-                            // No valid range - should not happen since we set is_range_request
-                            // But be defensive
-                            response = response.header("content-length", object_size.to_string());
-                        }
+                    if let Some((start, end)) = resolved_range {
+                        let length = end - start + 1;
+                        response = response
+                            .header("accept-ranges", "bytes")
+                            .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
+                            .header("content-length", length.to_string());
                     } else {
                         // For full responses, set full length and advertise range support
                         response = response
@@ -1233,12 +1251,13 @@ async fn handle_object_get(
     };
     let object_size = info.get_actual_size().unwrap_or(info.size);
 
-    // Parse and validate Range header, returning 416 for invalid ranges
-    let parsed_range = if let Some(rh) = range_header {
-        match object::parse_range_header(rh) {
-            Ok(r) => Some(r),
-            Err(_) => {
-                // Invalid range - return 416 Range Not Satisfiable
+    // Parse and validate Range header against the object size.
+    let (parsed_range, resolved_range) = if let Some(rh) = range_header {
+        match object::parse_range_request(rh, u64::try_from(object_size).unwrap_or(0)) {
+            object::RangeRequest::Satisfied { spec, start, end } => (Some(spec), Some((start, end))),
+            object::RangeRequest::Ignored => (None, None),
+            object::RangeRequest::Unsatisfiable => {
+                // Valid but unsatisfiable range - return 416 Range Not Satisfiable
                 let trans_id = generate_trans_id();
                 let mut response = Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -1267,11 +1286,11 @@ async fn handle_object_get(
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     // Determine status code based on range presence
-    let status = if parsed_range.is_some() {
+    let status = if resolved_range.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
@@ -1297,19 +1316,12 @@ async fn handle_object_get(
     }
 
     // Set Content-Length and range-specific headers
-    if status == StatusCode::PARTIAL_CONTENT {
-        response = response.header("accept-ranges", "bytes");
-        if let Some(rh) = range_header
-            && let Ok(range_spec) = object::parse_range_header(rh)
-        {
-            // range_spec is HTTPRangeSpec struct with start and end as i64
-            let start = range_spec.start;
-            let end = range_spec.end;
-            let length = end - start + 1;
-            response = response
-                .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
-                .header("content-length", length.to_string());
-        }
+    if let Some((start, end)) = resolved_range {
+        let length = end - start + 1;
+        response = response
+            .header("accept-ranges", "bytes")
+            .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
+            .header("content-length", length.to_string());
     } else {
         response = response
             .header("content-length", object_size.to_string())
@@ -1434,6 +1446,22 @@ async fn handle_object_put(
         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
 }
 
+/// Build a 416 Range Not Satisfiable response for a Range header that cannot
+/// be satisfied against an aggregate or regular object of `total_size` bytes.
+pub(super) fn range_not_satisfiable_response(total_size: u64) -> Result<Response<Body>, SwiftError> {
+    let trans_id = generate_trans_id();
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("content-length", "0")
+        .header("accept-ranges", "bytes")
+        .header("content-range", format!("bytes */{}", total_size))
+        .header("x-trans-id", trans_id.clone())
+        .header("x-openstack-request-id", trans_id)
+        .body(Body::empty())
+        .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
+}
+
 /// Generate a transaction ID for Swift responses
 pub(super) fn generate_trans_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1481,46 +1509,11 @@ pub(super) async fn check_container_acl(
     Ok(())
 }
 
-/// Parse Range header and calculate actual byte range
-///
-/// Supports formats:
-/// - "bytes=100-199" (range from 100 to 199 inclusive)
-/// - "bytes=100-" (from 100 to end)
-/// - "bytes=-500" (last 500 bytes)
-///
-/// Returns Some((start, end)) for valid range, None for invalid
+/// Legacy test helper over the shared RFC 9110 range classifier.
+#[cfg(test)]
 fn parse_range_header(range_header: &str, total_size: u64) -> Option<(u64, u64)> {
-    if total_size == 0 {
-        return None;
-    }
-
-    // Expected format: "bytes=START-END" or "bytes=START-" or "bytes=-SUFFIX"
-    let range_spec = range_header.strip_prefix("bytes=")?;
-
-    // Only consider first range if multiple specified (some clients send multiple ranges)
-    let first_range = range_spec.split(',').next()?.trim();
-
-    // Split on hyphen
-    let mut parts = first_range.splitn(2, '-');
-    let start_str = parts.next()?.trim();
-    let end_str = parts.next()?.trim();
-
-    match (start_str.parse::<u64>().ok(), end_str.parse::<u64>().ok()) {
-        // bytes=START-END
-        (Some(start), Some(end)) if start < total_size && start <= end => {
-            let end = end.min(total_size - 1);
-            Some((start, end))
-        }
-        // bytes=START- (from start to end of file)
-        (Some(start), None) if start < total_size => Some((start, total_size - 1)),
-        // bytes=-SUFFIX (last N bytes)
-        (None, Some(suffix_len)) if suffix_len > 0 => {
-            let len = suffix_len.min(total_size);
-            let start = total_size - len;
-            let end = total_size - 1;
-            Some((start, end))
-        }
-        // Invalid or unsatisfiable range
+    match super::object::parse_range_request(range_header, total_size) {
+        super::object::RangeRequest::Satisfied { start, end, .. } => Some((start, end)),
         _ => None,
     }
 }
@@ -1643,10 +1636,10 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_range_header_multiple_ranges_first_only() {
-        // bytes=0-100,200-300 (only parse first range)
+    fn test_parse_range_header_multiple_ranges_ignored() {
+        // Multi-range headers are ignored so the full representation is served.
         let result = parse_range_header("bytes=0-100,200-300", 1000);
-        assert_eq!(result, Some((0, 100)));
+        assert_eq!(result, None);
     }
 
     #[test]
@@ -1875,6 +1868,30 @@ mod tests {
             "stream must stop promptly at the limit, yielded {} chunks",
             yielded.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn container_list_query_parses_values_containing_equals_and_percent_encoding() {
+        use super::{ContainerListParams, parse_container_list_params};
+
+        let params = parse_container_list_params(Some("limit=10&marker=foo=bar&end_marker=z=9&prefix=a=b&delimiter==&unknown=x"));
+        assert_eq!(
+            params,
+            ContainerListParams {
+                limit: Some(10),
+                marker: Some("foo=bar".to_string()),
+                end_marker: Some("z=9".to_string()),
+                prefix: Some("a=b".to_string()),
+                delimiter: Some("=".to_string()),
+            }
+        );
+
+        let encoded = parse_container_list_params(Some("prefix=a%3Db%20c&marker=foo%3Dbar&end_marker="));
+        assert_eq!(encoded.prefix.as_deref(), Some("a=b c"));
+        assert_eq!(encoded.marker.as_deref(), Some("foo=bar"));
+        assert_eq!(encoded.end_marker.as_deref(), Some(""));
+        assert_eq!(encoded.delimiter, None);
+        assert_eq!(parse_container_list_params(None), ContainerListParams::default());
     }
 
     #[test]

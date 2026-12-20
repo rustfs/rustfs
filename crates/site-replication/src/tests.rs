@@ -2279,6 +2279,38 @@ fn test_make_with_versioning_op_paths_send_versioning_enabled() {
 }
 
 #[test]
+fn bucket_cors_policy_uses_compatible_names_on_bootstrap_retry_and_live_replication() {
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny", "Principal": "*", "Resource": "arn:aws:s3:::photos",
+            "NotAction": ["s3:GetBucketCORS", "S3:putbucketcors", "s3:DeleteBucketCORS"]
+        }]
+    });
+    let mut expected = policy.clone();
+    expected["Statement"][0]["NotAction"] = serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors", "s3:DeleteBucketCors"]);
+    let bucket = SRBucketInfo {
+        bucket: "photos".to_owned(),
+        policy: Some(policy.clone()),
+        policy_updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+        ..Default::default()
+    };
+    let mut info = SRInfo::default();
+    info.buckets.insert(bucket.bucket.clone(), bucket.clone());
+    let bootstrap = site_replication_bootstrap_plan(&info, &SiteReplicationIamCredentials::default()).expect("bootstrap plan");
+    let retry = site_replication_bucket_retry_plan_from_info(&bucket, false).expect("retry plan");
+    let mut live = bootstrap_bucket_meta_item(&bucket, "policy", bucket.policy_updated_at);
+    assert!(encode_bucket_meta_wire_item(live.clone()).policy.is_none());
+    live.policy = Some(policy);
+    let encoded = encode_bucket_meta_wire_item(live);
+    for item in [&bootstrap.bucket_items[0], &retry.bucket_items[0], &encoded] {
+        assert_eq!(item.r#type, "policy");
+        assert_eq!(item.policy.as_ref(), Some(&expected));
+        assert_eq!(item.updated_at, bucket.policy_updated_at);
+    }
+}
+
+#[test]
 fn test_site_replication_bootstrap_plan_includes_replayable_snapshot_items() {
     let mut info = SRInfo::default();
     info.state.peers.insert(

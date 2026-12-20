@@ -117,6 +117,49 @@ fn validate_complete_multipart_checksum_type(headers: &HeaderMap, upload_metadat
     Ok(())
 }
 
+fn validate_complete_multipart_part_checksums(parts: &[CompletePart], upload_metadata: &HashMap<String, String>) -> S3Result<()> {
+    let Some(algorithm) = upload_metadata
+        .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type(
+        algorithm,
+        upload_metadata
+            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE)
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
+    if checksum_type.full_object_requested() {
+        return Ok(());
+    }
+    let Some(part) = parts.iter().find(|part| !part_carries_checksum(part, checksum_type)) else {
+        return Ok(());
+    };
+    Err(S3Error::with_message(
+        S3ErrorCode::InvalidRequest,
+        format!(
+            "The upload was created using a {} checksum. The complete request must include the checksum for each part. It was missing for part {} in the request.",
+            checksum_type.base().to_string().to_ascii_lowercase(),
+            part.part_num
+        ),
+    ))
+}
+
+fn part_carries_checksum(part: &CompletePart, checksum_type: rustfs_rio::ChecksumType) -> bool {
+    let value = match checksum_type.base() {
+        rustfs_rio::ChecksumType::CRC32 => &part.checksum_crc32,
+        rustfs_rio::ChecksumType::CRC32C => &part.checksum_crc32c,
+        rustfs_rio::ChecksumType::SHA1 => &part.checksum_sha1,
+        rustfs_rio::ChecksumType::SHA256 => &part.checksum_sha256,
+        rustfs_rio::ChecksumType::CRC64_NVME => &part.checksum_crc64nvme,
+        _ => return true,
+    };
+    value.as_deref().is_some_and(|checksum| !checksum.trim().is_empty())
+}
+
 fn append_encoded_s3_path(out: &mut String, path: &str) {
     for (idx, part) in path.split('/').enumerate() {
         if idx > 0 {
@@ -499,6 +542,7 @@ impl DefaultMultipartUsecase {
                 .await
                 .map_err(map_get_object_reader_error)?;
             validate_complete_multipart_checksum_type(headers, user_defined)?;
+            validate_complete_multipart_part_checksums(&uploaded_parts, user_defined)?;
         }
 
         let quota_metadata_sys = self.bucket_metadata_sys();
@@ -2175,6 +2219,74 @@ mod tests {
                 "One or more of the specified parts could not be found.  The part may not have been uploaded, or the specified entity tag may not match the part's entity tag."
             )
         );
+    }
+
+    #[test]
+    fn complete_multipart_requires_declared_part_checksums() {
+        let metadata =
+            |algorithm: &str| HashMap::from([(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM.to_string(), algorithm.to_string())]);
+        let complete_crc32 = CompletePart {
+            part_num: 1,
+            checksum_crc32: Some("AAAAAA==".to_string()),
+            ..Default::default()
+        };
+        validate_complete_multipart_part_checksums(&[complete_crc32], &metadata("CRC32"))
+            .expect("a declared CRC32 checksum satisfies completion");
+
+        let missing_part = [
+            CompletePart {
+                part_num: 1,
+                checksum_crc32: Some("AAAAAA==".to_string()),
+                ..Default::default()
+            },
+            CompletePart {
+                part_num: 2,
+                ..Default::default()
+            },
+        ];
+        let err = validate_complete_multipart_part_checksums(&missing_part, &metadata("CRC32"))
+            .expect_err("missing CRC32 part checksum must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(
+            err.message(),
+            Some(
+                "The upload was created using a crc32 checksum. The complete request must include the checksum for each part. It was missing for part 2 in the request."
+            )
+        );
+
+        let missing_sha256 = [CompletePart {
+            part_num: 1,
+            checksum_crc32: Some("AAAAAA==".to_string()),
+            ..Default::default()
+        }];
+        let err = validate_complete_multipart_part_checksums(&missing_sha256, &metadata("SHA256"))
+            .expect_err("wrong-algorithm part checksum does not satisfy completion");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(
+            err.message(),
+            Some(
+                "The upload was created using a sha256 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
+            )
+        );
+
+        validate_complete_multipart_part_checksums(&missing_sha256, &HashMap::new())
+            .expect("an upload without a declared checksum needs none");
+
+        let full_object = |algorithm: &str| {
+            HashMap::from([
+                (rustfs_rio::RUSTFS_MULTIPART_CHECKSUM.to_string(), algorithm.to_string()),
+                (rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE.to_string(), "FULL_OBJECT".to_string()),
+            ])
+        };
+        validate_complete_multipart_part_checksums(&missing_part, &full_object("CRC32"))
+            .expect("FULL_OBJECT CRC32 uploads do not require per-part completion checksums");
+        validate_complete_multipart_part_checksums(&missing_sha256, &full_object("CRC32C"))
+            .expect("FULL_OBJECT CRC32C uploads do not require per-part completion checksums");
+        validate_complete_multipart_part_checksums(
+            &missing_part,
+            &HashMap::from([(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM.to_string(), "CRC64NVME".to_string())]),
+        )
+        .expect("CRC64NVME uploads are full-object and do not require per-part completion checksums");
     }
 
     #[tokio::test]

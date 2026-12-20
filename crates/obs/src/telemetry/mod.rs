@@ -58,6 +58,7 @@ pub use filter::HTTP_SERVER_LOG_TARGET;
 pub use guard::OtelGuard;
 #[cfg(feature = "diagnostic-internode-http2-ping")]
 pub(super) use http2_ping::http2_ping_timeout_layer;
+pub use otel::default_histogram_view;
 pub(crate) use recorder::process_global_meter;
 pub use recorder::{Recorder, retire_metric_series};
 use rustfs_config::observability::ENV_OBS_LOG_DIRECTORY;

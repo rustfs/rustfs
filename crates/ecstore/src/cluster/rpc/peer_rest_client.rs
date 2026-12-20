@@ -17,6 +17,7 @@ use crate::cluster::rpc::client::{
     gen_tonic_signature_interceptor, heal_control_time_out_client, is_network_like_status, message_has_network_needle,
     node_service_time_out_client, tier_mutation_control_time_out_client,
 };
+use crate::cluster::rpc::context_propagation::{REQUEST_ID_HEADER, inject_request_id_into_metadata};
 use crate::cluster::rpc::{set_tonic_canonical_body_digest, set_tonic_mutation_body_digest, verify_tonic_rpc_response_proof};
 use crate::disk::error::status_is_replay_capability_changed;
 use crate::error::{Error, Result};
@@ -2509,23 +2510,40 @@ impl PeerRestClient {
 
     pub fn load_policy<'a>(&'a self, policy: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(LoadPolicyRequest {
-                        policy_name: policy.to_string(),
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
+            let started =
+                tracing::enabled!(target: "rustfs_diag_iam_policy", tracing::Level::DEBUG).then(std::time::Instant::now);
+            let mut request = Request::new(LoadPolicyRequest {
+                policy_name: policy.to_string(),
+            });
+            let request_id = if started.is_some() {
+                // The interceptor preserves a request ID already in the metadata.
+                inject_request_id_into_metadata(request.metadata_mut());
+                request.metadata().get(REQUEST_ID_HEADER).cloned()
+            } else {
+                None
+            };
+            let request_id = request_id.as_ref().and_then(|id| id.to_str().ok()).unwrap_or_default();
+            debug!(target: "rustfs_diag_iam_policy", peer = %self.host, policy, request_id, "LoadPolicy call started");
+            let result = self
+                .finalize_result(
+                    async {
+                        let mut client = self.get_client().await?;
+                        set_tonic_mutation_body_digest(&mut request)?;
 
-                    let response = client.load_policy(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure("load_policy", None, response.error_code, response.error_info));
+                        let response = client.load_policy(request).await?.into_inner();
+                        if !response.success {
+                            return Err(control_plane_failure("load_policy", None, response.error_code, response.error_info));
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
+                    .await,
+                )
+                .await;
+            if let Some(started) = started {
+                debug!(target: "rustfs_diag_iam_policy", peer = %self.host, policy, request_id,
+                    elapsed_ms = started.elapsed().as_millis(), ok = result.is_ok(), "LoadPolicy call finished");
+            }
+            result
         })
     }
 

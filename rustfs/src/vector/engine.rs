@@ -25,10 +25,22 @@ use super::{filter::ValidatedFilter, model::VectorDistanceMetric};
 pub(crate) use super::lance::{
     DatasetError as VectorDatasetError, LanceManifestError as VectorManifestError, LanceNumericProofCache as VectorEngineCache,
     LanceOperationContext as VectorOperationContext, ManagedManifestObjects as ManagedVectorObjects,
-    ManifestIoLimits as VectorIoLimits, ManifestPrepareRequest as VectorPrepareRequest, ProjectedVector, SearchConfiguration,
+    ManagedObjectIoSnapshot as VectorIoSnapshot, ManifestIoLimits as VectorIoLimits,
+    ManifestPrepareRequest as VectorPrepareRequest, ProjectedVector, SearchConfiguration,
     VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection, VectorRecord, decode_initialization_payload,
     encode_initialization_payload, plan_initial_manifest, validate_record_keys,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QueryExecutionObservation {
+    pub mode: crate::table_catalog::VectorQueryMode,
+    pub index_state: crate::table_catalog::VectorQueryIndexState,
+    pub ann_index_kind: Option<crate::table_catalog::VectorIndexKind>,
+    pub index_built: bool,
+    pub index_used: bool,
+    pub fallback_reason: crate::table_catalog::VectorQueryFallbackReason,
+    pub rows_read: u64,
+}
 
 /// Opaque snapshot-scoped row locator used by pagination and metadata hydration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -60,8 +72,16 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
     fn distance_metric(&self) -> VectorDistanceMetric;
     fn snapshot_version(&self) -> u64;
     fn snapshot_digest(&self) -> [u8; 32];
+    fn io_snapshot(&self) -> VectorIoSnapshot;
 
+    #[cfg(test)]
     async fn get(&self, keys: &[String], projection: VectorProjection) -> Result<Vec<ProjectedVector>, VectorDatasetError>;
+
+    async fn get_with_observation(
+        &self,
+        keys: &[String],
+        projection: VectorProjection,
+    ) -> Result<(Vec<ProjectedVector>, bool), VectorDatasetError>;
 
     async fn list_stream(
         &self,
@@ -70,13 +90,13 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
         projection: VectorProjection,
     ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, VectorDatasetError>>, VectorDatasetError>;
 
-    async fn query_matches(
+    async fn query_matches_with_observation(
         &self,
         query: Option<&[f32]>,
         fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
-    ) -> Result<Vec<QueryMatch>, VectorDatasetError>;
+    ) -> Result<(Vec<QueryMatch>, QueryExecutionObservation), VectorDatasetError>;
 
     async fn hydrate_rows(
         &self,
@@ -209,8 +229,21 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
         *self.inner.info().reference.content_sha256().as_bytes()
     }
 
+    fn io_snapshot(&self) -> VectorIoSnapshot {
+        self.inner.io_snapshot()
+    }
+
+    #[cfg(test)]
     async fn get(&self, keys: &[String], projection: VectorProjection) -> Result<Vec<ProjectedVector>, VectorDatasetError> {
         self.inner.get(keys, projection).await
+    }
+
+    async fn get_with_observation(
+        &self,
+        keys: &[String],
+        projection: VectorProjection,
+    ) -> Result<(Vec<ProjectedVector>, bool), VectorDatasetError> {
+        self.inner.get_with_observation(keys, projection).await
     }
 
     async fn list_stream(
@@ -222,17 +255,23 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
         self.inner.list_stream(offset, stride, projection).await
     }
 
-    async fn query_matches(
+    async fn query_matches_with_observation(
         &self,
         query: Option<&[f32]>,
         fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
-    ) -> Result<Vec<QueryMatch>, VectorDatasetError> {
-        let vector_matches = if let Some(query) = query {
-            self.inner.query_matches(query, top_k, filter.clone()).await?
+    ) -> Result<(Vec<QueryMatch>, QueryExecutionObservation), VectorDatasetError> {
+        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState, VectorQueryMode};
+
+        let (vector_matches, vector_obs) = if let Some(query) = query {
+            let (rows, obs) = self
+                .inner
+                .query_matches_with_observation(query, top_k, filter.clone())
+                .await?;
+            (rows, Some(obs))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let vectors: Vec<_> = vector_matches
             .into_iter()
@@ -245,9 +284,33 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
             })
             .collect();
         if fields.is_empty() {
-            return Ok(vectors);
+            let obs = vector_obs.map_or(
+                QueryExecutionObservation {
+                    mode: VectorQueryMode::ExactScan,
+                    index_state: VectorQueryIndexState::NotEligible,
+                    ann_index_kind: None,
+                    index_built: false,
+                    index_used: false,
+                    fallback_reason: VectorQueryFallbackReason::None,
+                    rows_read: 0,
+                },
+                |obs| QueryExecutionObservation {
+                    mode: if obs.index_used {
+                        VectorQueryMode::Ann
+                    } else {
+                        VectorQueryMode::ExactScan
+                    },
+                    index_state: obs.index_state,
+                    ann_index_kind: obs.ann_index_kind,
+                    index_built: obs.index_built,
+                    index_used: obs.index_used,
+                    fallback_reason: obs.fallback_reason,
+                    rows_read: obs.rows_read,
+                },
+            );
+            return Ok((vectors, obs));
         }
-        let text_matches = self.inner.text_matches(fields, top_k, filter).await?;
+        let (text_matches, text_rows_read) = self.inner.text_matches_with_observation(fields, top_k, filter).await?;
         let texts = text_matches.into_iter().map(|row| QueryMatch {
             key: row.key,
             locator: EngineRowLocator::from_raw(row.row_id),
@@ -255,9 +318,20 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
             bm25: row.scores,
             fused: None,
         });
-        if query.is_none() {
-            return Ok(texts.collect());
-        }
+        let Some(vector_obs) = vector_obs else {
+            return Ok((
+                texts.collect(),
+                QueryExecutionObservation {
+                    mode: VectorQueryMode::FullText,
+                    index_state: VectorQueryIndexState::QueryUsedIndex,
+                    ann_index_kind: Some(VectorIndexKind::FullText),
+                    index_built: true,
+                    index_used: true,
+                    fallback_reason: VectorQueryFallbackReason::None,
+                    rows_read: text_rows_read,
+                },
+            ));
+        };
 
         // Equal weight for the two independent one-based ranks.
         const RRF_K: f64 = 60.0;
@@ -291,7 +365,18 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                 .then_with(|| a.key.cmp(&b.key))
         });
         matches.truncate(top_k.get());
-        Ok(matches)
+        Ok((
+            matches,
+            QueryExecutionObservation {
+                mode: VectorQueryMode::Hybrid,
+                index_state: vector_obs.index_state,
+                ann_index_kind: vector_obs.ann_index_kind,
+                index_built: vector_obs.index_built,
+                index_used: vector_obs.index_used,
+                fallback_reason: vector_obs.fallback_reason,
+                rows_read: vector_obs.rows_read.saturating_add(text_rows_read),
+            },
+        ))
     }
 
     async fn hydrate_rows(

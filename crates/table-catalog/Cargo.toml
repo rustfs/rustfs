@@ -119,6 +119,7 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics", "serde"] }
 
 [dev-dependencies]
+metrics-util = { workspace = true, features = ["debugging"] }
 rustfs-credentials = { workspace = true }
 rustfs-ecstore = { workspace = true, features = ["test-util"] }
 rustfs-s3-ops = { workspace = true }

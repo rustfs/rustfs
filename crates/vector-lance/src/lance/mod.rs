@@ -28,8 +28,11 @@ pub use commit::{
     DatasetSnapshot, LanceManifestAdapter, LanceNumericProofCache, LanceOperationContext, MaintenancePublicationAuthorizer,
     ManifestPrepareRequest,
 };
-pub use dataset::{DatasetError, ProjectedVector, QueryMatch, VectorProjection, VectorRecord, validate_record_keys};
+pub use dataset::{
+    DatasetError, ProjectedVector, QueryMatch, VectorProjection, VectorRecord, VectorSearchObservation, validate_record_keys,
+};
 pub use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
+pub use object_store::ManagedObjectIoSnapshot;
 #[cfg(any(test, feature = "test-support"))]
 pub use schema::VectorDistanceMetric;
 pub use schema::{SearchConfiguration, TextBuild, VectorIndexManifestSpec, VectorIndexMode};

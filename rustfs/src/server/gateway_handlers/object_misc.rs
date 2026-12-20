@@ -66,7 +66,7 @@ impl Served for dto::DeleteObject {
                 return super::s3_express::execute_delete_object(context.as_deref(), &target, request.into_input()).await;
             }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::delete_object(&bound, request.into_input()).await;
+                return bucket_engine::delete_object(&bound, request.into_input(), envelope.headers()).await;
             }
             let log_error = super::error::object_error_logger("DeleteObject", request.context().transport_extensions().clone());
             let output = DefaultObjectUsecase::with_context(context)

@@ -4420,17 +4420,16 @@ async fn assert_layout_attributes(client: &Client, case: &LayoutCase, context: &
             Some(i32::try_from(case.part_sizes.len())?),
             "{context}: {label}: TotalPartsCount"
         );
-        let observed: Vec<(Option<i32>, Option<i64>)> =
-            parts.parts().iter().map(|part| (part.part_number(), part.size())).collect();
-        let expected: Vec<(Option<i32>, Option<i64>)> = case
-            .part_sizes
-            .iter()
-            .enumerate()
-            .map(|(index, size)| (Some(index as i32 + 1), Some(*size as i64)))
-            .collect();
+        assert!(
+            parts.parts().is_empty(),
+            "{context}: {label}: AWS S3 omits the part list for an unchecksummed multipart object (#10716): {:?}",
+            parts.parts()
+        );
+        assert_eq!(parts.max_parts(), Some(100), "{context}: {label}: temporary gateway MaxParts placeholder");
         assert_eq!(
-            observed, expected,
-            "{context}: {label}: ObjectParts must report the plaintext part layout"
+            parts.is_truncated(),
+            Some(false),
+            "{context}: {label}: temporary gateway IsTruncated placeholder"
         );
     } else {
         assert!(

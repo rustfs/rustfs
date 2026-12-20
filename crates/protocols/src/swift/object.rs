@@ -1399,6 +1399,106 @@ pub fn parse_copy_from_header(copy_from: &str) -> SwiftResult<(String, String)> 
 /// assert_eq!(range.start, 0);
 /// assert_eq!(range.end, 1023);
 /// ```
+/// Outcome of parsing an HTTP Range header against a known representation size.
+#[derive(Debug, Clone)]
+pub(crate) enum RangeRequest {
+    /// Malformed syntax, non-bytes unit, OWS, or multiple ranges: ignore the
+    /// header and serve the full representation with 200 OK.
+    Ignored,
+    /// Syntactically valid single-byte range that cannot be satisfied: 416.
+    Unsatisfiable,
+    /// Satisfiable single-byte range with the storage spec and resolved bounds.
+    Satisfied { spec: HTTPRangeSpec, start: u64, end: u64 },
+}
+
+fn parse_u64_digits(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+/// Parse a single-range `Range` header against `total_size` using RFC 9110
+/// semantics: ignore syntactically invalid/unknown-unit/multi-range values,
+/// report unsatisfiable byte ranges, and clamp satisfied ranges to u64 sizes
+/// without overflowing the i64 storage spec.
+pub(crate) fn parse_range_request(range_header: &str, total_size: u64) -> RangeRequest {
+    let Some((unit, spec)) = range_header.split_once('=') else {
+        return RangeRequest::Ignored;
+    };
+    if !unit.eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return RangeRequest::Ignored;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return RangeRequest::Ignored;
+    };
+    if end_str.contains('-') || (start_str.is_empty() && end_str.is_empty()) {
+        return RangeRequest::Ignored;
+    }
+
+    if start_str.is_empty() {
+        let Some(suffix) = parse_u64_digits(end_str) else {
+            return RangeRequest::Ignored;
+        };
+        if suffix == 0 || total_size == 0 {
+            return RangeRequest::Unsatisfiable;
+        }
+        let clamped = suffix.min(total_size);
+        let start = total_size - clamped;
+        let end = total_size - 1;
+        let suffix_i64 = i64::try_from(clamped).unwrap_or(i64::MAX);
+        return RangeRequest::Satisfied {
+            spec: HTTPRangeSpec {
+                is_suffix_length: true,
+                start: -suffix_i64,
+                end: -1,
+            },
+            start,
+            end,
+        };
+    }
+
+    let Some(start) = parse_u64_digits(start_str) else {
+        return RangeRequest::Ignored;
+    };
+    if end_str.is_empty() {
+        if total_size == 0 || start >= total_size {
+            return RangeRequest::Unsatisfiable;
+        }
+        let end = total_size - 1;
+        let start_i64 = i64::try_from(start).unwrap_or(i64::MAX);
+        return RangeRequest::Satisfied {
+            spec: HTTPRangeSpec {
+                is_suffix_length: false,
+                start: start_i64,
+                end: -1,
+            },
+            start,
+            end,
+        };
+    }
+
+    let Some(raw_end) = parse_u64_digits(end_str) else {
+        return RangeRequest::Ignored;
+    };
+    if raw_end < start {
+        return RangeRequest::Ignored;
+    }
+    if total_size == 0 || start >= total_size {
+        return RangeRequest::Unsatisfiable;
+    }
+    let end = raw_end.min(total_size - 1);
+    RangeRequest::Satisfied {
+        spec: HTTPRangeSpec {
+            is_suffix_length: false,
+            start: i64::try_from(start).unwrap_or(i64::MAX),
+            end: i64::try_from(end).unwrap_or(i64::MAX),
+        },
+        start,
+        end,
+    }
+}
+
 pub fn parse_range_header(range_str: &str) -> SwiftResult<HTTPRangeSpec> {
     if !range_str.starts_with("bytes=") {
         return Err(SwiftError::BadRequest("Range header must start with 'bytes='".to_string()));
@@ -1856,6 +1956,54 @@ mod tests {
         assert!(range.is_suffix_length);
         assert_eq!(range.start, -1);
         assert_eq!(range.end, -1);
+    }
+
+    #[test]
+    fn parse_range_request_implements_rfc_three_way_classification() {
+        use super::RangeRequest::{Ignored, Satisfied, Unsatisfiable};
+
+        for ignored in [
+            "items=0-5",
+            "bytes=abc-def",
+            "bytes=5-2",
+            "bytes= 0-5",
+            "bytes = 0-5",
+            "bytes=0-5 ",
+            "bytes=0-1, 4-5",
+            "bytes=100-200, 0-1",
+            "bytes=--",
+            "bytes=-",
+            "bytes=0",
+        ] {
+            assert!(matches!(parse_range_request(ignored, 100), Ignored), "{ignored}");
+        }
+
+        for unsatisfiable in ["bytes=100-", "bytes=101-200", "bytes=-0"] {
+            assert!(matches!(parse_range_request(unsatisfiable, 100), Unsatisfiable), "{unsatisfiable}");
+        }
+        assert!(matches!(parse_range_request("bytes=0-0", 0), Unsatisfiable));
+        assert!(matches!(parse_range_request("bytes=0-", 0), Unsatisfiable));
+        assert!(matches!(parse_range_request("bytes=-1", 0), Unsatisfiable));
+
+        let assert_satisfied = |header: &str, total: u64, start: u64, end: u64| match parse_range_request(header, total) {
+            Satisfied {
+                start: actual_start,
+                end: actual_end,
+                ..
+            } => {
+                assert_eq!((actual_start, actual_end), (start, end), "{header}");
+            }
+            other => panic!("expected satisfied for {header}, got {other:?}"),
+        };
+        assert_satisfied("bytes=0-1", 100, 0, 1);
+        assert_satisfied("bytes=0-0", 100, 0, 0);
+        assert_satisfied("BYTES=10-20", 100, 10, 20);
+        assert_satisfied("bytes=90-", 100, 90, 99);
+        assert_satisfied("bytes=-4", 100, 96, 99);
+        assert_satisfied("bytes=-999", 100, 0, 99);
+        assert_satisfied("bytes=0-18446744073709551615", 100, 0, 99);
+        assert_satisfied("bytes=-18446744073709551615", 100, 0, 99);
+        assert_satisfied("bytes=99-18446744073709551615", 100, 99, 99);
     }
 
     #[test]

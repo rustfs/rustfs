@@ -116,6 +116,10 @@ impl VectorMaintenanceLeaseToken {
     pub fn execution_identity(&self) -> &VectorMaintenanceExecutionIdentityV1 {
         &self.execution_identity
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_job_for_test(job: &VectorMaintenanceJobV1) -> TableCatalogStoreResult<Self> {
+        Self::from_job(job)
+    }
     fn from_job(job: &VectorMaintenanceJobV1) -> TableCatalogStoreResult<Self> {
         let lease = job
             .lease()
@@ -175,6 +179,10 @@ impl VectorMaintenanceWorker {
             worker_boot_id,
             execution_identity,
         })
+    }
+
+    pub const fn worker_boot_id(&self) -> Uuid {
+        self.worker_boot_id
     }
 }
 #[derive(Debug, Clone)]

@@ -459,7 +459,7 @@ maintenance_record! { VectorMaintenanceJobV1 {
     updated_at: String,
     next_retry_at: Option<String> => next_retry_at,
     finished_at: Option<String>,
-    failure: Option<VectorMaintenanceFailureCode>,
+    failure: Option<VectorMaintenanceFailureCode> => failure,
     result_ref: Option<CatalogMetadataRefRecordV1> => result_ref,
 } }
 
@@ -1093,6 +1093,16 @@ impl VectorMaintenanceJobV1 {
     pub fn stage_commit_id(&self, stage: &str) -> TableCatalogStoreResult<CatalogCommitId> {
         ensure(self.kind.engine_stages().contains(&stage), "stage does not belong to maintenance job")?;
         stage_commit_id_for_generation(self.job_id, self.attempt, stage, self.text_retry_generation)
+    }
+
+    pub(crate) fn is_retry_attempt(&self) -> bool {
+        // Text builds restart the attempt counter when they exhaust a retry budget.
+        self.attempt > 1 || self.text_retry_generation > 0
+    }
+
+    pub(crate) fn can_retry_after(&self, attempt: u16) -> bool {
+        attempt < self.policy.max_attempts
+            || (self.kind == VectorMaintenanceKind::TextBuild && self.text_retry_generation < u64::MAX)
     }
 
     pub(crate) fn text_retry_at(&self) -> TableCatalogStoreResult<OffsetDateTime> {

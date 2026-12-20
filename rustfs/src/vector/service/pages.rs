@@ -7,7 +7,13 @@ use futures::future::BoxFuture;
 use std::num::NonZeroU64;
 use zeroize::Zeroizing;
 
-type ResumedPageSession<B> = (PaginationSession, VectorSnapshot<B>, u64);
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SessionReadStats {
+    pub bytes_read: u64,
+    pub io_read_ops: u64,
+}
+
+type ResumedPageSession<B> = (PaginationSession, VectorSnapshot<B>, u64, SessionReadStats);
 
 impl<B: TableCatalogObjectBackend> VectorService<B> {
     pub(super) fn page_binding(
@@ -115,6 +121,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 .await
                 .map_err(session_read_error)?;
             let bytes = Zeroizing::new(record.data);
+            let session_bytes = bytes.len() as u64;
             let session = PaginationSession::decode(&bytes, token.session_id())?;
             let position = session
                 .verify(&token, binding, context.pagination_now())
@@ -129,7 +136,15 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 return Err(PaginationError::CorruptSession.into());
             }
             bound.guard.check_held()?;
-            Ok((session, snapshot, position))
+            Ok((
+                session,
+                snapshot,
+                position,
+                SessionReadStats {
+                    bytes_read: session_bytes,
+                    io_read_ops: 2,
+                },
+            ))
         })
     }
 }

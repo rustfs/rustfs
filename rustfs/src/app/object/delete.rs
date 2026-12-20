@@ -374,6 +374,52 @@ fn replica_delete_fanout_state<'a>(
     .boxed()
 }
 
+const BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK: &str =
+    "x-amz-bypass-governance-retention is only applicable to Object Lock enabled buckets.";
+
+pub(crate) fn bypass_governance_header_present(headers: &http::HeaderMap) -> bool {
+    // Match the gateway profile's header decoding: a lone empty header value is
+    // absent. Any non-empty value (including `false`) still requests the header.
+    let all = headers.get_all(rustfs_utils::http::AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE);
+    let mut values = all.iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return true;
+    }
+    !value.as_bytes().is_empty()
+}
+
+pub(crate) fn reject_bypass_governance_on_engine_bucket(headers: &http::HeaderMap) -> S3Result<()> {
+    // Engine-bound buckets have no Object Lock state, so the header is never
+    // applicable there. Keep the same empty-header-as-absent contract.
+    if bypass_governance_header_present(headers) {
+        return Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_object_lock_for_bypass_governance(bucket: &str, headers: &http::HeaderMap) -> S3Result<()> {
+    if !bypass_governance_header_present(headers) {
+        return Ok(());
+    }
+    match load_bucket_object_lock_config_state(bucket).await? {
+        metadata_sys::ObjectLockConfigState::Configured { .. } => Ok(()),
+        metadata_sys::ObjectLockConfigState::ConfirmedAbsent => Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK,
+        )),
+        metadata_sys::ObjectLockConfigState::Fabricated => Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InternalError,
+            "Failed to load Object Lock configuration",
+        )),
+    }
+}
+
 /// Whether this delete may clear GOVERNANCE retention on the addressed version.
 ///
 /// An explicit bypass header was already authorized for `s3:BypassGovernanceRetention`
@@ -491,7 +537,7 @@ fn is_delete_objects_not_found(error: &EcstoreError) -> bool {
 /// a 1000-key batch from serializing while capping the disk fanout pressure.
 const DELETE_OBJECTS_PRE_STAT_CONCURRENCY: usize = 16;
 
-/// Plain deletes get authoritative metadata for accounting, retention and tier
+/// Plain and explicit-version deletes get authoritative metadata for accounting, retention and tier
 /// cleanup under the storage write lock. An advisory read would take a second
 /// namespace lock per request entry, including duplicates of a busy key.
 fn can_skip_delete_objects_pre_stat(
@@ -500,9 +546,15 @@ fn can_skip_delete_objects_pre_stat(
     accounting_creates_delete_marker: bool,
     has_entry_condition: bool,
 ) -> bool {
-    !bucket_lock_enabled
-        && ((delete_creates_delete_marker(opts) && accounting_creates_delete_marker)
-            || (!opts.versioned && opts.version_id.is_none() && opts.http_preconditions.is_none() && !has_entry_condition))
+    if bucket_lock_enabled || opts.http_preconditions.is_some() || has_entry_condition {
+        return false;
+    }
+    if opts.version_id.is_some() {
+        // The set reads the requested version under the write lock, including
+        // its retention and tier metadata. Avoid a second distributed lookup.
+        return opts.versioned && !opts.version_suspended && !opts.synthetic_version_id && !accounting_creates_delete_marker;
+    }
+    !opts.versioned || (delete_creates_delete_marker(opts) && accounting_creates_delete_marker)
 }
 
 fn complete_delete_noop(
@@ -895,6 +947,7 @@ impl DefaultObjectUsecase {
                 return result;
             }
             envelope.install_bucket_generation(bucket_generation?);
+            require_object_lock_for_bypass_governance(&bucket, envelope.headers()).await?;
             let bucket_lock_enabled = object_lock_checks_required(&bucket).await;
 
             let delete_config_snapshot = Arc::new(
@@ -1387,6 +1440,11 @@ impl DefaultObjectUsecase {
             return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
         };
         validate_bucket_exists(&store, &bucket).await?;
+        // Verify the captured generation guard and the bypass-governance applicability
+        // before taking the recursive-delete lock or loading bucket configuration.
+        let mut generation_guard_probe = ObjectOptions::default();
+        apply_bucket_generation_guard(&envelope, &bucket, &mut generation_guard_probe)?;
+        require_object_lock_for_bypass_governance(&bucket, envelope.headers()).await?;
 
         // Lock order is bucket lifecycle, then object/commit locks in storage.
         // Keep this guard alive through the physical delete: a preflight without

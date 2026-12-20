@@ -28,7 +28,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustfs_audit::reload_audit_config;
 use rustfs_config::AUDIT_DEFAULT_DIR;
-use rustfs_config::audit::{AUDIT_MQTT_SUB_SYS, AUDIT_REDIS_DEFAULT_CHANNEL, AUDIT_WEBHOOK_SUB_SYS};
+use rustfs_config::audit::{AUDIT_REDIS_DEFAULT_CHANNEL, AUDIT_SUB_SYSTEMS, AUDIT_WEBHOOK_SUB_SYS};
 use rustfs_config::notify::{NOTIFY_ROUTE_PREFIX, NOTIFY_SUB_SYSTEMS};
 use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_config::server_config::{Config as ServerConfig, KVS};
@@ -71,10 +71,8 @@ where
 
 pub fn is_dynamic_config_subsystem(sub_system: &str) -> bool {
     NOTIFY_SUB_SYSTEMS.contains(&sub_system)
-        || matches!(
-            sub_system,
-            STORAGE_CLASS_SUB_SYS | AUDIT_WEBHOOK_SUB_SYS | AUDIT_MQTT_SUB_SYS | SCANNER_SUB_SYS | HEAL_SUB_SYS
-        )
+        || AUDIT_SUB_SYSTEMS.contains(&sub_system)
+        || matches!(sub_system, STORAGE_CLASS_SUB_SYS | SCANNER_SUB_SYS | HEAL_SUB_SYS)
 }
 
 pub(crate) const FULL_CONFIG_WORKER_SUBSYSTEMS: [&str; 2] = [AUDIT_WEBHOOK_SUB_SYS, SCANNER_SUB_SYS];
@@ -471,8 +469,7 @@ fn prepare_server_config_with_mode_for_context<'a>(
                     Some(prepare_storage_class_runtime_config_for_context(context, config, storage_class_mode).await?);
             }
             Some(sub_system) if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => validate_notify_subsystem_config(config, sub_system)?,
-            Some(AUDIT_WEBHOOK_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?,
-            Some(AUDIT_MQTT_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?,
+            Some(sub_system) if AUDIT_SUB_SYSTEMS.contains(&sub_system) => validate_audit_subsystem_config(config, sub_system)?,
             Some(IDENTITY_OPENID_SUB_SYS) => validate_identity_openid_config(config)?,
             Some(SCANNER_SUB_SYS | HEAL_SUB_SYS) => rustfs_scanner::validate_scanner_runtime_config(config)
                 .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?,
@@ -487,8 +484,9 @@ fn prepare_server_config_with_mode_for_context<'a>(
                 for sub_system in NOTIFY_SUB_SYSTEMS {
                     validate_notify_subsystem_config(config, sub_system)?;
                 }
-                validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?;
-                validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?;
+                for sub_system in AUDIT_SUB_SYSTEMS {
+                    validate_audit_subsystem_config(config, sub_system)?;
+                }
                 validate_identity_openid_config(config)?;
                 rustfs_scanner::validate_scanner_runtime_config(config)
                     .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?;
@@ -567,7 +565,7 @@ pub fn apply_dynamic_config_for_subsystem_for_context<'a>(
 
         match sub_system {
             STORAGE_CLASS_SUB_SYS => apply_storage_class_runtime_config_for_context(context, config).await?,
-            AUDIT_WEBHOOK_SUB_SYS | AUDIT_MQTT_SUB_SYS => reload_audit_config(config.clone())
+            sub_system if AUDIT_SUB_SYSTEMS.contains(&sub_system) => reload_audit_config(config.clone())
                 .await
                 .map_err(|err| internal_error(format!("failed to reload audit config: {err}")))?,
             sub_system if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => {
@@ -1075,6 +1073,7 @@ mod tests {
     };
     use crate::storage_api::cluster::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
     use crate::storage_api::startup::storage::{init_local_disks_with_instance_ctx, new_instance_ctx};
+    use rustfs_config::audit::{AUDIT_MQTT_SUB_SYS, AUDIT_SUB_SYSTEMS, AUDIT_WEBHOOK_SUB_SYS};
     use rustfs_config::notify::{ENV_NOTIFY_WEBHOOK_ENABLE, ENV_NOTIFY_WEBHOOK_ENDPOINT, NOTIFY_WEBHOOK_SUB_SYS};
     use rustfs_config::oidc::{OIDC_CLIENT_ID, OIDC_CONFIG_URL, OIDC_SCOPES};
     use rustfs_config::{ENV_SCANNER_CYCLE, HEAL_SUB_SYS, SCANNER_CYCLE, SCANNER_SUB_SYS};
@@ -2275,6 +2274,9 @@ mod tests {
 
     #[test]
     fn dynamic_config_subsystems_match_runtime_apply_support() {
+        for sub_system in AUDIT_SUB_SYSTEMS {
+            assert!(is_dynamic_config_subsystem(sub_system), "{sub_system} must reload dynamically");
+        }
         assert!(is_dynamic_config_subsystem(AUDIT_WEBHOOK_SUB_SYS));
         assert!(is_dynamic_config_subsystem(AUDIT_MQTT_SUB_SYS));
         assert!(is_dynamic_config_subsystem(SCANNER_SUB_SYS));

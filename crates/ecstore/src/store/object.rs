@@ -5395,6 +5395,7 @@ impl ECStore {
             }
             let expected_data_bytes = usize::try_from(data.size()).ok();
             let mut transition_opts = opts.clone();
+            let object_name: &str = object.as_ref();
             let result = self
                 .run_decommission_capacity_admitted_mutation_with_capacity_lease(
                     idx,
@@ -5409,7 +5410,7 @@ impl ECStore {
                                 self.pools[idx]
                                     .put_object_with_old_current_size_for_data_movement(
                                         bucket,
-                                        &object,
+                                        object_name,
                                         data,
                                         &opts,
                                         publication_fence,
@@ -5418,14 +5419,15 @@ impl ECStore {
                             }
                             None => {
                                 self.pools[idx]
-                                    .put_object_with_old_current_size(bucket, &object, data, &opts)
+                                    .put_object_with_old_current_size(bucket, object_name, data, &opts)
                                     .await
                             }
                         };
                         result.map(|(object_info, _)| object_info)
                     },
                 )
-                .await;
+                .await
+                .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object_name, err));
             transition_opts.no_lock = request_opts.no_lock;
             let result = enqueue_transition_after_write(self, result, LcEventSrc::S3PutObject, &transition_opts).await;
             if result.is_ok() {
@@ -5652,6 +5654,7 @@ impl ECStore {
             .get_disks_by_key(object)
             .put_object_in_store(bucket, object, data, opts, self, multipool_commit)
             .await
+            .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
     }
 
     #[instrument(level = "debug", skip(self, data))]
@@ -5794,9 +5797,21 @@ impl ECStore {
 
         let object = encode_dir_object(object);
         let mut opts = opts.clone();
-        let _object_lock_guard = self
+        let started = tracing::enabled!(target: "rustfs_diag_object_metadata", tracing::Level::DEBUG).then(Instant::now);
+        debug!(target: "rustfs_diag_object_metadata", skip_lock = opts.no_lock, "Object read lock started");
+        let lock = self
             .acquire_object_read_lock_if_needed("get_object_info", bucket, &object, &mut opts)
-            .await?;
+            .await;
+        if let Some(started) = started {
+            let outcome = match &lock {
+                Ok(Some(_)) => "acquired",
+                Ok(None) => "skipped",
+                Err(_) => "error",
+            };
+            debug!(target: "rustfs_diag_object_metadata", elapsed_ms = started.elapsed().as_millis() as u64,
+                outcome, "Object read lock finished");
+        }
+        let _object_lock_guard = lock?;
 
         let info = if self.single_pool() {
             self.pools[0].get_object_info(bucket, object.as_str(), &opts).await?
@@ -5934,6 +5949,7 @@ impl ECStore {
                         },
                     )
                     .await
+                    .inspect_err(|err| self.forget_pool_space_after_write_error(pool_idx, &capacity_object, err))
                     .map(|oi| (oi, None));
             }
 
@@ -5966,6 +5982,7 @@ impl ECStore {
                             },
                         )
                         .await
+                        .inspect_err(|err| self.forget_pool_space_after_write_error(pool_idx, &capacity_object, err))
                         .map(|oi| (oi, None));
                 }
                 // Materialized self-copy (e.g. transitioned object, encryption change, or
@@ -6022,6 +6039,7 @@ impl ECStore {
                         },
                     )
                     .await
+                    .inspect_err(|err| self.forget_pool_space_after_write_error(pool_idx, &capacity_object, err))
                     .map(|oi| (oi, None));
             }
         }
