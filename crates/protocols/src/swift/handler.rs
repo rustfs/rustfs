@@ -52,6 +52,27 @@ fn trusted_client_ip<B>(req: &Request<B>) -> Option<IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
+fn container_acl_patch(
+    headers: &http::HeaderMap,
+    set_header: &str,
+    remove_header: &str,
+) -> Result<container::ContainerAclPatch, SwiftError> {
+    if headers.contains_key(remove_header) {
+        return Ok(container::ContainerAclPatch::Clear);
+    }
+    let Some(value) = headers.get(set_header) else {
+        return Ok(container::ContainerAclPatch::Keep);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| SwiftError::BadRequest(format!("Invalid {set_header} header")))?;
+    if value.trim().is_empty() {
+        Ok(container::ContainerAclPatch::Clear)
+    } else {
+        Ok(container::ContainerAclPatch::Set(value.to_string()))
+    }
+}
+
 fn has_query_param(query: Option<&str>, name: &str) -> bool {
     let Some(query) = query else {
         return false;
@@ -638,31 +659,17 @@ async fn handle_authenticated_request(
                         container::disable_versioning(&account, &container, &credentials).await?;
                     }
 
-                    // Check for ACL headers
-                    let read_acl = headers.get("x-container-read").and_then(|h| h.to_str().ok());
-                    let write_acl = headers.get("x-container-write").and_then(|h| h.to_str().ok());
-
-                    if read_acl.is_some() || write_acl.is_some() {
-                        // Set or update ACLs
-                        container::set_container_acl(&account, &container, read_acl, write_acl, &credentials).await?;
-                    } else if headers.contains_key("x-remove-container-read") || headers.contains_key("x-remove-container-write")
+                    // Check for ACL headers. Swift container POST is additive:
+                    // a request carrying only one ACL header must leave the
+                    // other side's stored grant intact, while an empty value or
+                    // explicit X-Remove-Container-* header clears the side it
+                    // names. Apply both sides atomically under the tagging lock.
+                    let read_patch = container_acl_patch(&headers, "x-container-read", "x-remove-container-read")?;
+                    let write_patch = container_acl_patch(&headers, "x-container-write", "x-remove-container-write")?;
+                    if !matches!(read_patch, container::ContainerAclPatch::Keep)
+                        || !matches!(write_patch, container::ContainerAclPatch::Keep)
                     {
-                        // Remove ACLs
-                        let remove_read = headers.contains_key("x-remove-container-read");
-                        let remove_write = headers.contains_key("x-remove-container-write");
-
-                        // Get current ACLs
-                        let current_acl = container::get_container_acl(&account, &container, &credentials).await.ok();
-
-                        // Extract header values with proper lifetimes
-                        let read_header_value = current_acl.as_ref().and_then(|acl| acl.read_to_header());
-                        let write_header_value = current_acl.as_ref().and_then(|acl| acl.write_to_header());
-
-                        let new_read = if remove_read { None } else { read_header_value.as_deref() };
-
-                        let new_write = if remove_write { None } else { write_header_value.as_deref() };
-
-                        container::set_container_acl(&account, &container, new_read, new_write, &credentials).await?;
+                        container::patch_container_acl(&account, &container, read_patch, write_patch, &credentials).await?;
                     }
 
                     // Update container metadata. Additive, per Swift: items the
