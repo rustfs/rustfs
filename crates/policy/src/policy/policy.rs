@@ -236,6 +236,43 @@ pub struct BucketPolicy {
 }
 
 impl BucketPolicy {
+    /// Use the action names understood by older RustFS readers in a bucket policy document.
+    /// Returns true only if storage and replication need the rewritten JSON.
+    pub fn normalize_cors_actions(document: &mut Value) -> bool {
+        use super::action::S3Action;
+
+        let Some(statements) = document.get_mut("Statement").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        let mut changed = false;
+        for statement in statements {
+            for field in ["Action", "NotAction"] {
+                let Some(value) = statement.get_mut(field) else {
+                    continue;
+                };
+                let actions = match value {
+                    Value::Array(actions) => actions.as_mut_slice(),
+                    single => std::slice::from_mut(single),
+                };
+                for action in actions {
+                    let Value::String(name) = action else {
+                        continue;
+                    };
+                    if let Ok(cors @ (S3Action::GetBucketCorsAction | S3Action::PutBucketCorsAction)) =
+                        S3Action::try_from(name.as_str())
+                    {
+                        let canonical: &str = cors.into();
+                        if name != canonical {
+                            canonical.clone_into(name);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub async fn is_allowed(&self, args: &BucketPolicyArgs<'_>) -> bool {
         if !s3vectors_request_is_valid(&args.action, args.bucket, args.object, args.conditions) {
             return false;
@@ -4789,6 +4826,28 @@ mod test {
         assert!(!existing_allow_alias_deny.is_allowed(&put).await);
     }
 
+    #[test]
+    fn cors_normalization_only_changes_action_values_and_is_idempotent() {
+        let mut policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Action": "S3:gEtBucketCORS", "Resource": "arn:aws:s3:::bucket/s3:GetBucketCORS"},
+                {"NotAction": ["s3:putbucketcors", "s3:GetObject"], "Condition": {"StringEquals": {"s3:prefix": "s3:PutBucketCORS"}}},
+                {"Action": ["s3:GetBucketCORS", "s3:PutBucketCors", "s3:PutBucketCORSRules"]},
+                {"NotAction": "S3:PUTBUCKETCORS"}
+            ]
+        });
+        let mut expected = policy.clone();
+        expected["Statement"][0]["Action"] = "s3:GetBucketCors".into();
+        expected["Statement"][1]["NotAction"][0] = "s3:PutBucketCors".into();
+        expected["Statement"][2]["Action"][0] = "s3:GetBucketCors".into();
+        expected["Statement"][3]["NotAction"] = "s3:PutBucketCors".into();
+        assert!(BucketPolicy::normalize_cors_actions(&mut policy));
+        assert_eq!(policy, expected);
+        assert!(!BucketPolicy::normalize_cors_actions(&mut policy));
+        assert_eq!(policy, expected);
+    }
+
     #[tokio::test]
     async fn cors_action_aliases_preserve_policy_semantics() {
         let get = Args {
@@ -4835,7 +4894,7 @@ mod test {
         let mixed_deny = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":["s3:GetBucketCors","s3:PutBucketCors","s3:DeleteBucketCors"],"Resource":"arn:aws:s3:::bucket"},
-                {"Effect":"Deny","Action":"s3:PutBucketCORS","Resource":"arn:aws:s3:::bucket"}
+                {"Effect":"Deny","Action":"S3:putbucketcors","Resource":"arn:aws:s3:::bucket"}
             ]}"#,
         )
         .expect("policy mixing RustFS and AWS CORS spellings parses");

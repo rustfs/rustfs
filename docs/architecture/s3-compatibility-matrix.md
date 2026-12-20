@@ -39,6 +39,10 @@ Counts ignore blank lines and comments; compute them from the files. The lifecyc
 
 "Supported" for the SSE row means RustFS encrypts and decrypts its own objects. MinIO SSE objects (SSE-S3, SSE-KMS, SSE-C) are not readable in default builds; see [minio-file-format-compat.md Part C](minio-file-format-compat.md#part-c--server-side-encryption-sse) for the `m-compatible` migration build.
 
+### Bucket policy CORS action names
+
+RustFS accepts any ASCII letter case for `s3:GetBucketCORS` and `s3:PutBucketCORS` in IAM policies, bucket policies, and Console permission checks. Bucket policy writes, metadata imports, and site replication use `s3:GetBucketCors` and `s3:PutBucketCors` in `Action` and `NotAction` so RustFS 1.1.0 can read them during a rolling upgrade or rollback. `GetBucketPolicy` returns the stored document. When a name changes, JSON formatting may also change. A direct policy write that needs no conversion preserves the submitted bytes.
+
 ### Client metadata expectations
 
 `CopyObject` with `MetadataDirective=REPLACE` clears standard metadata fields that the request omits, including `Content-Type`; it does not retain the source type or infer a default. Clients requiring a MIME type on the copied object must send `Content-Type` with the replacement metadata. This contract is covered by `crates/e2e_test/src/copy_object_metadata_test.rs`. A client test that expects an implicit `application/octet-stream` does not match this behavior.

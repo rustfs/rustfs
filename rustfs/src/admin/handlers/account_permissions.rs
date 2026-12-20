@@ -175,7 +175,7 @@ impl PermissionsRequest {
                 if check.key_id.is_some() && !matches!(action, Action::KmsAction(_)) {
                     return Err(s3_error!(InvalidRequest, "keyId is only valid for KMS actions"));
                 }
-                if check.version_id.is_some() && !check.action.starts_with("s3:") {
+                if check.version_id.is_some() && !matches!(action, Action::S3Action(_)) {
                     return Err(s3_error!(InvalidRequest, "versionId is only valid for S3 actions"));
                 }
                 if check.version_id.is_some()
@@ -191,7 +191,7 @@ impl PermissionsRequest {
                 {
                     return Err(s3_error!(InvalidRequest, "version targets require version-specific actions"));
                 }
-                check.validate_operation_facts()?;
+                check.validate_operation_facts(action)?;
                 Ok(action)
             })
             .collect()
@@ -199,7 +199,8 @@ impl PermissionsRequest {
 }
 
 impl PermissionCheck {
-    fn validate_operation_facts(&self) -> S3Result<()> {
+    fn validate_operation_facts(&self, action: Action) -> S3Result<()> {
+        let is_s3 = matches!(action, Action::S3Action(_));
         if self.operation.as_deref().is_some_and(|operation| {
             self.action != "s3:PutObject"
                 || !matches!(
@@ -215,7 +216,7 @@ impl PermissionCheck {
             return Err(s3_error!(InvalidRequest, "invalid S3 operation shape"));
         }
         if (self.copy_source.is_some() && self.action != "s3:PutObject")
-            || (self.if_match.is_some() || self.if_none_match.is_some()) && !self.action.starts_with("s3:")
+            || (self.if_match.is_some() || self.if_none_match.is_some()) && !is_s3
         {
             return Err(s3_error!(InvalidRequest, "invalid nullable request facts"));
         }
@@ -246,7 +247,7 @@ impl PermissionCheck {
         if self
             .auth_type
             .as_deref()
-            .is_some_and(|auth_type| !self.action.starts_with("s3:") || !matches!(auth_type, "REST-HEADER" | "REST-QUERY-STRING"))
+            .is_some_and(|auth_type| !is_s3 || !matches!(auth_type, "REST-HEADER" | "REST-QUERY-STRING"))
         {
             return Err(s3_error!(InvalidRequest, "invalid planned S3 authentication type"));
         }
@@ -471,7 +472,8 @@ fn missing_target(check: &PermissionCheck, action: Action) -> bool {
     }
 }
 
-fn probe_method(action: &str) -> Method {
+fn probe_method(action: Action) -> Method {
+    let action: &str = (&action).into();
     let name = action.split_once(':').map_or(action, |(_, name)| name);
     if name.starts_with("Get") || name.starts_with("List") || name.starts_with("Describe") {
         Method::GET
@@ -532,7 +534,7 @@ fn evaluate_check<'a>(
             suppress_denial_audit: true,
             ..Default::default()
         };
-        let mut probe = envelope.fork_for_permission_probe(probe_method(&check.action), probe_uri(check)?, info);
+        let mut probe = envelope.fork_for_permission_probe(probe_method(action), probe_uri(check)?, info);
         check.install_operation_facts(&mut probe)?;
         let missing = missing_target(check, action);
         let (decision, potential) = if matches!(action, Action::S3Action(_)) {
@@ -1214,6 +1216,17 @@ mod tests {
     }
 
     #[test]
+    fn cors_probes_use_the_parsed_action_for_request_facts_and_method() {
+        let request = parse(serde_json::json!({"checks": [
+            {"id":"read", "action":"S3:getbucketcors", "bucket":"bucket", "authType":"REST-HEADER"},
+            {"id":"write", "action":"s3:pUtBuCkEtCoRs", "bucket":"bucket", "authType":"REST-HEADER"}
+        ]}));
+        let actions = request.validate().expect("mixed-case CORS checks");
+        assert_eq!(probe_method(actions[0]), Method::GET);
+        assert_eq!(probe_method(actions[1]), Method::PUT);
+    }
+
+    #[test]
     fn validation_refuses_wildcards_duplicates_and_version_action_mismatch() {
         for checks in [
             serde_json::json!([{"id":"x","action":"s3:*"}]),
@@ -1366,7 +1379,7 @@ mod tests {
                 .await
                 .expect("create bucket-settings fixture bucket");
 
-            for cors_action in ["s3:PutBucketCORS", "s3:PutBucketCors"] {
+            for cors_action in ["s3:PutBucketCORS", "s3:PutBucketCors", "S3:putbucketcors"] {
                 let request = parse(serde_json::json!({
                     "checks": [
                         {"id": "0", "action": "s3:PutBucketPolicy", "bucket": bucket, "authType": "REST-HEADER"},

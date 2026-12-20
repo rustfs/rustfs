@@ -409,7 +409,7 @@ impl DefaultBucketUsecase {
                         return Err(s3_error!(MalformedPolicy));
                     }
 
-                    let replication_policy = serde_json::from_str(policy)
+                    let mut replication_policy = serde_json::from_str(policy)
                         .map(serde_json::Value::Object)
                         .map_err(|_| s3_error!(MalformedPolicy))?;
 
@@ -441,7 +441,11 @@ impl DefaultBucketUsecase {
                         }
                     }
 
-                    let data = policy.as_bytes().to_vec();
+                    let data = if BucketPolicy::normalize_cors_actions(&mut replication_policy) {
+                        serde_json::to_vec(&replication_policy).map_err(to_internal_error)?
+                    } else {
+                        policy.as_bytes().to_vec()
+                    };
 
                     update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, data, expected_incarnation_id)
                         .await
@@ -523,6 +527,53 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn put_bucket_policy_stores_compatible_cors_actions_and_preserves_other_documents() {
+        use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient};
+
+        run_large_stack_test("bucket-policy-cors", || async {
+            let context = shared_gating_ambient().await;
+            let name = format!("cors-policy-{}", uuid::Uuid::new_v4().simple());
+            context
+                .object_store()
+                .make_bucket(&name, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let usecase = DefaultBucketUsecase::with_context(Some(context));
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Deny", "Principal": "*", "Action": "S3:pUtBucketCORS",
+                    "Resource": format!("arn:aws:s3:::{name}")
+                }]
+            });
+            let mut expected = policy.clone();
+            expected["Statement"][0]["Action"] = serde_json::json!("s3:PutBucketCors");
+            let canonical = serde_json::to_string_pretty(&expected).expect("formatted policy");
+            for input in [policy.to_string(), canonical.clone()] {
+                usecase
+                    .execute_put_bucket_policy(owned_envelope(Method::PUT), &name, &input)
+                    .await
+                    .expect("store CORS policy");
+                let stored = metadata_sys::get_global_bucket_metadata_sys()
+                    .expect("bucket metadata")
+                    .read()
+                    .await
+                    .get_config_from_disk(&name)
+                    .await
+                    .expect("reload bucket metadata");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&stored.policy_config_json).expect("policy JSON"),
+                    expected
+                );
+                if input == canonical {
+                    assert_eq!(stored.policy_config_json, canonical.as_bytes());
+                }
+            }
+        });
     }
 
     #[test]

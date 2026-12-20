@@ -752,8 +752,8 @@ impl Operation for ImportBucketMetadata {
         }
 
         for (bucket_name, metadata) in &bucket_metadatas {
-            for (config_file, data) in imported_configs_to_persist(metadata) {
-                let site_replication_item = imported_config_to_site_replication_item(bucket_name, metadata, config_file, &data)?;
+            for (config_file, mut data) in imported_configs_to_persist(metadata) {
+                let site_replication_item = prepare_imported_config(bucket_name, metadata, config_file, &mut data)?;
                 let targets_guard = if matches!(config_file, BUCKET_REPLICATION_CONFIG | BUCKET_TARGETS_FILE) {
                     Some(lock_bucket_targets_metadata(bucket_name).await)
                 } else {
@@ -1052,11 +1052,12 @@ fn imported_configs_to_persist(metadata: &BucketMetadata) -> Vec<(&'static str, 
         .collect()
 }
 
-fn imported_config_to_site_replication_item(
+/// Prepare the bytes to persist and the corresponding site replication item together.
+fn prepare_imported_config(
     bucket_name: &str,
     metadata: &BucketMetadata,
     config_file: &str,
-    data: &[u8],
+    data: &mut Vec<u8>,
 ) -> S3Result<Option<SRBucketMeta>> {
     let mut item = match config_file {
         BUCKET_POLICY_CONFIG => site_replication_bucket_meta_item(bucket_name, "policy", metadata.policy_config_updated_at),
@@ -1082,10 +1083,13 @@ fn imported_config_to_site_replication_item(
 
     match config_file {
         BUCKET_POLICY_CONFIG => {
-            item.policy =
-                Some(serde_json::from_slice(data).map_err(|e| {
-                    s3_error!(InternalError, "failed to encode imported bucket policy for site replication: {e}")
-                })?);
+            let mut policy = serde_json::from_slice(data)
+                .map_err(|e| s3_error!(InternalError, "failed to decode imported bucket policy: {e}"))?;
+            if BucketPolicy::normalize_cors_actions(&mut policy) {
+                *data = serde_json::to_vec(&policy)
+                    .map_err(|e| s3_error!(InternalError, "failed to encode imported bucket policy: {e}"))?;
+            }
+            item.policy = Some(policy);
         }
         BUCKET_LIFECYCLE_CONFIG => {
             set_imported_config_string(&mut item.expiry_lc_config, config_file, data)?;
@@ -1617,6 +1621,21 @@ mod import_persist_tests {
     }
 
     #[test]
+    fn imported_cors_policy_uses_the_same_actions_for_storage_and_replication() {
+        let metadata = BucketMetadata::new("restored-bucket");
+        let mut data = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","NotAction":["S3:GETBUCKETCORS","s3:PutBucketCORS"],"Resource":"arn:aws:s3:::restored-bucket"}]}"#.to_vec();
+        let item = prepare_imported_config("restored-bucket", &metadata, BUCKET_POLICY_CONFIG, &mut data)
+            .expect("prepare policy")
+            .expect("policy replication");
+        let stored: serde_json::Value = serde_json::from_slice(&data).expect("stored JSON");
+        assert_eq!(
+            stored["Statement"][0]["NotAction"],
+            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors"])
+        );
+        assert_eq!(item.policy, Some(stored));
+    }
+
+    #[test]
     fn imported_configs_are_scheduled_for_site_replication() {
         let updated_at = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(42);
         let mut metadata = BucketMetadata::new("restored-bucket");
@@ -1631,8 +1650,8 @@ mod import_persist_tests {
 
         let mut items = imported_configs_to_persist(&metadata)
             .into_iter()
-            .filter_map(|(config_file, data)| {
-                imported_config_to_site_replication_item("restored-bucket", &metadata, config_file, &data)
+            .filter_map(|(config_file, mut data)| {
+                prepare_imported_config("restored-bucket", &metadata, config_file, &mut data)
                     .expect("site replication item should encode")
             })
             .collect::<Vec<_>>();
@@ -1666,8 +1685,8 @@ mod import_persist_tests {
 
         let has_site_replication_item = imported_configs_to_persist(&metadata)
             .into_iter()
-            .filter_map(|(config_file, data)| {
-                imported_config_to_site_replication_item("restored-bucket", &metadata, config_file, &data)
+            .filter_map(|(config_file, mut data)| {
+                prepare_imported_config("restored-bucket", &metadata, config_file, &mut data)
                     .expect("unsupported configs should be skipped")
             })
             .next()

@@ -270,7 +270,7 @@ impl TryFrom<&str> for Action {
         if value == "*" {
             return Ok(Self::All);
         }
-        if value.starts_with(Self::S3_PREFIX) {
+        if value.starts_with(Self::S3_PREFIX) || value.starts_with("S3:") {
             Ok(Self::S3Action(
                 S3Action::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
             ))
@@ -385,7 +385,7 @@ pub enum S3Action {
     GetBucketPolicyAction,
     #[strum(serialize = "s3:GetBucketPublicAccessBlock")]
     GetBucketPublicAccessBlockAction,
-    #[strum(to_string = "s3:GetBucketCors", serialize = "s3:GetBucketCORS")]
+    #[strum(serialize = "s3:GetBucketCors", ascii_case_insensitive)]
     GetBucketCorsAction,
     #[strum(serialize = "s3:GetBucketAcl")]
     GetBucketAclAction,
@@ -431,7 +431,7 @@ pub enum S3Action {
     PutBucketPolicyAction,
     #[strum(serialize = "s3:PutBucketPublicAccessBlock")]
     PutBucketPublicAccessBlockAction,
-    #[strum(to_string = "s3:PutBucketCors", serialize = "s3:PutBucketCORS")]
+    #[strum(serialize = "s3:PutBucketCors", ascii_case_insensitive)]
     PutBucketCorsAction,
     #[strum(serialize = "s3:PutObject")]
     PutObjectAction,
@@ -948,6 +948,27 @@ pub enum KmsAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_cors_actions_accept_mixed_case_and_serialize_for_older_readers() {
+        for (input, canonical) in [
+            ("S3:gEtBucketCOrS", "s3:GetBucketCors"),
+            ("s3:putbucketcors", "s3:PutBucketCors"),
+            ("S3:PUTBUCKETCORS", "s3:PutBucketCors"),
+        ] {
+            let action = Action::try_from(input).expect("CORS action should parse");
+            assert_eq!(action, Action::try_from(canonical).expect("canonical action"));
+            assert_eq!(serde_json::to_value(action).expect("serialize action"), canonical);
+        }
+        for invalid in [
+            "s3:putbucketcorsRules",
+            "s3:GetBucketCors ",
+            "iam:PutBucketCors",
+            "S3:PUTOBJECT",
+        ] {
+            assert!(Action::try_from(invalid).is_err(), "unexpected action {invalid}");
+        }
+    }
 
     #[test]
     fn blanket_s3_wildcard_does_not_grant_force_delete() {
