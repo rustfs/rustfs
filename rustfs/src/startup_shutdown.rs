@@ -747,6 +747,8 @@ pub(crate) struct StartupShutdownServices {
     pub(crate) vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
     #[cfg(feature = "internode-transport")]
     pub(crate) peer_control: Option<std::sync::Arc<crate::storage_api::startup::storage::InstalledControlService>>,
+    #[cfg(feature = "swift")]
+    pub(crate) swift_expiration_worker: Option<rustfs_protocols::swift::expiration_worker::GlobalExpirationWorkerHandle>,
     pub(crate) capacity: Option<CapacityBackgroundTasks>,
     pub(crate) table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
     pub(crate) table_maintenance: Option<crate::table_catalog::PeriodicMaintenanceRuntime>,
@@ -771,6 +773,8 @@ pub(crate) async fn run_startup_shutdown_sequence(
             vector_maintenance,
             #[cfg(feature = "internode-transport")]
             peer_control,
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
             capacity: capacity_tasks,
             table_maintenance,
             scanner_cleanup,
@@ -779,8 +783,16 @@ pub(crate) async fn run_startup_shutdown_sequence(
             table_rename_recovery,
         } = background_tasks;
         ctx.cancel();
+        // Stop the Swift expiration worker as soon as the shutdown token fires,
+        // before peer/disk monitors, scanners, AHM, notifier, and audit teardown.
+        // In-flight Swift writes only enqueue tracking entries and cannot respawn
+        // an unowned worker.
+        #[cfg(feature = "swift")]
+        if let Some(handle) = swift_expiration_worker {
+            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
+        }
 
-        // Stop long-lived peer/disk background monitors while the runtime and tracing
+        // Stop long-lived peer/disk monitors while the runtime and tracing
         // subscriber are still alive, so the `tracing::Span` each monitor holds is
         // dropped here instead of during worker-thread TLS destruction at runtime
         // teardown (which can panic in the fmt layer's `on_close`; see issue #4264).
@@ -939,10 +951,6 @@ pub(crate) async fn run_startup_shutdown_sequence(
             &mut front_failures,
         )
         .await;
-        // HTTP listeners have drained, so no further Swift writes can start or
-        // re-track the worker; join it before storage and background teardown.
-        #[cfg(feature = "swift")]
-        rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker().await;
         let front_result = front_failures;
         let (maintenance_result, recovery_result, vector_result) = tokio::join!(
             stop_catalog_background_task(table_maintenance),
@@ -1080,8 +1088,6 @@ async fn release_embedded_runtime_after_drain(
     table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
     vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
 ) {
-    #[cfg(feature = "swift")]
-    rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker().await;
     let (rename_result, vector_result) = tokio::join!(
         stop_catalog_background_task(table_rename_recovery),
         stop_catalog_background_task(vector_maintenance),
@@ -1098,15 +1104,27 @@ async fn release_embedded_runtime_after_drain(
     }
 }
 
+pub(crate) struct EmbeddedShutdownWorkers {
+    pub(crate) table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
+    pub(crate) vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
+    #[cfg(feature = "swift")]
+    pub(crate) swift_expiration_worker: Option<rustfs_protocols::swift::expiration_worker::GlobalExpirationWorkerHandle>,
+}
+
 pub(crate) fn run_embedded_server_drop_cleanup(
     runtime: &tokio::runtime::Handle,
     ctx: &CancellationToken,
     shutdown_handle: &mut Option<ShutdownHandle>,
     temp_dir: &mut Option<PathBuf>,
     runtime_owner: Option<EmbeddedRuntimeOwner>,
-    table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
-    vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
+    workers: EmbeddedShutdownWorkers,
 ) {
+    let EmbeddedShutdownWorkers {
+        table_rename_recovery,
+        vector_maintenance,
+        #[cfg(feature = "swift")]
+        swift_expiration_worker,
+    } = workers;
     ctx.cancel();
     if let Some(shutdown_handle) = shutdown_handle.as_ref() {
         shutdown_handle.signal();
@@ -1114,11 +1132,14 @@ pub(crate) fn run_embedded_server_drop_cleanup(
 
     let shutdown_handle = shutdown_handle.take();
     let temp_dir = temp_dir.take();
-    runtime.spawn(finish_embedded_server_cleanup(
-        shutdown_handle,
-        temp_dir,
-        release_embedded_runtime_after_drain(runtime_owner, table_rename_recovery, vector_maintenance),
-    ));
+    let process_cleanup = async move {
+        #[cfg(feature = "swift")]
+        if let Some(handle) = swift_expiration_worker {
+            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
+        }
+        release_embedded_runtime_after_drain(runtime_owner, table_rename_recovery, vector_maintenance).await;
+    };
+    runtime.spawn(finish_embedded_server_cleanup(shutdown_handle, temp_dir, process_cleanup));
 }
 
 async fn finish_embedded_server_cleanup<F>(shutdown_handle: Option<ShutdownHandle>, temp_dir: Option<PathBuf>, process_cleanup: F)
@@ -1152,9 +1173,14 @@ pub(crate) async fn run_embedded_server_shutdown(
     shutdown_handle: &mut Option<ShutdownHandle>,
     temp_dir: &mut Option<PathBuf>,
     runtime_owner: Option<EmbeddedRuntimeOwner>,
-    table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
-    vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
+    workers: EmbeddedShutdownWorkers,
 ) {
+    let EmbeddedShutdownWorkers {
+        table_rename_recovery,
+        vector_maintenance,
+        #[cfg(feature = "swift")]
+        swift_expiration_worker,
+    } = workers;
     info!(
         target: "rustfs::embedded",
         component = LOG_COMPONENT_EMBEDDED,
@@ -1165,6 +1191,10 @@ pub(crate) async fn run_embedded_server_shutdown(
     );
 
     ctx.cancel();
+    #[cfg(feature = "swift")]
+    if let Some(handle) = swift_expiration_worker {
+        rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
+    }
 
     if let Some(shutdown_handle) = shutdown_handle.as_ref() {
         shutdown_handle.signal();
@@ -1720,8 +1750,12 @@ mod tests {
             &mut shutdown_handle,
             &mut owned_temp_path,
             None,
-            Some(recovery),
-            None,
+            super::EmbeddedShutdownWorkers {
+                table_rename_recovery: Some(recovery),
+                vector_maintenance: None,
+                #[cfg(feature = "swift")]
+                swift_expiration_worker: None,
+            },
         );
 
         tokio::time::timeout(Duration::from_secs(1), observed_rx)

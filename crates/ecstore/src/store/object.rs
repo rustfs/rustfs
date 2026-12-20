@@ -6346,11 +6346,15 @@ impl ECStore {
     ) -> Result<ObjectInfo> {
         check_del_obj_args(bucket, object)?;
 
-        if (opts.lifecycle_delete_all.is_some() || opts.hourly_expiry_target.is_some()) && self.ctx.lock_manager().is_disabled() {
+        if (opts.lifecycle_delete_all.is_some() || opts.hourly_expiry_target.is_some() || opts.swift_expiration_target.is_some())
+            && self.ctx.lock_manager().is_disabled()
+        {
             let message = if opts.lifecycle_delete_all.is_some() {
                 "lifecycle delete-all requires namespace locking"
-            } else {
+            } else if opts.hourly_expiry_target.is_some() {
                 "current-version lifecycle expiry requires namespace locking"
+            } else {
+                "swift expiration delete requires namespace locking"
             };
             return Err(Error::other(message));
         }
@@ -6464,6 +6468,25 @@ impl ECStore {
             if !expected.matches(&current)
                 || crate::bucket::lifecycle::bucket_lifecycle_ops::lifecycle_replication_blocks_action(&current)
             {
+                return Err(StorageError::PreconditionFailed);
+            }
+        }
+        if let Some(expected) = &opts.swift_expiration_target {
+            // Recheck the observed generation and current x-delete-at under the
+            // object write lock. Same-ETag overwrites and metadata updates must
+            // invalidate a stale expiration deletion.
+            let (current, _) = self
+                .get_latest_object_info_for_conditional_write(
+                    bucket,
+                    object,
+                    &ObjectOptions {
+                        no_lock: true,
+                        metadata_cache_safe: false,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if !expected.matches(&current) {
                 return Err(StorageError::PreconditionFailed);
             }
         }

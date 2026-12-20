@@ -671,9 +671,9 @@ pub mod object {
         RangedDecompressReader, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition,
         ResolvedEcBlockSize, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, ScannerPublicationCommitScope,
         ScannerPublicationCommitStartError, ScannerPublicationCommitState, ShardIntegrityWriteMode, StreamConsumer,
-        WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len, is_supported_ec_block_size,
-        lookup_get_object_body_cache_hook, parse_ec_block_size_hint, register_get_object_body_cache_hook,
-        register_object_mutation_hook, resolve_ec_block_size_hint, take_ec_block_size_hint,
+        SwiftExpirationTarget, WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len,
+        is_supported_ec_block_size, lookup_get_object_body_cache_hook, parse_ec_block_size_hint,
+        register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint, take_ec_block_size_hint,
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
     pub use crate::store::{

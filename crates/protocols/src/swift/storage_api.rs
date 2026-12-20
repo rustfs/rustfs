@@ -63,6 +63,7 @@ pub(crate) mod object {
     pub(crate) use super::storage_contracts::{
         BucketOperations, BucketOptions, HTTPPreconditions, HTTPRangeSpec, ObjectIO, ObjectOperations,
     };
+    pub(crate) use rustfs_ecstore::api::object::SwiftExpirationTarget;
 }
 
 pub(crate) mod public_api {

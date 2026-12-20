@@ -228,6 +228,8 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             local_trace_capture,
             iam_bootstrap,
             enable_scanner,
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
         } = service_runtime;
 
         info!(
@@ -299,6 +301,8 @@ pub(crate) async fn run_startup_runtime_lifecycle(
                 table_rename_recovery,
                 #[cfg(feature = "internode-transport")]
                 peer_control: peer_control.take(),
+                #[cfg(feature = "swift")]
+                swift_expiration_worker: Some(swift_expiration_worker),
             },
             shutdown_token,
         )

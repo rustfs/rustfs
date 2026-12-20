@@ -3626,6 +3626,7 @@ impl SetDisks {
             || opts.delete_replication.is_some()
             || opts.lifecycle_expiry_policy.is_some()
             || opts.hourly_expiry_target.is_some()
+            || opts.swift_expiration_target.is_some()
             || opts.scanner_publication_commit_scope.is_some()
             || opts.conditional_delete_generations.is_some()
         {

@@ -26968,6 +26968,26 @@ async fn lifecycle_expiry_requires_namespace_locking_before_mutation() {
                 .contains("current-version lifecycle expiry requires namespace locking")
         );
 
+        let swift_expiry_opts = ObjectOptions {
+            swift_expiration_target: Some(Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                original.version_id,
+                original.data_dir,
+                original.mod_time,
+                original.etag.clone(),
+                100,
+            ))),
+            ..Default::default()
+        };
+        let swift_expiry_error = store
+            .delete_object_with_tier_delete_journal(bucket, object, swift_expiry_opts)
+            .await
+            .expect_err("swift expiration delete must reject disabled namespace locking");
+        assert!(
+            swift_expiry_error
+                .to_string()
+                .contains("swift expiration delete requires namespace locking")
+        );
+
         let err = store
             .delete_object_with_tier_delete_journal(bucket, object, delete_opts)
             .await
@@ -26982,6 +27002,130 @@ async fn lifecycle_expiry_requires_namespace_locking_before_mutation() {
         assert_eq!(tier_delete_journal_count(store).await, 0, "rejected delete-all must not prepare journals");
     })
     .await;
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+#[serial_test::serial(storage_class_env)]
+fn swift_expiration_delete_requires_observed_generation_and_delete_at() {
+    run_large_stack_async_test("swift-expiration-target", || async {
+        temp_env::async_with_vars([("RUSTFS_LOCK_ENABLED", Some("true"))], async {
+            let temp_dir = tempfile::tempdir().expect("create swift expiration store dir");
+            let (_ctx, store, _shutdown) =
+                without_storage_class_env(build_isolated_test_store(temp_dir.path(), "swift-expiration-target", &[4])).await;
+            crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+            let bucket = "swift-expiration-target-bucket";
+            let object = "object";
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("bucket should be created");
+            let metadata = std::collections::HashMap::from([("x-delete-at".to_string(), "100".to_string())]);
+            let put_opts = ObjectOptions {
+                user_defined: metadata.clone(),
+                ..Default::default()
+            };
+            let mut reader = PutObjReader::from_vec(b"same-etag-body".to_vec());
+            let original = store.pools[0]
+                .put_object(bucket, object, &mut reader, &put_opts)
+                .await
+                .expect("object should be written");
+            let no_lock_opts = ObjectOptions {
+                no_lock: true,
+                ..Default::default()
+            };
+            let observed = store
+                .handle_get_object_info(bucket, object, &no_lock_opts)
+                .await
+                .expect("observed object info");
+            assert_eq!(observed.etag, original.etag);
+
+            let wrong_delete_at = Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                observed.version_id,
+                observed.data_dir,
+                observed.mod_time,
+                observed.etag.clone(),
+                999,
+            ));
+            let err = store
+                .handle_delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        swift_expiration_target: Some(wrong_delete_at),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("changed x-delete-at must reject the conditional delete");
+            assert!(matches!(err, Error::PreconditionFailed), "unexpected error: {err}");
+            assert!(
+                store.handle_get_object_info(bucket, object, &no_lock_opts).await.is_ok(),
+                "rejected conditional delete must retain the object"
+            );
+
+            // A same-content overwrite preserves the ETag but changes the observed
+            // generation fields; the old expiration target must no longer match.
+            let mut reader = PutObjReader::from_vec(b"same-etag-body".to_vec());
+            store.pools[0]
+                .put_object(bucket, object, &mut reader, &put_opts)
+                .await
+                .expect("same-content overwrite");
+            let overwritten = store
+                .handle_get_object_info(bucket, object, &no_lock_opts)
+                .await
+                .expect("overwritten object info");
+            assert_eq!(overwritten.etag, observed.etag, "same content keeps the ETag");
+            assert_ne!(overwritten.data_dir, observed.data_dir, "overwrite changes data_dir");
+            let stale_generation = Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                observed.version_id,
+                observed.data_dir,
+                observed.mod_time,
+                observed.etag.clone(),
+                100,
+            ));
+            let err = store
+                .handle_delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        swift_expiration_target: Some(stale_generation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("same-ETag overwrite must invalidate the observed generation");
+            assert!(matches!(err, Error::PreconditionFailed), "unexpected error: {err}");
+            assert!(
+                store.handle_get_object_info(bucket, object, &no_lock_opts).await.is_ok(),
+                "stale generation delete must retain the overwritten object"
+            );
+
+            let matching = Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                overwritten.version_id,
+                overwritten.data_dir,
+                overwritten.mod_time,
+                overwritten.etag.clone(),
+                100,
+            ));
+            store
+                .handle_delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        swift_expiration_target: Some(matching),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("matching generation and x-delete-at should delete");
+            assert!(
+                store.handle_get_object_info(bucket, object, &no_lock_opts).await.is_err(),
+                "matching conditional delete removes the object"
+            );
+        })
+        .await;
+    });
 }
 
 #[cfg(feature = "test-util")]

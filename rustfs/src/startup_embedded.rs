@@ -22,7 +22,7 @@ use crate::{
     startup_server::{
         EmbeddedStartupConfig, init_embedded_startup_listen_context, prepare_embedded_startup_config, start_embedded_http_server,
     },
-    startup_services::init_embedded_startup_runtime_services,
+    startup_services::{EmbeddedStartupServiceRuntime, init_embedded_startup_runtime_services},
     startup_shutdown::signal_embedded_startup_shutdown,
     startup_storage::{init_embedded_startup_storage_foundation, init_embedded_startup_storage_runtime},
     storage_api::server::http::ServerContextSlot,
@@ -87,6 +87,8 @@ pub(crate) struct EmbeddedStartedServer {
     pub(crate) shutdown_handle: ShutdownHandle,
     pub(crate) cancel_token: CancellationToken,
     pub(crate) temp_dir: Option<PathBuf>,
+    #[cfg(feature = "swift")]
+    pub(crate) swift_expiration_worker: rustfs_protocols::swift::expiration_worker::GlobalExpirationWorkerHandle,
 }
 
 #[derive(Debug)]
@@ -204,6 +206,13 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
             signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
             init_error(err)
         })?;
+        let EmbeddedStartupServiceRuntime {
+            table_rename_recovery,
+            vector_maintenance,
+            iam_bootstrap,
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
+        } = service_runtime;
 
         // Publish this server's root credentials into its own application context
         // (backlog#1052 S6) so its request path authenticates against its own
@@ -211,9 +220,9 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
         // server's process-global credentials.
         publish_embedded_server_credentials(&credentials_slot, &identity.access_key, &identity.secret_key);
 
-        if let Err(err) = publish_embedded_startup_ready(service_runtime.iam_bootstrap, listen_context.readiness.as_ref()).await {
+        if let Err(err) = publish_embedded_startup_ready(iam_bootstrap, listen_context.readiness.as_ref()).await {
             #[cfg(feature = "swift")]
-            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker().await;
+            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(swift_expiration_worker).await;
             crate::pool_reload::unregister_runtime(&credentials_slot);
             signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
             return Err(EmbeddedStartupError::Init(format!("runtime readiness: {err}")));
@@ -227,8 +236,8 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
 
         Ok(EmbeddedStartedServer {
             server_ctx: credentials_slot,
-            table_rename_recovery: service_runtime.table_rename_recovery,
-            vector_maintenance: service_runtime.vector_maintenance,
+            table_rename_recovery,
+            vector_maintenance,
             bound_addr,
             access_key: identity.access_key,
             secret_key: identity.secret_key,
@@ -236,6 +245,8 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
             shutdown_handle,
             cancel_token,
             temp_dir: temp_dir_guard.map(|guard| guard.keep()),
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
         })
     }
     .boxed()
