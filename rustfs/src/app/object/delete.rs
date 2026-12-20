@@ -374,6 +374,26 @@ fn replica_delete_fanout_state<'a>(
     .boxed()
 }
 
+const BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK: &str =
+    "x-amz-bypass-governance-retention is only applicable to Object Lock enabled buckets.";
+
+async fn require_object_lock_for_bypass_governance(bucket: &str, headers: &http::HeaderMap) -> S3Result<()> {
+    if !headers.contains_key(rustfs_utils::http::AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE) {
+        return Ok(());
+    }
+    match load_bucket_object_lock_config_state(bucket).await? {
+        metadata_sys::ObjectLockConfigState::Configured { .. } => Ok(()),
+        metadata_sys::ObjectLockConfigState::ConfirmedAbsent => Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            BYPASS_GOVERNANCE_WITHOUT_OBJECT_LOCK,
+        )),
+        metadata_sys::ObjectLockConfigState::Fabricated => Err(rustfs_s3_types::S3Error::with_message(
+            S3ErrorCode::InternalError,
+            "Failed to load Object Lock configuration",
+        )),
+    }
+}
+
 /// Whether this delete may clear GOVERNANCE retention on the addressed version.
 ///
 /// An explicit bypass header was already authorized for `s3:BypassGovernanceRetention`
@@ -895,6 +915,7 @@ impl DefaultObjectUsecase {
                 return result;
             }
             envelope.install_bucket_generation(bucket_generation?);
+            require_object_lock_for_bypass_governance(&bucket, envelope.headers()).await?;
             let bucket_lock_enabled = object_lock_checks_required(&bucket).await;
 
             let delete_config_snapshot = Arc::new(
@@ -1422,6 +1443,7 @@ impl DefaultObjectUsecase {
                 .map_err(ApiError::from)?;
         opts.delete_replication_config_snapshot = Some(Arc::clone(&delete_config_snapshot));
         let bypass_governance = delete_may_bypass_governance(&mut envelope, &opts).await?;
+        require_object_lock_for_bypass_governance(&bucket, envelope.headers()).await?;
         opts.object_lock_delete = Some(StorageObjectLockDeleteOptions { bypass_governance });
         apply_bucket_generation_guard(&envelope, &bucket, &mut opts)?;
         let force_delete = opts.delete_prefix;
