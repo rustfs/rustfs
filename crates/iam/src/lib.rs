@@ -144,6 +144,7 @@ pub(crate) async fn notify_iam_load_user(access_key: &str, temp: bool) -> Vec<Ia
             .is_ok();
         let result = if should_fail {
             vec![IamNotificationPeerErr {
+                host: "peer.test:9000".to_owned(),
                 err: Some(IamEcstoreError::other("peer notification failed")),
             }]
         } else {
