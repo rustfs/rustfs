@@ -40,6 +40,27 @@ UPGRADES = {
 MACOS_ALLOWED_DYLIB_PREFIXES = ("/usr/lib/", "/System/Library/")
 CONSOLE_PERMISSIONS_CHECK_ID = "console-smoke"
 CONSOLE_PERMISSIONS_ACTION = "s3:ListAllMyBuckets"
+CONSOLE_PERMISSIONS_DEFAULT_BUCKET = "console-contract-probe"
+
+
+def console_permissions_checks(bucket=CONSOLE_PERMISSIONS_DEFAULT_BUCKET):
+    return [
+        {"id": CONSOLE_PERMISSIONS_CHECK_ID, "action": CONSOLE_PERMISSIONS_ACTION},
+        {"id": "bucket-policy-put", "action": "s3:PutBucketPolicy", "bucket": bucket, "authType": "REST-HEADER"},
+        {"id": "bucket-policy-delete", "action": "s3:DeleteBucketPolicy", "bucket": bucket, "authType": "REST-HEADER"},
+        {"id": "bucket-encryption", "action": "s3:PutBucketEncryption", "bucket": bucket, "authType": "REST-HEADER"},
+        {"id": "bucket-cors-aws", "action": "s3:PutBucketCORS", "bucket": bucket, "authType": "REST-HEADER"},
+        {"id": "bucket-cors", "action": "s3:PutBucketCors", "bucket": bucket, "authType": "REST-HEADER"},
+        {"id": "bucket-tagging", "action": "s3:PutBucketTagging", "bucket": bucket, "authType": "REST-HEADER"},
+        {"id": "bucket-versioning", "action": "s3:PutBucketVersioning", "bucket": bucket, "authType": "REST-HEADER"},
+        {"id": "bucket-quota", "action": "admin:SetBucketQuota"},
+        {
+            "id": "bucket-object-lock",
+            "action": "s3:PutBucketObjectLockConfiguration",
+            "bucket": bucket,
+            "authType": "REST-HEADER",
+        },
+    ]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -269,7 +290,7 @@ def _parse_json_response(method, path, content_type, body):
         raise ValueError(f"{method} {path} returned invalid JSON: {error}") from None
 
 
-def verify_console_api_contract(opener, console_endpoint, access, secret):
+def verify_console_api_contract(opener, console_endpoint, access, secret, bucket=CONSOLE_PERMISSIONS_DEFAULT_BUCKET):
     """Probe Console backend and Admin v3/v4 API routes served on the Console listener."""
     version_path = "/rustfs/console/version"
     try:
@@ -298,8 +319,9 @@ def verify_console_api_contract(opener, console_endpoint, access, secret):
     c.require(isinstance(info_payload, dict) and bool(info_payload), f"GET {info_path} did not return a non-empty JSON object")
 
     permissions_path = "/rustfs/admin/v4/account/permissions"
+    expected_checks = console_permissions_checks(bucket)
     permissions_request = json.dumps(
-        {"checks": [{"id": CONSOLE_PERMISSIONS_CHECK_ID, "action": CONSOLE_PERMISSIONS_ACTION}]},
+        {"checks": expected_checks},
         separators=(",", ":"),
     ).encode("utf-8")
     perm_status, perm_ct, perm_body = signed_request(
@@ -316,11 +338,17 @@ def verify_console_api_contract(opener, console_endpoint, access, secret):
     perm_payload = _parse_json_response("POST", permissions_path, perm_ct, perm_body)
     results = perm_payload.get("results") if isinstance(perm_payload, dict) else None
     c.require(
-        isinstance(results, list)
-        and len(results) == 1
-        and isinstance(results[0], dict)
-        and results[0].get("id") == CONSOLE_PERMISSIONS_CHECK_ID
-        and results[0].get("decision") == "allowed",
+        isinstance(results, list) and len(results) == len(expected_checks),
+        f"POST {permissions_path} returned unexpected permission decision payload",
+    )
+    by_id = {
+        item.get("id"): item.get("decision")
+        for item in results
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    c.require(
+        len(by_id) == len(expected_checks)
+        and all(by_id.get(item["id"]) == "allowed" for item in expected_checks),
         f"POST {permissions_path} returned unexpected permission decision payload",
     )
     return (
@@ -373,11 +401,13 @@ def native(inputs, archive, target, output):
                         time.sleep(0.5)
                 else:
                     raise ValueError("candidate did not become ready within 60 seconds")
-                console_api = verify_console_api_contract(opener, f"http://127.0.0.1:{console}", access, secret)
                 bucket = "/release-" + os.urandom(8).hex()
                 endpoint = f"http://127.0.0.1:{api}"
                 content = os.urandom(1024)
                 s3_request(opener, endpoint, "PUT", bucket, access, secret)
+                console_api = verify_console_api_contract(
+                    opener, f"http://127.0.0.1:{console}", access, secret, bucket=bucket.lstrip("/"),
+                )
                 s3_request(opener, endpoint, "PUT", bucket + "/roundtrip", access, secret, content)
                 c.require(s3_request(opener, endpoint, "GET", bucket + "/roundtrip", access, secret) == content, "S3 round-trip bytes differ")
                 s3_request(opener, endpoint, "DELETE", bucket + "/roundtrip", access, secret)

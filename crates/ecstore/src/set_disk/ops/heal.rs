@@ -5076,10 +5076,9 @@ impl SetDisks {
                         repair_marker_source: true,
                         discard_superseded_write_backups: true,
                         transaction_guard: transaction_guard.clone(),
-                        namespace_owner: (!opts.dry_run).then(|| {
+                        deferred_lock_owner: (!opts.dry_run).then(|| {
                             Arc::new((
                                 scope.clone(),
-                                self.ctx.begin_namespace_commit_for_bucket(bucket),
                                 _write_lock_guard.clone(),
                                 transaction_guard.clone(),
                             )) as Arc<dyn Send + Sync>
@@ -5388,11 +5387,7 @@ impl SetDisks {
                 crate::set_disk::DeleteRecoveryContext {
                     discard_superseded_write_backups: true,
                     transaction_guard: Some(transaction_guard),
-                    namespace_owner: Some(Arc::new((
-                        scope.clone(),
-                        self.ctx.begin_namespace_commit_for_bucket(bucket),
-                        namespace_owner,
-                    ))),
+                    deferred_lock_owner: Some(Arc::new((scope.clone(), namespace_owner))),
                     ..crate::set_disk::DeleteRecoveryContext::new(Some(scope.incarnation), &|| {
                         scope.check().is_ok() && can_commit()
                     })

@@ -4799,6 +4799,91 @@ mod test {
     }
 
     #[tokio::test]
+    async fn cors_action_aliases_preserve_policy_semantics() {
+        let get = Args {
+            account: "user",
+            groups: &None,
+            action: Action::S3Action(S3Action::GetBucketCorsAction),
+            bucket: "bucket",
+            conditions: &HashMap::new(),
+            is_owner: false,
+            object: "",
+            claims: &HashMap::new(),
+            deny_only: false,
+        };
+        let put = Args {
+            action: Action::S3Action(S3Action::PutBucketCorsAction),
+            ..get.clone()
+        };
+        let delete = Args {
+            action: Action::S3Action(S3Action::DeleteBucketCorsAction),
+            ..get.clone()
+        };
+        let list = Args {
+            action: Action::S3Action(S3Action::ListBucketAction),
+            ..get.clone()
+        };
+
+        let aws_spelling = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketCORS","s3:PutBucketCORS","s3:DeleteBucketCORS"],"Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy naming AWS uppercase CORS actions parses");
+        assert!(aws_spelling.is_allowed(&get).await);
+        assert!(aws_spelling.is_allowed(&put).await);
+        assert!(aws_spelling.is_allowed(&delete).await);
+        assert!(!aws_spelling.is_allowed(&list).await);
+
+        let stored = serde_json::to_value(crate::policy::PolicyDoc::new(aws_spelling)).expect("serialize stored IAM policy");
+        assert_eq!(
+            stored["Policy"]["Statement"][0]["Action"],
+            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors", "s3:DeleteBucketCors"])
+        );
+
+        let mixed_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketCors","s3:PutBucketCors","s3:DeleteBucketCors"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"s3:PutBucketCORS","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy mixing RustFS and AWS CORS spellings parses");
+        assert!(mixed_deny.is_allowed(&get).await);
+        assert!(!mixed_deny.is_allowed(&put).await);
+        assert!(mixed_deny.is_allowed(&delete).await);
+
+        let bucket_policy: BucketPolicy = serde_json::from_slice(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Principal":"*","Action":"s3:PutBucketCORS","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("bucket policy naming s3:PutBucketCORS parses");
+        assert!(
+            bucket_policy
+                .is_allowed(&BucketPolicyArgs {
+                    account: "user",
+                    groups: &None,
+                    action: Action::S3Action(S3Action::PutBucketCorsAction),
+                    bucket: "bucket",
+                    conditions: &HashMap::new(),
+                    is_owner: false,
+                    object: "",
+                })
+                .await
+        );
+
+        assert!(
+            Policy::parse_config(
+                br#"{"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutBucketCORSRules","Resource":"arn:aws:s3:::bucket"}
+                ]}"#
+            )
+            .is_err(),
+            "unknown CORS action names stay rejected"
+        );
+    }
+
+    #[tokio::test]
     async fn force_delete_actions_require_an_explicit_grant() {
         let wildcard = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#,

@@ -378,3 +378,118 @@ fn cold_bucket_service_order_is_an_optional_map_field_for_old_readers() {
             .is_none()
     );
 }
+
+#[test]
+fn cold_bucket_service_current_cycle_observation_adds_no_debt_while_stale_observation_does() {
+    use crate::data_usage_define::{DataUsageCacheSource, DataUsageScanIdentity, DataUsageScanPlanDigest};
+
+    let buckets = inventory();
+    let round = Arc::new(ScannerBucketServiceRound::new(restore(None, &buckets)));
+    let ctx = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(&ctx, Default::default());
+    let work = || BucketWorkGuard::new(Arc::new(AtomicUsize::new(3)), CancellationToken::new());
+
+    let source = DataUsageCacheSource::new(0, 0);
+    let plan = DataUsageScanPlanDigest([41; 32]);
+    let identity = DataUsageScanIdentity {
+        version: 1,
+        bucket_incarnation: Uuid::from_u128(41),
+        set_layout: DataUsageScanPlanDigest([42; 32]),
+        publication_epoch: 1,
+        tier_registry_generation: 0,
+        scan_mode: HealScanMode::Normal,
+    };
+
+    let build_observed_cache = |bucket_name: &str, obs_epoch: u64, obs_cycle: u64| {
+        let mut cache = DataUsageCache::default();
+        cache.prepare_bucket_checkpoint(bucket_name, obs_cycle, obs_epoch, source, plan, identity);
+        cache.replace(
+            bucket_name,
+            "",
+            DataUsageEntry {
+                objects: 5,
+                size: 500,
+                ..Default::default()
+            },
+        );
+        cache.info.last_update = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100));
+        invalidate_completed_usage_watch_cache(&mut cache, plan);
+        cache
+    };
+
+    // bucket-02 produced a fresh complete observation in the current (EPOCH, cycle=7) turn.
+    let fresh_cache = build_observed_cache("bucket-02", EPOCH, 7);
+    assert!(
+        fresh_cache.info.scan_observation_recorded_this_turn,
+        "recording a fresh observation must set scan_observation_recorded_this_turn"
+    );
+    let mut fresh_work = work();
+    fresh_work.claim_service(round.clone(), "bucket-02", ctx.clone(), budget.clone());
+    if super::super::io_cache::current_cycle_observation_excuses_failure_debt(
+        fresh_cache.completed_bucket_observation(),
+        fresh_cache.info.scan_observation_recorded_this_turn,
+        EPOCH,
+        7,
+    ) {
+        fresh_work.mark_service_interrupted();
+    }
+    drop(fresh_work);
+
+    // bucket-03 carries only a stale observation from cycle=6 when cycle=7 stayed partial.
+    let mut stale_cache = build_observed_cache("bucket-03", EPOCH, 6);
+    stale_cache.prepare_bucket_checkpoint("bucket-03", 7, EPOCH, source, plan, identity);
+    let mut stale_work = work();
+    stale_work.claim_service(round.clone(), "bucket-03", ctx.clone(), budget.clone());
+    if super::super::io_cache::current_cycle_observation_excuses_failure_debt(
+        stale_cache.completed_bucket_observation(),
+        stale_cache.info.scan_observation_recorded_this_turn,
+        EPOCH,
+        7,
+    ) {
+        stale_work.mark_service_interrupted();
+    }
+    drop(stale_work);
+
+    // bucket-04 produced a Turn-1 observation in (EPOCH, cycle=7), persisted it, and then
+    // failed in Turn-2 of the SAME (EPOCH, cycle=7) without recording a fresh observation.
+    let turn1_cache = build_observed_cache("bucket-04", EPOCH, 7);
+    let turn2_reloaded = DataUsageCache::unmarshal(&turn1_cache.marshal_msg().expect("serialize")).expect("reload");
+    assert!(
+        !turn2_reloaded.info.scan_observation_recorded_this_turn,
+        "reloading a persisted cache for Turn-2 must clear scan_observation_recorded_this_turn"
+    );
+    assert!(
+        turn2_reloaded.completed_bucket_observation().is_some(),
+        "Turn-1 observation remains readable on disk across turns"
+    );
+    let mut turn2_work = work();
+    turn2_work.claim_service(round.clone(), "bucket-04", ctx, budget);
+    if super::super::io_cache::current_cycle_observation_excuses_failure_debt(
+        turn2_reloaded.completed_bucket_observation(),
+        turn2_reloaded.info.scan_observation_recorded_this_turn,
+        EPOCH,
+        7,
+    ) {
+        turn2_work.mark_service_interrupted();
+    }
+    drop(turn2_work);
+
+    let partial = HashSet::from(["bucket-02".to_string(), "bucket-03".to_string(), "bucket-04".to_string()]);
+    let ledger = round
+        .settle(&HashSet::new(), &HashSet::new(), &partial)
+        .expect("three buckets were served");
+    assert_eq!(
+        ledger.buckets["bucket-02"].failure_debt, 0,
+        "a fresh current-cycle mixed observation must not accrue bucket_failure_debt"
+    );
+    assert_eq!(ledger.buckets["bucket-02"].service_quanta, 1, "its fair service turn was still spent");
+    assert_eq!(ledger.buckets["bucket-02"].last_certified, None, "observation is not certification");
+    assert_eq!(
+        ledger.buckets["bucket-03"].failure_debt, 1,
+        "an incomplete turn carrying only an older observation must still record debt"
+    );
+    assert_eq!(
+        ledger.buckets["bucket-04"].failure_debt, 1,
+        "a Turn-2 failure in the same cycle must not be excused by a reloaded Turn-1 observation"
+    );
+}

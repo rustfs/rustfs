@@ -33722,9 +33722,12 @@ mod delete_objects_lock_gating_tests {
         let mixed_disks: Vec<Option<DiskStore>> = disk_stores.into_iter().map(Some).collect();
 
         let calls = crate::set_disk::disk_call_counters::observe(present_key);
+        // Exercise the local hit, not the 50 ms fallback when the blocking read is slow.
+        tokio::time::pause();
         let present = set_disks
             .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, present_key, false)
             .await;
+        tokio::time::resume();
         assert!(present.is_none(), "present local object must never report clean absence");
         assert_eq!(
             calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),

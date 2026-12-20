@@ -3900,6 +3900,11 @@ pub enum DeleteRecoveryAction {
     FinishReplacedMarker {
         successor: DeleteRecoveryVersionIdentity,
     },
+    /// Restore only certified markers after a later purge removed the source.
+    RollbackMarkersAfterPurge {
+        successor: Uuid,
+        markers: Vec<FileInfo>,
+    },
 }
 
 /// A complete inventory or a work-limit refusal. No public discovery cursor is allocated.
@@ -4080,6 +4085,7 @@ impl DeleteRecoveryRpcOperation {
                     DeleteRecoveryAction::AdoptCommit { .. }
                     | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
                     | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. }
                     | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             })
@@ -4093,6 +4099,7 @@ impl DeleteRecoveryRpcOperation {
                     DeleteRecoveryAction::AdoptCommit { .. }
                     | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
                     | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. }
                     | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             } => rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
