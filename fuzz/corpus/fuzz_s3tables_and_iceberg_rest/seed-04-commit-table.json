@@ -1,0 +1,1 @@
+{"requirements":[{"type":"assert-table-uuid","uuid":"0190a1b2-c3d4-7e5f-8000-112233445566"}],"updates":[{"action":"set-properties","updates":{"write.format.default":"parquet"}}]}

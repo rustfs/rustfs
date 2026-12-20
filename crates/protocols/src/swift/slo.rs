@@ -72,7 +72,7 @@ impl SLOManifest {
 
     /// Calculate total assembled size
     pub fn total_size(&self) -> u64 {
-        self.segments.iter().map(|s| s.size_bytes).sum()
+        self.segments.iter().fold(0u64, |acc, s| acc.saturating_add(s.size_bytes))
     }
 
     /// Calculate SLO ETag: "{MD5(concat_etags)}-{count}"
@@ -1161,5 +1161,27 @@ mod tests {
             .await
             .expect_err("manifest exceeding MAX_SLO_SEGMENTS must fail");
         assert!(matches!(err, SwiftError::BadRequest(_)));
+    }
+
+    #[test]
+    fn test_slo_total_size_saturates_on_overflow() {
+        let manifest = SLOManifest {
+            segments: vec![
+                SLOSegment {
+                    path: "/c/s1".to_string(),
+                    size_bytes: u64::MAX,
+                    etag: "a".to_string(),
+                    range: None,
+                },
+                SLOSegment {
+                    path: "/c/s2".to_string(),
+                    size_bytes: 1,
+                    etag: "b".to_string(),
+                    range: None,
+                },
+            ],
+            created_at: None,
+        };
+        assert_eq!(manifest.total_size(), u64::MAX);
     }
 }

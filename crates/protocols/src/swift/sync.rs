@@ -167,13 +167,13 @@ impl SyncStatus {
     /// Record successful sync
     pub fn record_success(&mut self, timestamp: u64, objects_count: u64) {
         self.last_sync = Some(timestamp);
-        self.objects_synced += objects_count;
+        self.objects_synced = self.objects_synced.saturating_add(objects_count);
         self.last_error = None;
     }
 
     /// Record sync failure
     pub fn record_failure(&mut self, error_msg: String) {
-        self.sync_failures += 1;
+        self.sync_failures = self.sync_failures.saturating_add(1);
         self.last_error = Some(error_msg);
     }
 }
@@ -217,11 +217,12 @@ impl SyncQueueEntry {
 
     /// Calculate next retry time with exponential backoff
     pub fn schedule_retry(&mut self, current_time: u64) {
-        self.retry_count += 1;
+        self.retry_count = self.retry_count.saturating_add(1);
 
         // Exponential backoff: 1m, 2m, 4m, 8m, 16m, max 1 hour
-        let backoff_seconds = std::cmp::min(60 * (1 << (self.retry_count - 1)), 3600);
-        self.next_retry = current_time + backoff_seconds;
+        let shift = (self.retry_count - 1).min(6);
+        let backoff_seconds = std::cmp::min(60u64 * (1u64 << shift), 3600);
+        self.next_retry = current_time.saturating_add(backoff_seconds);
 
         debug!(event = EVENT_SWIFT_SYNC_RETRY_STATE, component = LOG_COMPONENT_PROTOCOLS, subsystem = LOG_SUBSYSTEM_SWIFT_SYNC, state = "scheduled", retry_count = self.retry_count, object = %self.object, backoff_seconds, "swift sync retry state changed");
     }
@@ -494,5 +495,15 @@ mod tests {
 
         // Wrong key
         assert!(!verify_sync_signature(path, "wrongkey", &signature));
+    }
+
+    #[test]
+    fn test_schedule_retry_high_count_does_not_overflow() {
+        let mut entry = SyncQueueEntry::new("obj".to_string(), "etag".to_string(), 100);
+        for _ in 0..80 {
+            entry.schedule_retry(u64::MAX - 10);
+        }
+        assert_eq!(entry.retry_count, 80);
+        assert_eq!(entry.next_retry, u64::MAX);
     }
 }

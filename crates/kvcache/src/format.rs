@@ -82,7 +82,7 @@ fn tombstone_from(flags: u16) -> KvResult<bool> {
 /// Bytes an entry occupies in its segment: one header block plus the value
 /// rounded up to whole blocks.
 pub const fn entry_footprint(value_len: u64) -> u64 {
-    BLOCK_SIZE as u64 + (value_len.div_ceil(BLOCK_SIZE as u64) * BLOCK_SIZE as u64)
+    (BLOCK_SIZE as u64).saturating_add(value_len.div_ceil(BLOCK_SIZE as u64).saturating_mul(BLOCK_SIZE as u64))
 }
 
 pub(crate) fn check_key(key: &str) -> KvResult<()> {
@@ -190,6 +190,10 @@ pub(crate) fn decode_footer(bytes: &[u8]) -> KvResult<Vec<(u64, EntryMeta)>> {
         return Err(corrupt("checksum"));
     }
     let count = u32_at(bytes, 8) as usize;
+    let max_records = (body - FOOTER_FIXED) / (FOOTER_RECORD_FIXED + 1);
+    if count > max_records {
+        return Err(corrupt("truncated record"));
+    }
     let mut entries = Vec::with_capacity(count);
     let mut at = FOOTER_FIXED;
     for _ in 0..count {
@@ -347,7 +351,19 @@ mod tests {
         // A 0.88 MB KV page wastes less than one block.
         let page = 880 * 1024 + 123;
         assert!(entry_footprint(page) - page < 2 * BLOCK_SIZE as u64);
+        assert_eq!(entry_footprint(u64::MAX), u64::MAX);
         assert!(check_key("").is_err());
+
+        // Regression: a valid-CRC footer claiming u32::MAX entries must fail closed
+        // without attempting an unbounded Vec::with_capacity allocation.
+        let mut crafted = Vec::with_capacity(FOOTER_FIXED + 4);
+        crafted.extend_from_slice(FOOTER_MAGIC);
+        crafted.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        crafted.extend_from_slice(&0u16.to_le_bytes());
+        crafted.extend_from_slice(&u32::MAX.to_le_bytes());
+        let crc = crc32c(&crafted);
+        crafted.extend_from_slice(&crc.to_le_bytes());
+        assert!(decode_footer(&crafted).is_err());
         assert!(check_key(&"k".repeat(MAX_KEY_LEN + 1)).is_err());
         assert!(check_key("ok").is_ok());
     }

@@ -1,0 +1,1 @@
+{"enabled":true,"source":{"provider":"s3","endpoint":"https://s3.amazonaws.com","region":"us-east-1","bucket":"legacy-bkt"}}

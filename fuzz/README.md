@@ -174,3 +174,25 @@ The `corpus_smoke` integration test replays each of these targets' checked-in se
 | `fuzz_extract_quota` | Bucket quota wire round-trips preserve protocol and limits; single archive members above the bucket limit and overflowing cumulative sizes are never admitted alongside path containment invariants. |
 | `fuzz_filemeta_version_history` | Writes, markers and exact-version deletes preserve version identity and ordering after reload. A shared data directory can be reclaimed only after the last owner is deleted. |
 | `fuzz_lifecycle_version_selection` | Noncurrent expiry respects retention, filters, replication, and legal hold. Changing or removing the rule invalidates its previously issued expiry decision. |
+
+## Extended OSS-Fuzz domain targets
+
+Optional libFuzzer dictionaries live under `fuzz/dictionaries/<target>.dict` and are passed automatically by `scripts/fuzz/run.sh`.
+
+| Target | Observable result |
+| --- | --- |
+| `fuzz_multiprotocol_wire` | Exercises FTPS/SFTP/WebDAV configuration and SFTP packet framing plus OpenStack Swift SLO manifests, TempURL/FormPost signatures, ACLs, expiration overflow guards, exponential retry backoff bounds, and StaticWeb HTML escaping. |
+| `fuzz_s3tables_and_iceberg_rest` | Exercises S3 Tables bucket/ARN validation, Apache Iceberg REST catalog DTOs, `%1F` namespace decoding, context-bound REST page tokens, and storage credential/internal error redaction. |
+| `fuzz_s3vectors_protocol` | Exercises all 22 S3 Vectors REST routes, finite `f32` vector & metadata validation, and `RFSVPG01` pagination session differential SHA-256 digests and HMAC tamper rejection. |
+| `fuzz_internode_protos` | Exercises FlatBuffers `PingBody` zero-copy verification, bounded Heal-Control MessagePack envelopes, Scoped Dirty Usage / Usage Watch validators, and `node_service` Protobuf canonical bodies and redacted `Debug` formatting. |
+| `fuzz_rio_v2_compress_and_dare` | Exercises MinIO-compatible S2 index framing, streaming S2 compression/decompression, and DARE v2 64 KiB package AEAD round-trips, bit-flip rejection, and truncation detection. |
+| `fuzz_kv_and_object_cache` | Exercises `rustfs-kvcache` `AlignedBuf`, bounded `scan_segment` footer parsing, differential `KvStore` operations, and `rustfs-object-data-cache` write-anchor isolation and generational eviction tokens. |
+| `fuzz_trusted_proxies_forwarding` | Exercises `Forwarded` (RFC 7239), `X-Forwarded-For`, `X-Real-IP`, CIDR hop chains, IPv4-mapped IPv6 equivalence, and untrusted direct-peer anti-spoofing invariants. |
+| `fuzz_crypto_jwt_encdec_license` | Exercises `rustfs-crypto` single-envelope and multi-chunk DARE stream encryption, HS512 JWT `alg: none` / secret rejection, and RSASSA-PSS signed license token verification. |
+| `fuzz_sse_and_tls_material` | Exercises SSE-C / SSE-S3 / SSE-KMS header mutual exclusion, case-insensitive metadata stripping, sealed KMS config decoding, and `rustfs-tls-runtime` X.509 DER/PEM and fingerprint checks. |
+| `fuzz_iam_federation_and_keystone` | Exercises `Credentials` dual-timestamp serde and Unicode-safe secret masking, IAM MFA TOTP/recovery anti-replay and lockout, `Delegation` policy-injection rejection, `FederatedProfile` HTTPS sanitization, and Keystone tenant prefixing. |
+| `fuzz_aws_chunked_and_checksums` | Exercises all 9 `rustfs-checksums` algorithms across arbitrary chunk splits, differential parity against `rustfs-rio::Checksum`, and `X-Amz-Trailer` streaming EOF verification. |
+| `fuzz_s3_headers_tagging_and_governance` | Exercises `HTTPRangeSpec` `i64` bounds, 64-bit SWAR ASCII case-folding parity, S3 Tagging query/XML round-trips, `BucketConfigXml` idempotence, Object Lock `COMPLIANCE` non-bypassability, and security governance matrices. |
+| `fuzz_migration_and_site_replication` | Exercises differential two-stream `ListThroughMerger` pagination against a `(Local ∪ Source)` oracle, framed continuation tokens, Azure SharedKey canonicalization, and site-replication endpoint/deletion-mark/repair invariants. |
+| `fuzz_distributed_lock_and_config` | Exercises 27-byte `CacheFenceStamp` codecs, `FastObjectLockManager` mutual exclusion and `all_or_nothing` batch rollback, `ServerConfig`/`KVS` round-trips, and `rustfs-madmin` trust-boundary and redaction invariants. |
+| `fuzz_diagnostics_cgroup_and_vendored` | Exercises `rustfs-log-analyzer` archive bomb limits and IP/credential redaction, Unix cgroup/procfs parsers, `rustfs-zip` lossless lookahead sniffing, `vendor/nkeys` Ed25519/XKey codecs, and `zstd-compat` cross-tenant context isolation. |

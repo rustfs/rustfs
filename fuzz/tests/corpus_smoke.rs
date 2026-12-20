@@ -823,6 +823,7 @@ fn smoke_fuzz_s3_sigv4_and_xml() {
     }
 }
 
+#[cfg(feature = "s3-select")]
 #[test]
 fn smoke_fuzz_s3_select_sql() {
     rustfs_fuzz::verify_s3_select_dos_guards();
@@ -982,3 +983,124 @@ fn smoke_fuzz_multipart_list_parts_quorum_issue_10678() {
         rustfs_fuzz::fuzz_multipart_list_parts_quorum(&input);
     }
 }
+
+macro_rules! register_domain_fuzz_smoke {
+    ($test_name:ident, $target_str:literal, $func:path, $seed:literal, $count:literal) => {
+        #[test]
+        fn $test_name() {
+            let committed = committed_corpus($target_str);
+            for (_, input) in &committed {
+                $func(input);
+            }
+            for input in synthetic_corpus($seed, $count) {
+                $func(&input);
+            }
+        }
+    };
+}
+
+register_domain_fuzz_smoke!(
+    smoke_fuzz_multiprotocol_wire,
+    "fuzz_multiprotocol_wire",
+    rustfs_fuzz::fuzz_multiprotocol_wire,
+    0xA101_5F70_0001,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_s3tables_and_iceberg_rest,
+    "fuzz_s3tables_and_iceberg_rest",
+    rustfs_fuzz::fuzz_s3tables_and_iceberg_rest,
+    0xA102_1CEB_0002,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_s3vectors_protocol,
+    "fuzz_s3vectors_protocol",
+    rustfs_fuzz::fuzz_s3vectors_protocol,
+    0xA103_7EC7_0003,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_internode_protos,
+    "fuzz_internode_protos",
+    rustfs_fuzz::fuzz_internode_protos,
+    0xA104_F1A7_0004,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_rio_v2_compress_and_dare,
+    "fuzz_rio_v2_compress_and_dare",
+    rustfs_fuzz::fuzz_rio_v2_compress_and_dare,
+    0xA105_DA2E_0005,
+    24
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_kv_and_object_cache,
+    "fuzz_kv_and_object_cache",
+    rustfs_fuzz::fuzz_kv_and_object_cache,
+    0xA106_CACE_0006,
+    16
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_trusted_proxies_forwarding,
+    "fuzz_trusted_proxies_forwarding",
+    rustfs_fuzz::fuzz_trusted_proxies_forwarding,
+    0xA107_9208_0007,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_crypto_jwt_encdec_license,
+    "fuzz_crypto_jwt_encdec_license",
+    rustfs_fuzz::fuzz_crypto_jwt_encdec_license,
+    0xA108_C297_0008,
+    16
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_sse_and_tls_material,
+    "fuzz_sse_and_tls_material",
+    rustfs_fuzz::fuzz_sse_and_tls_material,
+    0xA109_55E7_0009,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_iam_federation_and_keystone,
+    "fuzz_iam_federation_and_keystone",
+    rustfs_fuzz::fuzz_iam_federation_and_keystone,
+    0xA10A_1A4F_000A,
+    24
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_aws_chunked_and_checksums,
+    "fuzz_aws_chunked_and_checksums",
+    rustfs_fuzz::fuzz_aws_chunked_and_checksums,
+    0xA10B_C4EC_000B,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_s3_headers_tagging_and_governance,
+    "fuzz_s3_headers_tagging_and_governance",
+    rustfs_fuzz::fuzz_s3_headers_tagging_and_governance,
+    0xA10C_5360_000C,
+    32
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_migration_and_site_replication,
+    "fuzz_migration_and_site_replication",
+    rustfs_fuzz::fuzz_migration_and_site_replication,
+    0xA10D_0D45_000D,
+    24
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_distributed_lock_and_config,
+    "fuzz_distributed_lock_and_config",
+    rustfs_fuzz::fuzz_distributed_lock_and_config,
+    0xA10E_10C4_000E,
+    24
+);
+register_domain_fuzz_smoke!(
+    smoke_fuzz_diagnostics_cgroup_and_vendored,
+    "fuzz_diagnostics_cgroup_and_vendored",
+    rustfs_fuzz::fuzz_diagnostics_cgroup_and_vendored,
+    0xA10F_D1A6_000F,
+    20
+);
