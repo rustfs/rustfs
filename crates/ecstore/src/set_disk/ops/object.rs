@@ -15179,9 +15179,17 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 read.await
             },
         );
-        let snapshot = read.await.map_err(|e| to_object_err(e, vec![bucket, object]))?;
-
-        let oi = snapshot.into_object_info(bucket, object, opts.versioned || opts.version_suspended);
+        let started = tracing::enabled!(target: "rustfs_diag_object_metadata", tracing::Level::DEBUG).then(Instant::now);
+        debug!(target: "rustfs_diag_object_metadata", pool = self.pool_index, set = self.set_index,
+            no_lock = opts.no_lock, "Object metadata read started");
+        let snapshot = read.await;
+        if let Some(started) = started {
+            debug!(target: "rustfs_diag_object_metadata", pool = self.pool_index, set = self.set_index,
+                elapsed_ms = started.elapsed().as_millis(), ok = snapshot.is_ok(), "Object metadata read finished");
+        }
+        let oi = snapshot
+            .map_err(|e| to_object_err(e, vec![bucket, object]))?
+            .into_object_info(bucket, object, opts.versioned || opts.version_suspended);
 
         Ok(oi)
     }
