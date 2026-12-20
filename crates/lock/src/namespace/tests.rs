@@ -1691,7 +1691,7 @@ async fn test_namespace_lock_distributed_read_lock_returns_after_quorum_without_
     drop(write_guard_2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_failure_retries_and_cleans_up_late_successes() {
     let manager_fast = Arc::new(GlobalLockManager::new());
     let manager_slow = Arc::new(GlobalLockManager::new());
@@ -1720,9 +1720,8 @@ async fn test_namespace_lock_distributed_failure_retries_and_cleans_up_late_succ
         started.elapsed() >= Duration::from_millis(250),
         "write lock should retry before final quorum failure"
     );
-    let err_str = err.to_string().to_lowercase();
     assert!(
-        err_str.contains("quorum") || err_str.contains("not reached"),
+        matches!(err, LockError::QuorumNotReached { required: 3, .. }),
         "expected quorum failure, got: {err}"
     );
 
