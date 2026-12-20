@@ -63,7 +63,7 @@ impl Served for dto::DeleteObject {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::delete_object(&bound, request.into_input()).await;
+                return bucket_engine::delete_object(&bound, request.into_input(), envelope.headers()).await;
             }
             let log_error = super::error::object_error_logger("DeleteObject", request.context().transport_extensions().clone());
             let output = DefaultObjectUsecase::with_context(context)

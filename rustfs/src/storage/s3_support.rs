@@ -175,7 +175,12 @@ pub(crate) fn apply_default_lock_retention_metadata(
 }
 
 pub(crate) async fn load_bucket_object_lock_config_state(bucket: &str) -> S3Result<ObjectLockConfigState> {
-    map_bucket_object_lock_config_state(bucket, metadata_sys::get_object_lock_config_state(bucket).await)
+    // Metadata authority already distinguishes a missing bucket from a missing
+    // lock configuration; map a concurrently removed bucket to NoSuchBucket.
+    let Some(result) = metadata_sys::find_object_lock_config_state(bucket).await.transpose() else {
+        return Err(ApiError::from(StorageError::BucketNotFound(bucket.to_owned())).into());
+    };
+    map_bucket_object_lock_config_state(bucket, result)
 }
 
 pub(crate) fn map_bucket_object_lock_config_state(
