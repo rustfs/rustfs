@@ -15,7 +15,10 @@
 use crate::admin::handlers::supervise_admin_mutation;
 use crate::admin::handlers::target_descriptor::AdminTargetSpec;
 use crate::admin::runtime_sources::{AppContext, current_app_context, current_object_store_handle_for_context};
-use crate::admin::service::config::with_runtime_config_reload_lock;
+use crate::admin::service::config::{
+    preflight_dynamic_config_reload_for_context, signal_dynamic_config_reload_checked_for_context,
+    with_runtime_config_reload_lock,
+};
 use crate::admin::storage_api::config::{
     read_admin_server_config_snapshot, read_existing_admin_server_config_no_lock, save_admin_server_config_snapshot,
     with_admin_server_config_read_lock,
@@ -82,9 +85,34 @@ pub(crate) fn apply_audit_runtime_config(specs: &[AdminTargetSpec], config: Conf
     })
 }
 
+fn resolve_audit_target_subsystem(specs: &[AdminTargetSpec], target_type: &str) -> String {
+    specs
+        .iter()
+        .find(|spec| spec.subsystem.eq_ignore_ascii_case(target_type))
+        .map(|spec| spec.subsystem)
+        .unwrap_or(target_type)
+        .to_ascii_lowercase()
+}
+
+fn combine_audit_convergence_results(local: S3Result<()>, peer: S3Result<()>) -> S3Result<()> {
+    match (local, peer) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(_)) => Err(s3_error!(
+            InternalError,
+            "audit target update completed locally but peer convergence failed"
+        )),
+        (Err(err), Ok(())) => Err(err),
+        (Err(err), Err(_)) => {
+            let message = err.message().unwrap_or("audit target update failed");
+            Err(s3_error!(InternalError, "{}; peer convergence also failed", message))
+        }
+    }
+}
+
 fn update_audit_config_and_reload_for_context<F>(
     context: Option<&AppContext>,
     specs: &[AdminTargetSpec],
+    target_type: &str,
     modifier: F,
 ) -> BoxFuture<'static, S3Result<()>>
 where
@@ -94,47 +122,65 @@ where
         return Box::pin(std::future::ready(Err(s3_error!(InternalError, "server storage not initialized"))));
     };
     let specs = specs.to_vec();
+    let subsystem = resolve_audit_target_subsystem(&specs, target_type);
+    let owned_context = context.cloned();
     Box::pin(async move {
         let mut modifier = modifier;
         supervise_admin_mutation("audit config update", async move {
-            let snapshot = read_admin_server_config_snapshot(store.clone())
-                .await
-                .map_err(|e| s3_error!(InternalError, "failed to read server config: {}", e))?;
-            let mut config = snapshot.config.clone();
+            let context_ref = owned_context.as_ref();
+            preflight_dynamic_config_reload_for_context(context_ref, &subsystem).await?;
 
-            if !modifier(&mut config) {
-                return Ok(());
+            let local_result = async {
+                let snapshot = read_admin_server_config_snapshot(store.clone())
+                    .await
+                    .map_err(|e| s3_error!(InternalError, "failed to read server config: {}", e))?;
+                let mut config = snapshot.config.clone();
+
+                if !modifier(&mut config) {
+                    return Ok(());
+                }
+
+                let persisted = save_admin_server_config_snapshot(store.clone(), &config, &snapshot)
+                    .await
+                    .map_err(|e| s3_error!(InternalError, "failed to save audit config: {}", e))?
+                    .persisted();
+                drop(snapshot);
+
+                let read_store = store.clone();
+                with_runtime_config_reload_lock(async move {
+                    let latest =
+                        with_admin_server_config_read_lock(store, move || read_existing_admin_server_config_no_lock(read_store))
+                            .await
+                            .map_err(|e| s3_error!(InternalError, "failed to lock server config for audit reload: {}", e))?
+                            .map_err(|e| {
+                                s3_error!(InternalError, "failed to read latest server config for audit reload: {}", e)
+                            })?;
+
+                    apply_audit_runtime_config(&specs, latest).await
+                })
+                .await
+                .map_err(|e| audit_config_convergence_error(persisted, e))?;
+                Ok(())
             }
+            .await;
 
-            let persisted = save_admin_server_config_snapshot(store.clone(), &config, &snapshot)
-                .await
-                .map_err(|e| s3_error!(InternalError, "failed to save audit config: {}", e))?
-                .persisted();
-            drop(snapshot);
-
-            let read_store = store.clone();
-            with_runtime_config_reload_lock(async move {
-                let latest =
-                    with_admin_server_config_read_lock(store, move || read_existing_admin_server_config_no_lock(read_store))
-                        .await
-                        .map_err(|e| s3_error!(InternalError, "failed to lock server config for audit reload: {}", e))?
-                        .map_err(|e| s3_error!(InternalError, "failed to read latest server config for audit reload: {}", e))?;
-
-                apply_audit_runtime_config(&specs, latest).await
-            })
-            .await
-            .map_err(|e| audit_config_convergence_error(persisted, e))
+            let peer_result = signal_dynamic_config_reload_checked_for_context(context_ref, &subsystem).await;
+            combine_audit_convergence_results(local_result, peer_result)
         })
         .await
     })
 }
 
-pub(crate) fn update_audit_config_and_reload<F>(specs: &[AdminTargetSpec], modifier: F) -> BoxFuture<'static, S3Result<()>>
+pub(crate) fn update_audit_config_and_reload<F>(
+    specs: &[AdminTargetSpec],
+    target_type: &str,
+    modifier: F,
+) -> BoxFuture<'static, S3Result<()>>
 where
     F: FnMut(&mut Config) -> bool + Send + 'static,
 {
     let context = current_app_context();
-    update_audit_config_and_reload_for_context(context.as_deref(), specs, modifier)
+    update_audit_config_and_reload_for_context(context.as_deref(), specs, target_type, modifier)
 }
 
 pub(crate) fn set_audit_target_config(
@@ -145,7 +191,8 @@ pub(crate) fn set_audit_target_config(
 ) -> BoxFuture<'static, S3Result<()>> {
     let subsystem = subsystem.to_lowercase();
     let target_name = target_name.to_lowercase();
-    update_audit_config_and_reload(specs, move |config| {
+    let subsystem_for_reload = subsystem.clone();
+    update_audit_config_and_reload(specs, &subsystem_for_reload, move |config| {
         config
             .0
             .entry(subsystem.clone())
@@ -162,7 +209,8 @@ pub(crate) fn remove_audit_target_config(
 ) -> BoxFuture<'static, S3Result<()>> {
     let subsystem = subsystem.to_lowercase();
     let target_name = target_name.to_lowercase();
-    update_audit_config_and_reload(specs, move |config| {
+    let subsystem_for_reload = subsystem.clone();
+    update_audit_config_and_reload(specs, &subsystem_for_reload, move |config| {
         let mut changed = false;
         if let Some(targets) = config.0.get_mut(&subsystem) {
             if targets.remove(&target_name).is_some() {
@@ -180,14 +228,17 @@ pub(crate) fn remove_audit_target_config(
 mod tests {
     use super::*;
     use crate::admin::handlers::target_descriptor::admin_target_spec_from_builtin;
-    use crate::admin::runtime_sources::{IamInterface, KmsInterface};
+    use crate::admin::runtime_sources::{IamInterface, KmsInterface, NotificationSystemInterface};
     use crate::admin::storage_api::config::{read_admin_config_without_migrate, save_admin_server_config};
     use crate::admin::storage_api::error::StorageError;
+    use crate::admin::storage_api::runtime_sources::NotificationSys;
+    use crate::storage_api::cluster::EndpointServerPools;
     use rustfs_config::audit::AUDIT_WEBHOOK_SUB_SYS;
     use rustfs_config::server_config::KVS;
     use rustfs_config::{ENABLE_KEY, EnableState, SCANNER_CYCLE, SCANNER_SUB_SYS, WEBHOOK_ENDPOINT, WEBHOOK_QUEUE_DIR};
     use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
     use rustfs_kms::KmsServiceManager;
+    use rustfs_s3_types::S3ErrorCode;
     use rustfs_targets::catalog::builtin::builtin_audit_target_admin_descriptors;
     use std::sync::Arc;
     use std::time::Duration;
@@ -210,6 +261,14 @@ mod tests {
     impl KmsInterface for TestKms {
         fn handle(&self) -> Arc<KmsServiceManager> {
             Arc::new(KmsServiceManager::new())
+        }
+    }
+
+    struct TestNotificationSystemInterface(Arc<NotificationSys>);
+
+    impl NotificationSystemInterface for TestNotificationSystemInterface {
+        fn handle(&self) -> Option<Arc<NotificationSys>> {
+            Some(self.0.clone())
         }
     }
 
@@ -274,7 +333,7 @@ mod tests {
         let older_context = context.clone();
         let older = tokio::spawn(async move {
             let specs = audit_specs();
-            update_audit_config_and_reload_for_context(Some(older_context.as_ref()), &specs, |config| {
+            update_audit_config_and_reload_for_context(Some(older_context.as_ref()), &specs, SCANNER_SUB_SYS, |config| {
                 config
                     .0
                     .entry(SCANNER_SUB_SYS.to_string())
@@ -322,6 +381,80 @@ mod tests {
         let targets = system.list_targets().await;
         assert!(targets.iter().any(|target| target.contains("latest")), "active targets: {targets:?}");
         system.close().await.expect("audit system should stop after the test");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn audit_target_mutation_preflights_peers_before_persisting() {
+        let temp_dir = TempDir::new().expect("audit config temp dir");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(temp_dir.path())
+            .disk_count(1)
+            .init_bucket_metadata(false)
+            .build()
+            .await;
+        save_admin_server_config(env.ecstore.clone(), &Config::new())
+            .await
+            .expect("persist baseline server config");
+
+        let mut notification_system = NotificationSys::new(EndpointServerPools::default()).await;
+        notification_system.peer_clients.push(None);
+        let context = AppContext::new(env.ecstore.clone(), Arc::new(TestIam), Arc::new(TestKms))
+            .with_test_notification_system_interface(Arc::new(TestNotificationSystemInterface(Arc::new(notification_system))));
+        let specs = audit_specs();
+
+        let err = update_audit_config_and_reload_for_context(Some(&context), &specs, AUDIT_WEBHOOK_SUB_SYS, |config| {
+            let mut kvs = KVS::new();
+            kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
+            config
+                .0
+                .entry(AUDIT_WEBHOOK_SUB_SYS.to_string())
+                .or_default()
+                .insert("primary".to_string(), kvs);
+            true
+        })
+        .await
+        .expect_err("peer preflight failure must block audit target mutation");
+        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+        assert!(
+            err.message()
+                .unwrap_or_default()
+                .contains("do not support dynamic config convergence"),
+            "unexpected preflight error: {err}"
+        );
+        let persisted = read_admin_config_without_migrate(env.ecstore.clone())
+            .await
+            .expect("read persisted server config");
+        assert!(
+            !persisted
+                .0
+                .get(AUDIT_WEBHOOK_SUB_SYS)
+                .is_some_and(|targets| targets.contains_key("primary")),
+            "preflight failure must leave the persisted config unchanged"
+        );
+    }
+
+    #[test]
+    fn audit_convergence_helper_reports_local_and_peer_failures() {
+        assert!(combine_audit_convergence_results(Ok(()), Ok(())).is_ok());
+
+        let peer_only = combine_audit_convergence_results(Ok(()), Err(s3_error!(InternalError, "peer reload failed")))
+            .expect_err("local success with peer failure must fail");
+        assert_eq!(peer_only.code(), &S3ErrorCode::InternalError);
+        assert!(peer_only.message().unwrap_or_default().contains("peer convergence failed"));
+
+        let local_only = combine_audit_convergence_results(Err(s3_error!(InternalError, "local apply failed")), Ok(()))
+            .expect_err("local failure must be preserved");
+        assert!(local_only.message().unwrap_or_default().contains("local apply failed"));
+
+        let both = combine_audit_convergence_results(
+            Err(s3_error!(InternalError, "local apply failed")),
+            Err(s3_error!(InternalError, "peer reload failed")),
+        )
+        .expect_err("both failures must be reported");
+        let message = both.message().unwrap_or_default();
+        assert!(message.contains("local apply failed"));
+        assert!(message.contains("peer convergence also failed"));
     }
 
     #[test]
