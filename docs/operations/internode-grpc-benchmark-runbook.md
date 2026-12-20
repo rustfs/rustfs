@@ -57,8 +57,8 @@ Run **before** at the baseline column and **after** at the enabled column, every
 | P0 stream window | `RUSTFS_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE` | `0` | unset (`DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE`) |
 | P0 conn window | `RUSTFS_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE` | `0` | unset (`DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE`) |
 | P0 msg limit | `RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE` | `4194304` (tonic default) | unset (RustFS default, see `rustfs/src/server/http.rs`) |
-| P1 isolation | `RUSTFS_INTERNODE_CHANNEL_ISOLATION` | `false` (default) | `true` |
-| P1 bulk pool | `RUSTFS_INTERNODE_BULK_CHANNELS` | unset | `2` |
+| P1 isolation | `RUSTFS_INTERNODE_CHANNEL_ISOLATION` | `false` (shared channel) | `true` (default) |
+| P1 bulk pool | `RUSTFS_INTERNODE_BULK_CHANNELS` | unset (unused) | `2` (default `4`) |
 | P2 msgpack-only | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED` | both `false` (default) | per the convergence runbook |
 | P2 inline-data renames | `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` | `false` (default), pinned in `before` and `rollback` | unset in `request-only`, `canary` and `after`. Enable separately only with confirmed connection affinity. Fleet confirmation takes precedence. |
 | P2 per-peer msgpack | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY` | both `false` (default), with `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false` | both `true`, fleet confirmation `false`, stable direct/affine peer connections only |
@@ -106,6 +106,8 @@ Group slots by `fanout_id` and use `trace_id` to join the request trace when ava
 
 These settings apply when `RUSTFS_INTERNODE_CHANNEL_ISOLATION=true` selects an isolated bulk cache key. Control and dedicated recovery channels use their existing transport settings. Defaults preserve the existing transport behavior.
 
+For a stock baseline, unset both P1 variables. RustFS isolates bulk traffic by default and uses four bulk channels per peer. The P1 driver compares a shared channel with two dedicated bulk channels per peer. To measure pool size alone, keep isolation enabled on both runs and change only `RUSTFS_INTERNODE_BULK_CHANNELS`.
+
 P1 phase files clear bulk-specific overrides so an isolation experiment inherits the same common RPC window policy on both legs. For a separate bulk-tuning experiment, apply the chosen override after the phase file and include it in the effective configuration record.
 
 | Environment variable | Default | Scope |
@@ -146,6 +148,7 @@ The [channel benchmark](../../crates/protos/examples/internode_channel_bench.rs)
 
 ```bash
 cargo build --release -p rustfs-protos --example internode_channel_bench
+env -u RUSTFS_INTERNODE_CHANNEL_ISOLATION -u RUSTFS_INTERNODE_BULK_CHANNELS target/release/examples/internode_channel_bench 16 256 262144 2
 RUSTFS_INTERNODE_CHANNEL_ISOLATION=false target/release/examples/internode_channel_bench 16 256 262144 2
 RUSTFS_INTERNODE_CHANNEL_ISOLATION=true RUSTFS_INTERNODE_BULK_CHANNELS=2 target/release/examples/internode_channel_bench 16 256 262144 2
 ```

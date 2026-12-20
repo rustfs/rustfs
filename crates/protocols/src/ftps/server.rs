@@ -245,7 +245,7 @@ where
 
         // libunftp's listen() binds to the address and runs the loop
         let bind_addr = self.config.bind_addr.to_string();
-        let server_handle = tokio::spawn(async move {
+        let mut server_handle = tokio::spawn(async move {
             if let Err(e) = server.listen(bind_addr).await {
                 error!(
                     event = EVENT_FTPS_RUNTIME_STATE,
@@ -262,7 +262,7 @@ where
 
         // Wait for shutdown signal or server failure
         tokio::select! {
-            result = server_handle => {
+            result = &mut server_handle => {
                 let _ = reload_shutdown_tx.send(true);
                 match result {
                     Ok(Ok(())) => {
@@ -309,9 +309,55 @@ where
                     "FTPS shutdown requested"
                 );
                 let _ = reload_shutdown_tx.send(true);
-                // libunftp listen() is not easily cancellable gracefully without dropping the future.
-                // The select! dropping server_handle will close the listener.
-                Ok(())
+                // Abort the listener task and await it so the bound socket is
+                // dropped before shutdown is reported as complete.
+                server_handle.abort();
+                match server_handle.await {
+                    Ok(Ok(())) => {
+                        debug!(
+                            event = EVENT_FTPS_SERVER_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_FTPS_SERVER,
+                            state = "stopped",
+                            result = "ok",
+                            "FTPS server stopped"
+                        );
+                        Ok(())
+                    }
+                    Ok(Err(e)) => {
+                        error!(
+                            event = EVENT_FTPS_RUNTIME_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_FTPS_SERVER,
+                            result = "internal_error",
+                            error = %e,
+                            "ftps runtime state changed"
+                        );
+                        Err(e)
+                    }
+                    Err(e) if e.is_cancelled() => {
+                        debug!(
+                            event = EVENT_FTPS_SERVER_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_FTPS_SERVER,
+                            state = "stopped",
+                            result = "aborted",
+                            "FTPS server stopped"
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        error!(
+                            event = EVENT_FTPS_RUNTIME_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_FTPS_SERVER,
+                            result = "task_failed",
+                            error = %e,
+                            "ftps runtime state changed"
+                        );
+                        Err(FtpsInitError::Bind(std::io::Error::other(e.to_string())))
+                    }
+                }
             }
         }
     }
@@ -697,6 +743,63 @@ mod tests {
 
         shutdown_tx.send(()).expect("signal shutdown");
         server_task.await.expect("server task").expect("clean server exit");
+    }
+
+    #[tokio::test]
+    async fn ftps_shutdown_releases_listener_bind() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.expect("reserve FTP port");
+        let bind_addr = reservation.local_addr().expect("FTP addr");
+        drop(reservation);
+
+        let server = FtpsServer::new(
+            FtpsConfig {
+                bind_addr,
+                tls_enabled: false,
+                ftps_required: false,
+                ..Default::default()
+            },
+            DummyBackend::new(),
+        )
+        .await
+        .expect("create FTPS server");
+
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let server_task = tokio::spawn(async move {
+            server
+                .start_with_auth(shutdown_rx, Arc::new(AllowAllTestAuth), Arc::new(TestUserProvider))
+                .await
+        });
+
+        let stream = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match TcpStream::connect(bind_addr).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("FTP listener ready");
+        drop(stream);
+
+        shutdown_tx.send(()).expect("signal shutdown");
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server task")
+            .expect("clean server exit");
+
+        let rebound = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match TcpListener::bind(bind_addr).await {
+                    Ok(listener) => break listener,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("listener port must be released after shutdown");
+        drop(rebound);
     }
 
     #[tokio::test]

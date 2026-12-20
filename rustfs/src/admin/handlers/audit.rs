@@ -319,7 +319,7 @@ impl Operation for AuditTargetConfig {
 
         let mutation_target_type = target_type.to_lowercase();
         let mutation_target_name = target_name.to_lowercase();
-        update_audit_config_and_reload(audit_target_specs(), move |config| {
+        update_audit_config_and_reload(audit_target_specs(), target_type, move |config| {
             config
                 .0
                 .entry(mutation_target_type.clone())
@@ -389,7 +389,7 @@ impl Operation for RemoveAuditTarget {
 
         let mutation_target_type = target_type.to_lowercase();
         let mutation_target_name = target_name.to_lowercase();
-        update_audit_config_and_reload(audit_target_specs(), move |config| {
+        update_audit_config_and_reload(audit_target_specs(), target_type, move |config| {
             let mut changed = false;
             if let Some(targets) = config.0.get_mut(&mutation_target_type) {
                 if targets.remove(&mutation_target_name).is_some() {

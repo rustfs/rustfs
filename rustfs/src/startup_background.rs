@@ -124,6 +124,17 @@ pub(crate) async fn init_background_service_runtime(store: Arc<ECStore>) -> Resu
         if let (Some(admission), Some(memory)) = (admission, memory) {
             crate::background_admission::start(admission, memory, store.clone(), background_cancel.clone(), workload_provider);
         }
+        if plan.heal_enabled {
+            let recovery_store = Arc::clone(&store);
+            let cancel = background_cancel.clone();
+            tokio::spawn(async move {
+                if !cancel.is_cancelled() && recovery_store.setup_is_dist_erasure().await {
+                    recovery_store
+                        .repair_quota_replicas_on_startup(&cancel, background_node_admission().as_ref())
+                        .await;
+                }
+            });
+        }
     }
 
     let heal_manager_reason = if plan.heal_enabled {
