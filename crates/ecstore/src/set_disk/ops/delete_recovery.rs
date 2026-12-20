@@ -1155,6 +1155,65 @@ pub(in crate::set_disk) struct BatchDeleteCommitGroup {
     pub transaction_guard: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
 }
 
+/// Completion times are observed at the coordinator, including RPC and
+/// scheduling. The last-drive gap is not time that can safely be skipped.
+#[derive(Default)]
+pub(super) struct DeleteDriveTiming {
+    // Index is the original drive slot, including failed participants.
+    pub(super) completed_us: Vec<u64>,
+    pub(super) min_successes: Option<usize>,
+    pub(super) elapsed: std::time::Duration,
+    pub(super) last_disk: Option<usize>,
+    pub(super) last_wait: std::time::Duration,
+}
+
+pub(super) async fn join_delete_drives<F: Future>(
+    drives: impl IntoIterator<Item = F, IntoIter: ExactSizeIterator>,
+    timing: Option<&mut DeleteDriveTiming>,
+) -> Vec<F::Output> {
+    let drives = drives.into_iter();
+    let Some(timing) = timing.filter(|_| drives.len() > 0) else {
+        return join_all(drives).await;
+    };
+    let mut completed = vec![std::time::Duration::ZERO; drives.len()];
+    let start = std::time::Instant::now();
+    // Preserve disk slots and drain even failed participants before the caller
+    // evaluates the fence, quorum and rollback obligations.
+    let results = join_all(drives.zip(&mut completed).map(|(drive, slot)| {
+        drive.map(|result| {
+            *slot = start.elapsed();
+            result
+        })
+    }))
+    .await;
+    timing.elapsed = start.elapsed();
+    if let Some((index, &last)) = completed.iter().enumerate().max_by_key(|(_, elapsed)| **elapsed) {
+        timing.last_disk = Some(index);
+        timing.last_wait = last
+            - completed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &time)| (i != index).then_some(time))
+                .max()
+                .unwrap_or_default();
+        timing.completed_us = completed
+            .into_iter()
+            .map(|duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX))
+            .collect();
+    }
+    results
+}
+
+/// Wall time of the two sequential drive fan-outs, not a sum of per-drive latencies.
+#[derive(Default)]
+pub(in crate::set_disk) struct BatchDeleteCommitTiming {
+    pub(super) publish: DeleteDriveTiming,
+    pub(super) finalize: std::time::Duration,
+    pub(super) publish_groups: usize,
+    pub(super) publish_errors: Vec<(usize, u32)>,
+    pub(super) finalize_groups: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::set_disk) enum BatchDeleteFastCommitState {
     Done,
@@ -1587,6 +1646,7 @@ impl SetDisks {
         work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         can_commit: &'a F,
+        mut timing: Option<&'a mut BatchDeleteCommitTiming>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<BatchDeleteFastCommitState>> + Send + 'a>>
     where
         F: Fn() -> bool + Sync + 'a,
@@ -1646,7 +1706,7 @@ impl SetDisks {
                 })
                 .collect();
 
-            let mut fast_published = join_all((0..disks.len()).map(|drive_idx: usize| {
+            let publications = (0..disks.len()).map(|drive_idx: usize| {
                 let disk = &disks[drive_idx];
                 let publish_items = &publish_items;
                 let batch_owner = batch_owner.clone();
@@ -1659,8 +1719,16 @@ impl SetDisks {
                     disk.try_publish_prepared_delete_batch(bucket, publish_items, batch_owner, work_budget)
                         .await
                 }
-            }))
-            .await;
+            });
+            let mut fast_published = join_delete_drives(publications, timing.as_deref_mut().map(|t| &mut t.publish)).await;
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.publish_groups = eligible.len();
+                timing.publish_errors = fast_published
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, result)| result.as_ref().err().map(|err| (slot, err.to_u32())))
+                    .collect();
+            }
 
             let mut round2_candidates: Vec<(usize, usize)> = Vec::new();
             for (pos, &idx) in eligible.iter().enumerate() {
@@ -1668,6 +1736,9 @@ impl SetDisks {
                     .iter()
                     .filter(|drive_res| matches!(drive_res, Ok(outcome) if matches!(outcome.results.get(pos), Some(Some(_)))))
                     .count();
+                if let Some(t) = timing.as_deref_mut() {
+                    t.publish.min_successes = Some(t.publish.min_successes.unwrap_or(published_drives).min(published_drives));
+                }
                 let has_receipt_quorum = published_drives >= write_quorum;
                 outcomes[idx] = BatchDeleteFastCommitState::Fallback {
                     fast_receipt_quorum: has_receipt_quorum,
@@ -1723,6 +1794,7 @@ impl SetDisks {
                     drive_round2_inputs.push((finish_items, states));
                 }
                 let round2_len = round2_candidates.len();
+                let finalize_start = timing.as_ref().map(|_| std::time::Instant::now());
                 let finalized = join_all(drive_round2_inputs.into_iter().enumerate().map(
                     |(drive_idx, (finish_items, states)): (
                         usize,
@@ -1761,6 +1833,10 @@ impl SetDisks {
                     },
                 ))
                 .await;
+                if let (Some(timing), Some(start)) = (timing, finalize_start) {
+                    timing.finalize = start.elapsed();
+                    timing.finalize_groups = round2_len;
+                }
 
                 for (r2_pos, &(_, idx)) in round2_candidates.iter().enumerate() {
                     let all_finalized = finalized.len() == self.set_drive_count
@@ -10836,6 +10912,7 @@ mod tests {
             });
         }
         let budget = Arc::new(crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len()));
+        let mut timing = BatchDeleteCommitTiming::default();
         let fast_states = set
             .try_publish_delete_commits_batch_fast_path(
                 bucket,
@@ -10846,9 +10923,12 @@ mod tests {
                 Some(Arc::clone(&budget)),
                 None,
                 &|| true,
+                Some(&mut timing),
             )
             .await;
 
+        assert_eq!(timing.publish_groups, keys.len());
+        assert!(timing.finalize_groups >= 2 && timing.finalize_groups < timing.publish_groups);
         assert_eq!(fast_states.len(), keys.len());
         assert_eq!(fast_states[0], BatchDeleteFastCommitState::Done, "k0 uses batch fast path");
         assert_eq!(fast_states[1], BatchDeleteFastCommitState::Done, "k1 uses batch fast path");
@@ -10905,6 +10985,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_sixteen_concurrent_batches_leave_no_acknowledged_keys() {
+        use crate::disk::local::{DurabilityMode, durability_mode_override};
+
+        let _durability = durability_mode_override::set(DurabilityMode::Strict);
+        let bucket = "delete-log-concurrent";
+        crate::disk::local::force_delete_log_for_test(true);
+        let (_dirs, store, disks) = fixture(bucket).await;
+        crate::disk::local::force_delete_log_for_test(false);
+        let keys: Vec<_> = (0..1600).map(|i| format!("k{i}")).collect();
+        for chunk in keys.chunks(16) {
+            futures::future::join_all(chunk.iter().map(|key| async {
+                store
+                    .put_object(
+                        bucket,
+                        key,
+                        &mut PutObjReader::from_vec(vec![7; 4096]),
+                        &ObjectOptions {
+                            write_completion: crate::object_api::WriteCompletion::TailDrained,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("seed key");
+            }))
+            .await;
+        }
+        let responses = futures::future::join_all(keys.chunks(100).map(|batch| {
+            let objects = batch
+                .iter()
+                .map(|key| crate::storage_api_contracts::object::ObjectToDelete {
+                    object_name: key.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            store.delete_objects(bucket, objects, ObjectOptions::default())
+        }))
+        .await;
+        let mut failures = Vec::new();
+        for (batch, (deleted, errors)) in keys.chunks(100).zip(responses) {
+            assert_eq!(errors.len(), batch.len());
+            assert_eq!(deleted.len(), batch.len());
+            for ((key, error), receipt) in batch.iter().zip(errors).zip(deleted) {
+                if let Some(error) = error {
+                    failures.push((key, error));
+                    continue;
+                }
+                assert_eq!(receipt.object_name, *key);
+                for (index, disk) in disks.iter().enumerate() {
+                    let result = disk.read_version("", bucket, key, "", &ReadOptions::default()).await;
+                    assert!(
+                        matches!(result, Err(DiskError::FileNotFound | DiskError::FileVersionNotFound)),
+                        "acknowledged key {key} on disk {index}: {result:?}"
+                    );
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{} failed deletes, first: {:?}", failures.len(), failures.first());
     }
 
     #[cfg(unix)]
@@ -11087,6 +11228,7 @@ mod tests {
                 Some(Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(0))),
                 None,
                 &|| true,
+                None,
             )
             .await;
 

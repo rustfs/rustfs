@@ -6278,7 +6278,7 @@ impl ECStore {
         let bucket = bucket.to_owned();
         let object_count = objects.len();
         self.ctx
-            .run_detached_mutation(async move {
+            .run_detached_mutation(tracing::Instrument::in_current_span(async move {
                 let result = store
                     .handle_delete_objects_with_journal_and_accounting_with_guard(
                         &bucket,
@@ -6293,7 +6293,7 @@ impl ECStore {
                     list_objects::observe_scanner_namespace_mutations(&bucket, u64::try_from(success_count).unwrap_or(u64::MAX));
                 }
                 result
-            })
+            }))
             .await
             .unwrap_or_else(|err| {
                 let err = detached_delete_failed("delete_objects", err);
@@ -7458,15 +7458,26 @@ impl ECStore {
         if windows.len() > 1 {
             opts.bulk_delete_io_budget = Some(Arc::default());
         }
-        let mut windows = futures::stream::iter(windows)
-            .map(|window| {
+        use tracing::Instrument as _;
+        static NEXT_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let batch_id = tracing::enabled!(target: crate::api::diagnostic::DELETE_TIMING_TARGET, tracing::Level::TRACE)
+            .then(|| NEXT_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let mut windows = futures::stream::iter(windows.into_iter().enumerate())
+            .map(|(window_index, window)| {
                 let opts = opts.clone();
                 async move {
                     let (indices, entries): (Vec<_>, Vec<_>) = window.into_iter().unzip();
-                    (indices, self.delete_batch_under_bucket_guards(bucket, entries, opts).await)
+                    let span =
+                        tracing::trace_span!(target: crate::api::diagnostic::DELETE_TIMING_TARGET, "delete_window", batch_id, window_index);
+                    (
+                        indices,
+                        self.delete_batch_under_bucket_guards(bucket, entries, opts)
+                            .instrument(span)
+                            .await,
+                    )
                 }
             })
-            .buffer_unordered(BULK_DELETE_MAX_WINDOWS);
+            .buffer_unordered(if distributed { 2 } else { BULK_DELETE_MAX_WINDOWS });
         while let Some((indices, (results, failures, receipts))) = windows.next().await {
             for (i, ((result, failure), receipt)) in indices.into_iter().zip(results.into_iter().zip(failures).zip(receipts)) {
                 deleted[i] = result;

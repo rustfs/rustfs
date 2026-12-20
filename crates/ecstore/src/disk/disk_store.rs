@@ -2466,6 +2466,17 @@ impl LocalDiskWrapper {
         self.disk.metadata_path_too_long(bucket, key)
     }
 
+    pub(crate) async fn precheck_delete_heads(&self, bucket: &str, objects: &[&str]) -> Result<Vec<bool>> {
+        self.track_disk_health_with_op_timeout_action_and_mutation_with_io_permit(
+            "precheck_delete_heads",
+            |permit| self.disk.precheck_delete_heads(bucket, objects, permit),
+            get_drive_metadata_timeout(),
+            TimeoutHealthAction::MarkFailure,
+            DiskMetricMutation::None,
+        )
+        .await
+    }
+
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path(volume, path)
     }
@@ -3073,10 +3084,15 @@ impl LocalDiskWrapper {
         let started = Instant::now();
 
         // Execute the operation
-        let result = self
+        let prepare = opts.recoverable_delete && !opts.undo_write;
+        let work = self
             .disk
-            .delete_versions_with_namespace_owner(volume, versions, opts, namespace_owner)
-            .await;
+            .delete_versions_with_namespace_owner(volume, versions, opts, namespace_owner);
+        let result = if prepare {
+            self.disk.observe_delete_batch("prepare", version_count, work).await
+        } else {
+            work.await
+        };
         self.metrics.record_operation_latency("delete_versions", started.elapsed());
         self.record_batch_delete_error_metrics(&result);
 
@@ -3295,9 +3311,13 @@ impl LocalDiskWrapper {
             DiskMetricMutation::Delete,
             || {
                 async {
-                    self.disk
-                        .try_publish_prepared_delete_batch_local_with_budget(volume, items, namespace_owner, work_budget)
-                        .await
+                    let work = self.disk.try_publish_prepared_delete_batch_local_with_budget(
+                        volume,
+                        items,
+                        namespace_owner,
+                        work_budget,
+                    );
+                    self.disk.observe_delete_batch("publish", items.len(), work).await
                 }
                 .boxed()
             },
@@ -7618,6 +7638,29 @@ mod tests {
         assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Online);
         assert!(!health.is_faulty());
         assert!(health.offline_duration().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_delete_head_precheck_io_failure_cannot_recover_a_suspect_disk() {
+        let dir = tempfile::tempdir_in("/tmp").expect("short path for the Unix socket");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("drive path")).expect("local endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local drive"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        let object = dir.path().join("bucket/broken");
+        std::fs::create_dir_all(&object).expect("create object directory");
+        // A socket reliably fails a regular file open even when tests run as root.
+        let _socket = std::os::unix::net::UnixListener::bind(object.join("xl.meta")).expect("bind unreadable head");
+        assert!(!wrapper.health.mark_failure(&endpoint, "timeout"));
+        assert_eq!(wrapper.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let before = wrapper.health.completed_ops();
+        let error = wrapper
+            .precheck_delete_heads("bucket", &["missing", "broken"])
+            .await
+            .expect_err("a failed open must fail the entire probe");
+        assert!(matches!(error, DiskError::Io(_)), "unexpected probe error: {error:?}");
+        assert_eq!(wrapper.health.completed_ops(), before);
+        assert_eq!(wrapper.runtime_state(), RuntimeDriveHealthState::Suspect);
     }
 
     #[tokio::test]

@@ -34,8 +34,8 @@ pub(crate) mod ecstore_integrity {
     };
 }
 
-#[cfg(any(feature = "diagnostic-read-version-caller", feature = "diagnostic-local-batch"))]
 pub(crate) mod ecstore_diagnostic {
+    pub(crate) use rustfs_ecstore::api::diagnostic::DELETE_TIMING_TARGET;
     #[cfg(all(test, feature = "diagnostic-local-batch"))]
     pub(crate) use rustfs_ecstore::api::diagnostic::current_request_id;
     #[cfg(feature = "diagnostic-read-version-caller")]

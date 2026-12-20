@@ -14,8 +14,10 @@
 
 //! Explicit ECStore public facades for outer crate compatibility boundaries.
 
-#[cfg(any(feature = "diagnostic-read-version-caller", feature = "diagnostic-local-batch"))]
 pub mod diagnostic {
+    /// Shared trace target for request, lock-window and drive timing diagnostics.
+    pub const DELETE_TIMING_TARGET: &str = "rustfs_ecstore::delete_timing";
+
     #[cfg(feature = "diagnostic-read-version-caller")]
     pub use crate::cluster::rpc::runtime_sources::{
         current_read_version_entry_source, observe_read_version_context_boundary, with_captured_read_version_context,
