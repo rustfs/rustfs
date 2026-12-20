@@ -32,7 +32,7 @@ use rustfs_keystone::KEYSTONE_CREDENTIALS;
 use rustfs_protocols::swift::container::ContainerMapper;
 use rustfs_protocols::swift::expiration_worker::{ExpirationWorker, ExpirationWorkerConfig};
 use rustfs_protocols::swift::handler::SwiftService;
-use rustfs_protocols::swift::{SwiftError, object};
+use rustfs_protocols::swift::{SwiftError, container, object};
 use rustfs_s3_types::Body as S3Body;
 use rustfs_test_utils::TestECStoreEnv;
 use serde_json::json;
@@ -218,4 +218,93 @@ fn fresh_worker_deletes_expired_s3_versioned_object() {
     runtime
         .block_on(handle)
         .expect("versioned expiration discovery integration task panicked");
+}
+
+async fn put_expired_object(env: &TestECStoreEnv, bucket: &str, object_key: &str, expires_at: u64) {
+    let opts = ObjectOptions {
+        user_defined: HashMap::from([("x-delete-at".to_string(), expires_at.to_string())]),
+        ..Default::default()
+    };
+    let mut reader = PutObjReader::from_vec(b"expiring".to_vec());
+    env.ecstore
+        .put_object(bucket, object_key, &mut reader, &opts)
+        .await
+        .unwrap_or_else(|err| panic!("seed expired test object {bucket}/{object_key}: {err}"));
+}
+
+#[test]
+fn fresh_worker_discovers_live_expirations_but_skips_version_archive_buckets() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build multi-thread archive discovery test runtime");
+
+    let handle = runtime.spawn(Box::pin(async {
+        let env = TestECStoreEnv::builder().prefix("swift_expiry_archive").build().await;
+        let project_id = "expiryarchiveproj";
+        let account = format!("AUTH_{project_id}");
+        let creds = keystone_credentials(project_id);
+        let mapper = ContainerMapper::default();
+        let live_container = "versioned-live";
+        let archive_container = "versioned-archive";
+        let live_bucket = mapper.swift_to_s3_bucket(live_container, project_id);
+        let archive_bucket = mapper.swift_to_s3_bucket(archive_container, project_id);
+        env.make_bucket(&live_bucket, false).await;
+        env.make_bucket(&archive_bucket, false).await;
+        container::enable_versioning(&account, live_container, archive_container, &creds)
+            .await
+            .expect("enable versioning for archive discovery test");
+
+        let expired_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            .saturating_sub(60);
+        put_expired_object(&env, &live_bucket, "expired-live.txt", expired_at).await;
+        let archived_key = "1700000000.00000/versioned-live/expired-live.txt";
+        put_expired_object(&env, &archive_bucket, archived_key, expired_at).await;
+
+        let worker = ExpirationWorker::new(ExpirationWorkerConfig {
+            scan_interval_secs: 1,
+            batch_size: 10,
+            ..Default::default()
+        });
+        worker.start().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let live_present = env
+                .ecstore
+                .get_object_info(&live_bucket, "expired-live.txt", &ObjectOptions::default())
+                .await
+                .is_ok();
+            let metrics = worker.get_metrics().await;
+            if !live_present && metrics.objects_deleted >= 1 && metrics.scan_iterations >= 2 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("worker did not expire the live object while skipping the archive bucket");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        worker.stop().await;
+
+        assert!(
+            env.ecstore
+                .get_object_info(&archive_bucket, archived_key, &ObjectOptions::default())
+                .await
+                .is_ok(),
+            "boot-time discovery must not expire archived versions copied with x-delete-at"
+        );
+        let metrics = worker.get_metrics().await;
+        assert_eq!(
+            metrics.objects_deleted, 1,
+            "only the live expired object may be deleted; archived versions must remain"
+        );
+    }));
+    runtime
+        .block_on(handle)
+        .expect("archive expiration discovery integration task panicked");
 }

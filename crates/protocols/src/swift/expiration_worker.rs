@@ -56,7 +56,8 @@ use super::storage_api::object::{
     BucketOperations as _, BucketOptions, HTTPPreconditions, ObjectOperations as _, SwiftExpirationTarget,
 };
 use super::{
-    SwiftError, SwiftObjectOptions, SwiftResult, record_swift_bucket_object_delete_memory, resolve_swift_object_store_handle,
+    SwiftError, SwiftObjectOptions, SwiftResult, get_swift_bucket_metadata, record_swift_bucket_object_delete_memory,
+    resolve_swift_object_store_handle,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -79,6 +80,7 @@ const EVENT_SWIFT_EXPIRATION_ITERATION_SUMMARY: &str = "swift_expiration_iterati
 const EVENT_SWIFT_EXPIRATION_DELETE_STATE: &str = "swift_expiration_delete_state";
 const EVENT_SWIFT_EXPIRATION_SCAN_STATE: &str = "swift_expiration_scan_state";
 const SWIFT_DELETE_AT_METADATA: &str = "x-delete-at";
+const SWIFT_VERSIONS_LOCATION_TAG: &str = "swift-versions-location";
 const MAX_DISCOVERY_BUCKETS: usize = 1024;
 const MAX_DISCOVERY_OBJECTS: usize = 10_000;
 const MAX_DISCOVERY_PAGES: usize = 1024;
@@ -542,6 +544,11 @@ fn swift_container_from_bucket(bucket: &str) -> Option<&str> {
     (is_tenant_hash && !container.is_empty()).then_some(container)
 }
 
+fn swift_archive_bucket_name(bucket: &str, archive_container: &str) -> Option<String> {
+    let (prefix, _) = bucket.split_once('-')?;
+    (!archive_container.is_empty()).then(|| format!("{prefix}-{archive_container}"))
+}
+
 fn discovery_cancelled_error() -> SwiftError {
     SwiftError::ServiceUnavailable("Expiration discovery cancelled".to_string())
 }
@@ -579,6 +586,33 @@ impl SwiftStorageExpirationBackend {
             .filter(|bucket| swift_container_from_bucket(&bucket.name).is_some())
             .collect();
         swift_buckets.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut archive_buckets = HashSet::new();
+        for bucket_info in &swift_buckets {
+            let bucket_metadata = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(discovery_cancelled_error()),
+                result = get_swift_bucket_metadata(&bucket_info.name) => result,
+            };
+            let Ok(bucket_metadata) = bucket_metadata else {
+                continue;
+            };
+            let Some(tagging) = bucket_metadata.tagging_config.as_ref() else {
+                continue;
+            };
+            for tag in &tagging.tag_set {
+                if tag.key.as_deref() == Some(SWIFT_VERSIONS_LOCATION_TAG)
+                    && let Some(archive_container) = tag.value.as_deref().filter(|value| !value.is_empty())
+                    && let Some(archive_bucket) = swift_archive_bucket_name(&bucket_info.name, archive_container)
+                {
+                    archive_buckets.insert(archive_bucket);
+                }
+            }
+        }
+        if !archive_buckets.is_empty() {
+            // Archived versions inherit object metadata including x-delete-at;
+            // they are version history, not live containers to expire.
+            swift_buckets.retain(|bucket| !archive_buckets.contains(&bucket.name));
+        }
         let swift_bucket_count = swift_buckets.len();
 
         if swift_buckets.is_empty() {
