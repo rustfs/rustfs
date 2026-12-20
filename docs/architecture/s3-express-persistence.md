@@ -104,7 +104,7 @@ The reader in `rustfs/src/app/express_usecase/reader.rs` acquires shared locks s
 
 For each pool the operation waits for an exclusive lock on the same bucket instance and object ID used by readers. It verifies the physical set and member IDs. Each disk revokes outstanding permits for the exact address under the destination metadata lease, validates the bounded layout, unlinks the files directly and synchronizes the parent. The coordinator requires every member to confirm absence and checks for handle replacement before acknowledging the batch. A repair requires fresh evidence of a live reference or a committed index still needed to resolve its children. A stale repair cannot use a prepared writer's permit.
 
-Pending removal can block affected keys, overlapping listings and bucket deletion. The operation table admits up to 256 entries per bucket and 4,096 in the checkpoint. Cancellation can trigger retries by operation ID. With a zone configured, recovery also checks the table on startup, topology changes, disk recovery and newly available writer proofs. A recovery event makes at most three attempts per ID. If a failure outlasts those attempts, progress may require another event or a controlled restart. Lifecycle and inventory timers do not schedule retries. There is no age-based garbage collection or orphan scan.
+Pending removal can block affected keys, overlapping listings and bucket deletion. The operation table admits up to 256 entries per bucket and 4,096 in the checkpoint (scheduled lifecycle expirations reserve at least half of each quota for foreground requests). Cancellation triggers retries by operation ID. With a zone configured, recovery also checks the table on startup, topology changes, disk recovery, newly available writer proofs, and jittered exponential backoff (`2s..30s`) whenever unfinished entries remain in `directory_operations`. Background recovery bounds per-operation lock and reader-fence waits so one held reader does not block sibling operation IDs. There is no age-based orphan scan outside the recorded operation table.
 
 ## Revocation and recovery
 
@@ -112,7 +112,7 @@ Pending removal can block affected keys, overlapping listings and bucket deletio
 
 A multi-pool read can overlap the two lookups. Even a missing watermark keeps its namespace read lock through the checkpoint lookup. The reader rechecks the lock and topology after reading the body. If a previously observed watermark is missing, the reader drops the lock before a fresh serial lookup. A revocation writer may wait for this bounded read. A cancelled read does not confirm a lease. When locking is disabled, the caller reads the watermark after the checkpoint.
 
-A bucket deletion or policy update can publish the checkpoint and then fail to publish a related revocation. The two objects have separate commit points.
+A bucket deletion or policy update publishes the checkpoint first (`deleted_instances`, `min_policy_epoch`, or access point `scope_version`) and then publishes `revocation.json`. Session verification enforces both `revocation.json` and the durable floors in `state.json`, so a lagged or interrupted watermark write cannot re-admit sessions predating a committed bucket policy, scope, or deletion change.
 
 IAM revocation merges the latest stored watermark under the shared publication lock before advancing the epoch. On a store with no configured directory zone, the IAM path can skip creating the first watermark when the checkpoint lookup returns object not found, the local directory and session state show no prior use and the store topology remains stable. This avoids creating an Express prefix on an unused pool. An unconfirmed publication can return an availability error after the IAM change has already taken effect. Reconcile the IAM mutation and watermark independently.
 
@@ -132,7 +132,7 @@ A node can observe an absent watermark before its first confirmed publication. A
 
 A cache miss or commit can read and decode the entire checkpoint. Each reservation, publication and removal acknowledgment serializes the full document under the shared publication lock. Measure default indexing and optional packing separately. Even a packed page temporarily coexists with the original segments until removal succeeds.
 
-The GET stream reads successive segments without applying the 5 GiB single-write limit to the assembled object. A small range still reads and decrypts the entire overlapping segment. PUT and UploadPart can buffer a full request up to 5 GiB, and append retries can retain a copy. There is no aggregate Express memory admission budget.
+The GET stream reads successive segments without applying the 5 GiB single-write limit to the assembled object. Small range reads detach sub-slices from large decrypted buffers so multi-MiB segments are not pinned across slow streams. PUT, UploadPart, CopyObject and segment reads share a per-node memory admission budget (`RUSTFS_S3EXPRESS_MEMORY_BUDGET_BYTES`, defaulting to 25% of host RAM clamped to `[512 MiB, 8 GiB]`), failing closed with `HTTP 503 SlowDown` when saturated instead of risking process OOM. Append retries borrow the buffered request payload rather than cloning it.
 
 Evidence for stronger durability or scalability claims must cover the following cases.
 

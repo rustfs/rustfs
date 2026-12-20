@@ -211,6 +211,7 @@ pub struct ExpressEngine {
     pub encryption: DirectoryEncryptionEngine,
     pub zones: RwLock<ZoneTopologyRegistry>,
     cursor_mac_key: [u8; 32],
+    fallback_cursor_mac_key: RwLock<Option<[u8; 32]>>,
 }
 
 static GLOBAL_EXPRESS_ENGINE: OnceLock<RwLock<Option<Arc<ExpressEngine>>>> = OnceLock::new();
@@ -292,6 +293,7 @@ impl ExpressEngine {
                     ..Default::default()
                 }),
                 cursor_mac_key,
+                fallback_cursor_mac_key: RwLock::new(None),
             },
             report,
         ))
@@ -300,9 +302,21 @@ impl ExpressEngine {
     /// Create an ephemeral in-memory `ExpressEngine` (for unit tests).
     #[must_use]
     pub fn in_memory(cluster_id: Uuid, region: String, account_id: String, secret_seed: &[u8]) -> Self {
-        let sealing_key = SessionManager::derive_key(cluster_id, secret_seed, 1);
-        let enc_key = SessionManager::derive_key(cluster_id, secret_seed, 2);
-        let cursor_mac_key = SessionManager::derive_key(cluster_id, secret_seed, 3);
+        Self::in_memory_with_legacy_enc_seed(cluster_id, region, account_id, secret_seed, secret_seed)
+    }
+
+    /// Create an in-memory `ExpressEngine` with an independent session/cursor seed and legacy v1 segment encryption seed.
+    #[must_use]
+    pub fn in_memory_with_legacy_enc_seed(
+        cluster_id: Uuid,
+        region: String,
+        account_id: String,
+        session_seed: &[u8],
+        legacy_enc_seed: &[u8],
+    ) -> Self {
+        let sealing_key = SessionManager::derive_key(cluster_id, session_seed, 1);
+        let enc_key = SessionManager::derive_key(cluster_id, legacy_enc_seed, 2);
+        let cursor_mac_key = SessionManager::derive_key(cluster_id, session_seed, 3);
         Self {
             cluster_id,
             region,
@@ -317,7 +331,17 @@ impl ExpressEngine {
                 ..Default::default()
             }),
             cursor_mac_key,
+            fallback_cursor_mac_key: RwLock::new(None),
         }
+    }
+
+    /// Register a secondary seed so tokens, list cursors, and legacy v1 segments continue
+    /// verifying cleanly across root credential rotation when a dedicated master key is configured.
+    pub fn register_fallback_seed(&self, fallback_seed: &[u8]) {
+        let fallback_sealing = SessionManager::derive_key(self.cluster_id, fallback_seed, 1);
+        let fallback_cursor = SessionManager::derive_key(self.cluster_id, fallback_seed, 3);
+        self.sessions.add_fallback_verify_key(fallback_sealing);
+        *self.fallback_cursor_mac_key.write() = Some(fallback_cursor);
     }
 
     /// Propose, durably commit to the zonal WAL (+ quorum in multi-node mode), and apply `cmd` atomically.
@@ -435,12 +459,16 @@ impl ExpressEngine {
         let (mac_bytes, name_bytes) = raw.split_at(32);
         let last_bucket = std::str::from_utf8(name_bytes)
             .map_err(|_| ExpressError::InvalidArgument("Invalid UTF-8 in continuation-token".into()))?;
-        let expected = hmac_sha256(&self.cursor_mac_key, format!("{account_id}:{last_bucket}").as_bytes());
-        let mut diff = 0u8;
-        for (a, b) in mac_bytes.iter().zip(expected.iter()) {
-            diff |= a ^ b;
-        }
-        if diff != 0 {
+        let verify_mac = |key: &[u8; 32]| -> bool {
+            let expected = hmac_sha256(key, format!("{account_id}:{last_bucket}").as_bytes());
+            let mut diff = 0u8;
+            for (a, b) in mac_bytes.iter().zip(expected.iter()) {
+                diff |= a ^ b;
+            }
+            diff == 0
+        };
+        let valid = verify_mac(&self.cursor_mac_key) || self.fallback_cursor_mac_key.read().as_ref().is_some_and(verify_mac);
+        if !valid {
             return Err(ExpressError::InvalidArgument(
                 "Invalid or tampered ListDirectoryBuckets continuation-token".into(),
             ));
@@ -448,41 +476,69 @@ impl ExpressEngine {
         Ok(last_bucket.to_owned())
     }
 
-    /// Resolve AAD scope strictly for an active directory bucket or an access point attached to an active bucket.
-    fn resolve_active_token_aad(&self, bucket_or_ap: &str) -> Result<SealedTokenAad, ExpressError> {
+    /// Resolve AAD scope plus durable `state.json` policy/scope floors for an active directory bucket or access point.
+    fn resolve_active_token_aad(&self, bucket_or_ap: &str) -> Result<(SealedTokenAad, u64, Option<u64>), ExpressError> {
         let sm = self.state.read();
         if let Some(ap_key) = sm.access_point_aliases.get(bucket_or_ap)
             && let Some(ap) = sm.access_points.get(ap_key)
         {
-            let backing_active = sm
+            let Some(backing) = sm
                 .buckets
                 .get(&ap.bucket_name)
-                .is_some_and(|b| b.state == state::DirectoryBucketState::Active && b.bucket_instance_id == ap.bucket_instance_id);
-            if !backing_active {
+                .filter(|b| b.state == state::DirectoryBucketState::Active && b.bucket_instance_id == ap.bucket_instance_id)
+            else {
                 return Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()));
-            }
-            return Ok(SealedTokenAad {
-                cluster_id: self.cluster_id,
-                account_id: ap.account_id.clone(),
-                region: ap.region.clone(),
-                bucket_instance_id: ap.bucket_instance_id,
-                zone_id: ap.zone_id.clone(),
-                access_point_alias: Some(ap.alias.clone()),
-            });
+            };
+            return Ok((
+                SealedTokenAad {
+                    cluster_id: self.cluster_id,
+                    account_id: ap.account_id.clone(),
+                    region: ap.region.clone(),
+                    bucket_instance_id: ap.bucket_instance_id,
+                    zone_id: ap.zone_id.clone(),
+                    access_point_alias: Some(ap.alias.clone()),
+                },
+                backing.min_policy_epoch,
+                Some(ap.scope_version),
+            ));
         }
         if let Some(b) = sm.buckets.get(bucket_or_ap)
             && b.state == state::DirectoryBucketState::Active
         {
-            return Ok(SealedTokenAad {
-                cluster_id: self.cluster_id,
-                account_id: b.account_id.clone(),
-                region: b.region.clone(),
-                bucket_instance_id: b.bucket_instance_id,
-                zone_id: b.zone_id.clone(),
-                access_point_alias: None,
-            });
+            return Ok((
+                SealedTokenAad {
+                    cluster_id: self.cluster_id,
+                    account_id: b.account_id.clone(),
+                    region: b.region.clone(),
+                    bucket_instance_id: b.bucket_instance_id,
+                    zone_id: b.zone_id.clone(),
+                    access_point_alias: None,
+                },
+                b.min_policy_epoch,
+                None,
+            ));
         }
         Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()))
+    }
+
+    fn enforce_state_policy_and_scope_floor(
+        payload: &SealedSessionPayload,
+        min_policy_epoch: u64,
+        min_ap_scope: Option<u64>,
+    ) -> Result<(), ExpressError> {
+        if payload.policy_epoch < min_policy_epoch {
+            return Err(ExpressError::AccessDenied(
+                "Session has been revoked due to directory bucket policy update".into(),
+            ));
+        }
+        if let Some(min_scope) = min_ap_scope
+            && payload.scope_version < min_scope
+        {
+            return Err(ExpressError::AccessDenied(
+                "Access point scope or policy was updated; session revoked".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Verify a sealed S3 Express session token for a bucket (or access point alias).
@@ -493,8 +549,10 @@ impl ExpressEngine {
         bucket_or_ap: &str,
         now_unix: Option<i64>,
     ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
-        let aad = self.resolve_active_token_aad(bucket_or_ap)?;
-        self.sessions.verify(session_token, expected_access_key_id, &aad, now_unix)
+        let (aad, min_policy_epoch, min_ap_scope) = self.resolve_active_token_aad(bucket_or_ap)?;
+        let payload = self.sessions.verify(session_token, expected_access_key_id, &aad, now_unix)?;
+        Self::enforce_state_policy_and_scope_floor(&payload, min_policy_epoch, min_ap_scope)?;
+        Ok(payload)
     }
 
     /// Verify a sealed S3 Express session token for gateway authentication (passes expired-only
@@ -506,9 +564,12 @@ impl ExpressEngine {
         bucket_or_ap: &str,
         now_unix: Option<i64>,
     ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
-        let aad = self.resolve_active_token_aad(bucket_or_ap)?;
-        self.sessions
-            .verify_for_gateway_auth(session_token, expected_access_key_id, &aad, now_unix)
+        let (aad, min_policy_epoch, min_ap_scope) = self.resolve_active_token_aad(bucket_or_ap)?;
+        let payload = self
+            .sessions
+            .verify_for_gateway_auth(session_token, expected_access_key_id, &aad, now_unix)?;
+        Self::enforce_state_policy_and_scope_floor(&payload, min_policy_epoch, min_ap_scope)?;
+        Ok(payload)
     }
 
     /// Snapshot-isolated `ListObjectsV2` with linearizable read barrier and optional Access Point scope filtering.
@@ -525,7 +586,8 @@ impl ExpressEngine {
         now_unix: i64,
     ) -> Result<DirectoryListPage, ExpressError> {
         let _ = self.commit_log.read_barrier()?;
-        self.state.read().list_objects_v2(
+        let fallback_mac = *self.fallback_cursor_mac_key.read();
+        self.state.read().list_objects_v2_with_fallback_mac(
             bucket_name,
             delimiter,
             prefix,
@@ -534,6 +596,7 @@ impl ExpressEngine {
             max_keys,
             ap_scope,
             &self.cursor_mac_key,
+            fallback_mac.as_ref(),
             now_unix,
         )
     }

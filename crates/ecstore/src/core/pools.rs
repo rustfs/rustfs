@@ -22618,6 +22618,11 @@ impl ECStore {
             let _movement_guard = budget
                 .acquire(DECOMMISSION_ACTIVATION_MOVEMENT_GATE, movement_gate.write())
                 .await?;
+            for &idx in &indices {
+                budget
+                    .acquire(DECOMMISSION_ACTIVATION_MOVEMENT_GATE, ensure_directory_decommission_safe(self, idx))
+                    .await??;
+            }
 
             let index_cancelers = if let Some((rx, local_indices)) = reservation {
                 // Lock order matches terminal transitions: movement gate, then

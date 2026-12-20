@@ -60,6 +60,8 @@ struct Cache {
     bytes: usize,
 }
 
+type FrameSpan = (usize, usize, [u8; 32]);
+
 impl Cache {
     fn insert(&mut self, frame: Frame) {
         let id = frame.segment.attempt_id;
@@ -77,8 +79,9 @@ impl Cache {
         self.entries.insert(id, frame);
     }
 
-    fn assemble(&self, parts: &[PhysicalSegmentRef], index: &[u8]) -> Option<Vec<u8>> {
-        let len = parts.iter().try_fold(MAGIC.len() + 2 + index.len(), |total, part| {
+    fn snapshot_for_assembly(&self, parts: &[PhysicalSegmentRef], index: &[u8]) -> Option<(Vec<u8>, Vec<FrameSpan>)> {
+        let header_len = MAGIC.len() + 2 + index.len();
+        let len = parts.iter().try_fold(header_len, |total, part| {
             let frame = self.entries.get(&part.attempt_id)?;
             if frame.segment != *part {
                 return None;
@@ -89,15 +92,30 @@ impl Cache {
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&u16::try_from(index.len()).ok()?.to_be_bytes());
         bytes.extend_from_slice(index);
+        let mut spans = Vec::with_capacity(parts.len());
         for part in parts {
             let frame = self.entries.get(&part.attempt_id)?;
-            if <[u8; 32]>::from(Sha256::digest(&frame.ciphertext)) != frame.digest {
-                return None;
-            }
+            let start = bytes.len();
             bytes.extend_from_slice(&frame.ciphertext);
+            spans.push((start, bytes.len(), frame.digest));
         }
-        Some(bytes)
+        Some((bytes, spans))
     }
+
+    #[cfg(test)]
+    fn assemble(&self, parts: &[PhysicalSegmentRef], index: &[u8]) -> Option<Vec<u8>> {
+        let (bytes, spans) = self.snapshot_for_assembly(parts, index)?;
+        verify_assembled_frames(bytes, &spans)
+    }
+}
+
+fn verify_assembled_frames(bytes: Vec<u8>, spans: &[FrameSpan]) -> Option<Vec<u8>> {
+    for &(start, end, expected) in spans {
+        if <[u8; 32]>::from(Sha256::digest(&bytes[start..end])) != expected {
+            return None;
+        }
+    }
+    Some(bytes)
 }
 
 static CACHE: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(Mutex::default);
@@ -133,7 +151,11 @@ impl Drop for PageProof {
 }
 
 pub(super) fn try_seal(parts: &[PhysicalSegmentRef], index: Vec<u8>) -> (Vec<u8>, Option<PageProof>) {
-    let Some(page) = CACHE.lock().assemble(parts, &index) else {
+    let Some((raw_page, spans)) = CACHE.lock().snapshot_for_assembly(parts, &index) else {
+        return (index, None);
+    };
+    // Verify per-frame SHA-256 integrity outside CACHE.lock() so concurrent appends never contend on hashing.
+    let Some(page) = verify_assembled_frames(raw_page, &spans) else {
         return (index, None);
     };
     let attempt = Uuid::new_v4();

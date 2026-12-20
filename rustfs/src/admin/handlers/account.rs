@@ -247,6 +247,7 @@ impl Operation for ChangeOwnPasswordHandler {
         let session_credentials = (identity_type == IdentityType::Sts).then(|| caller.credentials.clone());
         let session_access_key = caller.session_access_key.clone();
         let audit_for_task = audit.clone();
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
 
         // Detached from request cancellation: a client that disconnects between
         // the secret write and the session revocation must not leave the old
@@ -306,7 +307,13 @@ impl Operation for ChangeOwnPasswordHandler {
             // After the local revocation: peer delivery has no ordering
             // dependency on it, and a slow peer must not delay killing the
             // old sessions here.
+            let express_revocation = crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [access_key.as_str()],
+            )
+            .await;
             broadcast_secret_key_rotation("change_own_password", &access_key, &new_secret_key, status, updated_at).await;
+            express_revocation?;
 
             Ok(revoked)
         })
@@ -417,6 +424,7 @@ impl Operation for SetUserSecretKeyHandler {
         let actor = caller.access_key.clone();
         let identity_type = caller.identity_type;
         let audit_for_task = audit.clone();
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
 
         let sessions_revoked = supervise_admin_mutation("set user secret key", async move {
             let iam_store =
@@ -460,7 +468,13 @@ impl Operation for SetUserSecretKeyHandler {
             // After the local revocation: peer delivery has no ordering
             // dependency on it, and a slow peer must not delay killing the
             // old sessions here.
+            let express_revocation = crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [target.as_str()],
+            )
+            .await;
             broadcast_secret_key_rotation("set_user_secret_key", &target, &request.secret_key, status, updated_at).await;
+            express_revocation?;
 
             Ok(revoked)
         })

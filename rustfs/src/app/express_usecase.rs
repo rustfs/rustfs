@@ -19,12 +19,12 @@
 use super::storage_api::express_usecase::contract::bucket::{BucketOperations, BucketOptions};
 use super::storage_api::express_usecase::contract::http::HTTPPreconditions;
 use super::storage_api::express_usecase::contract::namespace::NamespaceLocking;
-use super::storage_api::express_usecase::contract::object::ObjectIO;
+use super::storage_api::express_usecase::contract::object::{ObjectIO, ObjectOperations};
 use super::storage_api::express_usecase::contract::range::HTTPRangeSpec;
 use super::storage_api::express_usecase::{
-    DirectoryPublication, ECStore, GetObjectReader, PoolMeta, RUSTFS_META_BUCKET, StorageError,
+    BucketVersioningSys, DirectoryPublication, ECStore, GetObjectReader, PoolMeta, RUSTFS_META_BUCKET, StorageError,
     StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, WriteCompletion, get_opts,
-    is_err_object_not_found,
+    is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
 };
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_action_credentials_shared, current_object_store_handle_for_context, current_region,
@@ -69,6 +69,118 @@ const EXPRESS_STATE_META_KEY: &str = "s3express/state.json";
 const EXPRESS_REVOCATION_META_KEY: &str = ECStore::EXPRESS_REVOCATION_META_KEY;
 const EXPRESS_LOCK_OBJECT: &str = "s3express/zonal-log.lock";
 const DEFAULT_ACCOUNT_ID: &str = "123456789012";
+const MAX_CHECKPOINT_READ_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_META_READ_BYTES: u64 = 16 * 1024 * 1024;
+const EXPRESS_MEMORY_PAGE_BYTES: u64 = 64 * 1024;
+const MIN_EXPRESS_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXPRESS_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const DEFAULT_MIN_EXPRESS_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_MAX_EXPRESS_MEMORY_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const EXPRESS_MEMORY_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const ENV_RUSTFS_S3EXPRESS_MEMORY_BUDGET_BYTES: &str = "RUSTFS_S3EXPRESS_MEMORY_BUDGET_BYTES";
+
+struct ExpressMemoryBudget {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    max_pages: u32,
+}
+
+impl ExpressMemoryBudget {
+    fn from_budget_bytes(bytes: u64) -> Self {
+        let clamped = bytes.clamp(MIN_EXPRESS_MEMORY_BUDGET_BYTES, MAX_EXPRESS_MEMORY_BUDGET_BYTES);
+        let pages = u32::try_from(clamped.div_ceil(EXPRESS_MEMORY_PAGE_BYTES))
+            .unwrap_or(u32::MAX / 8)
+            .clamp(1, u32::MAX / 8);
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(pages as usize)),
+            max_pages: pages,
+        }
+    }
+
+    fn from_env_or_system() -> Self {
+        if let Some(explicit) = std::env::var(ENV_RUSTFS_S3EXPRESS_MEMORY_BUDGET_BYTES)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+        {
+            return Self::from_budget_bytes(explicit);
+        }
+        let host_total = sysinfo::System::new()
+            .ok()
+            .map(|mut sys| {
+                sys.refresh_memory();
+                sys.total_memory()
+            })
+            .filter(|&bytes| bytes > 0);
+        let default_bytes = host_total
+            .map(|total| (total / 4).clamp(DEFAULT_MIN_EXPRESS_MEMORY_BUDGET_BYTES, DEFAULT_MAX_EXPRESS_MEMORY_BUDGET_BYTES))
+            .unwrap_or(2 * 1024 * 1024 * 1024);
+        Self::from_budget_bytes(default_bytes)
+    }
+
+    fn pages_for_bytes(bytes: u64) -> u32 {
+        if bytes == 0 {
+            return 0;
+        }
+        u32::try_from(bytes.div_ceil(EXPRESS_MEMORY_PAGE_BYTES)).unwrap_or(u32::MAX)
+    }
+
+    async fn acquire(&self, bytes: u64) -> Result<ExpressMemoryLease, ExpressError> {
+        let mut lease = ExpressMemoryLease::empty();
+        lease.grow_with_budget(self, bytes).await?;
+        Ok(lease)
+    }
+}
+
+/// RAII memory admission lease accounting buffered S3 Express payloads in `64 KiB` pages.
+pub(crate) struct ExpressMemoryLease {
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    reserved_pages: u32,
+}
+
+impl ExpressMemoryLease {
+    pub(crate) fn empty() -> Self {
+        Self {
+            permits: Vec::new(),
+            reserved_pages: 0,
+        }
+    }
+
+    pub(crate) async fn grow_to(&mut self, total_bytes: u64) -> Result<(), ExpressError> {
+        self.grow_with_budget(&EXPRESS_MEMORY_BUDGET, total_bytes).await
+    }
+
+    async fn grow_with_budget(&mut self, budget: &ExpressMemoryBudget, total_bytes: u64) -> Result<(), ExpressError> {
+        let needed_pages = ExpressMemoryBudget::pages_for_bytes(total_bytes);
+        if needed_pages <= self.reserved_pages {
+            return Ok(());
+        }
+        if needed_pages > budget.max_pages {
+            return Err(ExpressError::Custom {
+                status: 503,
+                code: "SlowDown".into(),
+                message: "S3 Express payload exceeds configured node memory budget".into(),
+            });
+        }
+        let delta = needed_pages - self.reserved_pages;
+        let permit = tokio::time::timeout(EXPRESS_MEMORY_WAIT_TIMEOUT, Arc::clone(&budget.semaphore).acquire_many_owned(delta))
+            .await
+            .map_err(|_| ExpressError::Custom {
+                status: 503,
+                code: "SlowDown".into(),
+                message: "S3 Express node memory budget saturated; please retry with backoff".into(),
+            })?
+            .map_err(|_| ExpressError::ServiceUnavailable("S3 Express memory admission closed".into()))?;
+        self.permits.push(permit);
+        self.reserved_pages = needed_pages;
+        Ok(())
+    }
+}
+
+static EXPRESS_MEMORY_BUDGET: std::sync::LazyLock<ExpressMemoryBudget> =
+    std::sync::LazyLock::new(ExpressMemoryBudget::from_env_or_system);
+
+pub(crate) async fn acquire_express_memory_lease(bytes: u64) -> Result<ExpressMemoryLease, ExpressError> {
+    EXPRESS_MEMORY_BUDGET.acquire(bytes).await
+}
 
 pub(crate) fn configured_account_id() -> String {
     std::env::var("RUSTFS_ACCOUNT_ID")
@@ -164,12 +276,43 @@ fn iam_revocation_error(err: ExpressError) -> S3Error {
     ))
 }
 
+fn any_zone_env_configured() -> bool {
+    [ENV_RUSTFS_ZONE_ID, ENV_RUSTFS_ZONES]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+async fn uninitialized_cluster_has_no_express_artifacts(store: &ECStore) -> bool {
+    let probe_opts = ObjectOptions {
+        no_lock: true,
+        skip_decommissioned: false,
+        skip_rebalancing: false,
+        ..Default::default()
+    };
+    for key in [EXPRESS_STATE_META_KEY, EXPRESS_REVOCATION_META_KEY] {
+        match store.get_object_info(RUSTFS_META_BUCKET, key, &probe_opts).await {
+            Err(err) if is_err_object_not_found(&err) || is_err_bucket_not_found(&err) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 async fn publish_iam_revocation(context: Option<&AppContext>, change: IamRevocation<'_>) -> Result<(), S3Error> {
+    let store = current_object_store_handle_for_context(context);
     let engine = match global_express_engine() {
         Some(engine) => engine,
-        None => get_or_init_express_engine(context).await.map_err(iam_revocation_error)?,
+        None => {
+            if !any_zone_env_configured() {
+                match store.as_ref() {
+                    None => return Ok(()),
+                    Some(s) if uninitialized_cluster_has_no_express_artifacts(s).await => return Ok(()),
+                    Some(_) => {}
+                }
+            }
+            get_or_init_express_engine(context).await.map_err(iam_revocation_error)?
+        }
     };
-    let store = current_object_store_handle_for_context(context);
     apply_iam_revocation(store.as_ref(), &engine, change).await
 }
 
@@ -310,14 +453,37 @@ pub(crate) async fn get_or_init_express_engine(context: Option<&AppContext>) -> 
     seed_hasher.update(root_cred.access_key.as_bytes());
     seed_hasher.update(b":");
     seed_hasher.update(root_cred.secret_key.as_bytes());
-    let seed = seed_hasher.finalize();
+    let root_seed = seed_hasher.finalize();
+
+    // When a 32-byte `RUSTFS_SSE_S3_MASTER_KEY` is configured, derive the primary session/cursor
+    // sealing key from it and keep `root_seed` as a verification fallback + legacy v1 segment key.
+    // This makes root-credential rotations zero-downtime across rolling restarts while preserving
+    // backward compatibility during mixed-fleet upgrades.
+    let master_seed = std::env::var("RUSTFS_SSE_S3_MASTER_KEY")
+        .ok()
+        .and_then(|raw| base64_simd::STANDARD.decode_to_vec(raw.trim()).ok())
+        .filter(|decoded| decoded.len() == 32)
+        .map(|decoded| {
+            let mut h = Sha256::new();
+            h.update(b"rustfs-s3express-master-seed-v1:");
+            h.update(cluster_id.as_bytes());
+            h.update(b":");
+            h.update(&decoded);
+            h.finalize()
+        });
 
     // Back the in-memory replica directly by the cluster-replicated erasure-coded ECStore
     // `.rustfs.sys/s3express/` state so every node (including newly hot-expanded pools and
     // restarted nodes) always converges on the single authoritative cluster state without
     // stale node-local WAL divergence.
     let account_id = configured_account_id();
-    let engine = Arc::new(ExpressEngine::in_memory(cluster_id, region, account_id, &seed));
+    let engine = if let Some(ref primary) = master_seed {
+        let eng = ExpressEngine::in_memory_with_legacy_enc_seed(cluster_id, region, account_id, primary, &root_seed);
+        eng.register_fallback_seed(&root_seed);
+        Arc::new(eng)
+    } else {
+        Arc::new(ExpressEngine::in_memory(cluster_id, region, account_id, &root_seed))
+    };
 
     refresh_pools_into_registry(&store, &engine).await?;
     sync_from_ecstore(&store, &engine).await?;
@@ -546,16 +712,27 @@ async fn read_checkpoint_body(store: &Arc<ECStore>, cached: Option<&str>) -> Res
     }
     let etag = etag.to_owned();
     let size = prepared.object_info().size;
-    let mut reader = prepared
+    if size > MAX_CHECKPOINT_READ_BYTES as i64 {
+        return Err(ExpressError::ServiceUnavailable(
+            "Express checkpoint exceeds maximum permitted size".into(),
+        ));
+    }
+    let reader = prepared
         .into_reader()
         .await
         .map_err(|err| ExpressError::ServiceUnavailable(format!("Cannot open Express checkpoint: {err}")))?;
     let mut bytes = transaction::checkpoint_buffer(size);
     reader
         .stream
+        .take(MAX_CHECKPOINT_READ_BYTES + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|err| ExpressError::ServiceUnavailable(format!("Cannot read Express checkpoint body: {err}")))?;
+    if bytes.len() as u64 > MAX_CHECKPOINT_READ_BYTES {
+        return Err(ExpressError::ServiceUnavailable(
+            "Express checkpoint exceeds maximum permitted size".into(),
+        ));
+    }
     Ok(CheckpointBody::Loaded(bytes, etag))
 }
 
@@ -852,6 +1029,20 @@ async fn update_revocation_watermark(
     engine.sessions.confirm_revocation_watermark(Some(&watermark), started_at)
 }
 
+enum SegmentPlaintext<'a> {
+    Owned(Vec<u8>),
+    Borrowed(&'a [u8]),
+}
+
+impl SegmentPlaintext<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Borrowed(s) => s,
+        }
+    }
+}
+
 /// Write an immutable physical object segment directly to the target AZ pool in ECStore
 /// (encrypted with immutable `DirectoryEncryptionIdentity` — NEVER persisting cleartext in `state.json`).
 #[allow(clippy::too_many_arguments)]
@@ -865,7 +1056,7 @@ async fn write_physical_segment(
     segment_id: u32,
     append_offset: Option<u64>,
     page: Option<manifest::Draft>,
-    plaintext: Vec<u8>,
+    plaintext: SegmentPlaintext<'_>,
     encryption_alg: DirectorySseAlgorithm,
     kms_key_id: Option<&str>,
     bucket_key_enabled: bool,
@@ -881,8 +1072,9 @@ async fn write_physical_segment(
     // Every physical write gets a fresh encryption identity and immutable address.
     let attempt_id = Uuid::new_v4();
     let physical_key = internal_physical_key(bucket_instance_id, object_id, segment_id, attempt_id);
-    let plain_len = plaintext.len() as u64;
-    let sha256_hex = faster_hex::hex_string(&Sha256::digest(&plaintext));
+    let plain_slice = plaintext.as_slice();
+    let plain_len = plain_slice.len() as u64;
+    let sha256_hex = faster_hex::hex_string(&Sha256::digest(plain_slice));
 
     let enc_identity = DirectoryEncryptionIdentity {
         bucket_instance_id,
@@ -891,8 +1083,20 @@ async fn write_physical_segment(
         attempt_id,
         format_version: DirectoryEncryptionIdentity::FORMAT_WRAPPED,
     };
-    let (ciphertext, enc_meta) =
-        segment_keys::seal(&enc_identity, encryption_alg, kms_key_id, bucket_key_enabled, plaintext).await?;
+    let (_borrowed_cipher_lease, (ciphertext, enc_meta)) = match plaintext {
+        SegmentPlaintext::Owned(owned) => (
+            None,
+            segment_keys::seal(&enc_identity, encryption_alg, kms_key_id, bucket_key_enabled, owned).await?,
+        ),
+        SegmentPlaintext::Borrowed(slice) => {
+            let cipher_len = rustfs_s3express::encryption::DirectoryEncryptionEngine::sealed_segment_len(plain_len)
+                .unwrap_or(plain_len.saturating_add(16));
+            let lease = acquire_express_memory_lease(cipher_len).await?;
+            let sealed =
+                segment_keys::seal_borrowed(&enc_identity, encryption_alg, kms_key_id, bucket_key_enabled, slice).await?;
+            (Some(lease), sealed)
+        }
+    };
 
     let live = live_directory_pools(store, engine).await?;
     let candidates = live.active_pool_indices_in_zone(zone_id);
@@ -983,6 +1187,7 @@ pub(crate) struct ExpressCopySource {
     pub(crate) user_metadata: BTreeMap<String, String>,
     pub(crate) last_modified_unix: i64,
     pub(crate) checksum_algorithm: Option<ExpressChecksumAlgorithm>,
+    pub(crate) source_version_id: Option<String>,
 }
 
 /// Bind the post-body check to the original request target, including an
@@ -1161,16 +1366,17 @@ impl ExpressUsecase {
         bucket_settings(&engine, name)
     }
 
-    /// Fetch an active directory bucket record with linearizable read-index barrier.
-    pub(crate) async fn get_active_bucket(
+    /// Project selected fields from an active directory bucket without cloning its entire object/upload maps.
+    pub(crate) async fn select_active_bucket<T>(
         context: Option<&AppContext>,
         bucket_name: &str,
-    ) -> Result<DirectoryBucketRecord, ExpressError> {
+        select: impl FnOnce(&DirectoryBucketRecord) -> T,
+    ) -> Result<T, ExpressError> {
         let store = current_object_store_handle_for_context(context)
             .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
         let engine = get_or_init_express_engine(context).await?;
         sync_request_view(&store, &engine, Purpose::Metadata).await?;
-        engine.get_active_bucket(bucket_name)
+        with_active_bucket(&engine, bucket_name, select)
     }
 
     /// Ordinary names require neither Express initialization nor a storage lookup.
@@ -1427,11 +1633,9 @@ impl ExpressUsecase {
         let engine = get_or_init_express_engine(context).await?;
         let store = current_object_store_handle_for_context(context)
             .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
-        if engine.is_active_directory_bucket(bucket_or_ap) {
-            sync_watermark(&store, &engine).await?;
-        } else {
-            sync_from_ecstore(&store, &engine).await?;
-        }
+        // Synchronize both state.json (durable min_policy_epoch, deleted_instances, AP scope_version)
+        // and revocation.json so policy/bucket/AP changes revoke sessions even if watermark write lagged.
+        sync_request_view(&store, &engine, Purpose::Metadata).await?;
         engine.verify_session(session_token, expected_access_key_id, bucket_or_ap, Some(now_unix_secs()))
     }
 
@@ -1542,9 +1746,9 @@ impl ExpressUsecase {
                 Some(write_offset_bytes.unwrap_or(0)),
                 page,
                 if write_offset_bytes.is_some() && attempt < 2 {
-                    body.clone()
+                    SegmentPlaintext::Borrowed(&body)
                 } else {
-                    std::mem::take(&mut body)
+                    SegmentPlaintext::Owned(std::mem::take(&mut body))
                 },
                 eff_alg,
                 eff_kms.as_deref(),
@@ -1822,7 +2026,7 @@ impl ExpressUsecase {
             part_number,
             None,
             None,
-            body,
+            SegmentPlaintext::Owned(body),
             upload.encryption_algorithm,
             upload.kms_key_id.as_deref(),
             upload.bucket_key_enabled,
@@ -2158,6 +2362,7 @@ impl ExpressUsecase {
                 user_metadata: entry.user_metadata,
                 last_modified_unix: entry.last_modified_unix,
                 checksum_algorithm: entry.checksum.map(|checksum| checksum.algorithm),
+                source_version_id: source_version.map(str::to_owned),
             });
         }
         let store = current_object_store_handle_for_context(context)
@@ -2169,12 +2374,12 @@ impl ExpressUsecase {
         });
         let opts = get_opts(source_bucket, source_key, source_version.map(str::to_owned), None, &HeaderMap::new())
             .await
-            .map_err(|e| ExpressError::InvalidArgument(e.to_string()))?;
-        let mut reader = store
+            .map_err(|e| map_copy_source_storage_error(source_bucket, source_key, e))?;
+        let reader = store
             .get_object_reader(source_bucket, source_key, range, HeaderMap::new(), &opts)
             .await
-            .map_err(|e| ExpressError::NoSuchKey(format!("{source_bucket}/{source_key}: {e}")))?;
-        let info = reader.object_info.clone();
+            .map_err(|e| map_copy_source_storage_error(source_bucket, source_key, e))?;
+        let info = reader.object_info;
         // Enforce 5 GiB single-copy limit BEFORE buffering source bytes in memory (prevents OOM DoS!)
         let expected_len: u64 = match byte_range {
             Some((s, e)) => e.saturating_sub(s).saturating_add(1),
@@ -2185,12 +2390,34 @@ impl ExpressUsecase {
                 "Copy source exceeds maximum single-copy limit of {MAX_SINGLE_APPEND_BYTES} bytes"
             )));
         }
+        let _mem_lease = acquire_express_memory_lease(expected_len).await?;
         let mut bytes = Vec::new();
+        if let Ok(reserve_len) = usize::try_from(expected_len) {
+            bytes
+                .try_reserve(reserve_len)
+                .map_err(|_| ExpressError::ServiceUnavailable("Insufficient memory for Express copy source".into()))?;
+        }
         reader
             .stream
+            .take(MAX_SINGLE_APPEND_BYTES + 1)
             .read_to_end(&mut bytes)
             .await
-            .map_err(|e| ExpressError::InternalError(format!("Failed reading copy source: {e}")))?;
+            .map_err(|e| ExpressError::ServiceUnavailable(format!("Failed reading copy source: {e}")))?;
+        if bytes.len() as u64 > MAX_SINGLE_APPEND_BYTES {
+            return Err(ExpressError::EntityTooLarge(format!(
+                "Copy source stream exceeded maximum single-copy limit of {MAX_SINGLE_APPEND_BYTES} bytes"
+            )));
+        }
+        let source_version_id = match info.version_id {
+            Some(vid) if !vid.is_nil() => Some(vid.to_string()),
+            _ if source_version.is_some()
+                || BucketVersioningSys::prefix_enabled(source_bucket, source_key).await
+                || BucketVersioningSys::prefix_suspended(source_bucket, source_key).await =>
+            {
+                Some("null".to_owned())
+            }
+            _ => None,
+        };
         let etag = info.etag.unwrap_or_default();
         let content_type = info.content_type.unwrap_or_else(|| "application/octet-stream".to_owned());
         let last_mod = info.mod_time.map(|t| t.unix_timestamp()).unwrap_or_else(now_unix_secs);
@@ -2213,6 +2440,7 @@ impl ExpressUsecase {
             user_metadata: meta,
             last_modified_unix: last_mod,
             checksum_algorithm,
+            source_version_id,
         })
     }
 
@@ -2265,6 +2493,15 @@ impl ExpressUsecase {
         latency_us: u64,
     ) {
         if let Some(engine) = global_express_engine() {
+            if engine
+                .state
+                .read()
+                .buckets
+                .get(bucket_name)
+                .is_none_or(|b| b.metrics_configs.is_empty())
+            {
+                return;
+            }
             engine.state.write().record_metrics(
                 bucket_name,
                 key,
@@ -2378,15 +2615,57 @@ async fn read_segment_from_pool(
     read_segment_bytes(reader.stream, encrypted_len).await
 }
 
+fn map_copy_source_storage_error(source_bucket: &str, source_key: &str, err: StorageError) -> ExpressError {
+    if is_err_version_not_found(&err) {
+        return ExpressError::Custom {
+            status: 404,
+            code: "NoSuchVersion".into(),
+            message: format!("The specified version of '{source_bucket}/{source_key}' does not exist"),
+        };
+    }
+    if is_err_object_not_found(&err) {
+        return ExpressError::NoSuchKey(format!("{source_bucket}/{source_key}"));
+    }
+    match err {
+        // `is_err_bucket_not_found` also matches `DiskNotFound`; only definitive volume/bucket absence is 404.
+        StorageError::VolumeNotFound | StorageError::BucketNotFound(_) => ExpressError::NoSuchBucket(source_bucket.to_owned()),
+        StorageError::InvalidRangeSpec(_) => ExpressError::Custom {
+            status: 416,
+            code: "InvalidRange".into(),
+            message: "The requested range is not satisfiable".into(),
+        },
+        StorageError::InvalidVersionID(_, _, vid) => ExpressError::InvalidArgument(format!("Invalid versionId '{vid}'")),
+        StorageError::PreconditionFailed => ExpressError::PreconditionFailed("Copy source precondition failed".into()),
+        StorageError::NotModified => ExpressError::NotModified("Copy source not modified".into()),
+        other => ExpressError::ServiceUnavailable(format!("Copy source '{source_bucket}/{source_key}' unavailable: {other}")),
+    }
+}
+
 async fn read_segment_bytes(stream: impl tokio::io::AsyncRead + Unpin, expected: Option<u64>) -> Result<Vec<u8>, ExpressError> {
+    let max_unbounded = MAX_SINGLE_APPEND_BYTES.saturating_add(64);
+    if let Some(len) = expected
+        && len > max_unbounded
+    {
+        return Err(ExpressError::EntityTooLarge("Directory segment exceeds maximum permitted size".into()));
+    }
+    let _mem_lease = acquire_express_memory_lease(expected.unwrap_or(EXPRESS_MEMORY_PAGE_BYTES)).await?;
     let mut out = Vec::new();
+    if let Some(len) = expected
+        && let Ok(cap) = usize::try_from(len)
+    {
+        out.try_reserve(cap)
+            .map_err(|_| ExpressError::ServiceUnavailable("Insufficient memory for directory segment read".into()))?;
+    }
     // An extra byte distinguishes a correct EOF from a longer physical object.
-    let limit = expected.map_or(u64::MAX, |n| n.saturating_add(1));
+    let limit = expected.map_or(max_unbounded.saturating_add(1), |n| n.saturating_add(1));
     stream
         .take(limit)
         .read_to_end(&mut out)
         .await
         .map_err(|_| ExpressError::ServiceUnavailable("Directory segment stream interrupted".into()))?;
+    if expected.is_none() && out.len() as u64 > max_unbounded {
+        return Err(ExpressError::EntityTooLarge("Directory segment exceeds maximum permitted size".into()));
+    }
     if expected.is_some_and(|len| u64::try_from(out.len()).ok() != Some(len)) {
         return Err(ExpressError::InternalError("Encrypted directory segment length mismatch".into()));
     }
@@ -2441,13 +2720,24 @@ async fn write_meta(
     Ok(info.etag.filter(|v| !v.is_empty()))
 }
 
-async fn read_meta_body(mut reader: GetObjectReader, key: &str) -> Result<(Vec<u8>, String), ExpressError> {
+async fn read_meta_body(reader: GetObjectReader, key: &str) -> Result<(Vec<u8>, String), ExpressError> {
+    if reader.object_info.size > MAX_META_READ_BYTES as i64 {
+        return Err(ExpressError::ServiceUnavailable(format!(
+            "ECStore meta '{key}' exceeds maximum permitted size"
+        )));
+    }
     let mut out = Vec::new();
     reader
         .stream
+        .take(MAX_META_READ_BYTES + 1)
         .read_to_end(&mut out)
         .await
         .map_err(|e| ExpressError::ServiceUnavailable(format!("ECStore meta stream '{key}' failed: {e}")))?;
+    if out.len() as u64 > MAX_META_READ_BYTES {
+        return Err(ExpressError::ServiceUnavailable(format!(
+            "ECStore meta '{key}' exceeds maximum permitted size"
+        )));
+    }
     let etag = reader
         .object_info
         .etag
@@ -3072,5 +3362,258 @@ mod directory_storage_tests {
         assert!(bound_pool_index(&live, "use1-az4", &[], id).is_err());
         let missing = Uuid::new_v4();
         assert!(bound_pool_index(&live, "use1-az4", &[missing], missing).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn memory_admission_budget_rejects_oversized_and_saturated_requests_with_503_slowdown() {
+        let budget = ExpressMemoryBudget::from_budget_bytes(64 * 1024 * 1024);
+        let oversized = budget.acquire(65 * 1024 * 1024).await;
+        assert!(matches!(
+            oversized,
+            Err(ExpressError::Custom { status: 503, ref code, .. }) if code == "SlowDown"
+        ));
+
+        let lease_a = budget.acquire(48 * 1024 * 1024).await.expect("first 48 MiB lease");
+        let saturated = budget.acquire(24 * 1024 * 1024).await;
+        assert!(matches!(
+            saturated,
+            Err(ExpressError::Custom { status: 503, ref code, .. }) if code == "SlowDown"
+        ));
+
+        drop(lease_a);
+        let _lease_b = budget
+            .acquire(24 * 1024 * 1024)
+            .await
+            .expect("released memory pages are immediately re-admitted");
+    }
+
+    #[test]
+    fn copy_source_error_mapping_preserves_quorum_503_and_version_404() {
+        assert!(matches!(
+            map_copy_source_storage_error("src", "k", StorageError::ObjectNotFound("src".into(), "k".into())),
+            ExpressError::NoSuchKey(_)
+        ));
+        assert!(matches!(
+            map_copy_source_storage_error("src", "k", StorageError::BucketNotFound("src".into())),
+            ExpressError::NoSuchBucket(_)
+        ));
+        assert!(matches!(
+            map_copy_source_storage_error("src", "k", StorageError::VersionNotFound("src".into(), "k".into(), "v1".into())),
+            ExpressError::Custom { status: 404, ref code, .. } if code == "NoSuchVersion"
+        ));
+        assert!(matches!(
+            map_copy_source_storage_error("src", "k", StorageError::InvalidRangeSpec("bad".into())),
+            ExpressError::Custom { status: 416, ref code, .. } if code == "InvalidRange"
+        ));
+        for outage in [StorageError::ErasureReadQuorum, StorageError::DiskNotFound] {
+            assert!(matches!(
+                map_copy_source_storage_error("src", "k", outage),
+                ExpressError::ServiceUnavailable(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn durable_policy_and_scope_floors_in_state_revoke_sessions_even_without_watermark_update() {
+        let cluster_id = Uuid::new_v4();
+        let engine = ExpressEngine::in_memory(cluster_id, "us-east-1".into(), "123456789012".into(), b"test-seed-material");
+        let bucket_name = "policy-floor--use1-az4--x-s3";
+        let bucket_id = Uuid::new_v4();
+        let pool_id = Uuid::new_v4();
+        engine
+            .commit(ZonalCommand::CreateDirectoryBucket {
+                bucket_name: bucket_name.into(),
+                bucket_instance_id: bucket_id,
+                account_id: "123456789012".into(),
+                region: "us-east-1".into(),
+                zone_id: "use1-az4".into(),
+                primary_pool_uuid: pool_id,
+                allowed_pool_uuids: vec![pool_id],
+                topology_epoch: 1,
+                tags: BTreeMap::new(),
+                now_unix: 1000,
+            })
+            .expect("create bucket");
+        let ap_name = "ap-floor--use1-az4--xa-s3";
+        engine
+            .commit(ZonalCommand::CreateAccessPoint {
+                record: AccessPointRecord {
+                    name: ap_name.into(),
+                    alias: ap_name.into(),
+                    arn: format!("arn:aws:s3express:us-east-1:123456789012:accesspoint/{ap_name}"),
+                    account_id: "123456789012".into(),
+                    region: "us-east-1".into(),
+                    bucket_name: bucket_name.into(),
+                    bucket_instance_id: bucket_id,
+                    zone_id: "use1-az4".into(),
+                    created_at_unix: 1000,
+                    policy_json: None,
+                    scope: None,
+                    scope_version: 1,
+                    tags: BTreeMap::new(),
+                },
+            })
+            .expect("create AP");
+        engine
+            .sessions
+            .confirm_revocation_watermark(None, 1000)
+            .expect("fresh watermark");
+        let bucket_sess = engine
+            .issue_session(IssueSessionRequest {
+                parent_principal: "alice".into(),
+                parent_user: None,
+                parent_is_root: false,
+                parent_expiration_unix: None,
+                account_id: "123456789012".into(),
+                region: "us-east-1".into(),
+                bucket_name: bucket_name.into(),
+                bucket_instance_id: bucket_id,
+                zone_id: "use1-az4".into(),
+                access_point_alias: None,
+                scope_version: 0,
+                mode: SessionMode::ReadWrite,
+                encryption: SessionEncryptionSpec::default(),
+                policy_epoch: 1,
+                now_unix: 1000,
+                ttl_secs: None,
+            })
+            .expect("issue bucket session");
+        let ap_sess = engine
+            .issue_session(IssueSessionRequest {
+                parent_principal: "alice".into(),
+                parent_user: None,
+                parent_is_root: false,
+                parent_expiration_unix: None,
+                account_id: "123456789012".into(),
+                region: "us-east-1".into(),
+                bucket_name: bucket_name.into(),
+                bucket_instance_id: bucket_id,
+                zone_id: "use1-az4".into(),
+                access_point_alias: Some(ap_name.into()),
+                scope_version: 1,
+                mode: SessionMode::ReadWrite,
+                encryption: SessionEncryptionSpec::default(),
+                policy_epoch: 1,
+                now_unix: 1000,
+                ttl_secs: None,
+            })
+            .expect("issue AP session");
+
+        // Mutate bucket policy and AP scope ONLY in state.json WITHOUT updating SessionManager watermark!
+        engine
+            .commit(ZonalCommand::PutBucketPolicy {
+                bucket_name: bucket_name.into(),
+                policy_json: r#"{"Version":"2012-10-17","Statement":[]}"#.into(),
+            })
+            .expect("commit bucket policy");
+        assert!(
+            engine
+                .verify_session(&bucket_sess.session_token, None, bucket_name, Some(1001))
+                .is_err()
+        );
+
+        engine
+            .commit(ZonalCommand::PutAccessPointScope {
+                account_id: "123456789012".into(),
+                name: ap_name.into(),
+                scope: AccessPointScope {
+                    permissions: vec!["GetObject".into()],
+                    prefixes: vec!["ro/".into()],
+                },
+            })
+            .expect("commit AP scope");
+        assert!(
+            engine
+                .verify_session(&ap_sess.session_token, None, ap_name, Some(1001))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn master_key_seed_and_root_fallback_preserve_tokens_cursors_and_legacy_v1_segments() {
+        let cluster_id = Uuid::new_v4();
+        let old_root_seed = b"old-root-credential-seed-32bytes!";
+        let master_seed = b"stable-sse-s3-master-key-seed-32!";
+        let bucket_name = "rotate--use1-az4--x-s3";
+        let bucket_id = Uuid::new_v4();
+        let pool_id = Uuid::new_v4();
+
+        let old_node = ExpressEngine::in_memory(cluster_id, "us-east-1".into(), "123456789012".into(), old_root_seed);
+        let new_node = ExpressEngine::in_memory_with_legacy_enc_seed(
+            cluster_id,
+            "us-east-1".into(),
+            "123456789012".into(),
+            master_seed,
+            old_root_seed,
+        );
+        new_node.register_fallback_seed(old_root_seed);
+
+        for eng in [&old_node, &new_node] {
+            eng.commit(ZonalCommand::CreateDirectoryBucket {
+                bucket_name: bucket_name.into(),
+                bucket_instance_id: bucket_id,
+                account_id: "123456789012".into(),
+                region: "us-east-1".into(),
+                zone_id: "use1-az4".into(),
+                primary_pool_uuid: pool_id,
+                allowed_pool_uuids: vec![pool_id],
+                topology_epoch: 1,
+                tags: BTreeMap::new(),
+                now_unix: 1000,
+            })
+            .expect("seed bucket");
+            eng.sessions.confirm_revocation_watermark(None, 1000).expect("watermark");
+        }
+
+        let issued_by_old = old_node
+            .issue_session(IssueSessionRequest {
+                parent_principal: "alice".into(),
+                parent_user: None,
+                parent_is_root: false,
+                parent_expiration_unix: None,
+                account_id: "123456789012".into(),
+                region: "us-east-1".into(),
+                bucket_name: bucket_name.into(),
+                bucket_instance_id: bucket_id,
+                zone_id: "use1-az4".into(),
+                access_point_alias: None,
+                scope_version: 0,
+                mode: SessionMode::ReadOnly,
+                encryption: SessionEncryptionSpec::default(),
+                policy_epoch: 1,
+                now_unix: 1000,
+                ttl_secs: None,
+            })
+            .expect("old node session");
+        assert!(
+            new_node
+                .verify_session(&issued_by_old.session_token, None, bucket_name, Some(1001))
+                .is_ok(),
+            "upgraded node must accept session tokens issued under root_seed fallback"
+        );
+        let cursor = old_node.encode_directory_buckets_cursor("123456789012", bucket_name);
+        assert_eq!(
+            new_node
+                .decode_directory_buckets_cursor("123456789012", &cursor)
+                .expect("fallback cursor"),
+            bucket_name
+        );
+
+        let v1_id = DirectoryEncryptionIdentity {
+            bucket_instance_id: bucket_id,
+            object_id: Uuid::new_v4(),
+            segment_id: 0,
+            attempt_id: Uuid::new_v4(),
+            format_version: DirectoryEncryptionIdentity::FORMAT_V1,
+        };
+        let (cipher, meta) = old_node
+            .encryption
+            .seal_segment(&v1_id, DirectorySseAlgorithm::Aes256, None, false, b"legacy-v1-bytes")
+            .expect("seal v1");
+        let opened = new_node
+            .encryption
+            .open_segment_owned(&v1_id, &meta, "alice", 1, 1001, cipher)
+            .expect("open v1 on new node");
+        assert_eq!(opened, b"legacy-v1-bytes");
     }
 }

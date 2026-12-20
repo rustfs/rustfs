@@ -205,7 +205,7 @@ pub fn resolve_and_validate_write_encryption(
     if let Some(sess_enc) = session_encryption {
         if let Some(ref sess_alg_str) = sess_enc.server_side_encryption
             && let Ok(sess_alg) = DirectorySseAlgorithm::parse_header(sess_alg_str)
-            && requested_sse.is_some_and(|r| r != sess_alg)
+            && eff_alg != sess_alg
         {
             return Err(ExpressError::EncryptionTypeMismatch(
                 "Request encryption algorithm conflicts with S3 Express session encryption".into(),
@@ -575,5 +575,20 @@ mod tests {
         // Disabling the KMS key immediately blocks decryption (even if previously cached)
         eng.set_kms_key_disabled(kid, true);
         assert!(eng.open_segment(&id, &meta, "alice", 1, 1001, &ct).is_err());
+    }
+
+    #[test]
+    fn omitted_request_sse_header_still_enforces_session_bound_encryption_algorithm() {
+        let aes_bucket = DirectoryBucketEncryptionConfig::default();
+        let kms_session = crate::session::SessionEncryptionSpec {
+            server_side_encryption: Some("aws:kms".into()),
+            kms_key_id: Some("arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111".into()),
+            kms_context: None,
+            bucket_key_enabled: Some(true),
+        };
+        assert!(matches!(
+            resolve_and_validate_write_encryption(&aes_bucket, None, Some(&kms_session), None, None, None),
+            Err(ExpressError::EncryptionTypeMismatch(_))
+        ));
     }
 }

@@ -66,11 +66,11 @@ pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
 #[cfg(feature = "core")]
 pub use multipart_list_parts_quorum::fuzz_multipart_list_parts_quorum;
 #[cfg(feature = "core")]
+pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
+#[cfg(feature = "core")]
 pub use s3_express::{
     fuzz_express_append_meta, fuzz_express_binding, fuzz_express_listing, fuzz_express_rename_journal, fuzz_express_session,
 };
-#[cfg(feature = "core")]
-pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 #[cfg(feature = "core")]

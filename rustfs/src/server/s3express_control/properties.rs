@@ -13,14 +13,62 @@
 // limitations under the License.
 
 use super::{
-    S3ControlRoute, collapse_header_whitespace, parse_access_point_policy_xml, parse_access_point_scope_xml,
-    parse_create_access_point_xml, parse_s3_control_route, parse_sigv4_header, parse_tag_resource_xml,
-    render_get_access_point_scope_xml, render_list_tags_xml, rfc3986_encode,
+    S3ControlRoute, claims_s3_control_request_with_context, collapse_header_whitespace, parse_access_point_policy_xml,
+    parse_access_point_scope_xml, parse_create_access_point_xml, parse_s3_control_route, parse_sigv4_header,
+    parse_tag_resource_xml, render_get_access_point_scope_xml, render_list_tags_xml, rfc3986_encode, single_header_str,
+    verify_amz_date_and_signed_headers,
 };
-use http::Method;
+use http::{HeaderMap, HeaderValue, Method, Request};
 use proptest::prelude::*;
 use rustfs_s3express::state::AccessPointScope;
 use std::collections::BTreeMap;
+
+#[test]
+fn unsigned_amz_headers_and_duplicate_auth_headers_are_rejected_and_gp_bucket_is_not_shadowed() {
+    let now = time::OffsetDateTime::now_utc();
+    let date_stamp = format!("{:04}{:02}{:02}", now.year(), u8::from(now.month()), now.day());
+    let amz_date = format!("{date_stamp}T{:02}{:02}{:02}Z", now.hour(), now.minute(), now.second());
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential=AKIA/{date_stamp}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-account-id;x-amz-date, Signature={}",
+        "a".repeat(64)
+    );
+    let sig = parse_sigv4_header(&auth).expect("parse sigv4");
+
+    // Unsigned x-amz-custom-ext header must be rejected
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/v20180820/accesspointfordirectory")
+        .header("host", "127.0.0.1:9000")
+        .header("x-amz-account-id", "123456789012")
+        .header("x-amz-date", &amz_date)
+        .header("x-amz-custom-ext", "unsigned-tampered")
+        .body(())
+        .expect("request");
+    let (parts, ()) = req.into_parts();
+    assert!(verify_amz_date_and_signed_headers(&parts, &sig).is_err());
+
+    // Duplicate x-amz-account-id header must be rejected
+    let mut dup = HeaderMap::new();
+    dup.append("x-amz-account-id", HeaderValue::from_static("123456789012"));
+    dup.append("x-amz-account-id", HeaderValue::from_static("999999999999"));
+    assert!(single_header_str(&dup, "x-amz-account-id").is_err());
+
+    // Path-style GP bucket `v20180820` without S3 Control markers passes through to standard S3
+    assert!(!claims_s3_control_request_with_context(
+        "/v20180820/accesspoint/object.txt",
+        Some("127.0.0.1:9000"),
+        false,
+        Some(&auth),
+        None,
+    ));
+    assert!(claims_s3_control_request_with_context(
+        "/v20180820/accesspoint/my-ap--use1-az1--xa-s3",
+        Some("127.0.0.1:9000"),
+        true,
+        Some(&auth),
+        None,
+    ));
+}
 
 proptest! {
     #[test]

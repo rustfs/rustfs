@@ -23,7 +23,25 @@ use std::ops::Deref;
 
 const PER_BUCKET: usize = 256;
 const TOTAL: usize = 4096;
+pub(super) const LIFECYCLE_BUCKET_CAP: usize = PER_BUCKET / 2;
+pub(super) const LIFECYCLE_TOTAL_CAP: usize = TOTAL / 2;
 const WINDOW: usize = 64;
+const FOREGROUND_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const RECOVERY_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+const FOREGROUND_FENCE_WAIT: Duration = Duration::from_secs(15);
+const FOREGROUND_MAX_FENCE_TIMEOUTS: usize = 2;
+const RECOVERY_FENCE_WAIT: Duration = Duration::from_secs(3);
+const RECOVERY_MAX_FENCE_TIMEOUTS: usize = 1;
+
+static RECOVERY_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(super) fn wake_recovery() {
+    RECOVERY_WAKE.notify_one();
+}
+
+pub(super) async fn wait_recovery_wake() {
+    RECOVERY_WAKE.notified().await;
+}
 
 fn unavailable() -> ExpressError {
     ExpressError::ServiceUnavailable("Directory operation not confirmed".into())
@@ -138,14 +156,18 @@ pub(super) fn decide(state: &mut ZonalStateMachine, scope: Scope) -> Result<(), 
     Ok(())
 }
 
-async fn lock(store: &Arc<ECStore>, id: Uuid) -> Result<NamespaceLockGuard, ExpressError> {
+async fn lock_with_timeout(store: &Arc<ECStore>, id: Uuid, timeout_dur: Duration) -> Result<NamespaceLockGuard, ExpressError> {
     store
         .new_ns_lock(RUSTFS_META_BUCKET, &format!("s3express/operations/{id}"))
         .await
         .map_err(|_| unavailable())?
-        .get_write_lock_quiet(Duration::from_secs(30))
+        .get_write_lock_quiet(timeout_dur)
         .await
         .map_err(|_| unavailable())
+}
+
+async fn lock(store: &Arc<ECStore>, id: Uuid) -> Result<NamespaceLockGuard, ExpressError> {
+    lock_with_timeout(store, id, FOREGROUND_LOCK_TIMEOUT).await
 }
 
 // Once an in-flight future has been cancelled its durable operation is
@@ -177,10 +199,15 @@ impl Drop for OnCancel {
         let store = self.store.clone();
         let ids = std::mem::take(&mut self.ids);
         handle.spawn(async move {
+            let mut needs_retry = false;
             for id in ids {
                 if let Err(error) = recover_attempt(|| resume(&store, &engine, id)).await {
                     warn!(%id,%error,"Directory operation requires recovery");
+                    needs_retry = true;
                 }
+            }
+            if needs_retry {
+                wake_recovery();
             }
         });
     }
@@ -309,7 +336,7 @@ pub(super) async fn recover(context: &AppContext) -> Result<(), ExpressError> {
     let ids: Vec<_> = engine.state.read().directory_operations.keys().copied().collect();
     let mut result = Ok(());
     for id in ids {
-        if let Err(error) = recover_attempt(|| resume(&store, &engine, id)).await {
+        if let Err(error) = recover_attempt(|| resume_background(&store, &engine, id)).await {
             warn!(%id,%error,"Directory operation has no confirmed outcome");
             result = Err(error);
         }
@@ -320,6 +347,19 @@ pub(super) async fn recover(context: &AppContext) -> Result<(), ExpressError> {
 async fn resume(store: &Arc<ECStore>, engine: &ExpressEngine, id: Uuid) -> Result<(), ExpressError> {
     let guard = lock(store, id).await?;
     finish_locked(store, engine, id, &guard).await
+}
+
+async fn resume_background(store: &Arc<ECStore>, engine: &ExpressEngine, id: Uuid) -> Result<(), ExpressError> {
+    let guard = lock_with_timeout(store, id, RECOVERY_LOCK_TIMEOUT).await?;
+    Box::pin(drive_operation(
+        store,
+        engine,
+        id,
+        &guard,
+        RECOVERY_FENCE_WAIT,
+        RECOVERY_MAX_FENCE_TIMEOUTS,
+    ))
+    .await
 }
 
 fn validate_extent(op: &DirectoryOperation, segment: &PhysicalSegmentRef) -> Result<(), ExpressError> {
@@ -339,7 +379,14 @@ fn finish_locked<'a>(
     id: Uuid,
     guard: &'a NamespaceLockGuard,
 ) -> futures::future::BoxFuture<'a, Result<(), ExpressError>> {
-    Box::pin(drive_operation(store, engine, id, guard))
+    Box::pin(drive_operation(
+        store,
+        engine,
+        id,
+        guard,
+        FOREGROUND_FENCE_WAIT,
+        FOREGROUND_MAX_FENCE_TIMEOUTS,
+    ))
 }
 
 async fn drive_operation(
@@ -347,6 +394,8 @@ async fn drive_operation(
     engine: &ExpressEngine,
     id: Uuid,
     guard: &NamespaceLockGuard,
+    fence_wait: Duration,
+    max_fence_timeouts: usize,
 ) -> Result<(), ExpressError> {
     sync_from_ecstore(store, engine).await?;
     loop {
@@ -418,15 +467,22 @@ async fn drive_operation(
         for (pool, local) in by_pool {
             let idx = bound_pool_index(&bind, &zone, &pools, pool)?;
             let bound = store.pools.get(idx).ok_or_else(unavailable)?;
-            // A valid GET can outlive several admission windows. Continue
-            // waiting for that reader under this exact operation lock.
-            // A lost owner, peer error or stale topology ends this attempt.
+            // A valid GET can outlive an admission window. Wait up to the
+            // caller's bounded reader-fence budget under this operation lock so
+            // one pinned reader never stalls sibling recovery IDs indefinitely.
             let fence = object_lock(store, engine, pool, op.bucket_instance_id, op.object_id).await?;
+            let mut timeouts = 0usize;
             let exclusive = loop {
                 check_guard(guard)?;
-                match fence.get_write_lock_quiet(Duration::from_secs(30)).await {
+                match fence.get_write_lock_quiet(fence_wait).await {
                     Ok(lease) => break lease,
-                    Err(rustfs_lock::error::LockError::Timeout { .. }) => continue,
+                    Err(rustfs_lock::error::LockError::Timeout { .. }) => {
+                        timeouts = timeouts.saturating_add(1);
+                        if timeouts >= max_fence_timeouts {
+                            wake_recovery();
+                            return Err(unavailable());
+                        }
+                    }
                     Err(_) => return Err(unavailable()),
                 }
             };

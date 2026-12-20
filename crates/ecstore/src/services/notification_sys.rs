@@ -2401,13 +2401,32 @@ impl NotificationSys {
                 let _ = timeout(large_fleet_probe_jitter(15_000), DIRECTORY_WRITER_PROBE_WAKE.notified()).await;
                 continue;
             }
-            let result = if let Some(zones) = local_zones() {
+            let mut result = if let Some(zones) = local_zones() {
                 timeout(fleet_capability_probe_timeout(n), sys.probe_directory_writers(&topology, zones))
                     .await
                     .unwrap_or_else(|_| Err(Error::other("Directory writer capability timed out")))
             } else {
                 Err(Error::other("Local S3 Express zone mapping unavailable"))
             };
+            // Cushion a single transient RPC glitch when a valid unexpired proof already exists:
+            // re-probe once immediately before revoking so brief network blips do not cause 503 drops,
+            // while genuine peer loss, version downgrade, or zone mismatch still revokes within ~200ms.
+            if directory_writer_policy_result(&result).is_err()
+                && let Some(zones) = local_zones()
+            {
+                let had_valid_proof = {
+                    let state = directory_writer_fleet_proof_slot()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    acquire_fleet_capability_proof_from(&state, topology.as_str(), Instant::now()).is_some()
+                };
+                if had_valid_proof {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    result = timeout(fleet_capability_probe_timeout(n), sys.probe_directory_writers(&topology, zones))
+                        .await
+                        .unwrap_or_else(|_| Err(Error::other("Directory writer capability timed out")));
+                }
+            }
             if !current_probe_topology().is_some_and(|t| Arc::ptr_eq(&t, &topology))
                 || !get_global_notification_sys().is_some_and(|current| Arc::ptr_eq(&current, &sys))
             {

@@ -1308,6 +1308,66 @@ async fn verify_multipart_conditions(client: &ExpressHttpClient, host: &str) {
     }
     assert_eq!(client.request(host, Method::GET, key, &[], &[], b"").await.body, b"123456789");
     assert_eq!(client.request(host, Method::DELETE, key, &[], &[], b"").await.status, 204);
+
+    // SHA256 + FULL_OBJECT must be rejected upfront at CreateMultipartUpload (400 InvalidRequest)
+    let bad_sha_full = client
+        .request(
+            host,
+            Method::POST,
+            key,
+            &[("uploads", "")],
+            &[("x-amz-checksum-algorithm", "SHA256"), ("x-amz-checksum-type", "FULL_OBJECT")],
+            b"",
+        )
+        .await;
+    assert_eq!(bad_sha_full.status, 400, "SHA256+FULL_OBJECT MPU init: {}", bad_sha_full.text());
+
+    // COMPOSITE MPU must require per-part checksum in CompleteMultipartUpload XML (#10708 parity)
+    let comp_init = client
+        .request(
+            host,
+            Method::POST,
+            key,
+            &[("uploads", "")],
+            &[("x-amz-checksum-algorithm", "CRC32"), ("x-amz-checksum-type", "COMPOSITE")],
+            b"",
+        )
+        .await;
+    assert_eq!(comp_init.status, 200, "COMPOSITE MPU init: {}", comp_init.text());
+    let comp_uid = xml_extract(&comp_init.text(), "UploadId").expect("COMPOSITE UploadId");
+    let comp_up = client
+        .request(
+            host,
+            Method::PUT,
+            key,
+            &[("uploadId", &comp_uid), ("partNumber", "1")],
+            &[("x-amz-checksum-crc32", "y/Q5Jg==")],
+            b"123456789",
+        )
+        .await;
+    assert_eq!(comp_up.status, 200, "COMPOSITE upload part: {}", comp_up.text());
+    let comp_etag = comp_up.header("etag").expect("COMPOSITE part ETag");
+    let missing_part_crc_xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{comp_etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let missing_crc_resp = client
+        .request(host, Method::POST, key, &[("uploadId", &comp_uid)], &[], missing_part_crc_xml.as_bytes())
+        .await;
+    assert_eq!(
+        missing_crc_resp.status,
+        400,
+        "COMPOSITE CompleteMultipartUpload missing part checksum must fail 400: {}",
+        missing_crc_resp.text()
+    );
+    assert!(missing_crc_resp.text().contains("InvalidRequest"), "{}", missing_crc_resp.text());
+    let with_part_crc_xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{comp_etag}</ETag><ChecksumCRC32>y/Q5Jg==</ChecksumCRC32></Part></CompleteMultipartUpload>"
+    );
+    let ok_comp_resp = client
+        .request(host, Method::POST, key, &[("uploadId", &comp_uid)], &[], with_part_crc_xml.as_bytes())
+        .await;
+    assert_eq!(ok_comp_resp.status, 200, "COMPOSITE CompleteMultipartUpload: {}", ok_comp_resp.text());
+    assert_eq!(client.request(host, Method::DELETE, key, &[], &[], b"").await.status, 204);
 }
 
 async fn verify_part_and_copy_checksums(client: &ExpressHttpClient, host: &str, dir: &str) {
@@ -1451,6 +1511,30 @@ async fn verify_copy_versions(client: &ExpressHttpClient, ordinary: &aws_sdk_s3:
             .await?;
     }
     ordinary.delete_bucket().bucket(bucket).send().await?;
+
+    // Path-style general-purpose bucket `v20180820` must not be shadowed by S3 Control middleware
+    ordinary.create_bucket().bucket("v20180820").send().await?;
+    ordinary
+        .put_object()
+        .bucket("v20180820")
+        .key("accesspoint/object.txt")
+        .body(ByteStream::from_static(b"gp-v20180820-payload"))
+        .send()
+        .await?;
+    let gp_read = ordinary
+        .get_object()
+        .bucket("v20180820")
+        .key("accesspoint/object.txt")
+        .send()
+        .await?;
+    assert_eq!(gp_read.body.collect().await?.into_bytes().as_ref(), b"gp-v20180820-payload");
+    ordinary
+        .delete_object()
+        .bucket("v20180820")
+        .key("accesspoint/object.txt")
+        .send()
+        .await?;
+    ordinary.delete_bucket().bucket("v20180820").send().await?;
     Ok(())
 }
 

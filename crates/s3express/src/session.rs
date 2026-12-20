@@ -310,18 +310,37 @@ impl VerificationCache {
     }
 }
 
+/// Maximum forward wall-clock jump (seconds) treated as plausible drift before immediate reset on step-back.
+const MAX_PLAUSIBLE_CLOCK_JUMP_SECS: u64 = 600;
+
+#[derive(Debug)]
+struct ClockGuard {
+    floor_unix: u64,
+    floor_set_at: std::time::Instant,
+}
+
+impl Default for ClockGuard {
+    fn default() -> Self {
+        Self {
+            floor_unix: 0,
+            floor_set_at: std::time::Instant::now(),
+        }
+    }
+}
+
 /// Thread-safe sealed session issuer, verifier, key ring, hot cache, and revocation gate.
 pub struct SessionManager {
     cluster_id: Uuid,
     keys: RwLock<BTreeMap<u32, SealingKeyEntry>>,
+    fallback_verify_keys: RwLock<Vec<[u8; 32]>>,
     active_key_id: AtomicU64,
     revocation: RwLock<RevocationWatermark>,
     /// The persisted floor is distinct from local revocations awaiting publication.
     confirmed_epoch: Mutex<Option<u64>>,
     /// Hot in-memory verification cache keyed by SHA-256 digest of raw token bytes.
     verify_cache: Mutex<VerificationCache>,
-    /// Monotonic floor to guard against OS clock rollback extending session lifetime.
-    high_water_clock_unix: AtomicU64,
+    /// Monotonic-anchored floor guarding against OS clock rollback without bricking on NTP forward spikes.
+    clock_guard: Mutex<ClockGuard>,
     /// Metric counters.
     pub issued_count: AtomicU64,
     pub cache_hit_count: AtomicU64,
@@ -345,15 +364,24 @@ impl SessionManager {
         Self {
             cluster_id,
             keys: RwLock::new(keys),
+            fallback_verify_keys: RwLock::new(Vec::new()),
             active_key_id: AtomicU64::new(1),
             revocation: RwLock::new(RevocationWatermark::default()),
             confirmed_epoch: Mutex::new(None),
             verify_cache: Mutex::new(VerificationCache::default()),
-            high_water_clock_unix: AtomicU64::new(0),
+            clock_guard: Mutex::new(ClockGuard::default()),
             issued_count: AtomicU64::new(0),
             cache_hit_count: AtomicU64::new(0),
             cache_miss_count: AtomicU64::new(0),
             rejected_count: AtomicU64::new(0),
+        }
+    }
+
+    /// Register a secondary verification key for `key_id == 1` tokens across zero-downtime seed transitions.
+    pub fn add_fallback_verify_key(&self, raw_key: [u8; 32]) {
+        let mut fallbacks = self.fallback_verify_keys.write();
+        if !fallbacks.contains(&raw_key) {
+            fallbacks.push(raw_key);
         }
     }
 
@@ -371,7 +399,7 @@ impl SessionManager {
         hasher.finalize().into()
     }
 
-    /// Current effective server clock (monotonically clamped against rollback).
+    /// Current effective server clock (clamped against rollback within session TTL, self-healing after NTP forward spikes).
     pub fn effective_now_unix(&self, observed_unix: Option<i64>) -> i64 {
         let raw = observed_unix.unwrap_or_else(|| {
             SystemTime::now()
@@ -380,8 +408,28 @@ impl SessionManager {
                 .unwrap_or(0)
         });
         let raw_u64 = u64::try_from(raw.max(0)).unwrap_or(0);
-        let prev = self.high_water_clock_unix.fetch_max(raw_u64, Ordering::AcqRel);
-        i64::try_from(prev.max(raw_u64)).unwrap_or(i64::MAX)
+        let mut clear_cache = false;
+        let effective = {
+            let mut guard = self.clock_guard.lock();
+            if raw_u64 >= guard.floor_unix {
+                guard.floor_unix = raw_u64;
+                guard.floor_set_at = std::time::Instant::now();
+                raw_u64
+            } else if guard.floor_unix - raw_u64 > MAX_PLAUSIBLE_CLOCK_JUMP_SECS
+                || guard.floor_set_at.elapsed() >= std::time::Duration::from_secs(DEFAULT_SESSION_TTL_SECS as u64)
+            {
+                guard.floor_unix = raw_u64;
+                guard.floor_set_at = std::time::Instant::now();
+                clear_cache = true;
+                raw_u64
+            } else {
+                guard.floor_unix
+            }
+        };
+        if clear_cache {
+            self.verify_cache.lock().clear();
+        }
+        i64::try_from(effective).unwrap_or(i64::MAX)
     }
 
     /// Rotate sealing key to a new `key_id`, setting an optional grace window on the previous key.
@@ -554,10 +602,48 @@ impl SessionManager {
             self.merge_revocation_watermark(wm);
         }
         *confirmed = observed;
+        let effective_start = self.effective_now_unix(Some(started_at_unix));
         let mut rev = self.revocation.write();
-        let until = started_at_unix.saturating_add(WATERMARK_LEASE_SECS);
-        rev.freshness_lease_until_unix = Some(until.max(rev.freshness_lease_until_unix.unwrap_or_default()));
+        let until = effective_start.saturating_add(WATERMARK_LEASE_SECS);
+        let prev = rev.freshness_lease_until_unix.unwrap_or_default();
+        rev.freshness_lease_until_unix = if prev > until.saturating_add(MAX_PLAUSIBLE_CLOCK_JUMP_SECS as i64) {
+            Some(until)
+        } else {
+            Some(until.max(prev))
+        };
         Ok(())
+    }
+
+    fn open_token_ciphertext(
+        &self,
+        key_id: u32,
+        primary_key: [u8; 32],
+        nonce_arr: [u8; NONCE_LEN],
+        aad_bytes: &[u8],
+        ciphertext: &[u8],
+    ) -> Option<Vec<u8>> {
+        let try_open = |raw_key: &[u8; 32]| -> Option<Vec<u8>> {
+            let mut buf = ciphertext.to_vec();
+            let unbound = UnboundKey::new(&AES_256_GCM, raw_key).ok()?;
+            let opening_key = LessSafeKey::new(unbound);
+            let len = opening_key
+                .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::from(aad_bytes), &mut buf)
+                .ok()?
+                .len();
+            buf.truncate(len);
+            Some(buf)
+        };
+        if let Some(plain) = try_open(&primary_key) {
+            return Some(plain);
+        }
+        if key_id == 1 {
+            for fallback in self.fallback_verify_keys.read().iter() {
+                if let Some(plain) = try_open(fallback) {
+                    return Some(plain);
+                }
+            }
+        }
+        None
     }
 
     fn ensure_freshness(&self, now: i64) -> Result<(), ExpressError> {
@@ -688,13 +774,12 @@ impl SessionManager {
         expected_aad: &SealedTokenAad,
         now_unix: Option<i64>,
     ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
-        let now = self.effective_now_unix(now_unix);
-
         if session_token.is_empty() || session_token.len() > MAX_SEALED_TOKEN_BYTES {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
             return Err(ExpressError::InvalidToken("Malformed or oversized S3 Express session token".into()));
         }
 
+        let now = self.effective_now_unix(now_unix);
         self.ensure_freshness(now)?;
 
         let token_hash: [u8; 32] = Sha256::digest(session_token.as_bytes()).into();
@@ -741,7 +826,7 @@ impl SessionManager {
         let nonce_arr: [u8; NONCE_LEN] = raw[5..5 + NONCE_LEN]
             .try_into()
             .map_err(|_| ExpressError::InvalidToken("Invalid token nonce".into()))?;
-        let mut ciphertext = raw[5 + NONCE_LEN..].to_vec();
+        let ciphertext = &raw[5 + NONCE_LEN..];
 
         let raw_key = {
             let keys = self.keys.read();
@@ -759,17 +844,14 @@ impl SessionManager {
         };
 
         let aad_bytes = expected_aad.to_bytes();
-        let unbound =
-            UnboundKey::new(&AES_256_GCM, &raw_key).map_err(|_| ExpressError::InternalError("Invalid sealing key".into()))?;
-        let opening_key = LessSafeKey::new(unbound);
-        let plaintext = opening_key
-            .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::from(&aad_bytes), &mut ciphertext)
-            .map_err(|_| {
+        let plaintext = self
+            .open_token_ciphertext(key_id, raw_key, nonce_arr, &aad_bytes, ciphertext)
+            .ok_or_else(|| {
                 self.rejected_count.fetch_add(1, Ordering::Relaxed);
                 ExpressError::InvalidToken("S3 Express session token authentication failed (tampered or wrong bucket/AZ)".into())
             })?;
 
-        let payload: SealedSessionPayload = serde_json::from_slice(plaintext).map_err(|_| {
+        let payload: SealedSessionPayload = serde_json::from_slice(&plaintext).map_err(|_| {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
             ExpressError::InvalidToken("Corrupt S3 Express session payload".into())
         })?;
@@ -813,7 +895,7 @@ impl SessionManager {
                 let nonce_arr: [u8; NONCE_LEN] = raw[5..5 + NONCE_LEN]
                     .try_into()
                     .map_err(|_| ExpressError::InvalidToken("Invalid nonce".into()))?;
-                let mut ciphertext = raw[5 + NONCE_LEN..].to_vec();
+                let ciphertext = &raw[5 + NONCE_LEN..];
                 let raw_key = {
                     let keys = self.keys.read();
                     let entry = keys
@@ -827,13 +909,10 @@ impl SessionManager {
                     entry.raw_key
                 };
                 let aad_bytes = expected_aad.to_bytes();
-                let unbound = UnboundKey::new(&AES_256_GCM, &raw_key)
-                    .map_err(|_| ExpressError::InternalError("Invalid sealing key".into()))?;
-                let opening_key = LessSafeKey::new(unbound);
-                let plaintext = opening_key
-                    .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::from(&aad_bytes), &mut ciphertext)
-                    .map_err(|_| ExpressError::InvalidToken("Session authentication failed".into()))?;
-                let payload: SealedSessionPayload = serde_json::from_slice(plaintext)
+                let plaintext = self
+                    .open_token_ciphertext(key_id, raw_key, nonce_arr, &aad_bytes, ciphertext)
+                    .ok_or_else(|| ExpressError::InvalidToken("Session authentication failed".into()))?;
+                let payload: SealedSessionPayload = serde_json::from_slice(&plaintext)
                     .map_err(|_| ExpressError::InvalidToken("Corrupt session payload".into()))?;
                 if payload.version != SEALED_TOKEN_VERSION_V1 || payload.key_id != key_id {
                     return Err(ExpressError::InvalidToken("Session token header/payload mismatch".into()));
@@ -1186,5 +1265,66 @@ mod tests {
         assert!(SessionMode::ReadWrite.check_operation("PutObject").is_ok());
         assert!(SessionMode::ReadOnly.check_operation("GetObject").is_ok());
         assert!(SessionMode::ReadOnly.check_operation("PutObject").is_err());
+    }
+
+    #[test]
+    fn ntp_forward_clock_jump_and_correction_never_bricks_session_freshness_or_peers() {
+        let cluster = Uuid::new_v4();
+        let bucket = Uuid::new_v4();
+        let aad = session_aad(cluster, bucket);
+        let mgr = SessionManager::new(cluster, [5; 32]);
+        let peer = SessionManager::new(cluster, [5; 32]);
+        let base = 1_800_000_000i64;
+
+        mgr.confirm_revocation_watermark(None, base).expect("initial watermark");
+        let peer_token = peer.issue(issue_request(bucket, base)).expect("peer token");
+
+        // Case 1: Moderate +45s forward jump followed by NTP step-back to base + 2
+        let _ = mgr.verify(&peer_token.session_token, None, &aad, Some(base + 45));
+        mgr.confirm_revocation_watermark(None, base + 2)
+            .expect("watermark refresh after step-back");
+        mgr.issue(issue_request(bucket, base + 2))
+            .expect("freshness lease must not brick after +45s forward jump and step-back");
+        assert!(mgr.verify(&peer_token.session_token, None, &aad, Some(base + 2)).is_ok());
+
+        // Case 2: Large +3600s anomalous forward jump followed by NTP step-back to base + 5
+        mgr.confirm_revocation_watermark(None, base + 3600)
+            .expect("watermark during jump");
+        let _ = mgr.verify(&peer_token.session_token, None, &aad, Some(base + 3600));
+        mgr.confirm_revocation_watermark(None, base + 5)
+            .expect("watermark after large jump correction");
+        assert_eq!(mgr.effective_now_unix(Some(base + 5)), base + 5);
+        assert!(
+            mgr.verify(&peer_token.session_token, None, &aad, Some(base + 5)).is_ok(),
+            "valid peer token must be accepted immediately once implausible clock jump is corrected"
+        );
+        mgr.issue(issue_request(bucket, base + 5))
+            .expect("issuance works after large jump correction");
+    }
+
+    #[test]
+    fn fallback_verify_key_accepts_peer_tokens_across_seed_rotation() {
+        let cluster = Uuid::new_v4();
+        let bucket = Uuid::new_v4();
+        let aad = session_aad(cluster, bucket);
+        let old_key = SessionManager::derive_key(cluster, b"legacy-root-seed", 1);
+        let new_key = SessionManager::derive_key(cluster, b"master-key-seed", 1);
+
+        let old_node = SessionManager::new(cluster, old_key);
+        let new_node = SessionManager::new(cluster, new_key);
+        new_node.add_fallback_verify_key(old_key);
+
+        let now = 1_800_000_000i64;
+        let tok = old_node.issue(issue_request(bucket, now)).expect("issue on old node");
+        assert!(
+            new_node
+                .verify(&tok.session_token, Some(&tok.access_key_id), &aad, Some(now + 1))
+                .is_ok()
+        );
+        assert!(
+            new_node
+                .verify_for_gateway_auth(&tok.session_token, Some(&tok.access_key_id), &aad, Some(now + 125))
+                .is_ok()
+        );
     }
 }

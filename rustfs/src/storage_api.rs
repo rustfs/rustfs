@@ -179,7 +179,7 @@ pub(crate) mod server {
     pub(crate) mod directory_copy {
         pub(crate) use crate::storage::storage_api::contract::multipart::MultipartOperations;
         pub(crate) use crate::storage::storage_api::contract::object::ObjectIO;
-        pub(crate) use crate::storage::storage_api::{StorageObjectOptions, StoragePutObjReader};
+        pub(crate) use crate::storage::storage_api::{StorageError, StorageObjectOptions, StoragePutObjReader};
     }
 
     #[cfg(test)]

@@ -26,8 +26,8 @@ use super::{OpRow, Served, row};
 use crate::app::RequestEnvelope;
 use crate::app::dto_values;
 use crate::app::express_usecase::{
-    DirectoryTarget, ExpressPartChecksum, ExpressUsecase, WriteSession, configured_account_id, express_err_to_s3_error,
-    get_or_init_express_engine, now_unix_secs,
+    DirectoryTarget, ExpressMemoryLease, ExpressPartChecksum, ExpressUsecase, WriteSession, acquire_express_memory_lease,
+    configured_account_id, express_err_to_s3_error, get_or_init_express_engine, now_unix_secs,
 };
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_iam_handle, current_object_store_handle_for_context, current_region,
@@ -1004,17 +1004,17 @@ impl Served for dto::GetBucketInventoryConfiguration {
             let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
                 .await?
                 .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
-            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
+            let id = input.id;
+            let rec = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| b.inventories.get(&id).cloned())
                 .await
-                .map_err(express_err_to_s3_error)?;
-            let rec = bucket.inventories.get(&input.id).ok_or_else(|| {
-                express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!(
-                    "Inventory configuration '{}' not found",
-                    input.id
-                )))
-            })?;
+                .map_err(express_err_to_s3_error)?
+                .ok_or_else(|| {
+                    express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!(
+                        "Inventory configuration '{id}' not found"
+                    )))
+                })?;
             Ok(Resp::new(dto::GetBucketInventoryConfigurationOutput {
-                inventory_configuration: Some(inventory_record_to_dto(rec)?),
+                inventory_configuration: Some(inventory_record_to_dto(&rec)?),
             }))
         })
     }
@@ -1038,15 +1038,19 @@ impl Served for dto::ListBucketInventoryConfigurations {
             let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
                 .await?
                 .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
-            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
-                .await
-                .map_err(express_err_to_s3_error)?;
-            let after = input.continuation_token.as_ref().map(|t| t.as_str());
-            let mut list = Vec::new();
-            for rec in bucket.inventories.values() {
-                if after.is_some_and(|tok| rec.id.as_str() <= tok) {
-                    continue;
-                }
+            let after = input.continuation_token.as_ref().map(|t| t.as_str().to_owned());
+            let records = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| {
+                b.inventories
+                    .values()
+                    .filter(|rec| !after.as_deref().is_some_and(|tok| rec.id.as_str() <= tok))
+                    .take(101)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(express_err_to_s3_error)?;
+            let mut list = Vec::with_capacity(records.len());
+            for rec in &records {
                 list.push(inventory_record_to_dto(rec)?);
             }
             let is_truncated = list.len() > 100;
@@ -1184,17 +1188,15 @@ impl Served for dto::GetBucketMetricsConfiguration {
             let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
                 .await?
                 .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
-            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
+            let id = input.id;
+            let rec = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| b.metrics_configs.get(&id).cloned())
                 .await
-                .map_err(express_err_to_s3_error)?;
-            let rec = bucket.metrics_configs.get(&input.id).ok_or_else(|| {
-                express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!(
-                    "Metrics configuration '{}' not found",
-                    input.id
-                )))
-            })?;
+                .map_err(express_err_to_s3_error)?
+                .ok_or_else(|| {
+                    express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!("Metrics configuration '{id}' not found")))
+                })?;
             Ok(Resp::new(dto::GetBucketMetricsConfigurationOutput {
-                metrics_configuration: Some(metrics_record_to_dto(rec)),
+                metrics_configuration: Some(metrics_record_to_dto(&rec)),
             }))
         })
     }
@@ -1218,17 +1220,17 @@ impl Served for dto::ListBucketMetricsConfigurations {
             let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
                 .await?
                 .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
-            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
-                .await
-                .map_err(express_err_to_s3_error)?;
-            let after = input.continuation_token.as_ref().map(|t| t.as_str());
-            let mut list = Vec::new();
-            for rec in bucket.metrics_configs.values() {
-                if after.is_some_and(|tok| rec.id.as_str() <= tok) {
-                    continue;
-                }
-                list.push(metrics_record_to_dto(rec));
-            }
+            let after = input.continuation_token.as_ref().map(|t| t.as_str().to_owned());
+            let mut list = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| {
+                b.metrics_configs
+                    .values()
+                    .filter(|rec| !after.as_deref().is_some_and(|tok| rec.id.as_str() <= tok))
+                    .take(101)
+                    .map(metrics_record_to_dto)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(express_err_to_s3_error)?;
             let is_truncated = list.len() > 100;
             let next_token = if is_truncated {
                 list.truncate(100);
@@ -1428,14 +1430,16 @@ pub(super) async fn execute_head_bucket(
     context: Option<&AppContext>,
     target: &DirectoryTarget,
 ) -> S3Result<Resp<dto::HeadBucket>> {
-    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
-        .await
-        .map_err(express_err_to_s3_error)?;
+    let (arn, zone_id, region) = ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| {
+        (b.arn.clone(), b.zone_id.clone(), b.region.clone())
+    })
+    .await
+    .map_err(express_err_to_s3_error)?;
     Ok(Resp::new(dto::HeadBucketOutput {
-        bucket_arn: Some(rec.arn),
+        bucket_arn: Some(arn),
         bucket_location_type: Some(dto::BucketLocationType::custom("AvailabilityZone".to_owned())),
-        bucket_location_name: Some(rec.zone_id),
-        bucket_region: rec.region,
+        bucket_location_name: Some(zone_id),
+        bucket_region: region,
         access_point_alias: Some(target.via_access_point),
     }))
 }
@@ -1468,11 +1472,9 @@ pub(super) async fn execute_get_bucket_policy(
     context: Option<&AppContext>,
     target: &DirectoryTarget,
 ) -> S3Result<Resp<dto::GetBucketPolicy>> {
-    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+    let policy = ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| b.policy_json.clone())
         .await
-        .map_err(express_err_to_s3_error)?;
-    let policy = rec
-        .policy_json
+        .map_err(express_err_to_s3_error)?
         .ok_or_else(|| s3_error!(NoSuchBucketPolicy, "The bucket policy does not exist"))?;
     Ok(Resp::new(dto::GetBucketPolicyOutput { policy: Some(policy) }))
 }
@@ -1543,15 +1545,15 @@ pub(super) async fn execute_get_bucket_encryption(
     context: Option<&AppContext>,
     target: &DirectoryTarget,
 ) -> S3Result<Resp<dto::GetBucketEncryption>> {
-    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+    let enc = ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| b.encryption.clone())
         .await
         .map_err(express_err_to_s3_error)?;
     let rule = dto::ServerSideEncryptionRule {
         apply_server_side_encryption_by_default: Some(dto::ServerSideEncryptionByDefault {
-            sse_algorithm: dto::SseAlgorithm::custom(rec.encryption.algorithm.as_str().to_owned()),
-            kms_master_key_id: rec.encryption.kms_master_key_id,
+            sse_algorithm: dto::SseAlgorithm::custom(enc.algorithm.as_str().to_owned()),
+            kms_master_key_id: enc.kms_master_key_id,
         }),
-        bucket_key_enabled: Some(rec.encryption.bucket_key_enabled),
+        bucket_key_enabled: Some(enc.bucket_key_enabled),
         blocked_encryption_types: None,
     };
     Ok(Resp::new(dto::GetBucketEncryptionOutput {
@@ -1673,11 +1675,9 @@ pub(super) async fn execute_get_bucket_lifecycle(
     context: Option<&AppContext>,
     target: &DirectoryTarget,
 ) -> S3Result<Resp<dto::GetBucketLifecycleConfiguration>> {
-    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+    let lc = ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| b.lifecycle.clone())
         .await
-        .map_err(express_err_to_s3_error)?;
-    let lc = rec
-        .lifecycle
+        .map_err(express_err_to_s3_error)?
         .ok_or_else(|| s3_error!(NoSuchLifecycleConfiguration, "The lifecycle configuration does not exist"))?;
     let rules = lc
         .rules
@@ -1723,24 +1723,51 @@ pub(super) async fn execute_delete_bucket_lifecycle(
     Ok(Resp::with_status(dto::DeleteBucketLifecycleOutput::default(), 204))
 }
 
-async fn read_express_body(body: Option<ByteStream>, declared_len: Option<i64>) -> S3Result<(Vec<u8>, HeaderMap)> {
+async fn read_express_body(
+    body: Option<ByteStream>,
+    declared_len: Option<i64>,
+) -> S3Result<(Vec<u8>, HeaderMap, ExpressMemoryLease)> {
     let mut trailers = HeaderMap::new();
     let Some(stream) = body else {
-        return Ok((Vec::new(), trailers));
+        return Ok((Vec::new(), trailers, ExpressMemoryLease::empty()));
     };
-    if let Some(len) = declared_len
-        && len < 0
-    {
-        return Err(s3_error!(InvalidArgument, "Content-Length cannot be negative"));
+    if let Some(len) = declared_len {
+        if len < 0 {
+            return Err(s3_error!(InvalidArgument, "Content-Length cannot be negative"));
+        }
+        if len as u64 > MAX_SINGLE_PUT_BYTES {
+            return Err(s3_error!(EntityTooLarge, "Object exceeds 5 GiB single-request limit"));
+        }
     }
-    let mut out = Vec::with_capacity(declared_len.unwrap_or(0).clamp(0, 64 * 1024 * 1024) as usize);
+    let initial_lease_bytes = declared_len.and_then(|l| u64::try_from(l).ok()).unwrap_or(0);
+    let mut mem_lease = acquire_express_memory_lease(initial_lease_bytes)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let mut out = Vec::new();
+    let initial_cap = declared_len.unwrap_or(0).clamp(0, 16 * 1024 * 1024) as usize;
+    if initial_cap > 0 {
+        out.try_reserve(initial_cap).map_err(|_| {
+            express_err_to_s3_error(ExpressError::ServiceUnavailable("Insufficient memory for Express body".into()))
+        })?;
+    }
     let mut http_body = stream.into_body();
     while let Some(frame_res) = http_body.frame().await {
         let frame = frame_res.map_err(|e| s3_error!(IncompleteBody, "Failed reading request body: {e}"))?;
         match frame.into_data() {
             Ok(chunk) => {
-                if (out.len() as u64).saturating_add(chunk.len() as u64) > MAX_SINGLE_PUT_BYTES {
+                let next_len = (out.len() as u64).saturating_add(chunk.len() as u64);
+                if next_len > MAX_SINGLE_PUT_BYTES {
                     return Err(s3_error!(EntityTooLarge, "Object exceeds 5 GiB single-request limit"));
+                }
+                let lease_target = next_len
+                    .div_ceil(1024 * 1024)
+                    .saturating_mul(1024 * 1024)
+                    .min(MAX_SINGLE_PUT_BYTES);
+                mem_lease.grow_to(lease_target).await.map_err(express_err_to_s3_error)?;
+                if out.capacity().saturating_sub(out.len()) < chunk.len() {
+                    out.try_reserve(chunk.len()).map_err(|_| {
+                        express_err_to_s3_error(ExpressError::ServiceUnavailable("Insufficient memory for Express body".into()))
+                    })?;
                 }
                 out.extend_from_slice(&chunk);
             }
@@ -1755,7 +1782,7 @@ async fn read_express_body(body: Option<ByteStream>, declared_len: Option<i64>) 
             }
         }
     }
-    Ok((out, trailers))
+    Ok((out, trailers, mem_lease))
 }
 
 fn extract_checksum_request(
@@ -1801,8 +1828,14 @@ fn extract_checksum_request(
         .map(parse_checksum_type)
         .transpose()?;
 
-    if chosen_alg == Some(ExpressChecksumAlgorithm::Crc64Nvme) && checksum_type == Some(ExpressChecksumType::Composite) {
-        return Err(s3_error!(InvalidRequest, "CRC64NVME checksums do not support COMPOSITE checksum type"));
+    if let Some(ty) = checksum_type {
+        let Some(alg) = chosen_alg else {
+            return Err(s3_error!(
+                InvalidRequest,
+                "x-amz-checksum-type requires an explicit checksum algorithm or checksum header"
+            ));
+        };
+        alg.validate_type(ty).map_err(express_err_to_s3_error)?;
     }
     Ok((chosen_alg, checksum_type, expected_val))
 }
@@ -2040,7 +2073,7 @@ pub(super) async fn execute_put_object(
         .transpose()
         .map_err(express_err_to_s3_error)?;
 
-    let (body, trailers) = read_express_body(input.body, Some(input.content_length)).await?;
+    let (body, trailers, _body_lease) = read_express_body(input.body, Some(input.content_length)).await?;
     let body_len = body.len() as u64;
     let (checksum_alg, checksum_type, expected_checksum_b64) =
         extract_checksum_request(envelope.headers(), &trailers, input.checksum_algorithm.as_ref().map(|a| a.as_str()), None)?;
@@ -2726,6 +2759,15 @@ pub(super) async fn execute_create_multipart_upload(
         input.checksum_algorithm.as_ref().map(|a| a.as_str()),
         input.checksum_type.as_ref().map(|t| t.as_str()),
     )?;
+    if let Some(alg) = checksum_alg
+        && !alg.supports_full_object_combine()
+        && checksum_type == Some(ExpressChecksumType::FullObject)
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "SHA1 and SHA256 checksums only support COMPOSITE checksum type for multipart uploads"
+        ));
+    }
     let session_enc = resolve_request_session_encryption(context, &envelope, input.bucket.as_str()).await?;
     let content_type = input.content_type.unwrap_or_else(|| "application/octet-stream".to_owned());
     let user_metadata: BTreeMap<String, String> = input.metadata.into_iter().collect();
@@ -2773,6 +2815,28 @@ impl RecordedUpload for ExpressRecordedUpload {
     }
 }
 
+type ResolvedUploadMeta = (String, Option<ExpressChecksumAlgorithm>, Option<ExpressChecksumType>);
+
+async fn resolve_express_upload_meta(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    request_bucket: &BucketName,
+    key: &ObjectKey,
+    claim: &UploadIdClaim,
+) -> S3Result<ResolvedUploadMeta> {
+    ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| {
+        let id = resolve_upload_id_in_snapshot(&b.uploads, request_bucket, key, claim)?;
+        let (alg, ty) = b
+            .uploads
+            .get(&id)
+            .map(|u| (u.checksum_algorithm, u.checksum_type))
+            .unwrap_or((None, None));
+        Ok((id, alg, ty))
+    })
+    .await
+    .map_err(express_err_to_s3_error)?
+}
+
 async fn resolve_express_upload_id(
     context: Option<&AppContext>,
     target: &DirectoryTarget,
@@ -2780,10 +2844,9 @@ async fn resolve_express_upload_id(
     key: &ObjectKey,
     claim: &UploadIdClaim,
 ) -> S3Result<String> {
-    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
-        .await
-        .map_err(express_err_to_s3_error)?;
-    resolve_upload_id_in_snapshot(&rec.uploads, request_bucket, key, claim)
+    Ok(resolve_express_upload_meta(context, target, request_bucket, key, claim)
+        .await?
+        .0)
 }
 
 fn resolve_upload_id_in_snapshot(
@@ -2815,7 +2878,9 @@ pub(super) async fn execute_upload_part(
         .ok()
         .filter(|&n| (1..=10_000).contains(&n))
         .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
-    let (body, trailers) = read_express_body(input.body, Some(input.content_length)).await?;
+    // Resolve upload existence BEFORE buffering up to 5 GiB of part payload.
+    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    let (body, trailers, _body_lease) = read_express_body(input.body, Some(input.content_length)).await?;
     let (algorithm, _, expected_cs) =
         extract_checksum_request(envelope.headers(), &trailers, input.checksum_algorithm.as_ref().map(|a| a.as_str()), None)?;
     let expected = match (algorithm, expected_cs.as_deref()) {
@@ -2823,7 +2888,6 @@ pub(super) async fn execute_upload_part(
         (None, None) if input.checksum_spec.is_none() => None,
         _ => return Err(s3_error!(InvalidRequest, "UploadPart requires a supported checksum header or trailer")),
     };
-    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
     let (etag, cs_alg, cs_raw) = ExpressUsecase::upload_part(context, &target.bucket_name, &upload_id, part_num, body, expected)
         .await
         .map_err(express_err_to_s3_error)?;
@@ -2866,16 +2930,25 @@ pub(super) async fn execute_complete_multipart_upload(
     for p in mp.parts {
         let num = u32::try_from(p.part_number).map_err(|_| s3_error!(InvalidPart, "Invalid part number"))?;
         let etag = p.e_tag.map(|e| e.opaque_tag().to_owned()).unwrap_or_default();
-        if let Some(v) = p.checksum_crc32 {
-            requested_part_checksums.insert(num, (ExpressChecksumAlgorithm::Crc32, v));
-        } else if let Some(v) = p.checksum_crc32c {
-            requested_part_checksums.insert(num, (ExpressChecksumAlgorithm::Crc32c, v));
-        } else if let Some(v) = p.checksum_crc64nvme {
-            requested_part_checksums.insert(num, (ExpressChecksumAlgorithm::Crc64Nvme, v));
-        } else if let Some(v) = p.checksum_sha1 {
-            requested_part_checksums.insert(num, (ExpressChecksumAlgorithm::Sha1, v));
-        } else if let Some(v) = p.checksum_sha256 {
-            requested_part_checksums.insert(num, (ExpressChecksumAlgorithm::Sha256, v));
+        let supplied = [
+            p.checksum_crc32.map(|v| (ExpressChecksumAlgorithm::Crc32, v)),
+            p.checksum_crc32c.map(|v| (ExpressChecksumAlgorithm::Crc32c, v)),
+            p.checksum_crc64nvme.map(|v| (ExpressChecksumAlgorithm::Crc64Nvme, v)),
+            p.checksum_sha1.map(|v| (ExpressChecksumAlgorithm::Sha1, v)),
+            p.checksum_sha256.map(|v| (ExpressChecksumAlgorithm::Sha256, v)),
+        ];
+        let mut chosen = None;
+        for item in supplied.into_iter().flatten() {
+            if chosen.is_some() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "Multiple checksums cannot be specified for part {num} in CompleteMultipartUpload"
+                ));
+            }
+            chosen = Some(item);
+        }
+        if let Some((alg, val)) = chosen {
+            requested_part_checksums.insert(num, (alg, val));
         }
         requested_parts.push((num, etag));
     }
@@ -2905,7 +2978,30 @@ pub(super) async fn execute_complete_multipart_upload(
         ..Default::default()
     };
 
-    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    let (upload_id, upload_alg, upload_ty) =
+        resolve_express_upload_meta(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    if let Some(alg) = upload_alg {
+        let default_ty = if alg.supports_full_object_combine() {
+            ExpressChecksumType::FullObject
+        } else {
+            ExpressChecksumType::Composite
+        };
+        if upload_ty.unwrap_or(default_ty) == ExpressChecksumType::Composite {
+            for &(num, _) in &requested_parts {
+                let carries = requested_part_checksums
+                    .get(&num)
+                    .is_some_and(|(req_alg, val)| *req_alg == alg && !val.trim().is_empty());
+                if !carries {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "The upload was created using a {} checksum. The complete request must include the checksum for each part. It was missing for part {} in the request.",
+                        alg.as_str().to_ascii_lowercase(),
+                        num
+                    ));
+                }
+            }
+        }
+    }
     let res = ExpressUsecase::complete_multipart_upload(
         context,
         &target.bucket_name,
@@ -2972,9 +3068,6 @@ pub(super) async fn execute_list_multipart_uploads(
     target: &DirectoryTarget,
     input: dto::ListMultipartUploadsInput,
 ) -> S3Result<Resp<dto::ListMultipartUploads>> {
-    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
-        .await
-        .map_err(express_err_to_s3_error)?;
     let prefix = input.prefix.as_deref().unwrap_or("");
     let ap_scope = target.ap_record.as_ref().and_then(|ap| ap.scope.as_ref());
     if let Some(scope) = ap_scope
@@ -2997,16 +3090,16 @@ pub(super) async fn execute_list_multipart_uploads(
         return Err(s3_error!(InvalidArgument, "Directory upload listings use only key-marker"));
     }
     let max_uploads = crate::app::multipart_usecase::directory_upload_page_size(input.max_uploads)?;
+    let (bucket_instance_id, uploads) = ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| {
+        (b.bucket_instance_id, b.uploads.values().cloned().collect::<Vec<_>>())
+    })
+    .await
+    .map_err(express_err_to_s3_error)?;
 
     // The public marker is opaque. The signed position includes the upload ID so
     // two uploads of the same key remain independently pageable.
     let engine = get_or_init_express_engine(context).await.map_err(express_err_to_s3_error)?;
-    let scope = format!(
-        "mpu/v1:{}:{}:{}:{prefix}",
-        rec.bucket_instance_id,
-        input.bucket.as_str(),
-        delim.unwrap_or("")
-    );
+    let scope = format!("mpu/v1:{bucket_instance_id}:{}:{}:{prefix}", input.bucket.as_str(), delim.unwrap_or(""));
     let cursor = input
         .key_marker
         .as_deref()
@@ -3023,7 +3116,7 @@ pub(super) async fn execute_list_multipart_uploads(
         .transpose()?;
     let mut page = BTreeMap::new();
     let mut is_truncated = false;
-    for u in rec.uploads.values() {
+    for u in &uploads {
         // A zero limit returns a complete empty page after cursor validation.
         if max_uploads == 0 {
             break;
@@ -3101,10 +3194,11 @@ pub(super) async fn execute_list_parts(
     target: &DirectoryTarget,
     input: dto::ListPartsInput,
 ) -> S3Result<Resp<dto::ListParts>> {
-    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
-        .await
-        .map_err(express_err_to_s3_error)?;
-    list_parts_from_snapshot(&rec.uploads, input).map(Resp::new)
+    let output =
+        ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| list_parts_from_snapshot(&b.uploads, input))
+            .await
+            .map_err(express_err_to_s3_error)??;
+    Ok(Resp::new(output))
 }
 
 fn list_parts_from_snapshot(
@@ -3216,6 +3310,7 @@ pub(super) async fn execute_copy_object(
     let payload = ExpressUsecase::read_copy_source_bytes(context, source.bucket, source.key, source.version_id, None, &principal)
         .await
         .map_err(express_err_to_s3_error)?;
+    let copy_source_version_id = payload.source_version_id.or_else(|| source.version_id.map(str::to_owned));
 
     evaluate_copy_source_preconditions(
         &payload.etag,
@@ -3285,7 +3380,7 @@ pub(super) async fn execute_copy_object(
         (CommandResult::ObjectCommitted { etag, checksum, .. }, eff_sse, eff_kms, eff_bkey) => {
             let mut result = dto::CopyObjectOutput {
                 e_tag: Some(dto_values::stored_etag(&etag)),
-                copy_source_version_id: source.version_id.map(str::to_owned),
+                copy_source_version_id,
                 last_modified: Some(unix_ts(now_unix_secs())),
                 server_side_encryption: Some(dto::ServerSideEncryption::custom(eff_sse.as_str().to_owned())),
                 ssekms_key_id: (eff_sse == DirectorySseAlgorithm::AwsKms).then_some(eff_kms).flatten(),
@@ -3389,13 +3484,40 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     source_key: &str,
     input: dto::UploadPartCopyInput,
 ) -> S3Result<Resp<dto::UploadPartCopy>> {
-    use crate::storage_api::server::directory_copy::{MultipartOperations, StorageObjectOptions, StoragePutObjReader};
+    use crate::storage_api::server::directory_copy::{
+        MultipartOperations, StorageError, StorageObjectOptions, StoragePutObjReader,
+    };
 
     let part_num = usize::try_from(input.part_number)
         .ok()
         .filter(|&n| (1..=10_000).contains(&n))
         .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
     let range = parse_copy_source_range(input.copy_source_range.as_deref())?;
+    let store = current_object_store_handle_for_context(context)
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
+    let dst_opts = StorageObjectOptions::default();
+    // Resolve destination upload ID BEFORE buffering directory source bytes and propagate storage failures accurately.
+    let (resolved_id, _) = rustfs_gateway_types::resolve_upload_async(&input.upload_id, &input.bucket, &input.key, |id| {
+        let store = &store;
+        let dst_opts = &dst_opts;
+        let bucket = input.bucket.as_str();
+        let key = input.key.as_str();
+        async move {
+            match store.get_multipart_info(bucket, key, id, dst_opts).await {
+                Ok(_) => Ok(Some(ExpressRecordedUpload {
+                    bucket: bucket.to_owned(),
+                    key: key.to_owned(),
+                })),
+                Err(StorageError::InvalidUploadID(..)) => Ok(None),
+                Err(err) => Err(crate::error::ApiError::from(err).into()),
+            }
+        }
+    })
+    .await
+    .map_err(|e: S3Error| e)?
+    .map_err(|rejection| S3Error::with_message(S3ErrorCode::NoSuchUpload, rejection.reason()))?;
+    let upload_id = resolved_id.id().to_owned();
+
     let (principal, _, _, _) = caller_principal(&envelope);
     let (entry, bytes) = ExpressUsecase::get_object(context, &source_target.bucket_name, source_key, range, &principal)
         .await
@@ -3408,29 +3530,6 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
         input.copy_source_if_modified_since.as_ref().map(|t| t.secs()),
         input.copy_source_if_unmodified_since.as_ref().map(|t| t.secs()),
     )?;
-
-    let store = current_object_store_handle_for_context(context)
-        .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
-    let dst_opts = StorageObjectOptions::default();
-    let (resolved_id, _) = rustfs_gateway_types::resolve_upload_async(&input.upload_id, &input.bucket, &input.key, |id| {
-        let store = &store;
-        let dst_opts = &dst_opts;
-        let bucket = input.bucket.as_str();
-        let key = input.key.as_str();
-        async move {
-            match store.get_multipart_info(bucket, key, id, dst_opts).await {
-                Ok(_) => Ok(Some(ExpressRecordedUpload {
-                    bucket: bucket.to_owned(),
-                    key: key.to_owned(),
-                })),
-                Err(_) => Ok(None),
-            }
-        }
-    })
-    .await
-    .map_err(|e: S3Error| e)?
-    .map_err(|rejection| S3Error::with_message(S3ErrorCode::NoSuchUpload, rejection.reason()))?;
-    let upload_id = resolved_id.id().to_owned();
     let mut reader = StoragePutObjReader::from_vec(bytes);
     let part_info = store
         .put_object_part(input.bucket.as_str(), input.key.as_str(), &upload_id, part_num, &mut reader, &dst_opts)
@@ -3482,6 +3581,8 @@ pub(super) async fn execute_upload_part_copy(
         .filter(|&n| (1..=10_000).contains(&n))
         .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
 
+    // Resolve destination upload ID BEFORE authorizing/buffering up to 5 GiB of copy source bytes.
+    let upload_id = resolve_express_upload_id(context, dest_target, &input.bucket, &input.key, &input.upload_id).await?;
     authorize_copy_source_for_directory_dest(context, &mut envelope, dest_target, input.bucket.as_str(), source).await?;
 
     let (principal, _, _, _) = caller_principal(&envelope);
@@ -3491,6 +3592,7 @@ pub(super) async fn execute_upload_part_copy(
         ExpressUsecase::read_copy_source_bytes(context, source.bucket, source.key, source.version_id, range, &principal)
             .await
             .map_err(express_err_to_s3_error)?;
+    let copy_source_version_id = payload.source_version_id.or_else(|| source.version_id.map(str::to_owned));
     evaluate_copy_source_preconditions(
         &payload.etag,
         payload.last_modified_unix,
@@ -3500,7 +3602,6 @@ pub(super) async fn execute_upload_part_copy(
         input.copy_source_if_unmodified_since.as_ref().map(|t| t.secs()),
     )?;
 
-    let upload_id = resolve_express_upload_id(context, dest_target, &input.bucket, &input.key, &input.upload_id).await?;
     let (etag, cs_alg, cs_raw) =
         ExpressUsecase::upload_part(context, &dest_target.bucket_name, &upload_id, part_num, payload.bytes, None)
             .await
@@ -3510,7 +3611,7 @@ pub(super) async fn execute_upload_part_copy(
     Ok(Resp::new(dto::UploadPartCopyOutput {
         e_tag: dto_values::stored_etag(&etag),
         last_modified: Some(unix_ts(now_unix_secs())),
-        copy_source_version_id: source.version_id.map(str::to_owned),
+        copy_source_version_id,
         checksum_crc32: c32,
         checksum_crc32c: c32c,
         checksum_crc64nvme: c64,

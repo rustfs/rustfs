@@ -569,8 +569,21 @@ async fn persist_candidate(
     Ok(result)
 }
 
-// Recovery listens for changes in disk availability, capabilities and
-// topology. The lifecycle timer cannot schedule physical deletion retries.
+// Recovery listens for changes in disk availability, capabilities, explicit
+// operation wakes, and topology, and backs off periodically (2s..30s) whenever
+// durable operations remain unconfirmed after transient faults.
+fn recovery_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    let base_ms = (2_000_u64 << shift).min(30_000);
+    let jitter_ms = u64::from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_millis(),
+    ) % 500;
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
 async fn recover_on_changes(server: &ServerContextSlot) {
     let first = loop {
         if let Some(context) = server.installed_app_context() {
@@ -581,15 +594,31 @@ async fn recover_on_changes(server: &ServerContextSlot) {
     let mut availability = first.object_store().subscribe_directory_recovery();
     let mut topology = first.object_store().subscribe_topology_generation();
     drop(first);
+    let mut retry_attempt = 0u32;
     loop {
         let Some(context) = server.installed_app_context() else { return };
-        if let Err(error) = ownership::recover(&context).await {
-            warn!(%error, "Directory operation recovery incomplete");
-        }
+        let had_err = match ownership::recover(&context).await {
+            Ok(()) => false,
+            Err(error) => {
+                warn!(%error, "Directory operation recovery incomplete");
+                true
+            }
+        };
         drop(context);
+        let has_pending =
+            had_err || global_express_engine().is_some_and(|engine| !engine.state.read().directory_operations.is_empty());
+        let retry_sleep = if has_pending {
+            let delay = recovery_retry_delay(retry_attempt);
+            retry_attempt = retry_attempt.saturating_add(1);
+            Some(delay)
+        } else {
+            retry_attempt = 0;
+            None
+        };
         tokio::select! {
             changed = topology.changed() => {
                 if changed.is_err() { return; }
+                retry_attempt = 0;
                 if let Some(current) = server.subscribe_transport_topology() {
                     topology = current;
                 }
@@ -597,11 +626,21 @@ async fn recover_on_changes(server: &ServerContextSlot) {
             event = availability.recv() => match event {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    retry_attempt = 0;
                     // Coalesce bursts. Any signal following this point remains
                     // available even if it arrives in the middle of recovery.
                     let _ = availability.try_recv();
                 }
+            },
+            () = ownership::wait_recovery_wake() => {
+                retry_attempt = 0;
             }
+            () = async {
+                match retry_sleep {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
         }
     }
 }
@@ -665,23 +704,45 @@ pub(crate) fn spawn_maintenance(server: Arc<ServerContextSlot>, shutdown: tokio_
 }
 
 fn due_commands(state: &ZonalStateMachine, now: i64) -> Vec<ZonalCommand> {
-    // Expiration by days is evaluated at the UTC day boundary. Keep each commit bounded.
+    // Expiration by days is evaluated at the UTC day boundary. Keep each commit
+    // bounded and reserve at least half of per-bucket and cluster operation
+    // slots for foreground client writes/deletes/renames.
+    let mut total_ops = state.directory_operations.len();
+    if total_ops >= ownership::LIFECYCLE_TOTAL_CAP {
+        return Vec::new();
+    }
+    let mut per_bucket_ops: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+    for op in state.directory_operations.values() {
+        *per_bucket_ops.entry(op.bucket_instance_id).or_default() += 1;
+    }
     let day = now - now.rem_euclid(86400);
     let mut expired = std::collections::HashSet::new();
-    state
+    let mut out = Vec::new();
+    for b in state
         .buckets
         .values()
         .filter(|b| b.lifecycle.is_some() && b.state == rustfs_s3express::state::DirectoryBucketState::Active)
-        .flat_map(|b| state.evaluate_lifecycle_expirations(&b.name, day))
-        // The first decision claims its key until disk confirmation. Resolve
-        // MPU IDs against this checkpoint so a second expiration for the same
-        // name cannot roll back the entire batch, including unrelated keys.
-        .filter(|cmd| match ownership::affected_keys(state, cmd) {
-            Ok(Some((bucket, keys))) if keys.len() == 1 => expired.insert((bucket, keys)),
-            _ => false,
-        })
-        .take(64)
-        .collect()
+    {
+        for cmd in state.evaluate_lifecycle_expirations(&b.name, day) {
+            if total_ops >= ownership::LIFECYCLE_TOTAL_CAP || out.len() >= 64 {
+                return out;
+            }
+            // The first decision claims its key until disk confirmation. Resolve
+            // MPU IDs against this checkpoint so a second expiration for the same
+            // name cannot roll back the entire batch, including unrelated keys.
+            if let Ok(Some((bucket, keys))) = ownership::affected_keys(state, &cmd)
+                && keys.len() == 1
+            {
+                let bucket_count = per_bucket_ops.get(&bucket).copied().unwrap_or(0);
+                if bucket_count < ownership::LIFECYCLE_BUCKET_CAP && expired.insert((bucket, keys)) {
+                    *per_bucket_ops.entry(bucket).or_default() = bucket_count + 1;
+                    total_ops += 1;
+                    out.push(cmd);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -716,18 +777,21 @@ async fn lifecycle(context: &AppContext, now: i64) -> Result<(), ExpressError> {
     if due_commands(&engine.state.read(), now).is_empty() {
         return Ok(());
     }
-    update_state(&store, &engine, true, &[], |state| {
+    match update_state(&store, &engine, true, &[], |state| {
         let commands = due_commands(state, now);
         if commands.is_empty() {
-            state.applied_index = next_index(state)?;
+            return Err(ExpressError::NotModified("No due directory lifecycle commands".into()));
         }
         for cmd in commands {
             apply_command(state, cmd)?;
         }
         Ok(CommandResult::Empty)
     })
-    .await?;
-    Ok(())
+    .await
+    {
+        Ok(_) | Err(ExpressError::NotModified(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -1435,5 +1499,91 @@ mod tests {
         assert!(candidate.buckets[bucket].uploads.is_empty());
         assert_eq!(candidate.gc_queue.len(), 1);
         assert!(due_commands(&candidate, 3 * 86400).is_empty());
+    }
+
+    #[test]
+    fn due_commands_reserves_foreground_operation_slots_and_backoff_caps_at_thirty_seconds() {
+        for (attempt, min_ms, max_ms) in [
+            (0, 2_000, 2_500),
+            (1, 4_000, 4_500),
+            (2, 8_000, 8_500),
+            (3, 16_000, 16_500),
+            (4, 30_000, 30_500),
+            (99, 30_000, 30_500),
+        ] {
+            let ms = recovery_retry_delay(attempt).as_millis();
+            assert!((min_ms..max_ms).contains(&ms), "attempt={attempt} delay={ms}ms");
+        }
+
+        let bucket = "quota--use1-az4--x-s3";
+        let instance = Uuid::from_u128(77);
+        let pool = Uuid::from_u128(88);
+        let mut sm = ZonalStateMachine::default();
+        sm.apply(
+            1,
+            ZonalCommand::CreateDirectoryBucket {
+                bucket_name: bucket.into(),
+                bucket_instance_id: instance,
+                account_id: "123456789012".into(),
+                region: "us-east-1".into(),
+                zone_id: "use1-az4".into(),
+                primary_pool_uuid: pool,
+                allowed_pool_uuids: vec![pool],
+                topology_epoch: 1,
+                tags: BTreeMap::new(),
+                now_unix: 100,
+            },
+        )
+        .expect("create bucket");
+        sm.buckets.get_mut(bucket).expect("bucket").lifecycle = Some(DirectoryLifecycleConfig {
+            version: 1,
+            rules: vec![rustfs_s3express::state::DirectoryLifecycleRule {
+                id: "abort-old".into(),
+                prefix: String::new(),
+                enabled: true,
+                expiration_days: None,
+                abort_incomplete_multipart_days: Some(1),
+                object_size_greater_than: None,
+                object_size_less_than: None,
+            }],
+        });
+        sm.apply(
+            2,
+            ZonalCommand::CreateMultipartUpload {
+                record: MultipartUploadRecord {
+                    upload_id: "u-1".into(),
+                    bucket_instance_id: instance,
+                    key: "pending.bin".into(),
+                    object_id: Uuid::new_v4(),
+                    initiated_at_unix: 100,
+                    content_type: "application/octet-stream".into(),
+                    user_metadata: BTreeMap::new(),
+                    encryption_algorithm: DirectorySseAlgorithm::Aes256,
+                    kms_key_id: None,
+                    bucket_key_enabled: false,
+                    checksum_algorithm: None,
+                    checksum_type: None,
+                    parts: BTreeMap::new(),
+                },
+            },
+        )
+        .expect("create upload");
+
+        // Fill bucket directory_operations up to LIFECYCLE_BUCKET_CAP (128): lifecycle must yield
+        // so the remaining 128 slots stay reserved for foreground client operations!
+        for i in 0..ownership::LIFECYCLE_BUCKET_CAP {
+            sm.directory_operations.insert(
+                Uuid::new_v4(),
+                rustfs_s3express::state::DirectoryOperation {
+                    decision: rustfs_s3express::state::DirectoryDecision::Commit,
+                    bucket_instance_id: instance,
+                    object_id: Uuid::new_v4(),
+                    content_gen: 1,
+                    affected_keys: vec![format!("busy-{i}")],
+                    segments: Vec::new(),
+                },
+            );
+        }
+        assert!(due_commands(&sm, 2 * 86400).is_empty());
     }
 }

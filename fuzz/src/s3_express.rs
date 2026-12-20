@@ -21,19 +21,17 @@
 
 use rustfs_s3express::checksum::{ExpressChecksumAlgorithm, ExpressChecksumType, ObjectChecksumState};
 use rustfs_s3express::consensus::{LocalOnlyReplicator, ZonalCommitLog, ZonalConsensusMode};
-use rustfs_s3express::encryption::{
-    DirectoryBucketEncryptionConfig, DirectorySseAlgorithm, validate_bucket_encryption_update,
+use rustfs_s3express::control::{
+    claims_s3_control_request, claims_s3_control_request_with_context, parse_access_point_policy_xml,
+    parse_access_point_scope_xml, parse_create_access_point_xml, parse_s3_control_route, parse_tag_resource_xml,
 };
+use rustfs_s3express::encryption::{DirectoryBucketEncryptionConfig, DirectorySseAlgorithm, validate_bucket_encryption_update};
 use rustfs_s3express::naming::{
     parse_directory_bucket_az, parse_rename_source, validate_client_token, validate_directory_access_point_name,
     validate_directory_bucket_name, validate_directory_list_params,
 };
-use rustfs_s3express::session::{
-    IssueSessionRequest, SealedTokenAad, SessionEncryptionSpec, SessionManager, SessionMode,
-};
-use rustfs_s3express::state::{
-    ObjectConditions, PhysicalSegmentRef, ZonalCommand, ZonalStateMachine,
-};
+use rustfs_s3express::session::{IssueSessionRequest, SealedTokenAad, SessionEncryptionSpec, SessionManager, SessionMode};
+use rustfs_s3express::state::{ObjectConditions, PhysicalSegmentRef, ZonalCommand, ZonalStateMachine};
 use rustfs_s3express::zones::{PoolIdentityRecord, ZoneTopologyRegistry};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -48,6 +46,27 @@ pub fn fuzz_express_binding(data: &[u8]) {
     let _ = parse_directory_bucket_az(&text);
     let _ = validate_directory_access_point_name(&text, None);
     let _ = ZoneTopologyRegistry::parse_zones_env(&text, (data.first().copied().unwrap_or(1) % 8 + 1) as usize);
+
+    // Fuzz pre-auth S3 Control route disambiguation and streaming XML parsers
+    let _ = claims_s3_control_request(&text);
+    let _ = claims_s3_control_request_with_context(
+        &text,
+        Some(&text),
+        data.first().is_some_and(|b| b & 1 == 1),
+        Some(&text),
+        Some(&text),
+    );
+    for method in [http::Method::GET, http::Method::PUT, http::Method::POST, http::Method::DELETE] {
+        let _ = parse_s3_control_route(&method, &text, Some(&text));
+        let prefixed = format!("/v20180820/accesspoint/{text}");
+        let _ = parse_s3_control_route(&method, &prefixed, Some(&text));
+        let tags_path = format!("/v20180820/tags/{text}");
+        let _ = parse_s3_control_route(&method, &tags_path, Some(&text));
+    }
+    let _ = parse_create_access_point_xml(data);
+    let _ = parse_access_point_policy_xml(data);
+    let _ = parse_access_point_scope_xml(data);
+    let _ = parse_tag_resource_xml(data);
 
     // Mutate pool AZ conflict & KMS binding immutability
     let cluster_id = Uuid::from_u128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01);
@@ -154,9 +173,18 @@ pub fn fuzz_express_session(data: &[u8]) {
         .expect("issue session");
 
     // Cross-instance and cross-AP MUST fail on both live verify and gateway-auth verify
-    assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad2, Some(now + 5)).is_err());
-    assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad_ap, Some(now + 5)).is_err());
-    assert!(mgr.verify_for_gateway_auth(&issued.session_token, Some(&issued.access_key_id), &aad2, Some(now + 5)).is_err());
+    assert!(
+        mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad2, Some(now + 5))
+            .is_err()
+    );
+    assert!(
+        mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad_ap, Some(now + 5))
+            .is_err()
+    );
+    assert!(
+        mgr.verify_for_gateway_auth(&issued.session_token, Some(&issued.access_key_id), &aad2, Some(now + 5))
+            .is_err()
+    );
 
     // Mutating any byte in sealed token MUST fail
     if !data.is_empty() {
@@ -165,22 +193,44 @@ pub fn fuzz_express_session(data: &[u8]) {
         mutated[idx] = if mutated[idx] == b'A' { b'B' } else { b'A' };
         let mutated_str = String::from_utf8_lossy(&mutated);
         if mutated_str != issued.session_token {
-            assert!(mgr.verify(&mutated_str, Some(&issued.access_key_id), &aad1, Some(now + 5)).is_err());
+            assert!(
+                mgr.verify(&mutated_str, Some(&issued.access_key_id), &aad1, Some(now + 5))
+                    .is_err()
+            );
         }
     }
 
     // Key rotation: valid during grace window, rejected after grace window even via verify_for_gateway_auth
     let new_key = SessionManager::derive_key(cluster_id, b"fuzz-seed-key-2", 2);
-    let _ = mgr.rotate_key(new_key, now + 10, 60); // old key valid until now + 70
-    assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 20)).is_ok());
+    let _ = mgr.rotate_key(new_key, 70, now); // old key valid until now + 70
+    assert!(
+        mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 20))
+            .is_ok()
+    );
 
     // Expired-only token (expires at now + 60, key grace until now + 70) passes verify_for_gateway_auth at now + 65
-    assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 65)).is_err());
-    assert!(mgr.verify_for_gateway_auth(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 65)).is_ok());
+    assert!(
+        mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 65))
+            .is_err()
+    );
+    assert!(
+        mgr.verify_for_gateway_auth(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 65))
+            .is_ok()
+    );
     // Clock rollback to now + 20 MUST NOT re-validate expired token
-    assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 20)).is_err());
+    assert!(
+        mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 20))
+            .is_err()
+    );
     // After key grace window (now + 75), verify_for_gateway_auth MUST reject with InvalidToken
-    assert!(mgr.verify_for_gateway_auth(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 75)).is_err());
+    assert!(
+        mgr.verify_for_gateway_auth(&issued.session_token, Some(&issued.access_key_id), &aad1, Some(now + 75))
+            .is_err()
+    );
+
+    // Implausible NTP forward spike + step-back + watermark refresh must never brick issuance
+    mgr.confirm_revocation_watermark(None, now + 3600).expect("spike watermark");
+    mgr.confirm_revocation_watermark(None, now + 80).expect("corrected watermark");
 
     // Revoking parent user MUST invalidate newly issued session immediately
     let issued2 = mgr
@@ -203,10 +253,19 @@ pub fn fuzz_express_session(data: &[u8]) {
             ttl_secs: None,
         })
         .expect("issue session 2");
-    assert!(mgr.verify(&issued2.session_token, Some(&issued2.access_key_id), &aad1, Some(now + 85)).is_ok());
+    assert!(
+        mgr.verify(&issued2.session_token, Some(&issued2.access_key_id), &aad1, Some(now + 85))
+            .is_ok()
+    );
     mgr.revoke_principal("fuzz-parent");
-    assert!(mgr.verify(&issued2.session_token, Some(&issued2.access_key_id), &aad1, Some(now + 86)).is_err());
-    assert!(mgr.verify_for_gateway_auth(&issued2.session_token, Some(&issued2.access_key_id), &aad1, Some(now + 86)).is_err());
+    assert!(
+        mgr.verify(&issued2.session_token, Some(&issued2.access_key_id), &aad1, Some(now + 86))
+            .is_err()
+    );
+    assert!(
+        mgr.verify_for_gateway_auth(&issued2.session_token, Some(&issued2.access_key_id), &aad1, Some(now + 86))
+            .is_err()
+    );
 }
 
 /// `FUZZ-04a`: Differential property fuzzer for AppendObject offsets and CRC32/CRC32C/CRC64NVME
@@ -239,8 +298,7 @@ pub fn fuzz_express_append_meta(data: &[u8]) {
     };
 
     let mut model_bytes = Vec::new();
-    let mut seq = 2u64;
-    for chunk in data.chunks(17).take(12) {
+    for (seq, chunk) in (2u64..).zip(data.chunks(17).take(12)) {
         let off = model_bytes.len() as u64;
         let seg = PhysicalSegmentRef {
             segment_id: 0,
@@ -281,7 +339,6 @@ pub fn fuzz_express_append_meta(data: &[u8]) {
         );
         assert!(res.is_ok(), "valid append at exact offset must succeed");
         model_bytes.extend_from_slice(chunk);
-        seq += 1;
     }
 
     if let Some(obj) = sm.buckets.get(&bkt).and_then(|b| b.objects.get("k")) {
@@ -417,7 +474,10 @@ pub fn fuzz_express_rename_journal(data: &[u8]) {
         let wal = dir.path().join("zonal_commit.wal");
         let _ = std::fs::write(&wal, data);
         let res = ZonalCommitLog::open(dir.path(), ZonalConsensusMode::SingleNodeFunctional, Arc::new(LocalOnlyReplicator));
-        assert!(res.is_ok(), "WAL recovery must cleanly truncate torn/arbitrary tail bytes without panicking");
+        assert!(
+            res.is_ok(),
+            "WAL recovery must cleanly truncate torn/arbitrary tail bytes without panicking"
+        );
     }
 }
 
@@ -492,17 +552,26 @@ pub fn fuzz_express_listing(data: &[u8]) {
     if let Ok(page1) = sm.list_objects_v2(&bkt, Some("/"), None, None, None, 1, None, &mac_key, 200)
         && let Some(ref token) = page1.next_continuation_token
     {
-        assert!(sm.list_objects_v2(&bkt, Some("/"), None, None, Some(token), 1, None, &mac_key, 201).is_ok());
+        assert!(
+            sm.list_objects_v2(&bkt, Some("/"), None, None, Some(token), 1, None, &mac_key, 201)
+                .is_ok()
+        );
         // Tampered HMAC cursor must fail
         let mut tampered = token.as_bytes().to_vec();
         tampered[0] = if tampered[0] == b'A' { b'B' } else { b'A' };
         let tampered_str = String::from_utf8_lossy(&tampered);
         if tampered_str != *token {
-            assert!(sm.list_objects_v2(&bkt, Some("/"), None, None, Some(&tampered_str), 1, None, &mac_key, 201).is_err());
+            assert!(
+                sm.list_objects_v2(&bkt, Some("/"), None, None, Some(&tampered_str), 1, None, &mac_key, 201)
+                    .is_err()
+            );
         }
     }
     if !text.is_empty() {
         // Untrusted continuation token MUST fail verification cleanly (never panic or leak)
-        assert!(sm.list_objects_v2(&bkt, Some("/"), None, None, Some(&text), 10, None, &mac_key, 200).is_err());
+        assert!(
+            sm.list_objects_v2(&bkt, Some("/"), None, None, Some(&text), 10, None, &mac_key, 200)
+                .is_err()
+        );
     }
 }

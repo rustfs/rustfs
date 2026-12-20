@@ -135,6 +135,43 @@ pub fn claims_s3_control_request(path: &str) -> bool {
         || path.starts_with("/v20180820/tags/")
 }
 
+/// Disambiguates S3 Control `/v20180820/...` requests from path-style general-purpose S3 requests
+/// targeting a bucket literally named `v20180820`.
+#[must_use]
+pub fn claims_s3_control_request_with_context(
+    path: &str,
+    host: Option<&str>,
+    has_account_id_header: bool,
+    auth_header: Option<&str>,
+    query: Option<&str>,
+) -> bool {
+    if !claims_s3_control_request(path) {
+        return false;
+    }
+    if has_account_id_header {
+        return true;
+    }
+    if let Some(h) = host {
+        let host_only = h.split(':').next().unwrap_or(h).trim();
+        let lower = host_only.to_ascii_lowercase();
+        if lower.starts_with("s3control.") || lower.contains(".s3control.") {
+            return true;
+        }
+    }
+    if let Some(auth) = auth_header
+        && (auth.contains("/s3control/aws4_request") || auth.contains("/s3express/aws4_request"))
+    {
+        return true;
+    }
+    if let Some(q) = query {
+        let lower_q = q.to_ascii_lowercase();
+        if lower_q.contains("s3control%2faws4_request") || lower_q.contains("s3control/aws4_request") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse HTTP method, path, and raw query string into one of the 13 `S3ControlRoute` variants.
 pub fn parse_s3_control_route(method: &Method, path: &str, query: Option<&str>) -> Result<S3ControlRoute, ExpressError> {
     let qparams = parse_query_params(query.unwrap_or(""));
@@ -165,8 +202,18 @@ pub fn parse_s3_control_route(method: &Method, path: &str, query: Option<&str>) 
     }
 
     if let Some(rest) = path.strip_prefix("/v20180820/accesspoint/") {
-        if let Some(name_enc) = rest.strip_suffix("/policy") {
-            let name = decode_segment(name_enc)?;
+        let decode_ap_name = |enc: &str| -> Result<String, ExpressError> {
+            let decoded = decode_segment(enc)?;
+            if decoded.is_empty() || decoded.contains('/') || decoded.contains('\0') {
+                return Err(ExpressError::InvalidArgument("Invalid access point name in S3 Control path".into()));
+            }
+            Ok(decoded)
+        };
+        if let Some(name_enc) = rest.strip_suffix("/policy")
+            && !name_enc.contains('/')
+            && !name_enc.is_empty()
+        {
+            let name = decode_ap_name(name_enc)?;
             return match *method {
                 Method::PUT => Ok(S3ControlRoute::PutAccessPointPolicy { name }),
                 Method::GET => Ok(S3ControlRoute::GetAccessPointPolicy { name }),
@@ -174,8 +221,11 @@ pub fn parse_s3_control_route(method: &Method, path: &str, query: Option<&str>) 
                 _ => Err(ExpressError::MethodNotAllowed("Unsupported method on accesspoint policy".into())),
             };
         }
-        if let Some(name_enc) = rest.strip_suffix("/scope") {
-            let name = decode_segment(name_enc)?;
+        if let Some(name_enc) = rest.strip_suffix("/scope")
+            && !name_enc.contains('/')
+            && !name_enc.is_empty()
+        {
+            let name = decode_ap_name(name_enc)?;
             return match *method {
                 Method::PUT => Ok(S3ControlRoute::PutAccessPointScope { name }),
                 Method::GET => Ok(S3ControlRoute::GetAccessPointScope { name }),
@@ -184,7 +234,7 @@ pub fn parse_s3_control_route(method: &Method, path: &str, query: Option<&str>) 
             };
         }
         if !rest.contains('/') && !rest.is_empty() {
-            let name = decode_segment(rest)?;
+            let name = decode_ap_name(rest)?;
             return match *method {
                 Method::PUT => Ok(S3ControlRoute::CreateAccessPoint { name }),
                 Method::GET => Ok(S3ControlRoute::GetAccessPoint { name }),
@@ -196,6 +246,9 @@ pub fn parse_s3_control_route(method: &Method, path: &str, query: Option<&str>) 
 
     if let Some(arn_enc) = path.strip_prefix("/v20180820/tags/") {
         let resource_arn = decode_segment(arn_enc)?;
+        if resource_arn.trim().is_empty() || resource_arn.contains('\0') {
+            return Err(ExpressError::InvalidArgument("Resource ARN cannot be empty".into()));
+        }
         return match *method {
             Method::POST => Ok(S3ControlRoute::TagResource { resource_arn }),
             Method::GET => Ok(S3ControlRoute::ListTagsForResource { resource_arn }),
@@ -259,7 +312,12 @@ pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXml
                 if let Some(current) = stack.last().map(String::as_str) {
                     let parent = stack.len().checked_sub(2).and_then(|i| stack.get(i)).map(String::as_str);
                     match (parent, current) {
-                        (_, "Bucket") if bucket.is_none() => bucket = Some(val),
+                        (Some(_), "Bucket") if stack.len() == 2 => {
+                            if bucket.is_some() {
+                                return Err(ExpressError::MalformedXml("Duplicate <Bucket> in CreateAccessPointRequest".into()));
+                            }
+                            bucket = Some(val);
+                        }
                         (Some("Permissions"), "Permission") | (Some("Scope"), "Permission") => permissions.push(val),
                         (Some("Prefixes"), "Prefix") | (Some("Scope"), "Prefix") => prefixes.push(val),
                         (Some("Tag"), "Key") => cur_tag_key = Some(val),
@@ -274,10 +332,12 @@ pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXml
                 if expected.as_deref() != Some(local.as_str()) {
                     return Err(ExpressError::MalformedXml(format!("Mismatched closing tag </{local}>")));
                 }
-                if local == "Tag"
-                    && let Some(k) = cur_tag_key.take()
-                {
-                    tags.insert(k, cur_tag_val.take().unwrap_or_default());
+                if local == "Tag" {
+                    let key = cur_tag_key
+                        .take()
+                        .filter(|k| !k.is_empty())
+                        .ok_or_else(|| ExpressError::MalformedXml("Tag <Key> cannot be empty".into()))?;
+                    tags.insert(key, cur_tag_val.take().unwrap_or_default());
                 }
             }
             Ok(Event::Eof) => break,
@@ -652,5 +712,46 @@ mod tests {
             let route = parse_s3_control_route(&m, p, q).unwrap();
             assert_eq!(route.operation_name(), expected);
         }
+    }
+
+    #[test]
+    fn s3_control_context_disambiguation_does_not_shadow_general_purpose_v20180820_bucket() {
+        let path = "/v20180820/tags/my-object";
+        assert!(!claims_s3_control_request_with_context(
+            path,
+            Some("127.0.0.1:9000"),
+            false,
+            Some("AWS4-HMAC-SHA256 Credential=AKIA/20261220/us-east-1/s3/aws4_request"),
+            None,
+        ));
+        assert!(claims_s3_control_request_with_context(path, Some("127.0.0.1:9000"), true, None, None));
+        assert!(claims_s3_control_request_with_context(
+            path,
+            Some("123456789012.s3control.us-east-1.amazonaws.com"),
+            false,
+            None,
+            None,
+        ));
+        assert!(claims_s3_control_request_with_context(
+            path,
+            Some("127.0.0.1:9000"),
+            false,
+            Some("AWS4-HMAC-SHA256 Credential=AKIA/20261220/us-east-1/s3control/aws4_request"),
+            None,
+        ));
+        assert!(parse_s3_control_route(&Method::GET, "/v20180820/tags/", None).is_err());
+        assert!(parse_s3_control_route(&Method::GET, "/v20180820/accesspoint/bad%2Fname", None).is_err());
+        assert!(
+            parse_create_access_point_xml(
+                b"<CreateAccessPointRequest><Bucket>a--use1-az4--x-s3</Bucket><Bucket>b--use1-az4--x-s3</Bucket></CreateAccessPointRequest>"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_create_access_point_xml(
+                b"<CreateAccessPointRequest><Bucket>a--use1-az4--x-s3</Bucket><Tags><Tag><Key></Key><Value>v</Value></Tag></Tags></CreateAccessPointRequest>"
+            )
+            .is_err()
+        );
     }
 }

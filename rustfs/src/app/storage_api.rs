@@ -1827,7 +1827,7 @@ pub(crate) mod express_usecase {
         }
 
         pub(crate) mod object {
-            pub(crate) use super::super::super::storage_contracts::ObjectIO;
+            pub(crate) use super::super::super::storage_contracts::{ObjectIO, ObjectOperations};
         }
 
         pub(crate) mod range {
@@ -1836,10 +1836,11 @@ pub(crate) mod express_usecase {
     }
 
     pub(crate) use super::bucket::metadata_sys;
+    pub(crate) use super::bucket::versioning_sys::BucketVersioningSys;
     pub(crate) use super::capacity::PoolMeta;
     #[cfg(test)]
     pub(crate) use super::capacity::{PoolDecommissionInfo, PoolStatus};
-    pub(crate) use super::error::{StorageError, is_err_object_not_found};
+    pub(crate) use super::error::{StorageError, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found};
     pub(crate) use super::options::get_opts;
     pub(crate) use super::runtime::NotificationSys;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;

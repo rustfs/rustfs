@@ -291,13 +291,17 @@ impl Operation for AddUser {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
-        if let Some(user) = iam_store.get_user(ak).await {
+        let had_existing_user = if let Some(user) = iam_store.get_user(ak).await {
             if user.credentials.is_temp() || user.credentials.is_service_account() {
                 return Err(s3_error!(InvalidArgument, "cannot create a user with a service account access key"));
             }
-        } else if has_space_be(ak) {
-            return Err(s3_error!(InvalidArgument, "access key contains spaces"));
-        }
+            true
+        } else {
+            if has_space_be(ak) {
+                return Err(s3_error!(InvalidArgument, "access key contains spaces"));
+            }
+            false
+        };
 
         if from_utf8(ak.as_bytes()).is_err() {
             return Err(s3_error!(InvalidArgument, "access key is not valid UTF-8"));
@@ -382,6 +386,12 @@ impl Operation for AddUser {
             }
             .map_err(map_add_user_create_error)?
         };
+        let express_revocation = if had_existing_user {
+            let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+            Some(crate::app::express_usecase::revoke_express_principal_cluster_wide(revocation_context.as_deref(), [ak]).await)
+        } else {
+            None
+        };
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "iam-user".to_string(),
@@ -407,6 +417,9 @@ impl Operation for AddUser {
                 error = ?err,
                 "admin user state"
             );
+        }
+        if let Some(revocation) = express_revocation {
+            revocation?;
         }
 
         let mut header = HeaderMap::new();
@@ -1407,6 +1420,10 @@ impl Operation for ImportIam {
             failed,
         };
 
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let express_revocation =
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await;
+
         // The entities are already imported locally. A snapshot that cannot be
         // scheduled is a convergence delay the reconcile pass still closes, so
         // it must not turn a completed import into a failed request - the same
@@ -1424,6 +1441,7 @@ impl Operation for ImportIam {
                 "admin user state"
             );
         }
+        express_revocation?;
 
         let body = serde_json::to_vec(&ret).map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 

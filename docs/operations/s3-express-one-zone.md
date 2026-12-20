@@ -11,6 +11,7 @@ create storage pools or move existing data.
 | `RUSTFS_ZONE_ID` | Assigns a single Availability Zone to all configured pools when `RUSTFS_ZONES` is empty. | `use1-az1` |
 | `RUSTFS_ZONES` | A nonempty value takes precedence. Pool indices start at zero. Use either an AZ per list of pools or one AZ assignment per pool. | `use1-az1=0,1;use1-az2=2` or `pool0=use1-az1,pool1=use1-az1,pool2=use1-az2` |
 | `RUSTFS_ACCOUNT_ID` | Identifies the account used for directory resource ARNs and control requests. Set the deployment's 12-digit account ID explicitly. An unset or blank value falls back to the development default `123456789012`. | `111122223333` |
+| `RUSTFS_S3EXPRESS_MEMORY_BUDGET_BYTES` | Aggregate per-node byte budget for buffered S3 Express uploads, copies, and segment reads (`64 MiB` to `64 GiB`). Defaults to 25% of host RAM clamped to `[512 MiB, 8 GiB]`; excess concurrency returns `HTTP 503 SlowDown`. | `2147483648` |
 | `RUSTFS_S3EXPRESS_SEALED_PAGES` | Experimental packing of small encrypted append segments. Only the exact value `1` enables writing packed pages. The default is off. | `1` |
 
 A bare AZ in `RUSTFS_ZONES` also covers every pool. AZ identifiers contain
@@ -92,14 +93,13 @@ covering them can return HTTP 503. An unfiltered bucket listing can be
 affected by a single pending name.
 
 Restore disk availability, free space, the original pool bindings and the
-writer proof. Recovery checks recorded operations at startup and on observed
-disk, topology or writer capability recovery. Cancellation also triggers
-bounded retries for the affected operation IDs. A transient failure can
-outlast those attempts without causing a new recovery event. Check logs for
-`Directory operation requires recovery` and `Directory operation has no confirmed outcome`.
-If work remains blocked after fixing the cause, a controlled restart with
-the zone mapping intact triggers another check. Verify the result before
-retrying the client operation. There is no periodic garbage collector.
+writer proof. Recovery checks recorded operations at startup, on observed
+disk, topology or writer capability recovery, and on jittered exponential
+backoff (`2s` up to `30s`) while `directory_operations` remains non-empty.
+Cancellation also triggers bounded retries for the affected operation IDs.
+Check logs for `Directory operation requires recovery` and
+`Directory operation has no confirmed outcome`. Verify the result before
+retrying the client operation. There is no unindexed orphan scanner.
 
 ## Operational limits
 

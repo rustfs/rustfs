@@ -974,6 +974,14 @@ fn smoke_fuzz_delete_legacy_ambiguous_issue_9669() {
 
 #[test]
 fn smoke_fuzz_s3_express_targets() {
+    let adversarial_seeds: &[&[u8]] = &[
+        b"\x01/v20180820/accesspoint/ap%2Fname--use1-az1--xa-s3/policy",
+        b"\x02/v20180820/tags/",
+        b"\x03<CreateAccessPointRequest><Scope><Bucket>nested--use1-az1--x-s3</Bucket></Scope><Bucket>real--use1-az1--x-s3</Bucket></CreateAccessPointRequest>",
+        b"\x04<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Bucket>b--use1-az1--x-s3</Bucket></CreateAccessPointRequest>",
+        b"\x05<Tagging><TagSet><Tag><Key></Key><Value>v</Value></Tag></TagSet></Tagging>",
+        b"\xff\xfe\x7f\x00/v20180820/accesspoint/object.txt?maxResults=1000",
+    ];
     for (target, func) in [
         ("express_binding", rustfs_fuzz::fuzz_express_binding as fn(&[u8])),
         ("express_session", rustfs_fuzz::fuzz_express_session as fn(&[u8])),
@@ -982,7 +990,10 @@ fn smoke_fuzz_s3_express_targets() {
         ("express_listing", rustfs_fuzz::fuzz_express_listing as fn(&[u8])),
     ] {
         replay_checked_in_corpus(target, func);
-        for input in synthetic_corpus(0xE12E_5500_0001, 64) {
+        for seed in adversarial_seeds {
+            func(seed);
+        }
+        for input in synthetic_corpus(0xE12E_5500_0001, 512) {
             func(&input);
         }
     }

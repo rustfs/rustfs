@@ -573,6 +573,13 @@ impl AccessPointScope {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+const MAX_INVENTORY_MANIFESTS_PER_CONFIG: usize = 64;
+const MAX_INVENTORY_MANIFESTS_PER_BUCKET: usize = 1024;
+
 /// Complete persisted record for one Directory Bucket instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectoryBucketRecord {
@@ -589,6 +596,9 @@ pub struct DirectoryBucketRecord {
     pub state: DirectoryBucketState,
     pub created_at_unix: i64,
     pub config_generation: u64,
+    /// Minimum session `policy_epoch` required for this bucket instance (bumped atomically in `state.json` on policy edits).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub min_policy_epoch: u64,
     pub policy_json: Option<String>,
     pub encryption: DirectoryBucketEncryptionConfig,
     /// Permanently bound KMS key for the lifetime of `bucket_instance_id` (survives `DeleteBucketEncryption`).
@@ -1021,6 +1031,7 @@ impl ZonalStateMachine {
                     state: DirectoryBucketState::Active,
                     created_at_unix: now_unix,
                     config_generation: 1,
+                    min_policy_epoch: 0,
                     policy_json: None,
                     encryption: DirectoryBucketEncryptionConfig::default(),
                     lifetime_bound_kms_key: None,
@@ -1107,12 +1118,14 @@ impl ZonalStateMachine {
                 let b = self.active_bucket_mut(&bucket_name, None)?;
                 b.policy_json = Some(policy_json);
                 b.config_generation = b.config_generation.saturating_add(1);
+                b.min_policy_epoch = b.config_generation;
                 CommandResult::Empty
             }
             ZonalCommand::DeleteBucketPolicy { bucket_name } => {
                 let b = self.active_bucket_mut(&bucket_name, None)?;
                 b.policy_json = None;
                 b.config_generation = b.config_generation.saturating_add(1);
+                b.min_policy_epoch = b.config_generation;
                 CommandResult::Empty
             }
             ZonalCommand::PutBucketEncryption { bucket_name, mut config } => {
@@ -1180,7 +1193,23 @@ impl ZonalStateMachine {
                     && cfg.version == manifest.config_version
                     && !b.inventory_manifests.iter().any(|m| m.job_id == manifest.job_id)
                 {
+                    let cfg_id = manifest.config_id.clone();
                     b.inventory_manifests.push(manifest);
+                    let mut per_cfg = b.inventory_manifests.iter().filter(|m| m.config_id == cfg_id).count();
+                    if per_cfg > MAX_INVENTORY_MANIFESTS_PER_CONFIG {
+                        b.inventory_manifests.retain(|m| {
+                            if m.config_id == cfg_id && per_cfg > MAX_INVENTORY_MANIFESTS_PER_CONFIG {
+                                per_cfg -= 1;
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    if b.inventory_manifests.len() > MAX_INVENTORY_MANIFESTS_PER_BUCKET {
+                        let drop_count = b.inventory_manifests.len() - MAX_INVENTORY_MANIFESTS_PER_BUCKET;
+                        b.inventory_manifests.drain(0..drop_count);
+                    }
                 }
                 CommandResult::Empty
             }
@@ -1396,6 +1425,7 @@ impl ZonalStateMachine {
                     scope.validate()?;
                 }
                 let parsed = validate_directory_access_point_name(&record.name, Some(&b.zone_id))?;
+                let _ = validate_directory_access_point_name(&record.alias, Some(&b.zone_id))?;
                 if self.legacy_general_reserved_names.contains(&record.alias)
                     || self.legacy_general_reserved_names.contains(&record.name)
                 {
@@ -1710,6 +1740,14 @@ impl ZonalStateMachine {
 
                         let new_checksum = match (&cur.checksum, checksum_algorithm, segment_checksum_raw) {
                             (Some(cur_cs), Some(alg), Some(raw)) => {
+                                if let Some(req_type) = checksum_type
+                                    && req_type != cur_cs.checksum_type
+                                {
+                                    return Err(ExpressError::InvalidRequest(format!(
+                                        "Requested checksum type {req_type:?} conflicts with existing object checksum type {:?}",
+                                        cur_cs.checksum_type
+                                    )));
+                                }
                                 Some(cur_cs.append_segment(alg, raw, new_segment.plain_len)?)
                             }
                             (Some(cur_cs), None, None) => {
@@ -1734,6 +1772,14 @@ impl ZonalStateMachine {
                             (None, Some(alg), Some(raw)) => {
                                 let ctype = checksum_type.unwrap_or(ExpressChecksumType::FullObject);
                                 alg.validate_type(ctype)?;
+                                if cur.logical_size > 0
+                                    && (ctype != ExpressChecksumType::FullObject || !alg.supports_full_object_combine())
+                                {
+                                    return Err(ExpressError::InvalidRequest(format!(
+                                        "Cannot append {} ({ctype:?}) onto an existing unchecksummed non-empty object",
+                                        alg.as_str()
+                                    )));
+                                }
                                 // Old snapshots have no prefix CRC. Never label a delta digest as the whole object.
                                 if let Some(prefix) = cur.internal_crcs.as_ref().and_then(|all| all.for_algorithm(alg))
                                     && ctype == ExpressChecksumType::FullObject
@@ -2176,6 +2222,34 @@ impl ZonalStateMachine {
         token_mac_key: &[u8; 32],
         now_unix: i64,
     ) -> Result<DirectoryListPage, ExpressError> {
+        self.list_objects_v2_with_fallback_mac(
+            bucket_name,
+            delimiter,
+            prefix,
+            start_after,
+            continuation_token,
+            max_keys,
+            ap_scope,
+            token_mac_key,
+            None,
+            now_unix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_objects_v2_with_fallback_mac(
+        &self,
+        bucket_name: &str,
+        delimiter: Option<&str>,
+        prefix: Option<&str>,
+        start_after: Option<&str>,
+        continuation_token: Option<&str>,
+        max_keys: usize,
+        ap_scope: Option<&AccessPointScope>,
+        token_mac_key: &[u8; 32],
+        fallback_mac_key: Option<&[u8; 32]>,
+        now_unix: i64,
+    ) -> Result<DirectoryListPage, ExpressError> {
         validate_directory_list_params(delimiter, prefix, start_after)?;
         let b = self
             .buckets
@@ -2207,9 +2281,10 @@ impl ZonalStateMachine {
         let delim = delimiter.filter(|d| !d.is_empty());
         let params_hash = list_params_hash(b.bucket_instance_id, delim, prefix_str);
         let resume_after: Option<String> = if let Some(tok) = continuation_token {
-            Some(decode_and_verify_list_cursor(
+            Some(decode_and_verify_list_cursor_with_fallback(
                 tok,
                 token_mac_key,
+                fallback_mac_key,
                 b.bucket_instance_id,
                 &params_hash,
                 now_unix,
@@ -2777,9 +2852,10 @@ fn encode_list_cursor(mac_key: &[u8; 32], bucket_instance_id: Uuid, params_hash:
     URL_SAFE_NO_PAD.encode_to_string(&out)
 }
 
-fn decode_and_verify_list_cursor(
+fn decode_and_verify_list_cursor_with_fallback(
     token: &str,
     mac_key: &[u8; 32],
+    fallback_mac_key: Option<&[u8; 32]>,
     expected_bucket_instance: Uuid,
     expected_params_hash: &str,
     now_unix: i64,
@@ -2792,8 +2868,14 @@ fn decode_and_verify_list_cursor(
     }
     let (tag, json) = raw.split_at(32);
     let key = aws_hmac::Key::new(aws_hmac::HMAC_SHA256, mac_key);
-    aws_hmac::verify(&key, json, tag)
-        .map_err(|_| ExpressError::InvalidArgument("Invalid continuation-token integrity".into()))?;
+    let mac_ok = aws_hmac::verify(&key, json, tag).is_ok()
+        || fallback_mac_key.is_some_and(|fb| {
+            let fb_key = aws_hmac::Key::new(aws_hmac::HMAC_SHA256, fb);
+            aws_hmac::verify(&fb_key, json, tag).is_ok()
+        });
+    if !mac_ok {
+        return Err(ExpressError::InvalidArgument("Invalid continuation-token integrity".into()));
+    }
     let payload: ListCursorPayload =
         serde_json::from_slice(json).map_err(|_| ExpressError::InvalidArgument("Corrupt continuation-token payload".into()))?;
     if payload.bucket_instance_id != expected_bucket_instance {

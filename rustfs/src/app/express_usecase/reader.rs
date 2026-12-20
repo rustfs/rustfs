@@ -359,7 +359,14 @@ fn ordered_chunks<F: std::future::Future<Output = Result<Bytes, ExpressError>>>(
             let bytes = pending.await?;
             let from = usize::try_from(slice.start).map_err(|_| ExpressError::InternalError("Invalid range start".into()))?;
             let to = usize::try_from(slice.end).map_err(|_| ExpressError::InternalError("Invalid range end".into()))?;
-            Ok::<_, ExpressError>(bytes.slice(from..to))
+            // Detach tiny sub-ranges from large decrypted segments so the multi-MiB/GiB
+            // backing allocation is released immediately instead of pinned across slow clients.
+            let out = if bytes.len() > 256 * 1024 && to.saturating_sub(from).saturating_mul(4) < bytes.len() {
+                Bytes::copy_from_slice(&bytes[from..to])
+            } else {
+                bytes.slice(from..to)
+            };
+            Ok::<_, ExpressError>(out)
         })
     });
     // The stream owns every future. A slow consumer bounds completed and
@@ -410,8 +417,10 @@ impl ReadSnapshot {
         if len > MAX_SINGLE_APPEND_BYTES {
             return Err(ExpressError::EntityTooLarge("Copy exceeds a single write".into()));
         }
+        let len_usize = usize::try_from(len).map_err(|_| ExpressError::EntityTooLarge("Copy is too large".into()))?;
+        let _mem_lease = acquire_express_memory_lease(len).await?;
         let mut out = Vec::new();
-        out.try_reserve(usize::try_from(len).map_err(|_| ExpressError::EntityTooLarge("Copy is too large".into()))?)
+        out.try_reserve(len_usize)
             .map_err(|_| ExpressError::ServiceUnavailable("Insufficient memory for Express copy".into()))?;
         let chunks = self.chunks(range, principal);
         futures::pin_mut!(chunks);

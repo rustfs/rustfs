@@ -37,6 +37,32 @@ fn local_provider() -> Result<LocalSseDekProvider, ExpressError> {
     })
 }
 
+async fn generate_dek(
+    id: &DirectoryEncryptionIdentity,
+    algorithm: DirectorySseAlgorithm,
+    kms_key_id: Option<&str>,
+) -> Result<([u8; 32], WrappedSegmentKey), ExpressError> {
+    let ctx = context(id);
+    let kms = rustfs_kms::get_global_encryption_service().await;
+    if algorithm == DirectorySseAlgorithm::AwsKms || kms.as_ref().is_some_and(|k| k.get_default_key_id().is_some()) {
+        if algorithm == DirectorySseAlgorithm::AwsKms && kms_key_id.is_none() {
+            return Err(ExpressError::InvalidRequest("Missing directory KMS key ID".into()));
+        }
+        let (key, wrapped) = kms
+            .ok_or_else(unavailable)?
+            .create_data_key(&kms_key_id.map(str::to_owned), &ctx)
+            .await
+            .map_err(|_| unavailable())?;
+        Ok((key.plaintext_key, WrappedSegmentKey::Kms(wrapped)))
+    } else {
+        let (key, wrapped) = local_provider()?
+            .generate_sse_dek(&ctx, "")
+            .await
+            .map_err(|_| unavailable())?;
+        Ok((key.plaintext_key, WrappedSegmentKey::Local(wrapped)))
+    }
+}
+
 pub(super) async fn seal(
     id: &DirectoryEncryptionIdentity,
     algorithm: DirectorySseAlgorithm,
@@ -44,33 +70,28 @@ pub(super) async fn seal(
     bucket_key_enabled: bool,
     plaintext: Vec<u8>,
 ) -> Result<(Vec<u8>, DirectoryObjectEncryptionMeta), ExpressError> {
-    let ctx = context(id);
-    let kms = rustfs_kms::get_global_encryption_service().await;
-    let (key, wrapped) =
-        if algorithm == DirectorySseAlgorithm::AwsKms || kms.as_ref().is_some_and(|k| k.get_default_key_id().is_some()) {
-            if algorithm == DirectorySseAlgorithm::AwsKms && kms_key_id.is_none() {
-                return Err(ExpressError::InvalidRequest("Missing directory KMS key ID".into()));
-            }
-            let (key, wrapped) = kms
-                .ok_or_else(unavailable)?
-                .create_data_key(&kms_key_id.map(str::to_owned), &ctx)
-                .await
-                .map_err(|_| unavailable())?;
-            (key, WrappedSegmentKey::Kms(wrapped))
-        } else {
-            let (key, wrapped) = local_provider()?
-                .generate_sse_dek(&ctx, "")
-                .await
-                .map_err(|_| unavailable())?;
-            (key, WrappedSegmentKey::Local(wrapped))
-        };
-    let (encrypted, mut meta) = DirectoryEncryptionEngine::new(key.plaintext_key).seal_segment_owned(
+    let (plaintext_key, wrapped) = generate_dek(id, algorithm, kms_key_id).await?;
+    let (encrypted, mut meta) = DirectoryEncryptionEngine::new(plaintext_key).seal_segment_owned(
         id,
         algorithm,
         kms_key_id,
         bucket_key_enabled,
         plaintext,
     )?;
+    meta.wrapped_key = Some(wrapped);
+    Ok((encrypted, meta))
+}
+
+pub(super) async fn seal_borrowed(
+    id: &DirectoryEncryptionIdentity,
+    algorithm: DirectorySseAlgorithm,
+    kms_key_id: Option<&str>,
+    bucket_key_enabled: bool,
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, DirectoryObjectEncryptionMeta), ExpressError> {
+    let (plaintext_key, wrapped) = generate_dek(id, algorithm, kms_key_id).await?;
+    let (encrypted, mut meta) =
+        DirectoryEncryptionEngine::new(plaintext_key).seal_segment(id, algorithm, kms_key_id, bucket_key_enabled, plaintext)?;
     meta.wrapped_key = Some(wrapped);
     Ok((encrypted, meta))
 }

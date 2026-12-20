@@ -430,7 +430,7 @@ async fn deliver_to_source(
             0,
             None,
             None,
-            body,
+            SegmentPlaintext::Owned(body),
             alg,
             kms.as_deref(),
             bucket_key,
@@ -539,41 +539,61 @@ async fn deliver(
     let generation = store.bucket_incarnation_id(destination).await.map_err(inventory_error)?;
     let (policy, _) = metadata_sys::get_bucket_policy(destination).await.map_err(inventory_error)?;
     authorize_files(policy, destination, &settings.arn, &settings.account_id, sse_s3, &files).await?;
-    for File { key, content_type, body } in files {
+    let mut written: Vec<(String, Option<Uuid>)> = Vec::with_capacity(files.len());
+    let delivery_res: Result<(), ExpressError> = async {
+        for File { key, content_type, body } in files {
+            transaction::check_guard(&guard)?;
+            let written_key = key.clone();
+            let ctx = InternalPutContext {
+                bucket: destination.to_owned(),
+                expected_bucket_incarnation_id: Some(generation),
+                key,
+                size: Some(body.len() as u64),
+                expected_md5_hex: Some(md5_hex(&body)),
+                preserve_etag: None,
+                if_absent: false,
+                preserve_delete_marker: false,
+                content_headers: HashMap::from([("content-type".to_owned(), content_type.to_owned())]),
+                user_metadata: HashMap::new(),
+                tags: None,
+                internal_metadata: HashMap::new(),
+                emit_events: true,
+                principal_id: SERVICE,
+            };
+            let stream = futures::stream::iter([Ok(bytes::Bytes::from(body))]);
+            let info = writer
+                .internal_put_object_with_sse_s3(ctx, stream, sse_s3)
+                .await
+                .map_err(inventory_error)?;
+            written.push((written_key, info.version_id));
+        }
         transaction::check_guard(&guard)?;
-        let ctx = InternalPutContext {
-            bucket: destination.to_owned(),
-            expected_bucket_incarnation_id: Some(generation),
-            key,
-            size: Some(body.len() as u64),
-            expected_md5_hex: Some(md5_hex(&body)),
-            preserve_etag: None,
-            if_absent: false,
-            preserve_delete_marker: false,
-            content_headers: HashMap::from([("content-type".to_owned(), content_type.to_owned())]),
-            user_metadata: HashMap::new(),
-            tags: None,
-            internal_metadata: HashMap::new(),
-            emit_events: true,
-            principal_id: SERVICE,
-        };
-        let stream = futures::stream::iter([Ok(bytes::Bytes::from(body))]);
-        writer
-            .internal_put_object_with_sse_s3(ctx, stream, sse_s3)
-            .await
-            .map_err(inventory_error)?;
+        distributed_commit(
+            store,
+            engine,
+            ZonalCommand::RecordInventoryManifest {
+                bucket_name: source.to_owned(),
+                bucket_instance_id: Some(instance),
+                manifest,
+            },
+        )
+        .await?;
+        Ok(())
     }
-    transaction::check_guard(&guard)?;
-    distributed_commit(
-        store,
-        engine,
-        ZonalCommand::RecordInventoryManifest {
-            bucket_name: source.to_owned(),
-            bucket_instance_id: Some(instance),
-            manifest,
-        },
-    )
-    .await?;
+    .await;
+    if let Err(err) = delivery_res {
+        for (orphan_key, orphan_vid) in written.into_iter().rev() {
+            let del_opts = ObjectOptions {
+                version_id: orphan_vid.filter(|id| !id.is_nil()).map(|id| id.to_string()),
+                expected_bucket_incarnation_id: Some(generation),
+                ..Default::default()
+            };
+            if let Err(cleanup_err) = store.delete_object(destination, &orphan_key, del_opts).await {
+                warn!(%cleanup_err, destination, key = %orphan_key, "Failed cleaning up partial inventory object");
+            }
+        }
+        return Err(err);
+    }
     Ok(())
 }
 

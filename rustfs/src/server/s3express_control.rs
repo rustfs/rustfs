@@ -25,7 +25,7 @@ use crate::app::express_usecase::{
     sync_from_ecstore,
 };
 use crate::runtime_sources::{
-    ServerContextSlot, current_action_credentials, current_iam_handle, current_object_store_handle_for_context,
+    ServerContextSlot, current_action_credentials, current_iam_handle, current_object_store_handle_for_context, current_region,
 };
 use crate::shared_types::NativeTlsTransport;
 use bytes::Bytes;
@@ -37,7 +37,7 @@ use rustfs_policy::policy::Args;
 use rustfs_policy::policy::action::{Action, S3ExpressAction};
 use rustfs_s3express::ExpressError;
 use rustfs_s3express::control::{
-    S3ControlRoute, claims_s3_control_request, parse_access_point_policy_xml, parse_access_point_scope_xml,
+    S3ControlRoute, claims_s3_control_request_with_context, parse_access_point_policy_xml, parse_access_point_scope_xml,
     parse_create_access_point_xml, parse_s3_control_route, parse_tag_resource_xml, render_create_access_point_xml,
     render_get_access_point_policy_xml, render_get_access_point_scope_xml, render_get_access_point_xml,
     render_list_directory_access_points_xml, render_list_tags_xml,
@@ -92,7 +92,19 @@ where
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
-        if !claims_s3_control_request(req.uri().path()) {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.uri().authority().map(|a| a.as_str()));
+        let auth = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        if !claims_s3_control_request_with_context(
+            req.uri().path(),
+            host,
+            req.headers().contains_key("x-amz-account-id"),
+            auth,
+            req.uri().query(),
+        ) {
             let fut = self.inner.call(req);
             return Box::pin(fut);
         }
@@ -109,6 +121,22 @@ struct VerifiedControlCaller {
     is_https: bool,
 }
 
+fn single_header_str<'a>(headers: &'a http::HeaderMap, name: &str) -> Result<Option<&'a str>, ExpressError> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(ExpressError::InvalidRequest(format!(
+            "Duplicate '{name}' header is not permitted on S3 Control requests"
+        )));
+    }
+    first
+        .to_str()
+        .map(Some)
+        .map_err(|_| ExpressError::InvalidRequest(format!("Invalid ASCII value in '{name}' header")))
+}
+
 /// Pre-body authentication preflight: validates `Authorization` header syntax, `x-amz-account-id`,
 /// `x-amz-date` clock skew (`±15 min`), signed headers (`host` + present `x-amz-*`), and live credentials
 /// (including STS `x-amz-security-token`) BEFORE buffering any request body bytes!
@@ -116,10 +144,16 @@ async fn preflight_s3_control_auth(
     parts: &http::request::Parts,
     expected_region: &str,
 ) -> Result<(SigV4Parts, String, VerifiedControlCaller, String), ExpressError> {
-    let auth_header = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    for single in [
+        "authorization",
+        "x-amz-account-id",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-amz-content-sha256",
+    ] {
+        let _ = single_header_str(&parts.headers, single)?;
+    }
+    let auth_header = single_header_str(&parts.headers, "authorization")?
         .ok_or_else(|| ExpressError::AccessDenied("Missing AWS SigV4 Authorization header".into()))?;
     let sig_params = parse_sigv4_header(auth_header)?;
 
@@ -204,18 +238,18 @@ async fn resolve_control_credentials(
     parts: &http::request::Parts,
     access_key: &str,
 ) -> Result<(String, VerifiedControlCaller), ExpressError> {
-    let is_https =
-        parts.uri.scheme_str() == Some("https") || parts.extensions.get::<NativeTlsTransport>().is_some_and(|tls| tls.0);
-    let presented_sts_token = parts
-        .headers
-        .get("x-amz-security-token")
-        .and_then(|v| v.to_str().ok())
+    let is_https = parts.uri.scheme_str() == Some("https")
+        || crate::server::ssec_transport::is_secure_transport(
+            parts.extensions.get::<NativeTlsTransport>().is_some_and(|tls| tls.0),
+            parts.extensions.get::<rustfs_trusted_proxies::ClientInfo>(),
+        );
+    let presented_sts_token = single_header_str(&parts.headers, "x-amz-security-token")?
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let root_cred = current_action_credentials();
 
     if let Some(ref root) = root_cred
-        && root.access_key == access_key
+        && constant_time_eq(root.access_key.as_bytes(), access_key.as_bytes())
     {
         if presented_sts_token.is_some() {
             return Err(ExpressError::InvalidToken(
@@ -266,11 +300,15 @@ async fn resolve_control_credentials(
     }
 
     let claims = user.credentials.claims.clone().unwrap_or_default();
+    let has_scoped_policy_or_boundary = claims.contains_key("sessionPolicy")
+        || claims.contains_key("sessionPolicy-extracted")
+        || claims.contains_key("x-rustfs-internal-federated-policy")
+        || claims.contains_key("x-rustfs-internal-federated-boundary");
     let is_owner = root_cred.as_ref().is_some_and(|root| {
         !user.credentials.parent_user.is_empty()
-            && user.credentials.parent_user == root.access_key
+            && constant_time_eq(user.credentials.parent_user.as_bytes(), root.access_key.as_bytes())
             && !rustfs_iam::sys::is_rustfs_oidc_claims(&claims)
-            && !claims.contains_key("x-rustfs-internal-federated-policy")
+            && !has_scoped_policy_or_boundary
     });
     let secret = user.credentials.secret_key.clone();
     Ok((
@@ -317,10 +355,11 @@ fn verify_amz_date_and_signed_headers(parts: &http::request::Parts, sig: &SigV4P
             return Err(ExpressError::AccessDenied(format!("SigV4 SignedHeaders must include '{required}'")));
         }
     }
-    for present_must_sign in ["x-amz-account-id", "x-amz-security-token", "x-amz-content-sha256"] {
-        if parts.headers.contains_key(present_must_sign) && !sig.signed_headers.iter().any(|h| h == present_must_sign) {
+    for header_name in parts.headers.keys() {
+        let lower = header_name.as_str();
+        if lower.starts_with("x-amz-") && !sig.signed_headers.iter().any(|h| h == lower) {
             return Err(ExpressError::AccessDenied(format!(
-                "SigV4 SignedHeaders must include present header '{present_must_sign}'"
+                "SigV4 SignedHeaders must include present header '{lower}'"
             )));
         }
     }
@@ -529,6 +568,16 @@ where
 
     let app_ctx = server_ctx.app_context();
     let ctx_ref = app_ctx.as_deref();
+    let expected_region = current_region()
+        .map(|r| r.as_str().to_owned())
+        .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
+
+    // Pre-body & pre-engine auth preflight: unauthenticated requests never trigger engine/ECStore initialization!
+    let (sig_params, secret_key, caller, account_id) = match preflight_s3_control_auth(&parts, &expected_region).await {
+        Ok(v) => v,
+        Err(err) => return xml_error_response(&err, &request_id),
+    };
+
     let store = match current_object_store_handle_for_context(ctx_ref) {
         Some(s) => s,
         None => {
@@ -537,12 +586,6 @@ where
     };
     let engine = match get_or_init_express_engine(ctx_ref).await {
         Ok(e) => e,
-        Err(err) => return xml_error_response(&err, &request_id),
-    };
-
-    // Pre-body auth preflight (prevents unauthenticated OOM DoS!)
-    let (sig_params, secret_key, caller, account_id) = match preflight_s3_control_auth(&parts, &engine.region).await {
-        Ok(v) => v,
         Err(err) => return xml_error_response(&err, &request_id),
     };
 
@@ -652,7 +695,8 @@ where
                 .read()
                 .access_points
                 .get(&(account_id.clone(), name.clone()))
-                .map(|ap| ap.alias.clone());
+                .map(|ap| ap.alias.clone())
+                .unwrap_or_else(|| name.clone());
             let res = distributed_commit(
                 &store,
                 &engine,
@@ -662,10 +706,8 @@ where
                 },
             )
             .await;
-            if res.is_ok()
-                && let Some(a) = alias
-            {
-                engine.sessions.bump_access_point_scope(&a, u64::MAX);
+            if res.is_ok() {
+                engine.sessions.bump_access_point_scope(&alias, u64::MAX);
                 if let Err(err) = publish_revocation_watermark(&store, &engine).await {
                     return xml_error_response(&err, &request_id);
                 }
