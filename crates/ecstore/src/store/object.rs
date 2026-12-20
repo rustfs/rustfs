@@ -5320,10 +5320,7 @@ impl ECStore {
             }
             let expected_data_bytes = usize::try_from(data.size()).ok();
             let mut transition_opts = opts.clone();
-            let target_set_id = super::rebalance::pool_space_set_id(
-                &self.pools[idx],
-                self.pools[idx].get_disks_by_key(object.as_ref()).set_index,
-            );
+            let object_name: &str = object.as_ref();
             let result = self
                 .run_decommission_capacity_admitted_mutation_with_capacity_lease(
                     idx,
@@ -5338,7 +5335,7 @@ impl ECStore {
                                 self.pools[idx]
                                     .put_object_with_old_current_size_for_data_movement(
                                         bucket,
-                                        &object,
+                                        object_name,
                                         data,
                                         &opts,
                                         publication_fence,
@@ -5347,19 +5344,15 @@ impl ECStore {
                             }
                             None => {
                                 self.pools[idx]
-                                    .put_object_with_old_current_size(bucket, &object, data, &opts)
+                                    .put_object_with_old_current_size(bucket, object_name, data, &opts)
                                     .await
                             }
                         };
                         result.map(|(object_info, _)| object_info)
                     },
                 )
-                .await;
-            if let Err(err) = &result
-                && let Some(set_id) = target_set_id
-            {
-                self.ctx.pool_space_cache.forget_after_write_error(set_id, err);
-            }
+                .await
+                .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object_name, err));
             transition_opts.no_lock = request_opts.no_lock;
             let result = enqueue_transition_after_write(self, result, LcEventSrc::S3PutObject, &transition_opts).await;
             if result.is_ok() {

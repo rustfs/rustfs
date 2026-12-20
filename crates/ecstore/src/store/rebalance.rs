@@ -566,28 +566,6 @@ impl ECStore {
         if let Some(pool) = excluded_pool_idx.and_then(|idx| server_pools.0.get_mut(idx)) {
             pool.available = 0;
         }
-        // A set whose write just failed for lack of space may still report its
-        // old free space (see `POOL_SPACE_RECACHE_HOLD_OFF`). While it is held
-        // off, place the key in another pool with room, if there is one.
-        let held_off: Vec<usize> = server_pools
-            .iter()
-            .filter(|pool| {
-                pool.available > 0
-                    && self
-                        .pool_space_set_id_for_key(pool.index, object)
-                        .is_some_and(|set_id| self.ctx.pool_space_cache.is_held_off(set_id))
-            })
-            .map(|pool| pool.index)
-            .collect();
-        if !held_off.is_empty()
-            && server_pools
-                .iter()
-                .any(|pool| pool.available > 0 && !held_off.contains(&pool.index))
-        {
-            for pool in server_pools.0.iter_mut().filter(|pool| held_off.contains(&pool.index)) {
-                pool.available = 0;
-            }
-        }
         if let Some(pool_idx) = preferred_pool_idx
             && server_pools.0.get(pool_idx).is_some_and(|pool| pool.available > 0)
         {
@@ -617,12 +595,13 @@ impl ECStore {
 
     async fn get_server_pools_available_space(&self, bucket: &str, object: &str, size: i64) -> ServerPoolsAvailableSpace {
         // Placement reads one set per pool, so every new key costs a
-        // `DiskInfo` call on each drive of that set in every pool. A reading
-        // up to `POOL_SPACE_CACHE_TTL` old is enough: pools are excluded at
-        // `DISK_RESERVE_FRACTION` headroom, well before a drive is full. A
-        // write that fails for lack of space drops its set's reading (see
-        // `forget_pool_space_after_write_error`), and that set is read from its
-        // drives, not cached, until their own capacity cache has refreshed.
+        // `DiskInfo` call on each drive of that set in every pool. A cached
+        // reading that started up to `POOL_SPACE_CACHE_TTL` ago is enough:
+        // pools are normally excluded at `DISK_RESERVE_FRACTION` headroom, well
+        // before a drive is full. A write that fails for lack of space or
+        // quorum drops its set's reading (see
+        // `forget_pool_space_after_write_error`), and for the hold-off after
+        // it every placement reads that set's drives, as without the cache.
         let topology_generation = self.ctx.topology_generation();
 
         let mut n_sets = vec![0; self.pools.len()];
@@ -639,7 +618,7 @@ impl ECStore {
                 if let Some(cached) = set_id.and_then(|set_id| self.ctx.pool_space_cache.get(topology_generation, set_id)) {
                     cached
                 } else {
-                    let read_started = std::time::Instant::now();
+                    let read_started = self.ctx.pool_space_cache.now();
                     let disks = set.disk_inventory().await;
                     let fetched = get_disk_infos(&disks).await;
                     let all_present_healthy = disks
@@ -675,14 +654,11 @@ impl ECStore {
     /// of `object`'s set. If a write there failed for lack of space or write
     /// quorum, drop that reading so the next placement reads the set again.
     pub(super) fn forget_pool_space_after_write_error(&self, pool_idx: usize, object: &str, err: &Error) {
-        if let Some(set_id) = self.pool_space_set_id_for_key(pool_idx, object) {
+        if let Some(pool) = self.pools.get(pool_idx)
+            && let Some(set_id) = pool_space_set_id(pool, pool.get_disks_by_key(object).set_index)
+        {
             self.ctx.pool_space_cache.forget_after_write_error(set_id, err);
         }
-    }
-
-    fn pool_space_set_id_for_key(&self, pool_idx: usize, object: &str) -> Option<Uuid> {
-        let pool = self.pools.get(pool_idx)?;
-        pool_space_set_id(pool, pool.get_disks_by_key(object).set_index)
     }
 
     pub(super) async fn is_suspended(&self, idx: usize) -> bool {
@@ -3858,115 +3834,105 @@ mod pool_space_cache_tests {
     use crate::storage_api_contracts::object::ObjectIO as _;
     use std::time::Duration;
 
-    // Long enough that a slow test runner cannot expire an entry between steps.
     const NO_EXPIRY: Duration = Duration::from_secs(3600);
 
-    #[tokio::test]
-    async fn placement_caches_drive_space_on_a_cluster_with_few_sets() {
-        let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
-        let total_sets: usize = store.pools.iter().map(|pool| pool.set_count).sum();
-        assert!(total_sets < 16, "the fixture must stay below the former wide-cluster threshold");
-        let generation = store.ctx.topology_generation();
-        let cache = &store.ctx.pool_space_cache;
-        let object = "placement/new-key";
+    fn set_id(store: &ECStore, pool_idx: usize, object: &str) -> Uuid {
+        let pool = &store.pools[pool_idx];
+        pool_space_set_id(pool, pool.get_disks_by_key(object).set_index).expect("set id")
+    }
 
-        assert!(store.get_available_pool_idx("bucket", object, 1024).await.is_some());
-        for (pool_idx, pool) in store.pools.iter().enumerate() {
-            let set_idx = pool.get_disks_by_key(object).set_index;
-            assert!(
-                cache
-                    .get_with_ttl(generation, pool_space_set_id(pool, set_idx).expect("set id"), NO_EXPIRY)
-                    .is_some(),
-                "placement must cache the space it read from pool {pool_idx}"
-            );
+    /// `DiskInfo` calls so far on the drives of `object`'s set in `pool_idx`.
+    async fn disk_info_calls(store: &ECStore, pool_idx: usize, object: &str) -> u64 {
+        let mut calls = 0;
+        for disk in store.pools[pool_idx]
+            .get_disks_by_key(object)
+            .disk_inventory()
+            .await
+            .into_iter()
+            .flatten()
+        {
+            calls += disk
+                .metrics_snapshot()
+                .and_then(|m| m.api_calls.get("disk_info").copied())
+                .unwrap_or(0);
         }
+        calls
     }
 
     #[tokio::test]
-    async fn a_put_that_loses_write_quorum_drops_only_its_sets_cached_space() {
+    async fn a_failed_put_makes_placement_read_its_set_like_main_for_the_hold_off() {
         let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
-        let bucket = "pool-space-quorum-loss";
-        let object = "placement/quorum-loss";
+        let total_sets: usize = store.pools.iter().map(|pool| pool.set_count).sum();
+        assert!(total_sets < 16, "the fixture must stay below the former wide-cluster threshold");
+        let (bucket, object) = ("pool-space-hold-off", "placement/hold-off");
         store
             .make_bucket(bucket, &MakeBucketOptions::default())
             .await
             .expect("create bucket");
         let generation = store.ctx.topology_generation();
         let cache = &store.ctx.pool_space_cache;
-        let set_idx = |pool_idx: usize| store.pools[pool_idx].get_disks_by_key(object).set_index;
-        let cached = |pool_idx: usize| {
-            let set_id = pool_space_set_id(&store.pools[pool_idx], set_idx(pool_idx)).expect("set id");
-            cache.get_with_ttl(generation, set_id, NO_EXPIRY)
-        };
+        let t0 = std::time::Instant::now();
+        cache.set_clock_for_test(t0);
+        let cached = |pool_idx| cache.get_with_ttl(generation, set_id(&store, pool_idx, object), NO_EXPIRY);
 
         assert!(store.get_available_pool_idx(bucket, object, 4).await.is_some());
         assert!(cached(0).is_some() && cached(1).is_some(), "placement must cache both pools");
 
         // One failed rename of the set's two drives leaves the write below quorum.
         let fault = rename_fault_injection::fail_rename_on(object, &[0]);
-        let mut reader = PutObjReader::from_vec(b"data".to_vec());
         let err = store
-            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"data".to_vec()), &ObjectOptions::default())
             .await
             .expect_err("a PUT that commits on one of two drives must lose write quorum");
         drop(fault);
-        assert!(
-            matches!(err, Error::ErasureWriteQuorum | Error::InsufficientWriteQuorum(_, _)),
-            "write-quorum error expected: {err:?}"
-        );
-
+        assert!(matches!(err, Error::ErasureWriteQuorum | Error::InsufficientWriteQuorum(_, _)), "{err:?}");
         let dropped: Vec<usize> = (0..2).filter(|&pool_idx| cached(pool_idx).is_none()).collect();
         assert_eq!(dropped.len(), 1, "only the written set's reading must be dropped");
         let dropped = dropped[0];
 
-        // The failed set's drives still report plenty of free space, as a
-        // drive capacity cache that has not refreshed would. While the set is
-        // held off, new keys still go to the other pool.
-        for _ in 0..20 {
-            assert_eq!(
-                store.get_available_pool_idx(bucket, object, 4).await,
-                Some(1 - dropped),
-                "placement must avoid a held-off set while another pool has room"
+        // The set's drives still report their old free space. During the
+        // hold-off every placement reads them again and nothing is cached.
+        for _ in 0..5 {
+            let before = disk_info_calls(&store, dropped, object).await;
+            assert!(store.get_available_pool_idx(bucket, object, 4).await.is_some());
+            let drives = store.pools[dropped].get_disks_by_key(object).disk_inventory().await.len() as u64;
+            assert!(
+                disk_info_calls(&store, dropped, object).await >= before + drives,
+                "placement must read the set"
             );
+            assert!(cached(dropped).is_none(), "no reading of the set may be cached during the hold-off");
         }
-        assert!(
-            cached(dropped).is_none(),
-            "right after the failure, placement reads the set's drives without caching them"
-        );
         assert!(cached(1 - dropped).is_some(), "the other pool keeps its reading");
+
+        // After the hold-off the drives still report their pre-failure free
+        // space, and that reading is cached again: the hold-off is best effort.
+        cache.set_clock_for_test(t0 + Duration::from_secs(5));
+        assert!(store.get_available_pool_idx(bucket, object, 4).await.is_some());
+        assert!(
+            cached(dropped).is_some(),
+            "after the hold-off the drives' unchanged free space is cached again (best effort, as documented)"
+        );
     }
 
     #[tokio::test]
-    async fn a_failure_in_one_store_holds_off_the_same_set_in_another_store_sharing_the_context() {
+    async fn a_failure_in_one_store_drops_the_same_set_in_another_store_sharing_the_context() {
         // Like the old and new stores during a hot reload: one instance context,
         // separate `Sets` objects for the same physical pools.
         let (_temp_dirs, store, other) = crate::services::rebalance::test_two_pool_stores(None).await;
-        assert!(Arc::ptr_eq(&store.ctx, &other.ctx));
-        assert!(!Arc::ptr_eq(&store.pools[0], &other.pools[0]));
+        assert!(Arc::ptr_eq(&store.ctx, &other.ctx) && !Arc::ptr_eq(&store.pools[0], &other.pools[0]));
         let object = "placement/reload-alias";
         let generation = other.ctx.topology_generation();
-        let set_idx = other.pools[0].get_disks_by_key(object).set_index;
-        let set_id = pool_space_set_id(&other.pools[0], set_idx).expect("set id");
-        assert_eq!(pool_space_set_id(&store.pools[0], set_idx), Some(set_id));
+        other.ctx.pool_space_cache.set_clock_for_test(std::time::Instant::now());
+        let id = set_id(&other, 0, object);
+        assert_eq!(set_id(&store, 0, object), id);
 
         assert!(other.get_available_pool_idx("bucket", object, 4).await.is_some());
-        assert!(
-            other
-                .ctx
-                .pool_space_cache
-                .get_with_ttl(generation, set_id, NO_EXPIRY)
-                .is_some()
-        );
-
+        assert!(other.ctx.pool_space_cache.get_with_ttl(generation, id, NO_EXPIRY).is_some());
         store.forget_pool_space_after_write_error(0, object, &Error::StorageFull);
+        assert!(other.get_available_pool_idx("bucket", object, 4).await.is_some());
         assert!(
-            other
-                .ctx
-                .pool_space_cache
-                .get_with_ttl(generation, set_id, NO_EXPIRY)
-                .is_none(),
-            "a failure seen by one store must drop the other store's reading of the same set"
+            other.ctx.pool_space_cache.get_with_ttl(generation, id, NO_EXPIRY).is_none(),
+            "a failure seen by one store must drop and hold off the other store's reading of the same set"
         );
-        assert_eq!(other.get_available_pool_idx("bucket", object, 4).await, Some(1));
     }
 }

@@ -8705,7 +8705,7 @@ async fn completion_replay_requires_write_quorum_after_uncertain_publication() {
     for (disk_count, parity) in [(4, 2), (16, 4)] {
         let (_dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity(disk_count, 0, parity).await;
         let bucket = "multipart-uncertain-replay";
-        let object = "object";
+        let object = "multipart-uncertain-replay-object";
         make_bucket_on_all(&disks, bucket).await;
         let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[], &ObjectOptions::default()).await;
         let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload);
@@ -8875,7 +8875,7 @@ async fn complete_multipart_keeps_part_meta_when_commit_fails_for_retry() {
 
     let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-commit-retry-bucket";
-    let object = "object";
+    let object = "multipart-commit-retry-object";
     for disk in &disk_stores {
         disk.make_volume(bucket).await.expect("bucket volume should be created");
     }

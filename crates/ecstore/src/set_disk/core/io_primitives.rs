@@ -9016,10 +9016,10 @@ pub(in crate::set_disk) mod cleanup_fault_injection {
 /// Test-only rename fault-injection seam for the set-disk rename fan-out.
 ///
 /// This entire module is `#[cfg(test)]`, so it never compiles into production.
-/// The registry is keyed by object name because the disk mutations happen in
-/// spawned fan-out tasks. Each test uses a unique object, and its guard removes
-/// only its own registration, so tests running in parallel do not disturb
-/// each other's faults.
+/// The registry is keyed by object name, not bucket, because the disk
+/// mutations happen in spawned fan-out tasks. A guard removes only its own
+/// registration, so tests running in parallel with different object names do
+/// not disturb each other's faults. Tests that share an object name can.
 #[cfg(test)]
 pub(crate) mod rename_fault_injection {
     use super::DiskError;
