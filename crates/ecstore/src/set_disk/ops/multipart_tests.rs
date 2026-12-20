@@ -3742,6 +3742,83 @@ async fn list_parts_allows_empty_upload_under_tolerated_node_loss_issue_10678() 
     assert!(matches!(sub16_err, StorageError::InsufficientReadQuorum(..)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn list_parts_rejects_prepared_part_txn_directories_under_offline_disk_issue_10678() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-txn-dir-slash-10678";
+    make_bucket_on_all(&disks, bucket).await;
+
+    let upload = set
+        .new_multipart_upload(bucket, "txn-probe", &ObjectOptions::default())
+        .await
+        .expect("create 0-part multipart upload");
+    let (fi, _) = set
+        .check_upload_id_exists(bucket, "txn-probe", &upload.upload_id, false)
+        .await
+        .expect("read upload metadata");
+    let upload_path = SetDisks::get_upload_id_dir(bucket, "txn-probe", &upload.upload_id);
+    let data_dir = fi.data_dir.expect("upload data directory").to_string();
+    let disk0_part_dir = dirs[0]
+        .path()
+        .join(RUSTFS_META_MULTIPART_BUCKET)
+        .join(&upload_path)
+        .join(&data_dir);
+    tokio::fs::create_dir_all(&disk0_part_dir)
+        .await
+        .expect("create data_dir on disk 0");
+
+    // LocalDisk::list_dir appends a trailing '/' to directory names. When disk 0 holds any
+    // prepared/staged transaction directory and disk 3 is offline (leaving only 2 confirmed-absent
+    // disks on 4-disk EC:2, read_quorum=2), ListParts cannot rule out a committed/completing part
+    // across disk 0 + offline disk 3 and must fail closed.
+    for txn_dir_name in [
+        ".part.1.rustfs-txn",
+        ".part-txn-00000000-0000-0000-0000-000000000001",
+        ".part-txn-settled-00000000-0000-0000-0000-000000000001",
+    ] {
+        let txn_dir = disk0_part_dir.join(txn_dir_name);
+        tokio::fs::create_dir(&txn_dir)
+            .await
+            .expect("create prepared transaction directory");
+
+        // Confirm LocalDisk::list_dir actually emits the trailing '/' entry shape.
+        let raw_entries = disks[0]
+            .list_dir("", RUSTFS_META_MULTIPART_BUCKET, &format!("{upload_path}/{data_dir}"), -1)
+            .await
+            .expect("list data_dir via LocalDisk");
+        assert_eq!(raw_entries, vec![format!("{txn_dir_name}/")]);
+
+        {
+            let mut live = set.disks.write().await;
+            live[3] = None;
+        }
+        let degraded_err = set
+            .list_object_parts(bucket, "txn-probe", &upload.upload_id, None, 100, &ObjectOptions::default())
+            .await
+            .expect_err("1 prepared txn dir + 1 offline disk on EC:2 must fail closed");
+        assert!(
+            matches!(degraded_err, StorageError::InsufficientReadQuorum(..)),
+            "unexpected error for {txn_dir_name}: {degraded_err:?}"
+        );
+
+        // When all 4 disks are online, 1 orphan staging directory with 0 committed shards still lists empty.
+        {
+            let mut live = set.disks.write().await;
+            live[3] = Some(disks[3].clone());
+        }
+        let healthy_listed = set
+            .list_object_parts(bucket, "txn-probe", &upload.upload_id, None, 100, &ObjectOptions::default())
+            .await
+            .expect("100% online cluster with 1 uncommitted txn dir and 0 committed shards lists empty");
+        assert!(healthy_listed.parts.is_empty());
+
+        tokio::fs::remove_dir(&txn_dir)
+            .await
+            .expect("remove prepared transaction directory");
+    }
+}
+
 #[test]
 fn strict_multipart_part_sizes_reject_incomplete_observations() {
     let pair = || vec!["part.1".to_string(), "part.1.meta".to_string()];

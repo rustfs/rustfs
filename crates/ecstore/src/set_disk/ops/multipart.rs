@@ -1637,9 +1637,12 @@ fn ensure_multipart_bucket_lifecycle_lock_held(bucket: &str, object: &str, opts:
 }
 
 fn has_part_directory_artifact(entries: &[String]) -> bool {
-    entries
-        .iter()
-        .any(|entry| entry.starts_with("part.") || (entry.starts_with(".part.") && entry.ends_with(".rustfs-txn")))
+    // `LocalDisk::list_dir` and `SimDisk::list_dir` append a trailing '/' to
+    // directory names (e.g. `.part.1.rustfs-txn/`, `.part-txn-<uuid>/`).
+    // Any non-empty entry inside `<upload_path>/<data_dir>/` indicates a
+    // committed, torn, or prepared part artifact and must not be counted as
+    // `confirmed_absent` while peer disks are unavailable.
+    entries.iter().any(|entry| !entry.trim_end_matches('/').is_empty())
 }
 
 fn empty_upload_fallback_possible(

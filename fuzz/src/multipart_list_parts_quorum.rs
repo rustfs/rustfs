@@ -14,7 +14,8 @@
 
 //! Differential quorum fuzzing for `ListParts` empty-upload absence detection (#10678).
 
-use rustfs_ecstore::api::disk::DiskError;
+use ecstore_disk::DiskError;
+use rustfs_ecstore::api::disk as ecstore_disk;
 use rustfs_ecstore::fuzz_exports::fuzz_evaluate_list_parts_quorum;
 
 const GEOMETRIES: &[(usize, usize)] = &[
@@ -40,7 +41,9 @@ pub fn fuzz_multipart_list_parts_quorum(input: &[u8]) {
     let mut torn_or_txn = 0usize;
 
     for slot in 0..total_disks {
-        let code = input.get(1 + slot).copied().unwrap_or(0) & 7;
+        let raw = input.get(1 + slot).copied().unwrap_or(0);
+        let code = raw & 7;
+        let variant = (raw >> 3) & 3;
         let outcome = match code {
             0 => {
                 confirmed_absent += 1;
@@ -56,7 +59,14 @@ pub fn fuzz_multipart_list_parts_quorum(input: &[u8]) {
             }
             3 => {
                 torn_or_txn += 1;
-                Ok(vec![".part.1.rustfs-txn".to_owned()])
+                let txn_entry = match variant {
+                    // LocalDisk::list_dir and SimDisk::list_dir emit trailing '/' on directories.
+                    0 => ".part.1.rustfs-txn/",
+                    1 => ".part.1.rustfs-txn",
+                    2 => ".part-txn-00000000-0000-0000-0000-000000000001/",
+                    _ => ".part-txn-settled-00000000-0000-0000-0000-000000000001/",
+                };
+                Ok(vec![txn_entry.to_owned()])
             }
             4 => {
                 torn_or_txn += 1;
@@ -113,6 +123,15 @@ pub fn fuzz_multipart_list_parts_quorum(input: &[u8]) {
                 "degraded empty ListParts requires quorum absence proof"
             );
         }
+    }
+    if complete_part1 < read_quorum
+        && (non_ignored > 0
+            || (unavailable > 0 && (confirmed_absent < read_quorum || (total_disks - confirmed_absent) >= read_quorum)))
+    {
+        assert!(
+            client_res.is_err(),
+            "ambiguous degraded/corrupt observation without quorum absence must fail closed (N={total_disks}, R={read_quorum}, absent={confirmed_absent}, txn={torn_or_txn}, offline={unavailable}, err={non_ignored}): {client_res:?}"
+        );
     }
 
     // Invariant 3: When a complete part reaches read_quorum and remaining errors are ignored,
