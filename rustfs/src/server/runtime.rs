@@ -182,6 +182,44 @@ mod tests {
             },
         );
     }
+
+    #[cfg(feature = "dial9")]
+    #[test]
+    fn dial9_records_serving_runtime_with_a_busy_io_limit() {
+        let output = tempfile::tempdir().expect("trace directory");
+        let (runtime, guard) = temp_env::with_vars(
+            [
+                (rustfs_config::ENV_RUNTIME_DIAL9_ENABLED, Some("true")),
+                (
+                    rustfs_config::ENV_RUNTIME_DIAL9_OUTPUT_DIR,
+                    Some(output.path().to_str().expect("UTF-8 path")),
+                ),
+                (rustfs_config::ENV_RUNTIME_DIAL9_FILE_PREFIX, Some("busy-io")),
+                (rustfs_config::ENV_WORKER_THREADS, Some("2")),
+                (rustfs_config::ENV_MAX_IO_EVENTS_PER_TICK, Some("32")),
+                (rustfs_config::ENV_MAX_IO_EVENTS_PER_BUSY_TICK, Some("8")),
+            ],
+            || build_tokio_runtime().expect("build serving runtime"),
+        );
+        let guard = guard.expect("telemetry must not silently fall back to an untraced runtime");
+        assert!(guard.is_active());
+        runtime.block_on(async {
+            for _ in 0..64 {
+                tokio::spawn(tokio::task::yield_now()).await.expect("traced task");
+            }
+        });
+        drop(guard);
+        drop(runtime);
+
+        // Match the smoke example's minimum so a header-only trace cannot pass.
+        let bytes = output
+            .path()
+            .join("busy-io/trace.0.bin")
+            .metadata()
+            .expect("sealed trace segment")
+            .len();
+        assert!(bytes >= 2048, "expected recorded events, got {bytes} trace bytes");
+    }
 }
 
 fn default_thread_counts(cores: usize) -> (usize, usize) {
