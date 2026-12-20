@@ -157,11 +157,13 @@ Behavior that is close to MinIO but not byte-for-byte identical. Changing either
 
 MinIO decommission documentation states that empty delete markers (delete markers with no successor object versions) are not transitioned to another pool. RustFS follows that behavior for decommission when the bucket has no replication configuration: a lone remaining delete marker is cleanup-only metadata and is skipped. When replication is configured, RustFS keeps the delete marker eligible for movement so delete-marker replication and purge state are not lost.
 
-Rebalance uses the same predicate as decommission (`should_skip_decommission_delete_marker` in `crates/ecstore/src/core/pools.rs`, `should_skip_rebalance_delete_marker` in `crates/ecstore/src/services/rebalance/worker.rs`), even though MinIO's public documentation calls out the decommission case more explicitly than the rebalance case.
+Rebalance normally skips a lone marker in an unreplicated bucket too. An exception applies when lifecycle selects a marker for expiry during rebalance. RustFS moves that marker to the target even if it is the only version on the source. Dropping it during cleanup could expose an older version on another pool. This includes markers selected by `ExpiredObjectDeleteMarker` or `DelMarkerExpiration`, and null-version markers in suspended buckets or suspended prefixes.
 
 ### Lifecycle-Expired Versions During Cleanup
 
-MinIO decommission ignores versions already expired by lifecycle rules. RustFS applies the same rule to decommission and rebalance: a source entry is cleanup-complete when moved versions plus safely expired versions equal the total version count (`should_cleanup_decommission_source_entry` in `crates/ecstore/src/core/pools.rs`, `should_cleanup_rebalance_source_entry` in `crates/ecstore/src/services/rebalance/worker.rs`). Versions retained by object lock or pending replication are not counted as safely expired by the callers, so an entry with such versions is retained. Both predicates accept an entry whose versions are all lifecycle-expired (`test_should_cleanup_decommission_source_entry_accepts_versions_only_safely_expired_by_lifecycle`, `test_should_cleanup_rebalance_source_entry_accepts_versions_only_expired_by_lifecycle`).
+Decommission can count safely expired versions toward source cleanup. Rebalance defers `DeleteVersionAction`, `DeleteAllVersionsAction` and `DelMarkerDeleteAllVersionsAction` to lifecycle on the target. This applies to both single-node and distributed deployments. Scheduling a deletion does not establish that the source version is gone. The deferred version must pass the usual migration and source cleanup checks. Restore expiry follows its existing path.
+
+**Operator impact.** Allow space and bandwidth for versions that are already due for expiry. They may remain on the target until lifecycle reevaluates the rules, retention and replication state. No lifecycle configuration change is required. Rebalance completion does not certify that lifecycle cleanup has finished.
 
 ## Tier Free Versions During Decommission
 
