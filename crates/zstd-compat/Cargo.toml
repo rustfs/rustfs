@@ -39,7 +39,7 @@ arrow-array = "59.3.3"
 arrow-ipc = { version = "59.3.3", features = ["zstd"] }
 arrow-schema = "59.3.3"
 parquet = { version = "59.3.3", default-features = false, features = ["arrow", "zstd"] }
-kafka-protocol = { version = "0.18.0", default-features = false, features = ["zstd"] }
+kafka-protocol = { version = "0.19.0", default-features = false, features = ["zstd"] }
 bytes.workspace = true
 
 [lints]

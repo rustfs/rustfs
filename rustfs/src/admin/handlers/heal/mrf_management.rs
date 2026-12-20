@@ -87,15 +87,15 @@ impl Route {
                 if target.local {
                     return Ok(Some(mrf::execute(operation.clone()).await));
                 }
-                let notification = self.context.notification_system().handle().ok_or(())?;
-                let client = notification.peer_client_for_grid_host(&target.host).ok_or(())?;
-                let command = serde_json::to_vec(&operation).map_err(|_| ())?;
+                let notification = self.context.notification_system().handle().ok_or("unavailable")?;
+                let client = notification.peer_client_for_grid_host(&target.host).ok_or("unavailable")?;
+                let command = serde_json::to_vec(&operation).map_err(|_| "unavailable")?;
                 let bytes = client
-                    .mrf_lifecycle(self.fingerprint.clone(), target.id.clone(), command, budget)
+                    .mrf_lifecycle(operation.protocol_version(), self.fingerprint.clone(), target.id.clone(), command, budget)
                     .await
-                    .map_err(|_| ())?;
+                    .map_err(|_| "unavailable")?;
                 bytes
-                    .map(|bytes| serde_json::from_slice::<MrfReply>(&bytes).map_err(|_| ()))
+                    .map(|bytes| serde_json::from_slice::<MrfReply>(&bytes).map_err(|_| "invalid_peer_response"))
                     .transpose()
             })
             .await;
@@ -103,7 +103,7 @@ impl Route {
                 Ok(Ok(Some(reply))) if !valid_reply(&operation, &reply) => ("invalid_peer_response", None),
                 Ok(Ok(Some(reply))) => (if reply.is_success() { "ok" } else { "error" }, Some(reply)),
                 Ok(Ok(None)) => ("unsupported", None),
-                Ok(Err(())) => ("unavailable", None),
+                Ok(Err(state)) => (state, None),
                 Err(_) => ("timed_out", None),
             };
             NodeObservation {
@@ -264,6 +264,7 @@ fn summary_continuation(route: &Route, index: usize, nodes: &mut Vec<NodeObserva
 enum CursorKind {
     Summary,
     Responsibilities,
+    Active,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -287,13 +288,16 @@ fn parse_query(uri: &Uri, route: &Route, kind: CursorKind) -> S3Result<(usize, O
     let mut cursor = None;
     let (mut limit, maximum) = match kind {
         CursorKind::Summary => (SUMMARY_NODE_BUDGET, SUMMARY_NODE_BUDGET),
-        CursorKind::Responsibilities => (MRF_RESPONSIBILITY_LIST_DEFAULT_LIMIT, MRF_RESPONSIBILITY_LIST_MAX_LIMIT),
+        CursorKind::Responsibilities | CursorKind::Active => {
+            (MRF_RESPONSIBILITY_LIST_DEFAULT_LIMIT, MRF_RESPONSIBILITY_LIST_MAX_LIMIT)
+        }
     };
     for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
         if !seen.insert(key.to_string()) {
             return Err(invalid_cursor());
         }
         match key.as_ref() {
+            "view" if kind == CursorKind::Active && value == "active" => {}
             "limit" => {
                 limit = value.parse().map_err(|_| invalid_cursor())?;
                 if !(1..=maximum).contains(&limit) {
@@ -349,11 +353,14 @@ fn invalid_cursor() -> rustfs_s3_types::S3Error {
     admin_error(S3ErrorCode::InvalidArgument, "invalid MRF page or topology changed; restart observation")
 }
 
-fn reject_query(uri: &Uri) -> S3Result<()> {
-    if uri.query().is_some_and(|query| !query.is_empty()) {
-        return Err(invalid_cursor());
+fn list_kind(uri: &Uri) -> CursorKind {
+    if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .any(|(key, value)| key == "view" && value == "active")
+    {
+        CursorKind::Active
+    } else {
+        CursorKind::Responsibilities
     }
-    Ok(())
 }
 
 struct ListHandler;
@@ -363,7 +370,8 @@ impl Operation for ListHandler {
         validate_heal_admin_request(&req).await?;
         let started = mrf::now_ms();
         let route = Route::prepare(&req)?;
-        let (mut index, mut after, limit) = parse_query(req.uri(), &route, CursorKind::Responsibilities)?;
+        let kind = list_kind(req.uri());
+        let (mut index, mut after, limit) = parse_query(req.uri(), &route, kind)?;
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
         let mut remaining = limit;
         let mut nodes = Vec::new();
@@ -372,13 +380,21 @@ impl Operation for ListHandler {
             && remaining > 0
             && tokio::time::Instant::now() < deadline
         {
+            let operation = if kind == CursorKind::Active {
+                MrfOperation::ListActive {
+                    cursor: after,
+                    limit: remaining,
+                }
+            } else {
+                MrfOperation::List {
+                    cursor: after,
+                    limit: remaining,
+                }
+            };
             let mut node = route
                 .observe(
                     &route.nodes[index],
-                    MrfOperation::List {
-                        cursor: after,
-                        limit: remaining,
-                    },
+                    operation,
                     deadline.saturating_duration_since(tokio::time::Instant::now()),
                 )
                 .await;
@@ -397,7 +413,7 @@ impl Operation for ListHandler {
             index += 1;
             after = None;
         }
-        let next_cursor = continuation(&route, index, after, CursorKind::Responsibilities)?;
+        let next_cursor = continuation(&route, index, after, kind)?;
         response(&route, started, nodes, next_cursor)
     }
 }
@@ -407,23 +423,70 @@ fn valid_reply(operation: &MrfOperation, reply: &MrfReply) -> bool {
         (_, MrfReply::Error { .. }) => true,
         (MrfOperation::Summary {}, MrfReply::Summary { summary }) => summary.contract_version == 1,
         (MrfOperation::List { cursor, limit }, MrfReply::List { snapshot, .. }) => valid_page(snapshot, *cursor, *limit),
+        (MrfOperation::ListActive { cursor, limit }, MrfReply::List { snapshot, .. }) => {
+            valid_page(snapshot, *cursor, *limit) && snapshot.responsibilities.iter().all(|row| row.status == "active")
+        }
         (MrfOperation::Get { id }, MrfReply::Get { observation }) => {
             observation.contract_version == 1
                 && observation
                     .responsibility
                     .as_ref()
                     .is_none_or(|row| row.responsibility_id == *id)
+                && observation
+                    .revision
+                    .as_ref()
+                    .is_none_or(|revision| observation.responsibility.is_some() && mrf::valid_revision(revision))
         }
-        (MrfOperation::Action { request, .. }, MrfReply::Action { action }) => {
-            let expected = match request.action {
-                mrf::MrfLegacyResponsibilityAction::Refresh => "refreshed",
-                mrf::MrfLegacyResponsibilityAction::Recheck => "active",
-                mrf::MrfLegacyResponsibilityAction::AcceptUnverifiedRisk => "operatorAcceptedUnverified",
-            };
+        (MrfOperation::Action { request, .. } | MrfOperation::GuardedAction { request, .. }, MrfReply::Action { action }) => {
             action.responsibility_id == request.responsibility_id
-                && action.state == expected
+                && action.state == request.action.acknowledged_state()
                 && !action.data_verified
                 && action.durable_responsibility_retained
+        }
+        (MrfOperation::Diagnostics { id }, MrfReply::Diagnostics { diagnostics }) => {
+            diagnostics.contract_version == 1
+                && diagnostics.responsibility_id == *id
+                && !diagnostics.process_epoch.is_nil()
+                && diagnostics.attempts.len() <= 64
+                && diagnostics.attempts.iter().all(|attempt| {
+                    let usable_task_id = attempt
+                        .task_id
+                        .as_ref()
+                        .is_some_and(|task| !task.is_empty() && task.len() <= 256);
+                    !attempt.source.is_empty()
+                        && attempt.source.len() <= 64
+                        && attempt
+                            .task_source
+                            .as_ref()
+                            .is_none_or(|source| !source.is_empty() && source.len() <= 64)
+                        && match attempt.admission.as_str() {
+                            "accepted" | "merged" => usable_task_id,
+                            "full" | "dropped" => attempt.task_id.is_none(),
+                            _ => false,
+                        }
+                })
+                && diagnostics.terminal.as_ref().is_none_or(|terminal| {
+                    matches!(terminal.state.as_str(), "repair_evidence" | "scope_retired" | "verified_absence")
+                })
+        }
+        (MrfOperation::Receipt { id, request_id }, MrfReply::Receipt { receipt }) => {
+            receipt.contract_version == 1
+                && receipt.responsibility_id == *id
+                && receipt.request_id == *request_id
+                && receipt.action.as_ref().is_none_or(|action| {
+                    action.responsibility_id == *id
+                        && matches!(action.state.as_str(), "refreshed" | "active" | "operatorAcceptedUnverified")
+                        && !action.data_verified
+                        && action.durable_responsibility_retained
+                })
+                && receipt
+                    .actor
+                    .as_ref()
+                    .is_none_or(|actor| !actor.trim().is_empty() && actor.len() <= 256)
+                && receipt.expected_revision.as_deref().is_none_or(mrf::valid_revision)
+                && receipt.request_digest.as_deref().is_none_or(mrf::valid_revision)
+                && (receipt.action.is_none()
+                    || receipt.actor.is_some() && receipt.expected_revision.is_some() && receipt.request_digest.is_some())
         }
         _ => false,
     }
@@ -448,19 +511,50 @@ fn valid_page(
 }
 
 struct GetHandler;
+
+fn detail_operation(uri: &Uri, id: Uuid) -> S3Result<MrfOperation> {
+    let mut view = None;
+    let mut request_id = None;
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "view" if view.is_none() => view = Some(value),
+            "request_id" if request_id.is_none() => {
+                request_id = Some(
+                    Uuid::parse_str(&value)
+                        .ok()
+                        .filter(|request_id| !request_id.is_nil())
+                        .ok_or_else(invalid_cursor)?,
+                );
+            }
+            _ => return Err(invalid_cursor()),
+        }
+    }
+    match (view.as_deref(), request_id) {
+        (None, None) => Ok(MrfOperation::Get { id }),
+        (Some("diagnostics"), None) => Ok(MrfOperation::Diagnostics { id }),
+        (Some("receipt"), Some(request_id)) => Ok(MrfOperation::Receipt { id, request_id }),
+        _ => Err(invalid_cursor()),
+    }
+}
+
+fn parse_id(params: &Params<'_, '_>, name: &str) -> S3Result<Uuid> {
+    params
+        .get(name)
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| admin_error(S3ErrorCode::InvalidArgument, "invalid MRF identifier"))
+}
+
 #[async_trait::async_trait]
 impl Operation for GetHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
-        reject_query(req.uri())?;
+        let id = parse_id(&params, "id")?;
+        let operation = detail_operation(req.uri(), id)?;
         let route = Route::prepare(&req)?;
         let target = route.target(params.get("node_id").unwrap_or_default())?;
-        let id: Uuid = params.get("id").unwrap_or_default().parse().map_err(|_| invalid_cursor())?;
-        if id.is_nil() {
-            return Err(invalid_cursor());
-        }
         let started = mrf::now_ms();
-        let node = route.observe(target, MrfOperation::Get { id }, QUERY_TIMEOUT).await;
+        let node = route.observe(target, operation, QUERY_TIMEOUT).await;
         response(&route, started, vec![node], None)
     }
 }
@@ -472,34 +566,65 @@ struct RoutedAction {
     request: MrfLegacyResponsibilityActionRequest,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RoutedGuardedAction {
+    node_id: String,
+    expected_revision: String,
+    request: MrfLegacyResponsibilityActionRequest,
+}
+
 struct ActionHandler;
+
+fn guarded_action_query(uri: &Uri) -> S3Result<bool> {
+    match uri.query().unwrap_or_default() {
+        "" => Ok(false),
+        "version=2" => Ok(true),
+        _ => Err(invalid_cursor()),
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for ActionHandler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let actor = authenticate_heal_admin_request(&req).await?;
-        reject_query(req.uri())?;
+        let guarded = guarded_action_query(req.uri())?;
         let route = Route::prepare(&req)?;
         let bytes = req
             .take_body()
             .store_all_limited(rustfs_protos::MRF_LIFECYCLE_MAX_COMMAND_BYTES)
             .await
             .map_err(|_| admin_error(S3ErrorCode::InvalidRequest, "MRF action body too large or unreadable"))?;
-        let action: RoutedAction =
-            serde_json::from_slice(&bytes).map_err(|_| admin_error(S3ErrorCode::InvalidRequest, "invalid MRF action"))?;
-        validate_mrf_legacy_responsibility_action(&action.request)
-            .map_err(|reason| admin_error(S3ErrorCode::InvalidRequest, reason))?;
-        let target = route.target(&action.node_id)?;
+        let invalid_body = |_| admin_error(S3ErrorCode::InvalidRequest, "invalid MRF action");
+        let invalid_action = |reason| admin_error(S3ErrorCode::InvalidRequest, reason);
+        let (node_id, operation) = match guarded {
+            false => {
+                let action: RoutedAction = serde_json::from_slice(&bytes).map_err(invalid_body)?;
+                validate_mrf_legacy_responsibility_action(&action.request).map_err(invalid_action)?;
+                (
+                    action.node_id,
+                    MrfOperation::Action {
+                        actor,
+                        request: Box::new(action.request),
+                    },
+                )
+            }
+            true => {
+                let action: RoutedGuardedAction = serde_json::from_slice(&bytes).map_err(invalid_body)?;
+                mrf::validate_guarded_action(&action.request, &action.expected_revision).map_err(invalid_action)?;
+                (
+                    action.node_id,
+                    MrfOperation::GuardedAction {
+                        actor,
+                        expected_revision: action.expected_revision,
+                        request: Box::new(action.request),
+                    },
+                )
+            }
+        };
+        let target = route.target(&node_id)?;
         let started = mrf::now_ms();
-        let node = route
-            .observe(
-                target,
-                MrfOperation::Action {
-                    actor,
-                    request: Box::new(action.request),
-                },
-                Duration::from_secs(30),
-            )
-            .await;
+        let node = route.observe(target, operation, Duration::from_secs(30)).await;
         response(&route, started, vec![node], None)
     }
 }
@@ -731,6 +856,13 @@ mod tests {
             let uri: Uri = format!("{ROOT}/responsibilities?cursor={cursor}&limit=1").parse().unwrap();
             assert_eq!(parse_query(&uri, &route, CursorKind::Responsibilities).unwrap(), (32, after, 1));
             assert!(parse_query(&uri, &route, CursorKind::Summary).is_err());
+            assert!(parse_query(&uri, &route, CursorKind::Active).is_err());
+            let cursor = continuation(&route, 32, after, CursorKind::Active).unwrap().unwrap();
+            let uri: Uri = format!("{ROOT}/responsibilities?view=active&cursor={cursor}&limit=1")
+                .parse()
+                .unwrap();
+            assert_eq!(parse_query(&uri, &route, CursorKind::Active).unwrap(), (32, after, 1));
+            assert!(parse_query(&uri, &route, CursorKind::Responsibilities).is_err());
             let cursor = continuation(&route, 32, after, CursorKind::Summary).unwrap().unwrap();
             let uri: Uri = format!("{ROOT}?cursor={cursor}").parse().unwrap();
             assert!(parse_query(&uri, &route, CursorKind::Summary).is_err());
@@ -769,6 +901,7 @@ mod tests {
                         contract_version: 1,
                         observed_at_ms: 1,
                         responsibility: Some(responsibility(1)),
+                        revision: None,
                     }),
                 },
             ),
@@ -823,6 +956,7 @@ mod tests {
                     contract_version: version,
                     observed_at_ms: 1,
                     responsibility: row,
+                    revision: None,
                 }),
             };
             assert!(!valid_reply(&operation, &reply));
@@ -832,6 +966,7 @@ mod tests {
                 contract_version: 1,
                 observed_at_ms: 1,
                 responsibility: None,
+                revision: None,
             }),
         };
         assert!(valid_reply(&operation, &absent));
@@ -947,21 +1082,147 @@ mod tests {
         }
     }
 
+    #[test]
+    fn active_page_rejects_parked_rows() {
+        let mut snapshot = page(&[1]);
+        let operation = MrfOperation::ListActive { cursor: None, limit: 1 };
+        assert!(!valid_reply(
+            &operation,
+            &MrfReply::List {
+                snapshot: snapshot.clone(),
+                observed_at_ms: 1,
+            },
+        ));
+        snapshot.responsibilities[0].status = "active".into();
+        assert!(valid_reply(
+            &operation,
+            &MrfReply::List {
+                snapshot,
+                observed_at_ms: 1,
+            },
+        ));
+    }
+
+    #[test]
+    fn diagnostics_proves_target_and_task_admission_but_may_have_no_terminal_evidence() {
+        let id = Uuid::from_u128(1);
+        let operation = MrfOperation::Diagnostics { id };
+        let reply = json!({
+            "result": "diagnostics",
+            "diagnostics": {
+                "contractVersion": 1,
+                "observedAtMs": 1,
+                "processEpoch": Uuid::from_u128(2),
+                "responsibilityId": id,
+                "attempts": [
+                    { "taskId": "canonical-task", "source": "mrf", "taskSource": "scanner",
+                      "admission": "merged", "observedAtMs": 1 },
+                    { "taskId": null, "source": "mrf", "admission": "full", "observedAtMs": 1 }
+                ],
+                "terminal": null
+            }
+        });
+        for (pointer, wrong_value) in [
+            ("/diagnostics/responsibilityId", json!(Uuid::from_u128(3))),
+            ("/diagnostics/processEpoch", json!(Uuid::nil())),
+            ("/diagnostics/attempts/0/taskId", json!(null)),
+            ("/diagnostics/attempts/1/taskId", json!("never-admitted")),
+        ] {
+            let mut invalid = reply.clone();
+            *invalid.pointer_mut(pointer).expect("test reply field") = wrong_value;
+            assert!(!valid_reply(&operation, &serde_json::from_value(invalid).unwrap()));
+        }
+        assert!(valid_reply(&operation, &serde_json::from_value(reply).unwrap()));
+    }
+
+    #[test]
+    fn disposition_receipt_is_bound_to_both_ids_and_never_certifies_data() {
+        let id = Uuid::from_u128(1);
+        let request_id = Uuid::from_u128(2);
+        let operation = MrfOperation::Receipt { id, request_id };
+        let reply = json!({
+            "result": "receipt",
+            "receipt": {
+                "contractVersion": 1,
+                "responsibilityId": id,
+                "requestId": request_id,
+                "actor": "storage-operator",
+                "expectedRevision": "a".repeat(64),
+                "requestDigest": "b".repeat(64),
+                "action": action_result("refreshed")
+            }
+        });
+        for (pointer, wrong_value) in [
+            ("/receipt/requestId", json!(Uuid::from_u128(3))),
+            ("/receipt/action/responsibilityId", json!(Uuid::from_u128(4))),
+            ("/receipt/action/dataVerified", json!(true)),
+            ("/receipt/expectedRevision", json!("invalid")),
+            ("/receipt/requestDigest", json!(null)),
+        ] {
+            let mut invalid = reply.clone();
+            *invalid.pointer_mut(pointer).expect("test reply field") = wrong_value;
+            assert!(!valid_reply(&operation, &serde_json::from_value(invalid).unwrap()));
+        }
+        assert!(valid_reply(&operation, &serde_json::from_value(reply).unwrap()));
+        let absent = json!({
+            "result": "receipt",
+            "receipt": { "contractVersion": 1, "responsibilityId": id, "requestId": request_id, "action": null }
+        });
+        assert!(valid_reply(&operation, &serde_json::from_value(absent).unwrap()));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn new_routed_action_rejects_unknown_fields(
+            suffix in "[a-zA-Z0-9_]{1,24}",
+            nested in proptest::bool::ANY,
+        ) {
+            let mut body = json!({
+                "nodeId": "a".repeat(64),
+                "expectedRevision": "b".repeat(64),
+                "request": {
+                    "action": "refresh",
+                    "responsibilityId": Uuid::from_u128(1),
+                    "requestId": Uuid::from_u128(2),
+                },
+            });
+            let field = format!("__unknown_{suffix}");
+            if nested {
+                body["request"][&field] = json!(true);
+            } else {
+                body[&field] = json!(true);
+            }
+            proptest::prop_assert!(serde_json::from_value::<RoutedGuardedAction>(body).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn cluster_management_routes_require_handler_authentication() {
         let mut router = S3Router::new(false);
         register(&mut router).expect("register MRF cluster routes");
         assert_eq!(router.registered_routes().len(), 4);
         for prefix in ["/rustfs/admin", "/minio/admin"] {
-            let handlers: [(Method, &str, &dyn Operation); 4] = [
+            let handlers: [(Method, &str, &dyn Operation); 8] = [
                 (Method::GET, "", &SummaryHandler),
                 (Method::GET, "/responsibilities", &ListHandler),
+                (Method::GET, "/responsibilities?view=active", &ListHandler),
                 (Method::GET, "/responsibilities/node/00000000-0000-4000-8000-000000000001", &GetHandler),
+                (
+                    Method::GET,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=diagnostics",
+                    &GetHandler,
+                ),
+                (
+                    Method::GET,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=receipt&request_id=00000000-0000-4000-8000-000000000002",
+                    &GetHandler,
+                ),
                 (Method::POST, "/responsibilities/actions", &ActionHandler),
+                (Method::POST, "/responsibilities/actions?version=2", &ActionHandler),
             ];
             for (method, suffix, handler) in handlers {
                 let path = format!("{prefix}{ROOT}{suffix}");
-                assert!(router.contains_compatible_route(method.clone(), &path));
+                assert!(router.contains_compatible_route(method.clone(), path.split('?').next().unwrap()));
                 let req = TestRequest::new(method, path).build();
                 let error = handler
                     .call(req, Params::new())
@@ -1011,11 +1272,23 @@ mod tests {
             }));
             publish_test_app_context(context);
 
-            let handlers: [(Method, &str, &dyn Operation); 4] = [
+            let handlers: [(Method, &str, &dyn Operation); 8] = [
                 (Method::GET, "", &SummaryHandler),
                 (Method::GET, "/responsibilities", &ListHandler),
+                (Method::GET, "/responsibilities?view=active", &ListHandler),
                 (Method::GET, "/responsibilities/node/00000000-0000-4000-8000-000000000001", &GetHandler),
+                (
+                    Method::GET,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=diagnostics",
+                    &GetHandler,
+                ),
+                (
+                    Method::GET,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=receipt&request_id=00000000-0000-4000-8000-000000000002",
+                    &GetHandler,
+                ),
                 (Method::POST, "/responsibilities/actions", &ActionHandler),
+                (Method::POST, "/responsibilities/actions?version=2", &ActionHandler),
             ];
             for (method, suffix, handler) in handlers {
                 let req = TestRequest::new(method, format!("{ADMIN_PREFIX}{ROOT}{suffix}"))
@@ -1041,9 +1314,41 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_views_require_an_unambiguous_selection() {
+        let id = Uuid::from_u128(1);
+        let receipt = Uuid::from_u128(2);
+        let select = |query: &str| detail_operation(&format!("/responsibility{query}").parse().unwrap(), id);
+        assert!(matches!(select("").unwrap(), MrfOperation::Get { id: found } if found == id));
+        assert!(matches!(select("?view=diagnostics").unwrap(), MrfOperation::Diagnostics { id: found } if found == id));
+        assert!(matches!(
+            select(&format!("?request_id={receipt}&view=receipt")).unwrap(),
+            MrfOperation::Receipt { id: found, request_id } if found == id && request_id == receipt
+        ));
+        for query in [
+            "?view=receipt",
+            "?view=diagnostics&view=receipt",
+            "?view=diagnostics&request_id=invalid",
+            "?view=other",
+        ] {
+            assert!(select(query).is_err(), "{query}");
+        }
+        assert!(!guarded_action_query(&"/actions".parse().unwrap()).unwrap());
+        assert!(guarded_action_query(&"/actions?version=2".parse().unwrap()).unwrap());
+        assert!(guarded_action_query(&"/actions?version=2&version=1".parse().unwrap()).is_err());
+    }
+
+    #[test]
     fn forwarded_actor_cannot_be_supplied_by_admin_client() {
         let body = r#"{"nodeId":"node","actor":"root","request":{"action":"refresh","responsibilityId":"00000000-0000-4000-8000-000000000001"}}"#;
         assert!(serde_json::from_str::<RoutedAction>(body).is_err());
+        let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+        body["expectedRevision"] = json!("a".repeat(64));
+        body["request"]["requestId"] = json!(Uuid::from_u128(2));
+        assert!(serde_json::from_value::<RoutedGuardedAction>(body.clone()).is_err());
+        body.as_object_mut().unwrap().remove("actor");
+        let action = serde_json::from_value::<RoutedGuardedAction>(body.clone()).unwrap();
+        assert!(mrf::validate_guarded_action(&action.request, &action.expected_revision).is_ok());
+        assert!(serde_json::from_value::<RoutedAction>(body).is_err(), "old action rejects new envelope");
     }
 
     #[test]

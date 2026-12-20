@@ -311,9 +311,9 @@ maintenance_record! { VectorMaintenanceExecutionIdentityV1 {
 } }
 
 maintenance_record! { VectorMaintenancePolicyV1 {
-    lease_timeout_seconds: u64,
+    lease_timeout_seconds: u64 => lease_timeout_seconds,
     heartbeat_interval_seconds: u64 => heartbeat_interval_seconds,
-    max_attempts: u16,
+    max_attempts: u16 => max_attempts,
     retry_initial_backoff_seconds: u64,
     retry_max_backoff_seconds: u64,
 } }
@@ -329,7 +329,7 @@ maintenance_record! { VectorMaintenanceHeadV1 {
 
 maintenance_record! { VectorMaintenanceBindingV1 {
     version: u16,
-    retirement_count: u32,
+    retirement_count: u32 => retirement_count,
     retirement_tip: Option<CatalogMetadataRefRecordV1> => retirement_tip,
 } }
 
@@ -377,6 +377,16 @@ impl VectorMaintenanceKind {
             _ => &[],
         }
     }
+
+    /// Whether this task is periodic performance optimization rather than required cleanup/recovery.
+    pub const fn is_performance_optimization(self) -> bool {
+        matches!(self, Self::AnnBuild | Self::Compaction)
+    }
+
+    /// Whether this task is necessary maintenance that must execute even when optimization is disabled.
+    pub const fn is_necessary_maintenance(self) -> bool {
+        !self.is_performance_optimization()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,7 +406,6 @@ pub enum VectorMaintenanceJobState {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum VectorMaintenanceOrigin {
     MetadataUpdate,
-    MetadataRetry(Uuid),
     Periodic,
     Recovery,
 }
@@ -444,6 +453,7 @@ maintenance_record! { VectorMaintenanceJobV1 {
     initiator_ref: Option<String> => initiator_ref,
     policy: VectorMaintenancePolicyV1 => policy,
     attempt: u16 => attempt,
+    text_retry_generation: u64,
     lease: Option<VectorMaintenanceLeaseV1> => lease,
     created_at: String,
     updated_at: String,
@@ -495,6 +505,7 @@ maintenance_record! { VectorMaintenanceResultV1 {
     job_id: Uuid,
     recorded_by_job_id: Uuid,
     attempt: u16,
+    text_retry_generation: u64,
     resource: VectorMaintenanceResourceV1,
     finished_at: String,
     effect: VectorMaintenanceResultEffect,
@@ -541,6 +552,7 @@ maintenance_record! { VectorRetirementEvidenceV1 {
     resource: VectorMaintenanceResourceV1,
     base_head: VectorMaintenanceHeadV1,
     delete_intent_ref: Option<CatalogMetadataRefRecordV1>,
+    pages: Vec<CatalogMetadataRefRecordV1>,
     history_refs: Vec<CatalogMetadataRefRecordV1> => history_refs,
     protected_refs: Vec<CatalogMetadataRefRecordV1>,
     unresolved_refs: Vec<CatalogMetadataRefRecordV1> => unresolved_refs,
@@ -984,8 +996,7 @@ impl VectorMaintenanceSemanticSpec {
         use VectorMaintenanceSourceKind as S;
         let valid = match self.kind {
             K::TextBuild => {
-                (self.origin == VectorMaintenanceOrigin::MetadataUpdate
-                    || matches!(self.origin, VectorMaintenanceOrigin::MetadataRetry(id) if !id.is_nil()))
+                self.origin == VectorMaintenanceOrigin::MetadataUpdate
                     && head.is_some_and(|h| matches!(h.entry_version, 3 | 4) && h.state == TableCatalogEntryState::Active)
                     && source.is_none()
                     && self.input.plan_ref.is_none()
@@ -1030,12 +1041,25 @@ pub fn vector_maintenance_job_ids(spec: &VectorMaintenanceSemanticSpec) -> Table
     ))
 }
 pub fn vector_maintenance_stage_commit_id(job_id: Uuid, attempt: u16, stage: &str) -> TableCatalogStoreResult<CatalogCommitId> {
+    stage_commit_id_for_generation(job_id, attempt, stage, 0)
+}
+fn stage_commit_id_for_generation(
+    job_id: Uuid,
+    attempt: u16,
+    stage: &str,
+    generation: u64,
+) -> TableCatalogStoreResult<CatalogCommitId> {
     nonnil(job_id)?;
+    ensure(generation == 0 || stage == "text-build", "unexpected text retry generation")?;
     ensure(
         (1..=10).contains(&attempt) && matches!(stage, "text-build" | "ann-build" | "reserve-fragments" | "rewrite"),
         "invalid maintenance stage identity",
     )?;
-    let bytes = maintenance_canonical_bytes(&serde_json::json!({"job_id":job_id,"attempt":attempt,"stage":stage}))?;
+    let mut identity = serde_json::json!({"job_id":job_id,"attempt":attempt,"stage":stage});
+    if stage == "text-build" {
+        identity["text_retry_generation"] = generation.into();
+    }
+    let bytes = maintenance_canonical_bytes(&identity)?;
     CatalogCommitId::try_new(maintenance_uuid("rustfs-vector-maintenance-stage-v1", &bytes).to_string())
 }
 impl VectorMaintenanceJobSpec {
@@ -1061,6 +1085,32 @@ impl VectorMaintenanceJobSpec {
     }
 }
 impl VectorMaintenanceJobV1 {
+    /// Returns the commit identity of this execution, including the text retry generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unclaimed job or a stage outside the job's execution plan.
+    pub fn stage_commit_id(&self, stage: &str) -> TableCatalogStoreResult<CatalogCommitId> {
+        ensure(self.kind.engine_stages().contains(&stage), "stage does not belong to maintenance job")?;
+        stage_commit_id_for_generation(self.job_id, self.attempt, stage, self.text_retry_generation)
+    }
+
+    pub(crate) fn text_retry_at(&self) -> TableCatalogStoreResult<OffsetDateTime> {
+        let exponent = self
+            .text_retry_generation
+            .saturating_mul(u64::from(self.policy.max_attempts))
+            .saturating_add(u64::from(self.attempt.saturating_sub(1)));
+        let delay = self
+            .policy
+            .retry_initial_backoff_seconds
+            .saturating_mul(1_u64 << exponent.min(63))
+            .min(self.policy.retry_max_backoff_seconds);
+        let seconds = i64::try_from(delay).map_err(|_| invalid("invalid text retry delay"))?;
+        vector_maintenance_timestamp(&self.updated_at)?
+            .checked_add(Duration::seconds(seconds))
+            .ok_or_else(|| invalid("invalid text retry deadline"))
+    }
+
     pub fn semantic_spec(&self) -> VectorMaintenanceSemanticSpec {
         VectorMaintenanceSemanticSpec {
             resource: self.resource.clone(),
@@ -1114,9 +1164,11 @@ impl VectorMaintenanceRecord for VectorMaintenanceJobV1 {
             created <= updated && self.attempt <= self.policy.max_attempts,
             "invalid maintenance job time or attempt",
         )?;
-        if let Some(value) = &self.next_retry_at {
-            vector_maintenance_timestamp(value)?;
-        }
+        ensure(
+            self.text_retry_generation == 0 || (self.kind == VectorMaintenanceKind::TextBuild && self.attempt > 0),
+            "unexpected text retry generation",
+        )?;
+        let due = self.next_retry_at.as_deref().map(vector_maintenance_timestamp).transpose()?;
         if let Some(value) = &self.finished_at {
             ensure(vector_maintenance_timestamp(value)? >= created, "invalid maintenance finish time")?;
         }
@@ -1159,7 +1211,10 @@ impl VectorMaintenanceRecord for VectorMaintenanceJobV1 {
                     && self.attempt < self.policy.max_attempts
             }
             S::RecoveryRequired => {
-                self.failure.is_some() && self.next_retry_at.is_none() && self.finished_at.is_none() && self.result_ref.is_none()
+                let expected = (self.kind == VectorMaintenanceKind::TextBuild)
+                    .then(|| self.text_retry_at())
+                    .transpose()?;
+                self.failure.is_some() && due == expected && self.finished_at.is_none() && self.result_ref.is_none()
             }
             S::ManualReview | S::Failed => {
                 self.failure.is_some() && self.next_retry_at.is_none() && self.finished_at.is_some() && self.result_ref.is_none()
@@ -1231,7 +1286,9 @@ impl VectorMaintenanceRecord for VectorMaintenanceResultV1 {
         for stage in &self.stages {
             stage.validate()?;
             ensure(
-                stage.commit_id == vector_maintenance_stage_commit_id(self.job_id, self.attempt, &stage.stage)?.as_str()
+                stage.commit_id
+                    == stage_commit_id_for_generation(self.job_id, self.attempt, &stage.stage, self.text_retry_generation)?
+                        .as_str()
                     && stage.outcome != VectorMaintenanceStageOutcome::Unknown,
                 "maintenance result has unknown or unrelated stage",
             )?;
@@ -1357,6 +1414,26 @@ fn targets(resource: &VectorMaintenanceResourceV1, values: &[VectorRetirementTar
 }
 impl VectorMaintenanceRecord for VectorRetirementEvidenceV1 {
     fn validate(&self) -> TableCatalogStoreResult<()> {
+        Self::validate_reference_counts(self.history_refs.len(), self.protected_refs.len(), self.unresolved_refs.len())?;
+        ensure(self.pages.len() <= VECTOR_RETIREMENT_MAX_REFERENCES, "too many retirement evidence pages")?;
+        ensure(
+            self.pages.is_empty() || self.reference_count() == 0,
+            "mixed inline and paged retirement evidence",
+        )?;
+        references(&self.pages)?;
+        self.validate_logical()
+    }
+}
+
+impl VectorRetirementEvidenceV1 {
+    pub(crate) fn reference_count(&self) -> usize {
+        self.history_refs
+            .len()
+            .saturating_add(self.protected_refs.len())
+            .saturating_add(self.unresolved_refs.len())
+    }
+
+    pub(crate) fn validate_logical(&self) -> TableCatalogStoreResult<()> {
         ensure(self.version == 1, "unsupported retirement evidence version")?;
         self.resource.validate()?;
         self.base_head.validate()?;
@@ -1367,7 +1444,6 @@ impl VectorMaintenanceRecord for VectorRetirementEvidenceV1 {
         if let Some(value) = &self.delete_intent_ref {
             reference(value)?;
         }
-        Self::validate_reference_counts(self.history_refs.len(), self.protected_refs.len(), self.unresolved_refs.len())?;
         for values in [&self.history_refs, &self.protected_refs, &self.unresolved_refs] {
             references(values)?;
         }
@@ -1386,6 +1462,12 @@ impl VectorMaintenanceRecord for VectorRetirementPlanV1 {
         ensure(self.version == 1, "unsupported retirement plan version")?;
         self.resource.validate()?;
         reference(&self.evidence_ref)?;
+        ensure(
+            self.evidence_ref
+                .object_key
+                .ends_with(&format!("/evidence/{}.json", self.evidence_ref.content_sha256)),
+            "retirement plan requires an evidence root",
+        )?;
         targets(&self.resource, &self.targets)
     }
 }
@@ -1774,12 +1856,13 @@ impl VectorRetirementEvidenceV1 {
             resource,
             base_head,
             delete_intent_ref,
+            pages: Vec::new(),
             history_refs,
             protected_refs,
             unresolved_refs,
             retention,
         };
-        value.validate()?;
+        value.validate_logical()?;
         Ok(value)
     }
 }

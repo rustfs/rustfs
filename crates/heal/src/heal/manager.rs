@@ -1934,6 +1934,18 @@ impl HealManager {
         self.replacement_recovery_blocks.snapshot()
     }
 
+    /// Authorize one full rescan of an exhausted replacement on the target node.
+    /// A successful durable update permits the next discovery pass to schedule
+    /// work. A repeat while the retry is pending returns `Ok(false)`, as does
+    /// an absent or ineligible generation. If interrupted, check status before retrying.
+    ///
+    /// # Errors
+    /// Returns an error if discovery, target ownership checks or persistence fail.
+    pub async fn retry_exhausted_replacement(&self, pool: usize, set: usize, generation: Uuid) -> Result<bool> {
+        let set_disk_id = super::utils::format_set_disk_id(pool, set);
+        ResumeManager::retry_exhausted_replacement(self.storage.as_ref(), &set_disk_id, &generation.to_string()).await
+    }
+
     /// Node-local diagnostic listing. A failed inventory is explicitly
     /// unknown; listing never repairs records or revalidates checkpoints.
     pub async fn local_recovery_diagnostics(&self) -> crate::LocalHealRecoveryDiagnostics {
@@ -3400,6 +3412,46 @@ impl HealManager {
             TaskStateLookup::Unrunnable(_) | TaskStateLookup::NotFound => return Ok(None),
         };
         Ok(Some(report))
+    }
+
+    pub(crate) async fn mrf_task_observation(&self, task_id: &str) -> Option<(HealRequestSource, &'static str)> {
+        fn status_label(status: &HealTaskStatus) -> &'static str {
+            match status {
+                HealTaskStatus::Pending => "pending",
+                HealTaskStatus::Running => "running",
+                HealTaskStatus::Retrying { .. } => "retrying",
+                HealTaskStatus::Completed => "execution_completed",
+                HealTaskStatus::Failed { .. } => "failed",
+                HealTaskStatus::Cancelled => "cancelled",
+                HealTaskStatus::Timeout => "timed_out",
+            }
+        }
+
+        // Task IDs in attempts are canonical. Use point lookups and check
+        // expiry on the selected entry. Scheduler writes own retention.
+        let active = self.active_heals.lock().await.get(task_id).cloned();
+        if let Some(task) = active {
+            return Some((task.source, status_label(&task.get_status().await)));
+        }
+        if let Some(retrying) = self.retrying_heals.lock().await.get(task_id) {
+            return Some((retrying.request.source, "retrying"));
+        }
+        let now = self.runtime.now_system();
+        let matches = |entry: &&Arc<CompletedHealStatus>| entry.task_id == task_id && entry.retained_at(now);
+        let completed = self.completed_heals.lock().await.get(task_id).filter(matches).cloned();
+        if let Some(entry) = completed.as_ref().filter(|entry| completed_status_is_retrying(&entry.status)) {
+            return Some((entry.source, status_label(&entry.status)));
+        }
+        if let Some(source) = self.heal_queue.lock().await.task_source(task_id) {
+            return Some((source, "pending"));
+        }
+        let completed = completed.or_else(|| {
+            lock_displaced_terminals(&self.displaced_terminals)
+                .get(task_id)
+                .filter(matches)
+                .cloned()
+        });
+        completed.map(|entry| (entry.source, status_label(&entry.status)))
     }
 
     /// Incremental variant of [`Self::get_task_report_for_path`] (HS-06).

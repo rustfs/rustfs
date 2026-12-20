@@ -152,10 +152,12 @@ pub(crate) use super::sse::{
 pub(crate) mod access_consumer {
     pub(crate) use super::super::access_owned;
     pub(crate) use super::super::access_owned::bucket_core::requested_bucket_force_delete;
+    #[cfg(test)]
+    pub(crate) use super::super::access_owned::listing_multipart::authorize_get_part;
+    pub(crate) use super::super::access_owned::listing_multipart::{authorize_get_part_active, authorize_get_part_version};
     pub(crate) use super::super::access_owned::object_commit::CopySourceObject;
     pub(crate) use super::super::access_owned::object_commit::authorize_copy_object_tags;
     pub(crate) use super::super::access_owned::object_read::authorize_get_object;
-    pub(crate) use super::super::authorization::ObjectTagConditions;
     pub(crate) use super::super::authorization::{AccessMarkers, VerifiedSignature, admit_operation, resolve_req_info};
     pub(crate) use super::super::authorization::{
         AuthorizationRequest, has_bypass_governance_header, recursive_force_delete_has_authenticated_caller,
@@ -167,6 +169,7 @@ pub(crate) mod access_consumer {
         bucket_config_mutation_incarnation, load_bucket_generation_from_store, odm_read_generation, prepare_odm_read_generation,
         retained_table_data_plane_publication_guards,
     };
+    pub(crate) use super::super::authorization::{MultipartSseConditions, ObjectTagConditions};
     pub(crate) use super::super::authorization::{
         TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess, TableDataPlaneListCursorPosition,
         TableDataPlanePublicationGuards,
@@ -191,7 +194,7 @@ pub(crate) mod access_consumer {
     pub(crate) use super::super::req_info::ReqInfo;
     pub(crate) use super::super::request_markers::StagedMultipartPartAuthorization;
     pub(crate) use super::super::request_markers::{
-        MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
+        MultipartSseOperation, MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
         RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
     };
     pub(crate) use super::ecstore_bucket::utils::check_object_args;
@@ -238,6 +241,9 @@ pub(crate) mod deadlock_detector_consumer {
 
 pub(crate) mod ecfs_consumer {
     pub(crate) mod contract {
+        pub(crate) mod multipart {
+            pub(crate) use super::super::super::contract::multipart::MultipartOperations;
+        }
         pub(crate) mod object {
             pub(crate) use super::super::super::contract::object::ObjectOperations;
         }
@@ -344,21 +350,26 @@ pub(crate) mod rpc_consumer {
             INTERNODE_MMAP_READ_MAX_BYTES, global_internode_in_flight_read_budget_used_bytes,
         };
         pub(crate) use super::super::ecstore_disk::{InternodeReadHeadroomPermit, try_reserve_internode_mmap_read_headroom};
-        pub(crate) use super::super::ecstore_rpc::{StreamAuthMacTemplate, StreamAuthVersion, StreamResponseAuthDomain};
         #[cfg(test)]
-        pub(crate) use super::super::ecstore_rpc::{verify_stream_auth_data_frame, verify_stream_auth_eof_frame};
+        pub(crate) use super::super::ecstore_rpc::{
+            StreamAuthMacTemplate, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
+        };
+        pub(crate) use super::super::ecstore_rpc::{
+            StreamAuthVersion, StreamResponseAuthDomain, StreamResponseAuthSealer, StreamResponseAuthVersion,
+        };
         #[cfg(test)]
         pub(crate) use super::super::storage_contracts::{
             NS_SCANNER_BODY_SHA256_QUERY, NS_SCANNER_CAPABILITY_CHALLENGE_QUERY, NS_SCANNER_CYCLE_QUERY,
             NS_SCANNER_LEADER_EPOCH_QUERY, NS_SCANNER_REQUEST_ID_QUERY, NS_SCANNER_SERVER_EPOCH_QUERY,
             NS_SCANNER_SESSION_ID_QUERY, NS_SCANNER_SESSION_SEQUENCE_QUERY, NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY,
-            PUT_FILE_CAPABILITY_CHALLENGE_QUERY, PUT_FILE_CAPABILITY_QUERY, WALK_DIR_BODY_SHA256_QUERY,
+            PUT_FILE_CAPABILITY_CHALLENGE_QUERY, PUT_FILE_CAPABILITY_QUERY, STREAM_RESPONSE_DATA_HEADER_LEN,
+            STREAM_RESPONSE_EOF_FRAME_LEN, WALK_DIR_BODY_SHA256_QUERY,
         };
         pub(crate) use super::super::storage_contracts::{
             NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_V1,
             PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, STREAM_RESPONSE_AUTH_ACCEPT_HEADER,
-            STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_DATA_HEADER_LEN,
-            STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, WALK_DIR_STREAM_COMPLETION_V1,
+            STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_FRAME_MAX_PAYLOAD,
+            WALK_DIR_STREAM_COMPLETION_V1,
         };
         #[cfg(test)]
         pub(crate) use super::super::storage_contracts::{STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY};
@@ -591,11 +602,12 @@ pub(crate) mod ecstore_config {
 
 pub(crate) mod ecstore_data_usage {
     pub(crate) use rustfs_ecstore::api::data_usage::{
-        BucketUsagePendingReason, BucketUsageStatus, get_bucket_usage_memory, init_compression_total_memory_from_backend,
-        load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot,
-        load_bucket_scan_progress_for_admin, load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend,
-        lookup_degraded_bucket_usage_baseline, quota_object_size, record_bucket_delete_marker_memory,
-        record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
+        AdminUsageSnapshot, BucketUsagePendingReason, BucketUsageStatus, ObservedBucketUsage, get_bucket_usage_memory,
+        init_compression_total_memory_from_backend, load_admin_data_usage_from_backend_cached,
+        load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
+        load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend, lookup_degraded_bucket_usage_baseline,
+        quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
+        record_bucket_object_version_write_memory, record_bucket_object_write_memory,
         record_bucket_object_write_unknown_previous_memory, store_compression_total_in_backend, verified_account_bucket_usage,
     };
     // Test-only observables for the rustfs/backlog#1306 revert detector.
@@ -743,8 +755,8 @@ pub(crate) mod ecstore_rpc {
     pub(crate) use rustfs_ecstore::api::rpc::{
         AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
         RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
-        RpcReplayCacheAdmissionError, ScannerScopedDirtyUsageAckEntry, build_put_file_auth_trailer, gen_signature_headers,
-        gen_tonic_replay_scope_headers, gen_tonic_signature_headers, set_tonic_canonical_body_digest,
+        RpcReplayCacheAdmissionError, ScannerScopedDirtyUsageAckEntry, StreamAuthMacTemplate, build_put_file_auth_trailer,
+        gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers, set_tonic_canonical_body_digest,
         tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
         verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
         verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
@@ -756,16 +768,16 @@ pub(crate) mod ecstore_rpc {
         PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN,
         PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
         PeerDriveAdmissionView, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamAuthMacTemplate, StreamAuthVersion,
-        StreamResponseAuthDomain, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options,
-        hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
-        sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
-        sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof,
-        tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers_with_local_fleet_capabilities,
-        tonic_msgpack_manifest_capability_requested, tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer,
-        verify_rpc_signature, verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256,
-        verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_mutation_body_sha256,
-        verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamAuthVersion, StreamResponseAuthDomain,
+        StreamResponseAuthSealer, StreamResponseAuthVersion, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer,
+        decode_heal_bucket_rpc_options, hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted,
+        rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
+        sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
+        sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge,
+        tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
+        tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
+        verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
+        verify_tonic_mutation_body_sha256, verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
@@ -777,13 +789,13 @@ pub(crate) mod ecstore_object {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::object::GetObjectBodySource;
     pub(crate) use rustfs_ecstore::api::object::{
-        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
-        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER,
-        EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind, GetObjectBodyCacheHook,
-        GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata, ObjectEncryptionResolver,
-        ObjectMutationHook, PrepareSelectObjectSnapshotError, PreparedGetObjectReader, ReadEncryptionMaterial,
-        ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition, SelectObjectSnapshot, WriteCommitGuard,
-        WriteCompletion, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
+        ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+        EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+        EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind,
+        GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata,
+        ObjectEncryptionResolver, ObjectMutationHook, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
+        ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition, SelectObjectSnapshot,
+        WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
         register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint,
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
@@ -792,8 +804,9 @@ pub(crate) mod ecstore_object {
 }
 
 pub(crate) use ecstore_object::{
-    DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
-    EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
+    ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+    EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+    EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
 };
 
 #[cfg(all(test, feature = "m-compatible"))]

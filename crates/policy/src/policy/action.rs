@@ -477,6 +477,8 @@ pub enum S3Action {
     PutBucketAclAction,
     #[strum(serialize = "s3:GetObject")]
     GetObjectAction,
+    #[strum(serialize = "s3:GetIncompleteUpload")]
+    GetIncompleteUploadAction,
     #[strum(serialize = "s3:GetObjectAcl")]
     GetObjectAclAction,
     #[strum(serialize = "s3:GetObjectAttributes")]

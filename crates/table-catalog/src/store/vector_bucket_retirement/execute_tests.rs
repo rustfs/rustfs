@@ -652,7 +652,14 @@ async fn seed_retired_index_with_multipage_history(
     extra_commits: usize,
     extra_data_files: usize,
 ) -> VectorMaintenanceResourceV1 {
-    seed_retired_index_with_multipage_history_opts(fixture, index_name, extra_commits, extra_data_files, false).await
+    seed_retired_index_with_multipage_history_opts(fixture, index_name, extra_commits, extra_data_files, RetirementCase::Complete)
+        .await
+}
+
+enum RetirementCase {
+    Complete,
+    MissingManifest,
+    InterruptedBeforeDelete,
 }
 
 async fn seed_retired_index_with_multipage_history_opts(
@@ -660,7 +667,7 @@ async fn seed_retired_index_with_multipage_history_opts(
     index_name: &str,
     extra_commits: usize,
     extra_data_files: usize,
-    omit_first_history_ref: bool,
+    case: RetirementCase,
 ) -> VectorMaintenanceResourceV1 {
     use crate::storage_api::table::managed::ManagedTableId;
 
@@ -796,6 +803,9 @@ async fn seed_retired_index_with_multipage_history_opts(
             .backend
             .seed_object(storage, &data_key, format!("fragment-{idx}").into_bytes())
             .await;
+        let object = fixture.backend.read_object(storage, &data_key).await.unwrap().unwrap();
+        let file = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(data_key.clone()).unwrap(), &object).unwrap();
+        history_refs.push((&file).into());
         retirement_keys.push(data_key);
     }
 
@@ -818,6 +828,44 @@ async fn seed_retired_index_with_multipage_history_opts(
         .begin_vector_operation(&fixture.bucket, &namespace, &name)
         .await
         .unwrap();
+    if matches!(case, RetirementCase::InterruptedBeforeDelete) {
+        let evidence = VectorRetirementEvidenceV1::try_new(
+            resource.clone(),
+            VectorMaintenanceHeadV1::from_entry(&enrolled).expect("active head"),
+            None,
+            history_refs.clone(),
+            Vec::new(),
+            Vec::new(),
+            VectorHistoryRetentionV1::All,
+        )
+        .expect("active retirement evidence");
+        let mut last = evidence.clone();
+        last.history_refs = last.history_refs.split_off(256);
+        let bytes = encode_vector_maintenance_record(&last).expect("last page");
+        let prefix = fixture
+            .store
+            .paths
+            .vector_maintenance_prefix(&resource_identity)
+            .expect("maintenance prefix");
+        let path = format!("{prefix}evidence-pages/{}.json", CatalogContentSha256::digest(&bytes).to_hex());
+        fixture.backend.fail_next_put(RUSTFS_META_BUCKET, &path).await;
+        assert!(
+            fixture
+                .store
+                .persist_retirement_evidence(&delete_guard, evidence)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture
+                .backend
+                .list_objects(RUSTFS_META_BUCKET, &format!("{prefix}evidence-pages/"))
+                .await
+                .expect("interrupted pages")
+                .len(),
+            1
+        );
+    }
     fixture
         .store
         .delete_vector_index_with_guard(&delete_guard, &enrolled, CatalogCommitId::try_new(Uuid::new_v4().to_string()).unwrap())
@@ -825,6 +873,27 @@ async fn seed_retired_index_with_multipage_history_opts(
         .unwrap();
     drop(delete_guard);
 
+    if matches!(case, RetirementCase::MissingManifest) {
+        assert!(history_refs.len() >= 3);
+        history_refs.remove(0);
+    }
+    retirement_keys.sort();
+    for keys in retirement_keys.chunks(VECTOR_RETIREMENT_MAX_TARGETS) {
+        seed_completed_retirement_batch(fixture, &resource, &history_refs, keys).await;
+    }
+    resource
+}
+
+async fn seed_completed_retirement_batch(
+    fixture: &UnlockedFixture,
+    resource: &VectorMaintenanceResourceV1,
+    history_refs: &[CatalogMetadataRefRecordV1],
+    retirement_keys: &[String],
+) {
+    let storage = fixture.bucket.storage_bucket_id().as_str();
+    let resource_identity = resource.identity().unwrap();
+    let namespace = Namespace::parse(&resource.namespace).unwrap();
+    let name = CatalogName::parse(&resource.name).unwrap();
     let snapshot = fixture
         .store
         .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
@@ -840,25 +909,21 @@ async fn seed_retired_index_with_multipage_history_opts(
         .copy_vector_maintenance_source_with_operation_guard(&maint_op, snapshot.source_intent().unwrap())
         .await
         .unwrap();
-    if omit_first_history_ref {
-        assert!(history_refs.len() >= 3);
-        history_refs.remove(0);
-    }
+    let binding = snapshot.maintenance.as_ref().unwrap();
     let evidence = VectorRetirementEvidenceV1::try_new(
         resource.clone(),
         snapshot.head.clone().unwrap(),
         Some((&copied_intent).into()),
-        history_refs,
+        history_refs.to_vec(),
         Vec::new(),
         Vec::new(),
         VectorHistoryRetentionV1::All,
     )
     .unwrap();
 
-    retirement_keys.sort();
     let aged_mod_time = VectorObjectTimeV1::from_time(OffsetDateTime::now_utc() - Duration::seconds(3600));
     let mut targets = Vec::with_capacity(retirement_keys.len());
-    for key in &retirement_keys {
+    for key in retirement_keys {
         let meta = fixture.backend.object_metadata(storage, key).await.unwrap().unwrap();
         let mut target = VectorRetirementTargetV1::from_object_metadata(
             &resource_identity,
@@ -938,7 +1003,7 @@ async fn seed_retired_index_with_multipage_history_opts(
         resource: resource.clone(),
         execution_identity: claimed_job.execution_identity.clone(),
         created_at: ts.clone(),
-        previous_ref: None,
+        previous_ref: binding.retirement_tip.clone(),
         base_head: snapshot.head.unwrap(),
         delete_intent_ref: Some((&copied_intent).into()),
         plan_ref: plan_ref_record,
@@ -959,7 +1024,7 @@ async fn seed_retired_index_with_multipage_history_opts(
     let auth_ref: CatalogMetadataRefRecordV1 =
         (&CatalogMetadataRef::from_read(CatalogObjectKey::try_new(auth_key).unwrap(), &auth_obj).unwrap()).into();
 
-    for key in &retirement_keys {
+    for key in retirement_keys {
         fixture.backend.delete_object(storage, key).await.unwrap();
     }
 
@@ -1082,7 +1147,7 @@ async fn seed_retired_index_with_multipage_history_opts(
     let mut delete_json: serde_json::Value = serde_json::from_slice(&delete_obj.data).unwrap();
     delete_json["maintenance_binding"] = serde_json::json!({
         "version": 1,
-        "retirement_count": 1,
+        "retirement_count": binding.retirement_count + 1,
         "retirement_tip": auth_ref,
     });
     let updated_delete_bytes = serde_json::to_vec(&delete_json).unwrap();
@@ -1095,7 +1160,220 @@ async fn seed_retired_index_with_multipage_history_opts(
         .seed_object(RUSTFS_META_BUCKET, &delete_path, updated_delete_bytes)
         .await;
     drop(work);
-    resource
+}
+
+async fn paged_evidence_fixture() -> (Fixture, CatalogMetadataRefRecordV1) {
+    let unretired = unretired_bucket_fixture().await;
+    // One manifest plus 256 fragments produce two batches with distinct deletion intent copies.
+    let resource = seed_retired_index_with_multipage_history(&unretired, "paged.evidence", 0, 256).await;
+    let snapshot = unretired
+        .store
+        .read_vector_maintenance_resource(
+            &resource.identity().unwrap(),
+            &Namespace::parse(&resource.namespace).unwrap(),
+            &CatalogName::parse(&resource.name).unwrap(),
+        )
+        .await
+        .unwrap();
+    let binding = snapshot.maintenance.unwrap();
+    assert_eq!(binding.retirement_count, 2);
+    let fixture = unretired.into_locked().await;
+    let latest: VectorRetirementAuthorizationV1 = fixture
+        .store
+        .read_bucket_retirement_record(binding.retirement_tip.as_ref().unwrap(), &fixture.fence)
+        .await
+        .unwrap();
+    let first: VectorRetirementAuthorizationV1 = fixture
+        .store
+        .read_bucket_retirement_record(latest.previous_ref.as_ref().unwrap(), &fixture.fence)
+        .await
+        .unwrap();
+    let first_root: VectorRetirementEvidenceV1 = fixture
+        .store
+        .read_bucket_retirement_record(&first.reference_evidence_ref, &fixture.fence)
+        .await
+        .unwrap();
+    let latest_root: VectorRetirementEvidenceV1 = fixture
+        .store
+        .read_bucket_retirement_record(&latest.reference_evidence_ref, &fixture.fence)
+        .await
+        .unwrap();
+    assert_eq!(first_root.pages.len(), 2);
+    assert_eq!(latest_root.pages.len(), 2);
+    assert!(!latest_root.pages.contains(&first_root.pages[0]));
+    let mut plan: VectorRetirementPlanV1 = fixture
+        .store
+        .read_bucket_retirement_record(&first.plan_ref, &fixture.fence)
+        .await
+        .expect("published plan");
+    plan.evidence_ref = first_root.pages[0].clone();
+    assert!(plan.validate().is_err(), "a leaf cannot replace its root");
+    (fixture, first_root.pages[0].clone())
+}
+
+#[tokio::test]
+async fn catalog_retirement_cleans_paged_evidence_from_every_completed_batch() {
+    let (fixture, first_page) = paged_evidence_fixture().await;
+    let execution = CatalogCleanupExecution::new(Uuid::new_v4()).unwrap();
+    fixture
+        .store
+        .prepare_vector_bucket_catalog_retirement_under_writer(&fixture.bucket, &execution, &fixture.fence)
+        .await
+        .unwrap();
+    assert_eq!(delete_count(&fixture, &first_page.object_key).await, 1);
+    assert!(
+        fixture
+            .store
+            .collect_bucket_catalog_sources(&fixture.bucket, &fixture.fence)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn catalog_retirement_rejects_missing_or_replaced_earlier_evidence_page() {
+    let (fixture, first_page) = paged_evidence_fixture().await;
+    let execution = CatalogCleanupExecution::new(Uuid::new_v4()).unwrap();
+    let key = &first_page.object_key;
+    let page = fixture.backend.read_object(RUSTFS_META_BUCKET, key).await.unwrap().unwrap();
+    fixture.backend.delete_object(RUSTFS_META_BUCKET, key).await.unwrap();
+    let missing = fixture
+        .store
+        .prepare_vector_bucket_catalog_retirement_under_writer(&fixture.bucket, &execution, &fixture.fence)
+        .await;
+    assert!(matches!(missing, Err(TableCatalogStoreError::NotFound(_))));
+    // Restoring identical bytes changes the object revision and ETag.
+    fixture.backend.seed_object(RUSTFS_META_BUCKET, key, page.data).await;
+    let replaced = fixture
+        .store
+        .prepare_vector_bucket_catalog_retirement_under_writer(&fixture.bucket, &execution, &fixture.fence)
+        .await;
+    assert!(matches!(replaced, Err(TableCatalogStoreError::Conflict(_))));
+    assert_eq!(delete_count(&fixture, &fixture.parent).await, 0);
+}
+
+#[tokio::test]
+async fn catalog_retirement_cleans_interrupted_evidence_after_the_head_changes() {
+    let unretired = unretired_bucket_fixture().await;
+    seed_retired_index_with_multipage_history_opts(
+        &unretired,
+        "interrupted.evidence",
+        0,
+        256,
+        RetirementCase::InterruptedBeforeDelete,
+    )
+    .await;
+    let fixture = unretired.into_locked().await;
+    let execution = CatalogCleanupExecution::new(Uuid::new_v4()).expect("cleanup owner");
+    fixture
+        .store
+        .prepare_vector_bucket_catalog_retirement_under_writer(&fixture.bucket, &execution, &fixture.fence)
+        .await
+        .expect("retire evidence bound to the prior active head");
+    assert!(
+        fixture
+            .store
+            .collect_bucket_catalog_sources(&fixture.bucket, &fixture.fence)
+            .await
+            .expect("remaining sources")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn catalog_retirement_rejects_interrupted_page_with_unrelated_source() {
+    let (fixture, first_page) = paged_evidence_fixture().await;
+    let mut page: VectorRetirementEvidenceV1 = fixture
+        .store
+        .read_bucket_retirement_record(&first_page, &fixture.fence)
+        .await
+        .expect("deleted resource page");
+    let prefix = fixture
+        .store
+        .paths
+        .vector_maintenance_prefix(&page.resource.identity().expect("resource"))
+        .expect("maintenance prefix");
+    let jobs = fixture
+        .backend
+        .list_objects(RUSTFS_META_BUCKET, &format!("{prefix}jobs/"))
+        .await
+        .expect("retirement jobs");
+    let job = fixture
+        .backend
+        .read_object(RUSTFS_META_BUCKET, &jobs[0])
+        .await
+        .expect("read job")
+        .expect("job object");
+    let path = format!("{prefix}sources/{}.json", CatalogContentSha256::digest(&job.data).to_hex());
+    let copy = fixture
+        .store
+        .maintenance_write_immutable(&page.resource.identity().expect("resource"), path.clone(), job.data, &fixture.fence)
+        .await
+        .expect("immutable job copy");
+    page.delete_intent_ref = Some((&copy).into());
+    let bytes = encode_vector_maintenance_record(&page).expect("page with a job in place of its delete intent");
+    let key = format!("{prefix}evidence-pages/{}.json", CatalogContentSha256::digest(&bytes).to_hex());
+    fixture.backend.seed_object(RUSTFS_META_BUCKET, &key, bytes).await;
+    let result = fixture
+        .store
+        .prepare_vector_bucket_catalog_retirement_under_writer(
+            &fixture.bucket,
+            &CatalogCleanupExecution::new(Uuid::new_v4()).expect("owner"),
+            &fixture.fence,
+        )
+        .await;
+    assert!(matches!(result, Err(TableCatalogStoreError::Invalid(_))));
+    assert_eq!(delete_count(&fixture, &path).await, 0);
+    assert_eq!(delete_count(&fixture, &fixture.parent).await, 0);
+}
+
+#[tokio::test]
+async fn catalog_retirement_rejects_unowned_evidence_page() {
+    let (fixture, first_page) = paged_evidence_fixture().await;
+    let mut page: VectorRetirementEvidenceV1 = fixture
+        .store
+        .read_bucket_retirement_record(&first_page, &fixture.fence)
+        .await
+        .unwrap();
+    page.history_refs.truncate(2);
+    let bytes = encode_vector_maintenance_record(&page).unwrap();
+    let prefix = fixture
+        .store
+        .paths
+        .vector_maintenance_prefix(&page.resource.identity().unwrap())
+        .unwrap();
+    let key = format!("{prefix}evidence/{}.json", CatalogContentSha256::digest(&bytes).to_hex());
+    fixture.backend.seed_object(RUSTFS_META_BUCKET, &key, bytes).await;
+    let execution = CatalogCleanupExecution::new(Uuid::new_v4()).unwrap();
+    let result = fixture
+        .store
+        .prepare_vector_bucket_catalog_retirement_under_writer(&fixture.bucket, &execution, &fixture.fence)
+        .await;
+    assert!(
+        matches!(result, Err(TableCatalogStoreError::Conflict(message)) if message == "retirement plan or evidence has no published owner")
+    );
+    assert_eq!(delete_count(&fixture, &key).await, 0);
+    assert_eq!(delete_count(&fixture, &fixture.parent).await, 0);
+
+    fixture
+        .backend
+        .delete_object(RUSTFS_META_BUCKET, &key)
+        .await
+        .expect("remove unowned root");
+    page.base_head.version_token = "unpublished".into();
+    let bytes = encode_vector_maintenance_record(&page).expect("page for another head");
+    let key = format!("{prefix}evidence-pages/{}.json", CatalogContentSha256::digest(&bytes).to_hex());
+    fixture.backend.seed_object(RUSTFS_META_BUCKET, &key, bytes).await;
+    let result = fixture
+        .store
+        .prepare_vector_bucket_catalog_retirement_under_writer(&fixture.bucket, &execution, &fixture.fence)
+        .await;
+    assert!(
+        matches!(result, Err(TableCatalogStoreError::Conflict(message)) if message == "retirement evidence page has no committed head")
+    );
+    assert_eq!(delete_count(&fixture, &key).await, 0);
+    assert_eq!(delete_count(&fixture, &fixture.parent).await, 0);
 }
 
 #[tokio::test]
@@ -1336,7 +1614,7 @@ async fn catalog_retirement_pre_authority_interruption_cleans_uncommitted_pages_
 async fn catalog_retirement_rejects_omitted_committed_manifest_and_tampered_delete_source_copy() {
     // Case A: omitting a committed manifest from evidence.history_refs is rejected even with a complete job/progress chain.
     let unretired = unretired_bucket_fixture().await;
-    seed_retired_index_with_multipage_history_opts(&unretired, "omitted.manifest", 3, 1, true).await;
+    seed_retired_index_with_multipage_history_opts(&unretired, "omitted.manifest", 3, 1, RetirementCase::MissingManifest).await;
     let fixture = unretired.into_locked().await;
     let err = fixture
         .store

@@ -277,6 +277,16 @@ class GateFixtureTests(unittest.TestCase):
 
 
 class PlanContractTests(unittest.TestCase):
+    def test_target_release_types_must_be_declared_and_nonempty(self):
+        sys.path.insert(0, str(GATE.parent))
+        import release_gate
+
+        plan = json.loads(REAL_PLAN.read_text())
+        for invalid in ([], "stable", ["unknown"]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(release_gate.GateError, "release_types"):
+                plan["targets"][0]["release_types"] = invalid
+                release_gate.validate_plan(plan)
+
     def test_real_plan_keeps_beta11_without_retired_rc5(self):
         plan = json.loads(REAL_PLAN.read_text())
         sources = {source["version"]: source for source in plan["upgrade_sources"]["sources"]}

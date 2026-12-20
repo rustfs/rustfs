@@ -192,6 +192,24 @@ pub enum ReplacementResumeDisk {
     Existing(DiskStore),
 }
 
+async fn complete_retry_inventory(slots: Vec<Option<DiskStore>>, width: usize) -> Result<Vec<DiskStore>> {
+    let unavailable = || Error::ReplacementTargetNotReady("replacement retry requires the entire formatted set".into());
+    if width == 0 || slots.len() != width {
+        return Err(unavailable());
+    }
+    let mut disks = Vec::with_capacity(width);
+    let mut ids = HashSet::with_capacity(width);
+    for slot in slots {
+        let disk = slot.ok_or_else(unavailable)?;
+        let id = disk.get_disk_id().await?.filter(|id| !id.is_nil()).ok_or_else(unavailable)?;
+        if !ids.insert(id) {
+            return Err(unavailable());
+        }
+        disks.push(disk);
+    }
+    Ok(disks)
+}
+
 fn replacement_resume_conflict_for_other_tasks(
     requested_task_id: &str,
     observed_other_tasks: &std::collections::HashSet<String>,
@@ -537,6 +555,11 @@ pub trait HealStorageAPI: Send + Sync {
         }
     }
 
+    /// Can a replacement pass omit this unbound name without retiring an identity?
+    async fn is_empty_replacement_bucket_remnant(&self, _bucket: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the exact old bucket generation has a durable deletion record.
     /// Alternate backends must fail closed unless they can validate the same
     /// deployment, bucket and incarnation identity.
@@ -780,6 +803,11 @@ pub trait HealStorageAPI: Send + Sync {
         Err(Error::Storage(StorageError::PreconditionFailed))
     }
 
+    /// Without a full, locked observation a read quorum failure remains retryable.
+    async fn replacement_iam_remnant(&self, _object: &str, _opts: &HealOpts, _targets: &[String]) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Read target-specific physical evidence for one replacement version.
     ///
     /// This is only used by automatic replacement healing after the normal
@@ -852,6 +880,28 @@ pub trait HealStorageAPI: Send + Sync {
             .await
     }
 
+    /// List one page of versions under `prefix` from the source drives of a
+    /// replacement in the set identified by `set_disk_id`, with the token
+    /// contract of [`Self::list_versions_for_heal_page_disk_walk`].
+    ///
+    /// `replacement_targets` (endpoint display names) take no part in the walk,
+    /// so a blank target cannot make the page look complete. The page fails
+    /// unless enough source drives complete the walk that every version they
+    /// can rebuild is listed. The DEFAULT implementation falls back to the
+    /// union disk walk for mock and alternate storages; `ECStoreHealStorage`
+    /// overrides it.
+    async fn list_versions_for_replacement_heal_page(
+        &self,
+        set_disk_id: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        _replacement_targets: &[String],
+    ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
+        self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, continuation_token, false)
+            .await
+    }
+
     /// Get disk for resume functionality.
     async fn get_disk_for_resume(&self, set_disk_id: &str) -> Result<DiskStore>;
 
@@ -871,6 +921,11 @@ pub trait HealStorageAPI: Send + Sync {
         _cancellation: Option<&CancellationToken>,
     ) -> Result<Vec<DiskStore>> {
         Ok(Vec::new())
+    }
+
+    /// Unlike discovery, explicit retries need evidence from every configured slot.
+    async fn replacement_retry_disks(&self, _set_disk_id: &str) -> Result<Vec<DiskStore>> {
+        Err(Error::other("full replacement retry inventory is unsupported"))
     }
 
     /// Reopen the exact surviving disk that owns an existing replacement
@@ -1089,6 +1144,124 @@ pub struct ECStoreHealStorage {
 }
 
 impl ECStoreHealStorage {
+    /// One page of the per-set disk walk: the union of every drive when
+    /// `replacement_targets` is `None`, otherwise only the replacement's source
+    /// drives, complete for every version they can rebuild.
+    async fn disk_walk_heal_page(
+        &self,
+        set_disk_id: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        include_lifecycle_object_info: bool,
+        replacement_targets: Option<&[String]>,
+    ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
+        // Per-page bounds for the disk-walk union enumerator. Objects are atomic
+        // (never split across pages), so version_budget only bounds how many
+        // versions accumulate before the page is cut at the next object boundary.
+        const BATCH_OBJECTS: usize = 1000;
+        const VERSION_BUDGET: usize = 10_000;
+
+        let operation = if replacement_targets.is_some() {
+            "list_versions_for_replacement_heal_page"
+        } else {
+            "list_versions_for_heal_page_disk_walk"
+        };
+        debug!(
+            target: "rustfs::heal::storage",
+            event = EVENT_HEAL_STORAGE_ADMIN_OP,
+            component = LOG_COMPONENT_HEAL,
+            subsystem = LOG_SUBSYSTEM_STORAGE,
+            operation,
+            set_disk_id,
+            bucket,
+            prefix,
+            continuation_token = ?continuation_token,
+            state = "started",
+            "Heal storage disk-walk union enumeration started"
+        );
+
+        let (pool_idx, set_idx) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
+        // Decode the dw1: cursor into the forward_to object key. Malformed/foreign
+        // tokens restart the walk from the beginning (decode_disk_walk_token is total).
+        let forward_to = decode_disk_walk_token(continuation_token.unwrap_or(""));
+
+        let store = self.live_ecstore();
+        let walk = match replacement_targets {
+            None => store.heal_walk_versions_page(
+                pool_idx,
+                set_idx,
+                bucket,
+                prefix,
+                forward_to.as_deref(),
+                BATCH_OBJECTS,
+                VERSION_BUDGET,
+                include_lifecycle_object_info,
+            ),
+            Some(targets) => store.heal_walk_source_versions_page(
+                pool_idx,
+                set_idx,
+                bucket,
+                prefix,
+                forward_to.as_deref(),
+                BATCH_OBJECTS,
+                VERSION_BUDGET,
+                targets,
+            ),
+        };
+        let (versions, next_forward, is_truncated) = walk.await.map_err(|e| {
+            error!(
+                target: "rustfs::heal::storage",
+                event = EVENT_HEAL_STORAGE_ADMIN_OP,
+                component = LOG_COMPONENT_HEAL,
+                subsystem = LOG_SUBSYSTEM_STORAGE,
+                operation,
+                set_disk_id,
+                bucket,
+                prefix,
+                result = "failed",
+                error = %e,
+                "Heal storage disk-walk union enumeration failed"
+            );
+            Error::other(e)
+        })?;
+
+        let page_objects: Vec<HealListItem> = versions
+            .into_iter()
+            .map(|v| HealListItem {
+                name: v.name,
+                version_id: v.version_id,
+                mod_time_unix_nanos: v.mod_time_unix_nanos,
+                lifecycle_object_info: v.lifecycle_object_info,
+                is_delete_marker: v.is_delete_marker,
+            })
+            .collect();
+        let page_count = page_objects.len();
+
+        let next_token = if is_truncated {
+            next_forward.map(|fw| encode_disk_walk_token(&fw))
+        } else {
+            None
+        };
+
+        debug!(
+            target: "rustfs::heal::storage",
+            event = EVENT_HEAL_STORAGE_ADMIN_OP,
+            component = LOG_COMPONENT_HEAL,
+            subsystem = LOG_SUBSYSTEM_STORAGE,
+            operation,
+            set_disk_id,
+            bucket,
+            prefix,
+            version_count = page_count,
+            is_truncated,
+            state = "page_loaded",
+            "Heal storage disk-walk union enumeration page loaded"
+        );
+
+        Ok((page_objects, next_token, is_truncated))
+    }
+
     pub fn new(ecstore: Arc<ECStore>) -> Self {
         Self {
             store_handle: ecstore.dynamic_handle(),
@@ -1251,12 +1424,20 @@ impl ECStoreHealStorage {
 
     async fn resume_disk_inventory(&self, set_disk_id: &str) -> Result<Vec<DiskStore>> {
         let (pool_idx, set_idx) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
-        let disks = StorageAdminApi::disk_set_inventory(self.live_ecstore().as_ref(), DiskSetSelector::new(pool_idx, set_idx))
+        Ok(self
+            .resume_disk_slots(pool_idx, set_idx)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    async fn resume_disk_slots(&self, pool_idx: usize, set_idx: usize) -> Result<Vec<Option<DiskStore>>> {
+        StorageAdminApi::disk_set_inventory(self.live_ecstore().as_ref(), DiskSetSelector::new(pool_idx, set_idx))
             .await
             .map_err(|e| Error::TaskExecutionFailed {
                 message: format!("Failed to get disks for pool {pool_idx} set {set_idx}: {e}"),
-            })?;
-        Ok(disks.into_iter().flatten().collect())
+            })
     }
 
     async fn object_result_with_receipt(
@@ -1801,6 +1982,13 @@ impl HealStorageAPI for ECStoreHealStorage {
             .map_err(Error::Storage)
     }
 
+    async fn is_empty_replacement_bucket_remnant(&self, bucket: &str) -> Result<bool> {
+        self.live_ecstore()
+            .is_empty_replacement_bucket_remnant(bucket)
+            .await
+            .map_err(Error::Storage)
+    }
+
     async fn mrf_bucket_incarnation_retired(&self, bucket: &str, expected: Uuid) -> Result<bool> {
         self.live_ecstore()
             .is_bucket_incarnation_retired(bucket, expected)
@@ -2284,6 +2472,13 @@ impl HealStorageAPI for ECStoreHealStorage {
             .map_err(|error| incarnation_storage_error(bucket, expected, error))
     }
 
+    async fn replacement_iam_remnant(&self, object: &str, opts: &HealOpts, targets: &[String]) -> Result<bool> {
+        self.live_ecstore()
+            .replacement_iam_remnant(object, opts, targets)
+            .await
+            .map_err(Error::Storage)
+    }
+
     async fn replacement_targets_have_version(
         &self,
         bucket: &str,
@@ -2462,95 +2657,20 @@ impl HealStorageAPI for ECStoreHealStorage {
         continuation_token: Option<&str>,
         include_lifecycle_object_info: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
-        // Per-page bounds for the disk-walk union enumerator. Objects are atomic
-        // (never split across pages), so version_budget only bounds how many
-        // versions accumulate before the page is cut at the next object boundary.
-        const BATCH_OBJECTS: usize = 1000;
-        const VERSION_BUDGET: usize = 10_000;
-
-        debug!(
-            target: "rustfs::heal::storage",
-            event = EVENT_HEAL_STORAGE_ADMIN_OP,
-            component = LOG_COMPONENT_HEAL,
-            subsystem = LOG_SUBSYSTEM_STORAGE,
-            operation = "list_versions_for_heal_page_disk_walk",
-            set_disk_id,
-            bucket,
-            prefix,
-            continuation_token = ?continuation_token,
-            state = "started",
-            "Heal storage disk-walk union enumeration started"
-        );
-
-        let (pool_idx, set_idx) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
-        // Decode the dw1: cursor into the forward_to object key. Malformed/foreign
-        // tokens restart the walk from the beginning (decode_disk_walk_token is total).
-        let forward_to = decode_disk_walk_token(continuation_token.unwrap_or(""));
-
-        let (versions, next_forward, is_truncated) = self
-            .live_ecstore()
-            .heal_walk_versions_page(
-                pool_idx,
-                set_idx,
-                bucket,
-                prefix,
-                forward_to.as_deref(),
-                BATCH_OBJECTS,
-                VERSION_BUDGET,
-                include_lifecycle_object_info,
-            )
+        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, include_lifecycle_object_info, None)
             .await
-            .map_err(|e| {
-                error!(
-                    target: "rustfs::heal::storage",
-                    event = EVENT_HEAL_STORAGE_ADMIN_OP,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    operation = "list_versions_for_heal_page_disk_walk",
-                    set_disk_id,
-                    bucket,
-                    prefix,
-                    result = "failed",
-                    error = %e,
-                    "Heal storage disk-walk union enumeration failed"
-                );
-                Error::other(e)
-            })?;
+    }
 
-        let page_objects: Vec<HealListItem> = versions
-            .into_iter()
-            .map(|v| HealListItem {
-                name: v.name,
-                version_id: v.version_id,
-                mod_time_unix_nanos: v.mod_time_unix_nanos,
-                lifecycle_object_info: v.lifecycle_object_info,
-                is_delete_marker: v.is_delete_marker,
-            })
-            .collect();
-        let page_count = page_objects.len();
-
-        let next_token = if is_truncated {
-            next_forward.map(|fw| encode_disk_walk_token(&fw))
-        } else {
-            None
-        };
-
-        debug!(
-            target: "rustfs::heal::storage",
-            event = EVENT_HEAL_STORAGE_ADMIN_OP,
-            component = LOG_COMPONENT_HEAL,
-            subsystem = LOG_SUBSYSTEM_STORAGE,
-            operation = "list_versions_for_heal_page_disk_walk",
-            set_disk_id,
-            bucket,
-            prefix,
-            version_count = page_count,
-            is_truncated,
-            state = "page_loaded",
-            "Heal storage disk-walk union enumeration page loaded"
-        );
-
-        Ok((page_objects, next_token, is_truncated))
+    async fn list_versions_for_replacement_heal_page(
+        &self,
+        set_disk_id: &str,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        replacement_targets: &[String],
+    ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
+        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, false, Some(replacement_targets))
+            .await
     }
 
     async fn get_disk_for_resume(&self, set_disk_id: &str) -> Result<DiskStore> {
@@ -2650,6 +2770,13 @@ impl HealStorageAPI for ECStoreHealStorage {
             }
         }
         Ok(formatted)
+    }
+
+    async fn replacement_retry_disks(&self, set_disk_id: &str) -> Result<Vec<DiskStore>> {
+        let (pool, set) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
+        let slots = self.resume_disk_slots(pool, set).await?;
+        let counts = StorageAdminApi::set_drive_counts(self.live_ecstore().as_ref());
+        complete_retry_inventory(slots, counts.get(pool).copied().unwrap_or_default()).await
     }
 
     async fn get_replacement_resume_disk(
@@ -2788,6 +2915,24 @@ mod tests {
     use rustfs_concurrency::adaptive::{FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure};
     use std::collections::HashSet;
     use std::{num::NonZeroU16, sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn admin_replacement_retry_rejects_incomplete_set_inventory() {
+        assert!(super::complete_retry_inventory(vec![], 3).await.is_err());
+        assert!(super::complete_retry_inventory(vec![None], 1).await.is_err());
+        let dir = tempfile::TempDir::new().expect("create blank disk");
+        let endpoint = crate::heal::Endpoint::try_from(dir.path().to_string_lossy().as_ref()).expect("disk endpoint");
+        let disk = crate::heal::new_disk(
+            &endpoint,
+            &crate::heal::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("open unformatted disk");
+        assert!(super::complete_retry_inventory(vec![Some(disk)], 1).await.is_err());
+    }
 
     fn admission(open: bool) -> Arc<NodeAdmission> {
         let gate = NodeAdmission::new(NonZeroU16::new(1).expect("one slot"));

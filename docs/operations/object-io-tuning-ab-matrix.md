@@ -74,7 +74,8 @@ iostat -xz 5 > telemetry/iostat.txt &
 | `RUSTFS_OBJECT_IO_BUFFER_SIZE` | 128KiB (`crates/config/src/constants/object.rs`) | Streaming read-in / write-out block size | `ingress_prepare`, `set_disk_encode` | Larger buffers = fewer polls, more resident memory |
 | `RUSTFS_OBJECT_DUPLEX_BUFFER_SIZE` | 4MiB (`crates/config/src/constants/object.rs`) | Duplex pipe capacity (shared; PUT uses it less than GET) | `set_disk_encode` feed smoothness | Memory per in-flight request |
 | `RUSTFS_DURABILITY_MODE` / `RUSTFS_DRIVE_SYNC_ENABLE` | mode-dependent | Per-shard fsync/sync discipline on commit | `set_disk_rename` P99 | Weakening it changes the durability contract — a deliberate tradeoff, never a free win |
-| `RUSTFS_RUNTIME_WORKER_THREADS` / `RUSTFS_RUNTIME_MAX_BLOCKING_THREADS` | Tokio defaults | Async workers + `spawn_blocking` pool feeding per-block encode | `set_disk_encode` P95 + mpstat | Oversubscription |
+| `RUSTFS_RUNTIME_WORKER_THREADS` / `RUSTFS_RUNTIME_MAX_BLOCKING_THREADS` | Effective CPU count capped at 16 / 256 for up to four effective CPUs, otherwise 1024 | Async workers and blocking threads feeding per-block encode | `set_disk_encode` P95 and mpstat | Oversubscription |
+| [`RUSTFS_RUNTIME_MAX_IO_EVENTS_PER_BUSY_TICK`](multipart-memory.md#serving-runtime-limits) | Inherits `RUSTFS_RUNTIME_MAX_IO_EVENTS_PER_TICK` | I/O events per nonblocking poll on the serving runtime | Global queue depth, request P99 and throughput | More tasks can wake together |
 
 #### Automatic encode queue sizing
 

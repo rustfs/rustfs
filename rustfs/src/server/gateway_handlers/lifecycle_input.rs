@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Converts gateway lifecycle input to the native persisted shape before validation.
+//! Checks incoming lifecycle rules and converts them to the native persisted shape.
 //! It preserves request-local dates and their precision for validation in the use case.
 
 use crate::app::bucket_usecase::{PreparedLifecycleConfiguration, validate_lifecycle_rule_status};
@@ -21,6 +21,7 @@ use rustfs_gateway_types::persistence::{
     PersistedAbortIncompleteMultipartUpload, PersistedDelMarkerExpiration, PersistedLifecycleAnd,
     PersistedLifecycleConfiguration, PersistedLifecycleExpiration, PersistedLifecycleFilter, PersistedLifecycleRule,
     PersistedLifecycleTag, PersistedNoncurrentVersionExpiration, PersistedNoncurrentVersionTransition, PersistedTransition,
+    PersistedTransitionMinimum,
 };
 use rustfs_gateway_types::{Timestamp, dto};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -45,23 +46,50 @@ pub(crate) fn prepare_lifecycle_configuration(
     dates: Option<&LifecycleRequestDates>,
     minimum: Option<&dto::TransitionDefaultMinimumObjectSize>,
 ) -> PreparedLifecycleConfiguration {
-    let Some(configuration) = configuration else {
+    let Some(mut configuration) = configuration else {
         return PreparedLifecycleConfiguration::Missing;
     };
     if validate_lifecycle_rule_status(configuration.rules.iter().map(|rule| rule.status.as_str())).is_err() {
         return PreparedLifecycleConfiguration::InvalidStatus;
     }
-    if minimum.is_some_and(|value| !value.is_known()) {
+    let Ok(minimum) = minimum.map(|value| value.as_str().parse()).transpose() else {
         return PreparedLifecycleConfiguration::InvalidTransitionMinimum;
+    };
+    if let Some(dates) = dates {
+        for (index, rule) in configuration.rules.iter_mut().enumerate() {
+            if let Some(expiration) = &mut rule.expiration {
+                use_local_clock(&mut expiration.date, dates.expiration(index));
+            }
+            for (position, transition) in rule.transitions.iter_mut().enumerate() {
+                use_local_clock(&mut transition.date, dates.transition(index, position));
+            }
+        }
     }
-    PreparedLifecycleConfiguration::Prepared(lifecycle_configuration_from_gateway(configuration, dates))
+    let validation = rustfs_gateway::validate_lifecycle(&configuration);
+    let converted = lifecycle_configuration_from_gateway(configuration, dates, minimum);
+    PreparedLifecycleConfiguration::Prepared(converted.map(|config| (config, validation)))
+}
+
+// RustFS checks midnight in the supplied offset. The gateway checks the UTC clock,
+// so project the same wall time for that check only. Conversion uses the source text.
+fn use_local_clock(date: &mut Option<Timestamp>, source: Option<&str>) {
+    if let (Some(date), Some(source)) = (date, source)
+        && !source.ends_with('Z')
+        && let Ok(local) = OffsetDateTime::parse(source, &Rfc3339)
+        && let Ok(clock) =
+            Timestamp::from_secs_nanos(local.replace_offset(time::UtcOffset::UTC).unix_timestamp(), local.nanosecond())
+    {
+        *date = clock;
+    }
 }
 
 fn lifecycle_configuration_from_gateway(
     value: dto::BucketLifecycleConfiguration,
     dates: Option<&LifecycleRequestDates>,
+    transition_default_minimum_object_size: Option<PersistedTransitionMinimum>,
 ) -> std::io::Result<PersistedLifecycleConfiguration> {
     Ok(PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size,
         expiry_updated_at: date_from_gateway(value.expiry_updated_at, dates.and_then(LifecycleRequestDates::expiry_updated_at))?,
         rules: value
             .rules
@@ -178,7 +206,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(lifecycle_configuration_from_gateway(configuration.clone(), None).is_err());
+        assert!(lifecycle_configuration_from_gateway(configuration.clone(), None, None).is_err());
         assert!(matches!(
             prepare_lifecycle_configuration(Some(configuration.clone()), None, None),
             PreparedLifecycleConfiguration::InvalidStatus

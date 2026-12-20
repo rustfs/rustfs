@@ -28,10 +28,11 @@ use super::{AuthorizationRequest, request_object_store};
 use crate::auth::facts::{AuthzFacts, AuthzPrincipal, AuthzTarget, base_conditions, build_conditions, forward_secret_headers};
 use crate::auth::{OBJECT_CREATION_OPERATION_CONDITION, OBJECT_LOCK_REMAINING_RETENTION_DAYS_CONDITION};
 use crate::storage::request_markers::{
-    PermissionProbeRequestFact, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil,
-    RequestedObjectTags,
+    MultipartSseOperation, PermissionProbeRequestFact, RequestedCopySource, RequestedObjectLegalHold,
+    RequestedObjectLockRetainUntil, RequestedObjectTags,
 };
 use crate::storage::storage_api::ecfs_consumer::StorageObjectOptions;
+use crate::storage::storage_api::ecfs_consumer::contract::multipart::MultipartOperations as _;
 use crate::storage::storage_api::ecfs_consumer::contract::object::ObjectOperations as _;
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::{
@@ -42,7 +43,7 @@ use metrics::counter;
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_policy::policy::{
     BucketPolicy, BucketPolicyArgs, bucket_policy_needs_existing_object_tag_for_args,
-    bucket_policy_uses_existing_object_tag_conditions,
+    bucket_policy_needs_multipart_sse_conditions_for_args, bucket_policy_uses_existing_object_tag_conditions,
 };
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use std::collections::HashMap;
@@ -68,6 +69,31 @@ impl ObjectTagConditions {
 
     pub(crate) fn matches(&self, bucket: &str, object: &str, version_id: Option<&str>) -> bool {
         self.bucket == bucket && self.object == object && self.version_id.as_deref() == version_id
+    }
+}
+
+/// The managed SSE condition values stored on one multipart upload, used by
+/// `UploadPart`, `UploadPartCopy` and `CompleteMultipartUpload` decisions.
+#[derive(Clone, Debug)]
+pub(crate) struct MultipartSseConditions {
+    bucket: String,
+    object: String,
+    upload_id: String,
+    values: HashMap<String, Vec<String>>,
+}
+
+impl MultipartSseConditions {
+    pub(crate) fn new(bucket: &str, object: &str, upload_id: &str, values: HashMap<String, Vec<String>>) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            object: object.to_string(),
+            upload_id: upload_id.to_string(),
+            values,
+        }
+    }
+
+    pub(crate) fn matches(&self, bucket: &str, object: &str, upload_id: &str) -> bool {
+        self.bucket == bucket && self.object == object && self.upload_id == upload_id
     }
 }
 
@@ -213,6 +239,7 @@ fn merge_object_tag_conditions(conditions: &mut HashMap<String, Vec<String>>, ta
 fn action_tag_metric_label(action: &Action) -> &'static str {
     match action {
         Action::S3Action(S3Action::GetObjectAction) => "get_object",
+        Action::S3Action(S3Action::GetIncompleteUploadAction) => "get_incomplete_upload",
         Action::S3Action(S3Action::GetObjectAttributesAction) => "get_object_attributes",
         Action::S3Action(S3Action::GetObjectVersionAction) => "get_object_version",
         Action::S3Action(S3Action::GetObjectVersionAttributesAction) => "get_object_version_attributes",
@@ -648,6 +675,186 @@ pub(crate) async fn maybe_merge_object_tag_conditions<R: AuthorizationRequest + 
     Ok(())
 }
 
+/// Managed SSE headers whose values a later multipart operation evaluates from
+/// the upload created by `CreateMultipartUpload` (rustfs/rustfs#10519). Bucket-key
+/// enabled is not persisted on multipart upload metadata, so it stays request-evaluated.
+const MULTIPART_SSE_CONDITION_HEADERS: [&str; 2] =
+    ["x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"];
+
+/// True when the bucket policy may evaluate a managed SSE condition key for this request.
+pub(crate) async fn loaded_bucket_policy_needs_multipart_sse(
+    cached: &Option<LoadedBucketPolicy>,
+    args: &BucketPolicyArgs<'_>,
+) -> bool {
+    match cached {
+        Some(LoadedBucketPolicy::Present(policy)) => bucket_policy_needs_multipart_sse_conditions_for_args(policy, args).await,
+        _ => false,
+    }
+}
+
+/// The single non-empty `uploadId` a routed multipart operation names.
+fn multipart_sse_upload_id(operation: MultipartSseOperation, query: Option<&str>) -> Option<String> {
+    let query = query?;
+    let mut upload_id = None;
+    let mut has_part_number = false;
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if name == "uploadId" {
+            if upload_id.is_some() || value.is_empty() {
+                return None;
+            }
+            upload_id = Some(value.into_owned());
+        } else if name == "partNumber" {
+            if value.is_empty() {
+                return None;
+            }
+            has_part_number = true;
+        }
+    }
+    let upload_id = upload_id?;
+    match operation {
+        MultipartSseOperation::UploadPart | MultipartSseOperation::UploadPartCopy if has_part_number => Some(upload_id),
+        MultipartSseOperation::CompleteMultipartUpload => Some(upload_id),
+        _ => None,
+    }
+}
+
+/// The managed SSE condition values stored on a multipart upload. SSE-C metadata
+/// also records `x-amz-server-side-encryption: AES256`, but that header names a
+/// managed algorithm; an SSE-C upload carries its own customer-key headers.
+fn multipart_sse_condition_values(metadata: &HashMap<String, String>) -> HashMap<String, Vec<String>> {
+    let mut values = HashMap::new();
+    if metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") {
+        return values;
+    }
+    for header in MULTIPART_SSE_CONDITION_HEADERS {
+        if let Some(value) = metadata.get(header).filter(|value| !value.is_empty()) {
+            values.insert(header.to_owned(), vec![value.clone()]);
+        }
+    }
+    values
+}
+
+/// Managed SSE condition values recorded on the completed object version published by
+/// `upload_id`, so an idempotent CompleteMultipartUpload retry stays authorized after
+/// the active upload metadata is gone.
+async fn completed_multipart_sse_condition_values(
+    store: &ECStore,
+    bucket: &str,
+    object: &str,
+    upload_id: &str,
+) -> S3Result<HashMap<String, Vec<String>>> {
+    let opts = StorageObjectOptions::default();
+    let info = match store.get_object_info(bucket, object, &opts).await {
+        Ok(info) => info,
+        Err(error) if is_err_bucket_not_found(&error) || is_err_object_not_found(&error) || is_err_version_not_found(&error) => {
+            return Ok(HashMap::new());
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "rustfs::storage::authorization",
+                bucket = %bucket,
+                object = %object,
+                error = %error,
+                "get_object_info failed for completed multipart policy conditions; denying request"
+            );
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
+    };
+    if rustfs_utils::http::get_consistent_str(&info.user_defined, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+        != Some(upload_id)
+    {
+        return Ok(HashMap::new());
+    }
+    Ok(multipart_sse_condition_values(info.user_defined.as_ref()))
+}
+
+/// The managed SSE condition values of the upload `req` names, cached on the request so
+/// the early authorizer and the handler share one lookup.
+async fn get_or_fetch_multipart_sse_conditions<R: AuthorizationRequest + ?Sized>(
+    req: &mut R,
+    store: &ECStore,
+    bucket: &str,
+    object: &str,
+    upload_id: &str,
+    operation: MultipartSseOperation,
+) -> S3Result<HashMap<String, Vec<String>>> {
+    let opts = StorageObjectOptions::default();
+    let values = match store.get_multipart_info(bucket, object, upload_id, &opts).await {
+        Ok(info) => multipart_sse_condition_values(&info.user_defined),
+        Err(StorageError::InvalidUploadID(..)) => {
+            if operation.uses_completed_object_metadata() {
+                completed_multipart_sse_condition_values(store, bucket, object, upload_id).await?
+            } else {
+                HashMap::new()
+            }
+        }
+        Err(error)
+            if matches!(
+                error,
+                StorageError::InvalidUploadIDKeyCombination(..) | StorageError::MalformedUploadID(_)
+            ) || is_err_bucket_not_found(&error)
+                || is_err_object_not_found(&error)
+                || is_err_version_not_found(&error) =>
+        {
+            HashMap::new()
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "rustfs::storage::authorization",
+                bucket = %bucket,
+                object = %object,
+                error = %error,
+                "get_multipart_info failed for policy conditions; denying request"
+            );
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
+    };
+    req.install_multipart_sse_conditions(MultipartSseConditions::new(bucket, object, upload_id, values.clone()));
+    Ok(values)
+}
+
+pub(crate) async fn maybe_merge_multipart_sse_conditions<R: AuthorizationRequest + ?Sized>(
+    req: &mut R,
+    action: Action,
+    bucket: &str,
+    object: &str,
+    conditions: &mut HashMap<String, Vec<String>>,
+    needed: bool,
+) -> S3Result<()> {
+    if !needed
+        || action != Action::S3Action(S3Action::PutObjectAction)
+        || bucket.is_empty()
+        || object.is_empty()
+        || req.is_post_object()
+    {
+        return Ok(());
+    }
+    let Some(operation) = req.multipart_sse_operation() else {
+        return Ok(());
+    };
+    let Some(upload_id) = multipart_sse_upload_id(operation, req.uri().query()) else {
+        return Ok(());
+    };
+    let cached_values = req
+        .multipart_sse_conditions()
+        .filter(|cached| cached.matches(bucket, object, &upload_id))
+        .map(|cached| cached.values.clone());
+    let values = match cached_values {
+        Some(values) => values,
+        None => {
+            let store = request_object_store(req)?;
+            get_or_fetch_multipart_sse_conditions(req, store.as_ref(), bucket, object, &upload_id, operation).await?
+        }
+    };
+    for header in MULTIPART_SSE_CONDITION_HEADERS {
+        conditions.remove(header);
+    }
+    for (header, values) in values {
+        conditions.insert(header, values);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod signature_age_post_tests {
     use super::{AuthorizationRequest as _, AuthzPrincipal, AuthzTarget, authorization_conditions, request_authz_facts};
@@ -918,5 +1125,100 @@ mod tagging_condition_tests {
         assert_eq!(conditions.get("RequestObjectTag/env"), Some(&vec!["dev".to_string()]));
         assert_eq!(conditions.get("RequestObjectTagKeys"), Some(&vec!["env".to_string()]));
         assert!(!conditions.contains_key("RequestObjectTag/classification"));
+    }
+}
+
+#[cfg(test)]
+mod multipart_sse_tests {
+    use super::{multipart_sse_condition_values, multipart_sse_upload_id};
+    use crate::storage::request_markers::MultipartSseOperation;
+    use std::collections::HashMap;
+
+    #[test]
+    fn multipart_sse_upload_id_requires_routed_multipart_operation_shape() {
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::UploadPart, Some("partNumber=1&uploadId=abc")).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::UploadPartCopy, Some("uploadId=a%20b&partNumber=2")),
+            Some("a b".to_owned())
+        );
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploadId=abc")).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(multipart_sse_upload_id(MultipartSseOperation::UploadPart, Some("uploadId=abc")), None);
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::UploadPartCopy, Some("partNumber=&uploadId=abc")),
+            None
+        );
+        assert_eq!(multipart_sse_upload_id(MultipartSseOperation::UploadPart, Some("partNumber=1")), None);
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploadId=")),
+            None
+        );
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploadId=a&uploadId=b")),
+            None
+        );
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploads")),
+            None
+        );
+        assert_eq!(multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, None), None);
+    }
+
+    #[test]
+    fn multipart_sse_operation_only_matches_routed_multipart_operations() {
+        assert_eq!(
+            MultipartSseOperation::for_operation("UploadPart"),
+            Some(MultipartSseOperation::UploadPart)
+        );
+        assert_eq!(
+            MultipartSseOperation::for_operation("UploadPartCopy"),
+            Some(MultipartSseOperation::UploadPartCopy)
+        );
+        assert_eq!(
+            MultipartSseOperation::for_operation("CompleteMultipartUpload"),
+            Some(MultipartSseOperation::CompleteMultipartUpload)
+        );
+        for operation in [
+            "PutObject",
+            "CopyObject",
+            "CreateMultipartUpload",
+            "AbortMultipartUpload",
+            "ListParts",
+            "GetObject",
+        ] {
+            assert_eq!(MultipartSseOperation::for_operation(operation), None, "{operation}");
+        }
+    }
+
+    #[test]
+    fn multipart_sse_condition_values_use_managed_encryption_metadata() {
+        let managed = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
+            ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), "key-1".to_owned()),
+            ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), "true".to_owned()),
+            ("x-amz-meta-user".to_owned(), "ignored".to_owned()),
+        ]);
+        let values = multipart_sse_condition_values(&managed);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values.get("x-amz-server-side-encryption"), Some(&vec!["aws:kms".to_owned()]));
+        assert_eq!(values.get("x-amz-server-side-encryption-aws-kms-key-id"), Some(&vec!["key-1".to_owned()]));
+        assert!(!values.contains_key("x-amz-server-side-encryption-bucket-key-enabled"));
+        assert!(!values.contains_key("x-amz-meta-user"));
+
+        let ssec = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "AES256".to_owned()),
+            ("x-amz-server-side-encryption-customer-algorithm".to_owned(), "AES256".to_owned()),
+        ]);
+        assert!(
+            multipart_sse_condition_values(&ssec).is_empty(),
+            "SSE-C metadata must not satisfy a managed SSE condition"
+        );
+
+        assert!(multipart_sse_condition_values(&HashMap::new()).is_empty());
     }
 }

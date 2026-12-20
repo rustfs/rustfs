@@ -51,7 +51,9 @@ use super::{
     LanceManifestError, VectorIndexManifestSpec,
     files::KEY_BTREE_INDEX_NAME,
     filter::filter_expr,
-    schema::{FILTER_METADATA_COLUMN, KEY_COLUMN, PAYLOAD_METADATA_COLUMN, VECTOR_COLUMN, arrow_vector_schema},
+    schema::{
+        FILTER_METADATA_COLUMN, KEY_COLUMN, PAYLOAD_METADATA_COLUMN, TEXT_TERMS_COLUMN, VECTOR_COLUMN, arrow_vector_schema,
+    },
 };
 
 const ANN_MIN_ROWS: u64 = 1_024;
@@ -139,6 +141,8 @@ pub enum DatasetError {
     Manifest(#[from] LanceManifestError),
     #[error("Lance Dataset contains an invalid {column} value")]
     InvalidColumn { column: &'static str },
+    #[error("text search requires an index created with a text terms column")]
+    TextSearchRequiresNewIndex,
     #[error("Lance Dataset row offset exceeds the engine limit")]
     InvalidOffset,
     #[error("Lance Dataset query limit exceeds 10000")]
@@ -260,10 +264,20 @@ type VectorBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, Dataset
 
 pub(super) fn put(
     dataset: Arc<Dataset>,
-    batch: RecordBatch,
+    mut batch: RecordBatch,
     handler: Arc<dyn CommitHandler>,
 ) -> BoxFuture<'static, Result<Dataset, DatasetError>> {
     Box::pin(async move {
+        // Match the validated base so older readers can reopen new fragments on rollback.
+        if dataset.schema().field(TEXT_TERMS_COLUMN).is_none() {
+            let terms = batch.schema().index_of(TEXT_TERMS_COLUMN)?;
+            if batch.column(terms).null_count() != batch.num_rows() {
+                return Err(DatasetError::InvalidColumn {
+                    column: TEXT_TERMS_COLUMN,
+                });
+            }
+            batch.remove_column(terms);
+        }
         let uncommitted = MergeInsertBuilder::try_new(dataset.clone(), vec![KEY_COLUMN.to_string()])?
             .when_matched(WhenMatched::UpdateAll)
             .when_not_matched(WhenNotMatched::InsertAll)

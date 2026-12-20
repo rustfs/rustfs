@@ -159,6 +159,10 @@ mod existing_object_tag_policy_test;
 #[cfg(test)]
 mod conditional_write_policy_test;
 
+/// Managed SSE conditions on multipart initiation and later parts (E2E, `rustfs/rustfs#10519`).
+#[cfg(test)]
+mod multipart_sse_policy_conditions_test;
+
 #[cfg(test)]
 mod sts_query_compat_test;
 

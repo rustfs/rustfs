@@ -476,7 +476,7 @@ pub mod data_usage {
     };
     #[cfg(feature = "test-util")]
     pub use crate::data_usage::seed_bucket_usage_memory_for_test;
-    pub use crate::data_usage::{AdminUsageSnapshot, load_admin_usage_snapshot};
+    pub use crate::data_usage::{AdminUsageSnapshot, ObservedBucketUsage, load_admin_usage_snapshot};
     pub use crate::data_usage::{
         BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME, PutUsageReceipt,
         apply_bucket_usage_memory_overlay, compute_bucket_usage, init_compression_total_memory_from_backend,
@@ -675,8 +675,8 @@ pub mod object {
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
     pub use crate::store::{
-        PrepareSelectObjectSnapshotError, PreparedGetObjectReader, SelectObjectSnapshot, SelectObjectSnapshotReadError,
-        SnapshotConsistencyError,
+        ActiveMultipartPart, CompletedMultipartObject, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
+        SelectObjectSnapshot, SelectObjectSnapshotReadError, SnapshotConsistencyError,
     };
 
     #[cfg(feature = "test-util")]
@@ -756,12 +756,12 @@ pub mod rpc {
         SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing,
         ScannerDirtyUsageAcknowledgement, ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot,
         ScannerPublicationLease, ScannerScopedDirtyUsageAckEntry, StreamAuthMacTemplate, StreamAuthVersion,
-        StreamResponseAuthDomain, TONIC_RPC_PREFIX, TonicInterceptor, build_put_file_auth_trailer,
-        check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options,
-        encode_heal_bucket_rpc_options, encode_stream_auth_data_frame, encode_stream_auth_eof_frame, gen_signature_headers,
-        gen_tonic_replay_scope_headers, gen_tonic_signature_headers, gen_tonic_signature_interceptor, hash_canonical_body,
-        node_service_time_out_client, node_service_time_out_client_no_auth, normalize_tonic_rpc_audience,
-        peer_observed_fleet_capability, rpc_auth_is_resource_exhausted, rpc_background_admission,
+        StreamResponseAuthDomain, StreamResponseAuthSealer, StreamResponseAuthVersion, TONIC_RPC_PREFIX, TonicInterceptor,
+        build_put_file_auth_trailer, check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer,
+        decode_heal_bucket_rpc_options, encode_heal_bucket_rpc_options, encode_stream_auth_data_frame,
+        encode_stream_auth_eof_frame, gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers,
+        gen_tonic_signature_interceptor, hash_canonical_body, node_service_time_out_client, node_service_time_out_client_no_auth,
+        normalize_tonic_rpc_audience, peer_observed_fleet_capability, rpc_auth_is_resource_exhausted, rpc_background_admission,
         set_tonic_canonical_body_digest, sign_ns_scanner_capability, sign_ns_scanner_capability_with_checkpoint_coverage,
         sign_ns_scanner_capability_with_durable_progress, sign_ns_scanner_capability_with_tier_registry_generation,
         sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,

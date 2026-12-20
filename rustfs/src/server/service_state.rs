@@ -37,6 +37,20 @@ pub enum ShutdownSignal {
 }
 
 impl ShutdownSignal {
+    // Register synchronously so a signal delivered before the first poll is retained.
+    #[cfg(unix)]
+    pub(crate) fn listen() -> impl Future<Output = Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let sigterm = signal(SignalKind::terminate()).expect("failed to create SIGTERM signal handler");
+        let sigint = signal(SignalKind::interrupt()).expect("failed to create SIGINT signal handler");
+        wait_for_unix_shutdown(sigterm, sigint)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) async fn listen() -> Self {
+        wait_for_shutdown().await
+    }
+
     pub fn log_label(&self) -> &'static str {
         match self {
             ShutdownSignal::CtrlC => "Ctrl-C",
@@ -59,10 +73,14 @@ pub enum ServiceState {
 
 #[cfg(unix)]
 pub async fn wait_for_shutdown() -> ShutdownSignal {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to create SIGTERM signal handler");
-    let mut sigint = signal(SignalKind::interrupt()).expect("failed to create SIGINT signal handler");
+    ShutdownSignal::listen().await
+}
 
+#[cfg(unix)]
+async fn wait_for_unix_shutdown(
+    mut sigterm: tokio::signal::unix::Signal,
+    mut sigint: tokio::signal::unix::Signal,
+) -> ShutdownSignal {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             info!("RustFS Received Ctrl-C signal");
@@ -275,6 +293,43 @@ impl Default for ServiceStateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_listener_retains_sigterm_before_first_poll() {
+        use rustix::process::{Signal, getpid, kill_process};
+        use std::process::Command;
+
+        const CHILD: &str = "RUSTFS_TEST_EARLY_TERM_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate the real signal from the test runner and other tests.
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "server::service_state::tests::shutdown_listener_retains_sigterm_before_first_poll",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run signal test in a child process");
+            assert!(
+                output.status.success(),
+                "child exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("received early SIGTERM"));
+            return;
+        }
+
+        let listener = ShutdownSignal::listen();
+        kill_process(getpid(), Signal::TERM).expect("signal this test child");
+        let signal = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .expect("SIGTERM must be retained through startup");
+        assert!(matches!(signal, ShutdownSignal::Sigterm));
+        println!("received early SIGTERM");
+    }
 
     #[test]
     fn test_service_state_manager() {

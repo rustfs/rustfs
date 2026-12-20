@@ -88,6 +88,24 @@ The pass has a 10-second work deadline, followed by at most five seconds to stop
 
 After cleanup, rerun the check and explicitly retry tier deletion. A retry request never creates a persistent task to delete the tier configuration automatically.
 
+## Monitoring or cancelling an active tier mutation
+
+A non-force tier removal can spend more than 15 minutes checking current objects, historical versions and persisted work for references to the tier. Each unit of completed scan work renews the 15-minute idle deadline. A scan that makes no progress for the full interval stops and reports HTTP 504 with `TierProofStalled`. The original tier remains configured after a successful abort. A backend, disk or authorization error keeps its existing error semantics.
+
+Use a signed request for these management operations.
+
+| Operation | Method and path | Permission |
+| --- | --- | --- |
+| Read the active mutation | `GET /rustfs/admin/v3/tier/{tier}/mutation` | `admin:ListTier` |
+| Read a specific mutation | `GET /rustfs/admin/v3/tier/{tier}/mutations/{mutationId}` | `admin:ListTier` |
+| Request cancellation | `DELETE /rustfs/admin/v3/tier/{tier}/mutations/{mutationId}` | `admin:SetTier` |
+
+Record the UUID returned by the first request. Use that same UUID in later status and cancellation requests to avoid targeting a replacement operation. The response includes its state, progress sequence and milliseconds since the last advance. A node that does not own the scan reports the most recent published snapshot. A cancelled or completed mutation remains queryable by ID for at least 20 minutes after cleanup. A wrong tier or unknown UUID returns `TierMutationNotFound`.
+
+Once cancellation is accepted, the original request returns HTTP 409 with `TierMutationCancelled` after cleanup. The cancellation request itself returns HTTP 202 while cancellation is in progress and HTTP 200 after it is complete. Once a timeout or commit wins the decision, cancellation returns HTTP 409 with `TierMutationNotCancelable`. A `TierMutationCleanupPending` response includes the UUID for checking the outcome as recovery converges. Disconnecting the original client leaves the service-side task running.
+
+In a rolling upgrade, crossing the original Prepared deadline requires the active coordinator and all participating peers to support mutation ownership. A missing capability or a changed peer generation keeps the original expiration check. Restarting a coordinator relinquishes its ownership and lets recovery resolve the durable decision.
+
 ## Metadata key conventions
 
 Internal metadata is stored under both `x-rustfs-internal-<suffix>` and `x-minio-internal-<suffix>` for MinIO interoperability. `get_bytes` prefers the RustFS key and falls back to the MinIO key.

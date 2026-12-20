@@ -26,6 +26,8 @@ class FakeS3:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.objects: dict[tuple[str, str], int] = {}
+        self.versions: dict[tuple[str, str], list[dict]] = {}
+        self.versioning: str | None = None
         self.uploads: dict[tuple[str, str, str], dict[int, int]] = {}
         self.fail_puts: set[str] = set()
         self.fail_upload_parts: set[tuple[str, int]] = set()
@@ -37,7 +39,70 @@ class FakeS3:
             raise FakeError("InternalError")
         with self.lock:
             self.objects[(Bucket, Key)] = len(Body)
+            if self.versioning == "Enabled":
+                self.versions.setdefault((Bucket, Key), []).append(
+                    {"Key": Key, "VersionId": uuid.uuid4().hex, "Size": len(Body), "IsDeleteMarker": False}
+                )
         return {}
+
+    def get_bucket_versioning(self, Bucket, **kwargs):
+        with self.lock:
+            return {"Status": self.versioning} if self.versioning else {}
+
+    def put_bucket_versioning(self, Bucket, VersioningConfiguration, **kwargs):
+        with self.lock:
+            self.versioning = VersioningConfiguration["Status"]
+        return {}
+
+    def delete_object(self, Bucket, Key, VersionId=None, **kwargs):
+        with self.lock:
+            if VersionId:
+                records = self.versions.get((Bucket, Key), [])
+                self.versions[(Bucket, Key)] = [record for record in records if record["VersionId"] != VersionId]
+                self.refresh_latest(Bucket, Key)
+            elif self.versioning == "Enabled":
+                self.versions.setdefault((Bucket, Key), []).append(
+                    {"Key": Key, "VersionId": uuid.uuid4().hex, "Size": 0, "IsDeleteMarker": True}
+                )
+                self.objects.pop((Bucket, Key), None)
+            else:
+                self.objects.pop((Bucket, Key), None)
+        return {}
+
+    def refresh_latest(self, Bucket, Key):
+        records = [record for record in self.versions.get((Bucket, Key), []) if not record["IsDeleteMarker"]]
+        if records:
+            self.objects[(Bucket, Key)] = records[-1]["Size"]
+        else:
+            self.objects.pop((Bucket, Key), None)
+
+    def list_object_versions(self, Bucket, Prefix="", MaxKeys=1000, KeyMarker=None, VersionIdMarker=None, **kwargs):
+        with self.lock:
+            entries = []
+            for bucket, key in sorted(self.versions):
+                if bucket != Bucket or not key.startswith(Prefix):
+                    continue
+                entries.extend((key, record) for record in reversed(self.versions[(bucket, key)]))
+            start = 0
+            if KeyMarker:
+                for index, (key, record) in enumerate(entries):
+                    if key == KeyMarker and (VersionIdMarker is None or record["VersionId"] == VersionIdMarker):
+                        start = index + 1
+                        break
+                    if key > KeyMarker:
+                        start = index
+                        break
+            page = entries[start : start + MaxKeys]
+            truncated = start + len(page) < len(entries)
+            response = {
+                "Versions": [record for _, record in page if not record["IsDeleteMarker"]],
+                "DeleteMarkers": [record for _, record in page if record["IsDeleteMarker"]],
+                "IsTruncated": truncated,
+            }
+            if truncated and page:
+                response["NextKeyMarker"] = page[-1][0]
+                response["NextVersionIdMarker"] = page[-1][1]["VersionId"]
+            return response
 
     def list_objects_v2(self, Bucket, Prefix="", MaxKeys=1000, ContinuationToken=None):
         with self.lock:
@@ -65,10 +130,18 @@ class FakeS3:
         with self.lock:
             for item in Delete["Objects"]:
                 key = item["Key"]
+                version_id = item.get("VersionId")
                 if key in self.fail_delete_keys:
                     errors.append({"Key": key, "Code": "AccessDenied"})
                     continue
-                self.objects.pop((Bucket, key), None)
+                if version_id:
+                    records = self.versions.get((Bucket, key), [])
+                    self.versions[(Bucket, key)] = [
+                        record for record in records if record["VersionId"] != version_id
+                    ]
+                    self.refresh_latest(Bucket, key)
+                else:
+                    self.objects.pop((Bucket, key), None)
                 deleted.append({"Key": key})
         return {"Deleted": deleted, "Errors": errors}
 
@@ -236,6 +309,68 @@ class MultipartWorkloadTests(unittest.TestCase):
         self.assertEqual(client.uploads, {})
 
 
+class ChurnWorkloadTests(unittest.TestCase):
+    def test_churn_writes_versions_and_leaves_delete_markers(self):
+        client = FakeS3()
+        args = make_args(
+            "churn",
+            churn_keys=3,
+            churn_cycles=2,
+            versions_per_cycle=2,
+            object_size=8,
+            batch_size=2,
+            concurrency=2,
+            run_id="run",
+        )
+        document = workload.execute(args, client)
+
+        result = document["workloads"][0]
+        self.assertEqual(result["summary"]["versions_written"], 12)
+        self.assertEqual(result["summary"]["delete_markers_written"], 6)
+        self.assertEqual(result["summary"]["versions_deleted"], 12)
+        self.assertEqual(result["verification"]["observed_delete_markers"], 6)
+        self.assertEqual(result["verification"]["remaining_versions"], 0)
+        self.assertTrue(result["verification"]["passed"])
+        self.assertEqual(client.versioning, "Enabled")
+
+    def test_churn_reports_batch_delete_errors(self):
+        client = FakeS3()
+        client.fail_delete_keys.add("perf/runs/run/churn/00000000")
+        args = make_args(
+            "churn",
+            churn_keys=1,
+            churn_cycles=1,
+            versions_per_cycle=1,
+            object_size=4,
+            batch_size=1,
+            concurrency=1,
+            run_id="run",
+        )
+        with self.assertRaises(workload.WorkloadError):
+            workload.execute(args, client)
+
+    def test_churn_can_require_existing_versioning(self):
+        client = FakeS3()
+        args = make_args(
+            "churn",
+            churn_keys=1,
+            churn_cycles=1,
+            versions_per_cycle=1,
+            object_size=4,
+            batch_size=1,
+            concurrency=1,
+            enable_versioning=False,
+            run_id="run",
+        )
+        with self.assertRaises(workload.WorkloadError):
+            workload.execute(args, client)
+
+    def test_churn_cycles_must_be_positive(self):
+        args = make_args("churn", churn_cycles=0)
+        with self.assertRaises(workload.WorkloadError):
+            workload.validate(args)
+
+
 class DocumentTests(unittest.TestCase):
     def test_endpoint_is_omitted_by_default(self):
         document = workload.execute(make_args("list", seed_objects=1, page_size=1, object_size=4), FakeS3())
@@ -260,10 +395,15 @@ class DocumentTests(unittest.TestCase):
             uploads=1,
             parts=1,
             part_size=1024,
+            churn_keys=2,
+            churn_cycles=1,
+            versions_per_cycle=1,
             run_id="run",
         )
         document = workload.execute(args, client)
-        self.assertEqual([item["name"] for item in document["workloads"]], ["list", "delete", "multipart"])
+        self.assertEqual(
+            [item["name"] for item in document["workloads"]], ["list", "delete", "multipart", "churn"]
+        )
         self.assertTrue(all(item["verification"]["passed"] for item in document["workloads"]))
 
     def test_write_document_replaces_the_target_atomically(self):

@@ -666,9 +666,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-config"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86856edf80d4bea9dbc2bd92da89fc2dbdf5f67d2cb2cd365f62da9bc15c71e9"
+checksum = "9df454a9e18966698c6ec1900d4aba3aa43541c32f11ee88869f292b2b24218d"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -697,9 +697,9 @@ dependencies = [
 
 [[package]]
 name = "aws-credential-types"
-version = "1.3.2"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d13ca97060325a6f08feaad87d4a65c850192fd7b10372cd1f79d1f7d5a569e5"
+checksum = "60b269bb580b71471e58925320df40a5d1ab49d2f07ba4dd48ba003c0843de1e"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -732,9 +732,9 @@ dependencies = [
 
 [[package]]
 name = "aws-runtime"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e19a9e6a500fd13da1d4393b018b22d499c49fa5cff09bd03499f603840d442"
+checksum = "730a879a9973a41ab3800ac7a163740dd8be0d67b4406e063b33b166a3a2d203"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -752,15 +752,16 @@ dependencies = [
  "http-body",
  "percent-encoding",
  "pin-project-lite",
+ "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "aws-sdk-kms"
-version = "1.136.0"
+version = "1.137.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3da39940501e1f595a44ea539ea8c4ea48b949aa6d1a4d4dc0c7d22504b9db6"
+checksum = "16e101694d94c30d74974de7f2a1e3776cd06355f7f12007234a2809bae8d250"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -781,9 +782,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-s3"
-version = "1.165.0"
+version = "1.166.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91d26dd3929e7ae497fdd189a29c64cfb7f55450fac26e4fc6863dbe1cb9299a"
+checksum = "925a9726e5fe902890ff1932e68528a178cea0076bd8a87c68208682c3ffc057"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -817,9 +818,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sso"
-version = "1.125.0"
+version = "1.126.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac641cbd2145bcc3ffc796ee68e6c695da576842171be932f514564fc213b6b8"
+checksum = "82671b3f4e9108a4528ff2d5ef8d4f035335866ca4c80788b683591840bbc0ba"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -840,9 +841,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ssooidc"
-version = "1.127.0"
+version = "1.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb63389f2e6fe09c3fbba534c449dd86a5e57bfba5d813c09ca5f600cff63690"
+checksum = "a09803cdc7ba08fedfa215e77a6e70a0366ad43727c757c199cb5f8a08126385"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -863,9 +864,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sts"
-version = "1.133.0"
+version = "1.134.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8e5f7ff68c17b938bbe2250af11a4322dc9be88ce6776ca114eef90ea97247e"
+checksum = "7dd4e2ecf80cca5a6d51ce42e870c8d4ae81e9d4c3b0f9c96ec57b3e051c1e42"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -889,9 +890,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4"
-version = "1.7.0"
+version = "1.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "662b23f91d63437d26325d075a7415106cc5d92f5ae9a0352bbf76bf72dfd73c"
+checksum = "cc0965153de30a2a1e07b331cc1b2007cb420dafbdf94ce92dd2faf9d18e8e5b"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-eventstream",
@@ -1269,9 +1270,9 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "9.1.5"
+version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -1680,15 +1681,6 @@ checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
 dependencies = [
  "digest 0.10.7",
  "spin 0.10.1",
-]
-
-[[package]]
-name = "crc32c"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
-dependencies = [
- "rustc_version",
 ]
 
 [[package]]
@@ -3509,9 +3501,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.27.10"
+version = "0.27.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
 dependencies = [
  "http",
  "hyper",
@@ -3935,20 +3927,19 @@ dependencies = [
 
 [[package]]
 name = "kafka-protocol"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "099d5c2f1b40cd830cbf18ca4d2a0805f2875b811ca18f0372b2433e68fe2dda"
+checksum = "eed844b4c0410899a27dc2c54601a23340417486344e00e59c5abe7fd37d0b96"
 dependencies = [
  "anyhow",
  "bytes",
- "crc",
- "crc32c",
+ "crc-fast",
  "flate2",
  "indexmap",
  "lz4",
  "snap",
  "uuid",
- "zstd 0.13.4",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -5771,9 +5762,9 @@ dependencies = [
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -6046,12 +6037,14 @@ dependencies = [
  "rustfs-filemeta",
  "rustfs-heal",
  "rustfs-heal-contracts",
+ "rustfs-io-metrics",
  "rustfs-kms",
  "rustfs-lifecycle",
  "rustfs-notify",
  "rustfs-policy",
  "rustfs-replication",
  "rustfs-rio",
+ "rustfs-s3-ops",
  "rustfs-s3express",
  "rustfs-s3select-api",
  "rustfs-s3select-query",
@@ -6072,7 +6065,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.75.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
+source = "git+https://github.com/rustfs/gateway.git?rev=7361d2d7147f8d5ede72bd04f871d00d5039711b#7361d2d7147f8d5ede72bd04f871d00d5039711b"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6086,6 +6079,7 @@ dependencies = [
  "rustfs-gateway-xml",
  "serde",
  "serde_json",
+ "simdutf8",
  "subtle",
  "zeroize",
 ]
@@ -6093,7 +6087,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
+source = "git+https://github.com/rustfs/gateway.git?rev=7361d2d7147f8d5ede72bd04f871d00d5039711b#7361d2d7147f8d5ede72bd04f871d00d5039711b"
 dependencies = [
  "hmac 0.13.0",
  "http",
@@ -6113,7 +6107,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.19.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
+source = "git+https://github.com/rustfs/gateway.git?rev=7361d2d7147f8d5ede72bd04f871d00d5039711b#7361d2d7147f8d5ede72bd04f871d00d5039711b"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -6125,7 +6119,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
+source = "git+https://github.com/rustfs/gateway.git?rev=7361d2d7147f8d5ede72bd04f871d00d5039711b#7361d2d7147f8d5ede72bd04f871d00d5039711b"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6135,8 +6129,8 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-types"
-version = "0.50.0+aws.2026-12-10"
-source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
+version = "0.51.0+aws.2026-12-10"
+source = "git+https://github.com/rustfs/gateway.git?rev=7361d2d7147f8d5ede72bd04f871d00d5039711b#7361d2d7147f8d5ede72bd04f871d00d5039711b"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6144,11 +6138,13 @@ dependencies = [
  "hex",
  "http",
  "md-5",
+ "memchr",
  "percent-encoding",
  "rustfs-gateway-stream",
  "rustfs-gateway-xml",
  "sha1 0.11.0",
  "sha2 0.11.3",
+ "simdutf8",
  "time",
  "twox-hash",
  "unicode-normalization",
@@ -6158,7 +6154,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.5.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
+source = "git+https://github.com/rustfs/gateway.git?rev=7361d2d7147f8d5ede72bd04f871d00d5039711b#7361d2d7147f8d5ede72bd04f871d00d5039711b"
 dependencies = [
  "quick-xml",
 ]
@@ -6233,9 +6229,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kafka"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d66b41fff6ef985a310f7dac070fda947b7588e56decd837084c41edc24841a0"
+checksum = "e0dce92535f5f979ef06ac693801774fb622c9792356d4f1d21574b461f0b6e3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6258,9 +6254,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kafka-async"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ceb19d7045aa067259792637be2f72c971aece9ccaf7f6c76ec7ac272904d37"
+checksum = "08fc52d50e303698e9ab639a75d320d5ad8a6e6daacfa0f17164d766d1ea1024"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7318,9 +7314,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
@@ -7841,9 +7837,9 @@ dependencies = [
 
 [[package]]
 name = "tonic"
-version = "0.14.10"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
+checksum = "1dfb7aff91a5e87d127cd57d64b28c318ecce73f8c494cdfa3dede165eaa5064"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7873,9 +7869,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.10"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
+checksum = "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc"
 dependencies = [
  "bytes",
  "prost 0.14.6",
@@ -7933,9 +7929,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",

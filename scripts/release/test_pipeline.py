@@ -43,8 +43,9 @@ def run_metadata(run_id, file, sha):
             "repository": {"full_name": c.REPOSITORY}}
 
 
-def fixture(directory, selection="all"):
+def fixture(directory, selection="all", version="1.2.3"):
     value = inputs()
+    value.update(version=version, candidate_id=f"{version}-preview.{value['origin_run_number']}")
     value["plan_sha256"] = c.digest(c.read_json(ROOT / ".config/release-validation-plan.json"))
     runs = {70: run_metadata(70, "release-candidate.yml", value["workflow_sha"]),
             80: run_metadata(80, "release-complete.yml", "c" * 40)}
@@ -78,6 +79,44 @@ class CertificationTests(unittest.TestCase):
         _, summary = pipeline.certify(self.value, self.path, self.runs, "full")
         self.assertTrue(summary["publish_allowed"])
         self.assertEqual(len(summary["required_cases"]), 18)
+        self.assertEqual(len(pipeline.aliases(self.value)), 6)
+
+    def test_prereleases_certify_linux_and_upgrades_only_after_completion(self):
+        for channel in ("alpha", "beta", "rc", "preview"):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                value, runs = fixture(path, "linux", f"1.2.3-{channel}.1")
+                _, partial = pipeline.certify(value, path, runs, "linux")
+                self.assertFalse(partial["publish_allowed"])
+                candidate, full = pipeline.certify(value, path, runs, "full")
+                c.write_json(path / "inputs.json", value)
+                c.main(["assemble", "--inputs", str(path / "inputs.json"), "--directory", str(path),
+                        "--output", str(path / "candidate.json")])
+                self.assertEqual(c.read_json(path / "candidate.json"), candidate)
+                self.assertEqual(candidate["release_profile"], "prerelease")
+                self.assertTrue(full["publish_allowed"])
+                self.assertEqual(full["scope"], "full")
+                self.assertEqual(full["required_cases"], partial["required_cases"])
+                self.assertEqual(len(full["required_cases"]), 14)
+                self.assertEqual({case["case_id"] for case in full["required_cases"] if case["lane"] == "upgrade"},
+                                 set(verify.UPGRADES))
+                self.assertEqual(pipeline.aliases(value), {
+                    f"rustfs-{target}-latest.zip": f"rustfs-{target}-v{value['version']}.zip" for target in c.LINUX})
+
+    def test_prerelease_rejects_missing_receipts_or_an_extra_desktop_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            value, runs = fixture(path, "linux", "1.2.3-preview.2")
+            for name in ("identity-linux-x86_64-gnu-startup.json", "upgrade-linux-x86_64-gnu-direct-upgrade.json"):
+                receipt = path / name
+                original = receipt.read_bytes()
+                receipt.unlink()
+                with self.assertRaisesRegex(ValueError, "missing_case"):
+                    pipeline.certify(value, path, runs, "full")
+                receipt.write_bytes(original)
+            archive(path, "windows-x86_64", value)
+            with self.assertRaisesRegex(ValueError, "archive"):
+                pipeline.certify(value, path, runs, "full")
 
     def test_linux_only_cannot_authorize_release(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -537,6 +576,27 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertEqual(value["jobs"][name]["needs"], "acceptance")
             self.assertNotIn("secrets", value["jobs"][name])
         self.assertEqual(set(value["jobs"]["seal"]["needs"]), {"acceptance", "desktop", "packages", "images", "chart"})
+        jobs = value["jobs"]
+        self.assertEqual(jobs["acceptance"]["outputs"]["desktop_required"], "${{ steps.accept.outputs.desktop_required }}")
+        self.assertEqual(jobs["desktop"]["if"], "needs.acceptance.outputs.desktop_required == 'true'")
+        guard = jobs["seal"]["if"]
+        self.assertIn("!cancelled()", guard)
+        for name in ("acceptance", "packages", "images", "chart"):
+            self.assertIn(f"needs.{name}.result == 'success' &&", guard)
+        self.assertIn("needs.acceptance.outputs.desktop_required == 'true' && needs.desktop.result == 'success'", guard)
+        self.assertIn("needs.acceptance.outputs.desktop_required == 'false' && needs.desktop.result == 'skipped'", guard)
+
+    def test_desktop_decision_uses_public_version_not_internal_candidate_name(self):
+        for version, expected in (("1.2.3", "true"), ("1.2.3-preview.2", "false")):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                value, runs = fixture(path, "linux", version)
+                output = path / "outputs"
+                with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
+                        patch.object(pipeline, "current_run", return_value=runs[80]), \
+                        patch.object(pipeline, "load_linux", return_value=(value, runs[70])):
+                    pipeline.complete_prepare(70, "d" * 64, "https://github.com/rustfs/backlog/issues/3491", path)
+                self.assertIn(f"desktop_required={expected}", output.read_text().splitlines())
 
     def test_only_publisher_has_release_writes_and_never_builds(self):
         value = workflow("release-publish.yml")
@@ -563,6 +623,57 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertNotIn("continue-on-error", job)
                 for step in job.get("steps", []):
                     self.assertNotIn("continue-on-error", step)
+
+    def test_image_signing_and_github_attestations_precede_finalization(self):
+        publish_workflow = workflow("release-publish.yml")
+        jobs = publish_workflow["jobs"]
+        self.assertNotIn("id-token", jobs["verify"].get("permissions") or {})
+        self.assertNotIn("attestations", jobs["verify"].get("permissions") or {})
+        version = jobs["version"]
+        self.assertEqual(version["permissions"]["id-token"], "write")
+        self.assertEqual(version["permissions"]["attestations"], "write")
+        self.assertEqual(jobs["channels"]["permissions"]["attestations"], "read")
+        self.assertNotIn("id-token", jobs["channels"]["permissions"])
+
+        steps = version["steps"]
+        names = [step.get("name") for step in steps]
+        promote = names.index("Promote verified version")
+        finalize = names.index("Finalize verified publication")
+        self.assertEqual(steps[promote]["id"], "promote")
+        self.assertIn("publish.py version", steps[promote]["run"])
+        self.assertIn("publish.py finalize", steps[finalize]["run"])
+        attestations = [index for index, step in enumerate(steps) if step.get("uses", "").startswith("actions/attest@")]
+        self.assertEqual(len(attestations), 4)
+        self.assertLess(promote, min(attestations))
+        self.assertLess(max(attestations), finalize)
+        for index in attestations:
+            step = steps[index]
+            self.assertEqual(step["uses"], "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6")
+            self.assertTrue(step["if"].startswith("steps.promote.outputs."))
+            self.assertIs(step["with"]["create-storage-record"], False)
+            self.assertNotIn("push-to-registry", step["with"])
+        self.assertEqual({steps[index]["if"] for index in attestations}, {
+            f"steps.promote.outputs.{label}_{variant}_needed == 'true'"
+            for label in ("provenance", "sbom") for variant in ("musl", "gnu")
+        })
+        provenance = [steps[index]["with"] for index in attestations if "predicate-type" in steps[index]["with"]]
+        sbom = [steps[index]["with"] for index in attestations if "sbom-path" in steps[index]["with"]]
+        self.assertEqual(len(provenance), 2)
+        self.assertEqual(len(sbom), 2)
+        for item in provenance:
+            self.assertEqual(item["predicate-type"], "https://slsa.dev/provenance/v1")
+            self.assertEqual(item["predicate-path"], "attestation/provenance-predicate.json")
+        for item in sbom:
+            self.assertEqual(item["sbom-path"], "sealed/rustfs-${{ needs.verify.outputs.version }}.sbom.cdx.json")
+        self.assertEqual({item["subject-checksums"] for item in provenance + sbom},
+                         {"attestation/subject-musl.txt", "attestation/subject-gnu.txt"})
+
+        seal = workflow("release-complete.yml")["jobs"]["seal"]
+        self.assertEqual(seal["permissions"], {"contents": "read", "actions": "read", "id-token": "write"})
+        self.assertNotIn("secrets", seal)
+        for job in (seal, version, jobs["channels"]):
+            runs = [step.get("run", "") for step in job["steps"]]
+            self.assertTrue(any("scripts/release/install_cosign.sh" in run for run in runs))
 
 
 class ImageWorkflowTests(unittest.TestCase):

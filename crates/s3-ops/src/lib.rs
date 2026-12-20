@@ -93,6 +93,7 @@ pub enum S3Operation {
     PostObject,
     DeleteBucketNotificationConfiguration,
     DeleteBucketLogging,
+    GetPart,
     CreateSession,
     ListDirectoryBuckets,
     RenameObject,
@@ -147,7 +148,7 @@ impl EventMapping {
 }
 
 impl S3Operation {
-    pub const ALL: [Self; 87] = [
+    pub const ALL: [Self; 88] = [
         Self::AbortMultipartUpload,
         Self::CompleteMultipartUpload,
         Self::CopyObject,
@@ -224,6 +225,7 @@ impl S3Operation {
         Self::PostObject,
         Self::DeleteBucketNotificationConfiguration,
         Self::DeleteBucketLogging,
+        Self::GetPart,
         Self::CreateSession,
         Self::ListDirectoryBuckets,
         Self::RenameObject,
@@ -320,6 +322,7 @@ impl S3Operation {
             Self::SelectObjectContent => "s3:SelectObjectContent",
             Self::UploadPart => "s3:UploadPart",
             Self::UploadPartCopy => "s3:UploadPartCopy",
+            Self::GetPart => "s3:GetPart",
             Self::CreateSession => "s3express:CreateSession",
             Self::ListDirectoryBuckets => "s3express:ListAllMyDirectoryBuckets",
             Self::RenameObject => "s3express:RenameObject",
@@ -347,6 +350,7 @@ impl S3Operation {
             Self::DeleteObject => EventMapping::DeleteObject,
             Self::DeleteObjects => EventMapping::DeleteObjects,
             Self::GetObject => EventMapping::Single(EventName::ObjectAccessedGet),
+            Self::GetPart => EventMapping::None,
             Self::GetObjectAttributes => EventMapping::Single(EventName::ObjectAccessedAttributes),
             Self::GetObjectLegalHold => EventMapping::Single(EventName::ObjectAccessedGetLegalHold),
             Self::GetObjectRetention => EventMapping::Single(EventName::ObjectAccessedGetRetention),
@@ -411,7 +415,6 @@ impl S3Operation {
             | Self::PutBucketWebsite
             | Self::PutObjectLockConfiguration
             | Self::PutPublicAccessBlock
-            | Self::UploadPart
             | Self::UploadPartCopy
             | Self::CreateSession
             | Self::ListDirectoryBuckets
@@ -424,6 +427,7 @@ impl S3Operation {
             | Self::GetBucketMetricsConfiguration
             | Self::ListBucketMetricsConfigurations
             | Self::DeleteBucketMetricsConfiguration => EventMapping::None,
+            Self::UploadPart => EventMapping::Single(EventName::MultipartUploadPartUploaded),
         }
     }
 
@@ -456,6 +460,7 @@ pub fn event_name_to_s3_operation(event_name: EventName) -> Option<S3Operation> 
         EventName::ObjectRestorePost => Some(S3Operation::RestoreObject),
         EventName::ObjectRemovedAbortMultipartUpload => Some(S3Operation::AbortMultipartUpload),
         EventName::ObjectCreatedCreateMultipartUpload => Some(S3Operation::CreateMultipartUpload),
+        EventName::MultipartUploadPartUploaded => Some(S3Operation::UploadPart),
         EventName::ObjectRemovedDeleteObjects => Some(S3Operation::DeleteObjects),
         _ => None,
     }
@@ -501,7 +506,7 @@ pub fn is_object_removed_event(event_name: EventName) -> bool {
 
 /// Returns the event mask that matches both PUT and POST object-created events.
 #[inline]
-pub fn put_object_created_event_mask() -> u64 {
+pub fn put_object_created_event_mask() -> u128 {
     EventName::ObjectCreatedPut.mask() | EventName::ObjectCreatedPost.mask()
 }
 
@@ -623,7 +628,6 @@ mod tests {
             S3Operation::PutBucketNotificationConfiguration,
             S3Operation::PutBucketRequestPayment,
             S3Operation::PutBucketWebsite,
-            S3Operation::UploadPart,
         ];
         for op in unmapped {
             assert_eq!(op.to_event_name(), None);

@@ -87,11 +87,41 @@ where
 }
 
 pub fn run_process() -> ExitCode {
+    if let Some(exit_code) = try_run_lightweight_health_subcommand() {
+        return exit_code;
+    }
     #[cfg(not(feature = "internode-transport"))]
     let run = run_process_on_current_thread;
     #[cfg(feature = "internode-transport")]
     let run = || run_process_on_current_thread(None);
     run_on_startup_thread(run)
+}
+
+/// Short-circuit `rustfs health` before allocating the 8 MiB startup stack or
+/// multi-threaded server Tokio runtime so periodic container `exec` probes stay fast.
+fn try_run_lightweight_health_subcommand() -> Option<ExitCode> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) != Some("health") {
+        return None;
+    }
+    if let Err(err) = bootstrap_external_prefix_compat() {
+        emit_fatal_stderr("Environment prefix bootstrap failed", err);
+        return Some(ExitCode::FAILURE);
+    }
+    match Opt::parse_command(raw_args) {
+        Ok(CommandResult::Health(opts)) => match crate::health_probe::run_health_probe_cli(&opts) {
+            Ok(()) => Some(ExitCode::SUCCESS),
+            Err(err) => {
+                emit_fatal_stderr("Health probe failed", err);
+                Some(ExitCode::FAILURE)
+            }
+        },
+        Ok(_) => None,
+        Err(err) => {
+            emit_fatal_stderr("Command parse failed", err);
+            Some(ExitCode::FAILURE)
+        }
+    }
 }
 
 /// Run `f` on a thread whose stack is [`STARTUP_THREAD_STACK_SIZE`] on every
@@ -112,8 +142,13 @@ fn run_on_startup_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'stat
 fn run_process_on_current_thread(#[cfg(feature = "internode-transport")] build: Option<BuildPeerTransport>) -> ExitCode {
     crate::storage_api::set_build_commit_id(crate::version::get_commit_id());
     crate::connect::ensure_connect_host_installed();
-    // Building the process runtime is a startup fatal boundary.
-    let (runtime, dial9_guard) = crate::server::build_tokio_runtime().expect("Failed to build Tokio runtime");
+    let (runtime, dial9_guard) = match crate::server::build_tokio_runtime() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            emit_fatal_stderr("Server startup failed", err);
+            return ExitCode::FAILURE;
+        }
+    };
     let result = runtime.block_on(async_main(
         #[cfg(feature = "internode-transport")]
         build,
@@ -256,6 +291,7 @@ fn async_main(#[cfg(feature = "internode-transport")] build: Option<BuildPeerTra
             CommandResult::ConnectTelemetry(command) => return execute_connect_telemetry(command).await,
             CommandResult::ConnectTop(command) => return execute_connect_top(command).await,
             CommandResult::ConnectInspect(options) => return execute_connect_inspect(options).await,
+            CommandResult::Health(options) => return crate::health_probe::execute_health_probe(&options).await,
             CommandResult::Server(config) => config,
         };
 
@@ -2293,6 +2329,8 @@ fn run_server<'a>(
 
         #[cfg(all(test, unix))]
         let catalog_worker_context = server_ctx.clone();
+        // Deferred IAM bootstrap can make the server ready before lifecycle startup finishes.
+        let shutdown = crate::server::ShutdownSignal::listen();
         let service_runtime = match init_startup_runtime_services(
             &config,
             active_endpoint_pools,
@@ -2337,6 +2375,7 @@ fn run_server<'a>(
                 shutdown_token: ctx,
                 readiness,
             },
+            shutdown,
             #[cfg(feature = "internode-transport")]
             peer_control,
         )

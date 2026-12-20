@@ -18,7 +18,7 @@ use super::*;
 use crate::app::storage_api::bucket_usecase::access::requested_bucket_force_delete;
 use rustfs_s3_types::Region;
 
-/// Whether `CreateBucket` may record `location`: the server's own region, or
+/// Whether the deployment serves `location`: the server's own region, or
 /// one of the further regions listed after it in `RUSTFS_REGION`. `location`
 /// has already had the `EU` alias resolved.
 fn location_constraint_is_served(location: &str, server_region: &str, additional_regions: &[Region]) -> bool {
@@ -117,6 +117,13 @@ impl DefaultBucketUsecase {
                 ));
             }
             if let Some(location) = requested_location_constraint(&input) {
+                // S3 represents us-east-1 by omitting the constraint, even when the site serves it.
+                if location == RUSTFS_REGION {
+                    return Err(rustfs_s3_types::s3_error!(
+                        InvalidLocationConstraint,
+                        "Omit the location constraint for us-east-1."
+                    ));
+                }
                 let location = if location == "EU" { "eu-west-1" } else { location };
                 let region = self.global_region();
                 if !location_constraint_is_served(
@@ -581,6 +588,7 @@ mod tests {
             for (requester_is_owner, location, expected_error) in [
                 (true, None, None),
                 (false, None, None),
+                (true, Some("us-east-1"), Some(rustfs_s3_types::S3ErrorCode::InvalidLocationConstraint)),
                 (true, Some("ap-south-1"), Some(rustfs_s3_types::S3ErrorCode::InvalidLocationConstraint)),
             ] {
                 let req_info = ReqInfo {

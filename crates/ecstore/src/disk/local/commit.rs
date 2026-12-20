@@ -1067,10 +1067,11 @@ impl LocalDisk {
                 }
                 let version_id = fi_moved.version_id.unwrap_or_default();
                 let mut xlmeta = FileMeta::new();
+                let mut retained_inline = &[][..];
                 let mut dst_meta_unparsable = false;
                 if let Some(ref old_file) = old_destination_file {
                     if FileMeta::is_xl2_v1_format(&old_file.bytes)
-                        && let Ok((mut nmeta, old_inline_buf)) = FileMeta::load_with_borrowed_inline_data(&old_file.bytes)
+                        && let Ok((nmeta, old_inline_buf)) = FileMeta::load_with_borrowed_inline_data(&old_file.bytes)
                     {
                         if !old_inline_buf.is_empty()
                             && nmeta
@@ -1078,7 +1079,7 @@ impl LocalDisk {
                                 .iter()
                                 .any(|v| v.header.version_id.unwrap_or_default() != version_id)
                         {
-                            nmeta.data.update(old_inline_buf);
+                            retained_inline = old_inline_buf;
                         }
                         xlmeta = nmeta;
                     } else {
@@ -1130,12 +1131,23 @@ impl LocalDisk {
                     &dst_path_str,
                     version_id,
                 );
+                // Removing physical aliases and dropping stale inline data need
+                // the full map. A single inline update can borrow it until encoding.
+                if !retained_inline.is_empty() && (has_old_data_dir.is_some() || fi_moved.data.is_none()) {
+                    xlmeta.data.update(retained_inline);
+                    retained_inline = &[];
+                }
                 if let Some(old_data_dir) = has_old_data_dir.as_ref() {
                     let _ = xlmeta.data.remove_two(version_id, *old_data_dir);
                 }
                 xlmeta.add_version(fi_moved)?;
                 let version_signature = rename_data_versions_signature(&xlmeta);
-                let new_dst_buf = xlmeta.marshal_msg().map_err(std::io::Error::other)?;
+                let new_dst_buf = if retained_inline.is_empty() {
+                    xlmeta.marshal_msg()
+                } else {
+                    xlmeta.marshal_msg_with_inline_replacement(retained_inline, version_id)
+                }
+                .map_err(std::io::Error::other)?;
                 let destination_was_absent = old_destination_file.is_none();
                 let skip_parent = if destination_was_absent {
                     dst_volume_dir_owned.as_path()

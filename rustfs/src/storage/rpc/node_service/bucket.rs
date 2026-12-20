@@ -17,7 +17,7 @@ use crate::storage::storage_api::rpc_consumer::node_service::contract::bucket::{
     BucketOptions, DeleteBucketOptions, MakeBucketOptions,
 };
 use crate::storage::storage_api::rpc_consumer::node_service::{
-    DiskError, StoragePeerS3ClientExt as _, decode_heal_bucket_rpc_options, reload_bucket_metadata,
+    DiskError, Error as StorageError, StoragePeerS3ClientExt as _, decode_heal_bucket_rpc_options, reload_bucket_metadata,
     remove_bucket_metadata_if_absent,
 };
 use futures::future::BoxFuture;
@@ -266,7 +266,7 @@ impl NodeService {
         Box::pin(async move {
             debug!("heal bucket");
             let request = request.into_inner();
-            let (options, fenced_pools) = match decode_heal_bucket_rpc_options(&request.options) {
+            let (options, fenced_pools, lifecycle_writer) = match decode_heal_bucket_rpc_options(&request.options) {
                 Ok(options) => options,
                 Err(err) => {
                     return Ok(Response::new(HealBucketResponse {
@@ -277,6 +277,11 @@ impl NodeService {
             };
 
             let result = if request.bucket_incarnation_id.is_empty() {
+                if lifecycle_writer {
+                    return Err(Status::invalid_argument(
+                        "only an incarnation-bound bucket heal can run under the coordinator's lifecycle writer",
+                    ));
+                }
                 self.local_peer
                     .heal_bucket_with_fence(&request.bucket, &options, &fenced_pools)
                     .await
@@ -288,6 +293,8 @@ impl NodeService {
                 let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
                     return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
                 };
+                // Under the coordinator's lifecycle writer, asking for the lifecycle lock
+                // here would wait behind it: validate the local incarnation only.
                 store
                     .heal_local_bucket_at_incarnation(
                         &request.bucket,
@@ -295,9 +302,10 @@ impl NodeService {
                         &options,
                         fenced_pools,
                         self.local_peer.pools.clone(),
+                        lifecycle_writer,
                     )
                     .await
-                    .map_err(|error| DiskError::other(error.to_string()))
+                    .map_err(incarnation_heal_error)
             };
             match result {
                 Ok(_) => Ok(Response::new(HealBucketResponse {
@@ -314,6 +322,16 @@ impl NodeService {
     }
 }
 
+fn incarnation_heal_error(error: StorageError) -> DiskError {
+    // A restarting peer may lack read quorum for the incarnation or be waiting
+    // for pool metadata recovery. Preserve the retry signal across the RPC.
+    match error {
+        StorageError::InsufficientReadQuorum(_, _) | StorageError::ErasureReadQuorum => DiskError::ErasureReadQuorum,
+        StorageError::SlowDown | StorageError::TooManyOpenFiles => DiskError::TooManyOpenFiles,
+        other => DiskError::other(other.to_string()),
+    }
+}
+
 fn encode_bucket_infos<T: serde::Serialize>(bucket_infos: &[T]) -> Result<Vec<String>, DiskError> {
     bucket_infos
         .iter()
@@ -327,9 +345,39 @@ fn encode_bucket_infos<T: serde::Serialize>(bucket_infos: &[T]) -> Result<Vec<St
 
 #[cfg(test)]
 mod tests {
-    use super::encode_bucket_infos;
+    use super::{DiskError, StorageError, encode_bucket_infos, incarnation_heal_error};
     use crate::storage::storage_api::rpc_consumer::node_service::contract::bucket::BucketInfo;
     use serde::ser::{Error as SerError, Serializer};
+
+    fn round_trip_heal_error(error: StorageError) -> DiskError {
+        let wire = rustfs_protos::proto_gen::node_service::Error::from(incarnation_heal_error(error));
+        wire.into()
+    }
+
+    #[test]
+    fn incarnation_heal_preserves_read_quorum_and_busy_errors_on_the_wire() {
+        for error in [
+            StorageError::InsufficientReadQuorum(".rustfs.sys".into(), "buckets/test/.bucket-incarnation".into()),
+            StorageError::ErasureReadQuorum,
+        ] {
+            assert_eq!(round_trip_heal_error(error), DiskError::ErasureReadQuorum);
+        }
+        for error in [StorageError::TooManyOpenFiles, StorageError::SlowDown] {
+            assert_eq!(round_trip_heal_error(error), DiskError::TooManyOpenFiles);
+        }
+    }
+
+    #[test]
+    fn incarnation_heal_keeps_identity_failures_and_untyped_errors_distinct_from_busy() {
+        for error in [
+            StorageError::BucketNotFound("retired".into()),
+            StorageError::PreconditionFailed,
+            StorageError::FileCorrupt,
+            StorageError::other(StorageError::TooManyOpenFiles.to_string()),
+        ] {
+            assert!(matches!(round_trip_heal_error(error), DiskError::Io(_)));
+        }
+    }
 
     struct FailingBucketInfo;
 

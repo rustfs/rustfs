@@ -385,6 +385,18 @@ struct GetObjectPreparedRead {
     rdma_sink: Option<super::cuobject::StagingSinkHandle>,
 }
 
+/// Request values computed before `prepare_get_object_read_execution` picks the cached path.
+struct CachedGetObjectReadState {
+    read_start: std::time::Instant,
+    read_stage_start: Option<std::time::Instant>,
+    store_headers: HeaderMap,
+    read_principal: Option<SseKmsPrincipal>,
+    cache_adapter: Arc<ObjectDataCacheAdapter>,
+    conditional: bool,
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    rdma_token: Option<super::cuobject::RdmaToken>,
+}
+
 struct GetObjectStrategyContext {
     #[allow(dead_code, reason = "written but never read back (backlog#1823)")]
     io_strategy: concurrency::IoStrategy,
@@ -3591,6 +3603,62 @@ impl DefaultObjectUsecase {
                 rdma_sink,
             });
         }
+        // The opt-in body cache path keeps much more state across its awaits. Box it so the default
+        // uncached GET future, which every request moves and boxes, does not carry that state's size.
+        Box::pin(self.prepare_cached_get_object_read_execution(
+            envelope,
+            input,
+            manager,
+            store,
+            wrapper,
+            timeout_config,
+            bucket,
+            key,
+            rs,
+            opts,
+            part_number,
+            object_traffic_health,
+            CachedGetObjectReadState {
+                read_start,
+                read_stage_start,
+                store_headers,
+                read_principal,
+                cache_adapter,
+                conditional,
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                rdma_token,
+            },
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_cached_get_object_read_execution(
+        &self,
+        envelope: &RequestEnvelope,
+        input: &GetObjectFields,
+        manager: &'static ConcurrencyManager,
+        store: Arc<ECStore>,
+        wrapper: &RequestTimeoutWrapper,
+        timeout_config: &GetObjectTimeoutPolicy,
+        bucket: &str,
+        key: &str,
+        rs: Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        part_number: Option<usize>,
+        object_traffic_health: Option<Arc<ObjectTrafficHealth>>,
+        state: CachedGetObjectReadState,
+    ) -> S3Result<GetObjectPreparedRead> {
+        let CachedGetObjectReadState {
+            read_start,
+            read_stage_start,
+            store_headers,
+            read_principal,
+            cache_adapter,
+            conditional,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_token,
+        } = state;
 
         // Preserve the legacy metadata-fanout bound without making followers
         // hold a body-transfer permit while they wait on the cold-fill session.
@@ -5045,16 +5113,13 @@ impl DefaultObjectUsecase {
             (None, None, None)
         };
 
-        let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let metadata = collect_object_metadata_btree(&info.user_defined);
-        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
         let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
         let replication_check = replication_request_authorized(envelope)
             && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
         let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, replication_check).await?;
-        let output = GetObjectOutputFacts {
+        let mut output = GetObjectOutputFacts {
             body: Some(body),
             etag: response_etag.as_deref().map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
@@ -5069,7 +5134,6 @@ impl DefaultObjectUsecase {
                 content_disposition,
                 content_range,
                 parts_count,
-                metadata,
                 website_redirect_location: has_amz_meta
                     .then(|| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
                     .flatten(),
@@ -5092,6 +5156,9 @@ impl DefaultObjectUsecase {
             },
         };
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_OUTPUT_STRUCT_BUILD, output_struct_start);
+        let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
+        output.dto.metadata = collect_object_metadata_btree(info.user_defined);
+        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
 
         Ok(GetObjectOutputContext {
             output,

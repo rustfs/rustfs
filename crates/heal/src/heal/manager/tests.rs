@@ -1163,7 +1163,10 @@ impl HealStorageAPI for MockStorage {
         if bucket == "heal-quorum-cooldown-regression" {
             return Ok((HealResultItem::default(), Some(Error::Storage(EcstoreError::ErasureReadQuorum))));
         }
-        if matches!(bucket, "retry-transition" | "completed-retention-retry-cancel") {
+        if matches!(
+            bucket,
+            "retry-transition" | owned_workers::RETRY_BUCKET | "completed-retention-retry-cancel"
+        ) {
             return Ok((
                 HealResultItem::default(),
                 Some(Error::Storage(EcstoreError::InsufficientReadQuorum(
@@ -1979,7 +1982,9 @@ fn test_push_displacing_lower_priority_actually_enqueues_new_request() {
     let mut queue = PriorityHealQueue::new();
 
     let low = bucket_request("victim-bucket", HealPriority::Low, HealRequestSource::Scanner);
+    let low_id = low.id.clone();
     assert_eq!(queue.push(low), QueuePushOutcome::Accepted);
+    assert_eq!(queue.task_source(&low_id), Some(HealRequestSource::Scanner));
     assert_eq!(queue.len(), 1);
 
     let high = bucket_request("admin-bucket", HealPriority::High, HealRequestSource::Admin);
@@ -1994,9 +1999,12 @@ fn test_push_displacing_lower_priority_actually_enqueues_new_request() {
     // The displacing high-priority request must actually be enqueued (pre-fix under
     // --release, len() is 0 because self.push(request) was elided with debug_assert_eq!).
     assert_eq!(queue.len(), 1, "displacing request must remain enqueued");
+    assert_eq!(queue.task_source(&low_id), None);
+    assert_eq!(queue.task_source(&high_id), Some(HealRequestSource::Admin));
     let admitted = queue.pop_next().expect("displacing high-priority request must be enqueued");
     assert_eq!(admitted.priority, HealPriority::High);
     assert_eq!(admitted.id, high_id);
+    assert_eq!(queue.task_source(&high_id), None);
     assert_eq!(queue.len(), 0);
 }
 
@@ -5908,6 +5916,55 @@ async fn test_get_task_report_queries_queued_task_by_token_without_path() {
 }
 
 #[tokio::test]
+async fn mrf_task_observation_is_indexed_and_does_not_prune_terminals() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let queued = bucket_request("mrf-observation", HealPriority::High, HealRequestSource::Mrf);
+    let task_id = queued.id.clone();
+    let mut duplicate = queued.clone();
+    duplicate.force_start = true;
+    duplicate.source = HealRequestSource::Scanner;
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        for i in 0..4096 {
+            let background = bucket_request(&format!("other-{i}"), HealPriority::Low, HealRequestSource::Scanner);
+            assert_eq!(queue.push(background), QueuePushOutcome::Accepted);
+        }
+        assert_eq!(queue.push(queued.clone()), QueuePushOutcome::Accepted);
+        assert_eq!(queue.push(duplicate), QueuePushOutcome::Accepted);
+    }
+    let now = manager.runtime.now_system();
+    let past = now - KEEP_HEAL_TASK_STATUS_DURATION - Duration::from_secs(1);
+    let expired = bucket_request("expired-observation", HealPriority::Low, HealRequestSource::Mrf);
+    let expired_terminal = record_displaced_terminal_at(&manager.displaced_terminals, &expired, past);
+    manager
+        .completed_heals
+        .lock()
+        .await
+        .insert(expired.id.clone(), expired_terminal);
+    assert_eq!(manager.mrf_task_observation(&task_id).await, Some((HealRequestSource::Mrf, "pending")));
+    assert_eq!(manager.mrf_task_observation(&expired.id).await, None);
+    assert!(manager.completed_heals.lock().await.contains_key(&expired.id));
+    assert!(lock_displaced_terminals(&manager.displaced_terminals).contains_key(&expired.id));
+
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        let removed = queue.remove_matching(|request| request.id == task_id && request.source == HealRequestSource::Mrf);
+        assert_eq!(removed.len(), 1);
+    }
+    assert_eq!(
+        manager.mrf_task_observation(&task_id).await,
+        Some((HealRequestSource::Scanner, "pending"))
+    );
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        assert!(queue.remove_request_id(&task_id).is_some());
+    }
+    assert_eq!(manager.mrf_task_observation(&task_id).await, None);
+    record_displaced_terminal_at(&manager.displaced_terminals, &queued, now);
+    assert_eq!(manager.mrf_task_observation(&task_id).await, Some((HealRequestSource::Mrf, "failed")));
+}
+
+#[tokio::test]
 async fn test_get_task_report_preserves_retrying_options() {
     let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
     let manager = HealManager::new_without_root_recovery_for_test(storage, None);
@@ -7278,6 +7335,64 @@ async fn configured_task_timeout_applies_only_when_request_timeout_is_absent() {
 }
 
 #[tokio::test]
+async fn automatic_erasure_set_heal_keeps_its_own_retry_budget_past_the_task_deadline() {
+    let manager = HealManager::new_without_root_recovery_for_test(
+        Arc::new(MockStorage),
+        Some(HealConfig {
+            task_timeout: Duration::ZERO,
+            ..Default::default()
+        }),
+    );
+    manager.config.write().await.mainline_throttle_enable = false;
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: "pool_0_set_1".to_string(),
+        },
+        HealOptions {
+            pool_index: Some(0),
+            set_index: Some(1),
+            ..HealOptions::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task_id = request.id.clone();
+    manager
+        .queued_pool_metadata
+        .lock()
+        .insert(task_id.clone(), vec![("http://node-a:9000/disk".to_string(), Uuid::new_v4())]);
+    manager
+        .submit_heal_request(request)
+        .await
+        .expect("automatic erasure-set heal should be queued");
+
+    process_manager_queue_once(&manager).await;
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if manager
+                .heal_queue
+                .lock()
+                .await
+                .requests()
+                .any(|queued| queued.id == task_id && queued.retry_attempts == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("automatic erasure-set heal should reach its own transient retry instead of the generic deadline");
+    assert!(
+        !matches!(manager.get_task_status(&task_id).await, Ok(HealTaskStatus::Timeout)),
+        "the generic task deadline must not abort an automatic erasure-set heal"
+    );
+    manager.cancel_task(&task_id).await.expect("cancel the queued retry");
+}
+
+#[tokio::test]
 async fn test_force_start_bypasses_duplicate_and_full_admission() {
     let storage: Arc<dyn HealStorageAPI> = Arc::new(MockStorage);
     let manager = HealManager::new_without_root_recovery_for_test(
@@ -7643,11 +7758,22 @@ fn run_node_admission_task_retry(source: HealRequestSource) {
 #[test]
 #[serial_test::serial]
 fn node_admission_scanner_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(module_path!(), "node_admission_scanner_task_stays_retryable_and_finishes_after_recovery") {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::Scanner);
 }
 
 #[test]
 #[serial_test::serial]
 fn node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery",
+    ) {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::ReadRepair);
 }

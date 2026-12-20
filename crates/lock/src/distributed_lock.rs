@@ -395,9 +395,9 @@ fn should_warn_lock_failure(error: &str) -> bool {
     )
 }
 
-/// Observability channel for lock-loss: set once when a guard's heartbeat detects it has
-/// lost refresh quorum. Phase 1 only signals (warn + metric + this flag); Phase 2 (backlog#899)
-/// will `select!` on `notified()` inside long write operations to abort and avoid split-brain.
+/// Shared signal that the associated lock grant can no longer authorize a write.
+/// Distributed guards use lease and quorum state. Fast guards signal when their
+/// local grant is removed.
 #[derive(Debug, Default)]
 pub struct LockLostSignal {
     lost: AtomicBool,
@@ -437,12 +437,12 @@ impl LockLostSignal {
         }
     }
 
-    fn mark_lost(&self) {
+    pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
-    /// Whether refresh quorum has been lost for the associated guard.
+    /// Whether the associated guard has lost its grant.
     pub fn is_lost(&self) -> bool {
         if self.lost.load(Ordering::SeqCst) {
             return true;
@@ -1556,6 +1556,10 @@ impl DistributedLockGuard {
     /// Quantitative telemetry captured during lock acquisition.
     pub fn acquire_stats(&self) -> LockAcquireStats {
         self.acquire_stats
+    }
+
+    pub(crate) fn is_exclusive(&self) -> bool {
+        self.lock_type == LockType::Exclusive
     }
 
     /// Whether the guard's heartbeat has observed a refresh-quorum loss.

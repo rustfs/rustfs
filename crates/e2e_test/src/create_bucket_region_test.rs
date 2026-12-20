@@ -14,12 +14,9 @@
 
 //! Region-aware bucket creation and location regressions: backlog#629(b), rustfs#8729.
 //!
-//! `minio-go`'s `MakeBucket(bucket, "us-east-1")` was reported to fail SigV4
-//! validation. The SigV4 signature is verified by `s3s` over the raw request
-//! body bytes (compared against `x-amz-content-sha256`); a
-//! `CreateBucketConfiguration`/`LocationConstraint` body therefore does not
-//! change signature canonicalization. This test proves that both a
-//! region-body `CreateBucket` and a plain `CreateBucket` succeed under SigV4.
+//! A signed CreateBucket body may name a served region other than us-east-1.
+//! For us-east-1 the client must omit the constraint. A location error must
+//! leave the bucket name available for a corrected retry.
 
 #[cfg(test)]
 mod tests {
@@ -33,8 +30,6 @@ mod tests {
     use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
     use std::error::Error;
 
-    /// `CreateBucket` with a `LocationConstraint` body must pass SigV4 validation
-    /// and create the bucket, mirroring `minio-go` `MakeBucket(bucket, "us-east-1")`.
     #[tokio::test]
     async fn test_create_bucket_with_us_east_1_location_constraint() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
@@ -42,7 +37,7 @@ mod tests {
         env.start_rustfs_server(vec!["--region", "us-east-1"]).await?;
         let client = env.create_s3_client();
 
-        client
+        let error = client
             .create_bucket()
             .bucket("region-aware-bucket")
             .create_bucket_configuration(
@@ -52,7 +47,21 @@ mod tests {
             )
             .send()
             .await
-            .expect("region-aware CreateBucket must pass SigV4 validation and succeed");
+            .expect_err("us-east-1 must be omitted from the location constraint");
+        assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(400));
+        assert_eq!(
+            error.as_service_error().and_then(ProvideErrorMetadata::code),
+            Some("InvalidLocationConstraint")
+        );
+        let missing = client
+            .head_bucket()
+            .bucket("region-aware-bucket")
+            .send()
+            .await
+            .expect_err("the rejected request must not create a bucket");
+        assert_eq!(missing.raw_response().map(|response| response.status().as_u16()), Some(404));
+
+        client.create_bucket().bucket("region-aware-bucket").send().await?;
 
         let location = client.get_bucket_location().bucket("region-aware-bucket").send().await?;
         assert_eq!(
@@ -155,14 +164,15 @@ mod tests {
                     .build(),
             );
             let bucket = format!("additional-region-{region}");
+            let configuration = (region != "us-east-1").then(|| {
+                CreateBucketConfiguration::builder()
+                    .location_constraint(BucketLocationConstraint::from(region))
+                    .build()
+            });
             client
                 .create_bucket()
                 .bucket(&bucket)
-                .create_bucket_configuration(
-                    CreateBucketConfiguration::builder()
-                        .location_constraint(BucketLocationConstraint::from(region))
-                        .build(),
-                )
+                .set_create_bucket_configuration(configuration)
                 .send()
                 .await
                 .expect("a listed region must create the bucket");

@@ -127,11 +127,15 @@ const REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL: Duration = Duration::from_m
 const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 2;
 const TIER_DELETE_JOURNAL_POLICY_SUPPORTED_VERSION: u32 = 3;
 const DECOMMISSION_TARGET_FENCE_POLICY_SUPPORTED_VERSION: u32 = 4;
+// Keep this synchronized with the version served by node_service. Including
+// the local member in the minimum prevents an older coordinator from
+// self-authorizing a policy implemented only by newer remote peers.
 // Directory policy v8 gates the operation-owned checkpoint, compact manifests
 // and exact per-drive removal. Existing cross-pool policies retain their
 // independent minimum versions, including throughout a rolling upgrade.
 const DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION: u32 = 8;
 const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 7;
+const SHARDED_QUOTA_POLICY_SUPPORTED_VERSION: u32 = 6;
 /// Version 5 preserves explicit transition state/destination bindings and
 /// supports exact-generation metadata repair with strong all-copy readback.
 const LEGACY_TRANSITION_STATE_RECONCILE_POLICY_SUPPORTED_VERSION: u32 = 5;
@@ -432,6 +436,7 @@ pub(crate) struct TransitionTransactionCompactionFleetProofToken {
 
 static REMOTE_VERSION_STATE_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static CROSS_POOL_FENCE_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
+static SHARDED_QUOTA_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static TIER_DELETE_JOURNAL_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static DECOMMISSION_TARGET_FENCE_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static DIRECTORY_WRITER_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
@@ -477,6 +482,49 @@ fn cross_pool_fence_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabi
     CROSS_POOL_FENCE_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
 }
 
+fn sharded_quota_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
+    SHARDED_QUOTA_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
+}
+
+pub(crate) struct ShardedQuotaActivation {
+    _permit: FleetCapabilityProofPermit,
+}
+
+pub(crate) fn acquire_sharded_quota_activation() -> Option<ShardedQuotaActivation> {
+    let expected_topology = current_probe_topology()?;
+    let state = sharded_quota_fleet_proof_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now())?;
+    let permit = state.proof.as_ref()?.generation.try_acquire()?;
+    Some(ShardedQuotaActivation { _permit: permit })
+}
+
+fn sharded_quota_policy(peers: BTreeMap<String, Uuid>, minimum_version: u32) -> Result<BTreeMap<String, Uuid>> {
+    if minimum_version < SHARDED_QUOTA_POLICY_SUPPORTED_VERSION {
+        return Err(Error::other("sharded quota protocol capability is unsupported"));
+    }
+    Ok(peers)
+}
+
+pub(crate) async fn acquire_or_probe_sharded_quota_fleet_proof() -> Option<CrossPoolFenceFleetProofToken> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    acquire_or_probe_cross_pool_fence_fleet_proof_with(
+        sharded_quota_fleet_proof_slot(),
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(())),
+        CROSS_POOL_FENCE_ON_DEMAND_PROBE_TIMEOUT,
+        current_probe_topology,
+        |topology| async move {
+            let notification_sys = get_global_notification_sys()
+                .ok_or_else(|| Error::other("sharded quota fleet capability probe is unavailable"))?;
+            let (peers, minimum_version) = notification_sys.probe_cross_pool_fence_fleet(&topology).await?;
+            let peers = sharded_quota_policy(peers, minimum_version)?;
+            Ok((peers, minimum_version))
+        },
+    )
+    .await
+}
+
 fn cross_pool_fence_on_demand_probe_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -510,10 +558,11 @@ fn directory_writer_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabi
     DIRECTORY_WRITER_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
 }
 
-fn all_fleet_capability_proof_slots() -> [&'static std::sync::RwLock<FleetCapabilityProofState>; 9] {
+fn all_fleet_capability_proof_slots() -> [&'static std::sync::RwLock<FleetCapabilityProofState>; 10] {
     [
         remote_version_state_fleet_proof_slot(),
         cross_pool_fence_fleet_proof_slot(),
+        sharded_quota_fleet_proof_slot(),
         tier_delete_journal_fleet_proof_slot(),
         decommission_target_fence_fleet_proof_slot(),
         directory_writer_fleet_proof_slot(),
@@ -1463,6 +1512,13 @@ pub(crate) fn install_cross_pool_fence_fleet_proof_for_test() {
     state.topology_conflict = false;
     state.proof = proof.clone();
     drop(state);
+    {
+        let mut quota_state = sharded_quota_fleet_proof_slot()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        quota_state.topology_conflict = false;
+        quota_state.proof = proof.as_ref().map(FleetCapabilityProof::with_fresh_generation);
+    }
     let mut journal_state = tier_delete_journal_fleet_proof_slot()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2052,6 +2108,10 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                     transition_transaction_compaction_probe
                 )
             };
+            let quota_result = match &fence_probe {
+                Ok((peers, minimum_version)) => sharded_quota_policy(peers.clone(), *minimum_version),
+                Err(err) => Err(Error::other(err.to_string())),
+            };
             let (fence_result, journal_result, decommission_target_fence_result, reconcile_result) = match fence_probe {
                 Ok((peer_epochs, minimum_version)) => cross_pool_fence_policy_results(peer_epochs, minimum_version),
                 Err(err) => {
@@ -2184,6 +2244,14 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                     state = "failed_closed",
                     error = %err,
                     "notification capability probe"
+                );
+            }
+            if !topology_conflict {
+                let _ = publish_fleet_capability_probe_result(
+                    sharded_quota_fleet_proof_slot(),
+                    topology_fingerprint,
+                    quota_result,
+                    Instant::now(),
                 );
             }
             let probe_degraded = topology_conflict
@@ -5460,6 +5528,8 @@ mod tests {
 
     #[test]
     fn cross_pool_policy_versions_authorize_only_their_supported_protocols() {
+        assert!(sharded_quota_policy(BTreeMap::new(), 5).is_err());
+        assert!(sharded_quota_policy(BTreeMap::new(), 6).is_ok());
         let peers = BTreeMap::from([("node-b:9000".to_string(), Uuid::new_v4())]);
         let (generic_v2, journal_v2, decommission_v2, reconcile_v2) = cross_pool_fence_policy_results(peers.clone(), 2);
         assert!(generic_v2.is_ok(), "v2 remains valid for existing cross-pool fencing");

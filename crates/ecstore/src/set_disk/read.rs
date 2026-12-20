@@ -1510,36 +1510,26 @@ impl SetDisks {
         let allow_read_version_coalescing = matches!(purpose, MetadataReadPurpose::GetObjectReader)
             && !is_meta_bucket
             && crate::runtime::global::get_metadata_read_version_coalescing_service_ready();
-        let metadata_read = async {
-            if allow_read_version_coalescing {
-                Self::read_metadata_for_get_object(
-                    &disks,
-                    "",
-                    bucket,
-                    object,
-                    vid,
-                    read_data,
-                    opts.incl_free_versions,
-                    allow_early_stop,
-                    self.default_parity_count,
-                )
-                .await
-            } else {
-                Self::read_metadata_observed(
-                    &disks,
-                    "",
-                    bucket,
-                    object,
-                    vid,
-                    read_data,
-                    false,
-                    opts.incl_free_versions,
-                    allow_early_stop,
-                    self.default_parity_count,
-                )
-                .await
-            }
+        let batching = if allow_read_version_coalescing {
+            super::core::metadata_read::MetadataBatching::Get
+        } else {
+            super::core::metadata_read::MetadataBatching::for_delete_source(opts)
         };
+        // Absence proofs that need every drive keep the full fan-out; every
+        // other mode reports a decided not-found answer unchanged.
+        let allow_absence_cutoff = !matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut);
+        let metadata_read = Self::read_metadata_for_object_lookup(
+            &disks,
+            bucket,
+            object,
+            vid,
+            read_data,
+            opts.incl_free_versions,
+            allow_early_stop,
+            self.default_parity_count,
+            batching,
+            allow_absence_cutoff,
+        );
         #[cfg(feature = "diagnostic-read-version-caller")]
         let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::Object,
@@ -1571,6 +1561,7 @@ impl SetDisks {
             }
         };
         let metadata_fanout_complete = metadata_read.is_complete();
+        let metadata_read_needs_repair = !opts.suppress_read_repair && metadata_read.has_disk_error();
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
@@ -1799,7 +1790,7 @@ impl SetDisks {
             && allow_early_stop
             && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
             && late_materialization_candidate_is_safe(&fi);
-        let mut snapshot = if !opts.suppress_read_repair && errs.iter().any(|err| err.is_some()) {
+        let mut snapshot = if metadata_read_needs_repair {
             let version_id = resolved_read_repair_version_id(&fi, opts.version_id.as_deref());
             let has_metadata_corruption = errs.iter().any(|err| {
                 matches!(

@@ -22,6 +22,16 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing_subscriber::fmt::MakeWriter;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn fd_cache_requires_sixteen_k_soft_nofile() {
+    assert!(rlimit_allows_fd_cache(None));
+    assert!(!rlimit_allows_fd_cache(Some(FD_CACHE_MIN_SOFT_NOFILE - 1)));
+    assert!(rlimit_allows_fd_cache(Some(FD_CACHE_MIN_SOFT_NOFILE)));
+    assert_eq!(nofile_limit_label(Some(1024)), "1024");
+    assert_eq!(nofile_limit_label(None), "unlimited");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn owned_direct_child_open_attempt_consumes_native_history() {
@@ -69,6 +79,93 @@ async fn lazy_truncate_writer_consumes_native_history_before_first_open() {
         "a deferred truncate open must consume native history when it is admitted"
     );
     drop(writer);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn append_file_synced_fsyncs_every_created_directory_in_the_chain() {
+    let dir = tempfile::tempdir().expect("native disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+    let path = ".heal/mrf/admissions/admission-test.bin";
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"first"))
+        .await
+        .expect("first append should create the segment");
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"second"))
+        .await
+        .expect("second append should extend the segment");
+    assert_eq!(
+        disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read appended segment"),
+        Bytes::from_static(b"firstsecond")
+    );
+    let mut current = dir.path().join(RUSTFS_META_BUCKET);
+    assert!(os::fsync_dir_recorder::was_fsynced(&current), "base volume directory must be synced");
+    for component in [".heal", "mrf", "admissions"] {
+        current.push(component);
+        assert!(
+            os::fsync_dir_recorder::was_fsynced(&current),
+            "newly created {component} directory entry must be synced"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn append_file_synced_resyncs_recreated_directories_after_delete() {
+    let dir = tempfile::tempdir().expect("native disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+    let path = ".heal/mrf/admissions/admission-recreated.bin";
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"first"))
+        .await
+        .expect("first append should create and sync the segment directory chain");
+    let admissions = dir.path().join(RUSTFS_META_BUCKET).join(".heal/mrf/admissions");
+    let syncs_before_delete = os::fsync_dir_recorder::count_at(&admissions);
+    disk.delete(RUSTFS_META_BUCKET, path, DeleteOptions::default())
+        .await
+        .expect("delete the segment and prune its empty parent directories");
+    assert!(!admissions.exists(), "empty parent directories must be pruned");
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"second"))
+        .await
+        .expect("append after delete should recreate the segment");
+    assert!(
+        os::fsync_dir_recorder::count_at(&admissions) > syncs_before_delete,
+        "recreating the same path after its parent directories were removed must sync the directory chain again"
+    );
+    assert_eq!(
+        disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read recreated segment"),
+        Bytes::from_static(b"second")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn append_file_synced_retries_directory_sync_after_failed_creation() {
+    let dir = tempfile::tempdir().expect("native disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+    let path = ".heal/mrf/admissions/admission-retry.bin";
+    let admissions = dir.path().join(RUSTFS_META_BUCKET).join(".heal/mrf/admissions");
+    os::fsync_dir_recorder::set_failure(&admissions, io::ErrorKind::Other);
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"first"))
+        .await
+        .expect_err("first directory sync must fail after creating the segment");
+    let _ = os::fsync_dir_recorder::take_failure(&admissions);
+    let syncs_after_failure = os::fsync_dir_recorder::count_at(&admissions);
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"second"))
+        .await
+        .expect("retry should succeed once directory sync recovers");
+    assert!(
+        os::fsync_dir_recorder::count_at(&admissions) > syncs_after_failure,
+        "retry must fsync the directory chain even though the segment file already exists"
+    );
+    assert_eq!(
+        disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read appended segment"),
+        Bytes::from_static(b"firstsecond")
+    );
 }
 
 #[cfg(unix)]
@@ -1257,6 +1354,33 @@ fn inline_metadata_rollback_dir_avoids_real_data_dir_collision() {
         inline_metadata_rollback_dir(target_version, &meta),
         Uuid::from_u128(colliding_dir.as_u128() ^ 6)
     );
+}
+
+#[tokio::test]
+async fn rename_data_keeps_previous_inline_shards_across_append_and_replacement() {
+    let dir = tempfile::tempdir().expect("create disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "inline-history";
+    let object = "dir/object";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+
+    let path = dir.path().join(bucket).join(object).join(STORAGE_FORMAT_FILE);
+    let mut expected = FileMeta::new();
+    for (index, id) in [1, 2, 0, 1, 0, 3].into_iter().enumerate() {
+        let bytes = Bytes::from(vec![index as u8; 2048]);
+        let mut fi = test_file_info(object, Uuid::from_u128(id), None, Some(bytes));
+        fi.set_inline_data();
+        expected.add_version(fi.clone()).expect("build owned metadata");
+        let result = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, &format!("stage-{index}"), fi, bucket, object)
+            .await
+            .expect("commit version");
+        assert_eq!(result.sign, rename_data_versions_signature(&expected));
+        let bytes = fs::read(&path).await.expect("reopen committed metadata");
+        assert_eq!(FileMeta::load(&bytes).expect("decode versions"), expected);
+    }
 }
 
 #[tokio::test]
@@ -3203,7 +3327,7 @@ async fn format_control_publication_keeps_metadata_reads_on_foreground_lane() {
     fs::write(&metadata, b"readable").await.expect("foreground metadata");
     let mut releases = Vec::new();
     let mut blockers = Vec::new();
-    for _ in 0..os::MAX_FSYNC_WORKERS_PER_DISK {
+    for _ in 0..disk.blocking_queue.fsync_workers_for_test() {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let queue = Arc::clone(&disk.blocking_queue);
@@ -14061,6 +14185,80 @@ async fn test_walk_dir_prefix_marker_skips_plain_object_and_parts() {
 }
 
 #[tokio::test]
+async fn walk_dir_reports_completed_directory_progress_on_opt_in() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let root = tempfile::tempdir().expect("temporary disk should be created");
+    let bucket = "test-bucket";
+    let bucket_dir = root.path().join(bucket);
+    for directory in ["a", "a-x", "b/child", "z"] {
+        fs::create_dir_all(bucket_dir.join(directory))
+            .await
+            .expect("physical directory should be created");
+    }
+
+    let marker_name = "b/";
+    let marker_dir = bucket_dir.join(encode_dir_object(marker_name));
+    fs::create_dir_all(&marker_dir)
+        .await
+        .expect("marker directory should be created");
+    let mut marker = FileInfo::new(marker_name, 1, 1);
+    marker.mod_time = Some(OffsetDateTime::now_utc());
+    let mut metadata = FileMeta::default();
+    metadata.add_version(marker).expect("marker metadata should be valid");
+    let bytes = metadata.marshal_msg().expect("marker metadata should encode");
+    fs::write(marker_dir.join(STORAGE_FORMAT_FILE), &bytes)
+        .await
+        .expect("marker metadata should be written");
+
+    let endpoint =
+        Endpoint::try_from(root.path().to_str().expect("disk path should be UTF-8")).expect("disk endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should initialize");
+
+    let mut default_entries = None;
+    for report_directory_progress in [false, true] {
+        let (reader, mut writer) = tokio::io::duplex(65536);
+        disk.walk_dir(
+            WalkDirOptions {
+                bucket: bucket.to_owned(),
+                recursive: true,
+                report_directory_progress,
+                ..Default::default()
+            },
+            &mut writer,
+        )
+        .await
+        .expect("bucket walk should succeed");
+        let entries = MetacacheReader::new(reader)
+            .read_all()
+            .await
+            .expect("walk output should decode");
+        let (progress, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| entry.name.is_empty());
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.name == marker_name && entry.metadata == bytes)
+                .count(),
+            1,
+            "the directory marker must retain its object metadata"
+        );
+        let entries: Vec<_> = entries.into_iter().map(|entry| (entry.name, entry.metadata)).collect();
+
+        if report_directory_progress {
+            assert_eq!(Some(entries), default_entries, "progress must preserve ordinary walk rows");
+            let directories: Vec<_> = progress
+                .iter()
+                .map(|entry| std::str::from_utf8(&entry.metadata).expect("progress path should be UTF-8"))
+                .collect();
+            assert_eq!(directories, ["a-x/", "a/", "b/", "b/child/", "z/"]);
+        } else {
+            assert!(progress.is_empty(), "progress requires explicit opt-in");
+            default_entries = Some(entries);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_scan_dir_reports_base_dir_object_metadata() {
     use rustfs_filemeta::MetacacheReader;
     use tempfile::tempdir;
@@ -17853,7 +18051,7 @@ async fn durable_owned_write_leaves_metadata_reads_on_foreground_lane() {
     for sync in [SyncMode::None, SyncMode::FileOnly, SyncMode::FileAndDir] {
         let mut release_txs = Vec::new();
         let mut blockers = Vec::new();
-        for _ in 0..os::MAX_FSYNC_WORKERS_PER_DISK {
+        for _ in 0..disk.blocking_queue.fsync_workers_for_test() {
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let queue = Arc::clone(&disk.blocking_queue);
@@ -25334,6 +25532,7 @@ fn conditional_file_comparison_requires_an_exact_match_across_chunks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
+    use crate::disk::{Disk, disk_store::LocalDiskWrapper};
     use tempfile::tempdir;
 
     let dir = tempdir().expect("temp dir should be created");
@@ -25353,13 +25552,19 @@ async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
         .get_object_path(RUSTFS_META_BUCKET, HEALING_MARKER_PATH)
         .expect("marker path should resolve");
     let parent = marker_path.parent().expect("marker path should have a parent");
-    os::fsync_dir_recorder::set_failure(parent, ErrorKind::Other);
+    os::fsync_dir_recorder::set_failure(parent, ErrorKind::WouldBlock);
 
+    let disk = Disk::Local(Box::new(LocalDiskWrapper::new(Arc::new(disk), false)));
     let err = disk
-        .compare_and_update_file(RUSTFS_META_BUCKET, HEALING_MARKER_PATH, Some(previous.clone()), Some(successor))
+        .compare_and_update_local_file_while_waiting(
+            RUSTFS_META_BUCKET,
+            HEALING_MARKER_PATH,
+            Some(previous.clone()),
+            Some(successor),
+        )
         .await
         .expect_err("directory fsync failure must fail the CAS update");
-    assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::Other));
+    assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
     assert!(
         !err.is_conditional_file_not_committed(),
         "an error after publication rename must remain commit-ambiguous"
@@ -25626,45 +25831,101 @@ async fn conditional_file_delete_dir_fsync_failure_restores_previous_bytes() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn conditional_file_update_returns_would_block_when_marker_lock_is_contended() {
-    use rustix::fs::{FlockOperation, flock};
+#[test]
+fn cancelled_mrf_payload_cas_cannot_overwrite_the_reused_slot() {
+    use crate::disk::{Disk, disk_store::LocalDiskWrapper};
 
-    let dir = tempfile::tempdir().expect("temp dir should be created");
-    let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
-    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
-    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
-    let marker_path = disk
-        .get_object_path(RUSTFS_META_BUCKET, HEALING_MARKER_PATH)
-        .expect("marker path should resolve");
-    let lock_path = marker_path
-        .parent()
-        .expect("marker path should have a parent")
-        .join(".rustfs-cas.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .expect("marker lock should open");
-    flock(&lock, FlockOperation::LockExclusive).expect("marker lock should be held");
+    const PAYLOAD: &str = ".heal-mrf-snapshot.1.bin";
+    const HISTORY: &str = ".heal-mrf-management.1.bin";
+    const MANIFEST: &str = ".heal-mrf-commit.1.bin";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("single native worker for the cancelled writer");
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().expect("local disk");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("endpoint");
+        let local = LocalDisk::new(&endpoint, false).await.expect("disk");
+        ensure_test_volume(&local, RUSTFS_META_BUCKET).await;
+        let path = local.io_get_object_path(RUSTFS_META_BUCKET, PAYLOAD).expect("payload path");
+        let disk = Disk::Local(Box::new(LocalDiskWrapper::new(Arc::new(local), false)));
+        let old = Bytes::from_static(b"payload that can occur in different generations");
+        let new_history = Bytes::from_static(b"successor history");
+        let new_manifest = Bytes::from_static(b"successor manifest over the original payload");
+        assert_eq!(
+            disk.compare_and_update_local_file_while_waiting(RUSTFS_META_BUCKET, PAYLOAD, None, Some(old.clone()))
+                .await
+                .expect("initialize reusable payload"),
+            ConditionalFileUpdate::Updated
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel::<()>();
+        set_owned_file_before_open(&path, move || {
+            let _ = entered_tx.send(());
+            let _ = resume.recv();
+        });
+        let mut delayed = Box::pin(disk.compare_and_update_local_file_while_waiting(
+            RUSTFS_META_BUCKET,
+            PAYLOAD,
+            Some(old.clone()),
+            Some(Bytes::from_static(b"abandoned payload")),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut delayed => panic!("old CAS must wait before acquiring its lock: {result:?}"),
+                entered = entered_rx => entered.expect("native worker reached the pause"),
+            }
+        })
+        .await
+        .expect("worker enters the disk boundary");
+        drop(delayed);
 
-    let err = tokio::time::timeout(
-        Duration::from_secs(1),
-        disk.compare_and_update_file(RUSTFS_META_BUCKET, HEALING_MARKER_PATH, None, Some(Bytes::from_static(b"owner"))),
-    )
-    .await
-    .expect("contended conditional update must not block")
-    .expect_err("contended conditional update must retry");
-
-    assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
-    assert!(err.is_conditional_file_not_committed(), "lock contention cannot publish target bytes");
+        // Reuse the slot with exactly the old payload bytes and a new history
+        // and manifest. Its worker runs independently of the paused writer.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("successor runtime")
+                        .block_on(async {
+                            for (path, expected, body) in [
+                                (PAYLOAD, Some(old.clone()), old.clone()),
+                                (HISTORY, None, new_history.clone()),
+                                (MANIFEST, None, new_manifest.clone()),
+                            ] {
+                                assert_eq!(
+                                    disk.compare_and_update_local_file_while_waiting(
+                                        RUSTFS_META_BUCKET,
+                                        path,
+                                        expected,
+                                        Some(body)
+                                    )
+                                    .await
+                                    .expect("publish successor slot"),
+                                    ConditionalFileUpdate::Updated
+                                );
+                            }
+                        });
+                })
+                .join()
+                .expect("successor committed while the old writer waited");
+        });
+        drop(release);
+        tokio::task::spawn_blocking(|| ())
+            .await
+            .expect("cancelled native writer finished");
+        for (path, expected) in [(PAYLOAD, old), (HISTORY, new_history), (MANIFEST, new_manifest)] {
+            assert_eq!(disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read committed slot"), expected);
+        }
+    });
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
-async fn windows_conditional_file_update_returns_would_block_when_marker_lock_is_contended() {
+async fn windows_and_unix_conditional_file_update_retries_after_lock_contention() {
     let dir = tempfile::tempdir().expect("temp dir should be created");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
     let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
@@ -25694,6 +25955,14 @@ async fn windows_conditional_file_update_returns_would_block_when_marker_lock_is
     .expect_err("contended conditional update must retry");
 
     assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
+    assert!(err.is_conditional_file_not_committed(), "lock contention cannot publish target bytes");
+    drop(lock);
+    assert_eq!(
+        disk.compare_and_update_file(RUSTFS_META_BUCKET, HEALING_MARKER_PATH, None, Some(Bytes::from_static(b"retry")))
+            .await
+            .expect("lock release allows a retry"),
+        ConditionalFileUpdate::Updated
+    );
 }
 
 #[cfg(target_os = "linux")]

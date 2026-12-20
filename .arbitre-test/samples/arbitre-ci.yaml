@@ -1,0 +1,29 @@
+# Candidate CI workflow for adopting arbitre in rustfs.
+# VALIDATION SAMPLE ONLY — lives under .arbitre-test/samples/, not .github/workflows/.
+# Once adopted, move to .github/workflows/arbitre.yaml and switch config-file to
+# the real .github/arbitre.yaml.
+name: arbitre
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  arbitre:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # SHAs pinned to the immutable commits behind each release tag.
+      # Update with: git ls-remote https://github.com/<owner>/<repo>.git refs/tags/<tag>^{}
+      - uses: jdx/arbitre@e96132ce6c8d7f0053b56b652f86d8b5ae3e8ef5 # v3.1.0
+        with:
+          config-file: .arbitre-test/config/arbitre.yaml
+          profile: correctness

@@ -389,6 +389,66 @@ pub async fn bucket_policy_needs_existing_object_tag_for_args(policy: &BucketPol
     false
 }
 
+/// Managed SSE headers whose values `UploadPart`, `UploadPartCopy` and
+/// `CompleteMultipartUpload` evaluate from the stored multipart upload rather
+/// than the request headers.
+const MULTIPART_SSE_CONDITION_KEYS: [&str; 2] = ["x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"];
+
+/// True if `conditions` references a managed SSE condition key whose value a later
+/// multipart request reads from the stored upload.
+pub fn functions_use_multipart_sse_conditions(conditions: &Functions) -> bool {
+    conditions
+        .key_names()
+        .any(|name| MULTIPART_SSE_CONDITION_KEYS.iter().any(|key| name.eq_ignore_ascii_case(key)))
+}
+
+pub fn policy_uses_multipart_sse_conditions(policy: &Policy) -> bool {
+    policy
+        .statements
+        .iter()
+        .any(|statement| functions_use_multipart_sse_conditions(&statement.conditions))
+}
+
+pub fn bucket_policy_uses_multipart_sse_conditions(policy: &BucketPolicy) -> bool {
+    policy
+        .statements
+        .iter()
+        .any(|statement| functions_use_multipart_sse_conditions(&statement.conditions))
+}
+
+/// True when at least one statement that applies to `args` may evaluate a managed SSE condition.
+pub async fn policy_needs_multipart_sse_conditions_for_args(policy: &Policy, args: &Args<'_>) -> bool {
+    if !policy_uses_multipart_sse_conditions(policy) {
+        return false;
+    }
+    let resolver = variable_resolver_for_policy_args(args);
+    for statement in &policy.statements {
+        if !functions_use_multipart_sse_conditions(&statement.conditions) {
+            continue;
+        }
+        if statement.request_reaches_condition_eval(args, &resolver).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when at least one bucket-policy statement that applies to `args` may evaluate a managed SSE condition.
+pub async fn bucket_policy_needs_multipart_sse_conditions_for_args(policy: &BucketPolicy, args: &BucketPolicyArgs<'_>) -> bool {
+    if !bucket_policy_uses_multipart_sse_conditions(policy) {
+        return false;
+    }
+    for statement in &policy.statements {
+        if !functions_use_multipart_sse_conditions(&statement.conditions) {
+            continue;
+        }
+        if statement.request_reaches_condition_eval(args).await {
+            return true;
+        }
+    }
+    false
+}
+
 pub mod default {
     use std::sync::LazyLock;
 
@@ -3631,6 +3691,78 @@ mod test {
         assert!(
             bucket_policy_uses_existing_object_tag_conditions(&bucket_policy),
             "bucket policy ExistingObjectTag key should be detected"
+        );
+    }
+
+    #[test]
+    fn test_multipart_sse_condition_helpers() {
+        let identity_policy = Policy::parse_config(
+            br#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption":"AES256"}}
+  }]
+}"#,
+        )
+        .expect("identity policy with multipart SSE condition should parse");
+        assert!(
+            policy_uses_multipart_sse_conditions(&identity_policy),
+            "identity policy x-amz-server-side-encryption condition should be detected"
+        );
+
+        let unrelated_policy = Policy::parse_config(
+            br#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringEquals":{"s3:x-amz-storage-class":"STANDARD"}}
+  }]
+}"#,
+        )
+        .expect("identity policy with unrelated header condition should parse");
+        assert!(
+            !policy_uses_multipart_sse_conditions(&unrelated_policy),
+            "unrelated header condition must not request multipart SSE lookup"
+        );
+
+        let value_only_policy = Policy::parse_config(
+            br#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringEquals":{"s3:prefix":"x-amz-server-side-encryption"}}
+  }]
+}"#,
+        )
+        .expect("identity policy with value-only marker should parse");
+        assert!(
+            !policy_uses_multipart_sse_conditions(&value_only_policy),
+            "marker text in a condition value must not request multipart SSE lookup"
+        );
+
+        let bucket_policy: BucketPolicy = serde_json::from_str(
+            r#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Principal":"*",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption":"AES256"}}
+  }]
+}"#,
+        )
+        .expect("bucket policy with multipart SSE condition should parse");
+        assert!(
+            bucket_policy_uses_multipart_sse_conditions(&bucket_policy),
+            "bucket policy x-amz-server-side-encryption condition should be detected"
         );
     }
 

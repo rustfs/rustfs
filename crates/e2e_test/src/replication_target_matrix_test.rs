@@ -70,6 +70,10 @@ enum TargetMode {
     /// AWS S3 / MinIO / Impossible Cloud (rustfs#7082): a PutObject with
     /// Object Lock parameters must carry `Content-MD5` or `x-amz-checksum-*`.
     RequireChecksumWithObjectLock,
+    /// AWS S3 (rustfs#10477): the target bucket has a default retention, so
+    /// every PutObject and UploadPart is locked and must carry `Content-MD5`
+    /// or `x-amz-checksum-*`, whether or not the version has a lock of its own.
+    RequireChecksumWithDefaultRetention,
     /// AWS S3 / Wasabi / Impossible Cloud: mints its own version ids
     /// (rustfs/backlog#2085) and, like Wasabi, answers NoSuchVersion to a
     /// DELETE of an id it never had (rustfs/backlog#2340). Data must still
@@ -84,10 +88,11 @@ enum TargetMode {
 }
 
 impl TargetMode {
-    const ALL: [TargetMode; 5] = [
+    const ALL: [TargetMode; 6] = [
         TargetMode::Baseline,
         TargetMode::RejectAwsChunked,
         TargetMode::RequireChecksumWithObjectLock,
+        TargetMode::RequireChecksumWithDefaultRetention,
         TargetMode::MintOwnVersionIds,
         TargetMode::ComputesOwnEtags,
     ];
@@ -96,7 +101,9 @@ impl TargetMode {
         match self {
             TargetMode::Baseline => {}
             TargetMode::RejectAwsChunked => target.reject_aws_chunked_uploads(true),
-            TargetMode::RequireChecksumWithObjectLock => target.require_checksum_for_object_lock(true),
+            TargetMode::RequireChecksumWithObjectLock | TargetMode::RequireChecksumWithDefaultRetention => {
+                target.require_checksum_for_object_lock(true)
+            }
             TargetMode::MintOwnVersionIds => {
                 target.assign_own_version_ids(true);
                 target.reject_unknown_version_deletes(true);
@@ -110,6 +117,7 @@ impl TargetMode {
             TargetMode::Baseline => "baseline",
             TargetMode::RejectAwsChunked => "reject-aws-chunked",
             TargetMode::RequireChecksumWithObjectLock => "require-checksum-object-lock",
+            TargetMode::RequireChecksumWithDefaultRetention => "require-checksum-default-retention",
             TargetMode::MintOwnVersionIds => "mint-own-version-ids",
             TargetMode::ComputesOwnEtags => "computes-own-etags",
         }
@@ -141,10 +149,18 @@ enum ObjectShape {
     SseS3,
     /// Single-part SSE-KMS with an opaque ETag on the source.
     SseKms,
+    /// Two-part SSE-S3 upload: the stored part ETags are not the MD5 of the
+    /// decrypted parts replication sends.
+    SseS3Multipart,
+    /// Two-part SSE-KMS upload, likewise without a wire MD5 per part.
+    SseKmsMultipart,
+    /// Two-part upload the source stores compressed; replication streams the
+    /// decompressed object, so no part ETag is the MD5 of a part sent.
+    CompressedMultipart,
 }
 
 impl ObjectShape {
-    const ALL: [ObjectShape; 10] = [
+    const ALL: [ObjectShape; 13] = [
         ObjectShape::Empty,
         ObjectShape::Plain,
         ObjectShape::Retention,
@@ -155,6 +171,9 @@ impl ObjectShape {
         ObjectShape::Checksummed,
         ObjectShape::SseS3,
         ObjectShape::SseKms,
+        ObjectShape::SseS3Multipart,
+        ObjectShape::SseKmsMultipart,
+        ObjectShape::CompressedMultipart,
     ];
 
     fn key(self) -> &'static str {
@@ -169,7 +188,20 @@ impl ObjectShape {
             ObjectShape::Checksummed => "matrix/checksummed.bin",
             ObjectShape::SseS3 => "matrix/sse-s3.bin",
             ObjectShape::SseKms => "matrix/sse-kms.bin",
+            ObjectShape::SseS3Multipart => "matrix/sse-s3-multipart.bin",
+            ObjectShape::SseKmsMultipart => "matrix/sse-kms-multipart.bin",
+            // Only `.txt` / `text/plain` objects are compressed in this matrix.
+            ObjectShape::CompressedMultipart => "matrix/compressed-multipart.txt",
         }
+    }
+
+    /// Multipart shapes whose parts have no MD5 of the bytes replication
+    /// sends, so a locked upload needs an SDK-computed part checksum.
+    fn parts_lack_wire_md5(self) -> bool {
+        matches!(
+            self,
+            ObjectShape::SseS3Multipart | ObjectShape::SseKmsMultipart | ObjectShape::CompressedMultipart
+        )
     }
 
     /// The `x-amz-checksum-*` header the source stored and every upload of
@@ -237,8 +269,32 @@ impl ObjectShape {
                     .await?;
                 Ok(body)
             }
-            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, None).await,
-            ObjectShape::LockedMultipart => multipart_put(client, bucket, key, 0x55, Some(retain_until())).await,
+            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, MultipartSource::default()).await,
+            ObjectShape::LockedMultipart => {
+                let source = MultipartSource {
+                    lock_deadline: Some(retain_until()),
+                    ..MultipartSource::default()
+                };
+                multipart_put(client, bucket, key, 0x55, source).await
+            }
+            ObjectShape::SseS3Multipart | ObjectShape::SseKmsMultipart => {
+                let source = MultipartSource {
+                    sse: Some(if self == ObjectShape::SseS3Multipart {
+                        ServerSideEncryption::Aes256
+                    } else {
+                        ServerSideEncryption::AwsKms
+                    }),
+                    ..MultipartSource::default()
+                };
+                multipart_put(client, bucket, key, 0x88, source).await
+            }
+            ObjectShape::CompressedMultipart => {
+                let source = MultipartSource {
+                    content_type: Some("text/plain"),
+                    ..MultipartSource::default()
+                };
+                multipart_put(client, bucket, key, 0x99, source).await
+            }
             ObjectShape::OdmPreservedMd5Multipart => odm_preserved_md5_multipart(env, bucket, key).await,
             ObjectShape::Checksummed => {
                 let body = payload(40 * 1024, 0x66);
@@ -357,7 +413,11 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
         .send()
         .await?;
     let expired_multipart = "expired-multipart.bin";
-    multipart_put(&client, bucket, expired_multipart, 0x66, Some(deadline)).await?;
+    let locked = MultipartSource {
+        lock_deadline: Some(deadline),
+        ..MultipartSource::default()
+    };
+    multipart_put(&client, bucket, expired_multipart, 0x66, locked).await?;
     sleep(Duration::from_secs(9)).await;
 
     let writes = [
@@ -409,6 +469,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
         .send()
         .await?;
     wait_for_replication_status_and_version_count(&client, bucket, &target, target_bucket, unlocked, 1).await?;
+    single_target_version(&target, target_bucket, unlocked)?;
     let heads = writes.map(|(key, _)| count(key, FakeTargetOperation::HeadObject));
     source.restart_server_preserving_data(vec![], &env).await?;
     // The restarted server has one bucket with three one-version objects. Require
@@ -474,6 +535,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
     assert_eq!(response.json::<String>().await?, arn);
     for (key, op) in writes {
         wait_for_replication_status_and_version_count(&client, bucket, &replacement, target_bucket, key, 1).await?;
+        single_target_version(&replacement, target_bucket, key)?;
         assert_eq!(replacement.count_requests(op, key), 1, "{key}");
         assert_eq!(count(key, op), 2, "{key}");
     }
@@ -1317,6 +1379,221 @@ async fn matrix_mint_own_version_ids_addresses_mutations_through_the_ledger() ->
     Ok(())
 }
 
+/// rustfs#10480: a target that mints its own version ids and rejects a
+/// foreign version id with 400 (AWS S3, Backblaze B2). Once the target is
+/// removed and added again it has a new ARN, so no source version has a
+/// ledger entry for it. A full copy of existing objects must then locate every
+/// replica the target already lists. Comparing each version against the
+/// target's current version instead uploads every noncurrent version again,
+/// and the last one uploaded becomes the target's current version.
+///
+/// The first and last generations carry the same bytes, so content identity
+/// alone cannot tell their replicas apart. Neither may be recorded as the
+/// other's: a later permanent delete of the oldest source version must not
+/// remove the target's current version.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history() -> TestResult {
+    init_logging();
+
+    let target = FakeS3Target::start().await?;
+    let target_bucket = "matrix-mint-own-readd-dst".to_string();
+    target.create_bucket(target_bucket.clone());
+    TargetMode::MintOwnVersionIds.apply(&target);
+    target.reject_foreign_version_ids(true);
+    target.stamp_own_upload_times(true);
+
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(&[
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        // Leave the resync walk (oldest version first) as the only actor, so
+        // the oldest generation is always the first to look for its replica.
+        ("RUSTFS_SCANNER_ENABLED", "false"),
+    ]);
+    let env = OdmTestEnv::start_with(OdmEnvOptions {
+        env: env_vars,
+        ..OdmEnvOptions::default()
+    })
+    .await?;
+    let source_env = &env.rustfs;
+
+    let source_bucket = "matrix-mint-own-readd-src";
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(source_env, source_bucket).await?;
+    let target_address = target.address();
+    let target_options = || ReplicationTargetOptions {
+        endpoint: &target_address,
+        access_key: FAKE_ACCESS_KEY,
+        secret_key: FAKE_SECRET_KEY,
+        target_bucket: &target_bucket,
+        secure: false,
+        skip_tls_verify: false,
+        ca_cert_pem: None,
+    };
+    let first_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    put_bucket_replication(source_env, source_bucket, &first_arn).await?;
+
+    let key = "readd/mutable.bin";
+    let generations = [0x21_u8, 0x22, 0x21];
+    let mut source_versions = Vec::new();
+    for fill in generations {
+        let put = source_client
+            .put_object()
+            .bucket(source_bucket)
+            .key(key)
+            .body(ByteStream::from(payload(4 * 1024, fill)))
+            .send()
+            .await?;
+        source_versions.push(put.version_id().ok_or("source PUT returned no version id")?.to_string());
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+            "COMPLETED"
+        );
+    }
+    wait_until("every generation replicated", || async {
+        Ok(target.stored_versions(&target_bucket, key).len() == generations.len())
+    })
+    .await?;
+    let replicas = target.stored_versions(&target_bucket, key);
+    let target_client = fake_source_client(&target);
+    // The generation the target serves for a GET without a version id.
+    let current_generation = || async {
+        let body = target_client
+            .get_object()
+            .bucket(&target_bucket)
+            .key(key)
+            .send()
+            .await?
+            .body
+            .collect()
+            .await?
+            .into_bytes();
+        Ok::<_, Box<dyn Error + Send + Sync>>(generations.into_iter().find(|fill| payload(4 * 1024, *fill) == body))
+    };
+    assert_eq!(current_generation().await?, generations.last().copied());
+    let put_count = || {
+        target
+            .requests()
+            .iter()
+            .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::PutObject)
+            .count()
+    };
+    assert_eq!(put_count(), generations.len());
+
+    // Remove the target and add it again: deleting the replication
+    // configuration removes its target, and the new one gets a new ARN
+    // without ledger entries.
+    let response = delete_bucket_replication(source_env, source_bucket).await?;
+    assert!(response.status().is_success(), "DeleteBucketReplication: {}", response.status());
+    let second_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    assert_ne!(second_arn, first_arn, "a re-added target must get a new ARN");
+    put_bucket_replication_with_delete_statuses(source_env, source_bucket, &second_arn, "Enabled", Some("Enabled")).await?;
+
+    let (reset_arn, _reset_id) = start_bucket_replication_reset(source_env, source_bucket).await?;
+    assert_eq!(reset_arn, second_arn);
+    let resync = async {
+        loop {
+            let status = get_replication_reset_status(source_env, source_bucket, &second_arn).await?;
+            if let Some(entry) = status.targets.iter().find(|entry| entry.arn == second_arn)
+                && entry.status == "Completed"
+            {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(entry.replicated_count);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let replicated = timeout(Duration::from_secs(90), resync)
+        .await
+        .map_err(|_| "existing-object resync did not complete within 90 seconds")??;
+    assert!(
+        replicated >= i64::try_from(generations.len())?,
+        "resync must count every located replica as replicated, got {replicated}"
+    );
+
+    // Any re-driven upload shows up as an extra target version and a
+    // different current body.
+    for _ in 0..12 {
+        let versions = target.stored_versions(&target_bucket, key);
+        if versions != replicas {
+            record_replay_trace(&target, &target_bucket, key)?;
+            return Err(format!(
+                "{key}: the full copy re-sent versions the target already lists: {versions:?}; current generation {:?}",
+                current_generation().await?
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        put_count(),
+        generations.len(),
+        "a version the target already lists must not be uploaded again"
+    );
+    assert_eq!(
+        current_generation().await?,
+        generations.last().copied(),
+        "the target's current version must stay the source's current one"
+    );
+
+    // Permanently delete the oldest source version. Its replica cannot be
+    // told apart from the newest one's, so the target must keep both rather
+    // than remove its current version.
+    let journaled = target.requests().len();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(&source_versions[0])
+        .send()
+        .await?;
+    wait_until("the version delete reached the target", || async {
+        // A listing carries the key only as its prefix, which the journal
+        // does not record; nothing else lists while the scanner is off.
+        Ok(target.requests().iter().skip(journaled).any(|record| {
+            record.operation == FakeTargetOperation::ListObjectVersions
+                || (record.key.as_deref() == Some(key)
+                    && matches!(record.operation, FakeTargetOperation::HeadObject | FakeTargetOperation::DeleteObject))
+        }))
+    })
+    .await?;
+    for _ in 0..12 {
+        let versions = target.stored_versions(&target_bucket, key);
+        if versions.first() != replicas.first() {
+            return Err(format!(
+                "{key}: deleting the oldest source version removed the target's current version: {versions:?} (was {replicas:?}); current generation {:?}",
+                current_generation().await?
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(current_generation().await?, generations.last().copied());
+    // The target refuses the source id (400), so the purge can only find the
+    // replica by content, where two versions match: it must refuse as
+    // ambiguous and back off, not retry the source id on every pass.
+    let purge_requests: Vec<_> = target.requests().into_iter().skip(journaled).collect();
+    assert!(
+        purge_requests
+            .iter()
+            .any(|record| record.operation == FakeTargetOperation::ListObjectVersions),
+        "{key}: the purge must look the replica up by content: {purge_requests:?}"
+    );
+    let deletes = purge_requests
+        .iter()
+        .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::DeleteObject)
+        .count();
+    assert!(
+        deletes <= 1,
+        "{key}: an ambiguous purge must not keep retrying the source id: {deletes} DELETE requests in {purge_requests:?}"
+    );
+
+    target.shutdown().await;
+    Ok(())
+}
+
 /// rustfs/backlog#2340 (pending purge lifecycle): a permanent delete whose
 /// replication keeps failing leaves the version in xl.meta as a PENDING purge,
 /// hidden from listings. Once the bucket's replication configuration is
@@ -1573,6 +1850,11 @@ async fn matrix_require_checksum_with_object_lock_target() -> TestResult {
 }
 
 #[tokio::test]
+async fn matrix_require_checksum_with_default_retention_target() -> TestResult {
+    run_row(TargetMode::RequireChecksumWithDefaultRetention).await
+}
+
+#[tokio::test]
 async fn matrix_mint_own_version_ids_target() -> TestResult {
     run_row(TargetMode::MintOwnVersionIds).await
 }
@@ -1610,15 +1892,27 @@ async fn run_row(mode: TargetMode) -> TestResult {
 
     let target = FakeS3Target::start().await?;
     let target_bucket = format!("matrix-{}-dst", mode.slug());
-    target.create_bucket_with_object_lock(target_bucket.clone());
+    if mode == TargetMode::RequireChecksumWithDefaultRetention {
+        target.create_bucket_with_default_retention(target_bucket.clone());
+    } else {
+        target.create_bucket_with_object_lock(target_bucket.clone());
+    }
     mode.apply(&target);
 
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
+    // Compress `CompressedMultipart` and nothing else: the default lists also
+    // match `.bin` and `binary/octet-stream`, which every other shape uses.
+    env_vars.extend_from_slice(&[
+        ("RUSTFS_COMPRESSION_ENABLED", "true"),
+        ("RUSTFS_COMPRESSION_MULTIPART_ENABLED", "true"),
+        ("RUSTFS_COMPRESSION_EXTENSIONS", ".txt"),
+        ("RUSTFS_COMPRESSION_MIME_TYPES", "text/plain"),
+    ]);
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
-        // Both managed-SSE shapes use the local KMS.
+        // The managed-SSE shapes use the local KMS.
         local_kms: true,
         ..OdmEnvOptions::default()
     })
@@ -1666,7 +1960,7 @@ async fn run_row(mode: TargetMode) -> TestResult {
         let journal = target.requests();
         let outcome = match expectation(mode, shape) {
             Expectation::Completed => {
-                check_completed_cell(&cell, &status, &target_client, &target_bucket, shape, &expected_body, &journal).await
+                check_completed_cell(mode, &status, &target_client, &target_bucket, shape, &expected_body, &journal).await
             }
             Expectation::KnownFailing(issue) => check_known_failing_cell(&cell, issue, &status, shape, &journal),
         };
@@ -1689,7 +1983,7 @@ async fn run_row(mode: TargetMode) -> TestResult {
 }
 
 async fn check_completed_cell(
-    cell: &str,
+    mode: TargetMode,
     status: &str,
     target_client: &Client,
     target_bucket: &str,
@@ -1697,6 +1991,7 @@ async fn check_completed_cell(
     expected_body: &Bytes,
     journal: &[RequestRecord],
 ) -> TestResult {
+    let cell = format!("{}/{:?}", mode.slug(), shape);
     if status != "COMPLETED" {
         return Err(format!("expected COMPLETED, source reports {status}").into());
     }
@@ -1765,8 +2060,42 @@ async fn check_completed_cell(
             return Err(format!("preserved-MD5 multipart object uploaded unexpected parts: {part_numbers:?}").into());
         }
     }
-    if let Some(framed) = uploads.iter().find(|record| record.transport.aws_chunked) {
+    // Under a default retention a managed-SSE source has no wire MD5, so its
+    // integrity header is an SDK trailer checksum; every other upload stays
+    // a plain signed payload.
+    let sdk_checksum_allowed = mode == TargetMode::RequireChecksumWithDefaultRetention
+        && (matches!(shape, ObjectShape::SseS3 | ObjectShape::SseKms) || shape.parts_lack_wire_md5());
+    if !sdk_checksum_allowed && let Some(framed) = uploads.iter().find(|record| record.transport.aws_chunked) {
         return Err(format!("{cell}: an upload went out aws-chunked (rustfs#6853 framing): {framed:?}").into());
+    }
+    // rustfs#10477 contract: under a default retention every body-bearing
+    // upload carries an integrity header, lock headers or not.
+    if mode == TargetMode::RequireChecksumWithDefaultRetention
+        && let Some(bare) = uploads.iter().find(|record| {
+            matches!(record.operation, FakeTargetOperation::PutObject | FakeTargetOperation::UploadPart)
+                && record.transport.content_md5.is_none()
+                && record.transport.checksum_headers.is_empty()
+        })
+    {
+        return Err(format!("an upload into a default-retention bucket went out without an integrity header: {bare:?}").into());
+    }
+    // rustfs#10477: those parts have no MD5 to send, so each carries the
+    // CRC32 the upload announced. This also proves the source really stored
+    // the shape transformed: a plaintext part would carry Content-MD5.
+    if mode == TargetMode::RequireChecksumWithDefaultRetention
+        && shape.parts_lack_wire_md5()
+        && let Some(part) = uploads.iter().find(|record| {
+            record.operation == FakeTargetOperation::UploadPart
+                && !(record.transport.aws_chunked
+                    && record.transport.content_md5.is_none()
+                    && record
+                        .transport
+                        .checksum_headers
+                        .iter()
+                        .any(|name| name == "x-amz-sdk-checksum-algorithm"))
+        })
+    {
+        return Err(format!("a part without a wire MD5 went out without an SDK checksum: {part:?}").into());
     }
     let lock_headers_seen = uploads.iter().any(|record| record.transport.object_lock_params);
     if lock_headers_seen != shape.carries_object_lock_params() {
@@ -1919,17 +2248,30 @@ async fn odm_preserved_md5_multipart(env: &OdmTestEnv, bucket: &str, key: &str) 
     Ok(body)
 }
 
+/// How a [`multipart_put`] source upload is created.
+#[derive(Default)]
+struct MultipartSource {
+    lock_deadline: Option<DateTime>,
+    sse: Option<ServerSideEncryption>,
+    content_type: Option<&'static str>,
+}
+
 async fn multipart_put(
     client: &Client,
     bucket: &str,
     key: &str,
     fill: u8,
-    lock_deadline: Option<DateTime>,
+    source: MultipartSource,
 ) -> Result<Bytes, Box<dyn Error + Send + Sync>> {
     let part_one = payload(5 * 1024 * 1024, fill);
     let part_two = payload(256 * 1024, fill.wrapping_add(1));
-    let mut create = client.create_multipart_upload().bucket(bucket).key(key);
-    if let Some(lock_deadline) = lock_deadline {
+    let mut create = client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .set_server_side_encryption(source.sse)
+        .set_content_type(source.content_type.map(str::to_string));
+    if let Some(lock_deadline) = source.lock_deadline {
         create = create
             .object_lock_mode(ObjectLockMode::Governance)
             .object_lock_retain_until_date(lock_deadline);

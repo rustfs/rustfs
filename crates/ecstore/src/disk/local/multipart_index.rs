@@ -1503,7 +1503,7 @@ mod tests {
         let mut releases = Vec::new();
         // Plain channel barriers deliberately do not call enter_blocking_test_hook:
         // that hook expands worker capacity and would hide starvation here.
-        for _ in 1..os::MAX_FSYNC_WORKERS_PER_DISK {
+        for _ in 1..disk.blocking_queue.fsync_workers_for_test() {
             let queue = disk.blocking_queue.clone();
             let (started, waiting) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel();
@@ -1542,7 +1542,7 @@ mod tests {
             "head job, all blockers and foreground writer must share one queue"
         );
         // This is the real durable PUT file writer, not a no-op queue job. Its
-        // first poll enqueues the write behind the eight occupied workers.
+        // first poll enqueues the write behind all occupied fsync workers.
         let path = root.path().join("foreground-put");
         let mut write = std::pin::pin!(disk.write_all_internal(
             &path,

@@ -52,7 +52,7 @@ pub(crate) enum PreparedLifecycleConfiguration {
     Missing,
     InvalidStatus,
     InvalidTransitionMinimum,
-    Prepared(std::io::Result<PersistedLifecycleConfiguration>),
+    Prepared(std::io::Result<(PersistedLifecycleConfiguration, Result<(), rustfs_gateway::LifecycleRejection>)>),
 }
 
 fn assign_lifecycle_rule_ids(rules: &mut [PersistedLifecycleRule]) {
@@ -232,7 +232,7 @@ impl DefaultBucketUsecase {
                     .await
                     .map_err(ApiError::from)?;
 
-                let config = match metadata_sys::get_lifecycle_config(bucket).await {
+                let mut config = match metadata_sys::get_lifecycle_config(bucket).await {
                     Ok((cfg, _)) => cfg,
                     Err(StorageError::ConfigNotFound) => {
                         let code = S3ErrorCode::NoSuchLifecycleConfiguration;
@@ -243,9 +243,12 @@ impl DefaultBucketUsecase {
                     Err(err) => return Err(ApiError::from(err).into()),
                 };
 
+                // The default travels as a header. The body-only codec refuses to drop it.
+                let minimum = config.transition_default_minimum_object_size.take();
                 Ok(gateway_dto::GetBucketLifecycleConfigurationOutput {
+                    transition_default_minimum_object_size: minimum
+                        .map(|size| gateway_dto::TransitionDefaultMinimumObjectSize::custom(size.as_str())),
                     rules: dto_values::stored_config(&config, parse_lifecycle_dto)?.rules,
-                    ..Default::default()
                 })
             },
             tracing::debug_span!("execute_get_bucket_lifecycle_configuration"),
@@ -257,7 +260,8 @@ impl DefaultBucketUsecase {
     ///
     /// # Errors
     /// Returns the original configuration validation or storage error. Missing configuration or an
-    /// unknown transition minimum is `InvalidArgument`; invalid status is `MalformedXML`; conversion errors are `InternalError`.
+    /// unknown transition minimum is `InvalidArgument`. Invalid status is `MalformedXML`, rule
+    /// errors retain the gateway's S3 code, and conversion errors are `InternalError`.
     #[instrument(level = "debug", skip(self, envelope, bucket, prepared_configuration))]
     pub(crate) async fn execute_put_bucket_lifecycle_configuration(
         &self,
@@ -301,8 +305,12 @@ impl DefaultBucketUsecase {
                             }
                         };
 
-                        // Keep conversion failures behind the request-boundary status and Object Lock checks.
-                        let mut input_cfg = prepared_configuration.map_err(to_internal_error)?;
+                        // Preserve the order of Object Lock, date conversion and rule errors.
+                        let (mut input_cfg, validation) = prepared_configuration.map_err(to_internal_error)?;
+                        validation.map_err(|rejection| {
+                            let Ok(code) = rejection.code().as_str().parse::<S3ErrorCode>();
+                            S3Error::with_message(code, rejection.reason())
+                        })?;
                         assign_lifecycle_rule_ids(&mut input_cfg.rules);
                         if let Err(err) = validate_lifecycle_config(&input_cfg, &rcfg).await {
                             return Err(lifecycle_validation_error(&err));
@@ -398,7 +406,11 @@ impl DefaultBucketUsecase {
                             });
                         }
 
-                        Ok(gateway_dto::PutBucketLifecycleConfigurationOutput::default())
+                        Ok(gateway_dto::PutBucketLifecycleConfigurationOutput {
+                            transition_default_minimum_object_size: input_cfg
+                                .transition_default_minimum_object_size
+                                .map(|size| gateway_dto::TransitionDefaultMinimumObjectSize::custom(size.as_str())),
+                        })
                     }
                     .boxed()
                 },
@@ -671,6 +683,7 @@ mod tests {
 
     fn persisted_config(rule: PersistedLifecycleRule) -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![rule],
         }
@@ -701,6 +714,7 @@ mod tests {
         // (backlog#2201).
         let malformed = validate_lifecycle_config(
             &rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![rustfs_gateway_types::persistence::PersistedLifecycleRule {
                     status: "Enabled".to_owned(),
@@ -731,6 +745,7 @@ mod tests {
 
         let invalid_value = validate_lifecycle_config(
             &rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![rustfs_gateway_types::persistence::PersistedLifecycleRule {
                     status: "Enabled".to_owned(),

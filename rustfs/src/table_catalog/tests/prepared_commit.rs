@@ -922,6 +922,7 @@ async fn catalog_vector_empty_delete_rejects_incomplete_authoritative_pages() {
             version_id: None,
             etag: parent_etag.clone(),
             delete_marker: false,
+            mod_time: None,
         };
         {
             let mut state = fixture.backend.state.lock().unwrap();

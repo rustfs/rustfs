@@ -118,6 +118,14 @@ Lock ordering is part of the recovery contract. Callers acquire only the locks n
 
 Tier mutation backend validation is outside both exclusive guards and is bound to the persisted ETag snapshot. The initiating task is detached from the admin request so cancellation cannot interrupt validation cleanup. Once the coordinator Prepared record and local fence are durable, lease drain, all-node peer Prepare, and reference proof run without the tier-config namespace or `admin_updates` guard. Recovery treats an unexpired Prepared record as active even while the old config ETag remains current. Both guards are reacquired in namespace-then-admin order, and the ETag, candidate digest, exact intent identity, and expiry are revalidated immediately before config CAS. After the coordinator advances to Committed, the guards are released again for peer Commit and local publication.
 
+## Lifecycle transition size
+
+When a lifecycle PUT supplies `x-amz-transition-default-minimum-object-size`, RustFS stores the value in the bucket policy and returns it on PUT and GET. Replacing the policy without the header clears the setting and retains legacy tier eligibility. Existing policies without the setting keep their original representation.
+
+For current and noncurrent versions, `all_storage_classes_128K` requires at least 131,072 logical bytes. With `varies_by_storage_class`, only `GLACIER` and `DEEP_ARCHIVE` are exempt. An explicit size filter takes precedence. A transition that needs an unknown size waits for usable metadata. The setting is local to the site and does not change expiration eligibility.
+
+Upgrade all nodes before setting the header. Older nodes may ignore the setting or drop it when rewriting the policy. Before rolling back, save the policy and replace it without the header if legacy tier eligibility is acceptable.
+
 ## Transition transaction
 
 ### Current contract

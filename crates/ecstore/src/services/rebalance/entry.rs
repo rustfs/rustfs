@@ -1151,6 +1151,7 @@ mod tests {
 
     fn expired_delete_marker_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2321,6 +2322,7 @@ mod tests {
         .await
         .expect("seed the expired source version");
         let lifecycle = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3371,6 +3373,7 @@ mod tests {
     /// A rule that expires every noncurrent version at once.
     fn noncurrent_expire_all_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),

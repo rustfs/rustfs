@@ -14,7 +14,7 @@
 
 ARG BINARY_SOURCE=download
 
-FROM alpine:3.24.2 AS download
+FROM alpine:3.25.1 AS download
 
 ARG TARGETARCH
 ARG RELEASE=latest
@@ -84,7 +84,7 @@ COPY .release-inputs/${TARGETARCH}/ /build/
 
 FROM ${BINARY_SOURCE} AS build
 
-FROM alpine:3.24.2
+FROM alpine:3.25.1
 
 ARG RELEASE=latest
 ARG BUILD_DATE

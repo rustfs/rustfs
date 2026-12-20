@@ -67,7 +67,7 @@ MinIO stores an inlined object body as `[HighwayHash256 (32 B)][body]`. Feeding 
 
 | Function | Imports |
 |---|---|
-| `try_migrate_bucket_metadata` | `buckets/{bucket}/.metadata.bin` plus the replication resync blob (`normalize_bucket_meta_blob` via `ReplicationMigrationBridge`) |
+| `try_migrate_bucket_metadata` | `buckets/{bucket}/.metadata.bin` plus the replication resync blob (`normalize_bucket_meta_blob` via `ReplicationMigrationBridge`). Both records of a bucket are imported in one critical section under the bucket lifecycle reader and metadata transaction writer, each created under its object lock with `If-None-Match: *`; the resync blob first, and only while the native `.metadata.bin` is missing, so a bucket created by RustFS never receives a legacy record |
 | `try_migrate_iam_config` | `config/iam/` records; `normalize_iam_config_blob` rewrites legacy timestamp and policy-mapping aliases |
 
 MinIO stores IAM records in one of three forms, and the importer decrypts before it normalizes (`decrypt_legacy_iam_blob` in `rustfs/src/storage/storage_api.rs`):

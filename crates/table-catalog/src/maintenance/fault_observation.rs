@@ -40,6 +40,7 @@ pub enum VectorMaintenanceObservedOperation {
     PrepareGc,
     EnrollCurrent,
     EnrollDeleted,
+    AdvanceResource,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -409,7 +410,15 @@ impl VectorMaintenanceTaskObservation {
         let data = self.data.lock().take();
         let completion = data.map(|mut data| {
             let (result, state, error) = match result {
-                Ok(Ok(VectorMaintenanceWorkerResult::Prepared)) => (VectorMaintenanceObservedResult::Prepared, None, None),
+                Ok(Ok(VectorMaintenanceWorkerResult::TextRetry {
+                    diagnostic: Some(error), ..
+                })) => (VectorMaintenanceObservedResult::Error, None, Some(self.failure(data.phase, error))),
+                Ok(Ok(VectorMaintenanceWorkerResult::TextRetry { diagnostic: None, .. })) => {
+                    (VectorMaintenanceObservedResult::Skipped, None, None)
+                }
+                Ok(Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::NextTarget { .. })) => {
+                    (VectorMaintenanceObservedResult::Prepared, None, None)
+                }
                 Ok(Ok(VectorMaintenanceWorkerResult::Finished(state))) => {
                     let error = (*state == VectorMaintenanceJobState::Failed)
                         .then(|| self.failure(data.phase, &VectorMaintenanceExecutionError::FailedJob));

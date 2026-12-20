@@ -3897,6 +3897,8 @@ fn oidc_snapshot_provider(id: &str, client_id: &str) -> rustfs_iam::oidc::Source
             role_policy: "readwrite".to_string(),
             display_name: id.to_string(),
             groups_claim: "groups".to_string(),
+            allowed_groups: Vec::new(),
+            allowed_groups_claim: String::new(),
             roles_claim: String::new(),
             email_claim: "email".to_string(),
             username_claim: "username".to_string(),
@@ -6090,12 +6092,35 @@ fn lc_config(
 ) -> rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
     rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
         rules,
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
     }
 }
 
 fn rule_ids(config: &rustfs_gateway_types::persistence::PersistedLifecycleConfiguration) -> Vec<&str> {
     config.rules.iter().filter_map(|rule| rule.id.as_deref()).collect()
+}
+
+#[test]
+fn test_merge_incoming_lifecycle_keeps_only_the_local_transition_minimum() {
+    use rustfs_gateway_types::persistence::{parse_lifecycle_legacy_dates, serialize_lifecycle_legacy_dates};
+
+    let policy = |minimum| {
+        let xml = format!(
+            "<LifecycleConfiguration><TransitionDefaultMinimumObjectSize>{minimum}</TransitionDefaultMinimumObjectSize>\
+             <Rule><Expiration><Days>3</Days></Expiration><ID>same</ID><Status>Enabled</Status>\
+             <Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>"
+        );
+        parse_lifecycle_legacy_dates(xml.as_bytes()).expect("read policy")
+    };
+    for local in [None, Some("varies_by_storage_class")] {
+        let merged = merge_incoming_lifecycle_config(Some(policy("all_storage_classes_128K")), local.map(policy), None)
+            .expect("merge expiry")
+            .expect("expiry retained");
+        let xml = String::from_utf8(serialize_lifecycle_legacy_dates(&merged).expect("stored policy")).expect("UTF-8");
+        assert!(!xml.contains("all_storage_classes_128K"));
+        assert_eq!(xml.contains("varies_by_storage_class"), local.is_some());
+    }
 }
 
 /// P1-1 red-light: an incoming expiry-only document must not erase the

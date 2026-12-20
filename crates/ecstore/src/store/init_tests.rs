@@ -6547,15 +6547,18 @@ async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance(
         etag: part.etag.clone(),
         ..Default::default()
     };
-    let completed = Box::pin(store.clone().complete_multipart_upload(
-        bucket,
-        "replaying",
-        replay_id,
-        vec![complete_part(replay_part)],
-        &opts,
-    ))
-    .await
-    .expect("commit the replay fixture before Rebalance");
+    // Poll each heavy completion separately from this fixture's state on the same runtime.
+    let complete_upload = |key: &'static str, upload_id: &str, part: &PartInfo| {
+        let store = store.clone();
+        let upload_id = upload_id.to_owned();
+        let parts = vec![complete_part(part)];
+        let opts = opts.clone();
+        tokio::spawn(async move { store.complete_multipart_upload(bucket, key, &upload_id, parts, &opts).await })
+    };
+    let completed = complete_upload("replaying", replay_id, replay_part)
+        .await
+        .expect("join the replay fixture completion")
+        .expect("commit the replay fixture before Rebalance");
     let replay_version = completed.version_id.expect("completion published a version");
 
     *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
@@ -6589,17 +6592,10 @@ async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance(
             .await,
         Err(StorageError::SlowDown)
     ));
-    assert!(matches!(
-        Box::pin(store.clone().complete_multipart_upload(
-            bucket,
-            "completing",
-            complete_id,
-            vec![complete_part(original_part)],
-            &opts
-        ))
-        .await,
-        Err(StorageError::SlowDown)
-    ));
+    let fenced_completion = complete_upload("completing", complete_id, original_part)
+        .await
+        .expect("join the fenced completion");
+    assert!(matches!(fenced_completion, Err(StorageError::SlowDown)));
     assert!(matches!(
         store.abort_multipart_upload(bucket, "aborting", abort_id, &opts).await,
         Err(StorageError::SlowDown)
@@ -6623,15 +6619,10 @@ async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance(
     assert_eq!(abort_parts.parts.len(), 1);
     assert_eq!(abort_parts.parts[0].etag, staged["aborting"].1.etag);
 
-    let replayed = Box::pin(store.clone().complete_multipart_upload(
-        bucket,
-        "replaying",
-        replay_id,
-        vec![complete_part(replay_part)],
-        &opts,
-    ))
-    .await
-    .expect("replay a completion that already committed on the Rebalance source");
+    let replayed = complete_upload("replaying", replay_id, replay_part)
+        .await
+        .expect("join the replayed completion")
+        .expect("replay a completion that already committed on the Rebalance source");
     assert!(replayed.multipart_completion_replayed);
     assert_eq!(replayed.version_id, Some(replay_version));
     let replay_versions = store
@@ -6655,15 +6646,10 @@ async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance(
         .expect("Abort remains available for uploads in the writable pool");
 
     *store.rebalance_meta.write().await = None;
-    Box::pin(store.clone().complete_multipart_upload(
-        bucket,
-        "completing",
-        complete_id,
-        vec![complete_part(original_part)],
-        &opts,
-    ))
-    .await
-    .expect("complete the same upload after Rebalance ends");
+    complete_upload("completing", complete_id, original_part)
+        .await
+        .expect("join the resumed completion")
+        .expect("complete the same upload after Rebalance ends");
     let mut reader = store
         .get_object_reader(bucket, "completing", None, HeaderMap::new(), &opts)
         .await
@@ -28353,8 +28339,12 @@ fn tier_mutation_peer_handler_applies_prepare_commit_and_abort_idempotently() {
 #[cfg(feature = "test-util")]
 async fn tier_mutation_peer_handler_case() {
     let temp_dir = tempfile::tempdir().expect("create temp store dir");
-    let (_ctx, store, _shutdown) =
+    let (_ctx, store, shutdown) =
         without_storage_class_env(build_isolated_test_store(temp_dir.path(), "tier-mutation-peer-handler", &[4])).await;
+    // Stop startup workers, including the tier refresh loop, so this scenario
+    // controls when committed mutation notifications are consumed.
+    shutdown.cancel();
+    tokio::task::yield_now().await;
     register_mock_tier(&store.tier_config_mgr(), "COLD-A").await;
     let (candidate_digest, config_etag) = {
         let tier_config_mgr = store.tier_config_mgr();
@@ -31170,4 +31160,175 @@ async fn erasure_listing_shows_an_overwrite_with_its_new_etag_size_and_time_on_t
         assert_eq!(k07.mod_time, overwritten.mod_time, "new LastModified with max_keys {max_keys}");
         assert_eq!(listed.len(), 30);
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_local_decommission_reconcile_defers_on_stale_active_pool_while_gate_busy() {
+    let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
+    crate::services::rebalance::promote_test_pool_meta_to_v2(&store).await;
+    let worker_rx = CancellationToken::new();
+
+    // In-memory `store.pool_meta` still has Pool 0 active without a local worker
+    // (e.g., paused or convergence-released), while persisted metadata completed Pool 0
+    // and activated Pool 1.
+    let initial_start = time::OffsetDateTime::now_utc();
+    {
+        let mut pool_meta = store.pool_meta.write().await;
+        pool_meta.pools[0].decommission = Some(crate::core::pools::PoolDecommissionInfo {
+            start_time: Some(initial_start),
+            ..Default::default()
+        });
+        pool_meta
+            .save(store.pools.clone())
+            .await
+            .expect("persist initial Pool 0 active decommission");
+    }
+
+    let lease_guard = store.ctx.data_movement_operation_gate().read_owned().await;
+
+    let mut persisted = store.pool_meta.read().await.clone();
+    persisted.pools[0].last_update += time::Duration::minutes(1);
+    persisted.pools[0]
+        .decommission
+        .as_mut()
+        .expect("Pool 0 decommission")
+        .complete = true;
+    persisted.pools[1].last_update += time::Duration::minutes(1);
+    persisted.pools[1].decommission = Some(crate::core::pools::PoolDecommissionInfo {
+        start_time: Some(initial_start + time::Duration::seconds(1)),
+        ..Default::default()
+    });
+    persisted
+        .save(store.pools.clone())
+        .await
+        .expect("persist completed Pool 0 and activated Pool 1");
+
+    let deferred_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+    )
+    .await
+    .expect("reconcile must not block on held movement gate")
+    .expect_err("reconcile must defer when stale Pool 0 active state hides unpublished Pool 1 activation");
+    assert!(
+        deferred_err.to_string().contains("movement operation gate is busy"),
+        "unexpected deferral error: {deferred_err}"
+    );
+    assert!(!store.has_active_local_decommission_worker().await);
+
+    drop(lease_guard);
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+    )
+    .await
+    .expect("reconcile should publish once gate is free")
+    .expect("reconcile should admit Pool 1 worker after publishing completed Pool 0");
+    {
+        let cancelers = store.decommission_cancelers.read().await;
+        assert!(cancelers[0].is_none(), "completed Pool 0 must not spawn a worker");
+        assert!(
+            cancelers[1].as_ref().is_some_and(|c| c.is_active()),
+            "persisted Pool 1 must spawn its local worker"
+        );
+    }
+    worker_rx.cancel();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_local_decommission_reconcile_defers_on_updated_pool_decommission_metadata_while_gate_busy() {
+    let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
+    crate::services::rebalance::promote_test_pool_meta_to_v2(&store).await;
+    let worker_rx = CancellationToken::new();
+
+    // In-memory Pool 0 is active without a running worker (e.g., paused/released) with
+    // an earlier generation and empty completed-bucket list.
+    let initial_start = time::OffsetDateTime::now_utc();
+    {
+        let mut pool_meta = store.pool_meta.write().await;
+        pool_meta.pools[0].decommission = Some(crate::core::pools::PoolDecommissionInfo {
+            start_time: Some(initial_start),
+            capacity_blocked_reason: Some("paused".to_string()),
+            ..Default::default()
+        });
+        pool_meta
+            .save(store.pools.clone())
+            .await
+            .expect("persist initial Pool 0 state");
+    }
+
+    let lease_guard = store.ctx.data_movement_operation_gate().read_owned().await;
+
+    let updated_start = initial_start + time::Duration::seconds(5);
+    let mut persisted = store.pool_meta.read().await.clone();
+    persisted.pools[0].last_update += time::Duration::minutes(1);
+    persisted.pools[0].decommission = Some(crate::core::pools::PoolDecommissionInfo {
+        start_time: Some(updated_start),
+        decommissioned_buckets: vec!["already-done".to_string()],
+        capacity_blocked_reason: None,
+        ..Default::default()
+    });
+    persisted
+        .save(store.pools.clone())
+        .await
+        .expect("persist restarted Pool 0 metadata");
+
+    let deferred_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+    )
+    .await
+    .expect("reconcile must not block on held movement gate")
+    .expect_err("reconcile must defer when Pool 0 metadata changed on disk while gate is held");
+    assert!(
+        deferred_err.to_string().contains("movement operation gate is busy"),
+        "unexpected deferral error: {deferred_err}"
+    );
+    assert!(!store.has_active_local_decommission_worker().await);
+
+    drop(lease_guard);
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+    )
+    .await
+    .expect("reconcile should publish once gate is free")
+    .expect("reconcile should spawn Pool 0 worker after publishing updated metadata");
+    {
+        let pool_meta = store.pool_meta.read().await;
+        let info = pool_meta.pools[0].decommission.as_ref().expect("Pool 0 decommission");
+        assert_eq!(info.start_time, Some(updated_start));
+        assert_eq!(info.decommissioned_buckets, vec!["already-done".to_string()]);
+        assert_eq!(info.capacity_blocked_reason, None);
+    }
+    assert!(store.has_active_local_decommission_worker().await);
+    worker_rx.cancel();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_local_decommission_reconcile_admits_already_published_active_pool_while_gate_busy() {
+    let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
+    mark_test_pool_decommissioning(&store, 0).await;
+    let worker_rx = CancellationToken::new();
+
+    // When in-memory `store.pool_meta` already reflects the persisted active decommission,
+    // holding a movement gate read guard must not defer recovery.
+    let lease_guard = store.ctx.data_movement_operation_gate().read_owned().await;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+    )
+    .await
+    .expect("reconcile must not block on held movement gate")
+    .expect("already-published active decommission must proceed while gate is read-locked");
+    assert!(store.has_active_local_decommission_worker().await);
+
+    drop(lease_guard);
+    worker_rx.cancel();
 }

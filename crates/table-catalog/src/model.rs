@@ -2265,6 +2265,9 @@ impl CatalogCommittedVersion {
     pub fn commit_id(&self) -> Option<&CatalogCommitId> {
         self.commit_id.as_ref()
     }
+    pub fn into_manifest(self) -> (CatalogMetadataRef, CatalogFormatDescriptor) {
+        (self.metadata, self.format_descriptor)
+    }
 }
 #[derive(Debug, Clone)]
 pub struct CatalogCommittedHistory {

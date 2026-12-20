@@ -1668,6 +1668,19 @@ impl Operation for HealHandler {
         if historical_marker_recovery_requested(req.uri())? {
             return recover_historical_markers(req, params).await;
         }
+        // All other query combinations go through the ordinary heal parser,
+        // which rejects unknown selectors before creating a task.
+        if req.uri().query() == Some("retryReplacement=true") {
+            if params.get("bucket").is_some() || params.get("prefix").is_some() {
+                return Err(s3_error!(InvalidRequest, "replacement retry requires the root heal path"));
+            }
+            let body = req
+                .take_body()
+                .store_all_limited(256)
+                .await
+                .map_err(|_| s3_error!(InvalidRequest, "replacement retry request too large or unreadable"))?;
+            return retry_replacement(&body).await;
+        }
         let client_address = req.remote_addr().map(|addr| addr.to_string()).unwrap_or_default();
         let app_context = app_context_from_envelope(req.envelope());
         let mut input = req.take_body();
@@ -1883,6 +1896,9 @@ fn map_mrf_lifecycle_control_error(error: rustfs_heal::heal::mrf_queue::MrfLifec
             S3ErrorCode::ServiceUnavailable,
             "current bucket identity is unavailable; retry after storage recovers",
         ),
+        MrfLifecycleControlError::RevisionChanged | MrfLifecycleControlError::RequestIdConflict => {
+            admin_error(S3ErrorCode::InvalidRequest, "MRF action target or request changed")
+        }
         MrfLifecycleControlError::InvalidAction(reason) => admin_error(S3ErrorCode::InvalidRequest, reason),
     }
 }
@@ -1993,6 +2009,51 @@ impl Operation for BackgroundHealStatusHandler {
         );
 
         Ok(json_response(StatusCode::OK, body))
+    }
+}
+
+fn replacement_retry_target(body: &[u8]) -> S3Result<(usize, usize, uuid::Uuid)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Retry<'a> {
+        set_disk_id: &'a str,
+        generation: &'a str,
+    }
+    // Serde also accepts a positional array for a named struct.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(s3_error!(InvalidRequest, "replacement retry requires a JSON object"));
+    }
+    let Retry {
+        set_disk_id,
+        generation: id,
+    } = serde_json::from_slice(body).map_err(|_| s3_error!(InvalidRequest, "expected setDiskId and generation"))?;
+    let (pool, set) = rustfs_heal::heal::utils::parse_set_disk_id(set_disk_id)
+        .map_err(|_| s3_error!(InvalidArgument, "invalid replacement set"))?;
+    let generation = uuid::Uuid::parse_str(id).map_err(|_| s3_error!(InvalidArgument, "invalid replacement generation"))?;
+    if format_set_disk_id(pool, set) != set_disk_id || generation.is_nil() || generation.to_string() != id {
+        return Err(s3_error!(
+            InvalidArgument,
+            "use the exact set and generation from replacement recovery status"
+        ));
+    }
+    Ok((pool, set, generation))
+}
+
+async fn retry_replacement(body: &[u8]) -> S3Result<AdminResponse> {
+    let (pool, set, generation) = replacement_retry_target(body)?;
+    let manager = rustfs_heal::get_heal_manager().ok_or_else(|| s3_error!(ServiceUnavailable, "heal manager unavailable"))?;
+    match manager.retry_exhausted_replacement(pool, set, generation).await {
+        Ok(true) => Ok(AdminResponse::new(StatusCode::ACCEPTED, Body::empty())),
+        Ok(false) => Err(s3_error!(OperationAborted, "no matching exhausted replacement rebuild")),
+        Err(
+            rustfs_heal::Error::ReplacementTargetNotReady(_)
+            | rustfs_heal::Error::ReplacementOwnershipConflict(_)
+            | rustfs_heal::Error::ReplacementGenerationConflict { .. },
+        ) => Err(s3_error!(OperationAborted, "check target node, mount identity and generation ownership")),
+        Err(_) => Err(s3_error!(
+            ServiceUnavailable,
+            "could not confirm retry admission. Check replacement recovery status"
+        )),
     }
 }
 
@@ -2372,23 +2433,65 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn admin_replacement_retry_requires_exact_status_identifiers(
+            pool in proptest::num::usize::ANY,
+            set in proptest::num::usize::ANY,
+            bits in 1_u128..=u128::MAX,
+            suffix in ".{1,16}",
+        ) {
+            let generation = uuid::Uuid::from_u128(bits);
+            let id = generation.to_string();
+            let target = format!("pool_{pool}_set_{set}");
+            let parse = |set: &str, generation: &str| {
+                let body = serde_json::json!({"setDiskId": set, "generation": generation});
+                super::replacement_retry_target(body.to_string().as_bytes())
+            };
+            proptest::prop_assert_eq!(parse(&target, &id).expect("canonical target"), (pool, set, generation));
+            let ambiguous_set = format!("pool_0{pool}_set_{set}");
+            let extended_id = format!("{id}{suffix}");
+            proptest::prop_assert!(parse(&ambiguous_set, &id).is_err());
+            proptest::prop_assert!(parse(&target, &extended_id).is_err());
+            proptest::prop_assert!(parse(&target, &generation.simple().to_string()).is_err());
+            proptest::prop_assert!(parse(&target, &uuid::Uuid::nil().to_string()).is_err());
+            let extra = serde_json::json!({"setDiskId": target, "generation": id, "forceStart": true});
+            proptest::prop_assert!(super::replacement_retry_target(extra.to_string().as_bytes()).is_err());
+            let positional = serde_json::json!([target, id]);
+            proptest::prop_assert!(super::replacement_retry_target(positional.to_string().as_bytes()).is_err());
+        }
+
+        #[test]
+        fn admin_replacement_retry_rejects_malformed_json(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..=256)) {
+            if let Ok((pool, set, id)) = super::replacement_retry_target(&bytes) {
+                let value: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+                let expected = serde_json::json!({"setDiskId": super::format_set_disk_id(pool, set), "generation": id.to_string()});
+                proptest::prop_assert_eq!(value, expected);
+                proptest::prop_assert!(!id.is_nil());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn replacement_recovery_diagnostics_require_authentication() {
         let mut router = super::S3Router::new(false);
         super::register_heal_route(&mut router).expect("register production Heal routes");
         for prefix in ["/rustfs/admin", "/minio/admin"] {
             let path = format!("{prefix}/v4/heal/replacement-recovery");
-            assert!(router.contains_compatible_route(http::Method::GET, &path));
-            let request = TestRequest::new(http::Method::GET, path).build();
-            let err = router
-                .admit(request.method(), request.uri(), request.headers(), false)
-                .expect_err("diagnostics router must require a signature");
-            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
-            let err = dispatch(&router, request.into_envelope(), rustfs_s3_types::Body::empty())
-                .await
-                .expect_err("diagnostics handler must authenticate before inspecting local records");
-            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-            assert!(err.to_string().contains("authentication required"));
+            let retry = format!("{prefix}/v3/heal/?retryReplacement=true");
+            for (method, path) in [(http::Method::GET, path), (http::Method::POST, retry)] {
+                let request = TestRequest::new(method, path).build();
+                assert!(router.contains_compatible_route(request.method().clone(), request.uri().path()));
+                let err = router
+                    .admit(request.method(), request.uri(), request.headers(), false)
+                    .expect_err("replacement recovery routes must require a signature");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+                let err = dispatch(&router, request.into_envelope(), rustfs_s3_types::Body::empty())
+                    .await
+                    .expect_err("handler must authenticate before inspecting or changing local records");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+                assert!(err.to_string().contains("authentication required"));
+            }
         }
     }
 

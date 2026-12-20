@@ -2864,20 +2864,23 @@ pub(super) async fn reset_scanner_usage_state_slots_for_full_rebuild(
         return Err(ScannerError::Other("scanner usage reset ownership was lost".to_string()));
     }
     let resume_epoch = usage_state_reset_resume_epoch(slots)?;
-    match resume_epoch {
-        Some(epoch) if epoch == leader_epoch => {}
-        Some(_) => return Err(ScannerError::Other("scanner usage reset bootstrap epoch changed".to_string())),
-        None => {
-            publish_scanner_usage_bootstrap_primary(
-                storeapi.clone(),
-                &primary.revision,
-                expected_epoch,
-                Some(leader_epoch),
-                ScannerUsageBootstrapPublishContext::Reset,
-                &owns_reset,
-            )
-            .await?;
-        }
+    if resume_epoch.is_some_and(|epoch| epoch > leader_epoch) {
+        return Err(ScannerError::Other("scanner usage reset bootstrap epoch changed".to_string()));
+    }
+    let resuming_bootstrap = resume_epoch == Some(leader_epoch);
+    if !resuming_bootstrap {
+        // Replace a missing, identity-less, or stale bootstrap marker with the
+        // reset intent at `leader_epoch`; the conditional write fences any
+        // concurrent primary change.
+        publish_scanner_usage_bootstrap_primary(
+            storeapi.clone(),
+            &primary.revision,
+            expected_epoch,
+            Some(leader_epoch),
+            ScannerUsageBootstrapPublishContext::Reset,
+            &owns_reset,
+        )
+        .await?;
     }
     let (data, intent_revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
         .await
@@ -2886,8 +2889,7 @@ pub(super) async fn reset_scanner_usage_state_slots_for_full_rebuild(
         .and_then(|data| serde_json::from_slice::<DataUsageInfo>(data).ok())
         .filter(|usage| data_usage_info_is_bootstrap_pending(usage) && usage.scanner_epoch == Some(leader_epoch))
         .ok_or_else(|| ScannerError::Other("scanner usage reset intent changed before cleanup".to_string()))?;
-    if !matches!(intent_revision, DataUsageCacheRevision::Etag(_))
-        || (resume_epoch.is_some() && intent_revision != primary.revision)
+    if !matches!(intent_revision, DataUsageCacheRevision::Etag(_)) || (resuming_bootstrap && intent_revision != primary.revision)
     {
         return Err(ScannerError::Other("scanner usage reset intent revision changed".to_string()));
     }
@@ -3412,19 +3414,28 @@ async fn reset_scanner_usage_state_for_full_rebuild_locked(
         },
     };
     let resume_epoch = usage_state_reset_resume_epoch(&slots)?;
-    let leader_epoch = if let Some(epoch) = resume_epoch {
-        if epoch != cycle_epoch || usage_floor.leader_epoch > epoch || usage_floor.next_cycle > cycle.next {
-            return Err(ScannerError::Other(
-                "scanner usage reset bootstrap conflicts with the persisted cycle fence".to_string(),
-            ));
-        }
-        epoch
-    } else {
-        cycle_epoch
+    let max_other_epoch = slots
+        .iter()
+        .filter(|slot| slot.path != DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .map(slot_observed_epoch)
+        .max()
+        .unwrap_or_default();
+    let max_observed_epoch = slots.iter().map(slot_observed_epoch).max().unwrap_or_default();
+    // Reuse a persisted bootstrap marker only while it still agrees with the
+    // cycle fence, is newer than every companion slot, and does not regress
+    // the cycle fence. A marker at or below a backup, an identity-less slot, or
+    // the cycle fence is superseded at a fresh epoch instead of trapping the
+    // recovery on a conflict.
+    let reusable_bootstrap_epoch =
+        resume_epoch.filter(|epoch| *epoch == cycle_epoch && max_other_epoch < *epoch && usage_floor.next_cycle <= cycle.next);
+    let leader_epoch = match reusable_bootstrap_epoch {
+        Some(epoch) => epoch,
+        None => cycle_epoch
             .max(usage_floor.leader_epoch)
+            .max(max_observed_epoch)
             .checked_add(1)
             .filter(|epoch| *epoch < u64::MAX)
-            .ok_or_else(|| ScannerError::Other("scanner leader epoch is exhausted".to_string()))?
+            .ok_or_else(|| ScannerError::Other("scanner leader epoch is exhausted".to_string()))?,
     };
     let rebuilt_cycle = CurrentCycle {
         next: cycle.next.max(usage_floor.next_cycle),
@@ -3438,7 +3449,7 @@ async fn reset_scanner_usage_state_for_full_rebuild_locked(
             "scanner leader lock was lost before fencing usage reset cycle state".to_string(),
         ));
     }
-    if resume_epoch.is_none() {
+    if reusable_bootstrap_epoch.is_none() {
         save_reset_config(
             storeapi.clone(),
             DATA_USAGE_BLOOM_NAME_PATH.as_str(),
@@ -4232,6 +4243,16 @@ fn resolve_bootstrap_backup_slot(
     ))
 }
 
+fn scanner_usage_floor_read_error(path: &str, source: EcstoreError) -> ScannerError {
+    match source {
+        EcstoreError::ErasureReadQuorum | EcstoreError::InsufficientReadQuorum(..) => ScannerError::UsageFloorQuorum {
+            path: path.to_owned(),
+            source: Box::new(source),
+        },
+        _ => ScannerError::Other(format!("failed to read scanner usage epoch floor from {path}: {source}")),
+    }
+}
+
 pub(super) async fn persisted_usage_floor_for_startup(
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
     allow_missing_for_bootstrap: bool,
@@ -4345,11 +4366,7 @@ pub(super) async fn persisted_usage_floor_for_startup(
                 unrecoverable_baseline_path.get_or_insert_with(|| primary_path.to_string());
                 None
             }
-            Err(err) => {
-                return Err(ScannerError::Other(format!(
-                    "failed to read scanner usage epoch floor from {primary_path}: {err}"
-                )));
-            }
+            Err(err) => return Err(scanner_usage_floor_read_error(primary_path, err)),
         };
         let mut any_found = primary_epoch.is_some();
         match read_config_with_revision(storeapi.clone(), &backup_path).await {
@@ -4418,11 +4435,7 @@ pub(super) async fn persisted_usage_floor_for_startup(
                 }
             }
             Ok((None, _)) => {}
-            Err(err) => {
-                return Err(ScannerError::Other(format!(
-                    "failed to read scanner usage epoch floor from {backup_path}: {err}"
-                )));
-            }
+            Err(err) => return Err(scanner_usage_floor_read_error(&backup_path, err)),
         }
         if let Some(primary_read_error) = primary_read_error
             && !any_found

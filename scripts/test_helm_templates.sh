@@ -206,6 +206,13 @@ grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_VERSIONS: "100"' <<<"$scanner_config_output
 grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_VERSION_SIZE: "1099511627776"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_FOLDERS: "65538"' <<<"$scanner_config_output"
 
+replication_upload_output=$(render_chart --set-string config.rustfs.replication.max_uploads_per_endpoint=4)
+grep -q 'RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: "4"' <<<"$replication_upload_output"
+if grep -q 'RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT' <<<"$(render_chart)"; then
+  echo "RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT must not be rendered by default" >&2
+  exit 1
+fi
+
 target_store_output=$(render_chart --set config.rustfs.target_store_dir=/data/rustfs0/.rustfs)
 grep -q 'RUSTFS_TARGET_STORE_DIR: "/data/rustfs0/.rustfs"' <<<"$target_store_output"
 if grep -q 'RUSTFS_TARGET_STORE_DIR' <<<"$(render_chart)"; then
@@ -260,6 +267,86 @@ existing_output=$(helm template rustfs "$CHART_DIR" \
   --set secret.existingSecret=my-existing-secret)
 if grep -q "RUSTFS_ACCESS_KEY:" <<<"$existing_output"; then
   echo "existingSecret must suppress chart-managed Secret rendering" >&2
+  exit 1
+fi
+
+# Issue #16: rotating the credentials Secret must change the pod template
+# checksum in both workload modes so Helm triggers a rollout.
+standalone_checksum=$(render_standalone_deployment |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+standalone_rotated_access=$(render_standalone_deployment \
+  --set secret.rustfs.access_key=rotated-access-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+standalone_rotated_secret=$(render_standalone_deployment \
+  --set secret.rustfs.secret_key=rotated-secret-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$standalone_checksum" || "$standalone_checksum" == "null" ]]; then
+  echo "Standalone pods must carry a checksum/secret annotation" >&2
+  exit 1
+fi
+if [[ "$standalone_checksum" == "$standalone_rotated_access" ||
+      "$standalone_checksum" == "$standalone_rotated_secret" ]]; then
+  echo "Standalone checksum/secret must change when credentials rotate" >&2
+  exit 1
+fi
+
+distributed_checksum=$(render_distributed_statefulset |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+distributed_rotated_access=$(render_distributed_statefulset \
+  --set secret.rustfs.access_key=rotated-access-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+distributed_rotated_secret=$(render_distributed_statefulset \
+  --set secret.rustfs.secret_key=rotated-secret-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$distributed_checksum" || "$distributed_checksum" == "null" ]]; then
+  echo "Distributed pods must carry a checksum/secret annotation" >&2
+  exit 1
+fi
+if [[ "$distributed_checksum" == "$distributed_rotated_access" ||
+      "$distributed_checksum" == "$distributed_rotated_secret" ]]; then
+  echo "Distributed checksum/secret must change when credentials rotate" >&2
+  exit 1
+fi
+
+standalone_annotated=$(render_standalone_deployment \
+  --set-json 'podAnnotations={"storage.example.com/team":"platform"}')
+standalone_custom_annotation=$(
+  yq eval '.spec.template.metadata.annotations["storage.example.com/team"]' - <<<"$standalone_annotated"
+)
+standalone_annotated_checksum=$(
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' - <<<"$standalone_annotated"
+)
+if [[ "$standalone_custom_annotation" != "platform" ||
+      -z "$standalone_annotated_checksum" ||
+      "$standalone_annotated_checksum" == "null" ]]; then
+  echo "Standalone podAnnotations must be preserved alongside checksum/secret" >&2
+  exit 1
+fi
+
+distributed_annotated=$(render_distributed_statefulset \
+  --set-json 'podAnnotations={"storage.example.com/team":"platform"}')
+distributed_custom_annotation=$(
+  yq eval '.spec.template.metadata.annotations["storage.example.com/team"]' - <<<"$distributed_annotated"
+)
+distributed_annotated_checksum=$(
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' - <<<"$distributed_annotated"
+)
+if [[ "$distributed_custom_annotation" != "platform" ||
+      -z "$distributed_annotated_checksum" ||
+      "$distributed_annotated_checksum" == "null" ]]; then
+  echo "Distributed podAnnotations must be preserved alongside checksum/secret" >&2
+  exit 1
+fi
+
+existing_checksum=$(render_standalone_deployment \
+  --set secret.existingSecret=my-existing-secret |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+existing_other_checksum=$(render_standalone_deployment \
+  --set secret.existingSecret=other-existing-secret |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$existing_checksum" || "$existing_checksum" == "null" ||
+      "$existing_checksum" == "$existing_other_checksum" ]]; then
+  echo "existingSecret pods must carry a checksum tied to the selected Secret" >&2
   exit 1
 fi
 

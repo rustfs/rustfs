@@ -208,6 +208,8 @@ pub struct TestCatalogObjectState {
     pub metadata_calls: usize,
     pub pause_metadata: BTreeMap<(String, String), TestCatalogObjectPause>,
     pub list_calls: usize,
+    pub list_page_raw_objects: usize,
+    pub list_page_limits: Vec<usize>,
     pub failed_inventory_prefixes: BTreeSet<String>,
     pub inventory_overrides: BTreeMap<String, Vec<TableCatalogCleanupObject>>,
     pub next_etag: u64,
@@ -1042,6 +1044,9 @@ impl TableCatalogObjectBackend for TestCatalogObjectBackend {
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogObjectListPage> {
         if let Some(page) = self.overridden_list_page(bucket, prefix).await {
+            let mut state = self.state.lock().await;
+            state.list_page_raw_objects += page.objects.len();
+            state.list_page_limits.push(limit.get());
             return Ok(page);
         }
         let mut objects = self.list_objects(bucket, prefix).await?;
@@ -1051,6 +1056,11 @@ impl TableCatalogObjectBackend for TestCatalogObjectBackend {
         }
         let is_truncated = objects.len() > limit.get();
         objects.truncate(limit.get());
+        {
+            let mut state = self.state.lock().await;
+            state.list_page_raw_objects += objects.len();
+            state.list_page_limits.push(limit.get());
+        }
         Ok(TableCatalogObjectListPage { objects, is_truncated })
     }
 
@@ -1106,6 +1116,7 @@ impl TableCatalogObjectBackend for TestCatalogObjectBackend {
                 version_id: None,
                 etag: (!state.etagless_objects.contains(key)).then(|| record.etag.clone()),
                 delete_marker: false,
+                mod_time: record.mod_time,
             })
             .collect())
     }

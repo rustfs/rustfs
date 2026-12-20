@@ -57,7 +57,8 @@ impl AllocationProfileSource for MimallocProfileSource {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            parse_allocator_stats(&rustfs_mimalloc::MiMalloc::stats_json())
+            let stats = rustfs_mimalloc::MiMalloc::stats_json_owned().ok_or(ProfileError::SourceUnavailable)?;
+            parse_allocator_stats(stats.as_str())
         }
     }
 }
@@ -127,12 +128,52 @@ pub fn parse_allocator_stats(stats: &str) -> Result<AllocationSnapshot, ProfileE
     if stats.is_empty() || stats.len() > MAX_ALLOCATOR_STATS_BYTES {
         return Err(ProfileError::SourceUnavailable);
     }
+
+    if let Some(snapshot) = native_allocation_totals(stats) {
+        return Ok(snapshot);
+    }
     let value = serde_json::from_str::<Value>(stats).map_err(|_| ProfileError::SourceUnavailable)?;
     let total_allocated_bytes = sum_metrics(&value, &["malloc_normal", "malloc_huge"], "total")?;
     let allocation_count = sum_metrics(&value, &["malloc_normal_count", "malloc_huge_count"], "total")?;
     Ok(AllocationSnapshot {
         total_allocated_bytes,
         allocation_count,
+    })
+}
+
+// Avoid counting a tree of per-bin JSON allocations in the capture itself.
+// Leave partial reports and overflow errors to the compatibility path.
+fn native_allocation_totals(stats: &str) -> Option<AllocationSnapshot> {
+    use serde_json::value::RawValue;
+
+    #[derive(serde::Deserialize)]
+    struct Count {
+        total: u64,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct NativeStats<'a> {
+        #[serde(borrow)]
+        malloc_normal: &'a RawValue,
+        #[serde(borrow)]
+        malloc_huge: &'a RawValue,
+        malloc_normal_count: u64,
+        malloc_huge_count: u64,
+    }
+
+    // Struct deserialization alone would accept positional arrays too.
+    if !stats.trim_start().starts_with('{') {
+        return None;
+    }
+    let report = serde_json::from_str::<NativeStats>(stats).ok()?;
+    if !report.malloc_normal.get().starts_with('{') || !report.malloc_huge.get().starts_with('{') {
+        return None;
+    }
+    let normal = serde_json::from_str::<Count>(report.malloc_normal.get()).ok()?.total;
+    let huge = serde_json::from_str::<Count>(report.malloc_huge.get()).ok()?.total;
+    Some(AllocationSnapshot {
+        total_allocated_bytes: normal.checked_add(huge)?,
+        allocation_count: report.malloc_normal_count.checked_add(report.malloc_huge_count)?,
     })
 }
 
@@ -164,5 +205,43 @@ fn numeric_field(value: &Value, field: &str) -> Option<u64> {
         Value::String(value) => value.parse().ok(),
         Value::Object(fields) => fields.get(field).and_then(|value| numeric_field(value, field)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AllocationSnapshot, ProfileError, parse_allocator_stats};
+
+    #[test]
+    fn allocator_capture_matches_legacy_totals_and_checks_both_sums() {
+        let mut stats = serde_json::json!({
+            "malloc_normal": {"current": 9, "total": 23},
+            "malloc_huge": {"current": 4, "total": 31},
+            "malloc_normal_count": 3,
+            "malloc_huge_count": 1,
+            "malloc_bins": [{"total": 1000}],
+        });
+        let flat = parse_allocator_stats(&stats.to_string()).expect("native totals");
+        assert_eq!(super::native_allocation_totals(&stats.to_string()), Some(flat));
+        let wrapped = parse_allocator_stats(&format!(r#"{{"process":{stats}}}"#)).expect("legacy totals");
+        assert_eq!(flat, wrapped);
+        assert_eq!(
+            flat,
+            AllocationSnapshot {
+                total_allocated_bytes: 54,
+                allocation_count: 4
+            }
+        );
+
+        stats["malloc_normal"] = serde_json::json!([23]);
+        assert!(matches!(parse_allocator_stats(&stats.to_string()), Err(ProfileError::SourceUnavailable)));
+        assert!(matches!(parse_allocator_stats("[[23],[31],3,1]"), Err(ProfileError::SourceUnavailable)));
+        stats["malloc_normal"] = serde_json::json!({"total": u64::MAX});
+        assert!(matches!(parse_allocator_stats(&stats.to_string()), Err(ProfileError::LimitExceeded)));
+        stats["malloc_normal"]["total"] = 0.into();
+        stats["malloc_huge_count"] = u64::MAX.into();
+        assert!(matches!(parse_allocator_stats(&stats.to_string()), Err(ProfileError::LimitExceeded)));
+        stats["malloc_huge_count"] = (-1).into();
+        assert!(matches!(parse_allocator_stats(&stats.to_string()), Err(ProfileError::SourceUnavailable)));
     }
 }

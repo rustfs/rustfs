@@ -2767,6 +2767,24 @@ fn delete_paths_are_independent<'a>(names: impl Iterator<Item = &'a str>, fold_c
         .all(|path| path.match_indices('/').all(|(end, _)| !paths.contains(&path[..end])))
 }
 
+// A single source-read wave can share one prepare, publish and finalize fan-out.
+// Keep repeated keys on their own schedule so they can release their locks early.
+fn can_share_delete_source_wave(objects: &[ObjectToDelete], config: &DeleteReplicationConfigSnapshot) -> bool {
+    objects.len() <= crate::object_api::BULK_DELETE_SOURCE_READS
+        && config.versioning_config().status.is_none()
+        && config.replication_config().is_none()
+        && objects.iter().all(|object| {
+            object.version_id.is_none()
+                && object.expected_identity.is_none()
+                && !object.synthetic_version_id
+                && !rustfs_utils::path::is_dir_object(&object.object_name)
+        })
+        && delete_paths_are_independent(
+            objects.iter().map(|object| object.object_name.as_str()),
+            cfg!(any(windows, target_os = "macos")),
+        )
+}
+
 #[cfg(test)]
 fn delete_lock_windows(objects: Vec<ObjectToDelete>, distributed: bool) -> Vec<Vec<(usize, ObjectToDelete)>> {
     delete_lock_windows_with_max_keys(objects, distributed, BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS)
@@ -3858,7 +3876,12 @@ impl ECStore {
         object: &str,
     ) -> Result<ObjectLockDiagGuard> {
         let diag_enabled = is_object_lock_diag_enabled();
-        let ns_lock = self.handle_new_ns_lock(bucket, object).await?;
+        let mut ns_lock = self.handle_new_ns_lock(bucket, object).await?;
+        // Multi-pool PUT takes the fixed domain before extending to the physical sets.
+        // Order it at the same voter as a single-key DeleteObjects window.
+        if op == "put_object_commit" && !self.single_pool() {
+            ns_lock.order_object_writes();
+        }
         let acquire_start = Instant::now();
         #[cfg(any(test, feature = "test-util"))]
         if matches!(op, "delete_object" | "delete_objects") {
@@ -7033,7 +7056,18 @@ impl ECStore {
                 .filter(|&idx| matches!(routes[idx], BatchDeleteRoute::PendingMarker))
                 // Bound stream size hint by the unresolved markers.
                 .take(pending_markers)
-                .map(|idx| async move { (idx, self.get_pool_idx_no_lock(bucket, &objects[idx].object_name, 0).await) });
+                .map(|idx| async move {
+                    (
+                        idx,
+                        self.get_pool_idx_no_lock_with_budget(
+                            bucket,
+                            &objects[idx].object_name,
+                            0,
+                            opts.bulk_delete_io_budget.clone(),
+                        )
+                        .await,
+                    )
+                });
             let lookup_results = futures::stream::iter(lookups)
                 .buffer_unordered(BATCH_DELETE_MARKER_LOOKUP_CONCURRENCY)
                 .collect::<Vec<_>>()
@@ -7379,6 +7413,18 @@ impl ECStore {
             return self.delete_batch_under_bucket_guards(bucket, objects, opts).await;
         }
 
+        if distributed
+            && self.single_pool()
+            && self.pools[0].disk_set.len() == 1
+            && !opts.replication_request
+            && !opts.data_movement
+            && can_share_delete_source_wave(&objects, config)
+        {
+            // DeleteSource metadata batching also depends on the window I/O budget.
+            opts.bulk_delete_io_budget.get_or_insert_with(Arc::default);
+            return self.delete_batch_under_bucket_guards(bucket, objects, opts).await;
+        }
+
         let len = objects.len();
         let mut deleted = vec![DeletedObject::default(); len];
         let mut errors = vec![None; len];
@@ -7571,21 +7617,17 @@ impl ECStore {
         };
 
         if !has_conditions {
-            let mut marker_rows = HashMap::new();
+            let mut unconditional_actions = HashMap::with_capacity(objects.len());
             let mut indices = Vec::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
                 if del_errs[idx].is_some() {
                     continue;
                 }
-                if can_share_result(object)
-                    && object.version_id.is_none()
-                    && opts
-                        .delete_replication_config_snapshot
-                        .as_deref()
-                        .is_some_and(|snapshot| batch_delete_creates_latest_marker(object, snapshot))
-                {
-                    // Select one destination and one durable marker for ordinary aliases.
-                    let representative = *marker_rows.entry(object.object_name.as_str()).or_insert(idx);
+                if can_share_result(object) {
+                    // Coalesce identical ordinary `(object_name, version_id)` rows so
+                    // duplicate versionless deletes share one durable marker or bounded
+                    // absence check instead of multiplying disk work across duplicates.
+                    let representative = *unconditional_actions.entry(batch_delete_action_key(object)).or_insert(idx);
                     if representative != idx {
                         representatives[idx] = representative;
                         continue;
@@ -12014,6 +12056,106 @@ mod tests {
             last_time
         );
         assert!(predecessors(last_time).commit_time(OffsetDateTime::UNIX_EPOCH).is_err());
+    }
+
+    #[tokio::test]
+    async fn single_pool_version_commits_after_clock_rollback_remain_current() {
+        use crate::storage_api_contracts::multipart::{CompletePart, MultipartOperations};
+
+        let bucket = "version-commit-order";
+        let key = "object";
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let (_dirs, set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(&ctx)).await;
+        let store = Arc::new(new_prepared_reader_test_store_with_ctx(&[Arc::clone(&set)], ctx).await);
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        store
+            .handle_make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create a versioned bucket");
+        let opts = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let first = store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(vec![1]),
+                &ObjectOptions {
+                    mod_time: Some(future),
+                    ..opts.clone()
+                },
+            )
+            .await
+            .expect("seed the previous writer's timestamp");
+        assert_eq!(first.mod_time, Some(future));
+        let next = store
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![2]), &opts)
+            .await
+            .expect("put a new version");
+        assert!(next.mod_time > first.mod_time);
+        assert_eq!(
+            set.get_object_info(bucket, key, &opts)
+                .await
+                .expect("read the new version")
+                .version_id,
+            next.version_id
+        );
+
+        let marker = store.delete_object(bucket, key, opts.clone()).await.expect("create a marker");
+        assert!(marker.delete_marker && marker.mod_time > next.mod_time);
+        let upload = store
+            .new_multipart_upload(bucket, key, &opts)
+            .await
+            .expect("start an upload after the marker");
+        let part = store
+            .put_object_part(bucket, key, &upload.upload_id, 1, &mut PutObjReader::from_vec(vec![3]), &opts)
+            .await
+            .expect("stage a part");
+        let completed = Arc::clone(&store)
+            .complete_multipart_upload(
+                bucket,
+                key,
+                &upload.upload_id,
+                vec![CompletePart {
+                    part_num: 1,
+                    etag: part.etag,
+                    ..Default::default()
+                }],
+                &opts,
+            )
+            .await
+            .expect("complete over the marker");
+        assert!(completed.mod_time > marker.mod_time);
+        assert_eq!(
+            set.get_object_info(bucket, key, &opts)
+                .await
+                .expect("read the completed upload")
+                .version_id,
+            completed.version_id
+        );
+
+        let (deleted, errors) = store
+            .delete_objects_with_tier_delete_journal(
+                bucket,
+                vec![ObjectToDelete {
+                    object_name: key.to_owned(),
+                    ..Default::default()
+                }],
+                opts.clone(),
+            )
+            .await;
+        assert_eq!(errors, [None]);
+        let latest = set.get_object_info(bucket, key, &opts).await.expect("read the batch marker");
+        assert!(latest.delete_marker && latest.mod_time > completed.mod_time);
+        assert_eq!(latest.version_id, deleted[0].delete_marker_version_id);
     }
 
     #[tokio::test]
@@ -16540,6 +16682,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multipool_put_and_singleton_bulk_delete_wait_for_the_same_first_vote() {
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let (_dirs, set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(&ctx)).await;
+        let mut store = new_prepared_reader_test_store_with_ctx(&[Arc::clone(&set), set], ctx).await;
+        store.ctx.update_erasure_type(SetupType::DistErasure).await;
+        let voters = [
+            Arc::new(rustfs_lock::FastObjectLockManager::new()),
+            Arc::new(rustfs_lock::FastObjectLockManager::new()),
+        ];
+        let pool = Arc::make_mut(&mut store.pools[0]);
+        Arc::make_mut(&mut pool.disk_set[0]).lockers = voters
+            .iter()
+            .map(|voter| {
+                let manager = rustfs_lock::GlobalLockManager::Enabled(Arc::clone(voter));
+                Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(manager))) as Arc<dyn rustfs_lock::LockClient>
+            })
+            .collect();
+        let bucket = "hotkey-delete";
+        let object = "target/0000";
+        let key = rustfs_lock::ObjectKey::new(bucket, object);
+        let entries = vec![
+            ObjectToDelete {
+                object_name: object.to_owned(),
+                ..Default::default()
+            };
+            16
+        ];
+        let mut opts = ObjectOptions::default();
+
+        // With two mandatory voters, neither contender may hold the second vote while the first is busy.
+        let anchor = voters[0]
+            .acquire_write_lock(key.clone(), "holder")
+            .await
+            .expect("hold first vote");
+        tokio::time::pause();
+        let mut put = Box::pin(store.acquire_object_write_lock("put_object_commit", bucket, object));
+        let mut delete = Box::pin(store.acquire_delete_objects_write_locks(bucket, &entries, &mut opts));
+        tokio::select! {
+            _ = &mut put => panic!("PUT finished without both votes"),
+            _ = &mut delete => panic!("DELETE finished without both votes"),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert_eq!(voters[1].get_metrics().shard_metrics.total_acquisitions(), 0);
+        drop(anchor);
+        tokio::time::resume();
+        let ((), ()) = tokio::join!(async { drop(put.await.expect("PUT should reach quorum")) }, async {
+            let (guards, failures) = delete.await.expect("DELETE should reach quorum");
+            assert!(failures.is_empty());
+            assert_eq!(guards.len(), 1);
+        });
+        assert_eq!(voters[1].get_metrics().shard_metrics.total_acquisitions(), 2);
+    }
+
+    #[tokio::test]
     async fn tier_predecessor_replay_extends_the_fixed_guard_over_shared_pool_voters() {
         let (_dirs, store) = store_with_lock_domains("overlapping").await;
         store.ctx.update_erasure_type(SetupType::DistErasure).await;
@@ -17185,6 +17381,41 @@ mod batch_delete_lock_tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn distributed_bulk_delete_shares_one_source_wave_only_for_independent_plain_keys() {
+        let plain = DeleteReplicationConfigSnapshot::default();
+        let mut objects: Vec<_> = (0..=crate::object_api::BULK_DELETE_SOURCE_READS)
+            .map(|i| ObjectToDelete {
+                object_name: format!("group/key-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        assert!(!can_share_delete_source_wave(&objects, &plain));
+        assert!(can_share_delete_source_wave(
+            &objects[..crate::object_api::BULK_DELETE_SOURCE_READS],
+            &plain
+        ));
+        objects.truncate(10);
+        assert!(can_share_delete_source_wave(&objects, &plain));
+        for status in ["Enabled", "Suspended"] {
+            let config = DeleteReplicationConfigSnapshot::from_configs_for_test(
+                rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+                    status: Some(status.to_owned()),
+                    ..Default::default()
+                },
+                None,
+            );
+            assert!(!can_share_delete_source_wave(&objects, &config));
+        }
+        objects[9].version_id = Some(Uuid::new_v4());
+        assert!(!can_share_delete_source_wave(&objects, &plain));
+        objects[9].version_id = None;
+        for name in ["group/key-0", "group/key-0/child", "group//key", "group/dir__XLDIR__"] {
+            objects[9].object_name = name.to_owned();
+            assert!(!can_share_delete_source_wave(&objects, &plain), "{name}");
+        }
     }
 
     #[test]

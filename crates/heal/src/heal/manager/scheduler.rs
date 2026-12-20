@@ -443,12 +443,12 @@ impl HealManager {
             }
 
             if let Some(mut request) = selected_request {
-                // Replacement work has its own durable retry budget and resumes
-                // from a checkpoint. A generic task deadline can strand a drive.
-                if !request
-                    .heal_type
-                    .is_automatic_replacement(request.source, &request.heal_endpoints)
-                {
+                // Automatic erasure-set heals (replacement, unclean-shutdown
+                // recovery and pool-metadata recovery) have their own durable
+                // retry budget and resume from a checkpoint. A generic task
+                // deadline aborts them as terminal without a retry and strands
+                // the checkpoint.
+                if !request.heal_type.is_automatic_erasure_set_heal(request.source) {
                     request.options.timeout.get_or_insert(config.task_timeout);
                 }
                 let task_priority = request.priority;
@@ -1489,8 +1489,7 @@ pub(super) fn heal_request_set_key_for_task(task: &HealTask) -> Option<String> {
 }
 
 pub(super) fn prune_completed_heal_statuses_at(completed_heals: &mut HashMap<String, Arc<CompletedHealStatus>>, now: SystemTime) {
-    completed_heals
-        .retain(|_, completed| now.duration_since(completed.completed_at).unwrap_or_default() <= KEEP_HEAL_TASK_STATUS_DURATION);
+    completed_heals.retain(|_, completed| completed.retained_at(now));
     let entry_bytes = |key: &String, value: &Arc<CompletedHealStatus>| {
         key.capacity()
             .saturating_add(size_of::<(String, Arc<CompletedHealStatus>)>())

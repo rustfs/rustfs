@@ -41,6 +41,7 @@ import junit_diff  # noqa: E402  (sibling script, not a package)
 
 PASS, FAIL, SKIP, MISSING = junit_diff.PASS, junit_diff.FAIL, junit_diff.SKIP, junit_diff.MISSING
 NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+RELEASE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 ENV_KEY = re.compile(r"RUSTFS_[A-Z0-9_]+")
 ENV_VALUE = re.compile(r"[A-Za-z0-9._,:/=+-]*")
 ISSUE = re.compile(r"https://github\.com/rustfs/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*")
@@ -133,14 +134,33 @@ def read_selected(path):
     return nodeids, by_case
 
 
+def validate_run_metadata(directory, rerun_path):
+    path = directory / "target.txt"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"{path}: cannot read target run metadata: {exc}") from exc
+    attempted = any(line == "rerun=attempted" or line.startswith("rerun_exit=") for line in lines)
+    if attempted and not rerun_path.is_file():
+        raise InputError(f"{rerun_path}: an attempted rerun produced no JUnit report")
+    for line in lines:
+        name, _, value = line.partition("=")
+        if name in ("first_run_exit", "rerun_exit") and value not in ("0", "1"):
+            raise InputError(f"{path}: target run reported {name}={value}")
+
+
 def target_states(directory):
-    """Return (nodeids, {nodeid: state}, [flaky nodeids]) for one target run."""
+    """Return the selected ids, final states, flaky ids, and rerun states."""
     directory = Path(directory)
     if not directory.is_dir():
         raise InputError(f"{directory}: report directory is missing")
+    rerun_path = directory / "rerun-junit.xml"
+    validate_run_metadata(directory, rerun_path)
     nodeids, by_case = read_selected(directory / "selected-nodeids.txt")
     try:
-        first, _ = junit_diff.parse_report(str(directory / "junit.xml"))
+        first, _ = junit_diff.parse_report(str(directory / "junit.xml"), reject_infrastructure=True)
     except junit_diff.InputError as exc:
         raise InputError(str(exc)) from exc
     unexpected = sorted(set(first) - set(by_case))
@@ -148,10 +168,10 @@ def target_states(directory):
         raise InputError(f"{directory}: junit.xml has unselected cases: {', '.join(unexpected[:5])}")
     states = {by_case[case]: state for case, state in first.items()}
     flaky = []
-    rerun_path = directory / "rerun-junit.xml"
+    rerun_states = {}
     if rerun_path.exists():
         try:
-            rerun, _ = junit_diff.parse_report(str(rerun_path))
+            rerun, _ = junit_diff.parse_report(str(rerun_path), reject_infrastructure=True)
         except junit_diff.InputError as exc:
             raise InputError(str(exc)) from exc
         for case, state in sorted(rerun.items()):
@@ -160,14 +180,18 @@ def target_states(directory):
                 raise InputError(f"{rerun_path}: {case} was rerun without failing first")
             if state == PASS:
                 flaky.append(nodeid)
-            states[nodeid] = PASS if state == PASS else FAIL
+            states[nodeid] = state
+            rerun_states[nodeid] = state
+        missing = sorted(case for case, state in first.items() if state == FAIL and case not in rerun)
+        if missing:
+            raise InputError(f"{rerun_path}: missing rerun results: {', '.join(missing[:5])}")
     for nodeid in nodeids:
         states.setdefault(nodeid, MISSING)
-    return nodeids, states, flaky
+    return nodeids, states, flaky, rerun_states
 
 
 def failed_names(directory):
-    _, states, _ = target_states(directory)
+    _, states, _, _ = target_states(directory)
     names = []
     for nodeid, state in states.items():
         if state == FAIL:
@@ -191,9 +215,12 @@ def read_tolerated(path, candidates):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         fields = [part.strip() for part in line.split(" | ")]
-        if len(fields) != 4 or not all(fields):
-            raise InputError(f"{path}:{number}: expected '<target> | <node id> | <issue URL> | <reason>'")
-        target, nodeid, issue, _reason = fields
+        if len(fields) not in (4, 5) or not all(fields):
+            raise InputError(f"{path}:{number}: expected '<target> | <node id> | <issue URL> | <reason> [| <reference version>]'")
+        target, nodeid, issue, _reason, *versions = fields
+        version = versions[0] if versions else None
+        if version is not None and not RELEASE_VERSION.fullmatch(version):
+            raise InputError(f"{path}:{number}: invalid reference release version {version!r}")
         if target not in candidates:
             raise InputError(f"{path}:{number}: {target!r} is not a candidate target")
         nodeid_to_case(nodeid)
@@ -201,8 +228,20 @@ def read_tolerated(path, candidates):
             raise InputError(f"{path}:{number}: tracking issue must be a https://github.com/rustfs/<repo>/issues/<n> URL")
         if (target, nodeid) in entries:
             raise InputError(f"{path}:{number}: duplicate entry for {target} {nodeid}")
-        entries[(target, nodeid)] = issue
+        entries[(target, nodeid)] = (issue, version)
     return entries
+
+
+def reference_release_version(directory):
+    path = directory / "target.txt"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"{path}: cannot determine the reference release: {exc}") from exc
+    versions = [line.removeprefix("version=").split(maxsplit=2) for line in lines if line.startswith("version=")]
+    if len(versions) != 1 or len(versions[0]) < 2 or versions[0][0] != "rustfs" or not RELEASE_VERSION.fullmatch(versions[0][1]):
+        raise InputError(f"{path}: expected exactly one RustFS reference release version")
+    return versions[0][1]
 
 
 # --- comparison ----------------------------------------------------------------
@@ -214,46 +253,60 @@ def count(states):
     return result
 
 
-def compare(targets, reports, tolerated_path):
+def compare(targets, reports, tolerated_path, *, target_jobs_result="success"):
     reference = next(t["name"] for t in targets if t["binary"] == "reference")
     candidates = [t["name"] for t in targets if t["binary"] == "candidate"]
     tolerated = read_tolerated(tolerated_path, set(candidates))
     runs = {t["name"]: target_states(Path(reports) / t["name"]) for t in targets}
+    release = None
+    if any(version is not None for _, version in tolerated.values()):
+        release = reference_release_version(Path(reports) / reference)
     selected = runs[reference][0]
-    for name, (nodeids, _, _) in runs.items():
+    for name, (nodeids, _, _, _) in runs.items():
         if nodeids != selected:
             raise InputError(f"{name}: selected node ids differ from the {reference} run")
-    ref_states = runs[reference][1]
+    _, ref_states, _, ref_reruns = runs[reference]
     differences = []
     for name in candidates:
         states = runs[name][1]
         for nodeid in selected:
             if ref_states[nodeid] != states[nodeid]:
-                issue = tolerated.get((name, nodeid))
+                issue, version = tolerated.get((name, nodeid), (None, None))
+                if version is not None and (release, ref_reruns.get(nodeid), states[nodeid]) != (
+                    version, FAIL, PASS
+                ):
+                    issue = None
                 differences.append({"target": name, "nodeid": nodeid, "reference": ref_states[nodeid],
                                     "candidate": states[nodeid], "tolerated": issue})
-    seen = {(d["target"], d["nodeid"]) for d in differences}
-    stale = [{"target": t, "nodeid": n, "issue": i} for (t, n), i in sorted(tolerated.items()) if (t, n) not in seen]
+    seen = {(d["target"], d["nodeid"]) for d in differences if d["tolerated"]}
+    stale = [{"target": t, "nodeid": n, "issue": i}
+             for (t, n), (i, _) in sorted(tolerated.items()) if (t, n) not in seen]
     incomplete = {name: [n for n in selected if run[1][n] == MISSING] for name, run in runs.items()}
+    skipped_reruns = {name: sorted(nodeid for nodeid, outcome in run[3].items() if outcome == SKIP)
+                      for name, run in runs.items()}
     return {
         "reference": reference,
+        "target_jobs_result": target_jobs_result,
         "candidates": candidates,
         "selected": len(selected),
         "counts": {name: count(run[1]) for name, run in runs.items()},
         "flaky": {name: run[2] for name, run in runs.items()},
         "differences": differences,
         "stale_tolerated": stale,
+        "skipped_reruns": {name: ids for name, ids in skipped_reruns.items() if ids},
         "incomplete": {name: ids for name, ids in incomplete.items() if ids},
     }
 
 
 def failed(summary):
-    return bool(summary["stale_tolerated"] or summary["incomplete"]
+    return bool(summary["target_jobs_result"] != "success" or summary["stale_tolerated"] or summary["incomplete"] or summary["skipped_reruns"]
                 or any(not d["tolerated"] for d in summary["differences"]))
 
 
 def render(summary):
     out = ["## s3-tests reference parity", ""]
+    if summary["target_jobs_result"] != "success":
+        out += [f"Target jobs finished with `{summary['target_jobs_result']}`.", ""]
     out.append(f"Reference target `{summary['reference']}`; {summary['selected']} selected node ids per target.")
     out += ["", "| Target | pass | fail | skip | missing | flaky (passed on rerun) |", "|---|---:|---:|---:|---:|---:|"]
     for name, c in summary["counts"].items():
@@ -272,6 +325,9 @@ def render(summary):
     if summary["incomplete"]:
         out += ["", "### Incomplete runs (selected node ids without a result)", ""]
         out += [f"- `{name}`: {len(ids)} missing, first `{ids[0]}`" for name, ids in summary["incomplete"].items()]
+    if summary["skipped_reruns"]:
+        out += ["", "### Skipped reruns (initial failures remain unconfirmed)", ""]
+        out += [f"- `{name}`: {len(ids)} skipped, first `{ids[0]}`" for name, ids in summary["skipped_reruns"].items()]
     flaky = [(name, ids) for name, ids in summary["flaky"].items() if ids]
     if flaky:
         out += ["", "### Flaky (failed, then passed the single rerun; not a difference)", ""]
@@ -293,6 +349,7 @@ def main(argv=None):
     cmp_.add_argument("--targets-json", required=True)
     cmp_.add_argument("--reports", required=True)
     cmp_.add_argument("--tolerated", required=True)
+    cmp_.add_argument("--target-jobs-result", choices=("success", "failure", "cancelled", "skipped"), default="success")
     cmp_.add_argument("--markdown", help="write the summary table here (appended)")
     cmp_.add_argument("--json", help="write the machine-readable summary here")
     args = parser.parse_args(argv)
@@ -310,7 +367,7 @@ def main(argv=None):
                 print(name)
         else:
             targets = validate_targets(json.loads(args.targets_json))
-            summary = compare(targets, args.reports, args.tolerated)
+            summary = compare(targets, args.reports, args.tolerated, target_jobs_result=args.target_jobs_result)
             text = render(summary)
             print(text)
             if args.markdown:

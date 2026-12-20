@@ -799,7 +799,6 @@ impl DefaultObjectUsecase {
                     website_redirect_location,
                     expires: expires.map(Into::into),
                     last_modified,
-                    metadata: collect_object_metadata_btree(metadata_map),
                     version_id: s3_response_version_id(info.version_id),
                     server_side_encryption,
                     sse_customer_algorithm,
@@ -942,6 +941,7 @@ impl DefaultObjectUsecase {
                     response.headers.insert(header_name, header_value);
                 }
 
+                response.output.dto.metadata = collect_object_metadata_btree(info.user_defined);
                 Ok(response)
             }
             .await;

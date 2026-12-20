@@ -18,6 +18,7 @@
 
 use super::*;
 pub use crate::set_disk::HealWalkVersion;
+use crate::set_disk::SetDisks;
 use tracing::Instrument as _;
 
 type HealWalkVersionsPage = (Vec<HealWalkVersion>, Option<String>, bool);
@@ -51,14 +52,7 @@ impl ECStore {
         );
         Box::pin(
             async move {
-                if pool_idx >= self.pools.len() || set_idx >= self.pools[pool_idx].disk_set.len() {
-                    return Err(Error::other(format!(
-                        "heal disk-walk: invalid erasure set (pool index {pool_idx}, set index {set_idx}, pool count {})",
-                        self.pools.len()
-                    )));
-                }
-
-                self.pools[pool_idx].disk_set[set_idx]
+                self.heal_walk_set(pool_idx, set_idx)?
                     .heal_walk_versions_page(
                         bucket,
                         prefix,
@@ -72,5 +66,64 @@ impl ECStore {
             }
             .instrument(span),
         )
+    }
+
+    /// Walk the source drives of a replacement in a specific erasure set and
+    /// return one page listing every version they can rebuild (see
+    /// `SetDisks::heal_walk_source_versions_page`). `replacement_targets` name
+    /// the set's replacement drives by endpoint display name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn heal_walk_source_versions_page<'a>(
+        &'a self,
+        pool_idx: usize,
+        set_idx: usize,
+        bucket: &'a str,
+        prefix: &'a str,
+        forward_to: Option<&'a str>,
+        batch_objects: usize,
+        version_budget: usize,
+        replacement_targets: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<HealWalkVersionsPage>> {
+        let span = tracing::debug_span!(
+            "heal_walk_source_versions_page",
+            pool_idx,
+            set_idx,
+            bucket,
+            prefix,
+            ?forward_to,
+            batch_objects,
+            version_budget,
+            target_count = replacement_targets.len(),
+        );
+        Box::pin(
+            async move {
+                self.heal_walk_set(pool_idx, set_idx)?
+                    .heal_walk_source_versions_page(
+                        bucket,
+                        prefix,
+                        forward_to,
+                        batch_objects,
+                        version_budget,
+                        false,
+                        replacement_targets,
+                    )
+                    .await
+                    .map_err(Error::from)
+            }
+            .instrument(span),
+        )
+    }
+
+    fn heal_walk_set(&self, pool_idx: usize, set_idx: usize) -> Result<&SetDisks> {
+        self.pools
+            .get(pool_idx)
+            .and_then(|pool| pool.disk_set.get(set_idx))
+            .map(|set| set.as_ref())
+            .ok_or_else(|| {
+                Error::other(format!(
+                    "heal disk-walk: invalid erasure set (pool index {pool_idx}, set index {set_idx}, pool count {})",
+                    self.pools.len()
+                ))
+            })
     }
 }

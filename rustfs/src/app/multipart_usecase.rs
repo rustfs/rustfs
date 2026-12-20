@@ -66,7 +66,7 @@ use super::storage_api::multipart_usecase::sse::{
     multipart_completion_authorization, requested_sse_kms_key_id, sse_decryption,
 };
 use super::storage_api::multipart_usecase::{
-    StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, validate_new_object_key,
+    StorageObjectInfo, StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, validate_new_object_key,
 };
 use crate::app::object::{
     ConcurrencyManager, CopyInLockReconcile, CopyPrelockAdmission, ForegroundWriteAdmission, ForegroundWriteRejectionReason,
@@ -125,6 +125,9 @@ mod complete;
 mod create;
 mod create_values;
 pub(crate) use create_values::{CreateMultipartUploadFields, CreateMultipartUploadResult};
+mod get_part;
+#[cfg(test)]
+mod get_part_tests;
 mod list;
 pub(crate) use list::ListPartsInfo;
 pub(crate) use list::{ListPartsFields, ListPartsTarget};

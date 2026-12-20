@@ -60,6 +60,16 @@ pub struct FileStat {
 pub trait DiskIo: Send + Sync + std::fmt::Debug {
     async fn create_dir_all(&self, path: &str) -> Result<(), DiskError>;
     async fn write_file(&self, path: &str, data: Bytes) -> Result<(), DiskError>;
+    /// Append `data` to `path`, creating the file when it does not exist.
+    async fn append_file(&self, path: &str, data: Bytes) -> Result<(), DiskError> {
+        let mut existing = match self.read_file(path).await {
+            Ok(bytes) => bytes.to_vec(),
+            Err(DiskError::NotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        existing.extend_from_slice(&data);
+        self.write_file(path, Bytes::from(existing)).await
+    }
     async fn read_file(&self, path: &str) -> Result<Bytes, DiskError>;
     async fn rename(&self, from: &str, to: &str) -> Result<(), DiskError>;
     async fn remove_file(&self, path: &str) -> Result<(), DiskError>;
@@ -112,6 +122,22 @@ impl DiskIo for RealDiskIo {
             tokio::fs::create_dir_all(parent).await.map_err(|e| map_io_err(path, e))?;
         }
         tokio::fs::write(&full, &data).await.map_err(|e| map_io_err(path, e))
+    }
+
+    async fn append_file(&self, path: &str, data: Bytes) -> Result<(), DiskError> {
+        use tokio::io::AsyncWriteExt;
+        let full = self.resolve(path)?;
+        if let Some(parent) = full.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| map_io_err(path, e))?;
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&full)
+            .await
+            .map_err(|e| map_io_err(path, e))?;
+        file.write_all(&data).await.map_err(|e| map_io_err(path, e))?;
+        Ok(())
     }
 
     async fn read_file(&self, path: &str) -> Result<Bytes, DiskError> {
@@ -956,6 +982,66 @@ impl DiskIo for SimDiskIo {
         Ok(())
     }
 
+    async fn append_file(&self, path: &str, data: Bytes) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
+        let norm = normalize_path(path)?;
+        if norm.is_empty() {
+            return Err(DiskError::InvalidPath(path.to_string()));
+        }
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.write_error_prob) {
+            return Err(DiskError::Io("injected write failure".to_string()));
+        }
+        let (parent_path, name) = split_parent(&norm);
+        let parent_id = inner.ensure_volatile_dir(parent_path)?;
+        let existing = inner
+            .inodes
+            .get(&parent_id)
+            .and_then(|inode| inode.volatile_children.get(name))
+            .copied();
+        if let Some(id) = existing
+            && inner.inodes.get(&id).is_some_and(|inode| inode.is_dir)
+        {
+            return Err(DiskError::AlreadyExists(path.to_string()));
+        }
+        if let Some(cap) = inner.faults.capacity_bytes
+            && inner.total_volatile_bytes().saturating_add(data.len() as u64) > cap
+        {
+            return Err(DiskError::NoSpace);
+        }
+        let torn = self.rng.gen_bool(inner.faults.torn_write_prob) && data.len() > 1;
+        let appended = if torn {
+            let cut = 1 + self.rng.gen_range_usize(data.len() - 1);
+            data.slice(..cut)
+        } else {
+            data
+        };
+        if let Some(id) = existing {
+            let inode = inner.inodes.get_mut(&id).expect("file inode");
+            let mut combined = Vec::with_capacity(inode.volatile_data.len().saturating_add(appended.len()));
+            combined.extend_from_slice(&inode.volatile_data);
+            combined.extend_from_slice(&appended);
+            inode.volatile_data = Bytes::from(combined);
+            inode.dirty_data = true;
+        } else {
+            let id = inner.alloc(false);
+            let inode = inner.inodes.get_mut(&id).expect("new file");
+            inode.volatile_data = appended;
+            inode.dirty_data = true;
+            inner
+                .inodes
+                .get_mut(&parent_id)
+                .expect("parent dir")
+                .volatile_children
+                .insert(name.to_string(), id);
+        }
+        if torn {
+            return Err(DiskError::Io("injected torn write".to_string()));
+        }
+        Ok(())
+    }
+
     async fn read_file(&self, path: &str) -> Result<Bytes, DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
@@ -1205,6 +1291,38 @@ mod tests {
 
         let after_crash = disk.read_file("bucket/obj/xl.meta").await.unwrap();
         assert_eq!(after_crash, Bytes::from_static(b"v1"));
+    }
+
+    #[tokio::test]
+    async fn append_file_extends_existing_bytes_and_torn_append_preserves_prefix() {
+        let disk = SimDiskIo::new("d1", SimRng::from_seed(17));
+        disk.create_dir_all("bucket/obj").await.unwrap();
+        disk.write_file("bucket/obj/segment.bin", Bytes::from_static(b"header"))
+            .await
+            .unwrap();
+        disk.fsync_file("bucket/obj/segment.bin").await.unwrap();
+        fsync_chain(&disk, "bucket/obj").await;
+
+        disk.append_file("bucket/obj/segment.bin", Bytes::from_static(b"-batch"))
+            .await
+            .unwrap();
+        assert_eq!(
+            disk.read_file("bucket/obj/segment.bin").await.unwrap(),
+            Bytes::from_static(b"header-batch")
+        );
+
+        let mut faults = DiskFaultConfig::default();
+        faults.torn_write_prob = 1.0;
+        disk.set_faults(faults);
+        assert!(
+            disk.append_file("bucket/obj/segment.bin", Bytes::from_static(b"-torn-batch"))
+                .await
+                .is_err()
+        );
+        let torn = disk.read_file("bucket/obj/segment.bin").await.unwrap();
+        assert!(torn.starts_with(b"header-batch"));
+        assert!(torn.len() > b"header-batch".len());
+        assert!(torn.len() < b"header-batch-torn-batch".len());
     }
 
     #[tokio::test]

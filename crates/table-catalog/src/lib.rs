@@ -86,7 +86,7 @@ pub use identifier::{
     table_identity_from_metadata_object_key, table_metadata_dir_path_for_entry, table_metadata_file_path_for_entry,
     validate_bucket_object_mutation,
 };
-pub use identifier::{IdentifierSegment, Namespace, is_reserved_table_object_key};
+pub use identifier::{IdentifierSegment, Namespace, VectorIndexListPrefix, VectorIndexNamePrefix, is_reserved_table_object_key};
 pub use maintenance::*;
 pub use model::*;
 pub use rename_recovery::spawn_table_rename_recovery;
@@ -283,6 +283,15 @@ impl TableCatalogBackingMode {
 pub struct TableCatalogListPage<T> {
     pub entries: Vec<T>,
     pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorIndexCatalogListPage {
+    pub entries: Vec<TableEntry>,
+    pub next_cursor: Option<String>,
+    pub raw_objects_listed: usize,
+    pub skipped_objects: usize,
+    pub backend_list_calls: usize,
 }
 
 fn finish_catalog_list_page<T, F>(

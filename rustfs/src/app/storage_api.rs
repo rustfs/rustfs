@@ -1231,6 +1231,16 @@ pub(crate) mod bucket {
                         force_delete_id: Some(operation_id),
                         force_delete_generation: Some(i64::try_from(generation.unix_timestamp_nanos()).unwrap_or(i64::MAX)),
                         force_delete_local_commit: false,
+                        pending_replication_status_writeback: None,
+                        carried_target_statuses: Default::default(),
+                        carried_target_version_ledger: Default::default(),
+                        carried_resync_stamps: Default::default(),
+                        carried_expired_retention_rejections: Default::default(),
+                        carried_expected_target_statuses: Default::default(),
+                        carried_expected_resync_stamps: Default::default(),
+                        carried_expected_target_version_ledger: Default::default(),
+                        carried_expected_expired_retention_rejections: Default::default(),
+                        carried_replication_generation: None,
                     },
                 )
                 .await
@@ -1749,7 +1759,7 @@ pub(crate) mod admin_usecase {
     }
 
     pub(crate) use super::{admin, capacity, data_usage};
-    pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools};
+    pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools, StorageError};
 }
 
 pub(crate) mod managed {
@@ -1943,6 +1953,10 @@ pub(crate) mod object_meta_usecase {
 }
 
 pub(crate) mod multipart_usecase {
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::access_consumer::authorize_get_part;
+    pub(crate) use crate::storage::storage_api::access_consumer::{authorize_get_part_active, authorize_get_part_version};
+
     pub(crate) mod contract {
         #[cfg(test)]
         pub(crate) mod http {
@@ -1974,10 +1988,11 @@ pub(crate) mod multipart_usecase {
         storage_class,
     };
     pub(crate) use crate::storage::storage_api::{
-        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
-        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore,
-        EcBlockSizeHintOutcome, StorageObjectInfo, StorageObjectOptions, StoragePutObjReader, resolve_ec_block_size_hint,
-        validate_new_object_key, validate_object_key,
+        ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+        EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+        EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore, EcBlockSizeHintOutcome, GetObjectReader, StorageObjectInfo, StorageObjectOptions,
+        StoragePutObjReader, resolve_ec_block_size_hint, validate_bucket_exists, validate_new_object_key, validate_object_key,
+        validate_sse_headers_for_read, validate_ssec_for_read,
     };
 }
 
@@ -2017,11 +2032,11 @@ pub(crate) mod context {
         AuditRequestView, AuthorizationRequest, DenialAuditor, DenialScope, authorize_request_core,
     };
     pub(crate) use crate::storage::storage_api::access_consumer::{
-        BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, MultipartStagingOperation,
-        ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders,
-        PostObjectRequestMarker, ReqInfo, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil,
-        RequestedObjectLockRetention, RequestedObjectTags, StagedMultipartPartAuthorization, TableDataPlaneListAccess,
-        TableDataPlanePublicationGuards,
+        BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, MultipartSseConditions,
+        MultipartSseOperation, MultipartStagingOperation, ObjectTagConditions, OdmReadGenerationGuard,
+        PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestedCopySource,
+        RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
+        StagedMultipartPartAuthorization, TableDataPlaneListAccess, TableDataPlanePublicationGuards,
     };
     pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
     #[cfg(feature = "internode-transport")]

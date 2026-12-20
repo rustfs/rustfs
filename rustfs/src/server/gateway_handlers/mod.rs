@@ -56,7 +56,7 @@ mod s3_express;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub(super) use self::access::verified_signature;
+pub(super) use self::access::{require_sigv2_content_md5, verified_signature};
 pub(crate) use self::error::handler_error;
 use crate::app::express_usecase::{DirectoryTarget, ExpressUsecase, express_err_to_s3_error};
 use crate::app::{Answered, RequestEnvelope};

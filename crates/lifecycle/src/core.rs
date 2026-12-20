@@ -16,7 +16,7 @@ use rustfs_config::{DEFAULT_ILM_DAY_SECS, ENV_ILM_DEBUG_DAY_SECS, ENV_ILM_PROCES
 use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
 use rustfs_gateway_types::persistence::{
     PersistedLifecycleConfiguration, PersistedLifecycleExpiration, PersistedLifecycleFilter, PersistedLifecycleRule,
-    PersistedNoncurrentVersionTransition, PersistedTransition,
+    PersistedNoncurrentVersionTransition, PersistedTransition, PersistedTransitionMinimum,
 };
 use rustfs_replication::{ReplicationStatusType, VersionPurgeStatusType};
 use std::collections::{HashMap, HashSet};
@@ -410,39 +410,74 @@ pub(crate) fn lifecycle_mod_time(obj: &ObjectOpts) -> Option<OffsetDateTime> {
     None
 }
 
+fn has_size_filter(filter: &PersistedLifecycleFilter) -> bool {
+    filter.object_size_greater_than.is_some()
+        || filter.object_size_less_than.is_some()
+        || filter
+            .and
+            .as_ref()
+            .is_some_and(|and| and.object_size_greater_than.is_some() || and.object_size_less_than.is_some())
+}
+
+// The transition header must not change which objects an expiration can delete.
+fn matches_size(rule: &PersistedLifecycleRule, obj: &ObjectOpts) -> bool {
+    obj.delete_marker
+        || rule
+            .filter
+            .as_ref()
+            .is_none_or(|filter| filter.by_size(i64::try_from(obj.size).unwrap_or(i64::MAX)))
+}
+
+fn transition_allowed(
+    minimum: Option<PersistedTransitionMinimum>,
+    rule: &PersistedLifecycleRule,
+    obj: &ObjectOpts,
+    storage_class: &str,
+) -> bool {
+    let Some(minimum) = minimum else {
+        return matches_size(rule, obj);
+    };
+    if let Some(filter) = rule.filter.as_ref().filter(|filter| has_size_filter(filter)) {
+        return obj.hourly_logical_size.is_some_and(|size| size >= 0 && filter.by_size(size));
+    }
+    obj.hourly_logical_size.is_some_and(|size| size >= 128 * 1024)
+        || (minimum == PersistedTransitionMinimum::VariesByStorageClass && matches!(storage_class, "GLACIER" | "DEEP_ARCHIVE"))
+}
+
+// Share the prefix and tag pass. Only transition evaluation can override the size test.
+#[inline]
+fn matches_rule(rule: &PersistedLifecycleRule, obj: &ObjectOpts, decoded_tags: &mut Option<HashMap<String, String>>) -> bool {
+    if rule.status.as_str() == "Disabled" {
+        return false;
+    }
+    if let Some(prefix) = lifecycle_rule_prefix(rule)
+        && !obj.name.starts_with(prefix)
+    {
+        return false;
+    }
+    if let Some(filter) = rule.filter.as_ref()
+        && crate::rule::requires_tag_matching(filter)
+    {
+        let tags = decoded_tags.get_or_insert_with(|| crate::tagging::decode_tags_to_map(&obj.user_tags));
+        return crate::rule::test_tags_with_map(filter, tags);
+    }
+    true
+}
+
 fn filter_rules_refs<'a>(
     config: &'a PersistedLifecycleConfiguration,
     obj: &ObjectOpts,
-) -> Option<Vec<&'a PersistedLifecycleRule>> {
+) -> Option<impl Iterator<Item = &'a PersistedLifecycleRule>> {
     if obj.name.is_empty() {
         return None;
     }
-    let mut rules = Vec::with_capacity(config.rules.len());
-    let mut decoded_tags: Option<HashMap<String, String>> = None;
-    let obj_size = i64::try_from(obj.size).unwrap_or(i64::MAX);
-    for rule in config.rules.iter() {
-        if rule.status.as_str() == "Disabled" {
-            continue;
-        }
-        if let Some(rule_prefix) = lifecycle_rule_prefix(rule)
-            && !obj.name.starts_with(rule_prefix)
-        {
-            continue;
-        }
-        if let Some(filter) = rule.filter.as_ref() {
-            if crate::rule::requires_tag_matching(filter) {
-                let tags = decoded_tags.get_or_insert_with(|| crate::tagging::decode_tags_to_map(&obj.user_tags));
-                if !crate::rule::test_tags_with_map(filter, tags) {
-                    continue;
-                }
-            }
-            if !obj.delete_marker && !<PersistedLifecycleFilter as Filter>::by_size(filter, obj_size) {
-                continue;
-            }
-        }
-        rules.push(rule);
-    }
-    Some(rules)
+    let mut decoded_tags = None;
+    Some(
+        config
+            .rules
+            .iter()
+            .filter(move |rule| matches_rule(rule, obj, &mut decoded_tags) && matches_size(rule, obj)),
+    )
 }
 
 #[async_trait::async_trait]
@@ -698,7 +733,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
     }
 
     async fn filter_rules(&self, obj: &ObjectOpts) -> Option<Vec<PersistedLifecycleRule>> {
-        filter_rules_refs(self, obj).map(|rules| rules.into_iter().cloned().collect())
+        filter_rules_refs(self, obj).map(|rules| rules.cloned().collect())
     }
 
     async fn eval(&self, obj: &ObjectOpts) -> Event {
@@ -776,8 +811,12 @@ impl Lifecycle for PersistedLifecycleConfiguration {
             events.push(event);
         }
 
-        if let Some(lc_rules) = filter_rules_refs(self, obj) {
-            for rule in lc_rules {
+        if !obj.name.is_empty() {
+            let mut decoded_tags = None;
+            for rule in &self.rules {
+                if !matches_rule(rule, obj, &mut decoded_tags) {
+                    continue;
+                }
                 // A retention count that PUT validation would have rejected can
                 // only come from older persistence or an import. Take no action
                 // for the rule instead of allowing another action on the same
@@ -854,6 +893,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
 
                 if !obj.is_latest
                     && let Some(ref noncurrent_version_expiration) = rule.noncurrent_version_expiration
+                    && matches_size(rule, obj)
                     && (noncurrent_version_expiration.noncurrent_days.is_some()
                         || noncurrent_version_expiration
                             .newer_noncurrent_versions
@@ -902,6 +942,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
                         .is_none_or(|retain| usize::try_from(retain).is_ok_and(|retain| newer_noncurrent_versions >= retain))
                     && let Some(storage_class) = noncurrent_version_transition.storage_class.as_ref()
                     && !storage_class.as_str().is_empty()
+                    && transition_allowed(self.transition_default_minimum_object_size, rule, obj, storage_class)
                     && !obj.delete_marker
                     && !obj.restore_ongoing
                     && obj.transition_status != TRANSITION_COMPLETE
@@ -931,7 +972,9 @@ impl Lifecycle for PersistedLifecycleConfiguration {
                 // latest flag. An explicit null version can also be historical.
                 if obj.is_latest && !obj.delete_marker {
                     debug!("eval_inner: entering expiration check");
-                    if let Some(ref expiration) = rule.expiration {
+                    if let Some(ref expiration) = rule.expiration
+                        && matches_size(rule, obj)
+                    {
                         if let Some(ref date) = expiration.date {
                             let Some(date0) = evaluation_date(date) else {
                                 continue;
@@ -984,7 +1027,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
                             debug!("eval_inner: expiration.days is None");
                         }
                     } else {
-                        debug!("eval_inner: rule.expiration is None");
+                        debug!("eval_inner: no matching expiration");
                     }
 
                     if !obj.restore_ongoing
@@ -996,6 +1039,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
                             .and_then(|transitions| transitions.first())
                         && let Some(storage_class) = transition.storage_class.as_ref()
                         && !storage_class.as_str().is_empty()
+                        && transition_allowed(self.transition_default_minimum_object_size, rule, obj, storage_class)
                     {
                         let due = transition.next_due(obj);
                         if let Some(due0) = due
@@ -1279,7 +1323,7 @@ pub async fn abort_incomplete_multipart_upload_due(
 
 #[derive(Debug, Default)]
 pub struct ObjectOpts {
-    /// Verified logical size, when available, for native expiry filters.
+    /// Verified logical size for native expiry filters and size-aware transition policies.
     pub hourly_logical_size: Option<i64>,
     pub name: String,
     pub user_tags: String,
@@ -1580,6 +1624,7 @@ mod tests {
     #[test]
     fn eval_inner_reports_invalid_mod_time_without_expiring_object() {
         let lifecycle = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1677,6 +1722,7 @@ mod tests {
         // InvalidArgument. The PutBucketLifecycleConfiguration path maps this io::Error
         // to an InvalidArgument S3 error (see execute_put_bucket_lifecycle_configuration).
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1706,6 +1752,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_negative_expiration_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1735,6 +1782,7 @@ mod tests {
     #[tokio::test]
     async fn validate_accepts_positive_expiration_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1764,6 +1812,7 @@ mod tests {
         // integer and must be accepted for every day-count field tightened for S3
         // compatibility. This catches an off-by-one that would reject Days == 1.
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1797,6 +1846,7 @@ mod tests {
     #[tokio::test]
     async fn has_active_rules_accepts_zero_day_expiration() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1821,6 +1871,7 @@ mod tests {
     #[test]
     fn has_active_rules_requires_valid_del_marker_expiration_days() {
         let lifecycle = |days| PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![enabled_rule(
                 None,
@@ -1839,6 +1890,7 @@ mod tests {
         // S3 compatibility: NoncurrentVersionExpiration.NoncurrentDays must be a positive
         // integer (>= 1); AWS rejects 0 with InvalidArgument.
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1868,6 +1920,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_negative_noncurrent_expiration_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1897,6 +1950,7 @@ mod tests {
     #[tokio::test]
     async fn validate_accepts_abort_incomplete_multipart_upload_only_rule() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1926,6 +1980,7 @@ mod tests {
         // S3 compatibility: AbortIncompleteMultipartUpload.DaysAfterInitiation must be a
         // positive integer (>= 1); AWS rejects 0 with InvalidArgument.
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1956,6 +2011,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_missing_abort_incomplete_multipart_upload_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1983,6 +2039,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_negative_abort_incomplete_multipart_upload_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2012,6 +2069,7 @@ mod tests {
     async fn abort_incomplete_multipart_upload_due_accepts_zero_days() {
         let initiated = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2047,6 +2105,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_non_midnight_expiration_date() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2075,6 +2134,7 @@ mod tests {
     async fn predict_expiration_selects_closest_expiry_for_put_object() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![
                 PersistedLifecycleRule {
@@ -2128,6 +2188,7 @@ mod tests {
     #[tokio::test]
     async fn validate_accepts_multiple_rules_without_ids() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![
                 PersistedLifecycleRule {
@@ -2171,6 +2232,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_rule_id_too_long() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2198,6 +2260,7 @@ mod tests {
     async fn validate_rejects_rule_id_with_control_characters() {
         for id in ["rule\nid", "rule\rid", "rule\tid", "rule\u{1b}id"] {
             let lc = PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![PersistedLifecycleRule {
                     status: "Enabled".to_owned(),
@@ -2225,6 +2288,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_duplicate_rule_ids() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![
                 PersistedLifecycleRule {
@@ -2267,6 +2331,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_transition_without_storage_class() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2294,6 +2359,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_transition_without_date_or_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2321,6 +2387,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_noncurrent_transition_without_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2349,6 +2416,7 @@ mod tests {
     #[serial]
     async fn empty_transition_vectors_are_not_active_or_due() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2380,6 +2448,7 @@ mod tests {
     async fn eval_inner_expires_latest_object_after_days_due() {
         let base_time = datetime!(2025-01-15 10:30:45 UTC);
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2416,6 +2485,7 @@ mod tests {
     async fn eval_inner_keeps_latest_object_before_days_due() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2447,9 +2517,122 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn stored_transition_minimum_respects_version_class_size_and_custom_filters() {
+        use rustfs_gateway_types::persistence::parse_lifecycle_legacy_dates;
+
+        let base = datetime!(2026-01-01 0:00 UTC);
+        let all = "all_storage_classes_128K";
+        let varies = "varies_by_storage_class";
+        let above = "<Filter><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></Filter>";
+        let below = "<Filter><And><Prefix>obj</Prefix><ObjectSizeLessThan>500</ObjectSizeLessThan></And></Filter>";
+        for (minimum, class, filter, size, allowed) in [
+            ("", "WARM", "", 1, true),
+            (all, "GLACIER", "", 131_071, false),
+            (all, "WARM", "", 131_072, true),
+            (all, "DEEP_ARCHIVE", "", 0, false),
+            (varies, "GLACIER", "", 1, true),
+            (varies, "DEEP_ARCHIVE", "", 1, true),
+            (varies, "GLACIER_IR", "", 1, false),
+            (varies, "WARM", "", 131_071, false),
+            (varies, "WARM", "", 131_072, true),
+            (all, "WARM", above, 1, true),
+            (all, "WARM", above, 0, false),
+            (all, "WARM", below, 499, true),
+            (all, "WARM", below, 500, false),
+            (all, "WARM", "<Filter><Prefix>obj</Prefix></Filter>", 1, false),
+        ] {
+            let setting = if minimum.is_empty() {
+                String::new()
+            } else {
+                format!("<TransitionDefaultMinimumObjectSize>{minimum}</TransitionDefaultMinimumObjectSize>")
+            };
+            let xml = format!(
+                "<LifecycleConfiguration>{setting}<Rule><ID>size</ID><Status>Enabled</Status>{filter}\
+                 <Transition><Days>1</Days><StorageClass>{class}</StorageClass></Transition>\
+                 <NoncurrentVersionTransition><NoncurrentDays>1</NoncurrentDays><StorageClass>{class}</StorageClass></NoncurrentVersionTransition>\
+                 </Rule></LifecycleConfiguration>"
+            );
+            let config = parse_lifecycle_legacy_dates(xml.as_bytes()).expect("stored lifecycle policy");
+            for (is_latest, transition) in [
+                (true, IlmAction::TransitionAction),
+                (false, IlmAction::TransitionVersionAction),
+            ] {
+                let obj = ObjectOpts {
+                    name: "obj".into(),
+                    mod_time: Some(base),
+                    successor_mod_time: (!is_latest).then_some(base),
+                    is_latest,
+                    version_id: Some(Uuid::new_v4()),
+                    size: 1_000_000,
+                    hourly_logical_size: Some(size),
+                    ..Default::default()
+                };
+                let event = config.eval_inner(&obj, base + Duration::days(3), 0).await;
+                assert_eq!(
+                    event.action,
+                    if allowed { transition } else { IlmAction::NoneAction },
+                    "{minimum} {class} {filter} size={size} latest={is_latest}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stored_transition_minimum_does_not_change_size_filtered_expiration() {
+        let base = datetime!(2026-01-01 0:00 UTC);
+        let config = rustfs_gateway_types::persistence::parse_lifecycle_legacy_dates(
+            b"<LifecycleConfiguration><TransitionDefaultMinimumObjectSize>all_storage_classes_128K</TransitionDefaultMinimumObjectSize>\
+              <Rule><ID>mixed</ID><Status>Enabled</Status><Filter><ObjectSizeLessThan>500</ObjectSizeLessThan></Filter>\
+              <Expiration><Days>3</Days></Expiration><Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>",
+        ).expect("stored size filter");
+        for (size, logical, expected) in [
+            (499, None, IlmAction::DeleteAction),
+            (499, Some(600), IlmAction::DeleteAction),
+            (600, Some(499), IlmAction::TransitionAction),
+            (600, None, IlmAction::NoneAction),
+        ] {
+            let obj = ObjectOpts {
+                name: "obj".into(),
+                mod_time: Some(base),
+                is_latest: true,
+                size,
+                hourly_logical_size: logical,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.eval_inner(&obj, base + Duration::days(5), 0).await.action,
+                expected,
+                "size={size} logical={logical:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stored_transition_minimum_never_suppresses_expiration() {
+        let base = datetime!(2026-01-01 0:00 UTC);
+        let config = rustfs_gateway_types::persistence::parse_lifecycle_legacy_dates(
+            b"<LifecycleConfiguration><TransitionDefaultMinimumObjectSize>all_storage_classes_128K</TransitionDefaultMinimumObjectSize>\
+              <Rule><ID>mixed</ID><Status>Enabled</Status><Expiration><Days>3</Days></Expiration>\
+              <Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>",
+        ).expect("stored mixed lifecycle policy");
+        let obj = ObjectOpts {
+            name: "obj".into(),
+            mod_time: Some(base),
+            is_latest: true,
+            size: 1,
+            ..Default::default()
+        };
+        assert_eq!(config.eval_inner(&obj, base + Duration::days(5), 0).await.action, IlmAction::DeleteAction);
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn eval_inner_transitions_latest_object_after_days_due() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2488,6 +2671,7 @@ mod tests {
     async fn eval_inner_does_not_transition_while_restore_is_ongoing() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2524,6 +2708,7 @@ mod tests {
     async fn eval_inner_does_not_transition_noncurrent_version_while_restore_is_ongoing() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2562,6 +2747,7 @@ mod tests {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let transition_date = base_time - Duration::days(1);
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2604,6 +2790,7 @@ mod tests {
         // past-due TransitionAction. The rule with the shortest expiration (earliest
         // `due`) must win deterministically.
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![
                 PersistedLifecycleRule {
@@ -2694,6 +2881,7 @@ mod tests {
             })
             .collect();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules,
         };
@@ -2715,6 +2903,7 @@ mod tests {
     async fn eval_inner_expires_noncurrent_version_after_due() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2753,6 +2942,7 @@ mod tests {
     async fn eval_inner_skips_noncurrent_expiration_without_successor() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).expect("valid fixed test timestamp");
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2789,6 +2979,7 @@ mod tests {
     async fn eval_inner_missing_successor_does_not_skip_noncurrent_transition() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).expect("valid fixed test timestamp");
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2833,6 +3024,7 @@ mod tests {
         let successor_time = datetime!(2025-06-15 12:00:00 UTC);
         let due = expected_expiry_time(successor_time, 1);
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2874,6 +3066,7 @@ mod tests {
     async fn eval_inner_expires_noncurrent_version_immediately_when_zero_days() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2912,6 +3105,7 @@ mod tests {
     async fn eval_inner_transitions_noncurrent_version_after_due() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2950,6 +3144,7 @@ mod tests {
     #[tokio::test]
     async fn noncurrent_versions_expiration_limit_returns_configured_limits() {
         let lc = Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2988,6 +3183,7 @@ mod tests {
     async fn evaluator_honors_newer_noncurrent_versions_retention_count() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3040,6 +3236,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_invalid_status_case_sensitive() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "enabled".to_owned(),
@@ -3070,6 +3267,7 @@ mod tests {
             ..Default::default()
         };
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3119,6 +3317,7 @@ mod tests {
         };
 
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3166,6 +3365,7 @@ mod tests {
             ..Default::default()
         };
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3229,6 +3429,7 @@ mod tests {
         };
 
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3277,6 +3478,7 @@ mod tests {
     async fn expired_object_delete_marker_ignores_marker_with_noncurrent_versions_present() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3315,6 +3517,7 @@ mod tests {
     async fn expired_object_delete_marker_ignores_unknown_version_count() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3354,6 +3557,7 @@ mod tests {
     async fn expired_object_delete_marker_deletes_only_delete_marker_immediately() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3393,6 +3597,7 @@ mod tests {
     async fn expired_object_delete_marker_without_date_or_days_deletes_immediately() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3432,6 +3637,7 @@ mod tests {
     async fn expiration_days_deletes_only_expired_delete_marker_when_due() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3498,6 +3704,7 @@ mod tests {
             del_marker_expiration: None,
         };
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![make_rule("rule-30-days", 30), make_rule("rule-3-days", 3)],
         };
@@ -3522,6 +3729,7 @@ mod tests {
     async fn validate_rejects_expired_object_delete_marker_with_date() {
         let future_date = OffsetDateTime::from_unix_timestamp(86_400 * 10).expect("valid midnight UTC test timestamp");
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3549,6 +3757,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_expired_object_delete_marker_with_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3577,6 +3786,7 @@ mod tests {
     async fn validate_rejects_false_expired_object_delete_marker_with_date() {
         let date = OffsetDateTime::from_unix_timestamp(86_400 * 10).expect("valid midnight UTC test timestamp");
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3604,6 +3814,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_false_expired_object_delete_marker_with_days() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3631,6 +3842,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_expired_object_delete_marker_with_tag_filter() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3665,6 +3877,7 @@ mod tests {
     #[tokio::test]
     async fn validate_allows_expired_object_delete_marker_on_locked_bucket() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3696,6 +3909,7 @@ mod tests {
     #[tokio::test]
     async fn validate_allows_expired_object_delete_marker_on_unlocked_bucket() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3723,6 +3937,7 @@ mod tests {
     #[tokio::test]
     async fn validate_allows_non_delete_marker_expiration_on_locked_bucket() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3755,6 +3970,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_del_marker_expiration_on_locked_bucket() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3786,6 +4002,7 @@ mod tests {
     async fn validate_rejects_invalid_del_marker_expiration_days_even_with_another_action() {
         for days in [None, Some(0), Some(-1)] {
             let lc = PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![PersistedLifecycleRule {
                     status: "Enabled".to_owned(),
@@ -3814,6 +4031,7 @@ mod tests {
     async fn del_marker_expiration_deletes_marker_and_older_versions_when_due() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).expect("fixed timestamp should be valid");
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![enabled_rule(
                 None,
@@ -4073,6 +4291,7 @@ mod tests {
         use rustfs_gateway_types::persistence::PersistedAbortIncompleteMultipartUpload;
         let initiated = datetime!(2025-01-15 10:30:45 UTC);
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4116,6 +4335,7 @@ mod tests {
     #[serial]
     fn eval_inner_expires_days_one_rule_under_debug_day_secs() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4166,6 +4386,7 @@ mod tests {
     fn eval_inner_date_rule_ignores_debug_day_secs() {
         let expiry_date = datetime!(2025-06-01 00:00:00 UTC);
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4203,6 +4424,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_prefix_and_filter_both_present() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4231,6 +4453,7 @@ mod tests {
     #[tokio::test]
     async fn validate_allows_prefix_without_filter() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4257,6 +4480,7 @@ mod tests {
     #[tokio::test]
     async fn validate_allows_filter_without_prefix() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4287,6 +4511,7 @@ mod tests {
     async fn validate_allows_empty_prefix_with_filter() {
         // Empty prefix should be treated as "not set"
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4316,6 +4541,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_empty_rule_id() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4343,6 +4569,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_expired_object_all_versions_on_locked_bucket() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4374,6 +4601,7 @@ mod tests {
     #[tokio::test]
     async fn validate_allows_expired_object_all_versions_on_unlocked_bucket() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4416,6 +4644,7 @@ mod tests {
 
         for expiration in invalid_expirations {
             let lc = PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![enabled_rule(Some(expiration), None, None)],
             };
@@ -4428,6 +4657,7 @@ mod tests {
     #[tokio::test]
     async fn validate_rejects_false_expired_object_all_versions_with_date() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![enabled_rule(
                 Some(PersistedLifecycleExpiration {
@@ -4449,6 +4679,7 @@ mod tests {
     async fn eval_inner_triggers_delete_all_versions_when_expired_object_all_versions_set() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4488,6 +4719,7 @@ mod tests {
     async fn expired_object_all_versions_does_not_apply_to_current_delete_marker() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).expect("fixed timestamp should be valid");
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![enabled_rule(
                 Some(PersistedLifecycleExpiration {
@@ -4518,6 +4750,7 @@ mod tests {
     async fn eval_inner_uses_delete_action_when_all_versions_not_set() {
         let base_time = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -4555,6 +4788,7 @@ mod tests {
     async fn current_expiration_requires_latest_even_for_null_version_identity() {
         let base_time = datetime!(2025-01-01 00:00:00 UTC);
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![enabled_rule(
                 Some(PersistedLifecycleExpiration {
@@ -4629,6 +4863,7 @@ mod tests {
     #[tokio::test]
     async fn eval_inner_emits_delete_restored_action_when_restore_expired() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![],
         };
@@ -4664,6 +4899,7 @@ mod tests {
     #[tokio::test]
     async fn eval_inner_keeps_unexpired_restore_copy() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![],
         };
@@ -4718,6 +4954,7 @@ mod tests {
 
     fn config_with_rules(rules: Vec<PersistedLifecycleRule>) -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules,
         }
@@ -5307,6 +5544,7 @@ mod tests {
                 }]);
                 let lc = Arc::new(PersistedLifecycleConfiguration {
                     rules: vec![rule],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 });
                 lc.validate(&ObjectLockConfiguration::default())
@@ -5355,6 +5593,7 @@ mod tests {
                 }]);
                 let mut lc = PersistedLifecycleConfiguration {
                     rules: vec![rule],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 };
                 lc.validate(&ObjectLockConfiguration::default())
@@ -5413,6 +5652,7 @@ mod tests {
                 }]);
                 let lc = PersistedLifecycleConfiguration {
                     rules: vec![rule],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 };
                 lc.validate(&ObjectLockConfiguration::default())
@@ -5444,6 +5684,7 @@ mod tests {
                 }]);
                 let mut lc = PersistedLifecycleConfiguration {
                     rules: vec![rule],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 };
                 let object = noncurrent_object();
@@ -5483,6 +5724,7 @@ mod tests {
                 ]);
                 let mut lc = PersistedLifecycleConfiguration {
                     rules: vec![rule],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 };
                 let object = ObjectOpts {
@@ -5545,6 +5787,7 @@ mod tests {
                 ]);
                 let mut lc = PersistedLifecycleConfiguration {
                     rules: vec![rule],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 };
                 let object = noncurrent_object();
@@ -5598,6 +5841,7 @@ mod tests {
                         None,
                         Some("ambiguous-expiry"),
                     )],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 };
                 lc.validate(&ObjectLockConfiguration::default())
@@ -5633,6 +5877,7 @@ mod tests {
                 }]);
                 let lc = PersistedLifecycleConfiguration {
                     rules: vec![rule],
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                 };
                 lc.validate(&ObjectLockConfiguration::default())
@@ -5918,6 +6163,7 @@ mod tests {
                 newer_noncurrent in 0usize..4,
             ) {
                 let lc = PersistedLifecycleConfiguration {
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                     rules,
                 };
@@ -6059,6 +6305,7 @@ mod tests {
                 already_transitioned in any::<bool>(),
             ) {
                 let lc = PersistedLifecycleConfiguration {
+                    transition_default_minimum_object_size: None,
                     expiry_updated_at: None,
                     rules,
                 };

@@ -32,7 +32,13 @@ does not collect a referenced authority.
 
 Targeted automatic replacement does not inherit the ordinary heal task execution deadline (`RUSTFS_HEAL_TASK_TIMEOUT_SECS`). Long rebuilds can continue under the same generation and retain their checkpoint. Cancellation still takes effect at safe boundaries and storage failures still use the rebuild-attempt budget.
 
-On upgrade, an exhausted rebuild whose recorded failure is exactly `Heal task timeout` can receive one retry. Recovery confirms the original mount identities and generation markers under the target locks, checks for a completion proof, and rewinds the checkpoint before publishing the retry. An absent target must come back with its recorded mount identity. A different mount or a conflicting marker stays blocked for inspection. Keep the fixed version on the recovering node through verification and marker cleanup.
+On upgrade, an exhausted rebuild whose recorded failure is exactly `Heal task timeout` can receive one retry. Under the target locks, recovery checks the durable generation, every target marker, readiness, the checkpoint and the absence of a completion proof. With unchanged mounts, it rewinds the checkpoint before publishing the retry.
+
+A container restart can change the Linux mount ID. If only that ID changed and every endpoint, canonical path, physical device list, device number and root inode still matches, recovery reserves a fresh successor and the retry in the same durable update. The successor takes over the markers and scans from the beginning. It never resumes the predecessor's cursor. An unavailable target, a different root, a missing or conflicting marker, or a full 32-link lineage prevents this admission.
+
+If the successor exhausts its rebuild budget, another remount cannot grant a new retry. A readiness deferral on an exhausted pass requires the original target identities. Recovery checks readiness and available lineage space before it validates the old checkpoint or lists buckets for a remounted timeout.
+
+Keep the fixed version on the recovering node through verification and marker cleanup. Check `GET /rustfs/admin/v4/heal/replacement-recovery` for the successor's `completed` record with a `verifiedAt` timestamp on the expected slots. The predecessor can report `transferred` before the scan finishes. Leave `healing.bin` and `.rustfs-replacement.lock` in place.
 
 `max_retries` counts rebuild attempts only. A rebuild attempt starts after the
 target is formatted and the generation is `rebuilding`; a failure in that phase
@@ -49,6 +55,18 @@ consumes one attempt when the target is ready. Nothing else consumes it:
 
 Each of those keeps the durable error message for status reporting. Only the
 handoff lineage bound (32 links) limits repeated interruptions.
+
+### Retry an exhausted rebuild
+
+After correcting the cause, use a signed `GET /rustfs/admin/v4/heal/replacement-recovery`. Check that `cluster.definitive` is true and identify the `unrecoverable` record for the replaced drive in `cluster.records`. Confirm the reason is retry exhaustion. Send a signed `POST /rustfs/admin/v3/heal/?retryReplacement=true` to the upgraded node mounting all of the listed `targetSlots`. Both calls require `admin:Heal`. Copy only the record's exact `setDiskId` and `generation` into the JSON body, as in the following example. Do not combine this selector with ordinary heal options.
+
+```json
+{"setDiskId":"pool_0_set_0","generation":"00000000-0000-4000-8000-000000000001"}
+```
+
+All drives in the set must be available and formatted. A retry requires a single surviving intent with no duplicate, unmigrated copy or completion proof. Leave recovery records in place if the check fails.
+
+HTTP 202 means the retry was persisted. The next discovery pass can schedule one full rescan under the same generation, with its checkpoint rewound and ownership markers retained. Poll the GET endpoint for completion. A repeated request while the retry is pending, an ineligible generation or a target ownership mismatch returns HTTP 409. If the response is lost or the service reports an error, check status before requesting another retry. A new failure can exhaust that pass again. Automatic discovery and ordinary heal requests do not grant additional retries for this case.
 
 ## Retired generations and blocked entries
 

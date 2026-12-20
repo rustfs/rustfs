@@ -107,10 +107,7 @@ pub(super) fn admit<'a>(
     })
 }
 
-/// SigV2 does not sign request bodies, and `rustfs_profile()` waives the AWS checksum-required
-/// check globally for legacy clients. Require a signed `Content-MD5` post-auth on SigV2
-/// `DeleteObjects` and non-empty configuration `PUT`s so a signed request cannot be replayed
-/// with a tampered XML body; the gateway verifies the supplied `Content-MD5` post-auth.
+/// Keep the handler check for operations whose Gateway checksum requirement is optional.
 fn enforce_sigv2_body_digest_requirement(
     is_sigv2: bool,
     method: &http::Method,
@@ -120,25 +117,32 @@ fn enforce_sigv2_body_digest_requirement(
     if !is_sigv2 {
         return Ok(());
     }
+    if operation == "DeleteObjects" || (method == http::Method::PUT && operation.starts_with("Put") && operation != "PutObject") {
+        require_sigv2_content_md5(rustfs_gateway_http::HeaderView::new(headers), operation)?;
+    }
+    Ok(())
+}
+
+/// SigV2 requires Content-MD5 for DeleteObjects and non-empty configuration writes.
+/// Gateway verifies the supplied digest. An alternative checksum does not replace it.
+pub(in crate::server) fn require_sigv2_content_md5(
+    headers: rustfs_gateway_http::HeaderView<'_>,
+    operation: &str,
+) -> S3Result<()> {
     let has_content_md5 = headers
-        .get("content-md5")
-        .is_some_and(|value| !value.as_bytes().iter().all(u8::is_ascii_whitespace));
+        .get_bytes(&http::HeaderName::from_static("content-md5"))
+        .is_some_and(|value| !value.iter().all(u8::is_ascii_whitespace));
     if has_content_md5 {
         return Ok(());
     }
-    if operation == "DeleteObjects" {
-        return Err(missing_content_md5_error());
+    if operation != "DeleteObjects"
+        && headers
+            .get_bytes(&http::header::CONTENT_LENGTH)
+            .is_some_and(|value| value.trim_ascii() == b"0")
+    {
+        return Ok(());
     }
-    if method == http::Method::PUT && operation.starts_with("Put") && operation != "PutObject" {
-        let declared_empty = headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.trim() == "0");
-        if !declared_empty {
-            return Err(missing_content_md5_error());
-        }
-    }
-    Ok(())
+    Err(missing_content_md5_error())
 }
 
 fn missing_content_md5_error() -> S3Error {

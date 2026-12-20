@@ -541,9 +541,21 @@ async fn collect_cluster_storage_snapshot(store: &ObsStore) -> Option<ClusterSto
     })
 }
 
+/// At or above this drive count, one deterministic node publishes the
+/// cluster-scope storage series. Smaller clusters keep one observer per node so
+/// losing a single node does not silence the cluster capacity, health, usage,
+/// and drive series.
+const CLUSTER_METRICS_REPORTER_MIN_DRIVES: usize = 256;
+
+fn should_publish_cluster_metrics(total_drives: usize, node_count: usize, first_node_is_local: bool) -> bool {
+    total_drives < CLUSTER_METRICS_REPORTER_MIN_DRIVES || node_count <= 1 || first_node_is_local
+}
+
 fn is_cluster_metrics_reporter(store: &ObsStore) -> bool {
-    let nodes = store.endpoints().get_nodes();
-    nodes.len() <= 1 || nodes.first().is_some_and(|node| node.is_local)
+    let endpoints = store.endpoints();
+    let total_drives = endpoints.as_ref().iter().map(|pool| pool.endpoints.as_ref().len()).sum();
+    let nodes = endpoints.get_nodes();
+    should_publish_cluster_metrics(total_drives, nodes.len(), nodes.first().is_some_and(|node| node.is_local))
 }
 
 /// Share one usage projection while storage capacity and usage settle independently.
@@ -554,9 +566,10 @@ pub(crate) async fn collect_cluster_storage_and_usage(
         publish_usage(None);
         return None;
     };
-    // Emit cluster-wide drive/erasure-set/storage metrics only from the deterministic
-    // first cluster node so N-node clusters (e.g. 256x16 = 4,096 drives) do not multiply
-    // storage_info RPCs and OTLP series cardinality by N (13.6M -> 53k series).
+    // On wide clusters, emit cluster-wide drive/erasure-set/storage metrics only from
+    // the deterministic first cluster node so N-node clusters (e.g. 256x16 = 4,096
+    // drives) do not multiply storage_info RPCs and OTLP series cardinality by N
+    // (13.6M -> 53k series). Smaller clusters keep one observer per node.
     if !is_cluster_metrics_reporter(&store) {
         publish_usage(None);
         return None;
@@ -2824,5 +2837,25 @@ mod tests {
     #[test]
     fn usable_capacity_used_bytes_saturates_when_free_exceeds_total() {
         assert_eq!(usable_capacity_used_bytes(90, 240), 0);
+    }
+
+    #[test]
+    fn small_cluster_publishes_cluster_metrics_from_every_node() {
+        assert!(should_publish_cluster_metrics(6, 3, false));
+        assert!(should_publish_cluster_metrics(255, 3, false));
+    }
+
+    #[test]
+    fn wide_cluster_publishes_cluster_metrics_from_the_first_node_only() {
+        assert!(!should_publish_cluster_metrics(256, 3, false));
+        assert!(should_publish_cluster_metrics(256, 3, true));
+        assert!(!should_publish_cluster_metrics(4096, 256, false));
+        assert!(should_publish_cluster_metrics(4096, 256, true));
+    }
+
+    #[test]
+    fn single_node_cluster_publishes_cluster_metrics_at_any_drive_count() {
+        assert!(should_publish_cluster_metrics(4096, 1, true));
+        assert!(should_publish_cluster_metrics(0, 0, false));
     }
 }

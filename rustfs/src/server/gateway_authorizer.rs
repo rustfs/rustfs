@@ -38,6 +38,7 @@ use crate::server::gateway_handlers::{
 use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, EarlyEnvelopeParts, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::access_owned::bucket_core::authorize_delete_bucket;
+use crate::storage_api::server::http::access::access_owned::listing_multipart::authorize_get_part_request;
 use crate::storage_api::server::http::access::access_owned::object_commit::{has_non_empty_request_tags, write_tagging_action};
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_select_object_content, decide_delete_object,
@@ -47,13 +48,13 @@ use crate::storage_api::server::http::access::access_owned::object_read::{
 };
 use crate::storage_api::server::http::access::{
     AccessMarkers, AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
-    DenialAuditor, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders,
-    ReqInfo, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention,
-    RequestedObjectTags, TableDataPlaneListAccess, TableDataPlanePublicationGuards, VerifiedSignature, authorize_bucket_request,
-    authorize_object_request, authorize_replication_only_put_headers, authorize_request, authorize_staged_multipart_part,
-    authorize_write_etag_condition, destination_version_id, has_write_offset_bytes_header, load_bucket_generation,
-    missing_req_info_error, resolve_req_info, set_requested_object_lock_retain_until, table_data_plane_content_mutation,
-    versioned_read_action, versioned_tagging_action,
+    DenialAuditor, MultipartSseConditions, MultipartSseOperation, ObjectTagConditions, OdmReadGenerationGuard,
+    PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders, ReqInfo, RequestedCopySource, RequestedObjectLegalHold,
+    RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags, TableDataPlaneListAccess,
+    TableDataPlanePublicationGuards, VerifiedSignature, authorize_bucket_request, authorize_object_request,
+    authorize_replication_only_put_headers, authorize_request, authorize_staged_multipart_part, authorize_write_etag_condition,
+    destination_version_id, has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error, resolve_req_info,
+    set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_read_action, versioned_tagging_action,
 };
 use crate::storage_api::server::http::request_context::RequestContext;
 #[cfg(test)]
@@ -95,6 +96,28 @@ impl Authorizer for EarlyAuthorizer {
         request: &'a AuthzRequest<'a>,
     ) -> BoxFuture<'a, Decision> {
         Box::pin(self.decide_route(context, request))
+    }
+
+    fn authorize_route_result<'a>(
+        &'a self,
+        context: &'a GatewayRequestContext<'a>,
+        request: &'a AuthzRequest<'a>,
+    ) -> BoxFuture<'a, Result<Decision, rustfs_gateway::HandlerError>> {
+        Box::pin(async move {
+            let decision = self.decide_route(context, request).await;
+            // Preserve the SigV2 error after route authorization, before Gateway's
+            // generic checksum check can return InvalidRequest during decoding.
+            if decision == Decision::Allow
+                && matches!(context.auth_scheme(), AuthSchemeRef::SigV2Header | AuthSchemeRef::SigV2Presigned)
+                && request.operation.starts_with("Put")
+                && rustfs_gateway::CHECKSUM_REQUIRED_OPERATIONS.contains(&request.operation)
+                && let Some(headers) = context.headers()
+            {
+                super::gateway_handlers::require_sigv2_content_md5(headers, request.operation)
+                    .map_err(super::gateway_handlers::handler_error)?;
+            }
+            Ok(decision)
+        })
     }
 
     fn authorize_copy_source<'a>(
@@ -250,6 +273,7 @@ fn handoff_early_auth(
     };
     let EarlyHandoffEnvelopeParts {
         req_info: Some(mut req_info),
+        multipart_sse_conditions,
         headers: raw_headers,
         request_context,
         region,
@@ -267,6 +291,7 @@ fn handoff_early_auth(
     // handoff avoids cloning the entire HeaderMap a second time in `RequestEnvelope::from_gateway`.
     let envelope_parts = EarlyEnvelopeParts {
         headers: unmodified_headers.then_some(raw_headers),
+        multipart_sse_conditions,
         request_context,
         region,
         service,
@@ -528,6 +553,10 @@ fn evaluate<'a>(
             let action = Action::S3Action(S3Action::ListMultipartUploadPartsAction);
             arm(route, action);
             authorize_object_request(route, bucket, key, None, action).await
+        }),
+        Eval::GetPart => Box::pin(async move {
+            route.evaluate_table = true;
+            authorize_get_part_request(route, bucket, key).await
         }),
     }
 }
@@ -821,6 +850,15 @@ impl AuthorizationRequest for RouteRequest<'_> {
     fn install_object_tag_conditions(&mut self, conditions: ObjectTagConditions) {
         AuthorizationRequest::install_object_tag_conditions(self.inner, conditions);
     }
+    fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions> {
+        AuthorizationRequest::multipart_sse_conditions(self.inner)
+    }
+    fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions) {
+        AuthorizationRequest::install_multipart_sse_conditions(self.inner, conditions);
+    }
+    fn multipart_sse_operation(&self) -> Option<MultipartSseOperation> {
+        AuthorizationRequest::multipart_sse_operation(self.inner)
+    }
     fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards> {
         AuthorizationRequest::publication_guards(self.inner)
     }
@@ -884,6 +922,7 @@ enum Eval {
     AbortMultipartUpload,
     UploadPart,
     ListParts,
+    GetPart,
 }
 
 impl Eval {
@@ -904,6 +943,7 @@ impl Eval {
                 | Self::AbortMultipartUpload
                 | Self::UploadPart
                 | Self::ListParts
+                | Self::GetPart
         )
     }
 
@@ -1019,6 +1059,7 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::AbortMultipartUpload::NAME => Row::Full(Eval::AbortMultipartUpload),
         dto::UploadPart::NAME => Row::Full(Eval::UploadPart),
         dto::ListParts::NAME => Row::Full(Eval::ListParts),
+        dto::GetPart::NAME => Row::Full(Eval::GetPart),
         _ => return None,
     })
 }
@@ -1414,6 +1455,128 @@ mod tests {
                 non_repl.insert("x-amz-tagging", HeaderValue::from_static("env=replica"));
                 assert_eq!(eval_route(eval, method, non_repl).await, Decision::Deny);
             }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn early_gate_reads_multipart_sse_conditions_by_routed_operation_not_method() {
+        use crate::storage_api::server::http::access::test_support::{
+            BucketOperations as _, MakeBucketOptions, MultipartOperations as _, ObjectOptions, get_bucket_metadata,
+            set_bucket_metadata,
+        };
+        use std::collections::HashMap;
+
+        crate::app::gating_test_env::run_large_stack_test("early-gate-multipart-sse", || async {
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let server = ServerContextSlot::new();
+            assert!(server.install(crate::app::gating_test_env::shared_gating_ambient().await));
+            let bucket = format!("early-gate-mpu-sse-{}", uuid::Uuid::new_v4().simple());
+            store.make_bucket(&bucket, &MakeBucketOptions::default()).await.unwrap();
+
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": "*"},
+                    "Action": "s3:PutObject",
+                    "Resource": format!("arn:aws:s3:::{bucket}/*"),
+                    "Condition": {"StringEquals": {"s3:x-amz-server-side-encryption": "AES256"}}
+                }]
+            })
+            .to_string();
+            let mut metadata = (*get_bucket_metadata(&bucket).await.unwrap()).clone();
+            metadata.policy_config = Some(serde_json::from_str(&policy).unwrap());
+            metadata.policy_config_json = policy.into_bytes();
+            set_bucket_metadata(bucket.clone(), metadata).await.unwrap();
+
+            let upload = store
+                .new_multipart_upload(
+                    &bucket,
+                    "obj",
+                    &ObjectOptions {
+                        user_defined: HashMap::from([("x-amz-server-side-encryption".to_owned(), "AES256".to_owned())]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            let eval_route = |operation: &'static str, eval: Eval, query: String| {
+                let server = Arc::clone(&server);
+                let bucket = bucket.clone();
+                async move {
+                    let mut extensions = Extensions::new();
+                    extensions.insert(server);
+                    extensions.insert(ReqInfo::default());
+                    AccessMarkers::new(operation, VerifiedSignature::default()).install(&mut extensions);
+                    let mut envelope = RequestEnvelope::from_parts(
+                        RequestHead {
+                            method: Method::GET,
+                            uri: format!("/{bucket}/obj?{query}").parse().unwrap(),
+                            headers: HeaderMap::new(),
+                            credentials: None,
+                            region: None,
+                            service: None,
+                        },
+                        extensions,
+                    );
+                    let mut route = RouteRequest {
+                        inner: &mut envelope,
+                        evaluate_table: true,
+                    };
+                    (
+                        decision_of(evaluate(&mut route, eval, &bucket, "obj", None).await),
+                        envelope.multipart_sse_conditions().cloned(),
+                    )
+                }
+            };
+
+            let (decision, cached) = eval_route(
+                dto::UploadPart::NAME,
+                Eval::UploadPart,
+                format!("partNumber=1&uploadId={}", upload.upload_id),
+            )
+            .await;
+            assert_eq!(decision, Decision::Allow, "stored upload encryption must authorize UploadPart");
+            assert!(cached.is_some_and(|cached| cached.matches(&bucket, "obj", &upload.upload_id)));
+
+            let (decision, cached) = eval_route(
+                dto::CompleteMultipartUpload::NAME,
+                Eval::CompleteMultipartUpload,
+                format!("uploadId={}", upload.upload_id),
+            )
+            .await;
+            assert_eq!(
+                decision,
+                Decision::Allow,
+                "stored upload encryption must authorize CompleteMultipartUpload"
+            );
+            assert!(cached.is_some_and(|cached| cached.matches(&bucket, "obj", &upload.upload_id)));
+
+            let (decision, _) = eval_route(
+                dto::PutObject::NAME,
+                Eval::PutObject,
+                format!("partNumber=1&uploadId={}", upload.upload_id),
+            )
+            .await;
+            assert_eq!(
+                decision,
+                Decision::Deny,
+                "PutObject must not read multipart upload encryption from query parameters"
+            );
+
+            let (decision, _) = eval_route(
+                dto::CreateMultipartUpload::NAME,
+                Eval::CreateMultipartUpload,
+                format!("uploads&partNumber=1&uploadId={}", upload.upload_id),
+            )
+            .await;
+            assert_eq!(
+                decision,
+                Decision::Deny,
+                "CreateMultipartUpload must not read multipart upload encryption from query parameters"
+            );
         });
     }
 }

@@ -276,17 +276,29 @@ pub fn consume_verified_mrf_repair_events(anchors: &mut Vec<MrfDurableRepairAnch
 
 /// Consume recorded verified repairs for one bucket, retaining unmatched events.
 pub fn consume_recorded_verified_mrf_repair_events_for(bucket: &str, anchors: &mut Vec<MrfDurableRepairAnchor>) -> usize {
-    consume_recorded_verified_mrf_repairs(anchors, Some(bucket))
+    consume_recorded_verified_mrf_repairs(anchors, Some(bucket), |_, _| {})
 }
 
 /// Match recorded receipts across all supplied anchors in one pass.
 /// Only the first exact receipt for each identity is consumed. The caller
 /// persists the successor checkpoint before cleaning up older replay files.
 pub fn consume_recorded_verified_mrf_repair_events(anchors: &mut Vec<MrfDurableRepairAnchor>) -> usize {
-    consume_recorded_verified_mrf_repairs(anchors, None)
+    consume_recorded_verified_mrf_repairs(anchors, None, |_, _| {})
 }
 
-fn consume_recorded_verified_mrf_repairs(anchors: &mut Vec<MrfDurableRepairAnchor>, bucket: Option<&str>) -> usize {
+/// Consume exact proofs and observe their dispositions outside the registry lock.
+pub fn consume_recorded_verified_mrf_repair_dispositions(
+    anchors: &mut Vec<MrfDurableRepairAnchor>,
+    observe: impl FnMut(&MrfDurableRepairAnchor, MrfVerifiedRepairDisposition),
+) -> usize {
+    consume_recorded_verified_mrf_repairs(anchors, None, observe)
+}
+
+fn consume_recorded_verified_mrf_repairs(
+    anchors: &mut Vec<MrfDurableRepairAnchor>,
+    bucket: Option<&str>,
+    mut observe: impl FnMut(&MrfDurableRepairAnchor, MrfVerifiedRepairDisposition),
+) -> usize {
     let Some(registry) = MRF_VERIFIED_REPAIR_EVENTS.get() else {
         return 0;
     };
@@ -318,7 +330,13 @@ fn consume_recorded_verified_mrf_repairs(anchors: &mut Vec<MrfDurableRepairAncho
             };
             match_recorded_verified_mrf_repairs(&mut events, &pending)
         };
-        matched.into_iter().cloned().collect()
+        matched
+            .into_iter()
+            .map(|(anchor, disposition)| {
+                observe(anchor, disposition);
+                anchor.clone()
+            })
+            .collect()
     };
     remove_proved_anchors(anchors, &proved)
 }
@@ -326,14 +344,19 @@ fn consume_recorded_verified_mrf_repairs(anchors: &mut Vec<MrfDurableRepairAncho
 fn match_recorded_verified_mrf_repairs<'a>(
     events: &mut VecDeque<MrfVerifiedRepairEvent>,
     pending: &HashMap<MrfProofIdentity<'_>, &'a MrfDurableRepairAnchor>,
-) -> HashSet<&'a MrfDurableRepairAnchor> {
+) -> HashMap<&'a MrfDurableRepairAnchor, MrfVerifiedRepairDisposition> {
     let previous_event_count = events.len();
-    let mut proved = HashSet::new();
+    let mut proved = HashMap::new();
     events.retain(|event| {
         let Some(anchor) = event.proof_identity().and_then(|identity| pending.get(&identity)) else {
             return true;
         };
-        !proved.insert(*anchor)
+        if let std::collections::hash_map::Entry::Vacant(entry) = proved.entry(*anchor) {
+            entry.insert(event.disposition);
+            false
+        } else {
+            true
+        }
     });
     // Release the backing buffer on an empty pass and keep all unmatched
     // notices in FIFO order.
