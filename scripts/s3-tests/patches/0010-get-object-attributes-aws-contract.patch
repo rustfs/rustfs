@@ -9,18 +9,20 @@
 +    # CompleteMultipartUpload response carries the -N part-count suffix.
 +    assert response['Checksum']['ChecksumSHA256'] == upload_checksum.split('-')[0]
      check_parts_count(response['ObjectParts'], nparts)
- 
+
      # check the parts
-@@ -19110,18 +19112,11 @@
+@@ -19110,17 +19112,12 @@
      nparts = len(parts)
      assert response['ObjectSize'] == objlen
      check_parts_count(response['ObjectParts'], len(parts))
 -    assert response['ObjectParts']['IsTruncated'] == False
 +    # AWS S3 returns only PartsCount for a multipart object without checksums.
++    # RustFS still emits MaxParts/IsTruncated from its gateway DTO
++    # (rustfs/rustfs#10716); this test does not require those placeholder fields.
 +    assert 'Parts' not in response['ObjectParts']
      assert response['ETag'] == etag
      assert response['StorageClass'] == 'STANDARD'
- 
+-
 -    # check the parts
 -    partno = 1
 -    for obj_part in response['ObjectParts']['Parts']:
@@ -28,13 +30,12 @@
 -        assert obj_part['Size'] == part_size
 -        assert 'ChecksumSHA256' not in obj_part
 -        partno += 1
--
+
  @pytest.mark.fails_on_dbstore
  def test_get_paginated_multipart_object_attributes():
-     bucket_name = get_new_bucket()
-@@ -19139,49 +19134,18 @@
+@@ -19139,49 +19136,19 @@
      assert len(etag)
- 
+
      request_attributes = ['ETag', 'Checksum', 'ObjectParts', 'StorageClass', 'ObjectSize']
 -    response = client.get_object_attributes(Bucket=bucket_name, Key=key,
 -                                            ObjectAttributes=request_attributes,
@@ -60,7 +61,7 @@
 +        response = client.get_object_attributes(Bucket=bucket_name, Key=key,
 +                                                ObjectAttributes=request_attributes,
 +                                                MaxParts=max_parts, PartNumberMarker=marker)
- 
+
 -    request_attributes = ['ETag', 'Checksum', 'ObjectParts', 'StorageClass', 'ObjectSize']
 -    response = client.get_object_attributes(Bucket=bucket_name, Key=key,
 -                                            ObjectAttributes=request_attributes,
@@ -84,16 +85,17 @@
 -        assert 'ChecksumSHA256' not in obj_part
 -        partno += 1
 +        # AWS S3 returns only PartsCount for a multipart object without checksums,
-+        # even when pagination parameters are supplied.
++        # even with pagination parameters. RustFS's temporary MaxParts/IsTruncated
++        # gateway placeholders (rustfs/rustfs#10716) are not asserted here.
 +        assert response['ObjectSize'] == objlen
 +        check_parts_count(response['ObjectParts'], len(parts))
 +        assert 'Parts' not in response['ObjectParts']
 +        assert response['ETag'] == etag
 +        assert response['StorageClass'] == 'STANDARD'
- 
+
  @pytest.mark.fails_on_dbstore
  def test_get_single_multipart_object_attributes():
-@@ -19209,12 +19173,8 @@
+@@ -19209,12 +19176,9 @@
      check_parts_count(response['ObjectParts'], 1)
      assert response['ETag'] == etag
      assert response['StorageClass'] == 'STANDARD'
@@ -103,8 +105,9 @@
 -    assert obj_part['PartNumber'] == 1
 -    assert obj_part['Size'] == part_size
 -    assert 'ChecksumSHA256' not in obj_part
-+    # AWS S3 returns only PartsCount for a multipart object without checksums.
++    # AWS S3 returns only PartsCount for a multipart object without checksums;
++    # RustFS's temporary gateway placeholders (rustfs/rustfs#10716) are not asserted.
 +    assert 'Parts' not in response['ObjectParts']
- 
+
  def test_get_checksum_object_attributes():
      bucket_name = get_new_bucket()

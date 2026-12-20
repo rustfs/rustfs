@@ -297,6 +297,13 @@ without the `-N` part-count suffix from `GetObjectAttributes`. The patch aligns
 the multipart object-attribute tests with those responses while keeping the
 checksummed-part assertions and the `PartsCount` check intact.
 
+RustFS's gateway DTO still requires `MaxParts` and `IsTruncated`, so its
+count-only responses include the validated effective `MaxParts` and
+`IsTruncated=false` alongside `PartsCount`; omitting those two elements needs
+the gateway model change tracked in rustfs/rustfs#10716. The gateway wire test
+asserts this temporary shape while the s3-tests patch avoids requiring the
+gateway-only placeholders.
+
 ### Custom Configuration Files
 
 ```bash

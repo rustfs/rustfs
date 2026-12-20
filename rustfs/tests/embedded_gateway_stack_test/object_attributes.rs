@@ -432,11 +432,37 @@ async fn attributes_wire(server: RustFSServer) {
     .await;
     assert_eq!((plain_parts.status, plain_parts.count), (200, 1), "plain multipart parts");
     plain_parts.contains("PartsCount", "2", "plain multipart parts");
+    plain_parts.contains("MaxParts", "1000", "plain multipart parts");
+    plain_parts.contains("IsTruncated", "false", "plain multipart parts");
     assert_eq!(
         plain_parts.xml().matches("<Part>").count(),
         0,
         "plain multipart without a checksum must not list parts: {}",
         plain_parts.xml()
+    );
+
+    // Temporary gateway-DTO behavior tracked in rustfs/rustfs#10716: count-only
+    // parts responses still carry validated MaxParts/IsTruncated values.
+    let plain_parts_page = observe(
+        &server,
+        &format!("/{BUCKET}/plain-multipart?attributes"),
+        &[(ATTRIBUTES, "ObjectParts"), (MAX, "1"), (MARKER, "0")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (plain_parts_page.status, plain_parts_page.count),
+        (200, 1),
+        "paginated plain multipart parts"
+    );
+    plain_parts_page.contains("PartsCount", "2", "paginated plain multipart parts");
+    plain_parts_page.contains("MaxParts", "1", "paginated plain multipart parts");
+    plain_parts_page.contains("IsTruncated", "false", "paginated plain multipart parts");
+    assert_eq!(
+        plain_parts_page.xml().matches("<Part>").count(),
+        0,
+        "paginated plain multipart without a checksum must not list parts: {}",
+        plain_parts_page.xml()
     );
 
     let composite = observe(&server, &format!("/{BUCKET}/multipart?attributes"), &[(ATTRIBUTES, "Checksum")], None).await;
