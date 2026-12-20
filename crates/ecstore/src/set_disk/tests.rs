@@ -10100,10 +10100,14 @@ async fn overlapping_local_gets_bound_only_the_plain_mid_size_pipe() {
     };
     let plain = |bytes| size(bytes, PlainSinglePart, &opts, &disks);
     assert_eq!(plain(4 * MIB), MIB);
+    let small_read = budget.try_reserve(2 * MIB - 1).expect("small read reservation");
+    assert_eq!(plain(4 * MIB), MIB);
+    drop(small_read);
     let other_read = budget.try_reserve(2 * MIB).expect("read reservation");
     assert_eq!(plain(2 * MIB), MIB);
-    assert_eq!(plain(2 * MIB + 1), MIB / 4);
-    assert_eq!(plain(4 * MIB), MIB / 4);
+    assert_eq!(plain(2 * MIB + 1), MIB / 8);
+    assert_eq!(plain(4 * MIB), MIB / 8);
+    assert_eq!(plain(4 * MIB + 1), MIB / 4);
     assert_eq!(plain(8 * MIB), MIB / 4);
     assert_eq!(plain(8 * MIB + 1), MIB);
     for class in [Range, Encrypted, Compressed, Remote, Multipart] {

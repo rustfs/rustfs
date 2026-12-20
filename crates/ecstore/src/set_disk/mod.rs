@@ -1030,7 +1030,9 @@ fn adaptive_get_duplex_capacity(
         && budget.in_flight_bytes() >= 2 * 1024 * 1024
         && disks.iter().all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()))
     {
-        capacity.min(256 * 1024)
+        // Larger bodies still benefit from the extra read-ahead at high concurrency.
+        let limit = if object_size <= 4_194_304 { 128 * 1024 } else { 256 * 1024 };
+        capacity.min(limit)
     } else {
         capacity
     }
