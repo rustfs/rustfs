@@ -537,7 +537,7 @@ fn is_delete_objects_not_found(error: &EcstoreError) -> bool {
 /// a 1000-key batch from serializing while capping the disk fanout pressure.
 const DELETE_OBJECTS_PRE_STAT_CONCURRENCY: usize = 16;
 
-/// Plain deletes get authoritative metadata for accounting, retention and tier
+/// Plain and explicit-version deletes get authoritative metadata for accounting, retention and tier
 /// cleanup under the storage write lock. An advisory read would take a second
 /// namespace lock per request entry, including duplicates of a busy key.
 fn can_skip_delete_objects_pre_stat(
@@ -546,9 +546,15 @@ fn can_skip_delete_objects_pre_stat(
     accounting_creates_delete_marker: bool,
     has_entry_condition: bool,
 ) -> bool {
-    !bucket_lock_enabled
-        && ((delete_creates_delete_marker(opts) && accounting_creates_delete_marker)
-            || (!opts.versioned && opts.version_id.is_none() && opts.http_preconditions.is_none() && !has_entry_condition))
+    if bucket_lock_enabled || opts.http_preconditions.is_some() || has_entry_condition {
+        return false;
+    }
+    if opts.version_id.is_some() {
+        // The set reads the requested version under the write lock, including
+        // its retention and tier metadata. Avoid a second distributed lookup.
+        return opts.versioned && !opts.version_suspended && !opts.synthetic_version_id && !accounting_creates_delete_marker;
+    }
+    !opts.versioned || (delete_creates_delete_marker(opts) && accounting_creates_delete_marker)
 }
 
 fn complete_delete_noop(
