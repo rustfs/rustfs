@@ -65,12 +65,6 @@ pub(crate) fn prepare_lifecycle_configuration(
             }
         }
     }
-    // MinIO clients omit both scope fields for rules that apply to the whole bucket.
-    for rule in &mut configuration.rules {
-        if rule.prefix.is_none() && rule.filter.is_none() {
-            rule.filter = Some(dto::LifecycleRuleFilter::default());
-        }
-    }
     let validation = rustfs_gateway::validate_lifecycle(&configuration);
     let converted = lifecycle_configuration_from_gateway(configuration, dates, minimum);
     PreparedLifecycleConfiguration::Prepared(converted.map(|config| (config, validation)))
@@ -194,7 +188,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn omitted_lifecycle_scope_is_an_empty_filter() {
+    fn omitted_lifecycle_scope_is_distinct_from_an_empty_filter() {
         let mut configuration = dto::BucketLifecycleConfiguration {
             rules: vec![dto::LifecycleRule {
                 expiration: Some(dto::LifecycleExpiration {
@@ -215,12 +209,20 @@ mod tests {
             }),
             ..Default::default()
         });
+        let PreparedLifecycleConfiguration::Prepared(Ok((_, validation))) =
+            prepare_lifecycle_configuration(Some(configuration.clone()), None, None)
+        else {
+            panic!("expected a prepared lifecycle configuration");
+        };
+        assert_eq!(validation, Err(rustfs_gateway::LifecycleRejection::ScopeMissing));
+
+        configuration.rules[0].filter = Some(dto::LifecycleRuleFilter::default());
         let PreparedLifecycleConfiguration::Prepared(Ok((config, validation))) =
             prepare_lifecycle_configuration(Some(configuration), None, None)
         else {
             panic!("expected a prepared lifecycle configuration");
         };
-        validation.expect("a rule without a scope applies to all objects");
+        validation.expect("an explicit empty filter applies to all objects");
         assert_eq!(config.rules[0].filter, Some(PersistedLifecycleFilter::default()));
         assert_eq!(config.rules[1].prefix.as_deref(), Some("logs/"));
         assert!(config.rules[1].filter.is_none());
