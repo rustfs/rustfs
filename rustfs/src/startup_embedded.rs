@@ -211,13 +211,13 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
         // server's process-global credentials.
         publish_embedded_server_credentials(&credentials_slot, &identity.access_key, &identity.secret_key);
 
-        publish_embedded_startup_ready(service_runtime.iam_bootstrap, listen_context.readiness.as_ref())
-            .await
-            .map_err(|err| {
-                crate::pool_reload::unregister_runtime(&credentials_slot);
-                signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
-                EmbeddedStartupError::Init(format!("runtime readiness: {err}"))
-            })?;
+        if let Err(err) = publish_embedded_startup_ready(service_runtime.iam_bootstrap, listen_context.readiness.as_ref()).await {
+            #[cfg(feature = "swift")]
+            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker().await;
+            crate::pool_reload::unregister_runtime(&credentials_slot);
+            signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
+            return Err(EmbeddedStartupError::Init(format!("runtime readiness: {err}")));
+        }
 
         log_embedded_server_ready(embedded_endpoint_address(bound_addr));
 

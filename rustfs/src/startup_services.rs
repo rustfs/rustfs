@@ -80,6 +80,8 @@ pub(crate) async fn init_embedded_startup_runtime_services(
             .await
             .map_err(|err| std::io::Error::other(format!("IAM bootstrap setup: {err}")))?;
         init_embedded_notification_runtime(endpoint_pools, buckets).await;
+        #[cfg(feature = "swift")]
+        rustfs_protocols::swift::expiration_worker::start_global_expiration_worker().await;
 
         Ok(EmbeddedStartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
@@ -147,6 +149,8 @@ pub(crate) async fn init_startup_runtime_services(
         use crate::table_catalog::IcebergPeriodicMaintenanceRuntimeExt as _;
         let table_maintenance = maintenance_config
             .map(|config| crate::table_catalog::PeriodicMaintenanceRuntime::spawn(config, server_ctx.clone(), &ctx));
+        #[cfg(feature = "swift")]
+        rustfs_protocols::swift::expiration_worker::start_global_expiration_worker().await;
 
         Ok(StartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(

@@ -52,13 +52,18 @@ use super::container::ContainerMapper;
 use super::object::ObjectKeyMapper;
 use super::storage_api::container::ListOperations as _;
 use super::storage_api::object::{BucketOperations as _, BucketOptions, ObjectOperations as _};
-use super::{SwiftError, SwiftObjectOptions, SwiftResult, resolve_swift_object_store_handle};
+use super::{
+    SwiftError, SwiftObjectOptions, SwiftResult, record_swift_bucket_object_delete_memory, resolve_swift_object_store_handle,
+};
+use rustfs_storage_api::object::HTTPPreconditions;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinHandle;
 use tokio::time::interval;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 const LOG_COMPONENT_PROTOCOLS: &str = "protocols";
@@ -69,25 +74,55 @@ const EVENT_SWIFT_EXPIRATION_ITERATION_SUMMARY: &str = "swift_expiration_iterati
 const EVENT_SWIFT_EXPIRATION_DELETE_STATE: &str = "swift_expiration_delete_state";
 const EVENT_SWIFT_EXPIRATION_SCAN_STATE: &str = "swift_expiration_scan_state";
 const SWIFT_DELETE_AT_METADATA: &str = "x-delete-at";
-/// Synthetic account prefix for expiration candidates discovered from storage.
-/// The bucket already carries the tenant hash prefix, so discovery cannot
-/// reconstruct the Keystone project id; the backend uses the bucket directly.
-const BUCKET_SCOPED_ACCOUNT_PREFIX: &str = "bucket:";
 const MAX_DISCOVERY_BUCKETS: usize = 1024;
 const MAX_DISCOVERY_OBJECTS: usize = 10_000;
 const DISCOVERY_PAGE_SIZE: i32 = 1000;
 
-static GLOBAL_EXPIRATION_WORKER: OnceLock<Arc<ExpirationWorker>> = OnceLock::new();
+struct GlobalExpirationWorker {
+    worker: Arc<ExpirationWorker>,
+    owners: Mutex<usize>,
+}
+
+static GLOBAL_EXPIRATION_WORKER: OnceLock<Arc<GlobalExpirationWorker>> = OnceLock::new();
+
+fn global_expiration_worker_state() -> Arc<GlobalExpirationWorker> {
+    Arc::clone(GLOBAL_EXPIRATION_WORKER.get_or_init(|| {
+        Arc::new(GlobalExpirationWorker {
+            worker: Arc::new(ExpirationWorker::new(ExpirationWorkerConfig::default())),
+            owners: Mutex::new(0),
+        })
+    }))
+}
 
 fn global_expiration_worker() -> Arc<ExpirationWorker> {
-    Arc::clone(GLOBAL_EXPIRATION_WORKER.get_or_init(|| Arc::new(ExpirationWorker::new(ExpirationWorkerConfig::default()))))
+    Arc::clone(&global_expiration_worker_state().worker)
 }
 
 /// Start the process-wide Swift expiration worker without waiting for an
 /// expiration-bearing write. Server startup uses this to discover objects that
 /// already carry `X-Delete-At` after a restart or from another node.
+///
+/// Each server runtime that starts the worker owns a reference; the task stops
+/// and is joined once the last owner shuts down.
 pub async fn start_global_expiration_worker() {
-    global_expiration_worker().ensure_started().await;
+    let global = global_expiration_worker_state();
+    let mut owners = global.owners.lock().await;
+    *owners = owners.saturating_add(1);
+    global.worker.ensure_started().await;
+}
+
+/// Stop the process-wide Swift expiration worker once every server runtime
+/// that started it has shut down, cancelling the loop and joining the task
+/// before storage is torn down.
+pub async fn stop_global_expiration_worker() {
+    let Some(global) = GLOBAL_EXPIRATION_WORKER.get() else {
+        return;
+    };
+    let mut owners = global.owners.lock().await;
+    *owners = owners.saturating_sub(1);
+    if *owners == 0 {
+        global.worker.stop().await;
+    }
 }
 
 pub async fn track_object_expiration(account: &str, container: &str, object: &str, expires_at: u64) {
@@ -97,26 +132,61 @@ pub async fn track_object_expiration(account: &str, container: &str, object: &st
 }
 
 pub async fn untrack_object_expiration(account: &str, container: &str, object: &str) {
-    if let Some(worker) = GLOBAL_EXPIRATION_WORKER.get() {
-        worker.untrack_object(account, container, object).await;
+    if let Some(global) = GLOBAL_EXPIRATION_WORKER.get() {
+        global.worker.untrack_object(account, container, object).await;
     }
+}
+
+/// Canonical expiration identity shared by live write tracking and persisted
+/// metadata discovery: the mapped Swift bucket plus its S3 object key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExpirationIdentity {
+    bucket: String,
+    object_key: String,
+}
+
+impl ExpirationIdentity {
+    fn new(bucket: impl Into<String>, object_key: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+            object_key: object_key.into(),
+        }
+    }
+
+    fn canonical_path(&self) -> String {
+        format!("{}/{}", self.bucket, self.object_key)
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct ExpiringObjectSnapshot {
+    metadata: HashMap<String, String>,
+    etag: String,
+}
+
+/// Incremental discovery progress kept between worker iterations. The cursor
+/// is in-memory worker state: it survives ticks, not process restarts, so each
+/// discovery pass resumes where the previous bounded pass stopped instead of
+/// rescanning the same first page forever.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DiscoveryCursor {
+    next_bucket: Option<String>,
+    continuation_token: Option<String>,
 }
 
 #[async_trait::async_trait]
 trait ExpirationObjectBackend: Send + Sync {
-    async fn expiring_objects(&self) -> SwiftResult<Vec<ExpirationCandidate>>;
+    async fn expiring_objects(&self, cursor: &mut DiscoveryCursor) -> SwiftResult<Vec<ExpirationCandidate>>;
 
-    async fn object_metadata(&self, account: &str, container: &str, object: &str)
-    -> SwiftResult<Option<HashMap<String, String>>>;
+    async fn object_metadata(&self, bucket: &str, object_key: &str) -> SwiftResult<Option<ExpiringObjectSnapshot>>;
 
-    async fn delete_object(&self, account: &str, container: &str, object: &str) -> SwiftResult<()>;
+    async fn delete_object(&self, bucket: &str, object_key: &str, expected_etag: &str) -> SwiftResult<bool>;
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct ExpirationCandidate {
-    account: String,
-    container: String,
-    object: String,
+    bucket: String,
+    object_key: String,
     expires_at: u64,
 }
 
@@ -132,33 +202,77 @@ fn swift_container_from_bucket(bucket: &str) -> Option<&str> {
     (is_tenant_hash && !container.is_empty()).then_some(container)
 }
 
-#[async_trait::async_trait]
-impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
-    async fn expiring_objects(&self) -> SwiftResult<Vec<ExpirationCandidate>> {
+impl SwiftStorageExpirationBackend {
+    async fn list_discovered_candidates(
+        &self,
+        cursor: &mut DiscoveryCursor,
+    ) -> SwiftResult<(Vec<ExpirationCandidate>, usize, usize, usize, usize, usize)> {
         let Some(store) = resolve_swift_object_store_handle() else {
             return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
         };
 
-        let mut buckets = store
+        let listed_buckets = store
             .list_bucket(&BucketOptions::default())
             .await
             .map_err(|err| storage_error("Expiration discovery bucket listing", err))?;
-        let total_buckets = buckets.len();
-        buckets.truncate(MAX_DISCOVERY_BUCKETS);
+        let total_buckets = listed_buckets.len();
+
+        // Filter to Swift containers before ordering and applying the bound:
+        // non-Swift buckets must not consume the per-scan bucket budget.
+        let mut swift_buckets: Vec<_> = listed_buckets
+            .into_iter()
+            .filter(|bucket| swift_container_from_bucket(&bucket.name).is_some())
+            .collect();
+        swift_buckets.sort_by(|left, right| left.name.cmp(&right.name));
+        let swift_bucket_count = swift_buckets.len();
+
+        if swift_buckets.is_empty() {
+            *cursor = DiscoveryCursor::default();
+            return Ok((Vec::new(), total_buckets, 0, 0, 0, 0));
+        }
+
+        let exact_start = cursor
+            .next_bucket
+            .as_deref()
+            .and_then(|name| swift_buckets.iter().position(|bucket| bucket.name == name));
+        let (mut index, mut pending_token) = match (cursor.next_bucket.as_deref(), exact_start) {
+            (Some(_), Some(index)) => (index, cursor.continuation_token.take()),
+            (Some(name), None) => (
+                swift_buckets
+                    .iter()
+                    .position(|bucket| bucket.name.as_str() > name)
+                    .unwrap_or(0),
+                None,
+            ),
+            (None, _) => (0, None),
+        };
 
         let mut candidates = Vec::new();
         let mut scanned_objects = 0usize;
-        let mut scanned_buckets = 0usize;
-        'buckets: for bucket_info in buckets {
-            let Some(container) = swift_container_from_bucket(&bucket_info.name) else {
-                continue;
-            };
-            scanned_buckets += 1;
-            let mut continuation_token: Option<String> = None;
+        let mut visited_buckets = 0usize;
+        let mut bucket_errors = 0usize;
+        let mut next_cursor = DiscoveryCursor::default();
+
+        while index < swift_buckets.len() {
+            if scanned_objects >= MAX_DISCOVERY_OBJECTS || visited_buckets >= MAX_DISCOVERY_BUCKETS {
+                next_cursor = DiscoveryCursor {
+                    next_bucket: Some(swift_buckets[index].name.clone()),
+                    continuation_token: None,
+                };
+                break;
+            }
+
+            let bucket_info = &swift_buckets[index];
+            visited_buckets += 1;
+            let mut continuation_token = pending_token.take();
             let mut seen_tokens = HashSet::new();
+            if let Some(token) = continuation_token.as_ref() {
+                seen_tokens.insert(token.clone());
+            }
+            let mut stopped_mid_bucket = false;
 
             loop {
-                let page = Arc::clone(&store)
+                let page = match Arc::clone(&store)
                     .list_objects_v2(
                         &bucket_info.name,
                         "",
@@ -170,7 +284,24 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
                         false,
                     )
                     .await
-                    .map_err(|err| storage_error("Expiration discovery object listing", err))?;
+                {
+                    Ok(page) => page,
+                    Err(err) => {
+                        // A single deleted or unhealthy bucket must not abort
+                        // discovery for every other Swift container.
+                        warn!(
+                            event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                            result = "bucket_list_failed",
+                            bucket = %bucket_info.name,
+                            error = %err,
+                            "swift expiration discovery skipped bucket"
+                        );
+                        bucket_errors += 1;
+                        break;
+                    }
+                };
 
                 for object_info in page.objects {
                     scanned_objects += 1;
@@ -181,15 +312,10 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
                             .and_then(|value| value.parse::<u64>().ok())
                     {
                         candidates.push(ExpirationCandidate {
-                            account: format!("{BUCKET_SCOPED_ACCOUNT_PREFIX}{}", bucket_info.name),
-                            container: container.to_string(),
-                            object: ObjectKeyMapper::s3_to_swift_name(&object_info.name),
+                            bucket: bucket_info.name.clone(),
+                            object_key: object_info.name.clone(),
                             expires_at,
                         });
-                    }
-
-                    if scanned_objects >= MAX_DISCOVERY_OBJECTS {
-                        break 'buckets;
                     }
                 }
 
@@ -199,12 +325,59 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
                 let Some(next_token) = page.next_continuation_token.filter(|token| !token.is_empty()) else {
                     break;
                 };
+                if scanned_objects >= MAX_DISCOVERY_OBJECTS {
+                    next_cursor = DiscoveryCursor {
+                        next_bucket: Some(bucket_info.name.clone()),
+                        continuation_token: Some(next_token),
+                    };
+                    stopped_mid_bucket = true;
+                    break;
+                }
                 if !seen_tokens.insert(next_token.clone()) {
+                    warn!(
+                        event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                        result = "repeated_continuation_token",
+                        bucket = %bucket_info.name,
+                        "swift expiration discovery stopped repeated bucket page"
+                    );
                     break;
                 }
                 continuation_token = Some(next_token);
             }
+
+            if stopped_mid_bucket {
+                break;
+            }
+
+            index += 1;
+            if scanned_objects >= MAX_DISCOVERY_OBJECTS && index < swift_buckets.len() {
+                next_cursor = DiscoveryCursor {
+                    next_bucket: Some(swift_buckets[index].name.clone()),
+                    continuation_token: None,
+                };
+                break;
+            }
         }
+
+        *cursor = next_cursor;
+        Ok((
+            candidates,
+            total_buckets,
+            swift_bucket_count,
+            visited_buckets,
+            scanned_objects,
+            bucket_errors,
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
+    async fn expiring_objects(&self, cursor: &mut DiscoveryCursor) -> SwiftResult<Vec<ExpirationCandidate>> {
+        let (candidates, total_buckets, swift_buckets, scanned_buckets, scanned_objects, bucket_errors) =
+            self.list_discovered_candidates(cursor).await?;
 
         info!(
             event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
@@ -212,32 +385,33 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
             subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
             result = "discovery_completed",
             total_buckets,
+            swift_buckets,
             scanned_buckets,
             scanned_objects,
             candidates = candidates.len(),
+            bucket_errors,
             bucket_limit = MAX_DISCOVERY_BUCKETS,
             object_limit = MAX_DISCOVERY_OBJECTS,
+            resume_bucket = cursor.next_bucket.as_deref().unwrap_or(""),
+            has_continuation_token = cursor.continuation_token.is_some(),
             "swift expiration discovery scan completed"
         );
 
         Ok(candidates)
     }
 
-    async fn object_metadata(
-        &self,
-        account: &str,
-        container: &str,
-        object: &str,
-    ) -> SwiftResult<Option<HashMap<String, String>>> {
-        let (bucket, object_key) = swift_storage_location(account, container, object)?;
+    async fn object_metadata(&self, bucket: &str, object_key: &str) -> SwiftResult<Option<ExpiringObjectSnapshot>> {
         let Some(store) = resolve_swift_object_store_handle() else {
             return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
         };
 
         let opts = SwiftObjectOptions::default();
-        match store.get_object_info(&bucket, &object_key, &opts).await {
+        match store.get_object_info(bucket, object_key, &opts).await {
             Ok(info) if info.delete_marker => Ok(None),
-            Ok(info) => Ok(Some(info.user_defined.as_ref().clone())),
+            Ok(info) => Ok(Some(ExpiringObjectSnapshot {
+                metadata: info.user_defined.as_ref().clone(),
+                etag: info.etag.clone().unwrap_or_default(),
+            })),
             Err(err) => {
                 let err_msg = err.to_string();
                 if storage_error_is_not_found(&err_msg) {
@@ -249,33 +423,62 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
         }
     }
 
-    async fn delete_object(&self, account: &str, container: &str, object: &str) -> SwiftResult<()> {
-        let (bucket, object_key) = swift_storage_location(account, container, object)?;
+    async fn delete_object(&self, bucket: &str, object_key: &str, expected_etag: &str) -> SwiftResult<bool> {
         let Some(store) = resolve_swift_object_store_handle() else {
             return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
         };
 
-        store
-            .delete_object(&bucket, &object_key, SwiftObjectOptions::default())
-            .await
-            .map(|_| ())
-            .map_err(|err| storage_error("Object expiration deletion", err))
+        // Compare-and-delete under the storage write lock: if a concurrent PUT
+        // or POST replaced the object after the metadata snapshot, deletion
+        // fails the precondition instead of removing the new object.
+        let opts = SwiftObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(expected_etag.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        match store.delete_object(bucket, object_key, opts).await {
+            Ok(deleted_info) => {
+                let deleted_size = u64::try_from(deleted_info.get_actual_size().unwrap_or(deleted_info.size)).unwrap_or(0);
+                record_swift_bucket_object_delete_memory(bucket, deleted_size, !deleted_info.delete_marker).await;
+                Ok(true)
+            }
+            Err(err) => {
+                let message = err.to_string();
+                let normalized = message.to_ascii_lowercase();
+                if normalized.contains("precondition failed")
+                    || normalized.contains("not modified")
+                    || storage_error_is_not_found(&message)
+                {
+                    debug!(
+                        event = EVENT_SWIFT_EXPIRATION_DELETE_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                        result = "not_deleted",
+                        reason = "precondition_or_missing",
+                        bucket = %bucket,
+                        object_key = %object_key,
+                        expected_etag = %expected_etag,
+                        error = %message,
+                        "swift expiration delete skipped changed or missing object"
+                    );
+                    Ok(false)
+                } else {
+                    Err(storage_error("Object expiration deletion", message))
+                }
+            }
+        }
     }
 }
 
 fn swift_storage_location(account: &str, container: &str, object: &str) -> SwiftResult<(String, String)> {
-    let bucket = if let Some(bucket) = account.strip_prefix(BUCKET_SCOPED_ACCOUNT_PREFIX) {
-        if bucket.is_empty() {
-            return Err(SwiftError::Unauthorized("Invalid account format".to_string()));
-        }
-        bucket.to_string()
-    } else {
-        let project_id = account
-            .strip_prefix("AUTH_")
-            .ok_or_else(|| SwiftError::Unauthorized("Invalid account format".to_string()))?;
-        ContainerMapper::default().swift_to_s3_bucket(container, project_id)
-    };
+    let project_id = account
+        .strip_prefix("AUTH_")
+        .ok_or_else(|| SwiftError::Unauthorized("Invalid account format".to_string()))?;
     let object_key = ObjectKeyMapper::swift_to_s3_key(object)?;
+    let bucket = ContainerMapper::default().swift_to_s3_bucket(container, project_id);
     Ok((bucket, object_key))
 }
 
@@ -330,8 +533,8 @@ struct ExpirationEntry {
     /// Unix timestamp when object expires
     expires_at: u64,
 
-    /// Object path: "account/container/object"
-    path: String,
+    /// Canonical bucket + S3 object key identity
+    identity: ExpirationIdentity,
 }
 
 impl Ord for ExpirationEntry {
@@ -339,7 +542,8 @@ impl Ord for ExpirationEntry {
         // Min-heap: earliest expiration first
         self.expires_at
             .cmp(&other.expires_at)
-            .then_with(|| self.path.cmp(&other.path))
+            .then_with(|| self.identity.bucket.cmp(&other.identity.bucket))
+            .then_with(|| self.identity.object_key.cmp(&other.identity.object_key))
     }
 }
 
@@ -371,13 +575,19 @@ pub struct ExpirationMetrics {
     pub error_count: u64,
 }
 
+struct WorkerTask {
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
 /// Background worker for object expiration cleanup
 pub struct ExpirationWorker {
     config: ExpirationWorkerConfig,
     priority_queue: Arc<RwLock<BinaryHeap<Reverse<ExpirationEntry>>>>,
-    tracked: Arc<RwLock<HashMap<String, u64>>>,
+    tracked: Arc<RwLock<HashMap<ExpirationIdentity, u64>>>,
     metrics: Arc<RwLock<ExpirationMetrics>>,
-    running: Arc<RwLock<bool>>,
+    discovery_cursor: Arc<Mutex<DiscoveryCursor>>,
+    task: Mutex<Option<WorkerTask>>,
 }
 
 impl ExpirationWorker {
@@ -388,68 +598,63 @@ impl ExpirationWorker {
             priority_queue: Arc::new(RwLock::new(BinaryHeap::new())),
             tracked: Arc::new(RwLock::new(HashMap::new())),
             metrics: Arc::new(RwLock::new(ExpirationMetrics::default())),
-            running: Arc::new(RwLock::new(false)),
+            discovery_cursor: Arc::new(Mutex::new(DiscoveryCursor::default())),
+            task: Mutex::new(None),
         }
     }
 
     /// Start the background worker
     ///
-    /// This spawns a tokio task that runs the cleanup loop
+    /// This spawns a tokio task that runs the cleanup loop. A finished or
+    /// runtime-aborted task handle is replaced; a live loop is never duplicated.
     pub async fn start(&self) {
-        let mut running = self.running.write().await;
-        if *running {
-            warn!(
-                event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-                result = "already_running",
-                worker_id = self.config.worker_id,
-                max_workers = self.config.max_workers,
-                "swift expiration worker state changed"
-            );
-            return;
+        let mut task_slot = self.task.lock().await;
+        if let Some(existing) = task_slot.as_ref() {
+            if !existing.handle.is_finished() {
+                warn!(
+                    event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                    result = "already_running",
+                    worker_id = self.config.worker_id,
+                    max_workers = self.config.max_workers,
+                    "swift expiration worker state changed"
+                );
+                return;
+            }
+            // The previous runtime dropped the task or the loop exited. Clear
+            // the stale handle so a new runtime can start a fresh loop.
+            if let Some(stale) = task_slot.take() {
+                stale.cancel.cancel();
+                let _ = stale.handle.await;
+            }
         }
-        *running = true;
-        drop(running);
 
-        info!(
-            event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
-            component = LOG_COMPONENT_PROTOCOLS,
-            subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-            state = "started",
-            scan_interval_secs = self.config.scan_interval_secs,
-            worker_id = self.config.worker_id,
-            max_workers = self.config.max_workers,
-            "swift expiration worker state changed"
-        );
-
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
         let config = self.config.clone();
         let priority_queue = Arc::clone(&self.priority_queue);
         let tracked = Arc::clone(&self.tracked);
         let metrics = Arc::clone(&self.metrics);
-        let running = Arc::clone(&self.running);
+        let discovery_cursor = Arc::clone(&self.discovery_cursor);
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(config.scan_interval_secs));
 
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
 
-                // Check if still running
-                if !*running.read().await {
-                    info!(
-                        event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
-                        component = LOG_COMPONENT_PROTOCOLS,
-                        subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-                        state = "stopped",
-                        worker_id = config.worker_id,
-                        "swift expiration worker state changed"
-                    );
+                if task_cancel.is_cancelled() {
                     break;
                 }
 
-                // Run cleanup iteration
-                if let Err(e) = Self::cleanup_iteration(&config, &priority_queue, &tracked, &metrics).await {
+                if let Err(e) =
+                    Self::cleanup_iteration(&config, &priority_queue, &tracked, &metrics, &discovery_cursor, &task_cancel).await
+                {
                     error!(
                         event = EVENT_SWIFT_EXPIRATION_ITERATION_SUMMARY,
                         component = LOG_COMPONENT_PROTOCOLS,
@@ -462,21 +667,43 @@ impl ExpirationWorker {
                     metrics.write().await.error_count += 1;
                 }
             }
+
+            info!(
+                event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                state = "stopped",
+                worker_id = config.worker_id,
+                "swift expiration worker state changed"
+            );
         });
+
+        *task_slot = Some(WorkerTask { cancel, handle });
+        info!(
+            event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+            state = "started",
+            scan_interval_secs = self.config.scan_interval_secs,
+            worker_id = self.config.worker_id,
+            max_workers = self.config.max_workers,
+            "swift expiration worker state changed"
+        );
     }
 
     pub async fn ensure_started(&self) {
-        if *self.running.read().await {
-            return;
+        let running = self.task.lock().await.as_ref().is_some_and(|task| !task.handle.is_finished());
+        if !running {
+            self.start().await;
         }
-
-        self.start().await;
     }
 
-    /// Stop the background worker
+    /// Stop the background worker, cancelling and joining its task
     pub async fn stop(&self) {
-        let mut running = self.running.write().await;
-        *running = false;
+        let mut task_slot = self.task.lock().await;
+        let Some(task) = task_slot.take() else {
+            return;
+        };
         info!(
             event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
             component = LOG_COMPONENT_PROTOCOLS,
@@ -485,6 +712,25 @@ impl ExpirationWorker {
             worker_id = self.config.worker_id,
             "swift expiration worker state changed"
         );
+        task.cancel.cancel();
+        if let Err(err) = task.handle.await
+            && !err.is_cancelled()
+        {
+            warn!(
+                event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                result = "join_failed",
+                worker_id = self.config.worker_id,
+                error = %err,
+                "swift expiration worker state changed"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    async fn is_running(&self) -> bool {
+        self.task.lock().await.as_ref().is_some_and(|task| !task.handle.is_finished())
     }
 
     /// Get current metrics
@@ -496,19 +742,39 @@ impl ExpirationWorker {
     ///
     /// Called when an object with X-Delete-At is created or updated
     pub async fn track_object(&self, account: &str, container: &str, object: &str, expires_at: u64) {
-        Self::enqueue_object(&self.config, &self.priority_queue, &self.tracked, account, container, object, expires_at).await;
+        let (bucket, object_key) = match swift_storage_location(account, container, object) {
+            Ok(location) => location,
+            Err(err) => {
+                warn!(
+                    event = EVENT_SWIFT_EXPIRATION_OBJECT_TRACKING,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                    result = "invalid_location",
+                    account = %account,
+                    container = %container,
+                    object = %object,
+                    error = %err,
+                    "swift expiration object tracking skipped invalid location"
+                );
+                return;
+            }
+        };
+        let identity = ExpirationIdentity::new(bucket, object_key);
+        self.enqueue_identity(&identity, expires_at).await;
+    }
+
+    async fn enqueue_identity(&self, identity: &ExpirationIdentity, expires_at: u64) -> bool {
+        Self::enqueue_object(&self.config, &self.priority_queue, &self.tracked, identity, expires_at).await
     }
 
     async fn enqueue_object(
         config: &ExpirationWorkerConfig,
         priority_queue: &Arc<RwLock<BinaryHeap<Reverse<ExpirationEntry>>>>,
-        tracked: &Arc<RwLock<HashMap<String, u64>>>,
-        account: &str,
-        container: &str,
-        object: &str,
+        tracked: &Arc<RwLock<HashMap<ExpirationIdentity, u64>>>,
+        identity: &ExpirationIdentity,
         expires_at: u64,
     ) -> bool {
-        let path = format!("{}/{}/{}", account, container, object);
+        let path = identity.canonical_path();
 
         // Check if this worker should handle this object (distributed hashing)
         if !Self::should_handle_object_for(config, &path) {
@@ -527,7 +793,7 @@ impl ExpirationWorker {
         }
 
         let mut tracked_guard = tracked.write().await;
-        if tracked_guard.get(&path) == Some(&expires_at) {
+        if tracked_guard.get(identity) == Some(&expires_at) {
             debug!(
                 event = EVENT_SWIFT_EXPIRATION_OBJECT_TRACKING,
                 component = LOG_COMPONENT_PROTOCOLS,
@@ -541,12 +807,12 @@ impl ExpirationWorker {
             );
             return false;
         }
-        tracked_guard.insert(path.clone(), expires_at);
+        tracked_guard.insert(identity.clone(), expires_at);
         drop(tracked_guard);
 
         let entry = ExpirationEntry {
             expires_at,
-            path: path.clone(),
+            identity: identity.clone(),
         };
 
         let mut queue = priority_queue.write().await;
@@ -570,13 +836,29 @@ impl ExpirationWorker {
     ///
     /// Called when an object is deleted or expiration is removed
     pub async fn untrack_object(&self, account: &str, container: &str, object: &str) {
-        let path = format!("{}/{}/{}", account, container, object);
-        self.tracked.write().await.remove(&path);
+        let (bucket, object_key) = match swift_storage_location(account, container, object) {
+            Ok(location) => location,
+            Err(err) => {
+                warn!(
+                    event = EVENT_SWIFT_EXPIRATION_OBJECT_TRACKING,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                    state = "untrack_skipped",
+                    account = %account,
+                    container = %container,
+                    object = %object,
+                    error = %err,
+                    "swift expiration object untracking skipped invalid location"
+                );
+                return;
+            }
+        };
+        let identity = ExpirationIdentity::new(bucket, object_key);
+        self.tracked.write().await.remove(&identity);
+        let path = identity.canonical_path();
 
         // Note: We can't efficiently remove from BinaryHeap, so we rely on
-        // the cleanup iteration to skip objects that no longer exist.
-        // This is acceptable because the queue size is bounded and cleanup is periodic.
-
+        // the cleanup iteration to skip objects whose tracked state changed.
         debug!(
             event = EVENT_SWIFT_EXPIRATION_OBJECT_TRACKING,
             component = LOG_COMPONENT_PROTOCOLS,
@@ -620,8 +902,10 @@ impl ExpirationWorker {
     async fn cleanup_iteration(
         config: &ExpirationWorkerConfig,
         priority_queue: &Arc<RwLock<BinaryHeap<Reverse<ExpirationEntry>>>>,
-        tracked: &Arc<RwLock<HashMap<String, u64>>>,
+        tracked: &Arc<RwLock<HashMap<ExpirationIdentity, u64>>>,
         metrics: &Arc<RwLock<ExpirationMetrics>>,
+        discovery_cursor: &Arc<Mutex<DiscoveryCursor>>,
+        cancel: &CancellationToken,
     ) -> SwiftResult<()> {
         let start_time = SystemTime::now();
         let now = start_time
@@ -639,38 +923,44 @@ impl ExpirationWorker {
             "swift expiration iteration summary"
         );
 
-        // Discover persisted expirations that were set before a restart, by
-        // another node, or outside this process's write path. Discovery is
-        // bounded per scan and deduplicated against the tracked map.
-        match Self::discover_from_backend(config, priority_queue, tracked, &SwiftStorageExpirationBackend).await {
-            Ok(discovered) if discovered > 0 => {
-                debug!(
-                    event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
-                    component = LOG_COMPONENT_PROTOCOLS,
-                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-                    state = "discovered",
-                    worker_id = config.worker_id,
-                    discovered,
-                    "swift expiration scan state changed"
-                );
-            }
-            Ok(_) => {}
-            Err(e) => {
-                error!(
-                    event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
-                    component = LOG_COMPONENT_PROTOCOLS,
-                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-                    result = "error",
-                    worker_id = config.worker_id,
-                    error = %e,
-                    "swift expiration scan state changed"
-                );
-                metrics.write().await.error_count += 1;
+        let mut deleted_count = 0;
+        let mut scanned_count = 0;
+
+        if !cancel.is_cancelled() {
+            // Discover persisted expirations that were set before a restart, by
+            // another node, or outside this process's write path. Discovery is
+            // bounded and resumable per scan and deduplicated against the
+            // canonical tracked map.
+            match Self::discover_from_backend(config, priority_queue, tracked, discovery_cursor, &SwiftStorageExpirationBackend)
+                .await
+            {
+                Ok(discovered) if discovered > 0 => {
+                    debug!(
+                        event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                        state = "discovered",
+                        worker_id = config.worker_id,
+                        discovered,
+                        "swift expiration scan state changed"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    error!(
+                        event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                        result = "error",
+                        worker_id = config.worker_id,
+                        error = %e,
+                        "swift expiration scan state changed"
+                    );
+                    metrics.write().await.error_count += 1;
+                }
             }
         }
 
-        let mut deleted_count = 0;
-        let mut scanned_count = 0;
         let mut batch = Vec::new();
 
         // Process expired objects from priority queue
@@ -693,13 +983,11 @@ impl ExpirationWorker {
                 let entry = queue.pop().expect("operation should succeed").0;
                 drop(queue); // Release lock
 
-                // Allow a later discovery scan to re-queue this path if the
-                // deletion fails or its expiration metadata changes.
-                let mut tracked_guard = tracked.write().await;
-                if tracked_guard.get(&entry.path) == Some(&entry.expires_at) {
-                    tracked_guard.remove(&entry.path);
+                // Skip stale heap entries whose tracked state was replaced or
+                // explicitly untracked.
+                if tracked.read().await.get(&entry.identity) != Some(&entry.expires_at) {
+                    continue;
                 }
-                drop(tracked_guard);
 
                 batch.push(entry);
             } else {
@@ -708,29 +996,22 @@ impl ExpirationWorker {
             }
         }
 
-        // Process batch
-        for entry in batch {
-            scanned_count += 1;
-
-            // Parse path: "account/container/object"
-            let parts: Vec<&str> = entry.path.splitn(3, '/').collect();
-            if parts.len() != 3 {
-                warn!(
-                    event = EVENT_SWIFT_EXPIRATION_DELETE_STATE,
-                    component = LOG_COMPONENT_PROTOCOLS,
-                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-                    result = "invalid_path",
-                    path = %entry.path,
-                    worker_id = config.worker_id,
-                    "swift expiration delete state changed"
-                );
-                continue;
+        // Process batch; cancellation requeues the remaining entries while
+        // their tracked state stays intact so a restarted loop picks them up.
+        while let Some(entry) = batch.pop() {
+            if cancel.is_cancelled() {
+                let mut queue = priority_queue.write().await;
+                queue.push(Reverse(entry));
+                for remaining in batch.drain(..) {
+                    queue.push(Reverse(remaining));
+                }
+                break;
             }
 
-            let (account, container, object) = (parts[0], parts[1], parts[2]);
+            scanned_count += 1;
+            let path = entry.identity.canonical_path();
 
-            // Attempt to delete object
-            match Self::delete_expired_object(account, container, object, entry.expires_at).await {
+            match Self::delete_expired_object(&entry.identity.bucket, &entry.identity.object_key, entry.expires_at).await {
                 Ok(true) => {
                     deleted_count += 1;
                     debug!(
@@ -738,7 +1019,7 @@ impl ExpirationWorker {
                         component = LOG_COMPONENT_PROTOCOLS,
                         subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
                         result = "deleted",
-                        path = %entry.path,
+                        path = %path,
                         expires_at = entry.expires_at,
                         worker_id = config.worker_id,
                         "swift expiration delete state changed"
@@ -750,8 +1031,8 @@ impl ExpirationWorker {
                         component = LOG_COMPONENT_PROTOCOLS,
                         subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
                         result = "not_deleted",
-                        reason = "missing_or_expiration_removed",
-                        path = %entry.path,
+                        reason = "missing_expiration_changed_or_precondition_failed",
+                        path = %path,
                         expires_at = entry.expires_at,
                         worker_id = config.worker_id,
                         "swift expiration delete state changed"
@@ -763,7 +1044,7 @@ impl ExpirationWorker {
                         component = LOG_COMPONENT_PROTOCOLS,
                         subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
                         result = "delete_failed",
-                        path = %entry.path,
+                        path = %path,
                         expires_at = entry.expires_at,
                         worker_id = config.worker_id,
                         error = %e,
@@ -771,6 +1052,14 @@ impl ExpirationWorker {
                     );
                     metrics.write().await.error_count += 1;
                 }
+            }
+
+            // Untrack after the attempt: a failed or precondition-skipped
+            // deletion can be rediscovered on a later pass, while a successful
+            // deletion is removed from live tracking too.
+            let mut tracked_guard = tracked.write().await;
+            if tracked_guard.get(&entry.identity) == Some(&entry.expires_at) {
+                tracked_guard.remove(&entry.identity);
             }
         }
 
@@ -806,18 +1095,17 @@ impl ExpirationWorker {
     ///
     /// Returns:
     /// - Ok(true) if object was deleted
-    /// - Ok(false) if object doesn't exist or expiration was removed
+    /// - Ok(false) if object doesn't exist, expiration was removed, or the
+    ///   conditional delete lost a race with a concurrent update
     /// - Err if deletion failed
-    async fn delete_expired_object(account: &str, container: &str, object: &str, expected_expires_at: u64) -> SwiftResult<bool> {
-        Self::delete_expired_object_with_backend(&SwiftStorageExpirationBackend, account, container, object, expected_expires_at)
-            .await
+    async fn delete_expired_object(bucket: &str, object_key: &str, expected_expires_at: u64) -> SwiftResult<bool> {
+        Self::delete_expired_object_with_backend(&SwiftStorageExpirationBackend, bucket, object_key, expected_expires_at).await
     }
 
     async fn delete_expired_object_with_backend<B>(
         backend: &B,
-        account: &str,
-        container: &str,
-        object: &str,
+        bucket: &str,
+        object_key: &str,
         expected_expires_at: u64,
     ) -> SwiftResult<bool>
     where
@@ -828,18 +1116,18 @@ impl ExpirationWorker {
             component = LOG_COMPONENT_PROTOCOLS,
             subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
             state = "delete_candidate",
-            account = %account,
-            container = %container,
-            object = %object,
+            bucket = %bucket,
+            object_key = %object_key,
             expires_at = expected_expires_at,
             "swift expiration delete state changed"
         );
 
-        let Some(metadata) = backend.object_metadata(account, container, object).await? else {
+        let Some(snapshot) = backend.object_metadata(bucket, object_key).await? else {
             return Ok(false);
         };
 
-        let Some(delete_at) = metadata
+        let Some(delete_at) = snapshot
+            .metadata
             .get(SWIFT_DELETE_AT_METADATA)
             .and_then(|value| value.parse::<u64>().ok())
         else {
@@ -850,32 +1138,41 @@ impl ExpirationWorker {
             return Ok(false);
         }
 
-        backend.delete_object(account, container, object).await?;
-        Ok(true)
+        // Conditional deletion requires an ETag identity. Without one, fail
+        // closed rather than deleting an object that may have been replaced.
+        if snapshot.etag.trim_matches('"').is_empty() {
+            debug!(
+                event = EVENT_SWIFT_EXPIRATION_DELETE_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                result = "skipped",
+                reason = "missing_etag_precondition",
+                bucket = %bucket,
+                object_key = %object_key,
+                expires_at = expected_expires_at,
+                "swift expiration delete state changed"
+            );
+            return Ok(false);
+        }
+
+        backend.delete_object(bucket, object_key, &snapshot.etag).await
     }
 
     async fn discover_from_backend<B>(
         config: &ExpirationWorkerConfig,
         priority_queue: &Arc<RwLock<BinaryHeap<Reverse<ExpirationEntry>>>>,
-        tracked: &Arc<RwLock<HashMap<String, u64>>>,
+        tracked: &Arc<RwLock<HashMap<ExpirationIdentity, u64>>>,
+        discovery_cursor: &Arc<Mutex<DiscoveryCursor>>,
         backend: &B,
     ) -> SwiftResult<usize>
     where
         B: ExpirationObjectBackend + ?Sized,
     {
+        let mut cursor = discovery_cursor.lock().await;
         let mut tracked_count = 0;
-        for candidate in backend.expiring_objects().await? {
-            if Self::enqueue_object(
-                config,
-                priority_queue,
-                tracked,
-                &candidate.account,
-                &candidate.container,
-                &candidate.object,
-                candidate.expires_at,
-            )
-            .await
-            {
+        for candidate in backend.expiring_objects(&mut cursor).await? {
+            let identity = ExpirationIdentity::new(candidate.bucket, candidate.object_key);
+            if Self::enqueue_object(config, priority_queue, tracked, &identity, candidate.expires_at).await {
                 tracked_count += 1;
             }
         }
@@ -905,7 +1202,9 @@ impl ExpirationWorker {
             "swift expiration scan state changed"
         );
 
-        let tracked_count = Self::discover_from_backend(&self.config, &self.priority_queue, &self.tracked, backend).await?;
+        let tracked_count =
+            Self::discover_from_backend(&self.config, &self.priority_queue, &self.tracked, &self.discovery_cursor, backend)
+                .await?;
 
         let queue_size = self.priority_queue.read().await.len();
         self.metrics.write().await.queue_size = queue_size;
@@ -931,14 +1230,14 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    type MetadataResult = SwiftResult<Option<HashMap<String, String>>>;
+    type MetadataResult = SwiftResult<Option<ExpiringObjectSnapshot>>;
     type ResultQueue<T> = Mutex<VecDeque<T>>;
 
     #[derive(Default)]
     struct MockExpirationObjectBackend {
         expiring_objects: Mutex<Vec<ExpirationCandidate>>,
         metadata_results: ResultQueue<MetadataResult>,
-        delete_results: ResultQueue<SwiftResult<()>>,
+        delete_results: ResultQueue<SwiftResult<bool>>,
         deleted_objects: Mutex<Vec<(String, String, String)>>,
     }
 
@@ -957,7 +1256,7 @@ mod tests {
             }
         }
 
-        fn with_delete_result(self, result: SwiftResult<()>) -> Self {
+        fn with_delete_result(self, result: SwiftResult<bool>) -> Self {
             self.delete_results
                 .lock()
                 .expect("delete results mutex should not be poisoned")
@@ -975,7 +1274,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ExpirationObjectBackend for MockExpirationObjectBackend {
-        async fn expiring_objects(&self) -> SwiftResult<Vec<ExpirationCandidate>> {
+        async fn expiring_objects(&self, _cursor: &mut DiscoveryCursor) -> SwiftResult<Vec<ExpirationCandidate>> {
             let objects = match self.expiring_objects.lock() {
                 Ok(objects) => objects,
                 Err(err) => err.into_inner(),
@@ -983,12 +1282,7 @@ mod tests {
             Ok(objects.clone())
         }
 
-        async fn object_metadata(
-            &self,
-            _account: &str,
-            _container: &str,
-            _object: &str,
-        ) -> SwiftResult<Option<HashMap<String, String>>> {
+        async fn object_metadata(&self, _bucket: &str, _object_key: &str) -> SwiftResult<Option<ExpiringObjectSnapshot>> {
             self.metadata_results
                 .lock()
                 .expect("metadata results mutex should not be poisoned")
@@ -996,17 +1290,17 @@ mod tests {
                 .expect("metadata result should be queued")
         }
 
-        async fn delete_object(&self, account: &str, container: &str, object: &str) -> SwiftResult<()> {
+        async fn delete_object(&self, bucket: &str, object_key: &str, expected_etag: &str) -> SwiftResult<bool> {
             self.deleted_objects
                 .lock()
                 .expect("deleted objects mutex should not be poisoned")
-                .push((account.to_string(), container.to_string(), object.to_string()));
+                .push((bucket.to_string(), object_key.to_string(), expected_etag.to_string()));
 
             self.delete_results
                 .lock()
                 .expect("delete results mutex should not be poisoned")
                 .pop_front()
-                .unwrap_or(Ok(()))
+                .unwrap_or(Ok(true))
         }
     }
 
@@ -1017,8 +1311,11 @@ mod tests {
             .as_secs()
     }
 
-    fn metadata_with_delete_at(delete_at: u64) -> HashMap<String, String> {
-        HashMap::from([(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string())])
+    fn metadata_with_delete_at(delete_at: u64) -> ExpiringObjectSnapshot {
+        ExpiringObjectSnapshot {
+            metadata: HashMap::from([(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string())]),
+            etag: "\"etag\"".to_string(),
+        }
     }
 
     #[test]
@@ -1031,11 +1328,11 @@ mod tests {
     }
 
     #[test]
-    fn test_bucket_scoped_storage_location() {
+    fn test_canonical_storage_location() {
+        let expected_bucket = ContainerMapper::default().swift_to_s3_bucket("photos", "project");
         assert_eq!(
-            swift_storage_location("bucket:0123456789abcdef-photos", "photos", "dir/file.txt")
-                .expect("bucket-scoped location should resolve"),
-            ("0123456789abcdef-photos".to_string(), "dir/file.txt".to_string())
+            swift_storage_location("AUTH_project", "photos", "dir/file.txt").expect("live location should resolve"),
+            (expected_bucket, "dir/file.txt".to_string())
         );
         assert!(swift_storage_location("invalid", "photos", "file.txt").is_err());
     }
@@ -1044,9 +1341,8 @@ mod tests {
     async fn test_scan_all_objects_deduplicates_repeated_scans() {
         let worker = ExpirationWorker::new(ExpirationWorkerConfig::default());
         let backend = MockExpirationObjectBackend::with_expiring_objects(vec![ExpirationCandidate {
-            account: "bucket:0123456789abcdef-container".to_string(),
-            container: "container".to_string(),
-            object: "object".to_string(),
+            bucket: "0123456789abcdef-container".to_string(),
+            object_key: "object".to_string(),
             expires_at: 1000,
         }]);
 
@@ -1059,12 +1355,12 @@ mod tests {
     fn test_expiration_entry_ordering() {
         let entry1 = ExpirationEntry {
             expires_at: 1000,
-            path: "account/container/obj1".to_string(),
+            identity: ExpirationIdentity::new("bucket", "obj1"),
         };
 
         let entry2 = ExpirationEntry {
             expires_at: 2000,
-            path: "account/container/obj2".to_string(),
+            identity: ExpirationIdentity::new("bucket", "obj2"),
         };
 
         // Earlier expiration should be "less than" for min-heap
@@ -1077,17 +1373,17 @@ mod tests {
 
         heap.push(Reverse(ExpirationEntry {
             expires_at: 2000,
-            path: "obj2".to_string(),
+            identity: ExpirationIdentity::new("bucket", "obj2"),
         }));
 
         heap.push(Reverse(ExpirationEntry {
             expires_at: 1000,
-            path: "obj1".to_string(),
+            identity: ExpirationIdentity::new("bucket", "obj1"),
         }));
 
         heap.push(Reverse(ExpirationEntry {
             expires_at: 3000,
-            path: "obj3".to_string(),
+            identity: ExpirationIdentity::new("bucket", "obj3"),
         }));
 
         // Should pop in order: 1000, 2000, 3000
@@ -1181,13 +1477,13 @@ mod tests {
         worker.start().await;
 
         // Should be running
-        assert!(*worker.running.read().await);
+        assert!(worker.is_running().await);
 
         // Stop worker
         worker.stop().await;
 
         // Should be stopped
-        assert!(!*worker.running.read().await);
+        assert!(!worker.is_running().await);
     }
 
     #[tokio::test]
@@ -1195,8 +1491,8 @@ mod tests {
         let worker = ExpirationWorker::new(ExpirationWorkerConfig::default());
 
         // Track some objects
-        worker.track_object("account1", "container1", "obj1", 2000).await;
-        worker.track_object("account1", "container1", "obj2", 3000).await;
+        worker.track_object("AUTH_test", "container1", "obj1", 2000).await;
+        worker.track_object("AUTH_test", "container1", "obj2", 3000).await;
 
         // Check queue size directly
         assert_eq!(worker.priority_queue.read().await.len(), 2);
@@ -1217,15 +1513,13 @@ mod tests {
         let worker = ExpirationWorker::new(ExpirationWorkerConfig::default());
         let backend = MockExpirationObjectBackend::with_expiring_objects(vec![
             ExpirationCandidate {
-                account: "AUTH_test".to_string(),
-                container: "container".to_string(),
-                object: "object-a".to_string(),
+                bucket: "0123456789abcdef-container".to_string(),
+                object_key: "object-a".to_string(),
                 expires_at: 1000,
             },
             ExpirationCandidate {
-                account: "AUTH_test".to_string(),
-                container: "container".to_string(),
-                object: "object-b".to_string(),
+                bucket: "0123456789abcdef-container".to_string(),
+                object_key: "object-b".to_string(),
                 expires_at: 2000,
             },
         ]);
@@ -1245,15 +1539,14 @@ mod tests {
         let expires_at = now_secs().saturating_sub(1);
         let backend = MockExpirationObjectBackend::with_metadata_result(Ok(Some(metadata_with_delete_at(expires_at))));
 
-        let deleted =
-            ExpirationWorker::delete_expired_object_with_backend(&backend, "AUTH_test", "container", "object", expires_at)
-                .await
-                .expect("matching expired object should delete successfully");
+        let deleted = ExpirationWorker::delete_expired_object_with_backend(&backend, "bucket", "object", expires_at)
+            .await
+            .expect("matching expired object should delete successfully");
 
         assert!(deleted);
         assert_eq!(
             backend.deleted_objects(),
-            vec![("AUTH_test".to_string(), "container".to_string(), "object".to_string())]
+            vec![("bucket".to_string(), "object".to_string(), "\"etag\"".to_string())]
         );
     }
 
@@ -1263,10 +1556,9 @@ mod tests {
         let backend =
             MockExpirationObjectBackend::with_metadata_result(Ok(Some(metadata_with_delete_at(expires_at.saturating_sub(1)))));
 
-        let deleted =
-            ExpirationWorker::delete_expired_object_with_backend(&backend, "AUTH_test", "container", "object", expires_at)
-                .await
-                .expect("changed expiration metadata should skip deletion");
+        let deleted = ExpirationWorker::delete_expired_object_with_backend(&backend, "bucket", "object", expires_at)
+            .await
+            .expect("changed expiration metadata should skip deletion");
 
         assert!(!deleted);
         assert!(backend.deleted_objects().is_empty());
@@ -1277,10 +1569,9 @@ mod tests {
         let expires_at = now_secs() + 3600;
         let backend = MockExpirationObjectBackend::with_metadata_result(Ok(Some(metadata_with_delete_at(expires_at))));
 
-        let deleted =
-            ExpirationWorker::delete_expired_object_with_backend(&backend, "AUTH_test", "container", "object", expires_at)
-                .await
-                .expect("future expiration should skip deletion");
+        let deleted = ExpirationWorker::delete_expired_object_with_backend(&backend, "bucket", "object", expires_at)
+            .await
+            .expect("future expiration should skip deletion");
 
         assert!(!deleted);
         assert!(backend.deleted_objects().is_empty());
@@ -1291,10 +1582,9 @@ mod tests {
         let expires_at = now_secs().saturating_sub(1);
         let backend = MockExpirationObjectBackend::with_metadata_result(Ok(None));
 
-        let deleted =
-            ExpirationWorker::delete_expired_object_with_backend(&backend, "AUTH_test", "container", "object", expires_at)
-                .await
-                .expect("missing object should skip deletion");
+        let deleted = ExpirationWorker::delete_expired_object_with_backend(&backend, "bucket", "object", expires_at)
+            .await
+            .expect("missing object should skip deletion");
 
         assert!(!deleted);
         assert!(backend.deleted_objects().is_empty());
@@ -1306,13 +1596,173 @@ mod tests {
         let backend = MockExpirationObjectBackend::with_metadata_result(Ok(Some(metadata_with_delete_at(expires_at))))
             .with_delete_result(Err(SwiftError::InternalServerError("delete failed".to_string())));
 
-        let result =
-            ExpirationWorker::delete_expired_object_with_backend(&backend, "AUTH_test", "container", "object", expires_at).await;
+        let result = ExpirationWorker::delete_expired_object_with_backend(&backend, "bucket", "object", expires_at).await;
 
         assert!(matches!(result, Err(SwiftError::InternalServerError(_))));
         assert_eq!(
             backend.deleted_objects(),
-            vec![("AUTH_test".to_string(), "container".to_string(), "object".to_string())]
+            vec![("bucket".to_string(), "object".to_string(), "\"etag\"".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn test_worker_restart_joins_previous_loop() {
+        let worker = ExpirationWorker::new(ExpirationWorkerConfig {
+            scan_interval_secs: 3600,
+            ..Default::default()
+        });
+
+        worker.start().await;
+        assert!(worker.is_running().await);
+        worker.start().await;
+        assert!(worker.is_running().await, "duplicate start must keep the single live loop");
+
+        worker.stop().await;
+        assert!(!worker.is_running().await, "stop joins the running loop");
+
+        worker.start().await;
+        assert!(worker.is_running().await, "worker can restart after stop");
+        worker.stop().await;
+        assert!(!worker.is_running().await);
+    }
+
+    struct PagedExpirationBackend;
+
+    #[async_trait::async_trait]
+    impl ExpirationObjectBackend for PagedExpirationBackend {
+        async fn expiring_objects(&self, cursor: &mut DiscoveryCursor) -> SwiftResult<Vec<ExpirationCandidate>> {
+            match cursor.next_bucket.as_deref() {
+                None => {
+                    cursor.next_bucket = Some("0123456789abcdef-second".to_string());
+                    cursor.continuation_token = Some("page-2".to_string());
+                    Ok(vec![ExpirationCandidate {
+                        bucket: "0123456789abcdef-first".to_string(),
+                        object_key: "a".to_string(),
+                        expires_at: 1000,
+                    }])
+                }
+                Some("0123456789abcdef-second") => {
+                    assert_eq!(cursor.continuation_token.as_deref(), Some("page-2"));
+                    *cursor = DiscoveryCursor::default();
+                    Ok(vec![ExpirationCandidate {
+                        bucket: "0123456789abcdef-second".to_string(),
+                        object_key: "b".to_string(),
+                        expires_at: 2000,
+                    }])
+                }
+                other => panic!("unexpected discovery cursor bucket {other:?}"),
+            }
+        }
+
+        async fn object_metadata(&self, _bucket: &str, _object_key: &str) -> SwiftResult<Option<ExpiringObjectSnapshot>> {
+            Ok(None)
+        }
+
+        async fn delete_object(&self, _bucket: &str, _object_key: &str, _expected_etag: &str) -> SwiftResult<bool> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_discovery_cursor_persists_between_scans() {
+        let worker = ExpirationWorker::new(ExpirationWorkerConfig::default());
+
+        assert_eq!(
+            worker
+                .scan_all_objects_with_backend(&PagedExpirationBackend)
+                .await
+                .expect("first discovery page"),
+            1
+        );
+        assert_eq!(
+            worker
+                .scan_all_objects_with_backend(&PagedExpirationBackend)
+                .await
+                .expect("resumed discovery page"),
+            1
+        );
+        assert_eq!(worker.priority_queue.read().await.len(), 2);
+        assert_eq!(*worker.discovery_cursor.lock().await, DiscoveryCursor::default());
+    }
+
+    #[tokio::test]
+    async fn test_live_tracking_uses_canonical_bucket_key_identity() {
+        let worker = ExpirationWorker::new(ExpirationWorkerConfig::default());
+        worker.track_object("AUTH_test", "container", "dir/obj", 2000).await;
+
+        let (bucket, object_key) = swift_storage_location("AUTH_test", "container", "dir/obj").expect("canonical location");
+        let identity = ExpirationIdentity::new(bucket, object_key);
+        assert_eq!(worker.tracked.read().await.get(&identity), Some(&2000));
+
+        worker.untrack_object("AUTH_test", "container", "dir/obj").await;
+        assert!(worker.tracked.read().await.get(&identity).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_delete_expired_object_skips_missing_etag_precondition() {
+        let expires_at = now_secs().saturating_sub(1);
+        let snapshot = ExpiringObjectSnapshot {
+            metadata: HashMap::from([(SWIFT_DELETE_AT_METADATA.to_string(), expires_at.to_string())]),
+            etag: String::new(),
+        };
+        let backend = MockExpirationObjectBackend::with_metadata_result(Ok(Some(snapshot)));
+
+        let deleted = ExpirationWorker::delete_expired_object_with_backend(&backend, "bucket", "object", expires_at)
+            .await
+            .expect("missing ETag must skip deletion without error");
+
+        assert!(!deleted);
+        assert!(backend.deleted_objects().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_delete_expired_object_reports_precondition_failure_as_not_deleted() {
+        let expires_at = now_secs().saturating_sub(1);
+        let backend = MockExpirationObjectBackend::with_metadata_result(Ok(Some(metadata_with_delete_at(expires_at))))
+            .with_delete_result(Ok(false));
+
+        let deleted = ExpirationWorker::delete_expired_object_with_backend(&backend, "bucket", "object", expires_at)
+            .await
+            .expect("precondition failure is not an error");
+
+        assert!(!deleted);
+        assert_eq!(
+            backend.deleted_objects(),
+            vec![("bucket".to_string(), "object".to_string(), "\"etag\"".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_global_worker_restarts_after_runtime_drop() {
+        let runtime1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build first runtime");
+        runtime1.block_on(async {
+            start_global_expiration_worker().await;
+        });
+        drop(runtime1);
+
+        let runtime2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build second runtime");
+        runtime2.block_on(async {
+            start_global_expiration_worker().await;
+            assert!(
+                global_expiration_worker().is_running().await,
+                "a new runtime replaces a task aborted by runtime drop"
+            );
+            stop_global_expiration_worker().await;
+            assert!(
+                global_expiration_worker().is_running().await,
+                "another owner keeps the shared worker running"
+            );
+            stop_global_expiration_worker().await;
+            assert!(
+                !global_expiration_worker().is_running().await,
+                "the last owner stops and joins the worker"
+            );
+        });
     }
 }

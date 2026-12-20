@@ -48,9 +48,11 @@ by itself mean the feature is reachable over HTTP.
 
 - ⏳ Account `HEAD` returns `501 Not Implemented`; no account-level usage
   statistics are exposed
-- ✅ Automatic deletion of expired objects: the HTTP server starts
-  `expiration_worker.rs`, which performs bounded periodic discovery of objects
-  carrying persisted `X-Delete-At` metadata and deletes them after expiry
+- ✅ Automatic deletion of expired objects: server startup services start
+  `expiration_worker.rs` after storage initialization and shutdown stops/joins
+  it; the worker performs bounded, cursor-resumable periodic discovery of
+  objects carrying persisted `X-Delete-At` metadata and deletes them after
+  expiry with an ETag precondition and usage-overlay update
 - ⏳ Container sync (`sync.rs`): no `X-Container-Sync-*` header handling and no
   background worker; the module is unit-tested only
 - ⏳ `X-Copy-From` on object PUT (only the `COPY` method is supported)
@@ -176,8 +178,9 @@ Handler   (fallback)
 - **tempurl.rs**, **formpost.rs** - Signed URL and form upload validation
 - **bulk.rs** - Bulk delete and archive extraction
 - **versioning.rs**, **symlink.rs**, **quota.rs**, **staticweb.rs**, **expiration.rs** - Per-feature helpers called from the handler
-- **expiration_worker.rs** - Background expiration worker started by the HTTP
-  server; **sync.rs** - Container sync worker not started by the server (see above)
+- **expiration_worker.rs** - Background expiration worker started by startup
+  services and stopped during shutdown; **sync.rs** - Container sync worker not
+  started by the server (see above)
 - **metadata_update.rs** - Additive account/container metadata merge
 - **errors.rs** - Swift-specific error types
 - **types.rs** - Data structures for Swift API responses

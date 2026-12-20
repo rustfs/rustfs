@@ -939,6 +939,10 @@ pub(crate) async fn run_startup_shutdown_sequence(
             &mut front_failures,
         )
         .await;
+        // HTTP listeners have drained, so no further Swift writes can start or
+        // re-track the worker; join it before storage and background teardown.
+        #[cfg(feature = "swift")]
+        rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker().await;
         let front_result = front_failures;
         let (maintenance_result, recovery_result, vector_result) = tokio::join!(
             stop_catalog_background_task(table_maintenance),
@@ -1076,6 +1080,8 @@ async fn release_embedded_runtime_after_drain(
     table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
     vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
 ) {
+    #[cfg(feature = "swift")]
+    rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker().await;
     let (rename_result, vector_result) = tokio::join!(
         stop_catalog_background_task(table_rename_recovery),
         stop_catalog_background_task(vector_maintenance),
