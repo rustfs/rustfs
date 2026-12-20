@@ -5728,9 +5728,21 @@ impl ECStore {
 
         let object = encode_dir_object(object);
         let mut opts = opts.clone();
-        let _object_lock_guard = self
+        let started = tracing::enabled!(target: "rustfs_diag_object_metadata", tracing::Level::DEBUG).then(Instant::now);
+        debug!(target: "rustfs_diag_object_metadata", skip_lock = opts.no_lock, "Object read lock started");
+        let lock = self
             .acquire_object_read_lock_if_needed("get_object_info", bucket, &object, &mut opts)
-            .await?;
+            .await;
+        if let Some(started) = started {
+            let outcome = match &lock {
+                Ok(Some(_)) => "acquired",
+                Ok(None) => "skipped",
+                Err(_) => "error",
+            };
+            debug!(target: "rustfs_diag_object_metadata", elapsed_ms = started.elapsed().as_millis() as u64,
+                outcome, "Object read lock finished");
+        }
+        let _object_lock_guard = lock?;
 
         let info = if self.single_pool() {
             self.pools[0].get_object_info(bucket, object.as_str(), &opts).await?
