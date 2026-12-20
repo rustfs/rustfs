@@ -688,6 +688,19 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         "<Expiration><Days>30</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>",
         "</Expiration></Rule></LifecycleConfiguration>"
     );
+    const FRACTIONAL_DAYS: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>30.5</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const SPLIT_DAYS: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>30<![CDATA[.5]]></Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const SIZE_WITH_UNIT: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status>",
+        "<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
     const EXPLICIT_ALL: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>current</ID><Status>Enabled</Status><Filter/>",
         "<Expiration><Days>7</Days></Expiration></Rule><Rule><ID>legacy</ID><Status>Disabled</Status><Prefix/>",
@@ -709,6 +722,11 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         ] {
             let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
             assert_eq!(answer(result), refused("MalformedXML", 400));
+            assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
+        }
+        for document in [FRACTIONAL_DAYS, SIZE_WITH_UNIT, SPLIT_DAYS] {
+            let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
+            assert_eq!(answer(result), refused("InvalidArgument", 400));
             assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
         }
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, EXPLICIT_ALL).await, Ok(()));
