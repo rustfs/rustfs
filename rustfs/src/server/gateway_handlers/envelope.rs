@@ -41,6 +41,16 @@ use rustfs_trusted_proxies::ClientInfo;
 use std::sync::Arc;
 
 impl RequestEnvelope {
+    pub(in crate::server) fn copy_gateway_headers(view: rustfs_gateway_http::HeaderView<'_>) -> HeaderMap {
+        let entries = view.iter_raw();
+        // Keep the usual headroom for small requests and avoid growing the map for metadata-heavy uploads.
+        let mut headers = HeaderMap::with_capacity(entries.size_hint().0.max(16));
+        for (name, value) in entries {
+            headers.append(name.clone(), value.clone());
+        }
+        headers
+    }
+
     /// Copies every request fact of `context` the app layer reads, for the server `server_ctx`, with
     /// the access markers of `signature` and of the routed operation.
     ///
@@ -76,11 +86,7 @@ impl RequestEnvelope {
         {
             handed
         } else {
-            let mut map = HeaderMap::with_capacity(16);
-            for (name, value) in context.headers().iter_raw() {
-                map.append(name.clone(), value.clone());
-            }
-            map
+            Self::copy_gateway_headers(context.headers())
         };
         if !headers.contains_key(http::header::HOST)
             && let Some(authority) = context.target_authority()
@@ -337,6 +343,20 @@ mod tests {
                 "{operation} authorization fork"
             );
         }
+    }
+
+    #[test]
+    fn copying_many_gateway_headers_preserves_repeated_and_binary_values() {
+        let mut source = HeaderMap::new();
+        for index in 0..32 {
+            let name = http::HeaderName::try_from(format!("x-amz-meta-item-{index}")).expect("metadata name");
+            source.insert(name, HeaderValue::from_static("value"));
+        }
+        source.append("x-envelope-probe", HeaderValue::from_static("first"));
+        source.append("x-envelope-probe", HeaderValue::from_bytes(&[0x80]).expect("opaque value"));
+
+        let copy = RequestEnvelope::copy_gateway_headers(rustfs_gateway_http::HeaderView::new(&source));
+        assert_eq!(copy, source);
     }
 
     #[tokio::test]

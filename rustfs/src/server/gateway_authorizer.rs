@@ -316,10 +316,7 @@ fn prepare_request(
     raw_query: &str,
     server_ctx: &Arc<ServerContextSlot>,
 ) -> Result<PreparedRequest, Decision> {
-    let mut headers = HeaderMap::with_capacity(16);
-    for (name, value) in header_view.iter_raw() {
-        headers.append(name.clone(), value.clone());
-    }
+    let mut headers = RequestEnvelope::copy_gateway_headers(header_view);
     if !headers.contains_key(http::header::HOST)
         && let Some(authority) = context.server_extensions().get::<OriginalS3Authority>()
     {
