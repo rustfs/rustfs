@@ -1,3 +1,4 @@
+use super::delete_timing::{Barrier as DeleteBarrier, Queued, Worker};
 use super::*;
 use crate::disk::{
     DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryCursor, DeleteRecoveryDigest, DeleteRecoveryInspection,
@@ -1783,12 +1784,17 @@ fn read_child_regular_bytes(
     std::fs::read(fallback_path)
 }
 
-fn stage_recovery_file(root: &Path, bytes: &[u8], sync: bool) -> std::io::Result<tempfile::NamedTempFile> {
-    std::fs::create_dir_all(root)?;
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
+fn stage_recovery_file(root: &Path, bytes: &[u8], sync: bool, io: &Worker) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut file = match tempfile::NamedTempFile::new_in(root) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            std::fs::create_dir_all(root)?;
+            tempfile::NamedTempFile::new_in(root)?
+        }
+        result => result?,
+    };
     std::io::Write::write_all(file.as_file_mut(), bytes)?;
     if sync && !bytes.is_empty() {
-        file.as_file().sync_data()?;
+        io.barrier(DeleteBarrier::File, || file.as_file().sync_data())?;
     }
     Ok(file)
 }
@@ -4096,10 +4102,12 @@ impl LocalDisk {
             .map(|log| (Arc::clone(log), self.io_root().to_path_buf()));
         type FusedStage1Outcome = Option<(Option<Uuid>, PathBuf, PreparedDeleteReceiptEntry)>;
         let publication_root = self.publication_root.clone();
+        let queued = Queued::capture();
         let res = os::run_blocking_namespace_operation_with_sync(
             lease,
             sync,
             move || -> std::io::Result<Result<FusedStage1Outcome>> {
+                let io = queued.start();
                 let _publication_root = publication_root;
                 #[cfg(unix)]
                 let file_path_dir = match preopened_dir {
@@ -4276,20 +4284,20 @@ impl LocalDisk {
                     } else {
                         None
                     };
-                    let mut prepared_to_sync = None;
-                    for (name, bytes) in [(TARGET, target.as_deref()), (PREPARED, Some(journal_raw.as_slice()))] {
-                        let Some(bytes) = bytes else {
-                            continue;
-                        };
+                    // Dirty both private files before the first data barrier so
+                    // the filesystem can write them back together. TARGET must
+                    // still be durable before either the log intent or activation.
+                    let write = |name: &str, bytes: &[u8]| -> std::io::Result<_> {
                         let file = create_and_write_child_file_in_dir(rollback_dir_fd.as_deref(), name, &staged_dir, bytes)?;
-                        if sync && !bytes.is_empty() {
-                            if name == TARGET {
-                                // The surviving head must be durable before publication in either protocol.
-                                file.sync_data()?;
-                            } else {
-                                prepared_to_sync = Some(file);
-                            }
-                        }
+                        Ok((sync && !bytes.is_empty()).then_some(file))
+                    };
+                    let target_to_sync = match target.as_deref() {
+                        Some(bytes) => write(TARGET, bytes)?,
+                        None => None,
+                    };
+                    let prepared_to_sync = write(PREPARED, &journal_raw)?;
+                    if let Some(file) = target_to_sync {
+                        io.barrier(DeleteBarrier::File, || file.sync_data())?;
                     }
                     #[cfg(test)]
                     preparation_io_fault::run(&destination)?;
@@ -4314,7 +4322,7 @@ impl LocalDisk {
                                 Some(lsn) => {
                                     // Independent preparations may share the sync. Each key still
                                     // waits for its own durable INTENT before changing the namespace.
-                                    log.wait_for_batch(lsn, batch_width)?;
+                                    io.barrier(DeleteBarrier::Log, || log.wait_for_batch(lsn, batch_width))?;
                                     Some((log, object_dir))
                                 }
                                 None => None,
@@ -4337,9 +4345,9 @@ impl LocalDisk {
                         #[cfg(test)]
                         preparation_io_fault::run(&destination.join(PREPARED))?;
                         for file in files.into_iter().flatten() {
-                            file.sync_data()?;
+                            io.barrier(DeleteBarrier::File, || file.sync_data())?;
                         }
-                        os::fsync_directory_handle_std(staged.path(), dir.as_deref())?;
+                        io.sync_dir(staged.path(), dir.as_deref())?;
                         Ok((staged, dir))
                     })?
                 } else {
@@ -4384,7 +4392,7 @@ impl LocalDisk {
                     if barrier {
                         // The rename is visible even if its sync fails. Keep the
                         // prepared journal and backup for rollback in that case.
-                        os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
+                        io.sync_dir(&file_path, file_path_dir.as_deref())?;
                     }
                     #[cfg(all(test, unix))]
                     fused_prepare_checkpoint::run(&file_path);
@@ -4398,8 +4406,8 @@ impl LocalDisk {
                             let marker =
                                 create_and_write_child_file_in_dir(old_dir_file.as_ref(), &reserved_name, &old_path, &[])?;
                             if barrier {
-                                marker.sync_all()?;
-                                os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?;
+                                io.barrier(DeleteBarrier::File, || marker.sync_all())?;
+                                io.sync_dir(&old_path, old_dir_file.as_ref())?;
                             }
                             Ok(())
                         });
@@ -4436,7 +4444,7 @@ impl LocalDisk {
                         } else {
                             (|| -> std::io::Result<()> {
                                 let staged_xl =
-                                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync))?;
+                                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync, &io))?;
                                 reserve.retry_after_enospc(|| {
                                     rename_into_dir_fd(staged_xl.path(), file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
                                 })
@@ -4464,13 +4472,13 @@ impl LocalDisk {
                         return Err(err);
                     }
                     if barrier {
-                        os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
+                        io.sync_dir(&file_path, file_path_dir.as_deref())?;
                     }
                     let had_old_data_dir = reserved_data_path.is_some();
                     if let Some((old_path, reserved_name, old_dir_file)) = reserved_data_path {
                         let recovery_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                         match rename_in_same_dir_fd_in_dir(old_dir_file.as_ref(), &reserved_name, &recovery_name, &old_path) {
-                            Ok(()) if barrier => os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?,
+                            Ok(()) if barrier => io.sync_dir(&old_path, old_dir_file.as_ref())?,
                             Ok(()) => {}
                             Err(err) if err.kind() == ErrorKind::NotFound => {}
                             Err(err) => return Err(err),
@@ -4584,9 +4592,10 @@ impl LocalDisk {
         if transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
-        let tx_name = transaction.to_string();
+        let mut tx_buf = Uuid::encode_buffer();
+        let tx_name: &str = transaction.hyphenated().encode_lower(&mut tx_buf);
         let rollback_open_path = if volume != RUSTFS_META_MULTIPART_BUCKET {
-            self.io_get_object_open_path(volume, object).ok().map(|p| p.join(&tx_name))
+            self.io_get_object_open_path(volume, object).ok().map(|p| p.join(tx_name))
         } else {
             None
         };
@@ -4637,7 +4646,11 @@ impl LocalDisk {
         .await?;
         let volume_guard = volume_lock.clone().read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
-        let rollback = root.join(tx_name);
+        // The receipt cache normalizes aliases. Only reuse the lookup buffer
+        // when it names the same root as the validated entry.
+        let rollback = rollback_open_path
+            .filter(|path| path.parent() == Some(root.as_path()))
+            .unwrap_or_else(|| root.join(tx_name));
         let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
         let receipt_namespace_lock = os::lookup_namespace_mutation_lock(&receipt_path);
@@ -4659,10 +4672,12 @@ impl LocalDisk {
             });
         type PublishDeleteFastReturn = (DeleteRecoveryJournal, bool, bool, Option<(PathBuf, PublishedDeleteReceiptEntry)>);
         let publication_root = self.publication_root.clone();
+        let queued = Queued::capture();
         let res = os::run_blocking_namespace_operation_with_sync(
             lease,
             sync,
             move || -> std::io::Result<Result<Option<PublishDeleteFastReturn>>> {
+                let io = queued.start();
                 let _publication_root = publication_root;
                 if let Some((
                     journal_raw,
@@ -4697,11 +4712,7 @@ impl LocalDisk {
                     } else {
                         false
                     };
-                    if linked {
-                        if barrier {
-                            os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?;
-                        }
-                    } else {
+                    if !linked {
                         let tmp_receipt = staging_root.join(format!("receipt-{}.tmp", Uuid::new_v4()));
                         let receipt_bytes = format_commit_receipt_bytes(&journal_raw, false);
                         let write_res = (|| -> std::io::Result<()> {
@@ -4709,7 +4720,7 @@ impl LocalDisk {
                                 let mut file = std::fs::File::create(&tmp_receipt)?;
                                 std::io::Write::write_all(&mut file, &receipt_bytes)?;
                                 if barrier && !receipt_bytes.is_empty() {
-                                    file.sync_data()?;
+                                    io.barrier(DeleteBarrier::File, || file.sync_data())?;
                                 }
                                 #[cfg(test)]
                                 preparation_io_fault::run(&receipt_path)?;
@@ -4724,9 +4735,6 @@ impl LocalDisk {
                                     &receipt_path,
                                 )
                             })?;
-                            if barrier {
-                                os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?;
-                            }
                             Ok(())
                         })();
                         if let Err(err) = write_res {
@@ -4734,12 +4742,15 @@ impl LocalDisk {
                             return Err(err);
                         }
                     }
+                    if barrier {
+                        io.sync_dir(&rollback, rollback_dir_fd.as_deref())?;
+                    }
                     if let Some((log, relative)) = logged {
                         // The receipt's barrier: COMMIT is durable before the
                         // disk reports the receipt as published.
                         match log.log_commit(transaction, &relative)? {
-                            Some(lsn) => log.wait_for_batch(lsn, batch_width)?,
-                            None => os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?,
+                            Some(lsn) => io.barrier(DeleteBarrier::Log, || log.wait_for_batch(lsn, batch_width))?,
+                            None => io.sync_dir(&rollback, rollback_dir_fd.as_deref())?,
                         }
                     }
                     let published_entry = bucket_path.map(|bucket_path| {
@@ -4823,17 +4834,17 @@ impl LocalDisk {
                     }
                 }
                 let receipt = CommitReceipt {
-                    journal: journal.clone(),
+                    journal,
                     finished: false,
                 };
                 let receipt_bytes = serde_json::to_vec(&receipt).map_err(std::io::Error::other)?;
-                let staged = reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, sync))?;
+                let staged = reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, sync, &io))?;
                 os::record_native_publication(&receipt_path);
                 reserve.retry_after_enospc(|| std::fs::rename(staged.path(), &receipt_path))?;
                 if sync {
-                    os::fsync_dir_std(&rollback)?;
+                    io.sync_dir(&rollback, None)?;
                 }
-                Ok(Ok(Some((journal, sole_transaction, target_satisfied, None))))
+                Ok(Ok(Some((receipt.journal, sole_transaction, target_satisfied, None))))
             },
         )
         .await
@@ -5025,8 +5036,8 @@ impl LocalDisk {
                         serde_json::to_vec(&receipt).map_err(std::io::Error::other)?
                     }
                 };
-                let staged_receipt =
-                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, barrier))?;
+                let staged_receipt = reserve
+                    .retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, barrier, &Worker::default()))?;
                 os::record_native_publication(&receipt_path);
                 reserve.retry_after_enospc(|| std::fs::rename(staged_receipt.path(), &receipt_path))?;
                 if barrier {
@@ -5256,52 +5267,38 @@ impl LocalDisk {
         let concurrency = prepared_delete_batch_concurrency(items.iter().map(|item| item.object.as_str()));
         let mut results: Vec<Option<PreparedDeletePublishEntry>> = (0..items.len()).map(|_| None).collect();
         let mut work_limit_exceeded = false;
-        let outcomes: Vec<_> = if concurrency > 1 {
-            futures::stream::iter((0..items.len()).map(|idx: usize| {
-                let item = &items[idx];
-                let namespace_owner = namespace_owner.clone();
-                let work_budget = work_budget.clone();
-                async move {
-                    let res = self
-                        .try_publish_prepared_delete_local_with_budget(
-                            volume,
-                            &item.object,
-                            item.transaction,
-                            namespace_owner,
-                            work_budget,
-                            concurrency.min(items.len()),
-                        )
-                        .await;
-                    (idx, res)
-                }
-            }))
-            .buffer_unordered(concurrency)
-            .collect()
-            .await
-        } else {
-            let mut sequential = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                let res = self
+        // Put completed receipts straight into their original slots. A limit
+        // of one retains alias ordering. Always drain the batch on errors.
+        let mut invalid_path = false;
+        let mut publications = futures::stream::iter((0..items.len()).map(|idx| {
+            let item = &items[idx];
+            let owner = namespace_owner.clone();
+            let budget = work_budget.clone();
+            async move {
+                let outcome = self
                     .try_publish_prepared_delete_local_with_budget(
                         volume,
                         &item.object,
                         item.transaction,
-                        namespace_owner.clone(),
-                        work_budget.clone(),
-                        1,
+                        owner,
+                        budget,
+                        concurrency.min(items.len()),
                     )
                     .await;
-                sequential.push((idx, res));
+                (idx, outcome)
             }
-            sequential
-        };
-        for (idx, outcome) in outcomes {
+        }))
+        .buffer_unordered(concurrency);
+        while let Some((idx, outcome)) = publications.next().await {
             match outcome {
                 Ok(entry) => results[idx] = entry,
-                Err(DiskError::InvalidPath) => return Err(DiskError::InvalidPath),
+                Err(DiskError::InvalidPath) => invalid_path = true,
                 Err(DiskError::DeleteRecoveryWorkLimit) => work_limit_exceeded = true,
                 Err(_) => {}
             }
+        }
+        if invalid_path {
+            return Err(DiskError::InvalidPath);
         }
         Ok(PreparedDeleteBatchPublishOutcome {
             results,
@@ -7029,6 +7026,60 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn batch_delete_publish_directory_sync_failure_cannot_return_a_receipt() {
+        for mode in [DurabilityMode::Strict, DurabilityMode::FileSync] {
+            let _mode = durability_mode_override::set(mode);
+            let (_temp, disk, _, original) = fixture().await;
+            let tx = Uuid::new_v4();
+            let root = disk.io_get_object_path("recovery", "object").expect("object path");
+            let rollback = root.join(tx.to_string());
+            let errors = disk
+                .delete_versions_recoverable(
+                    "recovery",
+                    vec![FileInfoVersions {
+                        name: "object".to_owned(),
+                        versions: vec![request()],
+                        ..Default::default()
+                    }],
+                    DeleteOptions {
+                        old_data_dir: Some(tx),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert_eq!(errors, [None]);
+            os::fsync_dir_recorder::set_failure(&rollback, ErrorKind::Other);
+            let items = [crate::disk::PreparedDeleteBatchItem {
+                object: "object".to_owned(),
+                transaction: tx,
+            }];
+            let outcome = disk
+                .try_publish_prepared_delete_batch_local_with_budget("recovery", &items, None, None)
+                .await
+                .expect("return the per-key failure");
+            assert!(
+                os::fsync_dir_recorder::take_failure(&rollback).is_none(),
+                "receipt barrier must run in {mode:?}"
+            );
+            assert!(outcome.results[0].is_none(), "a visible receipt is not a durable vote");
+            assert!(take_published_delete_receipt(&rollback).is_none());
+            assert!(rollback.join(PREPARED).is_file());
+            assert_eq!(
+                fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP))
+                    .await
+                    .expect("rollback evidence"),
+                original
+            );
+            let retry = disk
+                .try_publish_prepared_delete_batch_local_with_budget("recovery", &items, None, None)
+                .await
+                .expect("uncached retry");
+            assert!(retry.results[0].is_some(), "retry must publish after the barrier succeeds");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn delete_recovery_activation_owner_outlives_cancelled_parent_sync() {
         use crate::disk::os::prepared_publication_test_hooks as hooks;
         use futures::FutureExt;
@@ -7299,6 +7350,28 @@ mod tests {
             "planned target must match the unchanged mutation loop"
         );
         inspected
+    }
+
+    #[tokio::test]
+    async fn batch_delete_publish_drains_later_receipts_after_invalid_input() {
+        let (_temp, disk, _, _) = fixture().await;
+        let tx = Uuid::new_v4();
+        let _prepared = apply(&disk, tx).await;
+        // Repeated names force serial execution. The invalid first item must
+        // not cancel the already admitted publication of the second one.
+        let items = [Uuid::nil(), tx].map(|transaction| crate::disk::PreparedDeleteBatchItem {
+            object: "object".to_owned(),
+            transaction,
+        });
+        let result = disk
+            .try_publish_prepared_delete_batch_local_with_budget("recovery", &items, None, None)
+            .await;
+        assert!(matches!(result, Err(DiskError::InvalidPath)));
+        let root = disk.io_get_object_path("recovery", "object").expect("object path");
+        let receipt = fs::read(root.join(tx.to_string()).join(DELETE_QUORUM_COMMITTED_FILE))
+            .await
+            .expect("second receipt");
+        assert_eq!(parse_commit_receipt(&receipt).expect("valid receipt").journal.transaction, tx);
     }
 
     #[tokio::test]

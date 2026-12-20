@@ -1107,9 +1107,10 @@ impl DefaultObjectUsecase {
             apply_bucket_generation_guard(&envelope, &bucket, &mut storage_delete_opts)?;
             let incarnation_id = storage_delete_opts.expected_bucket_incarnation_id;
             let storage_started = std::time::Instant::now();
-            let (dobjs, errs, accounting) = store
-                .delete_objects_with_tier_delete_journal_and_accounting(&bucket, object_to_delete.clone(), storage_delete_opts)
-                .await;
+            let (dobjs, errs, accounting) = tracing::Instrument::instrument(
+                store.delete_objects_with_tier_delete_journal_and_accounting(&bucket, object_to_delete.clone(), storage_delete_opts),
+                tracing::trace_span!(target: crate::app::storage_api::diagnostic::DELETE_TIMING_TARGET, "delete_request", request_id = %request_context.request_id),
+            ).await;
             let storage_elapsed_ms = storage_started.elapsed().as_millis();
             let storage_error_counts = delete_objects_storage_error_counts(&object_to_delete, &errs);
             let failed_object_count = storage_error_counts.values().sum::<usize>();

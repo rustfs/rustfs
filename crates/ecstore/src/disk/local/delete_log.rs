@@ -729,7 +729,7 @@ pub(super) struct DeleteLog {
     #[cfg(test)]
     syncs: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    fail_next_sync: std::sync::atomic::AtomicBool,
+    fail_sync_at: std::sync::atomic::AtomicUsize,
 }
 
 use parking_lot::{Condvar, Mutex};
@@ -930,7 +930,7 @@ impl DeleteLog {
             #[cfg(test)]
             syncs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            fail_next_sync: std::sync::atomic::AtomicBool::new(false),
+            fail_sync_at: std::sync::atomic::AtomicUsize::new(0),
         });
         if let Some(interval) = checkpoint_interval {
             let weak = Arc::downgrade(&log);
@@ -1392,8 +1392,8 @@ impl DeleteLog {
     fn sync_chunk(&self, file: &File) -> io::Result<()> {
         #[cfg(test)]
         {
-            self.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if self.fail_next_sync.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let ordinal = self.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if self.fail_sync_at.load(std::sync::atomic::Ordering::Acquire) == ordinal {
                 return Err(io::Error::from_raw_os_error(5));
             }
         }
@@ -1481,7 +1481,8 @@ impl DeleteLog {
 
     #[cfg(test)]
     pub(super) fn fail_next_sync_for_test(&self) {
-        self.fail_next_sync.store(true, std::sync::atomic::Ordering::Release);
+        self.fail_sync_at
+            .store(self.syncs_for_test() + 1, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
@@ -2200,6 +2201,76 @@ mod tests {
                 .is_err()
         );
         assert_eq!(log.syncs_for_test(), syncs, "nothing is synced again after a failure");
+    }
+
+    #[test]
+    fn delete_log_failed_prepare_and_publish_barriers_reject_all_sixteen_waiters() {
+        for publish in [false, true] {
+            for barrier in [1, 2] {
+                let temp = tempfile::tempdir().expect("root");
+                let log = DeleteLog::open_with(temp.path(), true, 1 << 20, Duration::ZERO, None)
+                    .expect("open")
+                    .expect("enabled");
+                let keys: Vec<_> = (0..16)
+                    .map(|i| (Uuid::new_v4(), PathBuf::from(format!("bucket/key-{i}"))))
+                    .collect();
+                let mut lsns = Vec::new();
+                for (tx, path) in &keys {
+                    let lock = os::lookup_metadata_mutation_lock(&temp.path().join(path));
+                    lsns.push(
+                        log.log_intent(&intent_for(*tx, path, b"p", b"o"), &lock)
+                            .expect("append intent")
+                            .expect("logged"),
+                    );
+                }
+                if publish {
+                    log.wait(lsns[15]).expect("durable prepare group");
+                    lsns.clear();
+                    for (tx, path) in &keys {
+                        lsns.push(log.log_commit(*tx, path).expect("append commit").expect("logged"));
+                    }
+                }
+                let before = log.syncs_for_test();
+                let durable = log.append.lock().durable_lsn;
+                log.fail_sync_at.store(before + barrier, std::sync::atomic::Ordering::Release);
+                let start = std::sync::Barrier::new(16);
+                std::thread::scope(|scope| {
+                    for lsn in &lsns {
+                        scope.spawn(|| {
+                            start.wait();
+                            assert!(log.wait(*lsn).is_err());
+                        });
+                    }
+                });
+                assert_eq!(log.append.lock().durable_lsn, durable);
+                assert!(log.wait(lsns[0]).is_err());
+                assert_eq!(log.syncs_for_test(), before + barrier);
+
+                // A failed extent sync may leave a readable update in the page cache.
+                // Decode the visible image and simulate losing that last slot on power loss.
+                let seq = log.segments_for_test()[0];
+                let mut bytes = std::fs::read(log.dir_path.join(segment_name(seq))).expect("segment image");
+                let check = |bytes: &[u8], advanced: bool| {
+                    let mut index = ReplayIndex::default();
+                    for record in read_segment(bytes, seq).expect("decode extent").records {
+                        index.apply(record).expect("apply record");
+                    }
+                    let live: std::collections::BTreeMap<_, _> = index
+                        .into_live()
+                        .map(|(intent, committed)| ((intent.transaction, intent.object_dir), committed))
+                        .collect();
+                    assert_eq!(live.len(), if publish || advanced { 16 } else { 0 });
+                    for key in &keys {
+                        assert_eq!(live.get(key).copied(), (publish || advanced).then_some(publish && advanced));
+                    }
+                };
+                check(&bytes, barrier == 2);
+                if barrier == 2 {
+                    bytes[EXTENT_OFFSETS[usize::from(publish)] + EXTENT_LEN - 1] ^= 1;
+                    check(&bytes, false);
+                }
+            }
+        }
     }
 
     #[test]
