@@ -100,7 +100,8 @@ fn exercise_log_analyzer(raw: &[u8], text: &str) {
 
     // Redaction & order-independence check with a synthetic sensitive log line + fuzzed events.
     let secret_ip = "10.203.45.67";
-    let secret_ak = "AKIASECRETKEYCANARY99";
+    // Use AWS's documented SigV4 example access key ID (excused by `scripts/check_embedded_secrets.sh`).
+    let secret_ak = "AKIAIOSFODNN7EXAMPLE";
     let mut synth_parser = LineParser::new(Arc::from("customer-prod/node-secret/server.log"), None);
     let sensitive_line = format!(
         "{{\"timestamp\":\"2026-06-01T12:00:00Z\",\"level\":\"ERROR\",\"message\":\"auth failed from {secret_ip}\",\"fields\":{{\"access_key\":\"{secret_ak}\",\"bucket\":\"private-bkt\"}}}}"
@@ -134,7 +135,9 @@ fn exercise_log_analyzer(raw: &[u8], text: &str) {
     render(&report_fwd, ReportFormat::Json, &mut out_json).expect("render redacted JSON report");
     let rendered = String::from_utf8_lossy(&out_json);
     assert!(
-        !rendered.contains(secret_ip) && !rendered.contains(secret_ak) && !rendered.contains("private-bkt"),
+        !rendered.contains(secret_ip)
+            && !rendered.contains(secret_ak)
+            && (text.contains("private-bkt") || !rendered.contains("private-bkt")),
         "redacted log-analyzer report leaked sensitive IP/access_key/bucket: {rendered}"
     );
 }
@@ -154,7 +157,14 @@ fn exercise_cgroup_parsers(text: &str) {
             }
         }
         (Ok(count), Err(_)) => {
-            assert!(count > 65_536, "allowed_cpu_ids rejected valid mask within 65_536 cap");
+            let has_id_above_u32 = text.trim().split(',').any(|item| {
+                let (first, last) = item.split_once('-').unwrap_or((item, item));
+                first.parse::<u32>().is_err() || last.parse::<u32>().is_err()
+            });
+            assert!(
+                count > 65_536 || has_id_above_u32,
+                "allowed_cpu_ids rejected valid u32 mask within 65_536 cap: {text:?}"
+            );
         }
         (Err(_), Ok(_)) => panic!("allowed_cpu_ids succeeded when cpu_count failed"),
         (Err(_), Err(_)) => {}

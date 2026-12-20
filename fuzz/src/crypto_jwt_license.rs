@@ -15,7 +15,13 @@
 //! Fuzzing for `rustfs-crypto`: `encdec` envelope & DARE fragmented `stream_io` encryption,
 //! HS512 JWT algorithm-confusion / expiry guards, and RSASSA-PSS signed license tokens.
 
+use std::sync::OnceLock;
+
 use arbitrary::Unstructured;
+use rsa::{
+    PrivateKey, PublicKey,
+    pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
+};
 use rustfs_crypto::license_token::Token;
 use rustfs_crypto::{
     decrypt_data, decrypt_stream_io, encrypt_data, encrypt_stream_io, jwt_decode, jwt_encode, parse_license_with_public_key,
@@ -24,48 +30,28 @@ use rustfs_crypto::{
 
 const MAX_BYTES: usize = 36 * 1024;
 
-// Test-only ephemeral 2048-bit RSA fixture used solely to fuzz RSASSA-PSS license signing & verification.
-const FUZZ_RSA_PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCxrj1yjw0sGGW8\n\
-9FbHc4qI6HRhYfAw+gqR1yyNm/1Hd3AMbofelmIz+580U76qp2erd2mcVtzM6L43\n\
-NPNUn9cIARmaGxOnDl4WNs4m/euJjvFPDAcibCx4Ca/THLXSw+HkX9k5jksHaVlN\n\
-THKjLWv1ka+vNiXn9BJwFm3hxphNiBGuJzqCNF4F+9lYckfc2WmHHSLhENg6utG7\n\
-/XofuFGWQZ/ZfgR0bhofzD132qDPt3WsrtG3vZHqjCCoHzrdaAEHkQbb+HGPNBzG\n\
-SOPbfLhHQgDNiKFUdq/Ji0B+m18VzdoP0Mtvu5XtOUHpd36jeDFQt6IdA/edw9Ru\n\
-4iQQxq/pAgMBAAECggEAHkfknv50LzylMhOuKmWtiXGcS/Bl/+LNJFe4dxXLj39y\n\
-cBvyOeQFLnjGhCN1jh3jlBxQul0vWhicOkpi4dwvyGRvmYzdx42ySTTj409I8fOT\n\
-enZBTQOEfJyiA2eUMSxC9inDmoR+ku/IUV0i+F5IVNyURVcEFMjKz6Fy7pRq5mNu\n\
-FpXd3eIvmjKeg/l50Mp8PngITaqrQjAJL0lK8LijlQ/B92K4zoVFFIsPK1pGMfZd\n\
-RmPo1v0TY10TJQj4qCGZj5NqAF02AVqkWxmor3hPThfxRJpDYDM9yu/OcgvzU4CW\n\
-uz+gwybxcQD42TQFoufQKBpoCmo4iKv11gpopHJiBQKBgQDr/yDdWR3Wtlu5v8sT\n\
-MYhU5iLSlVQR9MuH9HQ5crFHP3vPYcMlJQTXoew9e/nxOO6T7nNJF58FcjNCsoRA\n\
-Jcn9nie/6mguGw4anJZ+ltT0EhrWpHOXbE26DPTwh7xboA3ot4oioSxxnoZeguBj\n\
-BNe594XZOGaE79JOVJbVLD2+iwKBgQDAvbfOARci4x1GwQQ450UjXihvYhAL9H27\n\
-KQGmNriZZKeglVPc4APv3gYOAHl8IHqOhiohtuGj3KjwnT5u4F05USOP+UKN4wX+\n\
-uw8Rg29XU1tM/L3Za1ICxj70CILLo1FeVf+mtAYb5ZNUfKSQ4gyDLWc7dEZ3LKMZ\n\
-02sJm2rt2wKBgGjGFCkxb3Xr8D0/UUFsNEK9CajEc1alf9cUSKVYriwbmzQvCxxq\n\
-mwPA98k0SXs283Tp4HUK76bTVL6/0sdH/62BkdQ6lZYinNhjvMzm2hSiFRhGWqtX\n\
-ggqfxf8jxBRJsuMm2UUWmUy4PJ+pK0XK2JvPsLUHvTw33P65v11VDvSRAoGBAIgY\n\
-bmUkF/YmcFG5kQWtKAClR9/+Wl5WsUEq32NCWG7XyBV329OmyqDhIV1ZsG6ZcHCb\n\
-A7zyqblO4mukXKVl/+2tAXN0Ci6uE1mfNDClokUDMwDVpiiTw0D6QxGFwPWRyK7Y\n\
-AsDvdTDVloadzIYRV8x4juBIZklYV4Kw6m/KMmLpAoGALnytWCv5rhkN6G0B+m61\n\
-Jtr3AlB9xr0wQtmDrbMzgCSPG8CpT4Qf/KJRuHYA1TVLTDTd/XbiV/88CZWlDgsT\n\
-ENoVtP89c+UIh2Qq4hUVCSVWKPM2QOaRmnnbgphmCMmgWZ03b5Tk59afN4mD50Z2\n\
-JRk07OW18m5IOqULZm6pi/g=\n\
------END PRIVATE KEY-----";
-
-const FUZZ_RSA_PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\n\
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsa49co8NLBhlvPRWx3OK\n\
-iOh0YWHwMPoKkdcsjZv9R3dwDG6H3pZiM/ufNFO+qqdnq3dpnFbczOi+NzTzVJ/X\n\
-CAEZmhsTpw5eFjbOJv3riY7xTwwHImwseAmv0xy10sPh5F/ZOY5LB2lZTUxyoy1r\n\
-9ZGvrzYl5/QScBZt4caYTYgRric6gjReBfvZWHJH3Nlphx0i4RDYOrrRu/16H7hR\n\
-lkGf2X4EdG4aH8w9d9qgz7d1rK7Rt72R6owgqB863WgBB5EG2/hxjzQcxkjj23y4\n\
-R0IAzYihVHavyYtAfptfFc3aD9DLb7uV7TlB6Xd+o3gxULeiHQP3ncPUbuIkEMav\n\
-6QIDAQAB\n\
------END PUBLIC KEY-----";
+// Generate an ephemeral 2048-bit RSA keypair once at runtime so no private-key PEM literal
+// is ever committed to the repository (`scripts/check_embedded_secrets.sh`).
+fn fuzz_rsa_keypair() -> &'static (String, String) {
+    static KEYPAIR: OnceLock<(String, String)> = OnceLock::new();
+    KEYPAIR.get_or_init(|| {
+        let mut rng = rand::rng();
+        let private_key = PrivateKey::new(&mut rng, 2048).expect("generate ephemeral fuzz RSA key");
+        let public_key = PublicKey::from(&private_key);
+        let private_pem = private_key
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("encode ephemeral fuzz RSA private key")
+            .to_string();
+        let public_pem = public_key
+            .to_public_key_pem(LineEnding::LF)
+            .expect("encode ephemeral fuzz RSA public key");
+        (private_pem, public_pem)
+    })
+}
 
 pub fn fuzz_crypto_jwt_encdec_license(data: &[u8]) {
     let capped = if data.len() > MAX_BYTES { &data[..MAX_BYTES] } else { data };
+    let (_, public_pem) = fuzz_rsa_keypair();
 
     // 1. Raw untrusted decrypt_data & decrypt_stream_io probes.
     // Remap byte 32 away from 0x00/0x01 (64 MiB Argon2id KDF) so raw parser fuzzing runs at high throughput.
@@ -80,7 +66,7 @@ pub fn fuzz_crypto_jwt_encdec_license(data: &[u8]) {
     let lossy = String::from_utf8_lossy(capped);
     let text = crate::clamp_utf8(&lossy, 2048);
     let _ = jwt_decode(text, b"fuzz-jwt-secret-key-32bytes-minimum");
-    let _ = parse_signed_license_token(text, FUZZ_RSA_PUBLIC_KEY_PEM);
+    let _ = parse_signed_license_token(text, public_pem);
     let _ = parse_license_with_public_key(text, text);
 
     // 3. Structured round-trip & tamper-detection invariants.
@@ -178,8 +164,9 @@ fn exercise_crypto_invariants(u: &mut Unstructured<'_>) {
         },
         expired: future_exp,
     };
-    let signed = sign_license_token(&lic_tok, FUZZ_RSA_PRIVATE_KEY_PEM).expect("sign_license_token");
-    let verified = parse_signed_license_token(&signed, FUZZ_RSA_PUBLIC_KEY_PEM).expect("verify license token");
+    let (private_pem, public_pem) = fuzz_rsa_keypair();
+    let signed = sign_license_token(&lic_tok, private_pem).expect("sign_license_token");
+    let verified = parse_signed_license_token(&signed, public_pem).expect("verify license token");
     assert_eq!(verified.name, lic_tok.name);
     assert_eq!(verified.expired, lic_tok.expired);
 }

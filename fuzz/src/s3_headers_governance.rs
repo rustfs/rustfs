@@ -21,16 +21,8 @@ use std::collections::HashMap;
 
 use arbitrary::Unstructured;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use rustfs_ecstore::api::bucket::metadata::{is_swift_bucket_metadata_tag_key, validate_tag_set_entries};
-use rustfs_ecstore::api::bucket::metadata_sys::ObjectLockConfigState;
-use rustfs_ecstore::api::bucket::object_lock::objectlock::{get_object_legalhold_meta, get_object_retention_meta};
-use rustfs_ecstore::api::bucket::object_lock::objectlock_sys::{
-    add_years, check_retention_for_modification, is_retention_active,
-};
-use rustfs_ecstore::api::bucket::object_lock::types::RetentionMode;
-use rustfs_ecstore::api::bucket::tagging::{decode_tags, decode_tags_to_map, encode_tags};
-use rustfs_ecstore::api::bucket::utils::{deserialize as deserialize_xml, serialize as serialize_xml};
-use rustfs_ecstore::api::object::ObjectInfo;
+use rustfs_ecstore::api::bucket as ecstore_bucket;
+use rustfs_ecstore::api::object as ecstore_object;
 use rustfs_ecstore::fuzz_exports::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
 use rustfs_ecstore::fuzz_exports::persistence::{
     PersistedBucketEncryptionConfiguration, PersistedLifecycleConfiguration, PersistedObjectLockConfiguration,
@@ -155,28 +147,28 @@ fn exercise_utils_differential(raw: &[u8], text: &str) {
 }
 
 fn exercise_tagging_and_bucket_xml(raw: &[u8], text: &str) {
-    let tags = decode_tags(text);
-    let map_ec = decode_tags_to_map(text);
+    let tags = ecstore_bucket::tagging::decode_tags(text);
+    let map_ec = ecstore_bucket::tagging::decode_tags_to_map(text);
     let _ = rustfs_replication::tagging::decode_tags_to_map(text);
     assert!(map_ec.len() <= tags.len());
     for t in &tags {
         if let Some(ref k) = t.key {
-            let _ = is_swift_bucket_metadata_tag_key(k);
+            let _ = ecstore_bucket::metadata::is_swift_bucket_metadata_tag_key(k);
         }
     }
-    if validate_tag_set_entries(&tags).is_ok() {
-        let reencoded_qs = encode_tags(tags.clone());
-        let redecoded_qs = decode_tags(&reencoded_qs);
+    if ecstore_bucket::metadata::validate_tag_set_entries(&tags).is_ok() {
+        let reencoded_qs = ecstore_bucket::tagging::encode_tags(tags.clone());
+        let redecoded_qs = ecstore_bucket::tagging::decode_tags(&reencoded_qs);
         assert_eq!(redecoded_qs, tags, "valid tag set failed x-amz-tagging query round-trip");
     }
 
     // BucketConfigXml deserialize -> serialize -> deserialize idempotence.
     macro_rules! check_xml_roundtrip {
         ($ty:ty) => {
-            if let Ok(cfg) = deserialize_xml::<$ty>(raw)
-                && let Ok(xml_out) = serialize_xml(&cfg)
+            if let Ok(cfg) = ecstore_bucket::utils::deserialize::<$ty>(raw)
+                && let Ok(xml_out) = ecstore_bucket::utils::serialize(&cfg)
             {
-                let cfg2 = deserialize_xml::<$ty>(&xml_out).expect("serialized BucketConfigXml must re-parse");
+                let cfg2 = ecstore_bucket::utils::deserialize::<$ty>(&xml_out).expect("serialized BucketConfigXml must re-parse");
                 assert_eq!(cfg2, cfg);
             }
         };
@@ -189,11 +181,11 @@ fn exercise_tagging_and_bucket_xml(raw: &[u8], text: &str) {
     check_xml_roundtrip!(PersistedVersioningConfiguration);
     check_xml_roundtrip!(PersistedReplicationConfiguration);
 
-    if let Ok(lc) = deserialize_xml::<PersistedLifecycleConfiguration>(raw) {
+    if let Ok(lc) = ecstore_bucket::utils::deserialize::<PersistedLifecycleConfiguration>(raw) {
         let lock_off = PersistedObjectLockConfiguration::default();
         let _ = crate::shared_runtime().block_on(lc.validate(&lock_off));
-        if let Ok(xml_out) = serialize_xml(&lc) {
-            let _ = deserialize_xml::<PersistedLifecycleConfiguration>(&xml_out);
+        if let Ok(xml_out) = ecstore_bucket::utils::serialize(&lc) {
+            let _ = ecstore_bucket::utils::deserialize::<PersistedLifecycleConfiguration>(&xml_out);
         }
     }
 
@@ -230,8 +222,8 @@ fn exercise_range_worm_and_governance(u: &mut Unstructured<'_>) {
             .unwrap_or_else(|_| "CORRUPT_MODE".to_string()),
     );
     malformed_meta.insert("x-amz-object-lock-retain-until-date".to_string(), "not-a-timestamp".to_string());
-    let _ = get_object_retention_meta(&malformed_meta);
-    let _ = get_object_legalhold_meta(&malformed_meta);
+    let _ = ecstore_bucket::object_lock::objectlock::get_object_retention_meta(&malformed_meta);
+    let _ = ecstore_bucket::object_lock::objectlock::get_object_legalhold_meta(&malformed_meta);
     let _ = is_object_locked_by_metadata(&malformed_meta, false);
     assert!(
         is_object_locked(&malformed_meta, false, None, None),
@@ -243,11 +235,14 @@ fn exercise_range_worm_and_governance(u: &mut Unstructured<'_>) {
     );
 
     let now = OffsetDateTime::now_utc();
-    let _ = add_years(now, u.int_in_range(1..=100).unwrap_or(1));
+    let _ = ecstore_bucket::object_lock::objectlock_sys::add_years(now, u.int_in_range(1..=100).unwrap_or(1));
     let future_retain = now + Duration::hours(48);
-    assert!(is_retention_active(RetentionMode::Compliance, Some(future_retain)));
+    assert!(ecstore_bucket::object_lock::objectlock_sys::is_retention_active(
+        ecstore_bucket::object_lock::types::RetentionMode::Compliance,
+        Some(future_retain)
+    ));
 
-    let mut locked_obj = ObjectInfo::default();
+    let mut locked_obj = ecstore_object::ObjectInfo::default();
     let mut locked_ud = HashMap::new();
     locked_ud.insert("x-amz-object-lock-mode".to_string(), "COMPLIANCE".to_string());
     locked_ud.insert(
@@ -257,7 +252,7 @@ fn exercise_range_worm_and_governance(u: &mut Unstructured<'_>) {
             .expect("rfc3339"),
     );
     locked_obj.user_defined = std::sync::Arc::new(locked_ud);
-    let lock_state = ObjectLockConfigState::Configured {
+    let lock_state = ecstore_bucket::metadata_sys::ObjectLockConfigState::Configured {
         config: PersistedObjectLockConfiguration {
             object_lock_enabled: Some("Enabled".to_string()),
             rule: None,
@@ -266,17 +261,22 @@ fn exercise_range_worm_and_governance(u: &mut Unstructured<'_>) {
     };
     let shortened = now + Duration::hours(1);
     // Even with `bypass_governance = true`, shortening or switching COMPLIANCE -> GOVERNANCE MUST be blocked!
-    let shorten_decision =
-        check_retention_for_modification(&lock_state, &locked_obj, Some(RetentionMode::Compliance), Some(shortened), true)
-            .expect("evaluate WORM retention");
+    let shorten_decision = ecstore_bucket::object_lock::objectlock_sys::check_retention_for_modification(
+        &lock_state,
+        &locked_obj,
+        Some(ecstore_bucket::object_lock::types::RetentionMode::Compliance),
+        Some(shortened),
+        true,
+    )
+    .expect("evaluate WORM retention");
     assert!(
         shorten_decision.is_some(),
         "COMPLIANCE retention allowed shortening with bypass_governance=true"
     );
-    let downgrade_decision = check_retention_for_modification(
+    let downgrade_decision = ecstore_bucket::object_lock::objectlock_sys::check_retention_for_modification(
         &lock_state,
         &locked_obj,
-        Some(RetentionMode::Governance),
+        Some(ecstore_bucket::object_lock::types::RetentionMode::Governance),
         Some(future_retain + Duration::hours(24)),
         true,
     )

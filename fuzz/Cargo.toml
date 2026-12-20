@@ -20,6 +20,8 @@ core = [
     "dep:ipnetwork",
     "dep:nkeys",
     "dep:prost",
+    "dep:rand",
+    "dep:rsa",
     "dep:russh-sftp",
     "dep:rustfs-cgroup-resources",
     "dep:rustfs-checksums",
@@ -79,6 +81,8 @@ libfuzzer-sys = "0.4"
 nkeys = { path = "../vendor/nkeys", features = ["xkeys"], optional = true }
 prost = { version = "0.14.6", optional = true }
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
+rand = { version = "0.10.5", optional = true }
+rsa = { version = "0.10.0", features = ["pkcs1v15"], optional = true }
 russh-sftp = { version = "4.0.0", optional = true }
 rustfs-cgroup-resources = { path = "../crates/cgroup-resources", features = ["fuzzing"], optional = true }
 rustfs-checksums = { path = "../crates/checksums", optional = true }

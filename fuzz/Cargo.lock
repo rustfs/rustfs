@@ -7077,6 +7077,8 @@ dependencies = [
  "nkeys",
  "prost 0.14.6",
  "quick-xml",
+ "rand 0.10.5",
+ "rsa",
  "russh-sftp",
  "rustfs-cgroup-resources",
  "rustfs-checksums",
