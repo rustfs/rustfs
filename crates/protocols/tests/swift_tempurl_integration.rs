@@ -239,7 +239,8 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
 
         let scope_mapper = ContainerMapper::default();
         for container in ["secret", "ver-live", "ver-archive"] {
-            env.make_bucket(&scope_mapper.swift_to_s3_bucket(container, project_id), false).await;
+            env.make_bucket(&scope_mapper.swift_to_s3_bucket(container, project_id), false)
+                .await;
         }
         // Seed a secret object in another container plus same-container objects.
         let secret_path = format!("/v1/{account_name}/secret/leak.txt");
@@ -304,10 +305,7 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
 
         let slo_path = format!("/v1/{account_name}/tempurl/slo-marker?multipart-manifest=put");
         use md5::Digest as _;
-        let segment_etag = hex_simd::encode_to_string(
-            md5::Md5::digest(b"secret-data"),
-            hex_simd::AsciiCase::Lower,
-        );
+        let segment_etag = hex_simd::encode_to_string(md5::Md5::digest(b"secret-data"), hex_simd::AsciiCase::Lower);
         let manifest = serde_json::to_vec(&json!({
             "segments": [{
                 "path": "/secret/leak.txt",
@@ -326,7 +324,12 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "seed cross-container SLO: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "seed cross-container SLO: {}",
+            String::from_utf8_lossy(&body)
+        );
 
         for object in ["link.txt", "dlo-marker", "slo-marker"] {
             let path = format!("/v1/{account_name}/tempurl/{object}");
@@ -357,15 +360,8 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
             ("x-delete-at", "9999999999"),
             ("x-delete-after", "60"),
         ] {
-            let (status, _, body) = send_swift_request(
-                Method::PUT,
-                &put_uri,
-                &[("content-length", "4"), (header, value)],
-                b"nope",
-                None,
-                None,
-            )
-            .await;
+            let (status, _, body) =
+                send_swift_request(Method::PUT, &put_uri, &[("content-length", "4"), (header, value)], b"nope", None, None).await;
             assert_eq!(
                 status,
                 StatusCode::BAD_REQUEST,
@@ -409,18 +405,12 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "enable versioning");
         let versioned_path = format!("/v1/{account_name}/ver-live/obj.txt");
-        let (status, _, _) = send_swift_request(
-            Method::PUT,
-            &versioned_path,
-            &[("content-length", "2")],
-            b"v1",
-            Some(creds.clone()),
-            None,
-        )
-        .await;
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &versioned_path, &[("content-length", "2")], b"v1", Some(creds.clone()), None).await;
         assert_eq!(status, StatusCode::CREATED);
         let versioned_put_uri = signed_uri(&versioned_path, key, "PUT", future_expires);
-        let (status, _, _) = send_swift_request(Method::PUT, &versioned_put_uri, &[("content-length", "2")], b"v2", None, None).await;
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &versioned_put_uri, &[("content-length", "2")], b"v2", None, None).await;
         assert_eq!(status, StatusCode::CREATED, "TempURL PUT overwrite succeeds");
         let versions = versioning::list_object_versions(&account_name, "ver-live", "obj.txt", "ver-archive", &creds)
             .await

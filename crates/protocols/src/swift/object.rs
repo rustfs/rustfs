@@ -1935,7 +1935,10 @@ mod tests {
         );
         headers.insert("x-object-meta-description", "safe".parse().expect("valid metadata value"));
         headers.insert("x-object-meta-x-delete-at", "1".parse().expect("valid metadata value"));
-        headers.insert("x-object-meta-x-object-symlink-target", "other/object".parse().expect("valid metadata value"));
+        headers.insert(
+            "x-object-meta-x-object-symlink-target",
+            "other/object".parse().expect("valid metadata value"),
+        );
         headers.insert("x-object-meta-x-object-manifest", "other/prefix".parse().expect("valid metadata value"));
         headers.insert("x-object-meta-x-swift-slo", "true".parse().expect("valid metadata value"));
         let metadata = swift_user_metadata(&headers).expect("custom metadata should be detected");
@@ -1959,7 +1962,10 @@ mod tests {
         );
         assert_eq!(metadata.get("description").map(String::as_str), Some("safe"));
         assert_eq!(metadata.get("x-amz-meta-x-delete-at").map(String::as_str), Some("1"));
-        assert_eq!(metadata.get("x-amz-meta-x-object-symlink-target").map(String::as_str), Some("other/object"));
+        assert_eq!(
+            metadata.get("x-amz-meta-x-object-symlink-target").map(String::as_str),
+            Some("other/object")
+        );
         assert_eq!(metadata.get("x-amz-meta-x-object-manifest").map(String::as_str), Some("other/prefix"));
         assert_eq!(metadata.get("x-amz-meta-x-swift-slo").map(String::as_str), Some("true"));
         for bare in [
@@ -2015,7 +2021,10 @@ mod tests {
             swift_response_user_metadata_key("x-amz-meta-x-object-symlink-target"),
             Some("x-object-symlink-target")
         );
-        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-object-manifest"), Some("x-object-manifest"));
+        assert_eq!(
+            swift_response_user_metadata_key("x-amz-meta-x-object-manifest"),
+            Some("x-object-manifest")
+        );
         assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-swift-slo"), Some("x-swift-slo"));
         assert_eq!(swift_response_user_metadata_key("description"), Some("description"));
         assert_eq!(swift_response_user_metadata_key("x-rustfs-internal-actual-size"), None);

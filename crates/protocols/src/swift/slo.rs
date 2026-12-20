@@ -327,12 +327,7 @@ where
     Ok(manifest_bytes)
 }
 
-async fn load_slo_manifest(
-    account: &str,
-    container: &str,
-    object: &str,
-    creds: &Credentials,
-) -> Result<SLOManifest, SwiftError> {
+async fn load_slo_manifest(account: &str, container: &str, object: &str, creds: &Credentials) -> Result<SLOManifest, SwiftError> {
     let manifest_key = format!("{}.slo-manifest", object);
     let manifest_reader = object::get_object(account, container, &manifest_key, creds, None).await?;
     let manifest_bytes = read_manifest_bytes(manifest_reader.stream).await?;

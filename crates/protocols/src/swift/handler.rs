@@ -1258,15 +1258,8 @@ async fn handle_object_get(
 
     // Check if object is SLO (via metadata)
     if slo::is_slo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
-        return slo::handle_slo_get_scoped(
-            &final_account,
-            &final_container,
-            &final_object,
-            headers,
-            &credentials_opt,
-            container,
-        )
-        .await;
+        return slo::handle_slo_get_scoped(&final_account, &final_container, &final_object, headers, &credentials_opt, container)
+            .await;
     }
 
     // Check if object is DLO (via x-object-manifest metadata)
@@ -1397,14 +1390,8 @@ async fn handle_object_head(
     // the container covered by the TempURL signature.
     let credentials_opt = Some(credentials.clone());
     if info.user_defined.get("x-swift-slo").is_some_and(|value| value == "true") {
-        slo::validate_slo_scope_for_container(
-            &final_account,
-            &final_container,
-            &final_object,
-            &credentials_opt,
-            container,
-        )
-        .await?;
+        slo::validate_slo_scope_for_container(&final_account, &final_container, &final_object, &credentials_opt, container)
+            .await?;
     }
     if let Some(manifest_value) = info.user_defined.get("x-object-manifest") {
         ensure_tempurl_dlo_container(manifest_value, container)?;
