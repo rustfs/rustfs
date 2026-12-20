@@ -92,7 +92,7 @@ use rustfs_credentials::Credentials;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::mem::size_of;
 use time::OffsetDateTime;
@@ -2245,6 +2245,15 @@ impl Operation for HelpConfigKVHandler {
     }
 }
 
+fn parse_config_history_count(queries: &HashMap<String, String>) -> S3Result<usize> {
+    let value = queries
+        .get("count")
+        .ok_or_else(|| s3_error!(InvalidRequest, "missing count query parameter"))?;
+    value
+        .parse::<usize>()
+        .map_err(|_| s3_error!(InvalidRequest, "count query parameter must be a non-negative integer"))
+}
+
 pub struct ListConfigHistoryKVHandler {}
 
 #[async_trait::async_trait]
@@ -2252,12 +2261,7 @@ impl Operation for ListConfigHistoryKVHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let cred = validate_config_admin_request(&req).await?;
         let queries = extract_query_params(req.uri());
-        let count = queries
-            .get("count")
-            .ok_or_else(|| s3_error!(InvalidRequest, "missing count query parameter"))?
-            .parse::<usize>()
-            .map_err(ApiError::other)
-            .map_err(S3Error::from)?;
+        let count = parse_config_history_count(&queries)?;
         let entries = list_server_config_history(true, Some(count)).await?;
         let payload = serde_json::to_vec(&entries).map_err(ApiError::other).map_err(S3Error::from)?;
         let (body, content_type) = encode_config_payload(req.uri().path(), &cred.secret_key, payload, JSON_CONTENT_TYPE)?;
@@ -2469,6 +2473,24 @@ mod tests {
             .expect_err("a request without credentials must be rejected");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some("missing credentials"));
+    }
+
+    #[test]
+    fn config_history_count_rejects_malformed_values_as_invalid_request() {
+        let mut queries = HashMap::from([("count".to_string(), "25".to_string())]);
+        assert_eq!(parse_config_history_count(&queries).expect("valid count"), 25);
+
+        for value in ["abc", "-1", "", " 5"] {
+            queries.insert("count".to_string(), value.to_string());
+            let err = parse_config_history_count(&queries).expect_err("malformed count must be rejected");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest, "value {value:?}");
+            assert!(!err.message().unwrap_or_default().contains("invalid digit"));
+        }
+
+        queries.remove("count");
+        let missing = parse_config_history_count(&queries).expect_err("missing count must be rejected");
+        assert_eq!(missing.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(missing.message(), Some("missing count query parameter"));
     }
 
     #[test]
