@@ -1031,6 +1031,8 @@ pub struct ScannerBucketScanPlan {
     checkpoint_coverage_digest: DataUsageScanPlanDigest,
     /// Distributed coverage already includes the coordinator's producer generations.
     checkpoint_coverage_tracks_all_producers: bool,
+    /// Coordinator's local dirty-usage generation already bound into `bucket_coverage_digest`.
+    local_activity_dirty_usage_generation: Option<u64>,
     completed_checkpoint_cycle_floor: Option<ScannerPublicationFloor>,
     requires_full_scan: bool,
     service_cohort: Option<Arc<StdMutex<ScannerServiceCohort>>>,
@@ -1204,6 +1206,24 @@ fn scanner_bucket_cache_digest(
     hasher.update(scan_plan_digest.0);
     hasher.update(dirty_generation.to_be_bytes());
     DataUsageScanPlanDigest(hasher.finalize().into())
+}
+
+pub(crate) fn distributed_bucket_reuse_dirty_generation(
+    bucket_dirty_generation: Option<u64>,
+    checkpoint_coverage_tracks_all_producers: bool,
+    local_activity_dirty_usage_generation: Option<u64>,
+) -> Option<u64> {
+    if checkpoint_coverage_tracks_all_producers {
+        // Distributed `bucket_coverage_digest` already binds every producer's
+        // `dirty_usage_generation` in canonical host order. Only fold in a
+        // leader-local bucket dirty generation if it advanced after
+        // `activity_before` (or if the baseline generation is unavailable),
+        // so rotating leadership across quiet nodes does not discard
+        // unpublished completed pool/bucket snapshots.
+        bucket_dirty_generation.filter(|generation| local_activity_dirty_usage_generation.is_none_or(|seen| *generation > seen))
+    } else {
+        bucket_dirty_generation
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

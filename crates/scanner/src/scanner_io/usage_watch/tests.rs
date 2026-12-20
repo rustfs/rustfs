@@ -554,3 +554,58 @@ fn distributed_coverage_survives_leader_local_dirty_generation_changes_without_a
     after.insert("node-a".into(), written);
     assert_ne!(first.coverage, plan(&after, "node-b", 23).coverage);
 }
+
+#[test]
+fn distributed_reuse_survives_leader_rotation_and_fences_post_activity_local_writes() {
+    use crate::scanner::{scanner_activity_bucket_reuse_digest, scanner_activity_coverage_digest};
+    use crate::scanner_io::{ScannerBucketPlanDigests, distributed_bucket_reuse_dirty_generation};
+
+    let writer_a = crate::scanner::scanner_node_activity_for_tests("writer-a", 3, 12, true);
+    let writer_b = crate::scanner::scanner_node_activity_for_tests("writer-b", 7, 23, true);
+    let from_node_a = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.into(), writer_a.clone()),
+        ("node-b".into(), writer_b.clone()),
+    ]);
+    let from_node_b = BTreeMap::from([(LOCAL_SCANNER_ACTIVITY_NODE.into(), writer_b), ("node-a".into(), writer_a)]);
+
+    let build_plans = |snapshot: &ScannerActivitySnapshot, local: &str, local_dirty: Option<u64>, seen: Option<u64>| {
+        let reuse = DataUsageScanPlanDigest(scanner_activity_bucket_reuse_digest(snapshot, local));
+        let coverage = DataUsageScanPlanDigest(scanner_activity_coverage_digest(snapshot, local));
+        let reuse_dirty = distributed_bucket_reuse_dirty_generation(local_dirty, true, seen);
+        ScannerBucketPlanDigests::from_work_plans(reuse, coverage, reuse_dirty, true)
+    };
+
+    // Quiet leader rotation: node-a saw local dirty gen 12, node-b saw local dirty gen 23;
+    // both are already bound inside `scanner_activity_bucket_reuse_digest`, so unpublished
+    // completed bucket snapshots remain reusable across leader handoff.
+    let plan_a = build_plans(&from_node_a, "node-a", Some(12), Some(12));
+    let plan_b = build_plans(&from_node_b, "node-b", Some(23), Some(23));
+    assert_eq!(plan_a.coverage, plan_b.coverage);
+    assert_eq!(
+        plan_a.reuse, plan_b.reuse,
+        "rotating scanner leadership on a quiet distributed cluster must preserve completed bucket reuse plans"
+    );
+
+    // Fail closed if a local write landed after `activity_before` (`24 > 23`) or if the
+    // coordinator baseline generation is missing (`None`).
+    let post_activity_write = build_plans(&from_node_b, "node-b", Some(24), Some(23));
+    assert_ne!(
+        plan_a.reuse, post_activity_write.reuse,
+        "a local write after activity_before must invalidate reuse"
+    );
+    let missing_baseline = build_plans(&from_node_b, "node-b", Some(23), None);
+    assert_ne!(
+        plan_a.reuse, missing_baseline.reuse,
+        "missing local activity dirty generation must fail closed"
+    );
+
+    // Any producer mutation visible in `activity_before` invalidates both reuse and coverage.
+    let mut after_remote_write = from_node_b;
+    after_remote_write.insert("node-a".into(), crate::scanner::scanner_node_activity_for_tests("writer-a", 4, 13, true));
+    let plan_after_write = build_plans(&after_remote_write, "node-b", Some(23), Some(23));
+    assert_ne!(plan_a.reuse, plan_after_write.reuse);
+    assert_ne!(plan_a.coverage, plan_after_write.coverage);
+
+    // Standalone (`tracks_all = false`) always retains the local dirty generation.
+    assert_eq!(distributed_bucket_reuse_dirty_generation(Some(12), false, Some(12)), Some(12));
+}

@@ -1414,6 +1414,9 @@ where
                 checkpoint_coverage_digest,
                 checkpoint_coverage_tracks_all_producers: activity_verified
                     && local_node != crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE,
+                local_activity_dirty_usage_generation: crate::scanner::scanner_activity_local_dirty_usage_generation(
+                    &activity_before,
+                ),
                 completed_checkpoint_cycle_floor,
                 requires_full_scan,
                 service_cohort: service_cohort.clone(),

@@ -1471,6 +1471,12 @@ pub(crate) fn scanner_dirty_usage_acknowledgements(snapshot: &ScannerActivitySna
         .collect()
 }
 
+pub(crate) fn scanner_activity_local_dirty_usage_generation(snapshot: &ScannerActivitySnapshot) -> Option<u64> {
+    snapshot
+        .get(LOCAL_SCANNER_ACTIVITY_NODE)
+        .map(|activity| activity.dirty_usage_generation)
+}
+
 pub(crate) fn scanner_activity_dirty_usage_state_for_host<'a>(
     snapshot: &'a ScannerActivitySnapshot,
     host: &str,
