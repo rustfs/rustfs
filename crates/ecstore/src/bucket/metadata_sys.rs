@@ -2704,6 +2704,49 @@ pub(crate) async fn has_authoritative_never_versioned_state(bucket: &str) -> Res
     bucket_meta_sys.has_authoritative_never_versioned_state(bucket).await
 }
 
+/// Recheck versioning under the same lifecycle and metadata fences as the
+/// foreground delete. Reacquiring the bucket namespace here could deadlock
+/// when the object name is the bucket name.
+pub(crate) async fn historical_delete_incarnation_in(
+    ctx: &crate::runtime::instance::InstanceContext,
+    bucket: &str,
+    opts: &ObjectOptions,
+) -> Option<Uuid> {
+    let sys = bucket_metadata_sys_of(ctx).ok()?.read().await.clone();
+    let store = sys.object_store_if_live()?;
+    let snapshot = opts.object_lock_config_snapshot.as_ref()?;
+    if ctx.lock_manager().is_disabled()
+        || !store.single_pool()
+        || !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)
+    {
+        return None;
+    }
+    let expected = opts.expected_bucket_incarnation_id?;
+    let guard = snapshot.metadata_transaction_guard_for(store.id, bucket, Some(expected))?;
+    if guard.is_released() {
+        return None;
+    }
+    let BucketMetadataAuthority::Authoritative(metadata) = sys
+        .read_authoritative_metadata_from_disk_under_guard(bucket, &guard, None)
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    (metadata.bucket_incarnation_sidecar
+        && metadata.bucket_incarnation_id == expected
+        && metadata.versioning_config.is_none()
+        && metadata.versioning_config_xml.is_empty()
+        && metadata
+            .xml_config_unreadable_len(super::metadata::BUCKET_VERSIONING_CONFIG)
+            .is_none()
+        && matches!(
+            object_lock_config_state_from_authoritative_metadata(&metadata),
+            Ok(ObjectLockConfigState::ConfirmedAbsent)
+        ))
+    .then(|| snapshot.validated_bucket_incarnation_for(store.id, bucket, Some(expected)))?
+}
+
 pub(crate) async fn has_authoritative_never_versioned_state_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,

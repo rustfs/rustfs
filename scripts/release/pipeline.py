@@ -19,6 +19,7 @@ import zipfile
 
 import candidate as c
 import release_gate
+import signing
 import verify_cert_verdict
 
 sys.path.insert(0, str(c.ROOT / "scripts"))
@@ -393,6 +394,7 @@ def complete_seal(run_id, expected, report, directory):
                 checksum = hashlib.file_digest(stream, algorithm).hexdigest()
             checksums.append(f"{checksum}  {name}")
         (directory / f"{algorithm.upper()}SUMS").write_text("\n".join(checksums) + "\n")
+    signing.sign_release_assets(directory, inputs["version"])
     c.write_json(directory / "release-manifest.json", {
         "schema": 1, "stage": "complete", "inputs_sha256": c.digest(inputs), "candidate": candidate,
         "summary": summary, "files": file_records(directory), "complete_run_id": current["id"],

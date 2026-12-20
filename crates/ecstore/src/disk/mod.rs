@@ -694,7 +694,7 @@ impl Disk {
                     journal: journal.clone(),
                 };
                 let (mut results, work_limit_exceeded) = disk
-                    .try_finish_and_finalize_prepared_delete_batch(volume, &[item], work_budget.as_deref())
+                    .try_finish_and_finalize_prepared_delete_batch(volume, vec![item], work_budget.as_deref())
                     .await?;
                 if work_limit_exceeded && !results.first().copied().unwrap_or(false) {
                     return Err(DiskError::DeleteRecoveryWorkLimit);
@@ -744,14 +744,14 @@ impl Disk {
     pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
         &self,
         volume: &str,
-        items: &[FinishPreparedDeleteBatchItem],
+        items: Vec<FinishPreparedDeleteBatchItem>,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
         published_states: Vec<Option<local::delete_recovery::LocalPublishedDeleteState>>,
     ) -> Result<local::delete_recovery::PreparedDeleteBatchFinalizeOutcome> {
         match self {
             Self::Local(disk) => {
-                disk.try_finish_and_finalize_prepared_delete_batch(volume, items, namespace_owner, work_budget, published_states)
+                disk.try_finish_and_finalize_prepared_delete_batch(volume, &items, namespace_owner, work_budget, published_states)
                     .await
             }
             Self::Remote(disk) => {
@@ -858,7 +858,7 @@ impl Disk {
         let local_budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
         let states = (0..items.len()).map(|_| None).collect();
         let outcome = self
-            .try_finish_and_finalize_prepared_delete_batch(volume, &items, None, local_budget.clone(), states)
+            .try_finish_and_finalize_prepared_delete_batch(volume, items, None, local_budget.clone(), states)
             .await?;
         let visited = match (max_entries, local_budget) {
             (Some(limit), Some(budget)) => limit.saturating_sub(budget.remaining()),
@@ -3369,7 +3369,80 @@ pub struct DeleteRecoveryJournal {
     pub predecessors: Vec<Uuid>,
 }
 
+pub(crate) const SPLIT_DELETE_PROOF: &str = "split-delete-proof";
+
+/// Bind the two exact generations admitted under the same namespace lock.
+/// The journal already persists the delete request on every prepared drive.
+pub(crate) fn split_delete_proof(live: &DeleteRecoveryVersionIdentity, marker: &DeleteRecoveryVersionIdentity) -> String {
+    format!(
+        "{}{}",
+        hex_simd::encode_to_string(live.metadata_digest, hex_simd::AsciiCase::Lower),
+        split_marker_binding(marker, live.data_dir.unwrap_or_default())
+    )
+}
+
+fn split_marker_binding(marker: &DeleteRecoveryVersionIdentity, dir: Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(marker.metadata_digest)
+        .chain_update(dir.as_bytes())
+        .finalize();
+    hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower)
+}
+
 impl DeleteRecoveryJournal {
+    pub(crate) fn split_marker_dir(&self) -> Option<Uuid> {
+        let ([request], [marker]) = (self.requests.as_slice(), self.original_versions.as_slice()) else {
+            return None;
+        };
+        let dir = request.data_dir.filter(|dir| !dir.is_nil() && *dir != self.transaction)?;
+        let proof = rustfs_utils::http::metadata_compat::get_consistent_str(&request.metadata, SPLIT_DELETE_PROOF)?;
+        (marker.deleted
+            && marker.version_id.is_none()
+            && request.version_id.is_none()
+            && !request.deleted
+            && !request.mark_deleted
+            && !request.tier_free_version()
+            && self.target_digest.is_none()
+            && self.deleted_versions == [Uuid::nil()]
+            && self.bucket_incarnation.is_some_and(|id| !id.is_nil())
+            && request.mod_time == marker.mod_time
+            && proof.len() == 128
+            && proof.ends_with(&split_marker_binding(marker, dir)))
+        .then_some(dir)
+    }
+
+    pub(crate) fn matches_split_peer(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
+        let ([request], [original], [other]) = (self.requests.as_slice(), self.original_versions.as_slice(), current) else {
+            return false;
+        };
+        if request.version_id.is_some()
+            || request.deleted
+            || request.mark_deleted
+            || request.tier_free_version()
+            || self.target_digest.is_some()
+            || self.deleted_versions != [Uuid::nil()]
+            || self.bucket_incarnation.is_none_or(|id| id.is_nil())
+            || original.deleted == other.deleted
+            || original.version_id.is_some()
+            || other.version_id.is_some()
+        {
+            return false;
+        }
+        let (live, marker) = if original.deleted {
+            (other, original)
+        } else {
+            (original, other)
+        };
+        live.data_dir.is_some()
+            && request.data_dir == live.data_dir
+            && request.mod_time == marker.mod_time
+            && marker.data_dir.is_none()
+            && live.mod_time.zip(marker.mod_time).is_some_and(|(a, b)| a < b)
+            && rustfs_utils::http::metadata_compat::get_consistent_str(&request.metadata, SPLIT_DELETE_PROOF)
+                .is_some_and(|proof| proof == split_delete_proof(live, marker))
+    }
+
     fn is_superseded_null_generation(local: &DeleteRecoveryVersionIdentity, original: &DeleteRecoveryVersionIdentity) -> bool {
         local.version_id.is_none_or(|id| id.is_nil())
             && original.version_id.is_none_or(|id| id.is_nil())
@@ -3399,6 +3472,11 @@ impl DeleteRecoveryJournal {
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
         if self.requests.is_empty() {
             return false;
+        }
+        if self.requests.len() == 1
+            && rustfs_utils::http::metadata_compat::contains_key_str(&self.requests[0].metadata, SPLIT_DELETE_PROOF)
+        {
+            return self.original_digest.is_some() && (current == self.original_versions || self.matches_split_peer(current));
         }
         let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
         for version in &self.original_versions {
@@ -3556,6 +3634,9 @@ impl DeleteRecoveryJournal {
                 != authority.deleted_versions.iter().collect::<std::collections::HashSet<_>>()
         {
             return false;
+        }
+        if authority.matches_split_peer(&self.original_versions) {
+            return true;
         }
         let sources: std::collections::HashMap<_, _> = self
             .original_versions

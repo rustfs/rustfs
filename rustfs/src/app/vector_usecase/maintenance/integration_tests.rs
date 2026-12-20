@@ -661,6 +661,119 @@ fn fresh_control() -> VectorMaintenanceControl {
 
 #[test]
 #[serial_test::serial]
+fn vector_create_recovery_skips_a_published_intent() {
+    use crate::app::storage_api::test::RUSTFS_META_BUCKET;
+
+    run_large_stack_test("vector-create-recovery-superseded", || async {
+        let (_fixture, executor, catalog, entry, control) = fixture().await;
+        let head = entry.head();
+        let identity = head.resource_identity();
+        let key = format!(
+            "{}{}/create-intent.json",
+            catalog
+                .paths()
+                .table_entries_prefix(identity.storage_bucket_id(), head.namespace()),
+            head.name().as_str()
+        );
+        let mut intent = executor
+            .source
+            .backend
+            .read_object(RUSTFS_META_BUCKET, &key)
+            .await
+            .unwrap()
+            .expect("published create intent");
+        // Discovery saw a shorter revision before the entry became active.
+        assert!(intent.data.pop().is_some());
+        let stale = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key).unwrap(), &intent).unwrap();
+        let result = execute_vector_maintenance_action(
+            catalog.as_ref().clone(),
+            VectorMaintenancePreparationAction::PrepareRecovery {
+                resource: VectorMaintenanceResourceV1::try_new(identity, head.namespace(), head.name()).unwrap(),
+                kind: VectorMaintenanceKind::CreateRecovery,
+                expected_source: VectorMaintenanceSourceV1::try_new(VectorMaintenanceSourceKind::CreateIntent, (&stale).into())
+                    .unwrap(),
+            },
+            VectorMaintenanceExecutionContext {
+                identity: executor.source.identity.clone(),
+                source: executor.source.clone(),
+                executor: Arc::new(executor),
+            },
+            control,
+        )
+        .await
+        .expect("stale discovery must not poison the scheduler");
+        assert!(matches!(
+            result,
+            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
+        ));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_create_recovery_rechecks_the_pending_revision() {
+    use crate::app::storage_api::test::RUSTFS_META_BUCKET;
+    use crate::table_catalog::test_support::TestCatalogObjectBackend;
+
+    run_large_stack_test("vector-create-recovery-recheck", || async {
+        let (_fixture, _, live, entry, _) = fixture().await;
+        let head = entry.head();
+        let identity = head.resource_identity();
+        let bucket = identity.vector_bucket().expect("Vector bucket").clone();
+        let key = format!(
+            "{}{}/create-intent.json",
+            live.paths()
+                .table_entries_prefix(identity.storage_bucket_id(), head.namespace()),
+            head.name().as_str()
+        );
+        let published = live
+            .backend()
+            .read_object(RUSTFS_META_BUCKET, &key)
+            .await
+            .unwrap()
+            .expect("published intent");
+        let mut reserved: VectorIndexCreateIntentV1 = serde_json::from_slice(&published.data).unwrap();
+        reserved.phase = VectorIndexCreatePhase::Reserved;
+        reserved.published_head = None;
+        reserved.candidate = None;
+        let bytes = serde_json::to_vec(&reserved).unwrap();
+        assert!(bytes.len() < published.data.len());
+
+        let backend = TestCatalogObjectBackend::default();
+        backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(identity.storage_bucket_id().to_owned(), bucket.clone());
+        let catalog = ObjectTableCatalogStore::for_vector_scope(backend.clone(), bucket)
+            .await
+            .unwrap();
+        backend.seed_object(RUSTFS_META_BUCKET, &key, bytes).await;
+        let snapshot = catalog
+            .read_vector_maintenance_resource(identity, head.namespace(), head.name())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.state(), VectorMaintenanceResourceState::Pending);
+        let expected = snapshot.source_intent().expect("pending intent reference");
+        let copy = || MaintenanceExecutor::copy_pending_create_source(&catalog, &snapshot, expected);
+
+        // A single missing read is not proof that the resource disappeared.
+        *backend.missing_read_object_path.lock().await = Some(key.clone());
+        assert!(matches!(copy().await, Err(TableCatalogStoreError::NotFound(_))));
+
+        // Keep the original discovery snapshot while changing the source before
+        // each exact copy. Both a larger revision and absence supersede it.
+        backend.seed_object(RUSTFS_META_BUCKET, &key, published.data).await;
+        assert!(matches!(copy().await, Err(TableCatalogStoreError::Conflict(_))));
+        backend.delete_object(RUSTFS_META_BUCKET, &key).await.unwrap();
+        assert!(matches!(copy().await, Err(TableCatalogStoreError::Conflict(_))));
+        assert!(backend.state.lock().await.objects.is_empty(), "no stale source was copied");
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_maintenance_deleted_gc_reuses_complete_proof_after_first_batch() {
     use crate::app::storage_api::object_usecase::StorageObjectOptions;
     use crate::app::storage_api::object_usecase::contract::object::ObjectOperations;
@@ -1909,8 +2022,6 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                     let slot_live = crate::runtime_sources::ServerContextSlot::new();
                     assert!(slot_live.install(fixture.app.clone()));
                     fixture.service.server = slot_live.clone();
-                    let shutdown_live = CancellationToken::new();
-                    let runtime_live = spawn(slot_live.clone(), None, &shutdown_live);
 
                     let direct_id = populate_and_age_index(&fixture, "reclaim.direct").await;
                     let usage_direct = observed_bucket_accounted_usage(&fixture.app, &bucket).await;
@@ -1921,7 +2032,8 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         "immediate quota overlay must reflect exact populated index usage"
                     );
 
-                    // Commit DeleteIndex; schedule_deleted_index notifies the live background worker immediately.
+                    // Bind the queue after fixture writes so discovery cannot race a changing catalog head.
+                    let mut live = build_scheduler(fixture.app.clone(), 16, Some(slot_live.text_build_requests.clone())).await;
                     fixture
                         .execute(Request::DeleteIndex(
                             serde_json::from_value(json!({
@@ -1932,6 +2044,14 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         ))
                         .await
                         .unwrap();
+
+                    // Prove the notification starts work before either scheduler can discover the deletion.
+                    let shutdown_live = CancellationToken::new();
+                    assert_eq!(live.start_ready(&shutdown_live).await.unwrap(), 1);
+                    let defaults = VectorMaintenanceRuntimeConfig::default();
+                    let runtime_live = CatalogBackgroundTask::start_fallible(&shutdown_live, move |cancellation| {
+                        run_vector(live, slot_live, defaults.discovery_interval, defaults.pass_admission_budget, cancellation)
+                    });
 
                     // Race a duplicate scheduler concurrently against the live background worker.
                     let mut duplicate_scheduler = build_scheduler(fixture.app.clone(), 16, None).await;

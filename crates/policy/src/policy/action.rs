@@ -373,7 +373,7 @@ pub enum S3Action {
     DeleteBucketPolicyAction,
     #[strum(serialize = "s3:DeleteBucketPublicAccessBlock")]
     DeleteBucketPublicAccessBlockAction,
-    #[strum(serialize = "s3:DeleteBucketCors")]
+    #[strum(to_string = "s3:DeleteBucketCors", serialize = "s3:DeleteBucketCORS")]
     DeleteBucketCorsAction,
     #[strum(serialize = "s3:DeleteObject")]
     DeleteObjectAction,
@@ -385,7 +385,7 @@ pub enum S3Action {
     GetBucketPolicyAction,
     #[strum(serialize = "s3:GetBucketPublicAccessBlock")]
     GetBucketPublicAccessBlockAction,
-    #[strum(serialize = "s3:GetBucketCors")]
+    #[strum(to_string = "s3:GetBucketCors", serialize = "s3:GetBucketCORS")]
     GetBucketCorsAction,
     #[strum(serialize = "s3:GetBucketAcl")]
     GetBucketAclAction,
@@ -431,7 +431,7 @@ pub enum S3Action {
     PutBucketPolicyAction,
     #[strum(serialize = "s3:PutBucketPublicAccessBlock")]
     PutBucketPublicAccessBlockAction,
-    #[strum(serialize = "s3:PutBucketCors")]
+    #[strum(to_string = "s3:PutBucketCors", serialize = "s3:PutBucketCORS")]
     PutBucketCorsAction,
     #[strum(serialize = "s3:PutObject")]
     PutObjectAction,

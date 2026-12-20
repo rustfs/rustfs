@@ -147,6 +147,26 @@ where
 }
 
 impl SetDisks {
+    /// A single uncertain drive can hide a file, even after the namespace
+    /// quorum has decided absence. Inspect every present volume physically.
+    pub(crate) async fn has_only_empty_subquorum_volumes(&self, bucket: &str) -> Result<bool> {
+        let disks = self.disk_inventory().await;
+        if disks.is_empty() || disks.len() != self.set_drive_count {
+            return Err(Error::ErasureReadQuorum);
+        }
+        let read_quorum = disks.len().div_ceil(2);
+        let volumes = futures::future::try_join_all(disks.into_iter().map(|disk| async move {
+            let disk = disk.ok_or(DiskError::DiskNotFound)?;
+            match disk.stat_volume(bucket).await {
+                Ok(_) => disk.is_bucket_directory_empty(bucket).await.map(Some),
+                Err(DiskError::VolumeNotFound) => Ok(None),
+                Err(err) => Err(err),
+            }
+        }))
+        .await?;
+        Ok(!volumes.contains(&Some(false)) && volumes.iter().flatten().count() < read_quorum)
+    }
+
     pub(crate) async fn ensure_no_bucket_files(&self, bucket: &str) -> Result<()> {
         let disks = self.disk_inventory().await;
         if disks.is_empty() {

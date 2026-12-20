@@ -2742,6 +2742,24 @@ fn delete_paths_are_independent<'a>(names: impl Iterator<Item = &'a str>, fold_c
         .all(|path| path.match_indices('/').all(|(end, _)| !paths.contains(&path[..end])))
 }
 
+// A single source-read wave can share one prepare, publish and finalize fan-out.
+// Keep repeated keys on their own schedule so they can release their locks early.
+fn can_share_delete_source_wave(objects: &[ObjectToDelete], config: &DeleteReplicationConfigSnapshot) -> bool {
+    objects.len() <= crate::object_api::BULK_DELETE_SOURCE_READS
+        && config.versioning_config().status.is_none()
+        && config.replication_config().is_none()
+        && objects.iter().all(|object| {
+            object.version_id.is_none()
+                && object.expected_identity.is_none()
+                && !object.synthetic_version_id
+                && !rustfs_utils::path::is_dir_object(&object.object_name)
+        })
+        && delete_paths_are_independent(
+            objects.iter().map(|object| object.object_name.as_str()),
+            cfg!(any(windows, target_os = "macos")),
+        )
+}
+
 #[cfg(test)]
 fn delete_lock_windows(objects: Vec<ObjectToDelete>, distributed: bool) -> Vec<Vec<(usize, ObjectToDelete)>> {
     delete_lock_windows_with_max_keys(objects, distributed, BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS)
@@ -7326,6 +7344,18 @@ impl ECStore {
             .expect("delete config installed");
         let distributed = self.ctx.is_dist_erasure().await;
         if !self.should_window_bulk_delete(bucket, &objects, &opts, config).await {
+            return self.delete_batch_under_bucket_guards(bucket, objects, opts).await;
+        }
+
+        if distributed
+            && self.single_pool()
+            && self.pools[0].disk_set.len() == 1
+            && !opts.replication_request
+            && !opts.data_movement
+            && can_share_delete_source_wave(&objects, config)
+        {
+            // DeleteSource metadata batching also depends on the window I/O budget.
+            opts.bulk_delete_io_budget.get_or_insert_with(Arc::default);
             return self.delete_batch_under_bucket_guards(bucket, objects, opts).await;
         }
 
@@ -17278,6 +17308,41 @@ mod batch_delete_lock_tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn distributed_bulk_delete_shares_one_source_wave_only_for_independent_plain_keys() {
+        let plain = DeleteReplicationConfigSnapshot::default();
+        let mut objects: Vec<_> = (0..=crate::object_api::BULK_DELETE_SOURCE_READS)
+            .map(|i| ObjectToDelete {
+                object_name: format!("group/key-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        assert!(!can_share_delete_source_wave(&objects, &plain));
+        assert!(can_share_delete_source_wave(
+            &objects[..crate::object_api::BULK_DELETE_SOURCE_READS],
+            &plain
+        ));
+        objects.truncate(10);
+        assert!(can_share_delete_source_wave(&objects, &plain));
+        for status in ["Enabled", "Suspended"] {
+            let config = DeleteReplicationConfigSnapshot::from_configs_for_test(
+                rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+                    status: Some(status.to_owned()),
+                    ..Default::default()
+                },
+                None,
+            );
+            assert!(!can_share_delete_source_wave(&objects, &config));
+        }
+        objects[9].version_id = Some(Uuid::new_v4());
+        assert!(!can_share_delete_source_wave(&objects, &plain));
+        objects[9].version_id = None;
+        for name in ["group/key-0", "group/key-0/child", "group//key", "group/dir__XLDIR__"] {
+            objects[9].object_name = name.to_owned();
+            assert!(!can_share_delete_source_wave(&objects, &plain), "{name}");
+        }
     }
 
     #[test]

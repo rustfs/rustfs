@@ -1897,6 +1897,21 @@ impl ECStore {
         )
     }
 
+    /// Check only the selected set. A different pool's absence cannot certify
+    /// a configuration entry on this replacement.
+    ///
+    /// # Errors
+    /// Returns a storage error if the object lock or metadata read fails.
+    pub async fn replacement_iam_remnant(&self, object: &str, opts: &HealOpts, targets: &[String]) -> Result<bool> {
+        let (Some(pool), Some(set)) = (opts.pool, opts.set) else {
+            return Ok(false);
+        };
+        let Some(set) = self.pools.get(pool).and_then(|p| p.disk_set.get(set)) else {
+            return Ok(false);
+        };
+        Ok(set.replacement_iam_remnant(object, targets).await?)
+    }
+
     pub(super) fn handle_heal_bucket<'a>(
         &'a self,
         bucket: &'a str,

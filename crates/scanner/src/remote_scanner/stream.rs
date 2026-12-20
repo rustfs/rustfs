@@ -1487,7 +1487,7 @@ async fn scan_and_persist_local_bucket_with_store(
                         .as_ref()
                         .is_some_and(|before| cache.durable_scan_progress().advanced_from(before)),
                     resource_deferred: cache.info.scan_resource_deferred,
-                    observation: supports_complete_observation
+                    observation: (supports_complete_observation && cache.info.scan_observation_recorded_this_turn)
                         .then(|| cache.completed_bucket_observation().cloned().map(Box::new))
                         .flatten(),
                 })));
