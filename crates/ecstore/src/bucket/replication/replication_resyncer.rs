@@ -668,8 +668,22 @@ fn located_replica_matches(identity: Option<&ReplicaIdentity<'_>>, located: &Loc
     match identity.evidence(head.e_tag(), head.content_length(), head.last_modified()) {
         Some(ReplicaEvidence::Etag) => true,
         Some(ReplicaEvidence::Shape) => located.by != LocatedBy::CurrentVersion,
-        None => false,
+        None => recorded_replica_size_matches(identity, located),
     }
+}
+
+/// The ledger names a replica by the id the target assigned when it was
+/// uploaded, so only proof of different bytes refutes it: two plain MD5 ETags
+/// that differ. A replica uploaded in a part layout the source ETag does not
+/// describe reports another ETag for the same bytes; its exact size confirms
+/// it instead.
+fn recorded_replica_size_matches(identity: &ReplicaIdentity<'_>, located: &LocatedReplica) -> bool {
+    let (LocatedBy::Ledger { source_size: Some(size) }, ReplicaIdentity::Etag(source_etag)) = (located.by, identity) else {
+        return false;
+    };
+    size >= 0
+        && located.head.content_length() == Some(size)
+        && !single_part_replica_etag_mismatch(Some(source_etag), located.head.e_tag())
 }
 
 /// A definite permission denial of `ListObjectVersions`, as opposed to a
@@ -758,6 +772,55 @@ fn ledger_target_version_id(user_defined: &HashMap<String, String>, arn: &str) -
     ledger.get(arn).cloned()
 }
 
+/// How many former targets' recorded ids one lookup tries.
+const FORMER_TARGET_VERSION_IDS_MAX: usize = 4;
+
+/// Target version ids the ledger recorded for this object version under
+/// targets the bucket no longer has. A target that is removed and added again
+/// gets a new ARN, while the id its bucket assigned to the replica stays
+/// recorded under the former one; on that bucket the id still addresses the
+/// replica exactly, whatever its ETag. Ids recorded for targets the bucket
+/// still publishes a client for belong to other buckets and are skipped; the
+/// cache alone is read, because reloading the bucket's targets for an ARN
+/// that is gone would replace every client in use. Empty when the ledger is
+/// inconsistent.
+async fn former_target_version_ids(bucket: &str, user_defined: &HashMap<String, String>, arn: &str) -> Vec<String> {
+    let (ledger, corrupt) = replication_target_versions(user_defined);
+    if corrupt {
+        return Vec::new();
+    }
+    let mut recorded: Vec<_> = ledger
+        .into_iter()
+        .filter(|(recorded_arn, version_id)| recorded_arn != arn && version_id != "null")
+        .collect();
+    recorded.sort();
+    let mut former = Vec::new();
+    for (recorded_arn, version_id) in recorded {
+        if former.len() == FORMER_TARGET_VERSION_IDS_MAX {
+            break;
+        }
+        if former.contains(&version_id)
+            || ReplicationTargetStore::published_target_client(bucket, &recorded_arn)
+                .await
+                .is_some()
+        {
+            continue;
+        }
+        former.push(version_id);
+    }
+    former
+}
+
+/// Whether the target stored `head` no earlier than the source version was
+/// written, as every replica of it is. A record carried over from the version
+/// this one was copied from names a replica that is older.
+fn replica_not_older_than_source(head: &HeadObjectOutput, source: &ObjectInfo) -> bool {
+    match (head.last_modified(), source.mod_time) {
+        (Some(written), Some(mod_time)) => written.secs() >= mod_time.unix_timestamp(),
+        _ => false,
+    }
+}
+
 /// The source side of a replica lookup: which version is being matched and
 /// what the source already recorded about it on this target.
 struct ReplicaSource<'a> {
@@ -766,6 +829,9 @@ struct ReplicaSource<'a> {
     version_id: Option<Uuid>,
     identity: Option<ReplicaIdentity<'a>>,
     ledger_version_id: Option<&'a str>,
+    /// The source version as stored, when the caller has read it: its size
+    /// and the ids recorded for former targets.
+    source_object: Option<&'a ObjectInfo>,
     origin_replay_object: Option<&'a ObjectInfo>,
 }
 
@@ -850,8 +916,10 @@ fn replica_head_fallback<'a>(
             version_id: source_version_id,
             identity,
             ledger_version_id,
+            source_object,
             origin_replay_object,
         } = source;
+        let source_size = source_object.and_then(|info| info.get_actual_size().ok());
         let format_mismatch = is_version_id_format_mismatch(err);
         if !format_mismatch && !head_object_not_found(err) {
             return None;
@@ -871,15 +939,55 @@ fn replica_head_fallback<'a>(
                     return Some(Ok(Some(LocatedReplica {
                         head,
                         version_id: Some(ledger_version_id.to_string()),
-                        by: LocatedBy::Ledger {
-                            source_size: origin_replay_object.and_then(|info| info.get_actual_size().ok()),
-                        },
+                        by: LocatedBy::Ledger { source_size },
                     })));
                 }
                 // The recorded version is gone: fall through to content identity
                 // before concluding that the replica is missing.
                 Err(e) if head_object_not_found(&e) || is_version_id_format_mismatch(&e) => {}
                 Err(e) => return Some(Err(e)),
+            }
+        }
+        // A target that adopts source ids would have answered the source id,
+        // and a fresh write has no replica to find (`content_identity`).
+        if tgt_client.uses_replica_source_version_marker()
+            && let Some(siblings) = content_identity
+            && let Some(source_object) = source_object
+        {
+            // A target added again after its removal has no ledger entry of
+            // its own yet, but its bucket still holds the replica under the
+            // id recorded for the former target. That id is exact where
+            // content identity is not: same-size encrypted generations share
+            // a shape, and some replicas report another ETag than the source.
+            let former = former_target_version_ids(source_bucket, &source_object.user_defined, &tgt_client.arn).await;
+            // A same-content sibling without a record of its own may already
+            // have adopted this replica for this target by content; a second
+            // owner would let either one's permanent delete remove it.
+            let claimed = if former.is_empty() {
+                HashSet::new()
+            } else {
+                siblings
+                    .claimed_target_versions(source_bucket, object, source_version_id, &tgt_client.arn)
+                    .await
+            };
+            for former_version_id in former.into_iter().filter(|id| !claimed.contains(id)) {
+                match head_object_for_worker(tgt_client, &tgt_client.bucket, object, Some(former_version_id.clone())).await {
+                    Ok(head) => {
+                        let written_for_this_version = replica_not_older_than_source(&head, source_object);
+                        let located = LocatedReplica {
+                            head,
+                            version_id: Some(former_version_id),
+                            by: LocatedBy::Ledger { source_size },
+                        };
+                        if written_for_this_version && located_replica_matches(identity.as_ref(), &located) {
+                            tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+                            return Some(Ok(Some(located)));
+                        }
+                    }
+                    // Recorded on another bucket: unknown here.
+                    Err(e) if head_object_not_found(&e) || is_version_id_format_mismatch(&e) => {}
+                    Err(e) => return Some(Err(e)),
+                }
             }
         }
         if tgt_client.uses_replica_source_version_marker()
@@ -2614,6 +2722,7 @@ fn verify_resync_head_result<'a>(
                         version_id: roi.version_id,
                         identity,
                         ledger_version_id: ledger_version_id.as_deref(),
+                        source_object: source,
                         origin_replay_object: None,
                     },
                     Some(&NoSiblingLedger),
@@ -6651,6 +6760,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                             version_id: self.version_id,
                             identity,
                             ledger_version_id: ledger_version_id.as_deref(),
+                            source_object: Some(&object_info),
                             origin_replay_object: (write == ReplicaWrite::Replay).then_some(&object_info),
                         },
                         content_identity,
@@ -7379,6 +7489,7 @@ fn resolve_replicate_all_action<'a>(
                         version_id: roi.version_id,
                         identity,
                         ledger_version_id: ledger_version_id.as_deref(),
+                        source_object: Some(&object_info),
                         // An unavailable client can leave a failed target with no
                         // write record. Heal must not adopt an unrelated version by
                         // content while that target's transfer is still unsettled.
@@ -8717,6 +8828,38 @@ mod tests {
     }
 
     #[test]
+    fn recorded_replica_with_another_part_layout_matches_by_size() {
+        // The source ETag is a single MD5, the replica was uploaded in parts.
+        let identity = ReplicaIdentity::Etag("9a0364b9e99bb480dd25e1f0284c8555");
+        let head = |etag: &str| HeadObjectOutput::builder().e_tag(etag).content_length(42).build();
+        let mut located = LocatedReplica {
+            head: head("00112233445566778899aabbccddeeff-2"),
+            version_id: Some("minted".to_string()),
+            by: LocatedBy::Ledger { source_size: Some(42) },
+        };
+        assert!(located_replica_matches(Some(&identity), &located));
+        located.by = LocatedBy::Ledger { source_size: Some(43) };
+        assert!(!located_replica_matches(Some(&identity), &located), "another size is another object");
+        located.by = LocatedBy::Ledger { source_size: None };
+        assert!(!located_replica_matches(Some(&identity), &located), "no size to compare");
+        for by in [
+            LocatedBy::ContentIdentity,
+            LocatedBy::AmbiguousContent,
+            LocatedBy::CurrentVersion,
+        ] {
+            located.by = by;
+            assert!(!located_replica_matches(Some(&identity), &located), "{by:?} carries no recorded id");
+        }
+        // Two plain MD5 ETags that differ prove different bytes, recorded or not.
+        located = LocatedReplica {
+            head: head("00112233445566778899aabbccddeeff"),
+            version_id: Some("minted".to_string()),
+            by: LocatedBy::Ledger { source_size: Some(42) },
+        };
+        assert!(!located_replica_matches(Some(&identity), &located));
+    }
+
+    #[test]
     fn persisted_offline_and_ambiguous_targets_retain_mrf_entry() {
         assert!(!ReplicationAttemptDisposition::PersistedTargetNeedsRetry.consumes_mrf_entry());
 
@@ -9750,6 +9893,361 @@ mod tests {
             target.version_identity_capability(),
             VersionIdentityCapability::MintsOwn,
             "a target that rejects the source id mints its own ids"
+        );
+    }
+
+    const FORMER_TARGET_ARN: &str = "arn:rustfs:replication:us-east-1:target:former";
+    const MULTIPART_REPLICA_ETAG: &str = "00112233445566778899aabbccddeeff-2";
+
+    /// Record `version_id` in the source ledger under `arn`.
+    fn record_target_version(object_info: &mut ObjectInfo, arn: &str, version_id: &str) {
+        let mut user_defined = (*object_info.user_defined).clone();
+        insert_str(
+            &mut user_defined,
+            &format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{arn}"),
+            version_id.to_string(),
+        );
+        object_info.user_defined = Arc::new(user_defined);
+    }
+
+    /// A plaintext version written before the scripted replicas, in a full
+    /// copy, with `version_id` recorded for `arn`.
+    fn formerly_replicated(arn: &str, version_id: &str) -> (ReplicateObjectInfo, ObjectInfo) {
+        let (mut roi, mut object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        object_info.mod_time = Some(OffsetDateTime::from_unix_timestamp(replica_written_secs() - 1).expect("valid timestamp"));
+        record_target_version(&mut object_info, arn, version_id);
+        (roi, object_info)
+    }
+
+    /// A target that rejects source ids (400), holds one replica under
+    /// `DRIFTED_ASSIGNED_VERSION_ID` with `replica_etag`, and lists `listed`.
+    fn spawn_recorded_replica_target(
+        replica_etag: &'static str,
+        listed: &'static [(&'static str, &'static str)],
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        spawn_scripted_target_server(usize::MAX, move |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return etag_versions_response(listed);
+            }
+            if line.starts_with("HEAD ") && line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                return etag_head_response(DRIFTED_ASSIGNED_VERSION_ID, replica_etag);
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return etag_head_response(OTHER_BYTES_ID, OTHER_ETAG);
+            }
+            empty_response("500 Unexpected")
+        })
+    }
+
+    #[tokio::test]
+    async fn readded_target_reuses_the_version_recorded_for_the_former_target() {
+        // rustfs#10480: the target was removed and added again, so this
+        // version has no ledger entry under the new ARN. The replica reports
+        // another ETag than the source (uploaded in parts), so the listing
+        // has no content match and the version used to be uploaded again.
+        let (endpoint, server) = spawn_recorded_replica_target(MULTIPART_REPLICA_ETAG, &[(OTHER_BYTES_ID, OTHER_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(
+            matches!(action, Some((ReplicationAction::None, _))),
+            "the replica recorded for the former target must not be uploaded again: {action:?} {seen:?}"
+        );
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        assert_eq!(
+            rinfo.target_version_id.as_deref(),
+            Some(DRIFTED_ASSIGNED_VERSION_ID),
+            "the id is recorded for the new ARN"
+        );
+        assert_eq!(seen.len(), 2, "HEAD by source id, HEAD by the recorded id: {seen:?}");
+        assert!(!seen.iter().any(|line| line.contains("versions")), "no listing is needed: {seen:?}");
+        assert_eq!(target.version_identity_capability(), VersionIdentityCapability::MintsOwn);
+    }
+
+    #[tokio::test]
+    async fn readded_target_reuses_recorded_versions_of_same_size_encrypted_generations() {
+        // Two encrypted generations of one size share a shape, so content
+        // identity cannot tell their replicas apart and re-sent both.
+        static VERSIONS: &[(&str, i64)] = &[("gen-b", 4), ("gen-a", 4)];
+        let (endpoint, server) = spawn_computed_etag_target(2, VERSIONS);
+        let target = test_target_client(endpoint);
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        let (mut roi, mut object_info) = encrypted_roi_and_object(replica_written_secs() - 1);
+        roi.op_type = ReplicationType::ExistingObject;
+        record_target_version(&mut object_info, FORMER_TARGET_ARN, "gen-a");
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(matches!(action, Some((ReplicationAction::None, _))), "{action:?}");
+        assert_eq!(rinfo.target_version_id.as_deref(), Some("gen-a"));
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(
+            seen[1].contains("versionId=gen-a"),
+            "HEAD by source id, HEAD by the recorded id: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_version_converges_through_the_former_target_record() {
+        // A lookup error during the full copy left this version FAILED for
+        // the new ARN. No upload carries its write marker, so the marker
+        // lookup could never confirm the replica the former target recorded.
+        let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let (roi, mut object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        object_info.replication_status_internal = Some(format!("{}=FAILED;", target.arn));
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(
+            matches!(action, Some((ReplicationAction::None, _))),
+            "{action:?} {:?} {seen:?}",
+            rinfo.error
+        );
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        assert_eq!(rinfo.target_version_id.as_deref(), Some(DRIFTED_ASSIGNED_VERSION_ID));
+        assert_eq!(seen.len(), 2, "HEAD by source id, HEAD by the recorded id: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn version_recorded_on_another_bucket_falls_back_to_content_identity() {
+        // The former target pointed at another bucket: its id means nothing
+        // here (400), and the lookup carries on as without the record.
+        let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, "4_z_minted_by_another_bucket");
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(matches!(action, Some((ReplicationAction::None, _))), "{action:?} {seen:?}");
+        assert_eq!(rinfo.target_version_id.as_deref(), Some(DRIFTED_ASSIGNED_VERSION_ID));
+        assert_eq!(
+            seen.len(),
+            4,
+            "HEAD by source id, HEAD by the foreign id, listing, HEAD of the match: {seen:?}"
+        );
+        assert!(seen[1].contains("4_z_minted_by_another_bucket"), "{}", seen[1]);
+    }
+
+    #[tokio::test]
+    async fn recorded_version_holding_other_bytes_is_not_adopted() {
+        // Both ETags are plain MD5s and differ: the recorded id does not hold
+        // this version's bytes, so it is uploaded.
+        let (endpoint, server) = spawn_recorded_replica_target(OTHER_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, OTHER_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?} {seen:?}");
+        assert!(rinfo.target_version_id.is_none(), "{:?}", rinfo.target_version_id);
+    }
+
+    #[tokio::test]
+    async fn readded_target_that_answers_404_reuses_the_former_record() {
+        // A target that answers an unknown id with 404 gives no sign that it
+        // mints its own ids; the former record does.
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.starts_with("HEAD ") && line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                return etag_head_response(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG);
+            }
+            if line.starts_with("HEAD ") {
+                return empty_response("404 Not Found");
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint);
+        let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(matches!(action, Some((ReplicationAction::None, _))), "{action:?}");
+        assert_eq!(rinfo.target_version_id.as_deref(), Some(DRIFTED_ASSIGNED_VERSION_ID));
+        assert_eq!(server.join().expect("test HTTP server should finish").len(), 2);
+        assert_eq!(target.version_identity_capability(), VersionIdentityCapability::MintsOwn);
+    }
+
+    #[tokio::test]
+    async fn former_record_a_sibling_already_claims_is_left_to_the_sibling() {
+        // A same-content older version without a record of its own adopted
+        // this replica for the new ARN by content. A second owner would let
+        // either version's permanent delete remove the other's replica, so
+        // this version is uploaded.
+        let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_replicate_all_action(
+            ReplicateAllActionContext {
+                write: ReplicaWrite::Replay,
+                siblings: &ClaimedBySibling(DRIFTED_ASSIGNED_VERSION_ID),
+                roi: &roi,
+                tgt_client: &target,
+                bucket: &roi.bucket,
+                object: &roi.name,
+                start_time: OffsetDateTime::now_utc(),
+                ssec_audit_required: false,
+            },
+            object_info,
+            &mut rinfo,
+        )
+        .await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?} {seen:?}");
+        assert!(rinfo.target_version_id.is_none(), "{:?}", rinfo.target_version_id);
+        assert!(
+            !seen.iter().any(|line| line.contains(DRIFTED_ASSIGNED_VERSION_ID)),
+            "the sibling's replica must not be read as this version's: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_write_does_not_look_for_a_former_record() {
+        // A version restored by copying an older one carries that version's
+        // record. Its first upload must happen: the record names the older
+        // version's replica.
+        let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let (mut roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        roi.op_type = ReplicationType::Object;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_replicate_all_action(
+            ReplicateAllActionContext {
+                write: ReplicaWrite::Initial,
+                siblings: &NoSiblingLedger,
+                roi: &roi,
+                tgt_client: &target,
+                bucket: &roi.bucket,
+                object: &roi.name,
+                start_time: OffsetDateTime::now_utc(),
+                ssec_audit_required: false,
+            },
+            object_info,
+            &mut rinfo,
+        )
+        .await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?} {seen:?}");
+        assert!(
+            !seen.iter().any(|line| line.contains(DRIFTED_ASSIGNED_VERSION_ID)),
+            "a fresh write must not read the former record: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn former_record_of_a_replica_older_than_the_version_is_not_adopted() {
+        // The recorded replica was stored before this version was written, so
+        // it is the replica of the version this one was copied from.
+        let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(OTHER_BYTES_ID, OTHER_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let (roi, mut object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        object_info.mod_time = Some(OffsetDateTime::from_unix_timestamp(replica_written_secs() + 60).expect("valid timestamp"));
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?} {seen:?}");
+        assert!(rinfo.target_version_id.is_none(), "{:?}", rinfo.target_version_id);
+    }
+
+    #[tokio::test]
+    async fn failed_read_of_a_former_record_is_retried_instead_of_re_sending() {
+        // 503 says nothing about the replica: carrying on to the listing
+        // could re-send a version the bucket holds.
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            if line.starts_with("HEAD ") && line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                return empty_response("503 Service Unavailable");
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint.clone());
+        let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(action.is_none(), "a failed read must not re-send the version: {action:?} {seen:?}");
+        assert!(rinfo.error.is_some(), "{rinfo:?}");
+        assert!(
+            seen.iter()
+                .all(|line| line.starts_with("HEAD ") && line.contains("versionId=")),
+            "no listing and no current-version fallback: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn target_that_adopts_source_ids_is_not_asked_for_a_former_record() {
+        // 404 for the source id on an adopting target is a real miss.
+        let (endpoint, server) = spawn_scripted_target_server(1, |line| {
+            if line.starts_with("HEAD ") {
+                return empty_response("404 Not Found");
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint);
+        target.record_version_identity_capability(VersionIdentityCapability::Adopts);
+        let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?}");
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 1, "HEAD by source id only: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn version_recorded_for_a_configured_target_is_not_tried() {
+        // Another target the bucket still has points at another bucket; its
+        // id is never sent to this one.
+        let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(OTHER_BYTES_ID, OTHER_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let configured = test_target_client("http://127.0.0.1:1".to_string());
+        register_test_target(&configured).await;
+        let (roi, object_info) = formerly_replicated(&configured.arn, DRIFTED_ASSIGNED_VERSION_ID);
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?} {seen:?}");
+        assert!(
+            !seen.iter().any(|line| line.contains(DRIFTED_ASSIGNED_VERSION_ID)),
+            "an id recorded for a configured target must not be requested: {seen:?}"
         );
     }
 
