@@ -1223,6 +1223,31 @@ pub(super) fn missing_marker_preserves_child_prefix(journal: &DeleteRecoveryJour
             .all(|request| request.deleted && request.version_id.is_some_and(|id| !id.is_nil()))
 }
 
+// After restoring markers, rollback removes and syncs the backup and
+// target before retiring PREPARED. Recognize only that exact set of IDs.
+// This permits inspection, not settlement: replay still needs the successor
+// decision and the creation quorum for every marker.
+fn published_marker_rollback(journal: &DeleteRecoveryJournal, current: &FileMeta) -> bool {
+    if !(2..=1000).contains(&journal.requests.len())
+        || current.versions.len() != journal.requests.len()
+        || !journal.data_dirs.is_empty()
+        || journal.bucket_incarnation.is_none_or(|id| id.is_nil())
+        || !journal.original_versions.iter().any(|v| !v.deleted)
+    {
+        return false;
+    }
+    let mut ids = HashSet::with_capacity(journal.requests.len());
+    for r in &journal.requests {
+        if r.deleted || r.mark_deleted || r.tier_free_version() || !r.version_id.is_some_and(|id| !id.is_nil() && ids.insert(id))
+        {
+            return false;
+        }
+    }
+    current.versions.iter().all(|v| {
+        v.header.version_type == rustfs_filemeta::VersionType::Delete && v.header.version_id.is_some_and(|id| ids.remove(&id))
+    })
+}
+
 enum RecoveryDataDirectory {
     Journal,
     Original,
@@ -1295,6 +1320,7 @@ pub(super) fn inspection_with_markers_bounded(
             && before.is_none()
             && target.is_none()
             && current_digest == journal.as_ref().and_then(|j| j.target_digest));
+    let current_meta = current.as_deref().map(FileMeta::load).transpose()?;
     if let Some(journal) = &journal {
         if (!finished
             && journal.target_digest != target_digest
@@ -1302,7 +1328,10 @@ pub(super) fn inspection_with_markers_bounded(
                 && !committed
                 && before.is_none()
                 && journal.original_digest.is_some()
-                && current_digest == journal.original_digest))
+                && (current_digest == journal.original_digest
+                    || current_meta
+                        .as_ref()
+                        .is_some_and(|meta| published_marker_rollback(journal, meta)))))
             || target_digest.is_some_and(|hash| journal.target_digest != Some(hash))
             || backup_digest.is_some_and(|hash| journal.original_digest != Some(hash))
         {
@@ -1312,7 +1341,6 @@ pub(super) fn inspection_with_markers_bounded(
             FileMeta::load(bytes)?;
         }
     }
-    let current_meta = current.as_deref().map(FileMeta::load).transpose()?;
     let before_meta = before.as_deref().map(FileMeta::load).transpose()?;
     // A live reference identifies this key's directory but cannot authorize a
     // staged shard. Journal provenance also detects overlap with a later generation.
@@ -3687,10 +3715,90 @@ impl LocalDisk {
                     return Ok(inspected);
                 }
             }
-            DeleteRecoveryAction::FinalizeCommit => {
-                if observed.state != DeleteRecoveryState::CommitFinished {
-                    return Err(DiskError::DiskOngoingReq);
-                }
+            DeleteRecoveryAction::FinalizeCommit | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. } => {
+                let retire = if let DeleteRecoveryAction::RollbackMarkersAfterPurge { successor, markers } = &action {
+                    Box::pin(async {
+                        // Verify the local successor before publishing anything. Never
+                        // copy xl.meta.bkp: it contains an already purged payload.
+                        let decision = self
+                            .delete_recovery_inspect_owned(volume, object, *successor, owner.clone())
+                            .await?;
+                        let purge = decision.journal.as_ref().ok_or(DiskError::OutdatedXLMeta)?;
+                        if observed.state != DeleteRecoveryState::NewPrepared
+                            || decision.state != DeleteRecoveryState::CommitFinished
+                            || !decision.commit_data_safe
+                            || !purge.predecessors.contains(&transaction)
+                            || purge.bucket_incarnation.is_none_or(|id| id.is_nil())
+                            || purge.bucket_incarnation != journal.bucket_incarnation
+                            || purge.target_digest.is_some()
+                            || !journal.data_dirs.is_empty()
+                            || markers.len() != journal.requests.len()
+                            || markers.len() < 2
+                            || markers.len() > 1000
+                            || observed.current_digest != decision.current_digest
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let mut meta = FileMeta::new();
+                        for marker in markers {
+                            let id = marker.version_id.filter(|v| !v.is_nil()).ok_or(DiskError::OutdatedXLMeta)?;
+                            if !marker.is_canonical_delete_marker()
+                                || !marker.mark_deleted
+                                || marker.tier_free_version()
+                                || marker
+                                    .delete_marker_incarnation()
+                                    .is_some_and(|id| Some(id) != journal.bucket_incarnation)
+                                || purge.deleted_versions.contains(&id)
+                                || !journal
+                                    .requests
+                                    .iter()
+                                    .any(|r| r.version_id == Some(id) && !r.deleted && !r.mark_deleted && !r.tier_free_version())
+                                || meta.delete_version(marker)?.is_some()
+                            {
+                                return Err(DiskError::OutdatedXLMeta);
+                            }
+                        }
+                        let restored = meta
+                            .versions
+                            .iter()
+                            .map(|v| generation(v.into_fileinfo(volume, object, true)?))
+                            .collect::<Result<Vec<_>>>()?;
+                        if restored.len() != markers.len()
+                            || restored.iter().any(|v| !v.deleted)
+                            || !journal.original_versions.iter().all(|v| {
+                                crate::disk::purges_generation(purge, v)
+                                    || (restored.contains(v) && crate::disk::purges_generation(journal, v))
+                            })
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        if observed.current_digest.is_none() {
+                            if observed.backup_digest.is_none() || observed.backup_digest != journal.original_digest {
+                                return Err(DiskError::OutdatedXLMeta);
+                            }
+                            self.write_all_meta_with_namespace_owner(
+                                volume,
+                                &format!("{object}/{STORAGE_FORMAT_FILE}"),
+                                Bytes::from(meta.marshal_msg()?),
+                                true,
+                                owner.clone(),
+                            )
+                            .await?;
+                        } else if observed.current_versions != restored {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        Ok::<_, DiskError>(())
+                    })
+                    .await?;
+                    // Keep the preparation until backup removal is durable. A retry
+                    // after publication recognizes exactly the same marker list.
+                    PREPARED
+                } else {
+                    if observed.state != DeleteRecoveryState::CommitFinished {
+                        return Err(DiskError::DiskOngoingReq);
+                    }
+                    DELETE_QUORUM_COMMITTED_FILE
+                };
                 let bucket_path = self.io_get_bucket_path(volume)?;
                 let mut file_leases = Vec::with_capacity(5);
                 for name in [
@@ -3700,11 +3808,14 @@ impl LocalDisk {
                     PREPARED,
                     FINISHED,
                 ] {
+                    if name == retire {
+                        continue;
+                    }
                     let path = rollback.join(name);
                     let lease = os::acquire_namespace_mutation_lease_with_owner(&path, owner.clone()).await;
                     file_leases.push((name, path, lease));
                 }
-                let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
+                let receipt_path = rollback.join(retire);
                 let receipt_lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, owner.clone()).await;
                 let prune_paths: Vec<_> = rollback
                     .ancestors()
@@ -3740,7 +3851,7 @@ impl LocalDisk {
                     }
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &receipt_path);
-                    // The receipt remains authoritative until proof removal is
+                    // The decision or preparation remains authoritative until proof removal is
                     // durable and the pinned directory still owns this path.
                     #[cfg(target_os = "linux")]
                     if let Some(fd) = &rollback_fd
@@ -3748,7 +3859,7 @@ impl LocalDisk {
                     {
                         return Err(DiskError::OutdatedXLMeta.into());
                     }
-                    unlink_child_file(rollback_fd.as_ref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path)?;
+                    unlink_child_file(rollback_fd.as_ref(), retire, &receipt_path)?;
                     drop(rollback_fd);
                     for (dir_path, _) in &prune_dirs {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
