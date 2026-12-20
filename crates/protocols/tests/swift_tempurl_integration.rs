@@ -29,10 +29,11 @@ use rustfs_keystone::KEYSTONE_CREDENTIALS;
 use rustfs_protocols::swift::container::ContainerMapper;
 use rustfs_protocols::swift::handler::SwiftService;
 use rustfs_protocols::swift::tempurl::TempURL;
-use rustfs_protocols::swift::{MetadataUpdate, account};
+use rustfs_protocols::swift::{MetadataUpdate, account, object, versioning};
 use rustfs_s3_types::Body as S3Body;
 use rustfs_test_utils::TestECStoreEnv;
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 use tower::ServiceExt;
 
 type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
@@ -235,6 +236,202 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "IP-bound TempURL rejects another client IP");
+
+        let scope_mapper = ContainerMapper::default();
+        for container in ["secret", "ver-live", "ver-archive"] {
+            env.make_bucket(&scope_mapper.swift_to_s3_bucket(container, project_id), false).await;
+        }
+        // Seed a secret object in another container plus same-container objects.
+        let secret_path = format!("/v1/{account_name}/secret/leak.txt");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &secret_path,
+            &[("content-length", "11")],
+            b"secret-data",
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let seed_path = format!("/v1/{account_name}/tempurl/hello.txt");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &seed_path,
+            &[("content-length", "13")],
+            b"hello tempurl",
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // Cross-container symlink, DLO and SLO manifests must not be followed by TempURL GET/HEAD.
+        let link_path = format!("/v1/{account_name}/tempurl/link.txt");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &link_path,
+            &[("content-length", "0"), ("x-object-symlink-target", "secret/leak.txt")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "seed cross-container symlink");
+        let local_link_path = format!("/v1/{account_name}/tempurl/local-link.txt");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &local_link_path,
+            &[("content-length", "0"), ("x-object-symlink-target", "hello.txt")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "seed same-container symlink");
+
+        let dlo_path = format!("/v1/{account_name}/tempurl/dlo-marker");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &dlo_path,
+            &[("content-length", "0"), ("x-object-manifest", "secret/")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "seed cross-container DLO");
+
+        let slo_path = format!("/v1/{account_name}/tempurl/slo-marker?multipart-manifest=put");
+        use md5::Digest as _;
+        let segment_etag = hex_simd::encode_to_string(
+            md5::Md5::digest(b"secret-data"),
+            hex_simd::AsciiCase::Lower,
+        );
+        let manifest = serde_json::to_vec(&json!({
+            "segments": [{
+                "path": "/secret/leak.txt",
+                "size_bytes": 11,
+                "etag": segment_etag,
+            }]
+        }))
+        .expect("serialize SLO manifest");
+        let content_length = manifest.len().to_string();
+        let (status, _, body) = send_swift_request(
+            Method::PUT,
+            &slo_path,
+            &[("content-length", content_length.as_str())],
+            &manifest,
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "seed cross-container SLO: {}", String::from_utf8_lossy(&body));
+
+        for object in ["link.txt", "dlo-marker", "slo-marker"] {
+            let path = format!("/v1/{account_name}/tempurl/{object}");
+            for method in [Method::GET, Method::HEAD] {
+                let uri = signed_uri(&path, key, method.as_str(), future_expires);
+                let (status, _, body) = send_swift_request(method.clone(), &uri, &[], &[], None, None).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{method} TempURL must reject cross-container target in {object}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+        }
+        let local_link_uri = signed_uri(&local_link_path, key, "GET", future_expires);
+        let (status, headers, body) = send_swift_request(Method::GET, &local_link_uri, &[], &[], None, None).await;
+        assert_eq!(status, StatusCode::OK, "same-container symlink remains readable via TempURL");
+        assert_eq!(body.as_ref(), b"hello tempurl");
+        assert!(headers.contains_key("x-symlink-target"));
+
+        // TempURL PUT rejects Swift control headers rather than letting the signed
+        // URL create symlinks, manifests, or expiration metadata.
+        let put_path = format!("/v1/{account_name}/tempurl/controlled.txt");
+        let put_uri = signed_uri(&put_path, key, "PUT", future_expires);
+        for (header, value) in [
+            ("x-object-symlink-target", "secret/leak.txt"),
+            ("x-object-manifest", "secret/"),
+            ("x-delete-at", "9999999999"),
+            ("x-delete-after", "60"),
+        ] {
+            let (status, _, body) = send_swift_request(
+                Method::PUT,
+                &put_uri,
+                &[("content-length", "4"), (header, value)],
+                b"nope",
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "TempURL PUT must reject {header}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // X-Object-Meta-* cannot smuggle bare Swift control keys into metadata.
+        let meta_path = format!("/v1/{account_name}/tempurl/meta.txt");
+        let meta_uri = signed_uri(&meta_path, key, "PUT", future_expires);
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &meta_uri,
+            &[
+                ("content-length", "10"),
+                ("x-object-meta-x-object-symlink-target", "secret/leak.txt"),
+                ("x-object-meta-x-object-manifest", "secret/"),
+            ],
+            b"meta-safe!",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let meta_get_uri = signed_uri(&meta_path, key, "GET", future_expires);
+        let (status, headers, body) = send_swift_request(Method::GET, &meta_get_uri, &[], &[], None, None).await;
+        assert_eq!(status, StatusCode::OK, "escaped metadata must not activate DLO/symlink behavior");
+        assert_eq!(body.as_ref(), b"meta-safe!");
+        assert!(!headers.contains_key("x-symlink-target"));
+
+        // TempURL PUT on a versioned container archives the overwritten version.
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-live"),
+            &[("x-versions-location", "ver-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "enable versioning");
+        let versioned_path = format!("/v1/{account_name}/ver-live/obj.txt");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &versioned_path,
+            &[("content-length", "2")],
+            b"v1",
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let versioned_put_uri = signed_uri(&versioned_path, key, "PUT", future_expires);
+        let (status, _, _) = send_swift_request(Method::PUT, &versioned_put_uri, &[("content-length", "2")], b"v2", None, None).await;
+        assert_eq!(status, StatusCode::CREATED, "TempURL PUT overwrite succeeds");
+        let versions = versioning::list_object_versions(&account_name, "ver-live", "obj.txt", "ver-archive", &creds)
+            .await
+            .expect("list archived versions");
+        assert_eq!(versions.len(), 1, "TempURL PUT must archive the overwritten version");
+        let mut reader = object::get_object(&account_name, "ver-archive", &versions[0], &creds, None)
+            .await
+            .expect("read archived version");
+        let mut archived = Vec::new();
+        reader.stream.read_to_end(&mut archived).await.expect("read archived body");
+        assert_eq!(archived, b"v1");
     }));
     runtime.block_on(handle).expect("TempURL integration task panicked");
 }

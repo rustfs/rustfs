@@ -1154,6 +1154,7 @@ fn resolve_symlink_chain<'a>(
     container: &'a str,
     object: &'a str,
     credentials: &'a Credentials,
+    allowed_container: &'a str,
     depth: u8,
     visited: std::collections::HashSet<crate::swift::symlink::SymlinkPath>,
 ) -> SymlinkResolutionFuture<'a> {
@@ -1175,12 +1176,28 @@ fn resolve_symlink_chain<'a>(
             let target_container = target.resolve_container(container);
             let target_object = target.object.clone();
 
+            // TempURL requests are signed for a single object path; a symlink
+            // must not escape the container covered by the signature.
+            if target_container != allowed_container {
+                return Err(SwiftError::Forbidden(
+                    "Symlink target is outside the container scoped by this TempURL".to_string(),
+                ));
+            }
+
             // Store the original target for the response header
             let target_header = target.to_header_value(container);
 
             // Recursively resolve the target (it might also be a symlink)
-            let (final_account, final_container, final_object, _) =
-                resolve_symlink_chain(account, target_container, &target_object, credentials, depth + 1, new_visited).await?;
+            let (final_account, final_container, final_object, _) = resolve_symlink_chain(
+                account,
+                target_container,
+                &target_object,
+                credentials,
+                allowed_container,
+                depth + 1,
+                new_visited,
+            )
+            .await?;
 
             // Return the final target, but keep the first-level symlink target for the header
             Ok((final_account, final_container, final_object, Some(target_header)))
@@ -1197,10 +1214,31 @@ fn resolve_symlink_chain_wrapper<'a>(
     container: &'a str,
     object: &'a str,
     credentials: &'a Credentials,
+    allowed_container: &'a str,
 ) -> SymlinkResolutionFuture<'a> {
-    Box::pin(
-        async move { resolve_symlink_chain(account, container, object, credentials, 0, std::collections::HashSet::new()).await },
-    )
+    Box::pin(async move {
+        resolve_symlink_chain(
+            account,
+            container,
+            object,
+            credentials,
+            allowed_container,
+            0,
+            std::collections::HashSet::new(),
+        )
+        .await
+    })
+}
+
+fn ensure_tempurl_dlo_container(manifest_value: &str, allowed_container: &str) -> Result<(), SwiftError> {
+    if let Some((manifest_container, _)) = manifest_value.split_once('/')
+        && manifest_container != allowed_container
+    {
+        return Err(SwiftError::Forbidden(
+            "DLO manifest is outside the container scoped by this TempURL".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Helper function for object GET operations
@@ -1211,19 +1249,29 @@ async fn handle_object_get(
     headers: &http::HeaderMap,
     credentials: &Credentials,
 ) -> Result<Response<Body>, SwiftError> {
-    // Resolve symlinks first (with loop detection)
+    // Resolve symlinks first (with loop detection), staying within the
+    // container covered by the TempURL signature.
     let (final_account, final_container, final_object, symlink_target) =
-        resolve_symlink_chain_wrapper(account, container, object, credentials).await?;
+        resolve_symlink_chain_wrapper(account, container, object, credentials, container).await?;
 
     let credentials_opt = Some(credentials.clone());
 
     // Check if object is SLO (via metadata)
     if slo::is_slo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
-        return slo::handle_slo_get(&final_account, &final_container, &final_object, headers, &credentials_opt).await;
+        return slo::handle_slo_get_scoped(
+            &final_account,
+            &final_container,
+            &final_object,
+            headers,
+            &credentials_opt,
+            container,
+        )
+        .await;
     }
 
     // Check if object is DLO (via x-object-manifest metadata)
     if let Some(manifest_value) = dlo::is_dlo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
+        ensure_tempurl_dlo_container(&manifest_value, container)?;
         return dlo::handle_dlo_get(&final_account, &final_container, &final_object, headers, &credentials_opt, manifest_value)
             .await;
     }
@@ -1338,11 +1386,30 @@ async fn handle_object_head(
     object: &str,
     credentials: &Credentials,
 ) -> Result<Response<Body>, SwiftError> {
-    // Resolve symlinks first (with loop detection)
+    // Resolve symlinks first (with loop detection), staying within the
+    // container covered by the TempURL signature.
     let (final_account, final_container, final_object, symlink_target) =
-        resolve_symlink_chain_wrapper(account, container, object, credentials).await?;
+        resolve_symlink_chain_wrapper(account, container, object, credentials, container).await?;
 
     let info = object::head_object(&final_account, &final_container, &final_object, credentials).await?;
+
+    // HEAD must not reveal metadata for manifests whose segments live outside
+    // the container covered by the TempURL signature.
+    let credentials_opt = Some(credentials.clone());
+    if info.user_defined.get("x-swift-slo").is_some_and(|value| value == "true") {
+        slo::validate_slo_scope_for_container(
+            &final_account,
+            &final_container,
+            &final_object,
+            &credentials_opt,
+            container,
+        )
+        .await?;
+    }
+    if let Some(manifest_value) = info.user_defined.get("x-object-manifest") {
+        ensure_tempurl_dlo_container(manifest_value, container)?;
+    }
+
     let object_size = info.get_actual_size().unwrap_or(info.size);
 
     let trans_id = generate_trans_id();
@@ -1379,6 +1446,17 @@ async fn handle_object_head(
         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
 }
 
+/// Headers that carry Swift object control state and must not be accepted on
+/// a TempURL PUT, where only the signed method, path, and body are authorized.
+const TEMPURL_FORBIDDEN_PUT_HEADERS: &[&str] = &[
+    "x-object-symlink-target",
+    "x-object-manifest",
+    "x-delete-at",
+    "x-delete-after",
+    "x-versions-location",
+    "x-remove-versions-location",
+];
+
 /// Helper function for object PUT operations
 async fn handle_object_put(
     account: &str,
@@ -1388,6 +1466,22 @@ async fn handle_object_put(
     headers: &http::HeaderMap,
     credentials: &Credentials,
 ) -> Result<Response<Body>, SwiftError> {
+    for header in TEMPURL_FORBIDDEN_PUT_HEADERS {
+        if headers.contains_key(*header) {
+            return Err(SwiftError::BadRequest(format!(
+                "Header '{header}' is not allowed on a TempURL PUT request"
+            )));
+        }
+    }
+
+    // Archive the current version before overwriting a versioned object, the
+    // same way an authenticated object PUT does.
+    if let Some(archive_container) = super::container::get_versions_location(account, container, credentials).await?
+        && object::head_object(account, container, object, credentials).await.is_ok()
+    {
+        super::versioning::archive_current_version(account, container, object, &archive_container, credentials).await?;
+    }
+
     // Convert HTTP body to AsyncRead stream using StreamReader
     use futures::StreamExt;
     use http_body_util::BodyExt;

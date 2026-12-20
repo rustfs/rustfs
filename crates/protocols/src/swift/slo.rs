@@ -327,6 +327,45 @@ where
     Ok(manifest_bytes)
 }
 
+async fn load_slo_manifest(
+    account: &str,
+    container: &str,
+    object: &str,
+    creds: &Credentials,
+) -> Result<SLOManifest, SwiftError> {
+    let manifest_key = format!("{}.slo-manifest", object);
+    let manifest_reader = object::get_object(account, container, &manifest_key, creds, None).await?;
+    let manifest_bytes = read_manifest_bytes(manifest_reader.stream).await?;
+    SLOManifest::from_json(&manifest_bytes)
+}
+
+fn validate_slo_container_scope(manifest: &SLOManifest, allowed_container: &str) -> Result<(), SwiftError> {
+    for segment in &manifest.segments {
+        let (segment_container, _) = parse_segment_path(&segment.path)?;
+        if segment_container != allowed_container {
+            return Err(SwiftError::Forbidden(
+                "SLO segment is outside the container scoped by this TempURL".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a TempURL-scoped SLO only references segments in its signed container.
+pub(crate) async fn validate_slo_scope_for_container(
+    account: &str,
+    container: &str,
+    object: &str,
+    credentials: &Option<Credentials>,
+    allowed_container: &str,
+) -> Result<(), SwiftError> {
+    let creds = credentials
+        .as_ref()
+        .ok_or_else(|| SwiftError::Unauthorized("Credentials required for SLO operations".to_string()))?;
+    let manifest = load_slo_manifest(account, container, object, creds).await?;
+    validate_slo_container_scope(&manifest, allowed_container)
+}
+
 /// Handle GET /v1/{account}/{container}/{object} for SLO
 pub async fn handle_slo_get(
     account: &str,
@@ -335,18 +374,41 @@ pub async fn handle_slo_get(
     headers: &HeaderMap,
     credentials: &Option<Credentials>,
 ) -> Result<Response<Body>, SwiftError> {
+    handle_slo_get_internal(account, container, object, headers, credentials, None).await
+}
+
+/// Handle TempURL-authenticated SLO GET, restricting segment reads to the
+/// container covered by the signed TempURL.
+pub(crate) async fn handle_slo_get_scoped(
+    account: &str,
+    container: &str,
+    object: &str,
+    headers: &HeaderMap,
+    credentials: &Option<Credentials>,
+    allowed_container: &str,
+) -> Result<Response<Body>, SwiftError> {
+    handle_slo_get_internal(account, container, object, headers, credentials, Some(allowed_container)).await
+}
+
+async fn handle_slo_get_internal(
+    account: &str,
+    container: &str,
+    object: &str,
+    headers: &HeaderMap,
+    credentials: &Option<Credentials>,
+    allowed_container: Option<&str>,
+) -> Result<Response<Body>, SwiftError> {
     // Require credentials
     let creds = credentials
         .as_ref()
         .ok_or_else(|| SwiftError::Unauthorized("Credentials required for SLO operations".to_string()))?;
 
     // 1. Load manifest
-    let manifest_key = format!("{}.slo-manifest", object);
-    let manifest_reader = object::get_object(account, container, &manifest_key, creds, None).await?;
+    let manifest = load_slo_manifest(account, container, object, creds).await?;
 
-    let manifest_bytes = read_manifest_bytes(manifest_reader.stream).await?;
-
-    let manifest = SLOManifest::from_json(&manifest_bytes)?;
+    if let Some(allowed_container) = allowed_container {
+        validate_slo_container_scope(&manifest, allowed_container)?;
+    }
 
     // 2. Parse Range header if present
     let range = if let Some(value) = headers.get("range") {

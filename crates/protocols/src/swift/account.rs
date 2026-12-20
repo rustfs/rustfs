@@ -211,6 +211,14 @@ pub async fn update_account_metadata(
 /// TempURL signatures are validated before any user credentials exist. The
 /// resulting credential carries only the account's project id so the object
 /// storage helpers enforce tenant isolation without requiring a user token.
+pub(crate) const TEMPURL_ACCESS_KEY_PREFIX: &str = "swift-tempurl:";
+
+/// Returns true when the credentials are the synthetic account-scoped identity
+/// created for a validated TempURL request rather than an authenticated user.
+pub(crate) fn is_tempurl_credentials(credentials: &Credentials) -> bool {
+    credentials.access_key.starts_with(TEMPURL_ACCESS_KEY_PREFIX)
+}
+
 pub(crate) fn tempurl_account_credentials(account: &str) -> SwiftResult<Credentials> {
     let project_id = account
         .strip_prefix("AUTH_")
@@ -219,7 +227,7 @@ pub(crate) fn tempurl_account_credentials(account: &str) -> SwiftResult<Credenti
     let mut claims = HashMap::new();
     claims.insert("keystone_project_id".to_string(), serde_json::json!(project_id));
     Ok(Credentials {
-        access_key: format!("swift-tempurl:{project_id}"),
+        access_key: format!("{TEMPURL_ACCESS_KEY_PREFIX}{project_id}"),
         claims: Some(claims),
         ..Default::default()
     })

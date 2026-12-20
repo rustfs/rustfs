@@ -190,9 +190,27 @@ fn is_reserved_swift_user_metadata_key(key: &str) -> bool {
     // sub-prefixes: outbound replication forwards bare stored `x-rustfs-*` /
     // `x-minio-*` keys verbatim as request headers, and storage paths inspect
     // bare vendor keys in `user_defined`.
-    rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-amz-")
+    if rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-amz-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-rustfs-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-minio-")
+    {
+        return true;
+    }
+    // Swift control metadata is read from bare keys in `user_defined`. Escaping
+    // them under the user-metadata prefix prevents X-Object-Meta-* headers from
+    // materializing expiration, symlink, manifest, or SLO state.
+    [
+        "x-delete-at",
+        "x-delete-after",
+        "x-object-symlink-target",
+        "x-object-manifest",
+        "x-swift-slo",
+        "x-slo-etag",
+        "x-slo-size",
+        "x-static-large-object",
+    ]
+    .iter()
+    .any(|reserved| key.eq_ignore_ascii_case(reserved))
 }
 
 fn stored_swift_user_metadata_key(key: &str) -> String {
@@ -1916,6 +1934,10 @@ mod tests {
             "zstd".parse().expect("valid metadata value"),
         );
         headers.insert("x-object-meta-description", "safe".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-delete-at", "1".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-object-symlink-target", "other/object".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-object-manifest", "other/prefix".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-swift-slo", "true".parse().expect("valid metadata value"));
         let metadata = swift_user_metadata(&headers).expect("custom metadata should be detected");
 
         assert_eq!(metadata.get("x-amz-meta-x-rustfs-internal-actual-size").map(String::as_str), Some("1"));
@@ -1936,11 +1958,19 @@ mod tests {
             Some("zstd")
         );
         assert_eq!(metadata.get("description").map(String::as_str), Some("safe"));
+        assert_eq!(metadata.get("x-amz-meta-x-delete-at").map(String::as_str), Some("1"));
+        assert_eq!(metadata.get("x-amz-meta-x-object-symlink-target").map(String::as_str), Some("other/object"));
+        assert_eq!(metadata.get("x-amz-meta-x-object-manifest").map(String::as_str), Some("other/prefix"));
+        assert_eq!(metadata.get("x-amz-meta-x-swift-slo").map(String::as_str), Some("true"));
         for bare in [
             "x-rustfs-internal-actual-size",
             "x-rustfs-replication-ssec-crc",
             "x-rustfs-replication-ssec-original-size",
             "x-rustfs-replication-compression",
+            "x-delete-at",
+            "x-object-symlink-target",
+            "x-object-manifest",
+            "x-swift-slo",
         ] {
             assert!(!metadata.contains_key(bare), "{bare} must not be stored bare");
         }
@@ -1980,6 +2010,13 @@ mod tests {
         );
         assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-amz-checksum"), Some("x-amz-checksum"));
         assert_eq!(swift_response_user_metadata_key("x-amz-meta-description"), Some("x-amz-meta-description"));
+        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-delete-at"), Some("x-delete-at"));
+        assert_eq!(
+            swift_response_user_metadata_key("x-amz-meta-x-object-symlink-target"),
+            Some("x-object-symlink-target")
+        );
+        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-object-manifest"), Some("x-object-manifest"));
+        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-swift-slo"), Some("x-swift-slo"));
         assert_eq!(swift_response_user_metadata_key("description"), Some("description"));
         assert_eq!(swift_response_user_metadata_key("x-rustfs-internal-actual-size"), None);
         assert_eq!(swift_response_user_metadata_key("x-minio-internal-actual-size"), None);
