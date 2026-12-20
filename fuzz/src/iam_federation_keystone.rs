@@ -137,10 +137,17 @@ pub fn fuzz_iam_federation_and_keystone(data: &[u8]) {
 }
 
 fn exercise_credentials_invariants(cred: &Credentials) {
-    let dbg = format!("{cred:?}");
-    if cred.secret_key.chars().count() >= 8 && cred.secret_key != cred.access_key && !cred.parent_user.contains(&cred.secret_key)
-    {
-        assert!(!dbg.contains(&cred.secret_key), "Credentials Debug leaked secret_key");
+    let _ = format!("{cred:?}");
+
+    // Deterministic Debug redaction check using an injected high-entropy canary secret_key
+    // so non-secret fields (e.g. `name`, `description`, `status`, struct/field identifiers) never false-positive.
+    const SECRET_CANARY: &str = "CANARY_CRED_SECRET_9941_DO_NOT_LEAK";
+    let mut canary_cred = cred.clone();
+    canary_cred.secret_key.clear();
+    let other_fields_json = serde_json::to_string(&canary_cred).unwrap_or_default();
+    if !other_fields_json.contains(SECRET_CANARY) {
+        canary_cred.secret_key = SECRET_CANARY.to_string();
+        assert!(!format!("{canary_cred:?}").contains(SECRET_CANARY), "Credentials Debug leaked secret_key");
     }
     if (cred.status == "off" || cred.is_expired() || cred.access_key.len() < 3 || cred.secret_key.len() < 8) && cred.is_valid() {
         panic!("invalid/expired/off Credentials reported is_valid() == true");
@@ -198,7 +205,8 @@ fn exercise_mfa_and_keystone_state_machines(u: &mut Unstructured<'_>) {
     let challenge = issue_challenge(ak, issued_at, &signing_key);
     assert!(validate_challenge(&challenge, ak, issued_at + 10, &signing_key).is_ok());
     assert!(validate_challenge(&challenge, ak, issued_at + CHALLENGE_TTL_SECONDS + 1, &signing_key).is_err());
-    assert!(validate_challenge(&challenge, "other-user", issued_at + 10, &signing_key).is_err());
+    let wrong_user = format!("{ak}#other");
+    assert!(validate_challenge(&challenge, &wrong_user, issued_at + 10, &signing_key).is_err());
     let mut wrong_key = signing_key;
     wrong_key[0] ^= 0x01;
     assert!(validate_challenge(&challenge, ak, issued_at + 10, &wrong_key).is_err());

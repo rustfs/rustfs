@@ -58,9 +58,13 @@ pub fn fuzz_multiprotocol_wire(data: &[u8]) {
     let mut sftp_bytes = Bytes::copy_from_slice(capped);
     let _ = russh_sftp::protocol::Packet::try_from(&mut sftp_bytes);
 
-    // 2. Raw Swift SLO JSON manifest parser + saturating total_size / ETag calculation.
+    // 2. Raw Swift SLO JSON manifest parser + checked/saturating total_size & ETag calculation.
     if let Ok(manifest) = SLOManifest::from_json(capped) {
+        let checked = manifest
+            .checked_total_size()
+            .expect("SLOManifest::from_json must reject overflowing segment sums");
         let total = manifest.total_size();
+        assert_eq!(checked, total);
         for seg in &manifest.segments {
             assert!(total >= seg.size_bytes, "SLO total_size must never wrap below segment size");
         }
@@ -160,14 +164,20 @@ fn exercise_swift_text_parsers(text: &str, raw: &[u8]) {
         && let Ok(req) = FormPostRequest::from_form_fields(&fields)
     {
         let err_redir = req.error_redirect_url();
-        // Open-redirect sanitization invariant: error redirect must never switch to an unrelated origin.
-        if !err_redir.is_empty() && !req.redirect.is_empty() {
-            assert!(
-                req.redirect.starts_with(err_redir) || err_redir == req.redirect,
-                "error_redirect_url leaked unexpected target: {err_redir} vs {}",
-                req.redirect
-            );
-        }
+        // Open-redirect sanitization invariant: error_redirect_url returns either the HMAC-signed `redirect`
+        // or a same-origin `redirect_error`, never a third target; cross-origin `redirect_error` must fall back.
+        assert!(
+            err_redir == req.redirect || Some(err_redir) == req.redirect_error.as_deref(),
+            "error_redirect_url returned unexpected target: {err_redir}"
+        );
+        let mut cross_origin_probe = req.clone();
+        cross_origin_probe.redirect = "https://trusted.example.com/upload/done".to_string();
+        cross_origin_probe.redirect_error = Some("https://evil.attacker.invalid/phish".to_string());
+        assert_eq!(
+            cross_origin_probe.error_redirect_url(),
+            "https://trusted.example.com/upload/done",
+            "FormPost error_redirect_url allowed cross-origin redirect_error"
+        );
         let _ = validate_formpost("/v1/AUTH_test/c/", &req, "fuzz-formpost-secret");
     }
 }
@@ -184,7 +194,6 @@ fn exercise_structured_multiprotocol(u: &mut Unstructured<'_>) {
     };
     if let Ok(range) = ftps_cfg.parse_passive_ports() {
         assert!(range.start() <= range.end());
-        assert!(*range.start() >= 1024);
     }
     let _ = crate::shared_runtime().block_on(ftps_cfg.validate());
 

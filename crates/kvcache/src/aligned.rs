@@ -18,9 +18,14 @@ use std::ops::{Deref, DerefMut};
 /// and every write and read covers whole blocks, as `O_DIRECT` requires.
 pub const BLOCK_SIZE: usize = 4096;
 
-/// Rounds `len` up to a whole number of blocks.
+/// Rounds `len` up to a whole number of blocks, saturating near `usize::MAX`.
 pub const fn round_up(len: usize) -> usize {
-    len.div_ceil(BLOCK_SIZE) * BLOCK_SIZE
+    len.div_ceil(BLOCK_SIZE).saturating_mul(BLOCK_SIZE)
+}
+
+/// Rounds `len` up to a whole number of blocks, returning `None` on overflow.
+pub const fn checked_round_up(len: usize) -> Option<usize> {
+    len.div_ceil(BLOCK_SIZE).checked_mul(BLOCK_SIZE)
 }
 
 /// A zeroed buffer whose address and length are block aligned. It

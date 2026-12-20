@@ -98,7 +98,8 @@ fn exercise_log_analyzer(raw: &[u8], text: &str) {
         assert!(report.bytes_fed <= opts.max_total_bytes);
     }
 
-    // Redaction & order-independence check with a synthetic sensitive log line + fuzzed events.
+    // 1a. Deterministic redaction check on an isolated synthetic sensitive log line so arbitrary
+    // fuzzed prose / non-boundary IPs / `target` fields cannot contaminate the canary assertion.
     let secret_ip = "10.203.45.67";
     // Use AWS's documented SigV4 example access key ID (excused by `scripts/check_embedded_secrets.sh`).
     let secret_ak = "AKIAIOSFODNN7EXAMPLE";
@@ -106,19 +107,27 @@ fn exercise_log_analyzer(raw: &[u8], text: &str) {
     let sensitive_line = format!(
         "{{\"timestamp\":\"2026-06-01T12:00:00Z\",\"level\":\"ERROR\",\"message\":\"auth failed from {secret_ip}\",\"fields\":{{\"access_key\":\"{secret_ak}\",\"bucket\":\"private-bkt\"}}}}"
     );
-    let mut all_events = synth_parser.feed(&sensitive_line, 1);
-    for ev in events.into_iter().take(8) {
-        // Clamp extreme out-of-range timestamps so timeline bucketing stays well-defined.
-        all_events.push(ev);
-    }
-
-    let engine = RuleEngine::new(seed_rule_set());
+    let synth_events = synth_parser.feed(&sensitive_line, 1);
     let analyze_opts = AnalyzeOptions {
         redact: true,
         ..AnalyzeOptions::default()
     };
-    let mut fwd = Analyzer::new(engine, analyze_opts);
-    for ev in &all_events {
+    let mut synth_analyzer = Analyzer::new(RuleEngine::new(seed_rule_set()), analyze_opts.clone());
+    for ev in &synth_events {
+        synth_analyzer.observe(ev.clone());
+    }
+    let synth_report = synth_analyzer.finalize(IngestReport::default());
+    let mut synth_json = Vec::new();
+    render(&synth_report, ReportFormat::Json, &mut synth_json).expect("render synthetic redacted JSON report");
+    let rendered_synth = String::from_utf8_lossy(&synth_json);
+    assert!(
+        !rendered_synth.contains(secret_ip) && !rendered_synth.contains(secret_ak) && !rendered_synth.contains("private-bkt"),
+        "redacted log-analyzer report leaked sensitive IP/access_key/bucket: {rendered_synth}"
+    );
+
+    // 1b. Exercise Analyzer + renderers over the arbitrary fuzzed event stream.
+    let mut fwd = Analyzer::new(RuleEngine::new(seed_rule_set()), analyze_opts);
+    for ev in events.into_iter().take(8) {
         // Clamp extreme out-of-range years so timeline bucketing never overflows.
         if ev
             .timestamp
@@ -127,19 +136,13 @@ fn exercise_log_analyzer(raw: &[u8], text: &str) {
         {
             continue;
         }
-        fwd.observe(ev.clone());
+        fwd.observe(ev);
     }
     let report_fwd = fwd.finalize(IngestReport::default());
-
     let mut out_json = Vec::new();
     render(&report_fwd, ReportFormat::Json, &mut out_json).expect("render redacted JSON report");
-    let rendered = String::from_utf8_lossy(&out_json);
-    assert!(
-        !rendered.contains(secret_ip)
-            && !rendered.contains(secret_ak)
-            && (text.contains("private-bkt") || !rendered.contains("private-bkt")),
-        "redacted log-analyzer report leaked sensitive IP/access_key/bucket: {rendered}"
-    );
+    let mut out_md = Vec::new();
+    let _ = render(&report_fwd, ReportFormat::Markdown, &mut out_md);
 }
 
 #[cfg(unix)]

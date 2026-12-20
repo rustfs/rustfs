@@ -58,7 +58,7 @@ pub fn select_effective_memory(host_total: u64, host_available: u64, cgroup: Opt
         },
         _ => EffectiveMemory {
             total_bytes: host_total,
-            available_bytes: host_available,
+            available_bytes: host_available.min(host_total),
             basis: MemoryBasis::Host,
         },
     }
@@ -163,5 +163,10 @@ mod tests {
 
         assert_eq!(effective.total_bytes, 2 * GIB);
         assert_eq!(effective.available_bytes, 2 * GIB);
+
+        let host_clamped = select_effective_memory(0, 1, None);
+        assert_eq!(host_clamped.basis, MemoryBasis::Host);
+        assert_eq!(host_clamped.total_bytes, 0);
+        assert_eq!(host_clamped.available_bytes, 0);
     }
 }
