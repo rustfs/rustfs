@@ -27,6 +27,26 @@ use rustfs_utils::http::headers::{AMZ_REQUEST_ID, REQUEST_ID_HEADER};
 use std::sync::Arc;
 use temp_env::{async_with_vars, with_vars};
 
+#[tokio::test]
+async fn background_drain_waits_for_spawned_deliveries_and_times_out() {
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    super::spawn_background(async move {
+        let _ = started_tx.send(());
+        release_rx.await.expect("test releases the background task");
+    });
+    started_rx.await.expect("background task starts");
+    assert!(
+        !super::drain_background_tasks(std::time::Duration::from_millis(20)).await,
+        "a pending background task must keep the drain waiting until the deadline"
+    );
+    release_tx.send(()).expect("release background task");
+    assert!(
+        super::drain_background_tasks(std::time::Duration::from_secs(1)).await,
+        "the drain completes after all spawned tasks finish"
+    );
+}
+
 #[cfg(feature = "diagnostic-read-version-caller")]
 #[tokio::test]
 async fn diagnostic_background_tasks_keep_existing_entry_across_nested_spawns() {

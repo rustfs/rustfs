@@ -875,6 +875,50 @@ pub(crate) async fn run_startup_shutdown_sequence(
 
         info!(
             target: "rustfs::main::handle_shutdown",
+            event = EVENT_PROFILING_SHUTDOWN,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "Profiling shutdown started"
+        );
+        crate::startup_runtime_hooks::shutdown_profiling_runtime();
+
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_SERVER_SHUTDOWN_STATE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "RustFS server stopping"
+        );
+        let mut front_failures = FrontShutdownReport {
+            #[cfg(feature = "internode-transport")]
+            peer_error,
+            ..Default::default()
+        };
+        join_startup_fronts(
+            &mut s3_shutdown_handle,
+            &mut console_shutdown_handle,
+            &mut optional_runtime_shutdowns,
+            &mut front_failures,
+        )
+        .await;
+
+        // Requests drained by the HTTP fronts may have spawned audit/notification delivery
+        // tasks. Let those finish before tearing down the notifier and audit targets so their
+        // records are not dispatched after the targets are gone.
+        if !crate::storage::helper::drain_background_tasks(DETACHED_MUTATION_SHUTDOWN_TIMEOUT).await {
+            warn!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "drain_incomplete",
+                "Timed out draining background audit and notification deliveries before shutdown"
+            );
+        }
+        info!(
+            target: "rustfs::main::handle_shutdown",
             event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
@@ -920,37 +964,6 @@ pub(crate) async fn run_startup_shutdown_sequence(
                 "Audit runtime failed to stop"
             ),
         }
-
-        info!(
-            target: "rustfs::main::handle_shutdown",
-            event = EVENT_PROFILING_SHUTDOWN,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stopping",
-            "Profiling shutdown started"
-        );
-        crate::startup_runtime_hooks::shutdown_profiling_runtime();
-
-        info!(
-            target: "rustfs::main::handle_shutdown",
-            event = EVENT_SERVER_SHUTDOWN_STATE,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stopping",
-            "RustFS server stopping"
-        );
-        let mut front_failures = FrontShutdownReport {
-            #[cfg(feature = "internode-transport")]
-            peer_error,
-            ..Default::default()
-        };
-        join_startup_fronts(
-            &mut s3_shutdown_handle,
-            &mut console_shutdown_handle,
-            &mut optional_runtime_shutdowns,
-            &mut front_failures,
-        )
-        .await;
         let front_result = front_failures;
         let (maintenance_result, recovery_result, vector_result) = tokio::join!(
             stop_catalog_background_task(table_maintenance),

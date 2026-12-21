@@ -37,8 +37,49 @@ use rustfs_utils::http::headers::AMZ_REQUEST_ID;
 use serde_json::Value;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::runtime::{Builder, Handle};
+use tokio::sync::Notify;
 use tracing::{Instrument, info_span, warn};
+
+static ACTIVE_BACKGROUND_TASKS: AtomicUsize = AtomicUsize::new(0);
+static BACKGROUND_TASKS_IDLE: Notify = Notify::const_new();
+
+struct BackgroundTaskGuard;
+
+impl BackgroundTaskGuard {
+    fn acquire() -> Self {
+        ACTIVE_BACKGROUND_TASKS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for BackgroundTaskGuard {
+    fn drop(&mut self) {
+        if ACTIVE_BACKGROUND_TASKS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            BACKGROUND_TASKS_IDLE.notify_waiters();
+        }
+    }
+}
+
+/// Waits for background tasks spawned through [`spawn_background`] to finish, bounded by
+/// `timeout`. Returns `false` if the deadline elapsed first.
+pub(crate) async fn drain_background_tasks(timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let notified = BACKGROUND_TASKS_IDLE.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ACTIVE_BACKGROUND_TASKS.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .is_ok()
+}
 
 /// The decoded request fields used to build an audit entry.
 pub(crate) struct AuditRequestView<'a> {
@@ -90,6 +131,11 @@ pub(crate) fn spawn_background<F>(fut: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let guard = BackgroundTaskGuard::acquire();
+    let fut = async move {
+        let _guard = guard;
+        fut.await;
+    };
     // Capture before handing work to either runtime; request task-locals are not inherited.
     #[cfg(feature = "diagnostic-read-version-caller")]
     let fut = ecstore_diagnostic::with_captured_read_version_context(
