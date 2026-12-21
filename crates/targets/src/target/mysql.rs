@@ -318,7 +318,7 @@ impl MySqlDsn {
             }
         }
 
-        let Some((credentials, host_part)) = body.split_once('@') else {
+        let Some((credentials, host_part)) = body.rsplit_once('@') else {
             return Err(TargetError::Configuration(
                 "MySQL dsn_string must contain user:password@tcp(host:port)/database".to_string(),
             ));
@@ -1186,6 +1186,18 @@ mod tests {
         let dsn = MySqlDsn::parse("rustfs:secret123@tcp(mysql.example.com:3306)/rustfs_events").expect("valid DSN");
         assert_eq!(dsn.user, "rustfs");
         assert_eq!(dsn.password, "secret123");
+        assert_eq!(dsn.host, "mysql.example.com");
+        assert_eq!(dsn.port, 3306);
+        assert_eq!(dsn.database, "rustfs_events");
+        assert!(!dsn.tls);
+    }
+
+    #[test]
+    fn parse_dsn_password_containing_at_sign() {
+        let dsn = MySqlDsn::parse("rustfs:p@ss@w0rd@tcp(mysql.example.com:3306)/rustfs_events")
+            .expect("valid DSN whose password contains @");
+        assert_eq!(dsn.user, "rustfs");
+        assert_eq!(dsn.password, "p@ss@w0rd");
         assert_eq!(dsn.host, "mysql.example.com");
         assert_eq!(dsn.port, 3306);
         assert_eq!(dsn.database, "rustfs_events");
