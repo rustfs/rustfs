@@ -56,6 +56,12 @@ impl CachedJetStreamContext {
     }
 }
 
+/// Whether two client handles share one underlying NATS connection. Clones share the connection's
+/// statistics handle, while separately connected clients own distinct ones.
+pub(crate) fn clients_share_connection(left: &async_nats::Client, right: &async_nats::Client) -> bool {
+    Arc::ptr_eq(&left.statistics(), &right.statistics())
+}
+
 impl<E> NATSTarget<E>
 where
     E: PluginEvent,
@@ -67,25 +73,27 @@ where
         // get_or_connect runs before the cache read so a detected TLS rotation swaps in a fresh
         // context bound to the new client rather than one bound to the invalidated client.
         let client = self.get_or_connect().await?;
-
-        {
-            let guard = self.jetstream_context.lock().await;
-            if let Some(cached) = guard.as_ref() {
-                return Ok(cached.clone());
-            }
-        }
-
         let ack_timeout = self.ack_timeout();
 
         // Build under the lock so concurrent first callers do not each spawn an acker. new and
-        // set_timeout are synchronous, so no await holds the lock.
-        let mut guard = self.jetstream_context.lock().await;
-        let cached = guard.get_or_insert_with(|| {
+        // set_timeout are synchronous, so no await holds the lock. A cached context bound to a
+        // different connection is replaced and drained after the lock releases.
+        let (cached, previous_context) = {
+            let mut guard = self.jetstream_context.lock().await;
+            if let Some(existing) = guard.as_ref()
+                && clients_share_connection(&existing.context.client(), &client)
+            {
+                return Ok(existing.clone());
+            }
+            let previous_context = guard.take();
             let mut context = jetstream::new(client);
             context.set_timeout(ack_timeout);
-            CachedJetStreamContext::new(context)
-        });
-        Ok(cached.clone())
+            let cached = CachedJetStreamContext::new(context);
+            *guard = Some(cached.clone());
+            (cached, previous_context)
+        };
+        drain_jetstream_context(previous_context.map(|cached| cached.context)).await;
+        Ok(cached)
     }
 
     /// Returns the cached JetStream context after its configured stream has passed validation on the
