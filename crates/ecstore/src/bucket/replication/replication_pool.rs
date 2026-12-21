@@ -4197,8 +4197,12 @@ fn unrecorded_targets_entry(
     disposition: ReplicationAttemptDisposition,
     pending: Option<&PendingReplicationStatusWriteback>,
 ) -> Option<MrfReplicateEntry> {
+    // A busy version has no result yet, and one with a corrupt generation
+    // would fail every replay.
     let unrecorded = pending.is_none()
         && !disposition.consumes_mrf_entry()
+        && disposition != ReplicationAttemptDisposition::LockBusy
+        && !object.replication_generation.invalid
         && object
             .admitted_target_arns()
             .iter()
@@ -7649,9 +7653,9 @@ mod tests {
     /// if the version does not even name the target that needs it.
     #[test]
     fn a_synchronous_attempt_journals_a_target_the_version_does_not_record() {
-        use ReplicationAttemptDisposition::{Persisted, PersistedTargetNeedsRetry, Retry, Superseded};
+        use ReplicationAttemptDisposition::{LockBusy, Persisted, PersistedTargetNeedsRetry, Retry, Superseded};
 
-        let object = ReplicateObjectInfo {
+        let mut object = ReplicateObjectInfo {
             bucket: "source".to_string(),
             name: "object".to_string(),
             dsc: replicate_decision_for_admitted_targets(&["arn:sync".to_string()]),
@@ -7664,6 +7668,7 @@ mod tests {
             (true, PersistedTargetNeedsRetry, None, false),
             (false, Persisted, None, false),
             (false, Superseded, None, false),
+            (false, LockBusy, None, false),
             // The pending result is journaled itself.
             (false, Retry, Some(&pending), false),
         ] {
@@ -7678,6 +7683,8 @@ mod tests {
             let expected = journaled.then(|| object.to_mrf_entry());
             assert_eq!(entry, expected, "recorded {recorded}, {disposition:?}, pending {}", pending.is_some());
         }
+        object.replication_generation.invalid = true;
+        assert_eq!(unrecorded_targets_entry(&object, &ReplicationState::default(), Retry, None), None);
     }
 
     /// A journal entry is replayed only to the recorded targets the bucket
