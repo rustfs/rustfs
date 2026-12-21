@@ -46,8 +46,8 @@ use reqwest::Url;
 use rustfs_config::notify::NOTIFY_WEBHOOK_SUB_SYS;
 use rustfs_config::server_config::Config;
 use rustfs_config::{
-    ENABLE_KEY, WEBHOOK_AUTH_TOKEN, WEBHOOK_CLIENT_CA, WEBHOOK_CLIENT_CERT, WEBHOOK_CLIENT_KEY, WEBHOOK_ENDPOINT,
-    WEBHOOK_SKIP_TLS_VERIFY,
+    ENABLE_KEY, ENV_OBJECT_LAMBDA_SOURCE_ORIGIN, WEBHOOK_AUTH_TOKEN, WEBHOOK_CLIENT_CA, WEBHOOK_CLIENT_CERT, WEBHOOK_CLIENT_KEY,
+    WEBHOOK_ENDPOINT, WEBHOOK_SKIP_TLS_VERIFY,
 };
 use rustfs_gateway_dialect_rustfs_admin::{RouteRecord, ops};
 use rustfs_madmin::utils::parse_duration;
@@ -55,7 +55,6 @@ use rustfs_notify::notification_system;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_signer::pre_sign_v4;
 use rustfs_utils::egress::{OutboundDnsResolver, OutboundPolicy};
-use rustfs_utils::http::get_source_scheme;
 use rustfs_utils::http::headers::{
     AMZ_CHECKSUM_CRC32, AMZ_CHECKSUM_CRC32C, AMZ_CHECKSUM_CRC64NVME, AMZ_CHECKSUM_SHA1, AMZ_CHECKSUM_SHA256, AMZ_CHECKSUM_TYPE,
 };
@@ -442,47 +441,38 @@ fn outbound_policy() -> S3Result<&'static OutboundPolicy> {
     OutboundPolicy::from_env_cached().map_err(|err| s3_error!(InvalidRequest, "invalid outbound policy: {}", err))
 }
 
-fn extract_request_scheme(headers: &HeaderMap, uri: &Uri) -> String {
-    get_source_scheme(headers)
-        .and_then(|value| {
-            value
-                .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| uri.scheme_str().map(str::to_owned))
-        .unwrap_or_else(|| "http".to_string())
-        .to_ascii_lowercase()
-}
-
-fn extract_request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    headers
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| uri.authority().map(|authority| authority.as_str().to_string()))
-}
-
 fn build_object_lambda_source_url(req: &RequestEnvelope) -> S3Result<String> {
     let credentials = req.credentials().ok_or_else(|| {
         S3Error::with_message(S3ErrorCode::AccessDenied, "object lambda source URL requires authenticated credentials")
     })?;
-    let host = extract_request_host(req.headers(), req.uri()).ok_or_else(|| {
-        S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda source URL requires a valid host header")
+    let secret_key = credentials.secret_key().ok_or_else(|| {
+        S3Error::with_message(S3ErrorCode::AccessDenied, "object lambda source URL requires signing credentials")
     })?;
-    let scheme = extract_request_scheme(req.headers(), req.uri());
+    // The webhook fetches this signed URL. Only the object path and query come from the request.
+    let origin = rustfs_utils::get_env_opt_str(ENV_OBJECT_LAMBDA_SOURCE_ORIGIN)
+        .and_then(|raw| Url::parse(&raw).ok())
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .ok_or_else(|| {
+            S3Error::with_message(S3ErrorCode::ServiceUnavailable, "object lambda requires a configured S3 source origin")
+        })?;
     let filtered_uri = uri_without_query_key(req.uri(), "lambdaArn")?;
     let path_and_query = filtered_uri
         .path_and_query()
-        .map(|value| value.as_str().to_string())
-        .unwrap_or_else(|| filtered_uri.path().to_string());
-    let source_uri = format!("{scheme}://{host}{path_and_query}").parse::<Uri>().map_err(|e| {
-        S3Error::with_message(S3ErrorCode::InvalidRequest, format!("failed to construct object lambda source URL: {e}"))
-    })?;
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "object lambda source URL requires an object path"))?;
+    let source_uri = Uri::builder()
+        .scheme(origin.scheme())
+        .authority(origin.authority())
+        .path_and_query(path_and_query.clone())
+        .build()
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "failed to construct object lambda source URL"))?;
     let region = req
         .region()
         .map(str::to_owned)
@@ -494,15 +484,13 @@ fn build_object_lambda_source_url(req: &RequestEnvelope) -> S3Result<String> {
         http::Request::builder()
             .method(Method::GET)
             .uri(source_uri)
-            .header(http::header::HOST, host)
+            .header(http::header::HOST, origin.authority())
             .body(())
             .map_err(|e| {
                 S3Error::with_message(S3ErrorCode::InvalidRequest, format!("failed to build object lambda source request: {e}"))
             })?,
         credentials.access_key(),
-        credentials.secret_key().ok_or_else(|| {
-            S3Error::with_message(S3ErrorCode::AccessDenied, "object lambda source URL requires signing credentials")
-        })?,
+        secret_key,
         &session_token,
         &region,
         OBJECT_LAMBDA_PRESIGN_EXPIRES_SECS,
@@ -2188,28 +2176,52 @@ mod tests {
     }
 
     #[test]
-    fn build_object_lambda_source_url_presigns_request_without_lambda_arn() {
+    fn ghsa_whc2_object_lambda_signs_only_the_configured_s3_origin() {
         let request = crate::admin::operation::test_support::TestRequest::new(
             Method::GET,
-            "/demo-bucket/object.txt?lambdaArn=arn%3Aacme%3As3-object-lambda%3A%3Atransformer%3Awebhook&versionId=v1",
+            "http://console.example.test/demo-bucket/a%20b/file.txt?lambdaArn=arn%3Aacme%3As3-object-lambda%3A%3Atransformer%3Awebhook&versionId=v1",
         )
-        .header("host", "localhost:9000")
+        .header("host", "console.example.test")
+        .header("x-forwarded-proto", "http")
         .credentials("rustfsadmin", "rustfssecret", None)
         .build();
-        let source_url = build_object_lambda_source_url(request.envelope()).expect("source url should build");
+        let source_url = temp_env::with_var(ENV_OBJECT_LAMBDA_SOURCE_ORIGIN, Some("https://s3.example.test:9443/"), || {
+            build_object_lambda_source_url(request.envelope()).expect("source url should build")
+        });
         let source_url = Url::parse(&source_url).expect("source url should parse");
         let query_pairs = source_url.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
 
-        assert_eq!(source_url.scheme(), "http");
-        assert_eq!(source_url.host_str(), Some("localhost"));
-        assert_eq!(source_url.port_or_known_default(), Some(9000));
-        assert_eq!(source_url.path(), "/demo-bucket/object.txt");
+        assert_eq!(source_url.origin().ascii_serialization(), "https://s3.example.test:9443");
+        assert_eq!(source_url.path(), "/demo-bucket/a%20b/file.txt");
         assert_eq!(query_pairs.get("versionId").map(|value| value.as_ref()), Some("v1"));
         assert!(!query_pairs.contains_key("lambdaArn"));
         let expires = query_pairs.get("X-Amz-Expires").and_then(|value| value.parse::<u64>().ok());
         assert_eq!(expires, Some(3600));
         assert_eq!(query_pairs.get("X-Amz-Algorithm").map(|value| value.as_ref()), Some("AWS4-HMAC-SHA256"));
         assert!(query_pairs.contains_key("X-Amz-Signature"));
+    }
+
+    #[test]
+    fn ghsa_whc2_object_lambda_requires_a_valid_s3_origin() {
+        let request = crate::admin::operation::test_support::TestRequest::new(Method::GET, "/demo-bucket/object?lambdaArn=test")
+            .header("host", "console.example.test")
+            .credentials("rustfsadmin", "rustfssecret", None)
+            .build();
+        for origin in [
+            None,
+            Some(""),
+            Some("s3.example.test"),
+            Some("ftp://s3.example.test"),
+            Some("https://user@s3.example.test"),
+            Some("https://s3.example.test/prefix"),
+            Some("https://s3.example.test/?query"),
+            Some("https://s3.example.test/#fragment"),
+        ] {
+            let result = temp_env::with_var(ENV_OBJECT_LAMBDA_SOURCE_ORIGIN, origin, || {
+                build_object_lambda_source_url(request.envelope())
+            });
+            assert!(matches!(result, Err(error) if error.code() == &S3ErrorCode::ServiceUnavailable));
+        }
     }
 
     #[test]
