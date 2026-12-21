@@ -10242,10 +10242,18 @@ mod tests {
         let (dirs, store, disks) = fixture(bucket).await;
         let set = &store.pools[0].disk_set[0];
 
-        // 1. Write non-inline gen0 (data_dir = D0) to all 4 drives.
+        // 1. Disk 3 must have gen0 before we read it directly and take it offline.
         let payload0 = vec![0x11_u8; 256 * 1024];
         store
-            .put_object(bucket, object, &mut PutObjReader::from_vec(payload0), &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(payload0),
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("put gen0");
         let gen0_fi = disks[3]
