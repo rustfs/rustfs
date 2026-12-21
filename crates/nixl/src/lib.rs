@@ -179,6 +179,9 @@ impl RdmaToken {
                 .ok_or_else(|| NixlError::Token("missing buffer length".to_owned()))?,
             "buffer length",
         )?;
+        if fields.next().is_some() {
+            return Err(NixlError::Token("unexpected trailing buffer fields".to_owned()));
+        }
         if buffer_len == 0 {
             return Err(NixlError::Token("zero-length buffer".to_owned()));
         }
@@ -348,12 +351,13 @@ struct Staging {
     chunk_bytes: usize,
 }
 
-/// Disjoint windows share one physical pool permit. Allocate the reference
-/// count only when the first window is split off.
+/// Disjoint windows share one physical pool permit and any attached budget
+/// guard. Allocate the reference count only when the first window is split off.
 struct ChunkWindow {
     offset: usize,
     capacity: usize,
     shared: Option<Arc<()>>,
+    guard: Option<Arc<dyn Send + Sync>>,
 }
 
 impl ChunkWindow {
@@ -362,7 +366,12 @@ impl ChunkWindow {
             offset,
             capacity,
             shared: None,
+            guard: None,
         }
+    }
+
+    fn with_guard(&mut self, guard: Arc<dyn Send + Sync>) {
+        self.guard = Some(guard);
     }
 
     fn split_off(&mut self, at: usize) -> Option<Self> {
@@ -373,13 +382,16 @@ impl ChunkWindow {
             offset: self.offset + at,
             capacity: self.capacity - at,
             shared: Some(Arc::clone(self.shared.get_or_insert_with(|| Arc::new(())))),
+            guard: self.guard.as_ref().map(Arc::clone),
         };
         self.capacity = at;
         Some(tail)
     }
 
     fn release(&mut self) -> bool {
-        // Exactly one concurrent drop wins for the physical chunk.
+        // Drop this window's reference to any external budget permit, and let
+        // exactly one concurrent drop win for the physical chunk.
+        self.guard.take();
         self.shared.take().is_none_or(|shared| Arc::into_inner(shared).is_some())
     }
 }
@@ -401,6 +413,13 @@ impl StagingChunk {
             window: ChunkWindow::new(index * capacity, capacity),
             len: 0,
         }
+    }
+
+    /// Attaches an external budget permit whose lifetime must match this
+    /// physical staging slot across all split windows and timed-out DMAs.
+    pub fn with_guard(mut self, guard: Arc<dyn Send + Sync>) -> Self {
+        self.window.with_guard(guard);
+        self
     }
 
     /// Give a second writer the unused suffix while retaining the staged
@@ -1140,6 +1159,41 @@ mod tests {
     }
 
     #[test]
+    fn split_windows_hold_physical_slot_and_budget_guard_until_last_window_releases() {
+        let physical_slots = Semaphore::new(0);
+        let outbound_budget = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&outbound_budget).try_acquire_owned().expect("outbound permit");
+        assert_eq!(outbound_budget.available_permits(), 0);
+
+        let mut first = ChunkWindow::new(0, 64);
+        first.with_guard(Arc::new(permit));
+        let mut second = first.split_off(16).expect("second window");
+        let mut third = second.split_off(24).expect("third window");
+
+        // Releasing the first two windows must return neither the physical slot
+        // nor the attached outbound budget permit.
+        if second.release() {
+            physical_slots.add_permits(1);
+        }
+        assert_eq!(physical_slots.available_permits(), 0);
+        assert_eq!(outbound_budget.available_permits(), 0);
+
+        if first.release() {
+            physical_slots.add_permits(1);
+        }
+        assert_eq!(physical_slots.available_permits(), 0);
+        assert_eq!(outbound_budget.available_permits(), 0);
+
+        // Releasing the final window returns both the physical slot and the
+        // outbound budget permit exactly once.
+        if third.release() {
+            physical_slots.add_permits(1);
+        }
+        assert_eq!(physical_slots.available_permits(), 1);
+        assert_eq!(outbound_budget.available_permits(), 1);
+    }
+
+    #[test]
     fn token_parses_memory_device_address_and_length() {
         let token = RdmaToken::from_headers("loader-7", None, "vram:4:0x7f0000000000:1073741824").expect("token");
         assert_eq!(token.agent, "loader-7");
@@ -1161,6 +1215,8 @@ mod tests {
         assert!(RdmaToken::from_headers("a", None, "vram:0:0xffffffffffffffff:2").is_err());
         assert!(RdmaToken::from_headers("a", Some("not base64!"), "vram:0:1:1").is_err());
         assert!(RdmaToken::from_headers("a", None, "vram:0:1").is_err());
+        assert!(RdmaToken::from_headers("a", None, "vram:0:1:1:extra").is_err());
+        assert!(RdmaToken::from_headers("a", None, "dram:0:4096:256:").is_err());
     }
 
     #[test]
@@ -1191,6 +1247,34 @@ mod tests {
                 assert_eq!(limit.available_permits(), 0);
                 native.succeed();
                 assert_eq!(limit.available_permits(), 1);
+            });
+    }
+
+    #[test]
+    fn attached_budget_guard_stays_held_across_timeout_until_native_completion() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let limit = Arc::new(Semaphore::new(1));
+                let budget = Arc::new(Semaphore::new(1));
+                let guard: Arc<dyn Send + Sync> = Arc::new(Arc::clone(&budget).try_acquire_owned().expect("budget permit"));
+                assert_eq!(budget.available_permits(), 0);
+
+                let (mut native, reply) = TransferCompletion::acquire(guard, &limit, Duration::ZERO)
+                    .await
+                    .expect("acquire transfer");
+                native.fail(NixlError::TransferTimeout(Duration::ZERO));
+                assert!(matches!(reply.await.expect("caller notified"), Err(NixlError::TransferTimeout(_))));
+                // Both the transfer slot and the external budget permit remain held
+                // while `Engine` retains `native` until native DMA completion.
+                assert_eq!(limit.available_permits(), 0);
+                assert_eq!(budget.available_permits(), 0);
+
+                drop(native);
+                assert_eq!(limit.available_permits(), 1);
+                assert_eq!(budget.available_permits(), 1);
             });
     }
 
