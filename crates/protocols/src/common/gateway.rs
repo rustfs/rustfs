@@ -213,11 +213,11 @@ pub fn is_operation_supported(protocol: super::session::Protocol, action: &S3Act
             S3Action::HeadObject => true,   // HEAD/PROPFIND
             S3Action::CopyObject => false,  // COPY (not implemented yet)
 
-            // Multipart operations (not supported in WebDAV)
-            S3Action::CreateMultipartUpload => false,
-            S3Action::UploadPart => false,
-            S3Action::CompleteMultipartUpload => false,
-            S3Action::AbortMultipartUpload => false,
+            // Multipart operations: streamed large PUT path used by the driver.
+            S3Action::CreateMultipartUpload => true,
+            S3Action::UploadPart => true,
+            S3Action::CompleteMultipartUpload => true,
+            S3Action::AbortMultipartUpload => true,
             S3Action::ListMultipartUploads => false,
             S3Action::ListParts => false,
 
@@ -547,6 +547,21 @@ mod tests {
         });
         let principal = ProtocolPrincipal::new(Arc::new(identity));
         SessionContext::new(principal, Protocol::WebDav, IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    #[test]
+    fn webdav_supports_streaming_multipart_actions() {
+        for action in [
+            S3Action::CreateMultipartUpload,
+            S3Action::UploadPart,
+            S3Action::CompleteMultipartUpload,
+            S3Action::AbortMultipartUpload,
+        ] {
+            assert!(
+                is_operation_supported(Protocol::WebDav, &action),
+                "WebDAV streaming PUT requires {action:?} support"
+            );
+        }
     }
 
     #[test]

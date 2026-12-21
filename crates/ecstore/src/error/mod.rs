@@ -30,6 +30,16 @@ pub(crate) struct MultipartPartChecksumRequired {
     pub header: &'static str,
 }
 
+/// A composite multipart completion omitted the per-part checksum for a declared algorithm.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error(
+    "The upload was created using a {algorithm} checksum. The complete request must include the checksum for each part. It was missing for part {part} in the request."
+)]
+pub(crate) struct MultipartCompletionPartChecksumMissing {
+    pub algorithm: String,
+    pub part: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolMetadataFailure {
     ReadUnavailable,
@@ -394,6 +404,19 @@ impl StorageError {
             .map(|required| required.header)
     }
 
+    fn multipart_completion_part_checksum_missing_error(&self) -> Option<&MultipartCompletionPartChecksumMissing> {
+        let Self::Io(error) = self else {
+            return None;
+        };
+        error.get_ref()?.downcast_ref::<MultipartCompletionPartChecksumMissing>()
+    }
+
+    /// Returns the AWS-compatible message when a composite completion omitted a required part checksum.
+    pub fn multipart_completion_part_checksum_message(&self) -> Option<String> {
+        self.multipart_completion_part_checksum_missing_error()
+            .map(ToString::to_string)
+    }
+
     pub fn pool_metadata_failure(&self) -> Option<&PoolMetadataError> {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(error) = current {
@@ -686,6 +709,9 @@ impl Clone for StorageError {
             StorageError::Io(e) => {
                 if let Some(header) = self.multipart_part_required_checksum_header() {
                     return Self::other(MultipartPartChecksumRequired { header });
+                }
+                if let Some(missing) = self.multipart_completion_part_checksum_missing_error() {
+                    return Self::other(missing.clone());
                 }
                 if let Some(error) = DiskError::clone_rpc_status_io_error(e)
                     .or_else(|| DiskError::clone_dangling_delete_grace(e))

@@ -83,7 +83,8 @@ use rustfs_keystone::KeystoneAuthLayer;
 #[cfg(feature = "swift")]
 use rustfs_protocols::SwiftService;
 use rustfs_protos::proto_gen::node_service::{
-    heal_control_service_server::HealControlServiceServer, node_service_server::NodeServiceServer,
+    heal_control_service_server::HealControlServiceServer,
+    node_service_server::{NodeService, NodeServiceServer},
     tier_mutation_control_service_server::TierMutationControlServiceServer,
 };
 use rustfs_trusted_proxies::ClientInfo;
@@ -406,6 +407,45 @@ impl RpcSignatureVerified {
     fn verified_audience(&self) -> Option<String> {
         self.audience.lock().ok().and_then(|guard| guard.clone())
     }
+}
+
+/// Send frequent unary calls to the same intercepted, size-limited server
+/// without allocating a wildcard path capture and another pair of boxed bodies.
+/// Keep the full router for control services and all other methods.
+fn node_rpc_routes<B>(
+    node: NodeServiceServer<impl NodeService>,
+    controls: Routes,
+) -> impl Service<HttpRequest<B>, Response = Response<tonic::body::Body>, Error = std::convert::Infallible, Future: Send> + Clone
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<tower::BoxError>,
+{
+    use futures::{TryFutureExt as _, future::Either};
+    use tonic::body::Body;
+    use tower::ServiceExt as _;
+
+    let node = InterceptedService::new(node, check_auth);
+    let routes = controls.add_service(node.clone()).prepare();
+    tower::service_fn(move |req: HttpRequest<B>| {
+        if req.method() == Method::POST
+            && matches!(
+                req.uri().path(),
+                "/node_service.NodeService/Lock"
+                    | "/node_service.NodeService/UnLock"
+                    | "/node_service.NodeService/ReadVersion"
+                    | "/node_service.NodeService/RenameData"
+                    | "/node_service.NodeService/Delete"
+            )
+        {
+            Either::Left(
+                node.clone()
+                    .oneshot(req.map(Body::new))
+                    .map_ok(|response| response.map(Body::new)),
+            )
+        } else {
+            Either::Right(routes.clone().oneshot(req))
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -3529,12 +3569,9 @@ fn process_connection(
             // Codec size limits live on the generated service servers, so set them before wrapping
             // each service in the auth interceptor.
             let rpc_max_message_size = rustfs_protos::internode_rpc_max_message_size();
-            let node_service = InterceptedService::new(
-                NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
-                    .max_decoding_message_size(rpc_max_message_size)
-                    .max_encoding_message_size(rpc_max_message_size),
-                check_auth,
-            );
+            let node_service = NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
+                .max_decoding_message_size(rpc_max_message_size)
+                .max_encoding_message_size(rpc_max_message_size);
             let heal_control_max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
             let heal_control_service = InterceptedService::new(
                 HealControlServiceServer::new(storage::tonic_service::make_heal_control_server_with_cache(
@@ -3553,25 +3590,24 @@ fn process_connection(
                 .max_encoding_message_size(tier_mutation_control_max_message_size),
                 check_auth,
             );
-            let mut routes = Routes::new(node_service)
-                .add_service(InterceptedService::new(
-                    storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
-                    check_auth,
-                ))
-                .add_service(heal_control_service)
-                .add_service(tier_mutation_control_service);
+            let mut controls = Routes::new(InterceptedService::new(
+                storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
+                check_auth,
+            ))
+            .add_service(heal_control_service)
+            .add_service(tier_mutation_control_service);
             if connection_is_tls
                 && matches!(
                     rustfs_protos::ReadStreamMode::configured(),
                     Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
                 )
             {
-                routes = routes.add_service(InterceptedService::new(
+                controls = controls.add_service(InterceptedService::new(
                     make_server_for_slot(Arc::clone(&server_ctx)).into_read_version_service(internode_rpc_shutdown.clone()),
                     check_auth,
                 ));
             }
-            let rpc_service = RpcRequestPathService::new(routes.prepare());
+            let rpc_service = RpcRequestPathService::new(node_rpc_routes(node_service, controls));
 
             #[cfg(feature = "swift")]
             let s3_service = SwiftService::new(!is_console, None, s3_service);
@@ -9667,6 +9703,54 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn node_rpc_routes_keep_the_interceptor_and_decoding_limit() {
+        use bytes::BufMut;
+        use prost::Message;
+        use rustfs_protos::proto_gen::node_service::{PingRequest, ReadVersionRequest};
+
+        let _ = rustfs_credentials::set_global_rpc_secret(uuid::Uuid::new_v4().to_string());
+        let previous_node_name = rustfs_common::get_global_local_node_name().await;
+        let audience = "127.0.0.1:9000";
+        rustfs_common::set_global_local_node_name(audience).await;
+        let node = NodeServiceServer::new(make_server()).max_decoding_message_size(1);
+        let mut service = RpcRequestPathService::new(node_rpc_routes(node, Routes::default()));
+
+        // Both the direct ReadVersion call and the routed Ping must reach the same configured server.
+        let read = ReadVersionRequest {
+            disk: "disk1".into(),
+            ..Default::default()
+        };
+        let ping = PingRequest {
+            version: 1,
+            ..Default::default()
+        };
+        for (method, message) in [("ReadVersion", read.encode_to_vec()), ("Ping", ping.encode_to_vec())] {
+            let mut frame = Vec::with_capacity(message.len() + 5);
+            frame.put_u8(0);
+            frame.put_u32(u32::try_from(message.len()).expect("test message length"));
+            frame.extend_from_slice(&message);
+            let challenge = uuid::Uuid::new_v4();
+            let mut request = HttpRequest::builder()
+                .method(Method::POST)
+                .uri(format!("http://{audience}/node_service.NodeService/{method}"))
+                .header("content-type", "application/grpc")
+                .header("x-rustfs-rpc-boot-epoch-challenge", challenge.to_string())
+                .body(Full::new(Bytes::from(frame)))
+                .expect("node request");
+            let headers = storage::gen_tonic_signature_headers(audience, "node_service.NodeService", method, None)
+                .expect("signed node request");
+            request.headers_mut().extend(headers);
+
+            let response = service.call(request).await.expect("node response");
+            storage::verify_tonic_boot_epoch_response(audience, challenge, response.headers()).expect("verified node response");
+            let status = Status::from_header_map(response.headers()).expect("gRPC status");
+            assert_eq!(status.code(), tonic::Code::OutOfRange, "{method}");
+        }
+        rustfs_common::set_global_local_node_name(&previous_node_name).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn rpc_request_path_service_advertises_msgpack_capability_only_when_requested() {
         let _ = rustfs_credentials::set_global_rpc_secret("rpc-msgpack-capability-test-secret".to_string());
         let previous_node_name = rustfs_common::get_global_local_node_name().await;
@@ -10067,7 +10151,7 @@ mod tests {
         rustfs_common::set_global_local_node_name(audience).await;
         let shutdown = tokio_util::sync::CancellationToken::new();
         let service = InterceptedService::new(make_server().into_read_version_service(shutdown.clone()), check_auth);
-        let routes = RpcRequestPathService::new(Routes::new(service).prepare());
+        let routes = RpcRequestPathService::new(node_rpc_routes(NodeServiceServer::new(make_server()), Routes::new(service)));
         let mut client = ReadVersionServiceClient::with_origin(routes, format!("https://{audience}").parse().expect("origin"));
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let mut request = Request::new(ReceiverStream::new(rx));
@@ -11127,9 +11211,9 @@ mod tests {
         let addr = listener.local_addr().expect("listener address");
         let previous_node_name = rustfs_common::get_global_local_node_name().await;
         rustfs_common::set_global_local_node_name(&addr.to_string()).await;
-        let node = InterceptedService::new(NodeServiceServer::new(make_server()), check_auth);
+        let node = NodeServiceServer::new(make_server());
         let scanner = InterceptedService::new(storage::tonic_service::make_scanner_control_server(), check_auth);
-        let service = RpcRequestPathService::new(Routes::new(node).add_service(scanner).prepare());
+        let service = RpcRequestPathService::new(node_rpc_routes(node, Routes::new(scanner)));
         let service = crate::server::ReadinessGateLayer::new(Arc::new(rustfs_common::GlobalReadiness::new())).layer(service);
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.expect("accept test connection");
@@ -11174,8 +11258,8 @@ mod tests {
             let addr = listener.local_addr().expect("recovery RPC address");
             let previous_node_name = rustfs_common::get_global_local_node_name().await;
             rustfs_common::set_global_local_node_name(&addr.to_string()).await;
-            let node = InterceptedService::new(NodeServiceServer::new(make_server()), check_auth);
-            let service = RpcRequestPathService::new(Routes::new(node).prepare());
+            let node = NodeServiceServer::new(make_server());
+            let service = RpcRequestPathService::new(node_rpc_routes(node, Routes::default()));
             let server = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.expect("accept recovery RPC connection");
                 ConnBuilder::new(TokioExecutor::new())
@@ -11238,14 +11322,14 @@ mod tests {
         }]);
         let fingerprint = heal_topology_fingerprint(&endpoint_pools).expect("test topology should hash");
         let (heal_control_server, endpoint_pools_source) = make_heal_control_server_for_source();
-        let node_service = InterceptedService::new(NodeServiceServer::new(make_server()), check_auth);
+        let node_service = NodeServiceServer::new(make_server());
         let heal_control_service = InterceptedService::new(
             HealControlServiceServer::new(heal_control_server)
                 .max_decoding_message_size(rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE)
                 .max_encoding_message_size(rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE),
             check_auth,
         );
-        let service = RpcRequestPathService::new(Routes::new(node_service).add_service(heal_control_service).prepare());
+        let service = RpcRequestPathService::new(node_rpc_routes(node_service, Routes::new(heal_control_service)));
         let service = crate::server::ReadinessGateLayer::new(Arc::new(rustfs_common::GlobalReadiness::new())).layer(service);
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.expect("test server should accept a connection");

@@ -132,15 +132,20 @@ fn callback_federation_error(error: FederationError) -> S3Error {
 
 fn config_service_error(error: oidc_config::OidcAdminConfigError) -> S3Error {
     use oidc_config::OidcAdminConfigError;
-    let code = match &error {
-        OidcAdminConfigError::Config(rustfs_iam::oidc::OidcConfigError::EnvironmentManaged) => S3ErrorCode::AccessDenied,
-        OidcAdminConfigError::Config(_) | OidcAdminConfigError::Validation(_) => S3ErrorCode::InvalidRequest,
-        OidcAdminConfigError::StorageUnavailable
-        | OidcAdminConfigError::Load(_)
-        | OidcAdminConfigError::Save(_)
-        | OidcAdminConfigError::Task(_) => S3ErrorCode::InternalError,
-    };
-    S3Error::with_message(code, error.to_string())
+    match error {
+        OidcAdminConfigError::Mutation(error) => error.into_s3_error(),
+        error => {
+            let code = match &error {
+                OidcAdminConfigError::Config(rustfs_iam::oidc::OidcConfigError::EnvironmentManaged) => S3ErrorCode::AccessDenied,
+                OidcAdminConfigError::Config(_) | OidcAdminConfigError::Validation(_) => S3ErrorCode::InvalidRequest,
+                OidcAdminConfigError::StorageUnavailable | OidcAdminConfigError::Load(_) | OidcAdminConfigError::Task(_) => {
+                    S3ErrorCode::InternalError
+                }
+                OidcAdminConfigError::Mutation(_) => unreachable!("mutation error is returned above"),
+            };
+            S3Error::with_message(code, error.to_string())
+        }
+    }
 }
 
 /// Validate that a provider ID contains only safe characters (alphanumeric, underscore, hyphen).

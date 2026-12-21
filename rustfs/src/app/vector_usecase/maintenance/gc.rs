@@ -873,6 +873,8 @@ impl MaintenanceExecutor {
             .map_err(maintenance_execution_error)?;
             let app = self.app.clone();
             let state = self.gc_state.clone();
+            let task_kind = VectorMaintenanceTaskType::from_kind(Some(*work.snapshot().job().kind()));
+            let telemetry_control = control.clone();
             // The admitted mutation and its receipt recording retain their real owners and budget
             // even when the application waiter disappears.
             tokio::spawn(async move {
@@ -920,6 +922,8 @@ impl MaintenanceExecutor {
                     .await?;
                 if complete {
                     state.completed.lock().remove(&dispatch_id);
+                    telemetry_control.record_io_write(0);
+                    telemetry_control.record_completed_batch(task_kind);
                 }
                 if let Some(error) = error {
                     return Err(maintenance_execution_error(error));
@@ -980,7 +984,7 @@ fn run_admitted_native_recovery(
     key: String,
     incarnation: Uuid,
     admission: NativeRecoveryAudit,
-    io: OwnedSemaphorePermit,
+    io: VectorMaintenanceIoPermit,
     operation: Option<(VectorMaintenanceRecoveryOperation, Arc<CompletionResources>)>,
 ) -> BoxFuture<'static, Result<(), VectorMaintenanceExecutionError>> {
     async move {
@@ -1672,8 +1676,17 @@ mod tests {
             .await
             .expect("original body");
         let mut replacement = StoragePutObjReader::from_vec(b"replacement survives recovery".to_vec());
+        // Wait for the overwrite to clear its rollback backups before recovery inspects every disk.
         let current = store
-            .put_object(bucket, &key, &mut replacement, &StorageObjectOptions::default())
+            .put_object(
+                bucket,
+                &key,
+                &mut replacement,
+                &StorageObjectOptions {
+                    write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("new body");
         assert_ne!(old.data_dir, current.data_dir);

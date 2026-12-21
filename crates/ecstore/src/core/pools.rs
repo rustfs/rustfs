@@ -3812,16 +3812,6 @@ fn resolve_decommission_preflight_heal_result<T>(bucket: &str, result: Result<T>
     })
 }
 
-fn resolve_decommission_optional_bucket_config_result<T>(bucket: &str, stage: &str, result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(config) => Ok(Some(config)),
-        Err(Error::ConfigNotFound) => Ok(None),
-        Err(err) => Err(Error::other(format!(
-            "decommission {stage} config load failed for bucket {bucket}: {err}"
-        ))),
-    }
-}
-
 fn decommission_source_cleanup_error_source(mut err: &Error) -> &Error {
     while let Some(source) = data_movement::data_movement_stage_source(err) {
         err = source;
@@ -4089,9 +4079,39 @@ async fn load_decommission_entry_exact_versions(
     resolve_decommission_entry_exact_versions(set.load_file_info_versions_exact(bucket, &entry.name).await, entry, bucket, stage)
 }
 
-fn resolve_decommission_check_after_list_result(list_result: Result<()>, entry_error: Option<Error>) -> Result<()> {
+/// A bucket can disappear or lose its creation or lock proof after enumeration.
+/// Retry the entire sweep with a fresh bucket list: a missing snapshot can also
+/// mean a retired incarnation, so it is never evidence that the source is empty.
+#[derive(Debug, thiserror::Error)]
+#[error("decommission must recheck bucket {bucket}: {source}")]
+struct DecommissionBucketRecheck {
+    bucket: String,
+    #[source]
+    source: Error,
+}
+
+fn decommission_bucket_check_error(bucket: &str, source: Error) -> Error {
+    if bucket != RUSTFS_META_BUCKET
+        && matches!(
+            source,
+            Error::BucketNotFound(_) | Error::VolumeNotFound | Error::FileNotFound | Error::PreconditionFailed
+        )
+    {
+        return Error::other(DecommissionBucketRecheck {
+            bucket: bucket.to_owned(),
+            source,
+        });
+    }
+    source
+}
+
+fn resolve_decommission_check_after_list_result(bucket: &str, list_result: Result<()>, entry_error: Option<Error>) -> Result<()> {
     match list_result {
         Ok(()) => entry_error.map_or(Ok(()), Err),
+        // A missing volume or prefix during the walk must not mask a callback failure.
+        Err(err @ (Error::BucketNotFound(_) | Error::VolumeNotFound | Error::FileNotFound)) => {
+            Err(entry_error.unwrap_or_else(|| decommission_bucket_check_error(bucket, err)))
+        }
         Err(list_err) => decommission_root_cause(Some(list_err), entry_error).map_or(Ok(()), Err),
     }
 }
@@ -6361,7 +6381,9 @@ fn is_transient_decommission_infra_error(err: &Error) -> bool {
 }
 
 fn is_retryable_post_decommission_check_error(err: &Error) -> bool {
-    if is_transient_decommission_infra_error(err) {
+    if matches!(err, Error::Io(inner) if inner.get_ref().is_some_and(|source| source.is::<DecommissionBucketRecheck>()))
+        || is_transient_decommission_infra_error(err)
+    {
         return true;
     }
     let msg = err.to_string();
@@ -14318,7 +14340,7 @@ impl Drop for LifecycleDataMovementMutationBarrier {
 }
 
 #[cfg(test)]
-async fn pause_lifecycle_data_movement_mutation(bucket: &str, object: &str) {
+pub(crate) async fn pause_lifecycle_data_movement_mutation(bucket: &str, object: &str) {
     let barrier = LIFECYCLE_DATA_MOVEMENT_MUTATION_BARRIER
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
@@ -14358,8 +14380,15 @@ fn log_data_movement_lifecycle_expiry_deferred(bucket: &str, object: &str, actio
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MovementExpiry {
+    Keep,
+    Expired,
+    DeferToTarget,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn should_skip_lifecycle_for_data_movement(
+pub(crate) async fn evaluate_data_movement_expiry(
     store: Arc<ECStore>,
     bucket: &str,
     version: &rustfs_filemeta::FileInfo,
@@ -14368,12 +14397,15 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
     apply_actions: bool,
     event_source: &LcEventSrc,
     lock_lost_signal: Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
-) -> Result<bool> {
+) -> Result<MovementExpiry> {
     let Some(lifecycle_config) = lifecycle_config else {
-        return Ok(false);
+        return Ok(MovementExpiry::Keep);
     };
 
     let versioned = match BucketVersioningSys::get_in(&store.ctx, bucket).await {
+        // Match lifecycle listing semantics for suspended buckets and excluded
+        // prefixes so a null version has an explicit identity during rebalance.
+        Ok(config) if matches!(event_source, LcEventSrc::Rebal) => config.versioned(&version.name),
         Ok(config) => config.prefix_enabled(&version.name),
         Err(err) => {
             warn!(
@@ -14395,7 +14427,7 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
         IlmAction::DeleteRestoredAction | IlmAction::DeleteRestoredVersionAction => {
             if apply_actions && object_info.is_remote() {
                 let Ok(bucket_incarnation_id) = store.bucket_incarnation_id_from_disk(bucket).await else {
-                    return Ok(false);
+                    return Ok(MovementExpiry::Keep);
                 };
                 let _ = match lock_lost_signal {
                     Some(signal) => {
@@ -14407,31 +14439,22 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
                     }
                 };
             }
-            Ok(false)
+            Ok(MovementExpiry::Keep)
         }
         action if lifecycle_action_removes_data_movement_version(action) => {
+            // Rebalance owns the source entry until migration and cleanup finish.
+            // An inline delete can conflict with its locks, and enqueueing a
+            // delete is not proof of expiry. Fast local guards have no signal.
+            if apply_actions && matches!(event_source, LcEventSrc::Rebal) {
+                return Ok(MovementExpiry::DeferToTarget);
+            }
             #[cfg(test)]
             pause_lifecycle_data_movement_mutation(bucket, &version.name).await;
             if lifecycle_delete_all_versions_blocked_by_replication(store.clone(), bucket, &object_info.name, action).await? {
-                return Ok(false);
+                return Ok(MovementExpiry::Keep);
             }
             let applied = !apply_actions
                 || match lock_lost_signal {
-                    // A delete-all is a prefix delete that takes the bucket
-                    // lifecycle write lock, which the lifecycle read locks held
-                    // by the inline apply and by the rebalance entry's bucket
-                    // incarnation fence would block until timeout. The version
-                    // is still live, so it moves like any other version and
-                    // lifecycle expires it on the target.
-                    Some(_) if action.delete_all() => {
-                        log_data_movement_lifecycle_expiry_deferred(
-                            bucket,
-                            &version.name,
-                            action,
-                            DATA_MOVEMENT_DELETE_ALL_DEFERRED_REASON,
-                        );
-                        return Ok(false);
-                    }
                     Some(signal) => {
                         apply_expiry_rule_for_data_movement(store, &event, event_source, &object_info, Some(signal)).await
                     }
@@ -14467,15 +14490,16 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
                                     "not_applied"
                                 },
                             );
-                            return Ok(false);
+                            return Ok(MovementExpiry::Keep);
                         }
                         true
                     }
                     None => apply_expiry_rule_in(store, &event, event_source, &object_info).await,
                 };
-            resolve_data_movement_lifecycle_expiry_result(action, apply_actions, applied)
+            resolve_data_movement_lifecycle_expiry_result(action, apply_actions, applied)?;
+            Ok(MovementExpiry::Expired)
         }
-        _ => Ok(false),
+        _ => Ok(MovementExpiry::Keep),
     }
 }
 
@@ -20442,7 +20466,7 @@ impl ECStore {
 
             if self
                 .run_guarded_decommission_side_effect(&rx, &operation_gate, || async {
-                    should_skip_lifecycle_for_data_movement(
+                    evaluate_data_movement_expiry(
                         self.clone(),
                         &bucket,
                         version,
@@ -20453,6 +20477,7 @@ impl ECStore {
                         None,
                     )
                     .await
+                    .map(|outcome| outcome == MovementExpiry::Expired)
                 })
                 .await
                 .map_err(|err| with_decommission_entry_context("lifecycle_expiry", bucket.as_str(), version.name.as_str(), err))?
@@ -24142,20 +24167,17 @@ impl ECStore {
         for (set_index, set) in pool.disk_set.iter().enumerate() {
             let require_all_disks = unresolved_entries.iter().any(|entry| entry.set_index == set_index);
             for bucket_info in &buckets {
-                let mut lifecycle_config = None;
-                let mut object_lock_config = None;
-                let mut replication_configured = false;
-                if bucket_info.name != RUSTFS_META_BUCKET {
-                    let expiry_configs = get_expiry_configs(self, &bucket_info.name).await?;
-                    lifecycle_config = expiry_configs.lifecycle.map(|config| (*config).clone());
-                    object_lock_config = expiry_configs.object_lock.map(|config| (*config).clone());
-                    replication_configured = resolve_decommission_optional_bucket_config_result(
-                        &bucket_info.name,
-                        "replication",
-                        metadata_sys::get_replication_config_in(&self.ctx, &bucket_info.name).await,
-                    )?
-                    .is_some();
-                }
+                // Admission may have persisted a legacy bucket identity on another
+                // node. Verify with one disk snapshot, without pairing it with cached rules.
+                let metadata_sys::DataMovementBucketConfigs {
+                    lifecycle_config,
+                    object_lock_config,
+                    replication_config,
+                    ..
+                } = metadata_sys::verify_data_movement_bucket_configs(self, &bucket_info.name)
+                    .await
+                    .map_err(|err| decommission_bucket_check_error(&bucket_info.name, err))?;
+                let replication_configured = replication_config.is_some();
 
                 let versions_found = Arc::new(AtomicUsize::new(0));
                 let entry_error = Arc::new(tokio::sync::Mutex::new(None::<Error>));
@@ -24306,7 +24328,7 @@ impl ECStore {
                                 );
                                 continue;
                             }
-                            let skip_lifecycle = match should_skip_lifecycle_for_data_movement(
+                            let skip_lifecycle = match evaluate_data_movement_expiry(
                                 Arc::clone(&store),
                                 &bucket_name,
                                 version,
@@ -24318,7 +24340,7 @@ impl ECStore {
                             )
                             .await
                             {
-                                Ok(skip_lifecycle) => skip_lifecycle,
+                                Ok(skip_lifecycle) => skip_lifecycle == MovementExpiry::Expired,
                                 Err(err) => {
                                     let mut first_err = entry_error.lock().await;
                                     if first_err.is_none() {
@@ -24366,7 +24388,7 @@ impl ECStore {
                     )
                     .await;
                 let entry_error = entry_error.lock().await.clone();
-                resolve_decommission_check_after_list_result(list_result, entry_error)?;
+                resolve_decommission_check_after_list_result(&bucket_info.name, list_result, entry_error)?;
 
                 let versions_found = versions_found.load(Ordering::Relaxed);
                 if versions_found > 0 {
@@ -34360,15 +34382,14 @@ mod pools_tests {
         reserve_decommission_start_target_capacity, resolve_decommission_bucket_state,
         resolve_decommission_check_after_list_result, resolve_decommission_entry_cleanup_delete_result,
         resolve_decommission_entry_exact_versions, resolve_decommission_entry_reload_result,
-        resolve_decommission_listing_worker_result, resolve_decommission_optional_bucket_config_result,
-        resolve_decommission_pool_meta_reload_result, resolve_decommission_preflight_heal_result,
-        resolve_decommission_progress_save_result, resolve_decommission_terminal_mark_after_error_result,
-        resolve_decommission_terminal_mark_result, resolve_decommission_update_after_result,
-        resolve_start_decommission_pool_meta_reload_result, resumable_decommission_queue_indices,
-        rollback_start_decommission_pool_meta, run_decommission_buckets_bounded, run_decommission_listing_with_retry,
-        run_decommission_listing_with_retry_and_drain, run_decommission_phases, run_decommission_side_effect,
-        save_pool_meta_object_cas, select_decommission_capacity_model, should_cleanup_decommission_source_entry,
-        should_continue_decommission_queue, should_count_decommission_version_complete,
+        resolve_decommission_listing_worker_result, resolve_decommission_pool_meta_reload_result,
+        resolve_decommission_preflight_heal_result, resolve_decommission_progress_save_result,
+        resolve_decommission_terminal_mark_after_error_result, resolve_decommission_terminal_mark_result,
+        resolve_decommission_update_after_result, resolve_start_decommission_pool_meta_reload_result,
+        resumable_decommission_queue_indices, rollback_start_decommission_pool_meta, run_decommission_buckets_bounded,
+        run_decommission_listing_with_retry, run_decommission_listing_with_retry_and_drain, run_decommission_phases,
+        run_decommission_side_effect, save_pool_meta_object_cas, select_decommission_capacity_model,
+        should_cleanup_decommission_source_entry, should_continue_decommission_queue, should_count_decommission_version_complete,
         should_fail_decommission_pool_after_exhausted_source_changed, should_preserve_decommission_canceled_state,
         should_reject_decommission_cancel_as_terminal, should_retry_decommission_cancel_reload,
         should_retry_decommission_listing, should_skip_canceled_decommission_routine, spawn_decommission_index_cancelers,
@@ -39756,31 +39777,6 @@ mod pools_tests {
     }
 
     #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_passthrough() {
-        let result = resolve_decommission_optional_bucket_config_result("bucket-a", "replication", Ok(42_u8))
-            .expect("bucket config should pass through");
-        assert_eq!(result, Some(42));
-    }
-
-    #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_returns_none_for_missing_config() {
-        let result =
-            resolve_decommission_optional_bucket_config_result::<()>("bucket-a", "versioning", Err(Error::ConfigNotFound))
-                .expect("missing bucket config should map to None");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_wraps_other_errors() {
-        let err = resolve_decommission_optional_bucket_config_result::<()>("bucket-a", "replication", Err(Error::SlowDown))
-            .expect_err("unexpected bucket config errors should be wrapped with context");
-        assert!(
-            err.to_string()
-                .contains("decommission replication config load failed for bucket bucket-a")
-        );
-    }
-
-    #[test]
     fn test_resolve_decommission_entry_cleanup_delete_result_passthrough_ok() {
         assert!(resolve_decommission_entry_cleanup_delete_result(Ok(()), "bucket-a", "obj.txt").is_ok());
     }
@@ -40142,9 +40138,95 @@ mod pools_tests {
         assert!(resolved.versions.is_empty());
     }
 
+    #[tokio::test]
+    async fn decommission_final_sweep_rechecks_unadmitted_bucket_without_writing_authority() {
+        use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE};
+        use crate::config::com::read_config_preserve_empty;
+
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let generation = OffsetDateTime::now_utc();
+        {
+            let mut meta = store.pool_meta.write().await;
+            meta.dont_save = false;
+            meta.pools[0].decommission = Some(PoolDecommissionInfo {
+                start_time: Some(generation),
+                ..Default::default()
+            });
+        }
+        store
+            .save_current_pool_meta_for_test(&[0])
+            .await
+            .expect("persist the active generation");
+
+        let bucket = "unadmitted-legacy-bucket";
+        store.pools[0]
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create only the physical bucket");
+        let err = metadata_sys::verify_data_movement_bucket_configs(&store, bucket)
+            .await
+            .expect_err("only movement admission can initialize a legacy bucket");
+        assert!(matches!(err, Error::PreconditionFailed), "unexpected verification error: {err:?}");
+
+        let rx = CancellationToken::new();
+        let err = store
+            .check_after_decommission(0, &rx, generation)
+            .await
+            .expect_err("an uncommitted bucket must prevent completion");
+        assert!(super::is_retryable_post_decommission_check_error(&err), "{err:?}");
+        for file in [BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE] {
+            let path = format!("{BUCKET_META_PREFIX}/{bucket}/{file}");
+            assert!(
+                matches!(read_config_preserve_empty(store.clone(), &path).await, Err(Error::ConfigNotFound)),
+                "verification must leave {path} absent"
+            );
+        }
+
+        store.pools[0]
+            .delete_bucket(bucket, &Default::default())
+            .await
+            .expect("finish removing the uncommitted bucket");
+        store
+            .check_after_decommission(0, &rx, generation)
+            .await
+            .expect("a fresh enumeration can complete after the bucket disappears");
+    }
+
+    #[test]
+    fn decommission_final_sweep_retries_only_bucket_snapshot_and_listing_races() {
+        use super::{decommission_bucket_check_error, is_retryable_post_decommission_check_error};
+
+        let bucket = "bucket-a";
+        for err in [Error::BucketNotFound(bucket.to_owned()), Error::PreconditionFailed] {
+            let err = decommission_bucket_check_error(bucket, err);
+            assert!(is_retryable_post_decommission_check_error(&err));
+            assert!(!super::is_transient_decommission_infra_error(&err));
+        }
+        for err in [
+            Error::BucketNotFound(bucket.to_owned()),
+            Error::VolumeNotFound,
+            Error::FileNotFound,
+        ] {
+            let err = resolve_decommission_check_after_list_result(bucket, Err(err), None)
+                .expect_err("a missing bucket cannot prove that the sweep completed");
+            assert!(is_retryable_post_decommission_check_error(&err));
+        }
+        for err in [Error::FileCorrupt, Error::DiskNotFound] {
+            assert!(!is_retryable_post_decommission_check_error(&decommission_bucket_check_error(bucket, err)));
+        }
+        assert!(!is_retryable_post_decommission_check_error(&Error::PreconditionFailed));
+        let err = resolve_decommission_check_after_list_result(RUSTFS_META_BUCKET, Err(Error::FileNotFound), None)
+            .expect_err("a missing internal prefix is not a user bucket deletion");
+        assert!(matches!(err, Error::FileNotFound));
+        let err = resolve_decommission_check_after_list_result(bucket, Err(Error::VolumeNotFound), Some(Error::FileCorrupt))
+            .expect_err("a concurrent deletion must preserve the original entry failure");
+        assert!(matches!(err, Error::FileCorrupt));
+    }
+
     #[test]
     fn test_resolve_decommission_check_after_list_result_prefers_entry_error() {
-        let err = resolve_decommission_check_after_list_result(Err(Error::OperationCanceled), Some(Error::SlowDown))
+        let err = resolve_decommission_check_after_list_result("bucket-a", Err(Error::OperationCanceled), Some(Error::SlowDown))
             .expect_err("entry error should win over cancellation");
         assert!(matches!(err, Error::SlowDown));
     }
@@ -40883,7 +40965,7 @@ mod pools_tests {
 
     #[test]
     fn test_resolve_decommission_check_after_list_result_returns_list_result_without_entry_error() {
-        let err = resolve_decommission_check_after_list_result(Err(Error::OperationCanceled), None)
+        let err = resolve_decommission_check_after_list_result("bucket-a", Err(Error::OperationCanceled), None)
             .expect_err("list result should be preserved without entry error");
         assert!(matches!(err, Error::OperationCanceled));
     }

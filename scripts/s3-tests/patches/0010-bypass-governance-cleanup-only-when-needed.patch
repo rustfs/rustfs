@@ -1,0 +1,12 @@
+--- a/s3tests/functional/__init__.py
++++ b/s3tests/functional/__init__.py
+@@ -102,8 +102,7 @@
+     # list and delete objects in batches
+     for objects in list_versions(client, bucket, batch_size):
+         delete = client.delete_objects(Bucket=bucket,
+-                Delete={'Objects': objects, 'Quiet': True},
+-                BypassGovernanceRetention=True)
++                Delete={'Objects': objects, 'Quiet': True})
+ 
+         # check for object locks on 403 AccessDenied errors
+         for err in delete.get('Errors', []):

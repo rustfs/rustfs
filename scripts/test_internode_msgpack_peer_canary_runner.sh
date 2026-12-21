@@ -68,6 +68,12 @@ query=""
 at="0"
 for arg in "$@"; do
   case "$arg" in
+    http://127.0.0.1:*/health/ready)
+      printf 'ready %s\n' "$arg" >>"$FAKE_DOCKER_LOG"
+      [[ "${FAKE_NOT_READY:-false}" != true ]] || exit 22
+      printf '{}\n'
+      exit 0
+      ;;
     http://127.0.0.1:*/health) printf '{}\n'; exit 0 ;;
     query=*) query="${arg#query=}" ;;
     time=*) at="${arg#time=}" ;;
@@ -193,12 +199,30 @@ run_once() {
 
 run_once pass false
 [[ "$(cat "$TMP_DIR/pass.status")" == "0" ]]
-python3 - "$TMP_DIR/pass/verification.json" <<'PY'
+python3 - "$TMP_DIR/pass/verification.json" "$TMP_DIR/docker.log" "$BASELINE_REVISION" <<'PY'
 import json
 import sys
+from pathlib import Path
+
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 assert data["observed_pass"] is True
 assert len(data["artifacts"]) == 22
+
+log = Path(sys.argv[2]).read_text().splitlines()
+steps = []
+for line in log:
+    if line.startswith("compose ") and " up " in line:
+        steps.append([arg for arg in line.split() if arg.startswith("node")])
+    elif line.startswith("ready "):
+        steps.append(line)
+ready = [f"ready http://127.0.0.1:{port}/health/ready" for port in range(9000, 9004)]
+nodes = ["node1", "node2", "node3", "node4"]
+expected = [nodes, *ready]
+for node in [*nodes, "node2"]:
+    expected.extend([[node], *ready])
+assert steps == expected, steps
+bootstrap = json.loads((Path(sys.argv[1]).parent / "bootstrap/nodes.json").read_text())
+assert {node: entry["revision"] for node, entry in bootstrap.items()} == dict.fromkeys(nodes, sys.argv[3])
 PY
 rg -q 'compose .*up -d --no-build --force-recreate node4' "$TMP_DIR/docker.log"
 rg -q 'compose .*up -d --no-build --force-recreate node2' "$TMP_DIR/docker.log"
@@ -207,6 +231,11 @@ if rg -q 'identity-secret-sentinel' "$TMP_DIR/pass"; then
   echo "verification artifacts leaked a secret sentinel" >&2
   exit 1
 fi
+
+FAKE_NOT_READY=true WAIT_TIMEOUT_SECS=1 run_once unready false
+[[ "$(cat "$TMP_DIR/unready.status")" != 0 ]]
+[[ "$(rg -c 'compose .*up ' "$TMP_DIR/docker.log")" == 1 ]]
+rg -q 'compose .*down --volumes --remove-orphans' "$TMP_DIR/docker.log"
 
 run_once fail true
 [[ "$(cat "$TMP_DIR/fail.status")" == "1" ]]

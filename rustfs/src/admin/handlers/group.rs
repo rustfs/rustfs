@@ -237,9 +237,7 @@ impl Operation for DeleteGroup {
                 "admin group state"
             );
             match e {
-                rustfs_iam::error::Error::GroupNotEmpty => {
-                    s3_error!(InvalidRequest, "group is not empty")
-                }
+                rustfs_iam::error::Error::GroupNotEmpty => group_not_empty_error(),
                 rustfs_iam::error::Error::InvalidArgument => {
                     s3_error!(InvalidArgument, "invalid group request: {e}")
                 }
@@ -286,6 +284,12 @@ impl Operation for DeleteGroup {
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
         Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
+}
+
+fn group_not_empty_error() -> S3Error {
+    let mut error = S3Error::with_message(S3ErrorCode::Custom("GroupNotEmpty".into()), "group is not empty");
+    error.set_status_code(StatusCode::CONFLICT);
+    error
 }
 
 fn decode_delete_group_name<'a>(params: &'a Params<'_, '_>) -> S3Result<std::borrow::Cow<'a, str>> {
@@ -648,6 +652,109 @@ mod tests {
             .expect_err("a group admin request without credentials must fail");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some("authentication required"));
+    }
+
+    #[test]
+    fn delete_group_not_empty_is_conflict() {
+        let error = super::group_not_empty_error();
+        assert_eq!(error.code(), &S3ErrorCode::Custom("GroupNotEmpty".into()));
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(error.message(), Some("group is not empty"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_group_reports_conflict_when_not_empty() {
+        use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface};
+        use rustfs_iam::store::{Store as _, UserType, object::ObjectStore};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use std::sync::Arc;
+
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        struct TestKms;
+        impl KmsInterface for TestKms {
+            fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                Arc::new(rustfs_kms::KmsServiceManager::new())
+            }
+        }
+
+        let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
+        for key in ["delete-member", "group-deleter"] {
+            iam.create_user(
+                key,
+                &AddOrUpdateUserReq {
+                    secret_key: "delete-user-secret".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create delete-group test user");
+        }
+        let document = serde_json::json!({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["admin:RemoveUserFromGroup"]}
+        ]});
+        iam.set_policy(
+            "group-deleter",
+            Policy::parse_config(&serde_json::to_vec(&document).expect("policy JSON")).expect("parse policy"),
+        )
+        .await
+        .expect("store delegated policy");
+        iam.policy_db_set("group-deleter", UserType::Reg, false, "group-deleter")
+            .await
+            .expect("attach delegated policy");
+        iam.add_users_to_group("delete-guardrail", vec!["delete-member".to_owned()])
+            .await
+            .expect("seed non-empty group");
+        let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(Arc::clone(&iam))), Arc::new(TestKms)));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "delete-group-root".to_owned(),
+            secret_key: "delete-root-secret".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        let request = crate::admin::operation::test_support::TestRequest::new(
+            Method::DELETE,
+            Uri::from_static("/rustfs/admin/v3/group/delete-guardrail"),
+        )
+        .credentials("group-deleter", "delete-user-secret", None)
+        .build();
+        let mut router = Router::new();
+        router
+            .insert("/rustfs/admin/v3/group/{group}", ())
+            .expect("delete group route should insert");
+        let matched = router
+            .at("/rustfs/admin/v3/group/delete-guardrail")
+            .expect("delete group route should match");
+        let error = crate::runtime_sources::with_test_global_app_context(Arc::clone(&context), async {
+            DeleteGroup {}.call(request, matched.params).await
+        })
+        .await
+        .expect_err("deleting a non-empty group must fail");
+        assert_eq!(error.code(), &S3ErrorCode::Custom("GroupNotEmpty".into()));
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(error.message(), Some("group is not empty"));
+        assert!(
+            iam.get_group_description("delete-guardrail").await.is_ok(),
+            "the rejected deletion must keep the group"
+        );
     }
 
     fn with_delete_group_params<T>(path: &str, f: impl FnOnce(&Params<'_, '_>) -> T) -> T {

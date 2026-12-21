@@ -188,6 +188,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn omitted_lifecycle_scope_is_distinct_from_an_empty_filter() {
+        let mut configuration = dto::BucketLifecycleConfiguration {
+            rules: vec![dto::LifecycleRule {
+                expiration: Some(dto::LifecycleExpiration {
+                    days: Some(1),
+                    ..Default::default()
+                }),
+                status: "Enabled".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        configuration.rules.push(dto::LifecycleRule {
+            prefix: Some("logs/".into()),
+            status: "Enabled".into(),
+            expiration: Some(dto::LifecycleExpiration {
+                days: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let PreparedLifecycleConfiguration::Prepared(Ok((_, validation))) =
+            prepare_lifecycle_configuration(Some(configuration.clone()), None, None)
+        else {
+            panic!("expected a prepared lifecycle configuration");
+        };
+        assert_eq!(validation, Err(rustfs_gateway::LifecycleRejection::ScopeMissing));
+
+        configuration.rules[0].filter = Some(dto::LifecycleRuleFilter::default());
+        let PreparedLifecycleConfiguration::Prepared(Ok((config, validation))) =
+            prepare_lifecycle_configuration(Some(configuration), None, None)
+        else {
+            panic!("expected a prepared lifecycle configuration");
+        };
+        validation.expect("an explicit empty filter applies to all objects");
+        assert_eq!(config.rules[0].filter, Some(PersistedLifecycleFilter::default()));
+        assert_eq!(config.rules[1].prefix.as_deref(), Some("logs/"));
+        assert!(config.rules[1].filter.is_none());
+    }
+
+    #[test]
     fn prepare_lifecycle_configuration_checks_all_statuses_before_converting_dates() {
         let mut configuration = dto::BucketLifecycleConfiguration {
             rules: vec![

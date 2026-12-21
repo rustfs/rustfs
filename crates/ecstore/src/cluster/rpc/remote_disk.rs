@@ -9104,6 +9104,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recoverable_batch_delete_deadline_fails_one_drive_for_all_window_keys() {
+        use crate::disk::error_reduce::{OBJECT_OP_IGNORED_ERRS, reduce_write_quorum_errs};
+
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
+            .await
+            .expect("bind delete peer");
+        let gate = Arc::new(TestFormatReadGate {
+            prepare_deadline: true,
+            ..Default::default()
+        });
+        *peer.peer.batch_prepare_gate.lock().expect("prepare fixture") = Some(Arc::clone(&gate));
+        let remote = remote_disk_for_addr(&peer.addr).await;
+        let versions = (0..25)
+            .map(|index| FileInfoVersions {
+                name: format!("key-{index}"),
+                versions: vec![FileInfo::default()],
+                ..Default::default()
+            })
+            .collect();
+        let results = tokio::time::timeout(
+            Duration::from_secs(5),
+            remote.delete_versions_recoverable(
+                "bucket",
+                versions,
+                DeleteOptions {
+                    old_data_dir: Some(Uuid::new_v4()),
+                    requires_bounded_delete_recovery: true,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("injected deadline must return without waiting for the recovery timeout");
+        peer.stop().await;
+        assert_eq!(results.len(), 25);
+        for result in results {
+            let Some(DiskError::Io(error)) = &result else { panic!("expected transport error: {result:?}") };
+            assert_eq!(
+                crate::cluster::rpc::client::embedded_tonic_status(error)
+                    .expect("RPC status")
+                    .code(),
+                Code::DeadlineExceeded
+            );
+            // Replay the same failed reply across the 16-drive quorum boundary.
+            let mut votes = vec![None; 16];
+            votes[..7].fill(result.clone());
+            assert_eq!(reduce_write_quorum_errs(&votes, OBJECT_OP_IGNORED_ERRS, 9), None);
+            votes[7] = result;
+            assert_eq!(
+                reduce_write_quorum_errs(&votes, OBJECT_OP_IGNORED_ERRS, 9),
+                Some(DiskError::ErasureWriteQuorum)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn recoverable_batch_delete_survives_the_control_rpc_deadline() {
         runtime_sources::ensure_test_rpc_secret();
         let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
@@ -9909,6 +9966,7 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct TestFormatReadGate {
+        prepare_deadline: bool,
         entered: tokio::sync::Notify,
         release: CancellationToken,
     }
@@ -10287,6 +10345,10 @@ mod tests {
                                     rustfs_protos::decode_delete_recovery_payload(&request.operation)
                                         .map_err(|_| Status::invalid_argument("invalid recovery operation"))?;
                                 if let DeleteRecoveryRpcOperation::ApplyVersions { versions, .. } = operation {
+                                    if gate.prepare_deadline {
+                                        assert_eq!(versions.len(), 25);
+                                        return Err(Status::deadline_exceeded("injected batch prepare timeout"));
+                                    }
                                     assert_eq!(versions.len(), 1_000);
                                     assert_eq!(request.protocol_version, BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION);
                                     gate.entered.notify_one();

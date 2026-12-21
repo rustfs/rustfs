@@ -43,7 +43,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use time::OffsetDateTime;
 use tokio::{
@@ -2434,7 +2434,19 @@ where
 
     pub async fn policy_notification_handler(&self, policy: &str) -> Result<()> {
         let mut m = HashMap::new();
-        if let Err(err) = self.api.load_policy_doc_no_lock(policy, &mut m).await {
+        let started = tracing::enabled!(target: "rustfs_diag_iam_policy", tracing::Level::DEBUG).then(Instant::now);
+        debug!(target: "rustfs_diag_iam_policy", policy, "Policy metadata read started");
+        let loaded = self.api.load_policy_doc_no_lock(policy, &mut m).await;
+        if let Some(started) = started {
+            let outcome = match &loaded {
+                Ok(()) => "found",
+                Err(err) if is_err_no_such_policy(err) => "not_found",
+                Err(_) => "error",
+            };
+            debug!(target: "rustfs_diag_iam_policy", policy, elapsed_ms = started.elapsed().as_millis() as u64,
+                outcome, "Policy metadata read finished");
+        }
+        if let Err(err) = loaded {
             if !is_err_no_such_policy(&err) {
                 return Err(err);
             }

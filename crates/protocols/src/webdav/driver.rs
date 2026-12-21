@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::client::s3::{SessionCapacityView, StorageBackend as S3StorageBackend};
+use crate::common::client::s3::{MultipartRequest, SessionCapacityView, StorageBackend as S3StorageBackend};
 use crate::common::gateway::{AuthorizationError, S3Action};
 use crate::common::session::SessionContext;
 use bytes::Bytes;
@@ -32,9 +32,9 @@ use rustfs_utils::MaskedAccessKey;
 use rustfs_utils::path;
 use std::fmt::Debug;
 use std::io::SeekFrom;
-use std::sync::Arc;
-use std::time::SystemTime;
-use tokio::sync::RwLock;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{debug, error, warn};
 
 const LOG_COMPONENT_PROTOCOLS: &str = "protocols";
@@ -53,6 +53,13 @@ const EVENT_WEBDAV_DIRECTORY_STATE: &str = "webdav_directory_state";
 const EVENT_WEBDAV_OBJECT_DELETE_STATE: &str = "webdav_object_delete_state";
 const EVENT_WEBDAV_RENAME_STATE: &str = "webdav_rename_state";
 const EVENT_WEBDAV_QUOTA_VIEW_FAILED: &str = "webdav_quota_view_failed";
+const EVENT_WEBDAV_MULTIPART_STATE: &str = "webdav_multipart_state";
+const EVENT_WEBDAV_MULTIPART_CLEANUP: &str = "webdav_multipart_cleanup";
+
+const WEBDAV_MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
+const WEBDAV_MAX_MULTIPART_PARTS: usize = 10_000;
+const WEBDAV_ABORT_TIMEOUT: Duration = Duration::from_secs(30);
+static WEBDAV_ABORT_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(32)));
 
 fn copy_content_length(content_length: Option<i64>, remaining_length: Option<u64>) -> i64 {
     content_length
@@ -136,6 +143,285 @@ impl DavDirEntry for WebDavDirEntry {
     }
 }
 
+/// Buffered/multipart write state shared by a WebDAV file handle.
+#[derive(Default)]
+struct WebDavWriteState {
+    buffer: Vec<u8>,
+    upload_id: Option<String>,
+    parts: Vec<CompletedPart>,
+    total_size: u64,
+    failed: bool,
+    completed: bool,
+}
+
+async fn authorize_webdav_op<S>(
+    storage: &S,
+    session_context: &SessionContext,
+    action: S3Action,
+    bucket: &str,
+    key: &str,
+) -> FsResult<()>
+where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    storage
+        .authorize_operation(session_context, &action, bucket, Some(key))
+        .await
+        .map_err(|_| FsError::Forbidden)
+}
+
+async fn abort_webdav_multipart<S>(
+    storage: &S,
+    session_context: &SessionContext,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+) -> bool
+where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    let cleanup = async {
+        authorize_webdav_op(storage, session_context, S3Action::AbortMultipartUpload, bucket, key).await?;
+        let input = AbortMultipartUploadInput::builder()
+            .bucket(BucketName::new(bucket.to_owned()).map_err(|_| FsError::GeneralFailure)?)
+            .key(ObjectKey::new(key.to_owned()).map_err(|_| FsError::GeneralFailure)?)
+            .build();
+        storage
+            .abort_multipart_upload(MultipartRequest::abort(input, upload_id.to_owned()), session_context.credentials())
+            .await
+            .map_err(|_| FsError::GeneralFailure)?;
+        Ok::<(), FsError>(())
+    };
+    if matches!(tokio::time::timeout(WEBDAV_ABORT_TIMEOUT, cleanup).await, Ok(Ok(()))) {
+        return true;
+    }
+    warn!(
+        event = EVENT_WEBDAV_MULTIPART_CLEANUP,
+        component = LOG_COMPONENT_PROTOCOLS,
+        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+        result = "abort_failed",
+        bucket = %bucket,
+        object = %key,
+        "WebDAV incomplete multipart upload requires lifecycle cleanup"
+    );
+    false
+}
+
+async fn fail_webdav_multipart<S>(
+    storage: &S,
+    session_context: &SessionContext,
+    bucket: &str,
+    key: &str,
+    state: &mut WebDavWriteState,
+) where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    state.failed = true;
+    state.buffer.clear();
+    // Keep upload_id in the shared state until the abort completes: if this
+    // future is cancelled mid-abort, WebDavFile::drop must still see the
+    // pending upload and retry cleanup instead of leaking an orphan upload.
+    if let Some(upload_id) = state.upload_id.clone()
+        && abort_webdav_multipart(storage, session_context, bucket, key, &upload_id).await
+        && state.upload_id.as_deref() == Some(upload_id.as_str())
+    {
+        state.upload_id = None;
+    }
+}
+
+async fn upload_webdav_part<S>(
+    storage: &S,
+    session_context: &SessionContext,
+    bucket: &str,
+    key: &str,
+    state: &mut WebDavWriteState,
+) -> FsResult<()>
+where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    if state.failed || state.completed {
+        return Err(FsError::GeneralFailure);
+    }
+    if state.buffer.is_empty() {
+        return Ok(());
+    }
+    if state.parts.len() >= WEBDAV_MAX_MULTIPART_PARTS {
+        fail_webdav_multipart(storage, session_context, bucket, key, state).await;
+        return Err(FsError::TooLarge);
+    }
+    // Poison before taking the buffered bytes or awaiting storage: a
+    // cancelled upload_part must leave the handle visibly failed so Drop
+    // aborts the retained upload instead of flushing partial data.
+    state.failed = true;
+    let part_data = std::mem::take(&mut state.buffer);
+
+    if state.upload_id.is_none() {
+        if authorize_webdav_op(storage, session_context, S3Action::CreateMultipartUpload, bucket, key)
+            .await
+            .is_err()
+        {
+            state.failed = true;
+            return Err(FsError::Forbidden);
+        }
+        let input = CreateMultipartUploadInput::builder()
+            .bucket(BucketName::new(bucket.to_owned()).map_err(|_| FsError::GeneralFailure)?)
+            .key(ObjectKey::new(key.to_owned()).map_err(|_| FsError::GeneralFailure)?)
+            .build();
+        match storage.create_multipart_upload(input, session_context.credentials()).await {
+            Ok(output) if !output.upload_id.is_empty() => state.upload_id = Some(output.upload_id),
+            Ok(_) => {
+                error!(
+                    event = EVENT_WEBDAV_MULTIPART_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                    result = "upload_id_missing",
+                    bucket = %bucket,
+                    object = %key,
+                    "WebDAV multipart create returned no upload id"
+                );
+                state.failed = true;
+                return Err(FsError::GeneralFailure);
+            }
+            Err(err) => {
+                error!(
+                    event = EVENT_WEBDAV_MULTIPART_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                    state = "create_failed",
+                    bucket = %bucket,
+                    object = %key,
+                    error = %err,
+                    "WebDAV multipart create failed"
+                );
+                state.failed = true;
+                return Err(FsError::GeneralFailure);
+            }
+        }
+    }
+
+    let upload_id = state.upload_id.clone().expect("upload id was just established");
+    let part_number = match i32::try_from(state.parts.len() + 1) {
+        Ok(number) if (1..=WEBDAV_MAX_MULTIPART_PARTS as i32).contains(&number) => number,
+        _ => {
+            fail_webdav_multipart(storage, session_context, bucket, key, state).await;
+            return Err(FsError::TooLarge);
+        }
+    };
+    if authorize_webdav_op(storage, session_context, S3Action::UploadPart, bucket, key)
+        .await
+        .is_err()
+    {
+        fail_webdav_multipart(storage, session_context, bucket, key, state).await;
+        return Err(FsError::Forbidden);
+    }
+    let part_len = i64::try_from(part_data.len()).map_err(|_| FsError::TooLarge)?;
+    let input = UploadPartInput::builder()
+        .bucket(BucketName::new(bucket.to_owned()).map_err(|_| FsError::GeneralFailure)?)
+        .key(ObjectKey::new(key.to_owned()).map_err(|_| FsError::GeneralFailure)?)
+        .part_number(part_number)
+        .content_length(part_len)
+        .body(ByteStream::from_bytes(Bytes::from(part_data)))
+        .build();
+    match storage
+        .upload_part(MultipartRequest::upload_part(input, upload_id), session_context.credentials())
+        .await
+    {
+        Ok(output) if output.e_tag != ETag::default() => {
+            state.parts.push(CompletedPart {
+                e_tag: Some(output.e_tag),
+                part_number,
+                ..Default::default()
+            });
+            state.failed = false;
+            Ok(())
+        }
+        Ok(_) => {
+            error!(
+                event = EVENT_WEBDAV_MULTIPART_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                state = "upload_part_missing_etag",
+                bucket = %bucket,
+                object = %key,
+                part_number,
+                "WebDAV multipart upload part returned no ETag"
+            );
+            fail_webdav_multipart(storage, session_context, bucket, key, state).await;
+            Err(FsError::GeneralFailure)
+        }
+        Err(err) => {
+            error!(
+                event = EVENT_WEBDAV_MULTIPART_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                state = "upload_part_failed",
+                bucket = %bucket,
+                object = %key,
+                part_number,
+                error = %err,
+                "WebDAV multipart upload part failed"
+            );
+            fail_webdav_multipart(storage, session_context, bucket, key, state).await;
+            Err(FsError::GeneralFailure)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_webdav_data<S>(
+    storage: &S,
+    session_context: &SessionContext,
+    bucket: &str,
+    key: &str,
+    state: &Arc<Mutex<WebDavWriteState>>,
+    position: &Arc<RwLock<u64>>,
+    max_body_size: u64,
+    part_size: usize,
+    data: &[u8],
+) -> FsResult<()>
+where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    if data.is_empty() {
+        return Ok(());
+    }
+    let part_size = part_size.max(1);
+    let mut state = state.lock().await;
+    if state.failed || state.completed {
+        return Err(FsError::GeneralFailure);
+    }
+    let current_position = *position.read().await;
+    if current_position != state.total_size {
+        return Err(FsError::GeneralFailure);
+    }
+    let new_total = match state.total_size.checked_add(data.len() as u64) {
+        Some(total) if total <= max_body_size => total,
+        _ => {
+            if state.upload_id.is_some() {
+                fail_webdav_multipart(storage, session_context, bucket, key, &mut state).await;
+            } else {
+                state.failed = true;
+                state.buffer.clear();
+            }
+            return Err(FsError::TooLarge);
+        }
+    };
+    state.total_size = new_total;
+
+    let mut offset = 0;
+    while offset < data.len() {
+        if state.buffer.len() >= part_size {
+            upload_webdav_part(storage, session_context, bucket, key, &mut state).await?;
+        }
+        let capacity = part_size - state.buffer.len();
+        let take = capacity.min(data.len() - offset);
+        state.buffer.extend_from_slice(&data[offset..offset + take]);
+        offset += take;
+    }
+    *position.write().await = state.total_size;
+    Ok(())
+}
+
 /// WebDAV file implementation for reading/writing
 pub struct WebDavFile<S>
 where
@@ -151,14 +437,21 @@ where
     key: String,
     /// Current position in file (using RwLock for interior mutability in async)
     position: Arc<RwLock<u64>>,
-    /// File size (known after metadata fetch)
-    size: Option<u64>,
-    /// Write buffer for accumulating data before upload
-    write_buffer: Arc<RwLock<Vec<u8>>>,
+    /// File size (known after metadata or head fetch)
+    size: Arc<RwLock<Option<u64>>>,
+    /// Buffered/multipart write state. Lock order: `write_state` may be held
+    /// while acquiring `position`, never the reverse.
+    write_state: Arc<Mutex<WebDavWriteState>>,
     /// Whether we're in write mode
     is_write: bool,
+    /// Whether this handle must reject partial/append writes (Content-Range
+    /// or PATCH), which S3 whole-object PUT cannot implement safely by
+    /// buffering only the patch bytes.
+    reject_partial_writes: bool,
     /// Maximum body size for chunked transfers
     max_body_size: u64,
+    /// Multipart part threshold for streaming writes
+    part_size: usize,
 }
 
 impl<S> WebDavFile<S>
@@ -186,11 +479,77 @@ where
             bucket,
             key,
             position: Arc::new(RwLock::new(0)),
-            size: None,
-            write_buffer: Arc::new(RwLock::new(Vec::new())),
+            size: Arc::new(RwLock::new(None)),
+            write_state: Arc::new(Mutex::new(WebDavWriteState::default())),
             is_write,
+            reject_partial_writes: false,
             max_body_size,
+            part_size: WEBDAV_MULTIPART_PART_SIZE,
         }
+    }
+
+    pub(crate) fn with_rejected_partial_writes(mut self, reject: bool) -> Self {
+        self.reject_partial_writes = reject;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_part_size(mut self, part_size: usize) -> Self {
+        self.part_size = part_size;
+        self
+    }
+}
+
+impl<S> Drop for WebDavFile<S>
+where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        let (pending_upload_id, contended) = match self.write_state.try_lock() {
+            Ok(mut state) => {
+                if state.completed {
+                    return;
+                }
+                match state.upload_id.take() {
+                    Some(upload_id) => (Some(upload_id), false),
+                    None => return,
+                }
+            }
+            Err(_) => (None, true),
+        };
+
+        let state = Arc::clone(&self.write_state);
+        let storage = self.storage.clone();
+        let session_context = Arc::clone(&self.session_context);
+        let bucket = self.bucket.clone();
+        let key = self.key.clone();
+        let (Ok(runtime), Ok(permit)) = (
+            tokio::runtime::Handle::try_current(),
+            Arc::clone(&WEBDAV_ABORT_PERMITS).try_acquire_owned(),
+        ) else {
+            warn!(
+                event = EVENT_WEBDAV_MULTIPART_CLEANUP,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                result = "abort_unavailable",
+                "WebDAV incomplete multipart upload requires lifecycle cleanup"
+            );
+            return;
+        };
+        runtime.spawn(async move {
+            let _permit = permit;
+            let upload_id = if let Some(upload_id) = pending_upload_id {
+                Some(upload_id)
+            } else if contended {
+                let mut state = state.lock().await;
+                if state.completed { None } else { state.upload_id.take() }
+            } else {
+                None
+            };
+            if let Some(upload_id) = upload_id {
+                abort_webdav_multipart(&storage, &session_context, &bucket, &key, &upload_id).await;
+            }
+        });
     }
 }
 
@@ -216,11 +575,13 @@ where
         let session_context = self.session_context.clone();
         let bucket = self.bucket.clone();
         let key = self.key.clone();
+        let size_state = self.size.clone();
 
         async move {
             match storage.head_object(&bucket, &key, session_context.credentials()).await {
                 Ok(output) => {
-                    let size = output.content_length.unwrap_or(0) as u64;
+                    let size = output.content_length.unwrap_or(0).max(0) as u64;
+                    *size_state.write().await = Some(size);
                     let modified = output
                         .last_modified
                         .map(timestamp_to_system_time)
@@ -253,19 +614,39 @@ where
     }
 
     fn write_buf(&mut self, mut buf: Box<dyn bytes::Buf + Send>) -> FsFuture<'_, ()> {
-        let write_buffer = self.write_buffer.clone();
+        let storage = self.storage.clone();
+        let session_context = self.session_context.clone();
+        let bucket = self.bucket.clone();
+        let key = self.key.clone();
+        let write_state = self.write_state.clone();
+        let position = self.position.clone();
+        let is_write = self.is_write;
         let max_body_size = self.max_body_size;
+        let part_size = self.part_size;
+        let reject_partial_writes = self.reject_partial_writes;
         async move {
-            let mut buffer = write_buffer.write().await;
-            // Consume all chunks from the buffer, not just the first one
+            if !is_write {
+                return Err(FsError::Forbidden);
+            }
+            if reject_partial_writes {
+                return Err(FsError::NotImplemented);
+            }
             while buf.has_remaining() {
                 let chunk = buf.chunk();
-                // Check size limit before extending
-                if buffer.len() as u64 + chunk.len() as u64 > max_body_size {
-                    return Err(FsError::TooLarge);
-                }
-                buffer.extend_from_slice(chunk);
-                buf.advance(chunk.len());
+                let len = chunk.len();
+                append_webdav_data(
+                    &storage,
+                    &session_context,
+                    &bucket,
+                    &key,
+                    &write_state,
+                    &position,
+                    max_body_size,
+                    part_size,
+                    chunk,
+                )
+                .await?;
+                buf.advance(len);
             }
             Ok(())
         }
@@ -273,16 +654,35 @@ where
     }
 
     fn write_bytes(&mut self, buf: Bytes) -> FsFuture<'_, ()> {
-        let write_buffer = self.write_buffer.clone();
+        let storage = self.storage.clone();
+        let session_context = self.session_context.clone();
+        let bucket = self.bucket.clone();
+        let key = self.key.clone();
+        let write_state = self.write_state.clone();
+        let position = self.position.clone();
+        let is_write = self.is_write;
         let max_body_size = self.max_body_size;
+        let part_size = self.part_size;
+        let reject_partial_writes = self.reject_partial_writes;
         async move {
-            let mut buffer = write_buffer.write().await;
-            // Check size limit before extending
-            if buffer.len() as u64 + buf.len() as u64 > max_body_size {
-                return Err(FsError::TooLarge);
+            if !is_write {
+                return Err(FsError::Forbidden);
             }
-            buffer.extend_from_slice(&buf);
-            Ok(())
+            if reject_partial_writes {
+                return Err(FsError::NotImplemented);
+            }
+            append_webdav_data(
+                &storage,
+                &session_context,
+                &bucket,
+                &key,
+                &write_state,
+                &position,
+                max_body_size,
+                part_size,
+                &buf,
+            )
+            .await
         }
         .boxed()
     }
@@ -350,26 +750,75 @@ where
     }
 
     fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
+        let storage = self.storage.clone();
+        let session_context = self.session_context.clone();
+        let bucket = self.bucket.clone();
+        let key = self.key.clone();
         let position = self.position.clone();
-        let size = self.size;
+        let size_state = self.size.clone();
+        let write_state = self.write_state.clone();
+        let is_write = self.is_write;
 
         async move {
             let current_pos = *position.read().await;
+            if is_write {
+                let end_pos = if matches!(pos, SeekFrom::End(_)) {
+                    write_state.lock().await.total_size
+                } else {
+                    0
+                };
+                let new_pos = match pos {
+                    SeekFrom::Start(offset) => offset,
+                    SeekFrom::End(offset) => {
+                        if offset < 0 {
+                            end_pos.saturating_sub(offset.unsigned_abs())
+                        } else {
+                            end_pos.saturating_add(offset as u64)
+                        }
+                    }
+                    SeekFrom::Current(offset) => {
+                        if offset < 0 {
+                            current_pos.saturating_sub(offset.unsigned_abs())
+                        } else {
+                            current_pos.saturating_add(offset as u64)
+                        }
+                    }
+                };
+                *position.write().await = new_pos;
+                return Ok(new_pos);
+            }
+            let file_size = if matches!(pos, SeekFrom::End(_)) {
+                let cached = *size_state.read().await;
+                match cached {
+                    Some(size) => size,
+                    None => {
+                        authorize_webdav_op(&storage, &session_context, S3Action::HeadObject, &bucket, &key).await?;
+                        let output = storage
+                            .head_object(&bucket, &key, session_context.credentials())
+                            .await
+                            .map_err(|_| FsError::NotFound)?;
+                        let size = output.content_length.unwrap_or(0).max(0) as u64;
+                        *size_state.write().await = Some(size);
+                        size
+                    }
+                }
+            } else {
+                0
+            };
             let new_pos = match pos {
                 SeekFrom::Start(offset) => offset,
                 SeekFrom::End(offset) => {
-                    let file_size = size.unwrap_or(0);
                     if offset < 0 {
-                        file_size.saturating_sub((-offset) as u64)
+                        file_size.saturating_sub(offset.unsigned_abs())
                     } else {
-                        file_size + offset as u64
+                        file_size.saturating_add(offset as u64)
                     }
                 }
                 SeekFrom::Current(offset) => {
                     if offset < 0 {
-                        current_pos.saturating_sub((-offset) as u64)
+                        current_pos.saturating_sub(offset.unsigned_abs())
                     } else {
-                        current_pos + offset as u64
+                        current_pos.saturating_add(offset as u64)
                     }
                 }
             };
@@ -385,57 +834,144 @@ where
         let session_context = self.session_context.clone();
         let bucket = self.bucket.clone();
         let key = self.key.clone();
-        let write_buffer = self.write_buffer.clone();
+        let write_state = self.write_state.clone();
         let is_write = self.is_write;
+        let reject_partial_writes = self.reject_partial_writes;
+        let size_state = self.size.clone();
 
         async move {
             if !is_write {
                 return Ok(());
             }
+            if reject_partial_writes {
+                return Err(FsError::NotImplemented);
+            }
 
-            // Use write lock and std::mem::take to avoid cloning the buffer
-            let mut buffer = write_buffer.write().await;
-            let file_size = buffer.len();
-            let data_bytes = Bytes::from(std::mem::take(&mut *buffer));
-            drop(buffer);
+            let mut state = write_state.lock().await;
+            if state.completed {
+                return Ok(());
+            }
+            if state.failed {
+                return Err(FsError::GeneralFailure);
+            }
 
-            let streaming_blob = ByteStream::from_bytes(data_bytes);
-
-            let put_input = PutObjectInput::builder()
-                .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
-                .key(ObjectKey::new(key.clone()).map_err(|_| FsError::GeneralFailure)?)
-                .content_length(file_size as i64)
-                .body(streaming_blob)
-                .build();
-
-            match storage.put_object(put_input, session_context.credentials()).await {
-                Ok(_) => {
-                    debug!(
-                        event = EVENT_WEBDAV_OBJECT_WRITE_STATE,
-                        component = LOG_COMPONENT_PROTOCOLS,
-                        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                        state = "flushed",
-                        bucket = %bucket,
-                        object = %key,
-                        file_size,
-                        "WebDAV object flush completed"
-                    );
-                    // Buffer already cleared by std::mem::take above
-                    Ok(())
+            if state.upload_id.is_some() {
+                if !state.buffer.is_empty() {
+                    upload_webdav_part(&storage, &session_context, &bucket, &key, &mut state).await?;
                 }
-                Err(e) => {
-                    error!(
-                        event = EVENT_WEBDAV_OBJECT_WRITE_STATE,
-                        component = LOG_COMPONENT_PROTOCOLS,
-                        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                        state = "flush_failed",
-                        bucket = %bucket,
-                        object = %key,
-                        file_size,
-                        error = %e,
-                        "WebDAV object flush failed"
-                    );
-                    Err(FsError::GeneralFailure)
+                let upload_id = state.upload_id.clone().ok_or(FsError::GeneralFailure)?;
+                if state.parts.is_empty() {
+                    fail_webdav_multipart(&storage, &session_context, &bucket, &key, &mut state).await;
+                    return Err(FsError::GeneralFailure);
+                }
+                if authorize_webdav_op(&storage, &session_context, S3Action::CompleteMultipartUpload, &bucket, &key)
+                    .await
+                    .is_err()
+                {
+                    fail_webdav_multipart(&storage, &session_context, &bucket, &key, &mut state).await;
+                    return Err(FsError::Forbidden);
+                }
+                // Poison before moving completed parts into the completion
+                // request; cancellation during complete leaves failed=true
+                // so Drop aborts the retained upload.
+                state.failed = true;
+                let parts = std::mem::take(&mut state.parts);
+                let part_count = parts.len();
+                let input = CompleteMultipartUploadInput::builder()
+                    .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .key(ObjectKey::new(key.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .multipart_upload(CompletedMultipartUpload { parts })
+                    .build();
+                match storage
+                    .complete_multipart_upload(MultipartRequest::complete(input, upload_id), session_context.credentials())
+                    .await
+                {
+                    Ok(_) => {
+                        let file_size = state.total_size;
+                        state.upload_id = None;
+                        state.failed = false;
+                        state.completed = true;
+                        drop(state);
+                        debug!(
+                            event = EVENT_WEBDAV_OBJECT_WRITE_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "flushed_multipart",
+                            bucket = %bucket,
+                            object = %key,
+                            file_size,
+                            part_count,
+                            "WebDAV multipart flush completed"
+                        );
+                        *size_state.write().await = Some(file_size);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        error!(
+                            event = EVENT_WEBDAV_OBJECT_WRITE_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "complete_multipart_failed",
+                            bucket = %bucket,
+                            object = %key,
+                            part_count,
+                            error = %err,
+                            "WebDAV multipart complete failed"
+                        );
+                        fail_webdav_multipart(&storage, &session_context, &bucket, &key, &mut state).await;
+                        Err(FsError::GeneralFailure)
+                    }
+                }
+            } else {
+                // Small object: preserve the single PutObject path. Poison before
+                // moving the buffer into the request so cancellation cannot leave
+                // a partially consumed handle looking healthy.
+                let file_size = state.buffer.len();
+                state.failed = true;
+                let data_bytes = Bytes::from(std::mem::take(&mut state.buffer));
+
+                let streaming_blob = ByteStream::from_bytes(data_bytes);
+                let put_input = PutObjectInput::builder()
+                    .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .key(ObjectKey::new(key.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .content_length(file_size as i64)
+                    .body(streaming_blob)
+                    .build();
+
+                match storage.put_object(put_input, session_context.credentials()).await {
+                    Ok(_) => {
+                        state.failed = false;
+                        state.completed = true;
+                        drop(state);
+                        debug!(
+                            event = EVENT_WEBDAV_OBJECT_WRITE_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "flushed",
+                            bucket = %bucket,
+                            object = %key,
+                            file_size,
+                            "WebDAV object flush completed"
+                        );
+                        *size_state.write().await = Some(file_size as u64);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        state.failed = true;
+                        drop(state);
+                        error!(
+                            event = EVENT_WEBDAV_OBJECT_WRITE_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "flush_failed",
+                            bucket = %bucket,
+                            object = %key,
+                            file_size,
+                            error = %e,
+                            "WebDAV object flush failed"
+                        );
+                        Err(FsError::GeneralFailure)
+                    }
                 }
             }
         }
@@ -456,6 +992,8 @@ where
     request_headers: Option<http::HeaderMap>,
     /// Whether the WebDAV connection uses TLS.
     secure_transport: bool,
+    /// Maximum body size applied to opened write handles.
+    max_body_size: u64,
 }
 
 enum ResolvedPath {
@@ -491,6 +1029,7 @@ where
             session_context: self.session_context.clone(),
             request_headers: self.request_headers.clone(),
             secure_transport: self.secure_transport,
+            max_body_size: self.max_body_size,
         }
     }
 }
@@ -506,6 +1045,7 @@ where
             session_context,
             request_headers: None,
             secure_transport: false,
+            max_body_size: WebDavFile::<S>::DEFAULT_MAX_BODY_SIZE,
         }
     }
 
@@ -516,6 +1056,12 @@ where
         session.secure_transport = secure_transport;
         self.request_headers = Some(request_headers);
         self.secure_transport = secure_transport;
+        self
+    }
+
+    /// Apply the listener's configured maximum body size to opened files.
+    pub fn with_max_body_size(mut self, max_body_size: u64) -> Self {
+        self.max_body_size = max_body_size;
         self
     }
 
@@ -1096,6 +1642,7 @@ where
     fn open<'a>(&'a self, path: &'a DavPath, options: OpenOptions) -> FsFuture<'a, Box<dyn DavFile>> {
         let storage = self.storage.clone();
         let session_context = self.session_context.clone();
+        let max_body_size = self.max_body_size;
 
         async move {
             let (bucket, key) = self.parse_path(path)?;
@@ -1120,7 +1667,13 @@ where
             }
 
             let is_write = options.write || options.create || options.create_new || options.append;
-            let file = WebDavFile::new(storage, session_context, bucket, key, is_write);
+            // A WebDAV partial PUT (Content-Range) or PATCH opens with
+            // truncate=false and expects a seek/overwrite; S3 stores whole
+            // objects, so reject the write path explicitly rather than
+            // uploading only the patch slice as the complete object.
+            let reject_partial_writes = is_write && (!options.truncate || options.append);
+            let file = WebDavFile::with_max_body_size(storage, session_context, bucket, key, is_write, max_body_size)
+                .with_rejected_partial_writes(reject_partial_writes);
 
             Ok(Box::new(file) as Box<dyn DavFile>)
         }
@@ -1697,15 +2250,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{WebDavDriver, aggregate_session_capacity, copy_content_length};
+    use super::{WebDavDriver, WebDavFile, aggregate_session_capacity, copy_content_length};
     use crate::common::client::s3::{BucketCapacity, MultipartRequest, SessionCapacityView, StorageBackend as S3StorageBackend};
-    use crate::common::dummy_storage::DummyBackend;
+    use crate::common::dummy_storage::{DummyBackend, DummyError};
     use crate::common::gateway::{S3Action, with_test_auth_override, with_test_iam_unavailable};
     use crate::common::session::{Protocol, ProtocolPrincipal, SessionContext, test_session};
     use async_trait::async_trait;
     use bytes::Bytes;
     use dav_server::davpath::DavPath;
-    use dav_server::fs::{DavFileSystem, FsError};
+    use dav_server::fs::{DavFile, DavFileSystem, FsError, OpenOptions};
     use futures_util::future::poll_fn;
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     use rustfs_credentials::Credentials;
@@ -1715,14 +2268,466 @@ mod tests {
     use rustfs_policy::auth::UserIdentity;
     use std::collections::{HashMap, HashSet};
     use std::fmt::{Debug, Formatter};
+    use std::io::SeekFrom;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     #[test]
     fn copy_content_length_preserves_unknown_length() {
         assert_eq!(copy_content_length(None, None), -1);
         assert_eq!(copy_content_length(None, Some(12)), 12);
         assert_eq!(copy_content_length(Some(8), Some(12)), 8);
+    }
+
+    #[tokio::test]
+    async fn partial_put_handle_rejects_writes_and_flush() {
+        let path = DavPath::new("/bucket/file.txt").expect("object path");
+        let driver = driver();
+        let options = OpenOptions {
+            read: false,
+            write: true,
+            append: false,
+            truncate: false,
+            create: true,
+            create_new: false,
+            size: Some(5),
+            checksum: None,
+        };
+        let mut file = with_test_auth_override(|_, _, _| true, driver.open(&path, options))
+            .await
+            .expect("partial open should hand back a rejecting handle");
+
+        assert_eq!(file.seek(SeekFrom::Start(10)).await.expect("seek position"), 10);
+        assert!(matches!(
+            file.write_bytes(Bytes::from_static(b"patch")).await,
+            Err(FsError::NotImplemented)
+        ));
+        assert!(matches!(file.flush().await, Err(FsError::NotImplemented)));
+    }
+
+    #[tokio::test]
+    async fn configured_max_body_size_applies_to_opened_file() {
+        let path = DavPath::new("/bucket/file.txt").expect("object path");
+        let driver = driver().with_max_body_size(4);
+        let options = OpenOptions {
+            read: false,
+            write: true,
+            append: false,
+            truncate: true,
+            create: true,
+            create_new: false,
+            size: None,
+            checksum: None,
+        };
+        let mut file = with_test_auth_override(|_, _, _| true, driver.open(&path, options))
+            .await
+            .expect("open full-write handle");
+        let result = file.write_bytes(Bytes::from_static(b"12345")).await;
+        assert!(matches!(result, Err(FsError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn small_put_uses_single_object_upload() {
+        let backend = DummyBackend::new();
+        backend.queue_put_object_ok();
+        let mut file = WebDavFile::with_max_body_size(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            "small.bin".to_string(),
+            true,
+            1024,
+        )
+        .with_part_size(4);
+
+        with_test_auth_override(|_, _, _| true, async {
+            file.write_bytes(Bytes::from_static(b"tiny"))
+                .await
+                .expect("buffer small object");
+            file.flush().await.expect("flush small object");
+        })
+        .await;
+
+        assert_eq!(backend.put_object_calls().len(), 1);
+        assert!(backend.create_multipart_calls().is_empty());
+        assert!(backend.upload_part_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_put_streams_to_multipart_and_completes() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-1");
+        backend.queue_upload_part_ok("etag-1");
+        backend.queue_upload_part_ok("etag-2");
+        backend.queue_complete_multipart_upload_ok();
+        let mut file = WebDavFile::with_max_body_size(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            "large.bin".to_string(),
+            true,
+            1024,
+        )
+        .with_part_size(4);
+
+        with_test_auth_override(|_, _, _| true, async {
+            file.write_bytes(Bytes::from_static(b"hello")).await.expect("streaming write");
+            file.flush().await.expect("complete multipart upload");
+        })
+        .await;
+
+        assert_eq!(backend.create_multipart_calls().len(), 1);
+        let uploads = backend.upload_part_calls();
+        assert_eq!(
+            uploads
+                .iter()
+                .map(|call| (call.part_number, call.content_length))
+                .collect::<Vec<_>>(),
+            vec![(1, Some(4)), (2, Some(1))]
+        );
+        let completes = backend.complete_multipart_calls();
+        assert_eq!(completes.len(), 1);
+        assert_eq!(completes[0].part_count, 2);
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_part_failure_aborts_upload() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-ABORT");
+        backend.queue_upload_part_err(DummyError::Injected("upload part failed".to_string()));
+        let mut file = WebDavFile::with_max_body_size(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            "failed.bin".to_string(),
+            true,
+            1024,
+        )
+        .with_part_size(4);
+
+        let result =
+            with_test_auth_override(|_, _, _| true, async { file.write_bytes(Bytes::from_static(b"hello")).await }).await;
+
+        assert!(matches!(result, Err(FsError::GeneralFailure)));
+        let aborts = backend.abort_multipart_calls();
+        assert_eq!(aborts.len(), 1);
+        assert!(backend.complete_multipart_calls().is_empty());
+    }
+
+    fn write_handle(backend: &DummyBackend, key: &str, max_body_size: u64, part_size: usize) -> WebDavFile<DummyBackend> {
+        WebDavFile::with_max_body_size(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            key.to_string(),
+            true,
+            max_body_size,
+        )
+        .with_part_size(part_size)
+    }
+
+    #[tokio::test]
+    async fn read_only_handle_rejects_writes_without_storage_calls() {
+        let backend = DummyBackend::new();
+        let mut file = WebDavFile::with_max_body_size(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            "read-only.bin".to_string(),
+            false,
+            1024,
+        )
+        .with_part_size(4);
+
+        with_test_auth_override(|_, _, _| true, async {
+            assert!(matches!(file.write_bytes(Bytes::from_static(b"write")).await, Err(FsError::Forbidden)));
+            assert!(matches!(
+                file.write_buf(Box::new(Bytes::from_static(b"buffered"))).await,
+                Err(FsError::Forbidden)
+            ));
+        })
+        .await;
+
+        assert!(backend.put_object_calls().is_empty());
+        assert!(backend.create_multipart_calls().is_empty());
+        assert!(backend.upload_part_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_only_open_rejects_writes() {
+        let path = DavPath::new("/bucket/append.txt").expect("object path");
+        let driver = driver();
+        let options = OpenOptions {
+            read: false,
+            write: false,
+            append: true,
+            truncate: false,
+            create: true,
+            create_new: false,
+            size: None,
+            checksum: None,
+        };
+        let mut file = with_test_auth_override(|_, _, _| true, driver.open(&path, options))
+            .await
+            .expect("append open should hand back a rejecting handle");
+
+        assert!(matches!(
+            file.write_bytes(Bytes::from_static(b"append")).await,
+            Err(FsError::NotImplemented)
+        ));
+        assert!(matches!(file.flush().await, Err(FsError::NotImplemented)));
+    }
+
+    #[tokio::test]
+    async fn write_handle_enforces_sequential_position_against_buffered_size() {
+        let backend = DummyBackend::new();
+        backend.queue_put_object_ok();
+        backend.capture_upload_bodies();
+        let mut file = write_handle(&backend, "sequential.bin", 1024, 4);
+
+        with_test_auth_override(|_, _, _| true, async {
+            file.write_bytes(Bytes::from_static(b"hi"))
+                .await
+                .expect("initial sequential write");
+            assert_eq!(file.seek(SeekFrom::End(0)).await.expect("seek to buffered end"), 2);
+            assert_eq!(file.seek(SeekFrom::End(-2)).await.expect("seek behind buffered end"), 0);
+            assert!(
+                matches!(file.write_bytes(Bytes::from_static(b"x")).await, Err(FsError::GeneralFailure)),
+                "writing at a stale position must be rejected"
+            );
+            assert_eq!(file.seek(SeekFrom::End(0)).await.expect("seek back to buffered end"), 2);
+            file.write_bytes(Bytes::from_static(b"!"))
+                .await
+                .expect("write at buffered end");
+            file.flush().await.expect("flush small write");
+        })
+        .await;
+
+        assert!(backend.head_object_calls().is_empty(), "write-handle seek must not consult storage");
+        assert_eq!(backend.put_object_calls().len(), 1);
+        assert_eq!(backend.upload_bodies(), vec![b"hi!".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn read_seek_from_end_requires_head_object_authorization() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(100, None);
+        let mut file = WebDavFile::new(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            "denied-seek.bin".to_string(),
+            false,
+        );
+
+        let result = with_test_auth_override(|action, _, _| action != &S3Action::HeadObject, file.seek(SeekFrom::End(-1))).await;
+
+        assert!(matches!(result, Err(FsError::Forbidden)));
+        assert!(
+            backend.head_object_calls().is_empty(),
+            "denied seek-from-end must stop before head_object"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_aborts_incomplete_multipart_upload() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-DROP");
+        backend.queue_upload_part_ok("etag-1");
+
+        with_test_auth_override(|_, _, _| true, async {
+            {
+                let mut file = write_handle(&backend, "drop.bin", 1024, 4);
+                file.write_bytes(Bytes::from_static(b"hello"))
+                    .await
+                    .expect("start multipart upload");
+                assert_eq!(backend.create_multipart_calls().len(), 1);
+                assert_eq!(backend.upload_part_calls().len(), 1);
+            }
+            let aborts = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let calls = backend.abort_multipart_calls();
+                    if !calls.is_empty() {
+                        break calls;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Drop should schedule multipart abort");
+            assert_eq!(aborts.len(), 1);
+        })
+        .await;
+
+        assert!(backend.complete_multipart_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mid_multipart_max_body_size_aborts_and_poisons_handle() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-MAX");
+        backend.queue_upload_part_ok("etag-1");
+        let mut file = write_handle(&backend, "max.bin", 5, 4);
+
+        with_test_auth_override(|_, _, _| true, async {
+            file.write_bytes(Bytes::from_static(b"hello")).await.expect("write at limit");
+            assert!(matches!(file.write_bytes(Bytes::from_static(b"!")).await, Err(FsError::TooLarge)));
+            assert!(
+                matches!(file.flush().await, Err(FsError::GeneralFailure)),
+                "poisoned handle must not complete after max size failure"
+            );
+        })
+        .await;
+
+        assert_eq!(backend.abort_multipart_calls().len(), 1);
+        assert!(backend.complete_multipart_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_inline_abort_keeps_upload_id_for_drop_retry() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-RETRY");
+        backend.queue_upload_part_ok("etag-1");
+        backend.queue_abort_multipart_err(DummyError::Injected("transient abort failure".to_string()));
+
+        let (result, aborts) = with_test_auth_override(|_, _, _| true, async {
+            let mut file = write_handle(&backend, "retry-abort.bin", 5, 4);
+            file.write_bytes(Bytes::from_static(b"hello"))
+                .await
+                .expect("stream first part");
+            let result = file.write_bytes(Bytes::from_static(b"!")).await;
+            drop(file);
+            let aborts = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let calls = backend.abort_multipart_calls();
+                    if calls.len() >= 2 {
+                        break calls;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Drop should retry the failed inline abort");
+            (result, aborts)
+        })
+        .await;
+
+        assert!(matches!(result, Err(FsError::TooLarge)));
+        assert_eq!(aborts.len(), 2, "failed inline abort must be retried by Drop");
+        assert_eq!(aborts[0].upload_id, aborts[1].upload_id);
+        assert!(backend.complete_multipart_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_multipart_authorization_denial_blocks_storage() {
+        let backend = DummyBackend::new();
+        let mut file = write_handle(&backend, "create-denied.bin", 1024, 4);
+
+        let result = with_test_auth_override(
+            |action, _, _| action != &S3Action::CreateMultipartUpload,
+            file.write_bytes(Bytes::from_static(b"hello")),
+        )
+        .await;
+
+        assert!(matches!(result, Err(FsError::Forbidden)));
+        assert!(backend.create_multipart_calls().is_empty());
+        assert!(backend.upload_part_calls().is_empty());
+        assert!(backend.abort_multipart_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_part_authorization_denial_aborts_created_upload() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-1");
+        let mut file = write_handle(&backend, "part-denied.bin", 1024, 4);
+
+        let result = with_test_auth_override(
+            |action, _, _| action != &S3Action::UploadPart,
+            file.write_bytes(Bytes::from_static(b"hello")),
+        )
+        .await;
+
+        assert!(matches!(result, Err(FsError::Forbidden)));
+        assert_eq!(backend.create_multipart_calls().len(), 1);
+        assert!(backend.upload_part_calls().is_empty());
+        assert_eq!(backend.abort_multipart_calls().len(), 1);
+        assert!(backend.complete_multipart_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn complete_multipart_authorization_denial_aborts_upload() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-1");
+        backend.queue_upload_part_ok("etag-1");
+        backend.queue_upload_part_ok("etag-2");
+        let mut file = write_handle(&backend, "complete-denied.bin", 1024, 4);
+
+        let result = with_test_auth_override(|action, _, _| action != &S3Action::CompleteMultipartUpload, async {
+            file.write_bytes(Bytes::from_static(b"hello"))
+                .await
+                .expect("stream first part");
+            file.flush().await
+        })
+        .await;
+
+        assert!(matches!(result, Err(FsError::Forbidden)));
+        assert_eq!(backend.create_multipart_calls().len(), 1);
+        assert_eq!(backend.upload_part_calls().len(), 2);
+        assert!(backend.complete_multipart_calls().is_empty());
+        assert_eq!(backend.abort_multipart_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn abort_multipart_authorization_denial_skips_storage_abort() {
+        let backend = DummyBackend::new();
+        backend.queue_create_multipart_upload_ok("UP-1");
+
+        let result = with_test_auth_override(
+            |action, _, _| action != &S3Action::UploadPart && action != &S3Action::AbortMultipartUpload,
+            async {
+                let mut file = write_handle(&backend, "abort-denied.bin", 1024, 4);
+                let result = file.write_bytes(Bytes::from_static(b"hello")).await;
+                drop(file);
+                tokio::task::yield_now().await;
+                result
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(FsError::Forbidden)));
+        assert_eq!(backend.create_multipart_calls().len(), 1);
+        assert!(backend.upload_part_calls().is_empty());
+        assert!(
+            backend.abort_multipart_calls().is_empty(),
+            "denied AbortMultipartUpload must not reach storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn seek_from_end_uses_and_caches_object_size() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(100, None);
+        let mut file = WebDavFile::new(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            "file.bin".to_string(),
+            false,
+        );
+
+        with_test_auth_override(|_, _, _| true, async {
+            assert_eq!(file.seek(SeekFrom::End(-4)).await.expect("seek from end"), 96);
+            assert_eq!(backend.head_object_calls().len(), 1, "seek from end fetches object metadata");
+            assert_eq!(file.seek(SeekFrom::End(-1)).await.expect("cached seek from end"), 99);
+            assert_eq!(backend.head_object_calls().len(), 1, "cached size avoids another head_object call");
+            assert_eq!(file.seek(SeekFrom::Current(-9)).await.expect("seek current"), 90);
+        })
+        .await;
     }
 
     #[tokio::test]

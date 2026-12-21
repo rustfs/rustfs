@@ -927,7 +927,7 @@ mod native_abort_closure_tests {
 
         let (dirs, disks, set) = hermetic_set_disks(4).await;
         let bucket = "native-orphan-legacy-veto";
-        let object = "object";
+        let object = "native-orphan-legacy-veto-object";
         make_bucket_on_all(&disks, bucket).await;
         let predecessor = vec![0x71; 4096];
         set.put_object(

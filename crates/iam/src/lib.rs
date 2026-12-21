@@ -60,12 +60,16 @@ pub fn is_root_access_key(access_key: &str) -> bool {
 pub use store::object::try_decrypt_iam_blob;
 
 pub(crate) struct IamNotificationPeerErr {
+    pub(crate) host: String,
     pub(crate) err: Option<IamEcstoreError>,
 }
 
 impl From<storage_api::crate_boundary::IamEcstoreNotificationPeerErr> for IamNotificationPeerErr {
     fn from(value: storage_api::crate_boundary::IamEcstoreNotificationPeerErr) -> Self {
-        Self { err: value.err }
+        Self {
+            host: value.host,
+            err: value.err,
+        }
     }
 }
 
@@ -140,6 +144,7 @@ pub(crate) async fn notify_iam_load_user(access_key: &str, temp: bool) -> Vec<Ia
             .is_ok();
         let result = if should_fail {
             vec![IamNotificationPeerErr {
+                host: "peer.test:9000".to_owned(),
                 err: Some(IamEcstoreError::other("peer notification failed")),
             }]
         } else {

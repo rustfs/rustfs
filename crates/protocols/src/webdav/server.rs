@@ -600,6 +600,29 @@ where
         Ok(())
     }
 
+    /// Reject partial writes before dav-server can reinterpret them as a
+    /// whole-object truncated PUT (including `Content-Range: bytes */N`).
+    fn reject_unsupported_partial_write(method: &Method, headers: &HeaderMap) -> Option<Response<WebDavBody>> {
+        let partial_patch = method == Method::PATCH;
+        let ranged_put = method == Method::PUT && headers.contains_key(http::header::CONTENT_RANGE);
+        if !partial_patch && !ranged_put {
+            return None;
+        }
+        warn!(
+            event = EVENT_WEBDAV_REQUEST_VALIDATION_FAILED,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_WEBDAV_SERVER,
+            result = "partial_write_not_supported",
+            method = %method,
+            has_content_range = headers.contains_key(http::header::CONTENT_RANGE),
+            "webdav request validation failed"
+        );
+        Some(error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "Partial and ranged WebDAV writes are not supported",
+        ))
+    }
+
     /// Handle a single WebDAV request
     async fn handle_request(
         req: Request<hyper::body::Incoming>,
@@ -662,9 +685,14 @@ where
             Err(_) => return Ok(unauthorized_response()),
         };
 
+        if let Some(response) = Self::reject_unsupported_partial_write(req.method(), req.headers()) {
+            return Ok(response);
+        }
+
         // Create WebDAV driver with session context
         let driver = WebDavDriver::new(storage, Arc::new(session_context))
-            .with_request_context(policy_request_headers(req.headers()), secure_transport);
+            .with_request_context(policy_request_headers(req.headers()), secure_transport)
+            .with_max_body_size(max_body_size);
 
         // Build DAV handler with boxed filesystem
         let dav_handler = DavHandler::builder()
@@ -1820,6 +1848,67 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(resp.headers().get(CONNECTION), Some(&HeaderValue::from_static("close")));
         assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[test]
+    fn partial_writes_are_rejected_before_driver() {
+        assert!(
+            WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PUT, &HeaderMap::new()).is_none(),
+            "a whole-object PUT without Content-Range remains allowed"
+        );
+
+        let patch = WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PATCH, &HeaderMap::new());
+        assert_eq!(patch.map(|response| response.status()), Some(StatusCode::NOT_IMPLEMENTED));
+
+        for value in ["bytes 0-4/10", "bytes */10", "bytes */*"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_RANGE,
+                HeaderValue::from_str(value).expect("valid Content-Range test value"),
+            );
+            let response = WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PUT, &headers);
+            assert_eq!(
+                response.map(|response| response.status()),
+                Some(StatusCode::NOT_IMPLEMENTED),
+                "PUT with Content-Range '{value}' must be rejected"
+            );
+        }
+
+        let mut repeated = HeaderMap::new();
+        repeated.append(http::header::CONTENT_RANGE, HeaderValue::from_static("bytes 0-4/10"));
+        repeated.append(http::header::CONTENT_RANGE, HeaderValue::from_static("bytes */10"));
+        let response = WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PUT, &repeated);
+        assert_eq!(response.map(|response| response.status()), Some(StatusCode::NOT_IMPLEMENTED));
+    }
+
+    #[tokio::test]
+    async fn content_range_put_is_rejected_without_overwriting_object() {
+        let backend = crate::common::dummy_storage::DummyBackend::new();
+        let driver = WebDavDriver::new(
+            backend.clone(),
+            Arc::new(crate::common::session::test_session(crate::common::session::Protocol::WebDav)),
+        );
+        let dav_handler = DavHandler::builder()
+            .filesystem(Box::new(driver))
+            .locksystem(FakeLs::new())
+            .build_handler();
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/bucket/file.bin")
+            .header("content-range", "bytes 10-14/100")
+            .header("content-length", "5")
+            .body(Full::new(Bytes::from_static(b"patch")))
+            .expect("build partial PUT request");
+        let resp = crate::common::gateway::with_test_auth_override(
+            |_, _, _| true,
+            dispatch_dav(req, dav_handler, TEST_IP, 1024, Duration::from_secs(30)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(
+            backend.put_object_calls().is_empty(),
+            "partial Content-Range PUT must not upload the patch slice as the whole object"
+        );
     }
 
     #[tokio::test]

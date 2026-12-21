@@ -70,10 +70,77 @@ use super::super::{
 use super::bitrot_self_verify::{
     BitrotSelfVerifyTarget, WrittenBitrotShards, drop_failed_writer_disks, verify_written_bitrot_shards,
 };
-use super::delete_recovery::DeleteRecoveryContext;
+use super::delete_recovery::{DeleteDriveTiming, DeleteRecoveryContext, join_delete_drives};
+use crate::api::diagnostic::DELETE_TIMING_TARGET;
 
 const EVENT_SET_DISK_DELETE_OBJECTS_STAGE: &str = "set_disk_delete_objects_stage";
 const DELETE_OBJECTS_STAGE_SLOW_MS: u128 = 1_000;
+
+/// One completed set window. Time parallel waves at their join, never by
+/// summing overlapping per-key or per-drive timers. No per-key identities.
+#[derive(Default)]
+struct DeleteWindowTiming {
+    prelock: Duration,
+    transaction: Duration,
+    source: Duration,
+    prepare: DeleteDriveTiming,
+    commit: super::delete_recovery::BatchDeleteCommitTiming,
+    fallback: Duration,
+    fallback_groups: usize,
+    rollback_drives: std::sync::atomic::AtomicUsize,
+    publish_fence_lost: bool,
+    publish_failed_groups: usize,
+    rollback_failed: std::sync::atomic::AtomicUsize,
+    rollback_skipped: std::sync::atomic::AtomicUsize,
+    tail: Duration,
+}
+
+impl DeleteWindowTiming {
+    fn log(&self, set: &SetDisks, objects: usize, failed: usize, elapsed: Duration) {
+        // The JSON tracing layer formats u128 as text. Keep durations numeric.
+        let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        tracing::trace!(
+            target: DELETE_TIMING_TARGET,
+            event = EVENT_SET_DISK_DELETE_OBJECTS_STAGE,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_SET_DISK,
+            state = "window_completed",
+            result = if failed == 0 { "ok" } else { "failed" },
+            pool_index = set.pool_index,
+            set_index = set.set_index,
+            attempted_object_count = objects,
+            failed_object_count = failed,
+            publish_groups = self.commit.publish_groups,
+            finalize_groups = self.commit.finalize_groups,
+            fallback_groups = self.fallback_groups,
+            prelock_us = micros(self.prelock),
+            transaction_lock_us = micros(self.transaction),
+            source_read_us = micros(self.source),
+            write_quorum = set.set_drive_count / 2 + 1,
+            prepare_min_successes = self.prepare.min_successes,
+            prepare_drive_us = ?self.prepare.completed_us,
+            fast_publish_min_receipts = self.commit.publish.min_successes,
+            fast_publish_drive_us = ?self.commit.publish.completed_us,
+            fast_publish_drive_errors = ?self.commit.publish_errors,
+            publish_fence_lost = self.publish_fence_lost,
+            publish_failed_groups = self.publish_failed_groups,
+            rollback_attempts = self.rollback_drives.load(std::sync::atomic::Ordering::Relaxed),
+            rollback_errors = self.rollback_failed.load(std::sync::atomic::Ordering::Relaxed),
+            rollback_skipped_lost_lock = self.rollback_skipped.load(std::sync::atomic::Ordering::Relaxed),
+            prepare_us = micros(self.prepare.elapsed),
+            prepare_last_disk = self.prepare.last_disk,
+            prepare_last_wait_us = micros(self.prepare.last_wait),
+            publish_us = micros(self.commit.publish.elapsed),
+            publish_last_disk = self.commit.publish.last_disk,
+            publish_last_wait_us = micros(self.commit.publish.last_wait),
+            finalize_us = micros(self.commit.finalize),
+            fallback_us = micros(self.fallback),
+            tail_us = micros(self.tail),
+            elapsed_us = micros(elapsed),
+            "Batch delete window timing"
+        );
+    }
+}
 
 /// Counts use the stage's actual inputs, not failures inherited from an earlier stage.
 struct DeleteObjectsStageSummary {
@@ -11972,49 +12039,49 @@ fn batch_reports_all_missing(keys: &[&str], responses: &[crate::disk::BatchReadV
 }
 
 impl SetDisks {
-    async fn read_metadata_all_drives_clean_not_found(
+    async fn probe_batch_delete_metadata(
         &self,
         disks: &[Option<DiskStore>],
         bucket: &str,
-        object: &str,
-        incl_free_versions: bool,
-    ) -> Option<crate::set_disk::core::metadata_read::MetadataFanoutDiagnostics> {
+        targets: &[(&str, &str, bool, bool)],
+    ) -> Vec<Option<crate::set_disk::core::metadata_read::MetadataFanoutDiagnostics>> {
+        use crate::disk::{Disk, health_state::RuntimeDriveHealthState};
+
         if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
-            return None;
+            return Vec::new();
         }
-        // Clean-absence requires FileNotFound on every drive in the set. On
-        // distributed sets, probe one local online drive under a short budget
-        // first so existing objects avoid a redundant remote read_version
-        // fanout while a stalled local drive still falls back promptly.
-        if disks.iter().flatten().any(|disk| !disk.is_local()) {
-            const LOCAL_ABSENCE_PRECHECK_TIMEOUT: Duration = Duration::from_millis(50);
-            if let Some(local_disk) = disks.iter().flatten().find(|disk| {
-                disk.is_local() && disk.runtime_state() == crate::disk::health_state::RuntimeDriveHealthState::Online
+        // One metadata job per bounded wave. A local hit only routes the key
+        // to the locked source read. A miss or timeout cannot prove absence.
+        let present = if disks.iter().flatten().any(|disk| !disk.is_local())
+            && let Some(local) = disks.iter().flatten().find_map(|disk| match disk.as_ref() {
+                Disk::Local(local) if local.runtime_state() == RuntimeDriveHealthState::Online => Some(local),
+                _ => None,
             }) {
-                let probe_opts = crate::disk::ReadOptions {
-                    incl_free_versions,
-                    read_data: false,
-                    healing: false,
-                };
-                match tokio::time::timeout(
-                    LOCAL_ABSENCE_PRECHECK_TIMEOUT,
-                    local_disk.read_version("", bucket, object, "", &probe_opts),
-                )
+            let objects = targets.iter().map(|target| target.1).collect::<Vec<_>>();
+            tokio::time::timeout(Duration::from_millis(50), local.precheck_delete_heads(bucket, &objects))
                 .await
-                {
-                    Ok(Err(DiskError::FileNotFound)) | Err(_) => {}
-                    Ok(_) => return None,
+                .ok()
+                .and_then(|result| result.ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        join_all(targets.iter().zip(present.into_iter().chain(std::iter::repeat(false))).map(
+            |(&(_, object, incl_free_versions, _), hit)| async move {
+                if hit {
+                    return None;
                 }
-            }
-        }
-        let metadata_read = Self::probe_all_drives_missing(disks, bucket, object, incl_free_versions);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let metadata_read = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
-            rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::Object,
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectRead,
-            metadata_read,
-        );
-        metadata_read.await
+                let metadata_read = Self::probe_all_drives_missing(disks, bucket, object, incl_free_versions);
+                #[cfg(feature = "diagnostic-read-version-caller")]
+                let metadata_read = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
+                    rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::Object,
+                    rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectRead,
+                    metadata_read,
+                );
+                metadata_read.await
+            },
+        ))
+        .await
     }
 
     /// The caller holds every object read lock. Only an explicit FileNotFound
@@ -12091,15 +12158,11 @@ impl SetDisks {
             return Vec::new();
         }
         let disks = self.get_disks_internal().await;
-        let first =
-            join_all(targets.iter().map(|(_, object, incl_free, _)| {
-                self.read_metadata_all_drives_clean_not_found(&disks, bucket, object, *incl_free)
-            }))
-            .await;
+        let first = self.probe_batch_delete_metadata(&disks, bucket, targets).await;
         let missing = targets
             .iter()
             .zip(first)
-            .filter_map(|(target, read)| read.map(|_| target))
+            .filter_map(|(target, read)| read.map(|_| *target))
             .collect::<Vec<_>>();
         if missing.is_empty() {
             return Vec::new();
@@ -12114,11 +12177,10 @@ impl SetDisks {
             .zip(empty)
             .filter_map(|(target, clean)| clean.then_some(target))
             .collect::<Vec<_>>();
-        let second =
-            join_all(confirmed.iter().map(|(_, object, incl_free, _)| {
-                self.read_metadata_all_drives_clean_not_found(&disks, bucket, object, *incl_free)
-            }))
-            .await;
+        if confirmed.is_empty() {
+            return Vec::new();
+        }
+        let second = self.probe_batch_delete_metadata(&disks, bucket, &confirmed).await;
         if !self.disks_unchanged(&disks).await || outer_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
             return Vec::new();
         }
@@ -12128,7 +12190,7 @@ impl SetDisks {
             .filter_map(|((key, ..), observation)| {
                 observation?.record(GET_OBJECT_PATH_LEGACY_DUPLEX);
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(GET_OBJECT_PATH_LEGACY_DUPLEX, "not_found");
-                Some(*key)
+                Some(key)
             })
             .collect()
     }
@@ -12809,6 +12871,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
         let is_meta_bucket = is_meta_bucketname(bucket);
         opts.ensure_delete_recovery_work_budget();
+        let timed = !is_meta_bucket && tracing::enabled!(target: DELETE_TIMING_TARGET, tracing::Level::TRACE);
+        let timer = || timed.then(Instant::now);
+        let window_start = timer();
+        // Keep the default path free of per-stage clock reads and avoid
+        // embedding the diagnostic payload in every delete future.
+        let mut timing = timed.then(Box::<DeleteWindowTiming>::default);
         let mut del_objects = vec![DeletedObject::default(); objects.len()];
         let mut accounting = vec![None; objects.len()];
         let delete_config_snapshot = opts
@@ -13072,6 +13140,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     })
                     .collect();
                 if !probe_targets.is_empty() {
+                    let start = timer();
                     let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
                     let outer_fence_ref = outer_namespace_lock_fence.as_ref();
                     for targets in probe_targets.chunks(BULK_DELETE_SOURCE_READS) {
@@ -13086,6 +13155,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             locked_objects.remove(lock_name);
                             prelock_clean_absent_keys.insert(lock_name);
                         }
+                    }
+                    if let (Some(t), Some(start)) = (&mut timing, start) {
+                        t.prelock = start.elapsed();
                     }
                 }
             }
@@ -13112,6 +13184,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 let acquired = self
                     .acquire_delete_transaction_locks_batch(bucket, &key_names, super::super::get_lock_acquire_timeout())
                     .await;
+                if let Some(t) = &mut timing {
+                    t.transaction = transaction_summary.started.elapsed();
+                }
                 let mut failures = smallvec::SmallVec::<[(&str, Error); 1]>::new();
                 for (key, result) in keys.into_iter().zip(acquired) {
                     match result {
@@ -13208,12 +13283,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         (offset, read)
                     })
                 });
+                let start = timer();
                 let mut reads = std::pin::pin!(futures::stream::iter(pending).buffer_unordered(BULK_DELETE_SOURCE_READS));
                 while let Some((offset, read)) = reads.next().await {
                     if source_reads.is_empty() {
                         source_reads.resize_with(wave_len, || None);
                     }
                     source_reads[offset] = Some(read);
+                }
+                if !source_reads.is_empty()
+                    && let (Some(t), Some(start)) = (&mut timing, start)
+                {
+                    t.source += start.elapsed();
                 }
             }
             if del_errs[i].is_some() {
@@ -13263,10 +13344,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 match source_reads.get_mut(wave_offset).and_then(Option::take) {
                     Some(read) => read,
                     None => {
+                        let start = timer();
                         let _permit = bulk_delete_io_permit(source_limit).await;
                         let (goi, file_info, _write_quorum, err) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &dobj.object_name, &check_opts)
                             .await;
+                        if let (Some(t), Some(start)) = (&mut timing, start) {
+                            t.source += start.elapsed();
+                        }
                         BatchDeletePrefetchRead {
                             goi,
                             file_info,
@@ -13357,10 +13442,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         offline_committed[i] = true;
                     }
                     Ok(recovery) if recovery.rolled_back > 0 || recovery.committed > 0 => {
+                        let start = timer();
                         let _permit = bulk_delete_io_permit(source_limit).await;
                         let (fresh, info, _, error) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &dobj.object_name, &check_opts)
                             .await;
+                        if let (Some(t), Some(start)) = (&mut timing, start) {
+                            t.source += start.elapsed();
+                        }
                         goi = fresh;
                         authoritative_file_info = info;
                         gerr = error;
@@ -13968,8 +14057,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             });
         }
 
-        let results = join_all(futures).await;
+        let results = join_delete_drives(futures, timing.as_deref_mut().map(|t| &mut t.prepare)).await;
+        if let Some(t) = &mut timing {
+            t.prepare.min_successes = (0..vers.len())
+                .map(|group| results.iter().filter(|disk| disk[group].is_none()).count())
+                .min();
+        }
         if transaction_guards.values().any(|guard| guard.is_lock_lost()) {
+            if let (Some(t), Some(start)) = (&timing, window_start) {
+                t.log(self, objects.len(), objects.len(), start.elapsed());
+            }
             let mut fence_summary = DeleteObjectsStageSummary::new(
                 "transaction_fence_after_prepare",
                 del_errs.iter().filter(|error| error.is_none()).count(),
@@ -14108,6 +14205,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // for incomplete or non-sole groups.
             let publication_limit = set_io.as_ref().map(|io| &io.journal_publications);
             let write_quorum = self.set_drive_count / 2 + 1;
+            let publish_fence_lost = &std::sync::atomic::AtomicBool::new(false);
             let fast_states = if groups.len() >= 2 {
                 let commit_groups: Vec<_> = groups
                     .iter()
@@ -14130,7 +14228,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 let _batch_permit = bulk_delete_io_permits(publication_limit, batch_permits).await;
                 let opts_ref = &opts;
                 let batch_can_commit = || {
-                    ensure_delete_commit_locks_held(None, "", "", opts_ref).is_ok()
+                    ensure_delete_commit_locks_held(None, "", "", opts_ref)
+                        .inspect_err(|_| publish_fence_lost.store(true, std::sync::atomic::Ordering::Relaxed))
+                        .is_ok()
                         && opts_ref
                             .scanner_publication_commit_scope
                             .as_ref()
@@ -14145,6 +14245,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     opts.delete_recovery_work_budget.clone(),
                     namespace_owner.clone(),
                     &batch_can_commit,
+                    timing.as_deref_mut().map(|t| &mut t.commit),
                 )
                 .await
             } else {
@@ -14176,7 +14277,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     async move {
                         let _permit = bulk_delete_io_permit(publication_limit).await;
                         let can_commit = || {
-                            ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
+                            ensure_delete_commit_locks_held(None, bucket, &group.name, opts)
+                                .inspect_err(|_| publish_fence_lost.store(true, std::sync::atomic::Ordering::Relaxed))
+                                .is_ok()
                                 && opts
                                     .scanner_publication_commit_scope
                                     .as_ref()
@@ -14205,8 +14308,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 },
             ))
             .buffer_unordered(BULK_DELETE_JOURNAL_PUBLICATIONS);
+            let start = timer();
             let mut publications = std::pin::pin!(publications);
             while let Some((index, result)) = publications.next().await {
+                if let Some(t) = &mut timing {
+                    t.fallback_groups += 1;
+                }
                 let group = &vers[index];
                 if let Err(error) = result {
                     receipt_summary.record_disk_failure(&error, group.versions.len());
@@ -14215,8 +14322,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     }
                 }
             }
+            if let (Some(t), Some(start)) = (&mut timing, start)
+                && t.fallback_groups != 0
+            {
+                t.fallback = start.elapsed();
+            }
+            if let Some(t) = &mut timing {
+                t.publish_failed_groups = receipt_summary.failed_group_count;
+                t.publish_fence_lost = publish_fence_lost.load(std::sync::atomic::Ordering::Relaxed);
+            }
             receipt_summary.log(self.pool_index, self.set_index, None);
         }
+        let tail_start = timer();
         let mut rollback_futures = Vec::new();
         let committed_receipt_indices =
             committed_tier_free_version_receipt_indices(&vers, &del_errs, &tier_free_version_receipt_candidates);
@@ -14242,11 +14359,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     continue;
                 };
 
+                let rollback = timing.as_deref().filter(|_| should_rollback);
                 rollback_futures.push(async move {
                     if transaction_guard.is_some_and(|guard| guard.is_lock_lost()) {
+                        if let Some(t) = rollback {
+                            t.rollback_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return;
                     }
                     if should_rollback {
+                        if let Some(t) = rollback {
+                            t.rollback_drives.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let errs = disk
                             .delete_versions_with_namespace_owner(
                                 bucket,
@@ -14268,6 +14392,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 error = ?err,
                                 "failed to roll back batch delete after write quorum failure"
                             );
+                            if let Some(t) = rollback {
+                                t.rollback_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     } else {
                         let rollback_path = format!("{object}/{rollback_dir}");
@@ -14459,6 +14586,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             }
         }
 
+        if let (Some(mut t), Some(start), Some(tail)) = (timing, window_start, tail_start) {
+            let end = Instant::now();
+            t.tail = end.duration_since(tail);
+            t.log(self, objects.len(), del_errs.iter().flatten().count(), end.duration_since(start));
+        }
         (del_objects, del_errs, accounting)
     }
 
@@ -15179,9 +15311,17 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 read.await
             },
         );
-        let snapshot = read.await.map_err(|e| to_object_err(e, vec![bucket, object]))?;
-
-        let oi = snapshot.into_object_info(bucket, object, opts.versioned || opts.version_suspended);
+        let started = tracing::enabled!(target: "rustfs_diag_object_metadata", tracing::Level::DEBUG).then(Instant::now);
+        debug!(target: "rustfs_diag_object_metadata", pool = self.pool_index, set = self.set_index,
+            no_lock = opts.no_lock, "Object metadata read started");
+        let snapshot = read.await;
+        if let Some(started) = started {
+            debug!(target: "rustfs_diag_object_metadata", pool = self.pool_index, set = self.set_index,
+                elapsed_ms = started.elapsed().as_millis(), ok = snapshot.is_ok(), "Object metadata read finished");
+        }
+        let oi = snapshot
+            .map_err(|e| to_object_err(e, vec![bucket, object]))?
+            .into_object_info(bucket, object, opts.versioned || opts.version_suspended);
 
         Ok(oi)
     }
@@ -33234,19 +33374,23 @@ mod delete_objects_lock_gating_tests {
     async fn delete_objects_aborts_before_disk_mutation_after_outer_lock_loss() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "batch-lost-outer-lock";
-        let object = "object";
+        let keys = (0..25).map(|i| format!("key-{i}")).collect::<Vec<_>>();
         for disk in &disk_stores {
             disk.make_volume(bucket).await.expect("bucket volume should be created");
         }
-        put_plain_object(&set_disks, bucket, object).await;
+        for key in &keys {
+            put_plain_object(&set_disks, bucket, key).await;
+        }
 
         let (_deleted, errors) = set_disks
             .delete_objects(
                 bucket,
-                vec![ObjectToDelete {
-                    object_name: object.to_string(),
-                    ..Default::default()
-                }],
+                keys.iter()
+                    .map(|key| ObjectToDelete {
+                        object_name: key.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
                 ObjectOptions {
                     no_lock: true,
                     namespace_lock_fence: Some(NamespaceLockFence::lost_for_test()),
@@ -33259,15 +33403,72 @@ mod delete_objects_lock_gating_tests {
             )
             .await;
 
+        assert_eq!(errors.len(), keys.len());
+        for (key, err) in keys.iter().zip(errors) {
+            assert!(
+                matches!(err, Some(Error::NamespaceLockQuorumUnavailable { .. })),
+                "unexpected outcome for {key}: {err:?}"
+            );
+            set_disks
+                .get_object_info(bucket, key, &ObjectOptions::default())
+                .await
+                .expect("every key must survive a lost-lock window");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_window_lost_after_prepare_does_not_publish_or_account() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "batch-lost-at-publish";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create volume");
+        }
+        let keys = (0..25).map(|i| format!("key-{i}")).collect::<Vec<_>>();
+        for key in &keys {
+            put_plain_object(&set, bucket, key).await;
+        }
+        let (fence, loss) = NamespaceLockFence::loss_handle_for_test();
+        let barrier = DeleteCleanupBarrier::install(bucket);
+        let options = ObjectOptions {
+            no_lock: true,
+            namespace_lock_fence: Some(fence),
+            delete_replication_config_snapshot: Some(Arc::new(DeleteReplicationConfigSnapshot::default())),
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        let objects = keys
+            .iter()
+            .map(|key| ObjectToDelete {
+                object_name: key.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let ((_, errors, accounting), ()) = tokio::join!(set.delete_objects_with_accounting(bucket, objects, options), async {
+            barrier.wait_until_paused().await;
+            loss.store(true, std::sync::atomic::Ordering::Release);
+            barrier.release();
+        });
+        assert_eq!(errors.len(), keys.len());
         assert!(
-            matches!(errors[0], Some(Error::NamespaceLockQuorumUnavailable { .. })),
-            "lost outer lock must fail the batch before disk mutation: {:?}",
-            errors[0]
+            errors.iter().all(Option::is_some),
+            "no key may report success after losing the window fence: {errors:?}"
         );
-        set_disks
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("object must survive a lost-lock batch");
+        assert_eq!(accounting.len(), keys.len());
+        assert!(accounting.iter().all(Option::is_none));
+        // Once publication has been attempted, an ambiguous result cannot safely
+        // trigger blind undo. Reconcile each prepared key under a fresh fence.
+        for key in &keys {
+            let recovery = set
+                .recover_delete_object(bucket, key, DeleteRecoveryContext::new(None, &|| true))
+                .await
+                .expect("reconcile under a fresh lock");
+            assert_eq!(recovery.committed, 0, "{key}: {recovery:?}");
+            assert_eq!(recovery.rolled_back, 1, "{key}: {recovery:?}");
+            set.get_object_info(bucket, key, &ObjectOptions::default())
+                .await
+                .expect("recovery must restore the original");
+        }
     }
 
     #[tokio::test]
@@ -33634,6 +33835,35 @@ mod delete_objects_lock_gating_tests {
     }
 
     #[tokio::test]
+    async fn batch_delete_head_precheck_only_excludes_regular_files_in_input_order() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "delete-head-precheck";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create precheck bucket");
+        }
+        put_plain_object(&set, bucket, "prefix/hit").await;
+        let root = dirs[0].path().join(bucket);
+        tokio::fs::create_dir_all(root.join("parent/xl.meta/child"))
+            .await
+            .expect("create xl.meta directory");
+        tokio::fs::create_dir_all(root.join("damaged"))
+            .await
+            .expect("create damaged object");
+        tokio::fs::write(root.join("damaged/xl.meta"), b"invalid")
+            .await
+            .expect("write damaged head");
+        let crate::disk::Disk::Local(local) = disks[0].as_ref() else {
+            panic!("expected local fixture");
+        };
+        let keys = ["missing", "prefix/hit", "parent", "damaged", "prefix/hit"];
+        assert_eq!(
+            local.precheck_delete_heads(bucket, &keys).await.expect("probe mixed heads"),
+            [false, true, false, true, true],
+            "even a corrupt head needs the locked source read, a directory does not prove presence"
+        );
+    }
+
+    #[tokio::test]
     async fn distributed_clean_not_found_precheck_short_circuits_on_local_hit_without_remote_rpc() {
         let (_temp_dirs, mut disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "dist-clean-not-found-short-circuit";
@@ -33656,13 +33886,18 @@ mod delete_objects_lock_gating_tests {
         let mixed_disks: Vec<Option<DiskStore>> = disk_stores.into_iter().map(Some).collect();
 
         let calls = crate::set_disk::disk_call_counters::observe(present_key);
-        // Exercise the local hit, not the 50 ms fallback when the blocking read is slow.
+        let absent_calls = crate::set_disk::disk_call_counters::observe(absent_key);
+        let targets = [
+            (absent_key, absent_key, false, false),
+            (present_key, present_key, false, false),
+        ];
+        // Exercise the local hit without depending on the blocking read finishing within 50 ms.
         tokio::time::pause();
-        let present = set_disks
-            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, present_key, false)
-            .await;
+        let results = set_disks.probe_batch_delete_metadata(&mixed_disks, bucket, &targets).await;
         tokio::time::resume();
-        assert!(present.is_none(), "present local object must never report clean absence");
+        assert_eq!(results.len(), targets.len());
+        assert!(results[1].is_none(), "present local object must never report clean absence");
+        assert!(results[0].is_none(), "an unreachable drive must prevent clean absence");
         assert_eq!(
             calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
             0,
@@ -33674,10 +33909,6 @@ mod delete_objects_lock_gating_tests {
             "local existence hit must return before entering full-set read_metadata_observed fanout"
         );
 
-        let absent_calls = crate::set_disk::disk_call_counters::observe(absent_key);
-        let _ = set_disks
-            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, absent_key, false)
-            .await;
         assert_eq!(
             absent_calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
             1,
@@ -36087,6 +36318,144 @@ mod data_movement_prefix_cleanup_tests;
 #[cfg(test)]
 mod delete_objects_stage_summary_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch_delete_fanout_keeps_last_failed_drive_and_disk_order() {
+        let mut timing = DeleteDriveTiming::default();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let mut blocked = Some(blocked);
+        let calls = (0..4).map(|index| {
+            let wait = (index == 3).then(|| blocked.take().expect("only one blocked drive"));
+            async move {
+                if let Some(wait) = wait {
+                    wait.await.expect("unblock the last drive");
+                    return Err(DiskError::FaultyDisk);
+                }
+                Ok(index)
+            }
+        });
+        let results = {
+            let mut join = std::pin::pin!(join_delete_drives(calls, Some(&mut timing)));
+            assert!(futures::poll!(&mut join).is_pending(), "three replies must not skip the last drive");
+            release.send(()).expect("waiter must still own the last request");
+            join.await
+        };
+        assert_eq!(results, [Ok(0), Ok(1), Ok(2), Err(DiskError::FaultyDisk)]);
+        assert_eq!(timing.last_disk, Some(3));
+        assert!(timing.last_wait <= timing.elapsed);
+    }
+
+    #[tokio::test]
+    async fn batch_delete_timing_separates_parallel_stages_and_omits_object_names() {
+        use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+        use crate::storage_api_contracts::object::{ObjectIO as _, ObjectOperations as _};
+
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "private-timing-bucket";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create timing fixture");
+        }
+        let keys = ["private-key-a", "private-key-b", "private-key-c"];
+        for key in keys {
+            let mut reader = PutObjReader::from_vec(vec![7; 4096]);
+            let options = ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            };
+            set.put_object(bucket, key, &mut reader, &options)
+                .await
+                .expect("seed delete timing fixture");
+        }
+        let log = tempfile::NamedTempFile::new().expect("capture delete timing events");
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(format!("off,{DELETE_TIMING_TARGET}=trace,rustfs_ecstore::delete_disk_timing=trace"))
+            .with_writer(log.reopen().expect("open event writer"))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _callsite_pin = crate::test_tracing::pin_callsite_interest_for_test();
+        for batch in [&keys[..2], &keys[2..]] {
+            let objects = batch
+                .iter()
+                .map(|key| ObjectToDelete {
+                    object_name: (*key).to_owned(),
+                    ..Default::default()
+                })
+                .collect();
+            let options = ObjectOptions {
+                object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(
+                    ObjectLockConfigState::ConfirmedAbsent,
+                ))),
+                ..Default::default()
+            };
+            let (deleted, errors, _) = set.delete_objects_with_accounting(bucket, objects, options).await;
+            assert!(errors.iter().all(Option::is_none), "{errors:?}");
+            assert!(deleted.iter().all(|object| object.found));
+        }
+        let captured = std::fs::read_to_string(log.path()).expect("read delete timing events");
+        assert!(!captured.contains(bucket) && !captured.contains("private-key"));
+        let (events, disk_events): (Vec<_>, Vec<_>) = captured
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("timing JSON"))
+            .partition(|event| event["target"] == DELETE_TIMING_TARGET);
+        for stage in ["prepare", "publish"] {
+            let disks = disk_events
+                .iter()
+                .map(|e| &e["fields"])
+                .filter(|f| f["stage"] == stage && f["groups"] == 2)
+                .collect::<Vec<_>>();
+            assert_eq!(disks.len(), 4, "one {stage} summary per drive for the two-key batch");
+            for fields in disks {
+                assert_eq!(fields["jobs"], 2);
+                assert_eq!(fields["failed_barriers"], 0);
+                let micros = |name: &str| fields[name].as_u64().expect("numeric disk duration");
+                assert!(micros("queue_max_us") <= micros("queue_sum_us"));
+                assert!(
+                    micros("file_sync_sum_us") + micros("dir_sync_sum_us") + micros("log_wait_sum_us")
+                        <= micros("execution_sum_us")
+                );
+            }
+        }
+        assert_eq!(events.len(), 2, "one diagnostic per completed set window");
+        let batch = &events[0]["fields"];
+        assert_eq!(batch["write_quorum"], 3);
+        assert_eq!(batch["prepare_min_successes"], 4);
+        assert_eq!(batch["fast_publish_min_receipts"], 4);
+        assert_eq!(batch["fast_publish_drive_errors"], "[]");
+        for field in ["prepare_drive_us", "fast_publish_drive_us"] {
+            let slots: Vec<u64> = serde_json::from_str(batch[field].as_str().expect("drive vector")).expect("microseconds");
+            assert_eq!(slots.len(), 4);
+        }
+        assert_eq!(batch["publish_groups"], 2);
+        assert_eq!(batch["finalize_groups"], 2);
+        assert_eq!(batch["fallback_groups"], 0);
+        assert_eq!(batch["fallback_us"], 0);
+        assert!(batch["prepare_last_disk"].as_u64().is_some_and(|i| i < 4));
+        assert!(batch["publish_last_disk"].as_u64().is_some_and(|i| i < 4));
+        let single = &events[1]["fields"];
+        assert_eq!(single["fallback_groups"], 1);
+        assert_eq!(single["publish_us"], 0);
+        assert!(single["publish_last_disk"].is_null());
+        assert_eq!(single["publish_last_wait_us"], 0);
+        assert_eq!(single["finalize_us"], 0);
+        for event in events {
+            let fields = &event["fields"];
+            let sum: u64 = [
+                "prelock_us",
+                "transaction_lock_us",
+                "source_read_us",
+                "prepare_us",
+                "publish_us",
+                "finalize_us",
+                "fallback_us",
+                "tail_us",
+            ]
+            .iter()
+            .map(|name| fields[*name].as_u64().expect("numeric stage duration"))
+            .sum();
+            assert!(sum <= fields["elapsed_us"].as_u64().expect("window duration"));
+        }
+    }
 
     #[test]
     fn batch_delete_diagnostics_count_groups_and_versions_separately() {

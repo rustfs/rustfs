@@ -208,59 +208,12 @@ fn calculate_segments_for_range(
     Ok(result)
 }
 
-/// Parse Range header (e.g., "bytes=0-1023")
+#[cfg(test)]
 fn parse_range_header(range_str: &str, total_size: u64) -> Result<(u64, u64), SwiftError> {
-    if !range_str.starts_with("bytes=") {
-        return Err(SwiftError::BadRequest("Invalid Range header format".to_string()));
+    match object::parse_range_request(range_str, total_size) {
+        object::RangeRequest::Satisfied { start, end, .. } => Ok((start, end)),
+        _ => Err(SwiftError::BadRequest("Invalid Range header".to_string())),
     }
-
-    // A range can never be satisfied against an empty aggregate. Guard here so the
-    // `total_size - 1` arithmetic below cannot underflow (which would wrap to a bogus
-    // Content-Range in release builds and panic in debug builds).
-    if total_size == 0 {
-        return Err(SwiftError::BadRequest("Cannot satisfy Range request on empty object".to_string()));
-    }
-
-    let range_part = &range_str[6..];
-    let parts: Vec<&str> = range_part.split('-').collect();
-
-    if parts.len() != 2 {
-        return Err(SwiftError::BadRequest("Invalid Range header format".to_string()));
-    }
-
-    let (start, end) = if parts[0].is_empty() {
-        // Suffix range (last N bytes): bytes=-500
-        let suffix: u64 = parts[1]
-            .parse()
-            .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-        if suffix >= total_size {
-            (0, total_size - 1)
-        } else {
-            (total_size - suffix, total_size - 1)
-        }
-    } else {
-        // Regular range: bytes=0-999 or bytes=0-
-        let start = parts[0]
-            .parse()
-            .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-
-        let end = if parts[1].is_empty() {
-            total_size - 1
-        } else {
-            let parsed: u64 = parts[1]
-                .parse()
-                .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-            std::cmp::min(parsed, total_size - 1)
-        };
-
-        (start, end)
-    };
-
-    if start > end {
-        return Err(SwiftError::BadRequest("Invalid Range: start > end".to_string()));
-    }
-
-    Ok((start, end))
 }
 
 /// Handle PUT /v1/{account}/{container}/{object}?multipart-manifest=put
@@ -374,6 +327,40 @@ where
     Ok(manifest_bytes)
 }
 
+async fn load_slo_manifest(account: &str, container: &str, object: &str, creds: &Credentials) -> Result<SLOManifest, SwiftError> {
+    let manifest_key = format!("{}.slo-manifest", object);
+    let manifest_reader = object::get_object(account, container, &manifest_key, creds, None).await?;
+    let manifest_bytes = read_manifest_bytes(manifest_reader.stream).await?;
+    SLOManifest::from_json(&manifest_bytes)
+}
+
+fn validate_slo_container_scope(manifest: &SLOManifest, allowed_container: &str) -> Result<(), SwiftError> {
+    for segment in &manifest.segments {
+        let (segment_container, _) = parse_segment_path(&segment.path)?;
+        if segment_container != allowed_container {
+            return Err(SwiftError::Forbidden(
+                "SLO segment is outside the container scoped by this TempURL".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a TempURL-scoped SLO only references segments in its signed container.
+pub(crate) async fn validate_slo_scope_for_container(
+    account: &str,
+    container: &str,
+    object: &str,
+    credentials: &Option<Credentials>,
+    allowed_container: &str,
+) -> Result<(), SwiftError> {
+    let creds = credentials
+        .as_ref()
+        .ok_or_else(|| SwiftError::Unauthorized("Credentials required for SLO operations".to_string()))?;
+    let manifest = load_slo_manifest(account, container, object, creds).await?;
+    validate_slo_container_scope(&manifest, allowed_container)
+}
+
 /// Handle GET /v1/{account}/{container}/{object} for SLO
 pub async fn handle_slo_get(
     account: &str,
@@ -382,24 +369,58 @@ pub async fn handle_slo_get(
     headers: &HeaderMap,
     credentials: &Option<Credentials>,
 ) -> Result<Response<Body>, SwiftError> {
+    handle_slo_get_internal(account, container, object, headers, credentials, None).await
+}
+
+/// Handle TempURL-authenticated SLO GET, restricting segment reads to the
+/// container covered by the signed TempURL.
+pub(crate) async fn handle_slo_get_scoped(
+    account: &str,
+    container: &str,
+    object: &str,
+    headers: &HeaderMap,
+    credentials: &Option<Credentials>,
+    allowed_container: &str,
+) -> Result<Response<Body>, SwiftError> {
+    handle_slo_get_internal(account, container, object, headers, credentials, Some(allowed_container)).await
+}
+
+async fn handle_slo_get_internal(
+    account: &str,
+    container: &str,
+    object: &str,
+    headers: &HeaderMap,
+    credentials: &Option<Credentials>,
+    allowed_container: Option<&str>,
+) -> Result<Response<Body>, SwiftError> {
     // Require credentials
     let creds = credentials
         .as_ref()
         .ok_or_else(|| SwiftError::Unauthorized("Credentials required for SLO operations".to_string()))?;
 
     // 1. Load manifest
-    let manifest_key = format!("{}.slo-manifest", object);
-    let manifest_reader = object::get_object(account, container, &manifest_key, creds, None).await?;
+    let manifest = load_slo_manifest(account, container, object, creds).await?;
 
-    let manifest_bytes = read_manifest_bytes(manifest_reader.stream).await?;
-
-    let manifest = SLOManifest::from_json(&manifest_bytes)?;
+    if let Some(allowed_container) = allowed_container {
+        validate_slo_container_scope(&manifest, allowed_container)?;
+    }
 
     // 2. Parse Range header if present
-    let range = headers
-        .get("range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|r| parse_range_header(r, manifest.total_size()).ok());
+    let range = if let Some(value) = headers.get("range") {
+        match value
+            .to_str()
+            .ok()
+            .map(|r| object::parse_range_request(r, manifest.total_size()))
+        {
+            Some(object::RangeRequest::Satisfied { start, end, .. }) => Some((start, end)),
+            Some(object::RangeRequest::Unsatisfiable) => {
+                return super::handler::range_not_satisfiable_response(manifest.total_size());
+            }
+            Some(object::RangeRequest::Ignored) | None => None,
+        }
+    } else {
+        None
+    };
 
     // 3. Create streaming body for segments
     let segment_stream = create_slo_stream(account, &manifest, credentials, range).await?;

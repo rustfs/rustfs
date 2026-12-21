@@ -773,7 +773,14 @@ async fn peer_watch_token_rotation_keeps_stable_coverage_plan_and_resumes_cursor
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn wide_compacted_directory_resumes_past_odd_and_even_cycles_under_live_writes() {
-    crate::SCANNER_SLEEPER.disable_disk_io_budget_for_tests();
+    // Charge progress and exercise real drain deadlines without sleeping between 10,040 directories.
+    fn wide_budget(owner: &CancellationToken) -> Arc<ScannerCycleBudget> {
+        let mut budget = ScannerCycleBudget::new_with_progress_tracking(owner, ScannerCycleBudgetConfig::default());
+        Arc::get_mut(&mut budget).expect("fresh cycle budget").unpaced_for_tests = true;
+        budget.use_production_drain_grace_for_tests();
+        budget
+    }
+
     let (dir, store) = setup_local_scanner_store(1, 1).await;
     clear_dirty_usage_buckets_for_tests();
 
@@ -832,8 +839,7 @@ async fn wide_compacted_directory_resumes_past_odd_and_even_cycles_under_live_wr
     for cycle in 1..=10 {
         last_cycle = cycle;
         let owner = CancellationToken::new();
-        let budget = ScannerCycleBudget::new_with_progress_tracking(&owner, ScannerCycleBudgetConfig::default());
-        budget.use_production_drain_grace_for_tests();
+        let budget = wide_budget(&owner);
 
         // Once the cycle has scanned into `loki/fake`, inject a live S3 write into an
         // existing child directory (invalidating the bucket watch without modifying
@@ -982,8 +988,7 @@ async fn wide_compacted_directory_resumes_past_odd_and_even_cycles_under_live_wr
 
     // Now stop live writes and run one quiet cycle: it must certify the exact object count.
     let quiet_owner = CancellationToken::new();
-    let quiet_budget = ScannerCycleBudget::new_with_progress_tracking(&quiet_owner, ScannerCycleBudgetConfig::default());
-    quiet_budget.use_production_drain_grace_for_tests();
+    let quiet_budget = wide_budget(&quiet_owner);
     let (updates, mut receiver) = mpsc::channel(1);
     let quiet_result = tokio::time::timeout(
         Duration::from_secs(60),

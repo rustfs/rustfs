@@ -773,7 +773,10 @@ impl ECStore {
                 .await;
             let res = self
                 .run_decommission_capacity_temporary_mutation(idx, capacity_owner, None, || async {
-                    self.pools[idx].new_multipart_upload(bucket, object, &opts).await
+                    self.pools[idx]
+                        .new_multipart_upload(bucket, object, &opts)
+                        .await
+                        .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
                 })
                 .await?;
             return Ok((res, idx, opts.expected_bucket_incarnation_id));
@@ -808,7 +811,12 @@ impl ECStore {
                         &lock_object,
                         object,
                         opts,
-                        |opts| async move { self.pools[idx].new_multipart_upload(bucket, object, &opts).await },
+                        |opts| async move {
+                            self.pools[idx]
+                                .new_multipart_upload(bucket, object, &opts)
+                                .await
+                                .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
+                        },
                     )
                     .await?;
                 return Ok((res, idx, expected_bucket_incarnation_id));
@@ -831,13 +839,21 @@ impl ECStore {
                 idx,
                 DecommissionCapacityOwner::from_options(&opts),
                 None,
-                || async { self.pools[idx].new_multipart_upload(bucket, object, &opts).await },
+                || async {
+                    self.pools[idx]
+                        .new_multipart_upload(bucket, object, &opts)
+                        .await
+                        .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
+                },
             )
             .await?
         } else {
             let lock_object = encode_dir_object(object);
             self.run_external_decommission_capacity_object_mutation(idx, bucket, &lock_object, object, opts, |opts| async move {
-                self.pools[idx].new_multipart_upload(bucket, object, &opts).await
+                self.pools[idx]
+                    .new_multipart_upload(bucket, object, &opts)
+                    .await
+                    .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
             })
             .await?
         };
@@ -903,6 +919,7 @@ impl ECStore {
         self.pools[pool_idx]
             .put_object_part(bucket, object, upload_id, part_id, data, opts)
             .await
+            .inspect_err(|err| self.forget_pool_space_after_write_error(pool_idx, object, err))
     }
 
     pub(crate) async fn put_object_part_for_data_movement(
@@ -941,6 +958,7 @@ impl ECStore {
             },
         )
         .await
+        .inspect_err(|err| self.forget_pool_space_after_write_error(target_pool_idx, object, err))
     }
 
     /// Observe active upload metadata and its recorded owner from the same storage snapshot.
@@ -1549,8 +1567,9 @@ impl ECStore {
             return Err(err);
         }
 
+        let store = self.as_ref();
         let complete = |pool_idx: usize, parts| {
-            self.pools[pool_idx]
+            store.pools[pool_idx]
                 .get_disks_by_key(object)
                 .complete_multipart_upload_with_store(
                     bucket,
@@ -1558,8 +1577,13 @@ impl ECStore {
                     upload_id,
                     parts,
                     opts,
-                    Some((self.as_ref(), uses_multipool_commit)),
+                    Some((store, uses_multipool_commit)),
                 )
+                .inspect(move |result| {
+                    if let Err(err) = result {
+                        store.forget_pool_space_after_write_error(pool_idx, object, err);
+                    }
+                })
                 .boxed()
         };
         let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
@@ -1725,7 +1749,8 @@ impl ECStore {
                             .await
                     },
                 )
-                .await;
+                .await
+                .inspect_err(|err| self.forget_pool_space_after_write_error(target_pool_idx, object, err));
             drop(publication_guard);
             transition_opts.no_lock = request_opts.no_lock;
             let result =

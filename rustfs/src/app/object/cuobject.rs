@@ -484,6 +484,10 @@ impl crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer for NixlRecvC
         format!("dram:0:{:#x}:{}", self.0.addr(), len.min(self.0.capacity()))
     }
 
+    fn split_off(&mut self, at: usize) -> Option<Box<dyn crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer>> {
+        Some(Box::new(Self(self.0.split_off(at)?)))
+    }
+
     fn spare_mut(&mut self) -> &mut [u8] {
         // A reserved chunk starts empty, so its spare area is the whole chunk.
         self.0.spare_mut().unwrap_or(&mut [])

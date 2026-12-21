@@ -3399,6 +3399,14 @@ pub(crate) async fn scan_data_folder_scoped(
     // Get disk path
     let base_path = local_disk.path().to_string_lossy().to_string();
 
+    #[cfg(test)]
+    let sleeper = if budget.unpaced_for_tests {
+        DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest)
+            .for_disk_with_budget_for_tests(&local_disk.path(), Default::default())
+    } else {
+        sleeper
+    };
+
     let (update_current_path, close_disk) = current_path_updater(&base_path, &cache.info.name).await;
     let mut close_disk_guard = CloseDiskGuard::new(close_disk);
 

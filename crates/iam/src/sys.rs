@@ -807,7 +807,7 @@ where
             if !self.has_watcher() {
                 for r in notify_iam_load_policy(name).await {
                     if let Some(err) = r.err {
-                        warn!("notify load_policy failed: {}", err);
+                        warn!(peer = %r.host, error = %err, "notify load_policy failed");
                     }
                 }
             }
@@ -1442,17 +1442,16 @@ where
         Box::pin(async move {
             let (mut sa, policy) = match self.get_temp_account(access_key).await {
                 Ok(res) => res,
-                Err(err) => {
-                    if is_err_no_such_temp_account(&err) {
-                        // TODO: load_user
-                        match self.get_temp_account(access_key).await {
-                            Ok(res) => res,
-                            Err(err) => return Err(err),
-                        };
+                Err(err) if is_err_no_such_temp_account(&err) => {
+                    if self.store.get_user(access_key).await.is_none() {
+                        self.load_user(access_key, UserType::Sts).await?;
                     }
-
-                    return Err(err);
+                    match self.get_temp_account(access_key).await {
+                        Ok(res) => res,
+                        Err(err) => return Err(err),
+                    }
                 }
+                Err(err) => return Err(err),
             };
             sa.credentials.secret_key.clear();
             sa.credentials.session_token.clear();
@@ -2040,7 +2039,7 @@ where
             if !self.has_watcher() {
                 for r in notify_iam_load_policy_mapping(name, user_type.to_u64(), is_group).await {
                     if let Some(err) = r.err {
-                        warn!("notify load_policy failed: {}", err);
+                        warn!(peer = %r.host, error = %err, "notify load_policy_mapping failed");
                     }
                 }
             }
@@ -6767,6 +6766,55 @@ mod tests {
             .await
             .expect("service-account lookup remains available");
         assert_eq!(service.access_key, created.access_key);
+    }
+
+    #[tokio::test]
+    async fn temporary_account_lookup_refreshes_uncached_sts_identity() {
+        ensure_test_global_credentials();
+        let (store, _first, second) = shared_iam_caches().await;
+        let token_secret = crate::root_credentials::token_signing_key().expect("test token-signing key must be initialized");
+        let mut claims = HashMap::new();
+        claims.insert("parent".to_string(), Value::String("sts-refresh-parent".to_string()));
+        claims.insert(
+            "exp".to_string(),
+            Value::Number(serde_json::Number::from(
+                (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp(),
+            )),
+        );
+        let mut cred = get_new_credentials_with_metadata(&claims, &token_secret)
+            .expect("STS credentials should be created for the refresh test");
+        cred.parent_user = "sts-refresh-parent".to_string();
+        store
+            .saved_sts_users
+            .lock()
+            .expect("saved_sts_users mutex poisoned")
+            .insert(cred.access_key.clone(), UserIdentity::from(cred.clone()));
+
+        let fresh = IamSys::new(Arc::clone(&second));
+        assert!(
+            fresh.store.get_user(&cred.access_key).await.is_none(),
+            "the second cache must start without the persisted STS identity"
+        );
+        let (loaded, policy) = fresh
+            .get_temporary_account(&cred.access_key)
+            .await
+            .expect("temporary-account lookup must refresh an uncached STS identity");
+        assert_eq!(loaded.access_key, cred.access_key);
+        assert_eq!(loaded.parent_user, "sts-refresh-parent");
+        assert!(loaded.secret_key.is_empty());
+        assert!(loaded.session_token.is_empty());
+        assert!(policy.is_none());
+    }
+
+    #[tokio::test]
+    async fn temporary_account_lookup_returns_not_found_for_missing_identity() {
+        ensure_test_global_credentials();
+        let iam_sys = test_iam_sys().await;
+        let error = iam_sys
+            .get_temporary_account("deleted-notify-sts")
+            .await
+            .expect_err("a missing STS identity must remain not found after the cache refresh");
+        assert!(matches!(error, Error::NoSuchTempAccount(_)));
     }
 
     fn rotation_test_session(parent: &str, key: &str) -> Credentials {
