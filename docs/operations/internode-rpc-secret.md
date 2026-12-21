@@ -4,7 +4,7 @@ RustFS servers of one cluster authenticate the calls between them with a shared 
 
 Accepting two values is what makes it possible to replace the secret without downtime: every server first accepts the new value, then every server signs with it, then every server stops accepting the old one.
 
-One path does not accept two values. A build with the optional `internode-transport` feature derives the key of an external stream from the signing secret alone, so with that feature enabled, external streams between servers whose signing secrets differ fail until every server has switched.
+One path does not accept two values. Where a server is started with an external peer stream provider, which needs a build with the `internode-transport` feature, the key of an external stream is derived from the signing secret alone. Two servers whose signing secrets differ derive different keys for the same stream until every server has switched, so a provider that authenticates the stream with that key cannot do so between them. A server without such a provider is not affected.
 
 ## Sources
 
@@ -58,10 +58,34 @@ Every server of the cluster must run a release that reads the RPC secret file be
 |---|---|---|---|
 | 1 | old value | new value | Every server accepts the new value. |
 | 2 | new value | old value | Every server signs with the new value and still accepts the old one. |
-| 3 | new value | absent | Every server stops accepting the old value. |
+| 3 | new value | absent | Every server stops accepting the old value. Apply it only after the check below. |
 
 - Finish a step on every server before starting the next. Otherwise a server can sign with a value that another server does not accept yet, or no longer accepts.
-- Multipart recovery and abort certificates are signed with the RPC secret and stored with their upload. After step 3, a certificate signed with the old value no longer verifies. This concerns only an upload that went through a failed completion recovery or an unfinished abort before step 3 and that still exists afterwards.
+
+### Before step 3: multipart recovery and abort records
+
+In a cluster with more than one server, a multipart upload whose completion failed and went into recovery, or whose abort did not finish, keeps signed records (recovery and abort certificates) in its staging directory. Each signature in a record was made with the signing secret its server had at the time and is never made again, also when the record is later copied to another disk of the same upload. Once no server accepts that value, the records no longer verify: the upload cannot finish its abort or recovery, its staged parts stay on disk, and deleting its bucket can fail.
+
+Let T be the time at which the last server had restarted with the step 2 file; note it then, for example with `date +%s`. From T on, no server signs with the old value, so only an upload that started before T can hold a record signed with it. Apply step 3 only when the search below finds no record in an upload that started before T. If that cannot be confirmed, stay in step 2. A cluster can stay in step 2 for as long as needed. Every server keeps accepting the old value until step 3.
+
+Restarting a server during steps 1 and 2 does not affect these records: every server still accepts the old value, so they still verify.
+
+To check, run this on every server for each of its data directories (the local paths in `RUSTFS_VOLUMES`), as the user the server runs as or as root:
+
+```bash
+find <data-dir>/.rustfs.sys/multipart \
+  \( -path '*/.mpu-recovery/*/negative.msgpack' -o -path '*/.mpu-recovery/*/ready.msgpack' \
+  -o -path '*/.mpu-completions/*/abort-[01].msgpack' -o -path '*/.mpu-completions/*/abort-v2-[01].msgpack' \) -print
+```
+
+- No output and no error on every data directory confirms the condition. An error, or a directory that could not be searched, does not.
+- Each result is below an upload directory: the path component just before `.mpu-recovery` or `.mpu-completions`, named `<id>x<start time>`. The start time is in nanoseconds since 1970, so its first ten digits are the seconds that `date +%s` prints. Ignore a result only when its upload started after T by more than the clocks of the servers can differ. Treat a directory without that suffix as started before T.
+- A listed record may not depend on the old value, and its upload may already be completed. Treat every record in an upload that started before T as if it depends on the old value.
+- On a running cluster, search a second time after the first search has finished on every data directory: an abort in progress can copy a record to a disk that was already searched and remove it from one that was not.
+- Do not delete or move the listed files or their directories by hand.
+- `ListMultipartUploads` is not a substitute. It can omit an upload whose abort is unfinished.
+
+The records go away with the staging directory of their upload, which is removed when the upload is completed or aborted. An upload that nobody finishes is aborted by the stale-upload cleanup once it is older than `RUSTFS_API_STALE_UPLOADS_EXPIRY` (24 hours by default, counted from the start of the upload); the cleanup runs every `RUSTFS_API_STALE_UPLOADS_CLEANUP_INTERVAL` (6 hours by default). A cleanup that cannot finish tries again at its next run, so search again after waiting; [scanner runtime controls](scanner-runtime-controls.md) describes what can block it.
 
 ## Log lines
 

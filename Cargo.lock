@@ -10963,6 +10963,7 @@ version = "1.1.0"
 dependencies = [
  "base64-simd",
  "hmac 0.13.0",
+ "libc",
  "rand 0.10.5",
  "serde",
  "serde_json",

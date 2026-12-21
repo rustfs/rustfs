@@ -697,22 +697,33 @@ mod tests {
         assert!(err.to_string().contains("RUSTFS_CONSOLE_ADDRESS"));
     }
 
-    /// The settings of a start whose RPC secret file does not exist, while
-    /// `RUSTFS_RPC_SECRET` holds a value that a fallback would use.
-    fn missing_rpc_secret_file_settings() -> [(&'static str, Option<std::ffi::OsString>); 2] {
-        let missing = std::env::temp_dir().join(format!("rustfs-absent-rpc-secret-{}.json", std::process::id()));
-        [
-            (rustfs_credentials::ENV_RPC_SECRET_FILE, Some(missing.into_os_string())),
-            (rustfs_credentials::ENV_RPC_SECRET, Some("rpc-secret-from-the-environment".into())),
-        ]
-    }
+    /// Marks the child process in which a start case runs its assertions.
+    const RPC_SECRET_START_CHILD: &str = "RUSTFS_TEST_RPC_SECRET_FILE_START_CHILD";
+    /// Printed by a start case after its last assertion.
+    const RPC_SECRET_START_CASE_OK: &str = "RPC_SECRET_FILE_START_CASE_OK";
 
-    /// Whether this process already holds an RPC secret. Such a secret keeps
-    /// precedence and the file is then not read. Every test has its own process
-    /// under nextest; in a shared process an earlier test may have set one.
-    /// Call it with the settings above in place: nothing resolves from them.
-    fn rpc_secret_already_resolved() -> bool {
-        rustfs_credentials::try_get_rpc_token().is_ok()
+    /// Run the named test again in a child process of this test executable.
+    ///
+    /// The RPC secrets are set once per process, so a start case needs a process in which
+    /// nothing has resolved them. The child gets an RPC secret file that does not exist, and a
+    /// value in `RUSTFS_RPC_SECRET` that a fallback would use. It must print the marker, which
+    /// shows that its assertions ran.
+    fn run_rpc_secret_start_case_in_a_fresh_process(test: &str) {
+        let missing = std::env::temp_dir().join(format!("rustfs-absent-rpc-secret-{}.json", std::process::id()));
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(RPC_SECRET_START_CHILD, "1")
+            .env(rustfs_credentials::ENV_RPC_SECRET_FILE, &missing)
+            .env(rustfs_credentials::ENV_RPC_SECRET, "rpc-secret-from-the-environment")
+            .output()
+            .expect("run the start case in a child process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the start case failed in the child process: {stdout}{stderr}");
+        assert!(
+            stdout.contains(RPC_SECRET_START_CASE_OK),
+            "the child process must run every assertion: {stdout}"
+        );
     }
 
     fn assert_start_stopped_by_the_rpc_secret_file(err: &std::io::Error) {
@@ -724,46 +735,43 @@ mod tests {
         assert!(message.contains("rejected: missing"), "{message}");
         // Nothing was stored, and the value of `RUSTFS_RPC_SECRET` was not used instead.
         assert!(rustfs_credentials::try_get_rpc_token().is_err());
+        println!("{RPC_SECRET_START_CASE_OK}");
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn init_startup_listen_context_stops_on_an_unusable_rpc_secret_file() {
-        temp_env::async_with_vars(missing_rpc_secret_file_settings(), async {
-            if rpc_secret_already_resolved() {
-                return;
-            }
-            let config = Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
-            let instance_ctx = Arc::new(InstanceContext::new());
+        const TEST: &str = "startup_server::tests::init_startup_listen_context_stops_on_an_unusable_rpc_secret_file";
+        if std::env::var_os(RPC_SECRET_START_CHILD).is_none() {
+            run_rpc_secret_start_case_in_a_fresh_process(TEST);
+            return;
+        }
+        let config = Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
+        let instance_ctx = Arc::new(InstanceContext::new());
 
-            let err = match init_startup_listen_context(&config, &instance_ctx).await {
-                Ok(_) => panic!("startup must stop when the configured RPC secret file is unusable"),
-                Err(err) => err,
-            };
+        let err = match init_startup_listen_context(&config, &instance_ctx).await {
+            Ok(_) => panic!("startup must stop when the configured RPC secret file is unusable"),
+            Err(err) => err,
+        };
 
-            assert_start_stopped_by_the_rpc_secret_file(&err);
-        })
-        .await;
+        assert_start_stopped_by_the_rpc_secret_file(&err);
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn init_embedded_startup_listen_context_stops_on_an_unusable_rpc_secret_file() {
-        temp_env::async_with_vars(missing_rpc_secret_file_settings(), async {
-            if rpc_secret_already_resolved() {
-                return;
-            }
-            let config = Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
-            let instance_ctx = Arc::new(InstanceContext::new());
+        const TEST: &str = "startup_server::tests::init_embedded_startup_listen_context_stops_on_an_unusable_rpc_secret_file";
+        if std::env::var_os(RPC_SECRET_START_CHILD).is_none() {
+            run_rpc_secret_start_case_in_a_fresh_process(TEST);
+            return;
+        }
+        let config = Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
+        let instance_ctx = Arc::new(InstanceContext::new());
 
-            let err = match init_embedded_startup_listen_context(&config, &instance_ctx).await {
-                Ok(_) => panic!("embedded startup must stop when the configured RPC secret file is unusable"),
-                Err(err) => err,
-            };
+        let err = match init_embedded_startup_listen_context(&config, &instance_ctx).await {
+            Ok(_) => panic!("embedded startup must stop when the configured RPC secret file is unusable"),
+            Err(err) => err,
+        };
 
-            assert_start_stopped_by_the_rpc_secret_file(&err);
-        })
-        .await;
+        assert_start_stopped_by_the_rpc_secret_file(&err);
     }
 
     #[test]

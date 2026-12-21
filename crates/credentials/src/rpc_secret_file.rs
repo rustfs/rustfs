@@ -273,16 +273,41 @@ fn validate_rpc_secret_file_value(field: &'static str, value: &str) -> Result<()
     Err(RpcSecretFileError::field(RpcSecretFileErrorKind::InvalidValue, detail, field))
 }
 
+/// Open the file at `path` for reading, following symlinks.
+fn open_rpc_secret_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a FIFO for reading waits for a writer. A non-blocking open returns at once, so
+    // the caller can reject what is not a regular file instead of stalling the start. The
+    // flag does not change how a regular file is read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 /// Read the file at `path`, at most the supported size.
 ///
 /// The file is opened by path, so a symlink is followed. A Kubernetes Secret
 /// volume presents each file as a symlink into the current `..data` directory.
+///
+/// The file is opened once, and the regular-file check and the read both use
+/// that handle. What is validated is therefore what is read, even when the
+/// path is pointed at something else in between.
 fn read_rpc_secret_file(path: &Path) -> Result<Vec<u8>, RpcSecretFileError> {
-    let metadata = std::fs::metadata(path).map_err(|err| RpcSecretFileError::io(&err))?;
-    if !metadata.is_file() {
-        return Err(RpcSecretFileError::new(RpcSecretFileErrorKind::Unreadable, "not a regular file"));
+    let not_a_regular_file = || RpcSecretFileError::new(RpcSecretFileErrorKind::Unreadable, "not a regular file");
+    // This first check only supplies the reason: some things that are not regular files cannot
+    // be opened at all (a Unix socket, a directory on Windows), and none needs opening to be
+    // refused. The check that the read relies on is the one on the opened file.
+    if !std::fs::metadata(path).map_err(|err| RpcSecretFileError::io(&err))?.is_file() {
+        return Err(not_a_regular_file());
     }
-    let file = std::fs::File::open(path).map_err(|err| RpcSecretFileError::io(&err))?;
+    let file = open_rpc_secret_file(path).map_err(|err| RpcSecretFileError::io(&err))?;
+    if !file.metadata().map_err(|err| RpcSecretFileError::io(&err))?.is_file() {
+        return Err(not_a_regular_file());
+    }
     let mut bytes = Vec::new();
     // One byte more than the limit is enough to tell that the file is too large.
     let limit = u64::try_from(RPC_SECRET_FILE_MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
@@ -683,6 +708,57 @@ pub(crate) mod tests {
         let error = load_rpc_secret_file(&path).expect_err("unreadable file");
         assert_eq!(error.error.kind, RpcSecretFileErrorKind::Unreadable);
         assert_eq!(error.error.io_kind, Some(ErrorKind::PermissionDenied));
+    }
+
+    /// The path is a symlink that is switched between a regular file and a FIFO
+    /// while the loader runs. Whatever the path names when it is opened is what
+    /// is checked and read, so every load returns the secrets or the rejection
+    /// and none waits on the FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_switched_to_a_fifo_while_loading_never_blocks_the_loader() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = TestDir::new();
+        let file = dir.write("rpc-secret.json", &file_content(SIGNING, None));
+        let fifo = dir.path().join("rpc-secret.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status().expect("run mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+        let link = dir.path().join("link.json");
+        symlink(&file, &link).expect("link to the file");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let switcher = {
+            let (stop, link, staged) = (Arc::clone(&stop), link.clone(), dir.path().join("staged"));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for target in [&fifo, &file] {
+                        symlink(target, &staged).expect("stage the link");
+                        std::fs::rename(&staged, &link).expect("switch the link");
+                    }
+                }
+            })
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcomes: Vec<_> = (0..10_000).map(|_| load_rpc_secret_file(&link)).collect();
+            let _ = sender.send(outcomes);
+        });
+        let outcomes = receiver.recv_timeout(std::time::Duration::from_secs(30));
+        stop.store(true, Ordering::Relaxed);
+        switcher.join().expect("switcher thread");
+
+        for outcome in outcomes.expect("no load may wait on the FIFO") {
+            match outcome {
+                Ok(secrets) => assert_eq!(secrets.verification(), [SIGNING]),
+                Err(error) => assert_eq!(
+                    (error.error.kind, error.error.detail),
+                    (RpcSecretFileErrorKind::Unreadable, "not a regular file")
+                ),
+            }
+        }
     }
 
     #[test]
