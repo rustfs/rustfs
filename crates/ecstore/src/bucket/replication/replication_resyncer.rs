@@ -3405,10 +3405,39 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                         current.delete_object.replication_state = Some(previous_state.clone());
                         current_dobj = Some(current);
                     }
-                    // The marker changed or vanished after the check above: the
-                    // writeback below finds that out and reports it.
-                    Ok(_) => {}
-                    Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => {}
+                    // The source may change while this attempt waits for the
+                    // lock, so the outcomes of the check above apply here too.
+                    // Going on would send a marker the source no longer has,
+                    // hiding the object that replaced it on the target.
+                    Ok(_) => {
+                        debug!(
+                            event = EVENT_REPLICATION_DELETE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %dobj.delete_object.object_name,
+                            version_id = %marker_version,
+                            reason = "source_not_delete_marker",
+                            "Skipping stale delete-marker replication"
+                        );
+                        return DeleteReplicationAttempt::Completed;
+                    }
+                    Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => {
+                        debug!(
+                            event = EVENT_REPLICATION_DELETE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %dobj.delete_object.object_name,
+                            version_id = %marker_version,
+                            reason = "source_version_missing",
+                            "Skipping stale delete-marker replication"
+                        );
+                        // The purge may retry for seconds and writes nothing
+                        // to the source.
+                        drop(lock_guard);
+                        return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, dobj, &dsc).await);
+                    }
                     Err(error) => {
                         warn!(
                             event = EVENT_REPLICATION_DELETE_SKIPPED,
@@ -10700,6 +10729,161 @@ mod tests {
         stop_scripted_target_server(&endpoint);
         let seen = server.join().expect("target requests");
         assert!(seen.is_empty(), "a completed target must not be sent the marker again: {seen:?}");
+    }
+
+    /// The marker can be removed, or replaced by an object, while an attempt
+    /// waits for the replication lock. The attempt sent the marker all the same,
+    /// which on a suspended bucket hides the new object on the target. It must
+    /// neither send the marker nor touch what the source holds now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_marker_that_changes_before_the_lock_is_neither_sent_nor_written_back() {
+        use super::super::replication_metadata_boundary::{
+            bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in,
+            test_support::isolated_store_over_temp_disks,
+        };
+        use super::super::replication_storage_boundary::{
+            BucketOperations, MakeBucketOptions, ObjectIO, ObjectOperations, PutObjReader, StorageNamespaceLocking,
+        };
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        runtime_sources::set_test_object_layer(store.clone()).await;
+
+        for replaced in [false, true] {
+            let case = if replaced { "replaced" } else { "removed" };
+            let bucket = format!("marker-{case}-{}", Uuid::new_v4());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        versioning_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create source bucket");
+            let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+                empty_response(if line.starts_with("HEAD ") {
+                    "404 Not Found"
+                } else {
+                    "204 No Content"
+                })
+            });
+            let mut target = test_target_client(endpoint.clone());
+            Arc::get_mut(&mut target).expect("unique test client").source_bucket = bucket.clone();
+            target.record_version_identity_capability(VersionIdentityCapability::Adopts);
+            let arn = target.arn.clone();
+
+            let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+            let mut metadata = (*sys.read().await.get(&bucket).await.expect("bucket metadata")).clone();
+            metadata.replication_config_xml = format!(
+                "<ReplicationConfiguration><Role></Role><Rule><ID>rule</ID><Priority>1</Priority><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><Destination><Bucket>{arn}</Bucket></Destination></Rule></ReplicationConfiguration>"
+            )
+            .into_bytes();
+            if replaced {
+                metadata.versioning_config_xml =
+                    b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec();
+            }
+            set_bucket_metadata_in(&store.ctx, metadata)
+                .await
+                .expect("install bucket configuration");
+            register_test_target(&target).await;
+
+            let versioning = ObjectOptions {
+                versioned: !replaced,
+                version_suspended: replaced,
+                ..Default::default()
+            };
+            let marker = store
+                .delete_object(&bucket, "held", versioning.clone())
+                .await
+                .expect("create source marker");
+            let version = marker.version_id.unwrap_or_default();
+            assert_eq!(version.is_nil(), replaced, "{case}: only a suspended bucket writes the null marker");
+            let current = read_source_delete_marker(&*store, &bucket, "held", version)
+                .await
+                .expect("read source marker");
+            assert!(
+                current.delete_marker && current.version_id == Some(version),
+                "{case}: the check before the lock must accept the marker"
+            );
+            let work = DeletedObjectReplicationInfo {
+                bucket: bucket.clone(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: "held".to_owned(),
+                    delete_marker: true,
+                    delete_marker_version_id: Some(version),
+                    delete_marker_mtime: marker.mod_time,
+                    replication_state: Some(ReplicationState {
+                        replicate_decision_str: replicate_decision_for_admitted_targets(std::slice::from_ref(&arn)).to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                op_type: ReplicationType::Heal,
+                heal_target_arns: vec![arn.clone()],
+                ..Default::default()
+            };
+
+            // Hold the replication lock until the attempt has passed its first
+            // check and waits, then change the source.
+            let held = store
+                .new_ns_lock(&bucket, &replication_lock_key("held", Some(version).filter(|id| !id.is_nil())))
+                .await
+                .expect("replication lock")
+                .get_write_lock_quiet(TokioDuration::from_secs(5))
+                .await
+                .expect("hold replication lock");
+            let attempt = tokio::spawn({
+                let store = store.clone();
+                async move { replicate_delete_attempt(&work, store, false).await }
+            });
+            tokio::time::sleep(TokioDuration::from_millis(500)).await;
+            assert!(!attempt.is_finished(), "{case}: the attempt must wait for the lock");
+            if replaced {
+                let mut body = PutObjReader::from_vec(b"new object".to_vec());
+                store
+                    .put_object(&bucket, "held", &mut body, &versioning)
+                    .await
+                    .expect("replace the null marker");
+            } else {
+                store
+                    .delete_object(
+                        &bucket,
+                        "held",
+                        ObjectOptions {
+                            version_id: Some(version.to_string()),
+                            ..versioning.clone()
+                        },
+                    )
+                    .await
+                    .expect("remove the marker");
+            }
+            drop(held);
+            let outcome = attempt.await.expect("attempt task");
+
+            let source = read_source_delete_marker(&*store, &bucket, "held", version).await;
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("target requests");
+            if replaced {
+                let source = source.expect("the new object must survive");
+                assert!(!source.delete_marker, "the null marker must not replace the new object");
+                assert_eq!(source.size, b"new object".len() as i64);
+                assert!(seen.is_empty(), "a replaced marker must not be sent: {seen:?}");
+            } else {
+                let error = source.expect_err("a removed marker must not come back");
+                assert!(is_err_object_not_found(&error) || is_err_version_not_found(&error), "{error}");
+                // Only the purge of a copy delivered earlier, by version id.
+                assert!(!seen.is_empty(), "the removed marker must be purged from the target");
+                assert!(
+                    seen.iter()
+                        .all(|line| line.starts_with("DELETE ") && line.contains("versionId=")),
+                    "a removed marker must not be sent: {seen:?}"
+                );
+            }
+            assert_eq!(outcome, DeleteReplicationAttempt::Completed, "{case}");
+        }
     }
 
     /// An attempt for some of a marker's targets reports the marker's status,
