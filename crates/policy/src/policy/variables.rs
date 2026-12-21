@@ -20,6 +20,30 @@ use std::future::Future;
 use std::time::Duration;
 use time::OffsetDateTime;
 
+/// Session claim marking a session that presented a verified second factor.
+pub const MFA_VERIFIED_CLAIM: &str = "x-rustfs-mfa-verified";
+
+/// Whether `claims` mark a RustFS session that presented a verified second factor.
+///
+/// OIDC and Keystone sessions carry provider-issued claims rather than a RustFS
+/// enrollment, so a claim of the same name on one of those sessions does not count.
+pub fn multi_factor_auth_present(claims: &HashMap<String, Value>) -> bool {
+    if claims.get(MFA_VERIFIED_CLAIM) != Some(&Value::Bool(true)) {
+        return false;
+    }
+    let is_oidc = claims.get("iss").and_then(Value::as_str) == Some("rustfs-oidc")
+        && claims
+            .get("oidc_provider")
+            .and_then(Value::as_str)
+            .is_some_and(|provider| !provider.is_empty())
+        && claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .is_some_and(|subject| !subject.is_empty());
+    let is_keystone = claims.get("auth_source").and_then(Value::as_str) == Some("keystone");
+    !is_oidc && !is_keystone
+}
+
 /// Context information for variable resolution
 #[derive(Debug, Clone, Default)]
 pub struct VariableContext {
@@ -188,6 +212,14 @@ impl VariableResolver {
         if self.context.is_https { "true" } else { "false" }.to_string()
     }
 
+    fn resolve_multi_factor_auth_present(&self) -> String {
+        self.context
+            .claims
+            .as_ref()
+            .is_some_and(multi_factor_auth_present)
+            .to_string()
+    }
+
     fn resolve_current_time(&self) -> String {
         let now = OffsetDateTime::now_utc();
         now.format(&time::format_description::well_known::Rfc3339)
@@ -224,6 +256,7 @@ impl PolicyVariableResolver for VariableResolver {
             "aws:userid" => self.resolve_userid(),
             "aws:PrincipalType" => Some(self.resolve_principal_type()),
             "aws:SecureTransport" => Some(self.resolve_secure_transport()),
+            "aws:MultiFactorAuthPresent" => Some(self.resolve_multi_factor_auth_present()),
             "aws:CurrentTime" => Some(self.resolve_current_time()),
             "aws:EpochTime" => Some(self.resolve_epoch_time()),
             "aws:AccountId" => self.resolve_account_id(),
@@ -395,6 +428,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::{MFA_VERIFIED_CLAIM, multi_factor_auth_present};
+
     struct CycleResolver {
         calls: AtomicUsize,
     }
@@ -509,6 +544,44 @@ mod tests {
             resolve_aws_variables("homes/${aws:userid}/*", &cached).await,
             vec!["homes/issuer-scoped-parent/*".to_string()]
         );
+    }
+
+    #[test]
+    fn multi_factor_auth_present_requires_verified_claim_on_rustfs_session() {
+        let claims_of = |pairs: &[(&str, Value)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect::<HashMap<String, Value>>()
+        };
+
+        assert!(multi_factor_auth_present(&claims_of(&[(MFA_VERIFIED_CLAIM, Value::Bool(true))])));
+        assert!(!multi_factor_auth_present(&claims_of(&[])));
+        assert!(!multi_factor_auth_present(&claims_of(&[(
+            MFA_VERIFIED_CLAIM,
+            Value::String("true".into())
+        )])));
+        assert!(!multi_factor_auth_present(&claims_of(&[
+            ("iss", Value::String("rustfs-oidc".into())),
+            ("oidc_provider", Value::String("provider".into())),
+            ("sub", Value::String("subject".into())),
+            (MFA_VERIFIED_CLAIM, Value::Bool(true)),
+        ])));
+        assert!(!multi_factor_auth_present(&claims_of(&[
+            ("auth_source", Value::String("keystone".into())),
+            (MFA_VERIFIED_CLAIM, Value::Bool(true)),
+        ])));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_aws_variables_with_multi_factor_auth_present() {
+        let mut claims = HashMap::new();
+        claims.insert(MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true));
+        let resolver = VariableResolver::new(VariableContext {
+            claims: Some(claims),
+            ..Default::default()
+        });
+        assert_eq!(resolver.resolve("aws:MultiFactorAuthPresent").await, Some("true".to_string()));
     }
 
     #[tokio::test]

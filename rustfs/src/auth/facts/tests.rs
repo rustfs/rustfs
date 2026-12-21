@@ -1023,6 +1023,58 @@ fn build_args_asks_about_the_target_as_the_principal() {
 }
 
 #[test]
+fn multi_factor_auth_condition_is_true_only_for_verified_rustfs_sessions() {
+    let now = OffsetDateTime::now_utc();
+    let facts = Case::new("mfa", Who::Anonymous).facts(now);
+    let condition = |credentials: &Credentials| {
+        let principal = AuthzPrincipal::new(credentials, "");
+        build_conditions(&principal, &facts).get("MultiFactorAuthPresent").cloned()
+    };
+
+    let anonymous = Credentials::default();
+    assert_eq!(condition(&anonymous), Some(vec!["false".to_owned()]));
+
+    let long_term = credentials(Who::User);
+    assert_eq!(condition(&long_term), Some(vec!["false".to_owned()]));
+
+    let verified = Credentials {
+        access_key: "mfa-session".to_owned(),
+        secret_key: "secret".to_owned(),
+        session_token: "token".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        parent_user: "mfa-parent".to_owned(),
+        claims: claims(&[("x-rustfs-mfa-verified", json!(true))]),
+        ..Default::default()
+    };
+    assert_eq!(condition(&verified), Some(vec!["true".to_owned()]));
+
+    let oidc = Credentials {
+        access_key: "oidc-session".to_owned(),
+        secret_key: "secret".to_owned(),
+        session_token: "token".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        parent_user: "oidc-parent".to_owned(),
+        claims: claims(&[
+            ("iss", json!("rustfs-oidc")),
+            ("oidc_provider", json!("provider")),
+            ("sub", json!("subject")),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(condition(&oidc), Some(vec!["false".to_owned()]));
+
+    let keystone = Credentials {
+        access_key: "keystone:user".to_owned(),
+        parent_user: "keystone:user".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        claims: claims(&[("auth_source", json!("keystone")), ("x-rustfs-mfa-verified", json!(true))]),
+        ..Default::default()
+    };
+    assert_eq!(condition(&keystone), Some(vec!["false".to_owned()]));
+}
+
+#[test]
 fn keystone_session_presence_preserves_legacy_username_without_retaining_a_token() {
     for (had_session, expired, expected) in [
         (false, false, "keystone:user-id"),

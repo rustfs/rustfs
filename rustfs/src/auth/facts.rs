@@ -42,6 +42,7 @@ use http::{HeaderMap, HeaderName, Method};
 use rustfs_credentials::Credentials;
 use rustfs_iam::sys::{OIDC_ISSUER_CLAIM, is_rustfs_oidc_claims};
 use rustfs_policy::policy::action::{Action, S3Action};
+use rustfs_policy::policy::variables::multi_factor_auth_present;
 use rustfs_policy::policy::{Args, is_server_derived_condition_key};
 use rustfs_trusted_proxies::ClientInfo;
 use rustfs_utils::http::{AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, AMZ_OBJECT_LOCK_MODE_LOWER, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER};
@@ -573,6 +574,10 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
     args.insert("CurrentTime".to_owned(), vec![facts.now.format(&Rfc3339).unwrap_or_default()]);
     args.insert("EpochTime".to_owned(), vec![facts.now.unix_timestamp().to_string()]);
     args.insert("SecureTransport".to_owned(), vec![facts.transport_secure.to_string()]);
+    args.insert(
+        "MultiFactorAuthPresent".to_owned(),
+        vec![principal.claims.is_some_and(multi_factor_auth_present).to_string()],
+    );
     // An unknown client address is the empty string, not an absent key.
     args.insert("SourceIp".to_owned(), vec![facts.source_ip.map(|ip| ip.to_string()).unwrap_or_default()]);
 

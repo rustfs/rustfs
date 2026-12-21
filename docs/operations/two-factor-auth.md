@@ -36,7 +36,7 @@ Without a `TokenCode`, `AssumeRole` fails with `AccessDenied` and a message carr
 | Service-account credentials cannot manage their parent's factor. | A machine credential must not be able to take over the human identity it was minted from. |
 | Sessions restricted by a session policy cannot manage their parent's factor. | A session minted by `AssumeRole` with a `Policy` parameter is a delegated subset of the parent's rights and must not enroll, replace, or disable the parent's factor. `CallerIdentity` reports such sessions as `RestrictedSession` and refuses enrollment; a plain unrestricted Console session is unaffected. |
 
-Consequence to state plainly: 2FA raises the cost of a stolen password; it does not contain a stolen secret key. Because in RustFS the password is the S3 secret key (below), those are the same string, so 2FA protects the console login path against credential reuse and phishing, and nothing more, until the policy-condition work lands. The tracked follow-up is an `aws:MultiFactorAuthPresent` condition key populated from the `x-rustfs-mfa-verified` session claim, which would let an operator deny administrative actions to a session that presented no second factor. That is the mechanism that makes 2FA meaningful for API access; it is not implemented yet.
+Consequence to state plainly: 2FA raises the cost of a stolen password; it does not contain a stolen secret key. Because in RustFS the password is the S3 secret key (below), those are the same string, so 2FA protects the console login path against credential reuse and phishing, and API access can only be constrained through policy. The `aws:MultiFactorAuthPresent` condition key is `true` for sessions carrying the verified `x-rustfs-mfa-verified` claim and `false` for anonymous, long-term-key, OIDC, and Keystone callers, so an operator can require or deny actions with a policy condition such as `"Bool": {"aws:MultiFactorAuthPresent": "true"}`.
 
 ## Password reality: there is no password hash
 
@@ -160,7 +160,7 @@ Redaction: no secret key, TOTP secret, provisioning URI, submitted code, or reco
 
 | Limitation | Status |
 | --- | --- |
-| 2FA does not gate direct SigV4 access. | Design boundary (above). The fix is the `aws:MultiFactorAuthPresent` policy condition, not implemented yet. |
+| 2FA does not gate direct SigV4 access. | Design boundary (above). Require MFA in policy with the `aws:MultiFactorAuthPresent` condition key; direct long-term-key requests evaluate it as `false`. |
 | Root cannot rotate its own credentials at runtime. | Design boundary (above); three couplings must be broken first. |
 | GHSA-m77q-r63m-pj89 is unaffected. | STS session tokens are signed with the root secret key, so anyone holding it can still forge a session token, including one carrying `x-rustfs-mfa-verified`. A dedicated STS signing key closes this; tracked separately. |
 | Username changes are not supported for anyone. | The access key is the primary key for policy mappings, group membership, service-account parents, and bucket-policy principals. A rename is a migration that orphans service accounts and silently breaks bucket-policy ARNs; `mutable.username` is `false` for every identity. |
