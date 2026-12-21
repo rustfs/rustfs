@@ -99,6 +99,13 @@ fn kms_service_control_actions() -> Vec<Action> {
     vec![Action::KmsAction(KmsAction::ServiceControlAction)]
 }
 
+/// Describe a JSON decode failure by category and position only. serde's own
+/// message includes the offending scalar, which for KMS configuration requests
+/// can be credential material and would otherwise reach logs and HTTP bodies.
+fn sanitized_json_decode_error(error: &serde_json::Error) -> String {
+    format!("{:?} at line {}, column {}", error.classify(), error.line(), error.column())
+}
+
 // A remote KMS administrator may reuse operator-provisioned files, but cannot
 // select new files or redirect the credentials read from them.
 struct VaultConnection<'a> {
@@ -904,10 +911,11 @@ impl Operation for ConfigureKmsHandler {
                         event = "kms_request_decode_failed",
                         operation = "configure",
                         result = "request_decode_failed",
-                        error = %e,
+                        error = %sanitized_json_decode_error(&e),
                         "admin kms dynamic state"
                     );
-                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}"))));
+                    let message = format!("Invalid JSON ({})", sanitized_json_decode_error(&e));
+                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(message)));
                 }
             }
         };
@@ -1046,10 +1054,11 @@ impl Operation for StartKmsHandler {
                         event = "kms_request_decode_failed",
                         operation = "start",
                         result = "request_decode_failed",
-                        error = %e,
+                        error = %sanitized_json_decode_error(&e),
                         "admin kms dynamic state"
                     );
-                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}"))));
+                    let message = format!("Invalid JSON ({})", sanitized_json_decode_error(&e));
+                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(message)));
                 }
             }
         };
@@ -1474,10 +1483,11 @@ impl Operation for ReconfigureKmsHandler {
                         event = "kms_request_decode_failed",
                         operation = "reconfigure",
                         result = "request_decode_failed",
-                        error = %e,
+                        error = %sanitized_json_decode_error(&e),
                         "admin kms dynamic state"
                     );
-                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(format!("Invalid JSON: {e}"))));
+                    let message = format!("Invalid JSON ({})", sanitized_json_decode_error(&e));
+                    return Ok(AdminResponse::new(StatusCode::BAD_REQUEST, Body::from(message)));
                 }
             }
         };
@@ -1644,6 +1654,17 @@ mod tests {
 
     fn assert_lacks_action(actions: &[Action], action: Action) {
         assert!(!actions.contains(&action), "expected action list not to contain {action:?}");
+    }
+
+    #[test]
+    fn kms_decode_errors_do_not_echo_secret_values() {
+        let secret = "hvs-secret-token-must-not-leak";
+        let body = format!(r#"{{"backend_type":"Static","key_id":"k","secret_key":"secret","timeout_seconds":"{secret}"}}"#);
+        let error = serde_json::from_str::<rustfs_kms::ConfigureKmsRequest>(&body).expect_err("wrong type must fail to decode");
+        let summary = super::sanitized_json_decode_error(&error);
+        assert!(!summary.contains(secret), "decode error echoed a request secret: {summary}");
+        assert!(summary.contains("at line "), "decode error must keep the position: {summary}");
+        assert!(summary.contains(", column "), "decode error must keep the position: {summary}");
     }
 
     #[test]
