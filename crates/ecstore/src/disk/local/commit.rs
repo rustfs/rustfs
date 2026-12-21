@@ -721,6 +721,9 @@ impl LocalDisk {
             Some(staging) => Some(Arc::new((state.namespace_owner.take(), staging.lease.clone()))),
             None => state.namespace_owner.take(),
         };
+        let metadata_owner = self
+            .protect_data_dir_parents(dst_volume, &root_destination_object_path, metadata_owner)
+            .await;
         let metadata_lease = os::acquire_metadata_mutation_lease(&root_destination_object_path, metadata_owner).await?;
         drop(metadata_wait);
         #[cfg(unix)]
@@ -879,6 +882,22 @@ impl LocalDisk {
         } else {
             None
         };
+        // A repair reuses its destination directory. Refuse a mixed prefix
+        // before touching either the old shard or the staged replacement.
+        // Child publishers hold this same parent metadata gate.
+        if fi_healing
+            && !crate::bucket::utils::is_meta_bucketname(dst_volume)
+            && let Some((_, dst_data_path)) = &has_data_dir_path
+        {
+            let path = dst_data_path.clone();
+            os::run_blocking_namespace_operation(mutation_lease.clone(), move || match super::orphan_data_dir_parts(&path) {
+                Ok(_) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => Ok(()),
+                Err(err) => Err(err),
+            })
+            .await
+            .map_err(to_file_error)?;
+        }
         // Healing a transitioned object stages no data dir, so nothing has created its tmp source parent.
         let remote_metadata_source = no_inline
             && fi.is_remote()

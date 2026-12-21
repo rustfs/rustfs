@@ -5515,16 +5515,22 @@ pub mod test_support {
             matches!(disk_count, 4 | 6 | 16),
             "isolated store fixture requires a registered logical set geometry"
         );
-        let mut dirs = Vec::with_capacity(disk_count);
+        let dirs: Vec<_> = (0..disk_count)
+            .map(|_| tempfile::tempdir().expect("tempdir should be created"))
+            .collect();
+        let store = open_store_over_temp_disks(&dirs).await;
+        (dirs, store)
+    }
+
+    pub(crate) async fn open_store_over_temp_disks(dirs: &[tempfile::TempDir]) -> Arc<ECStore> {
+        let disk_count = dirs.len();
         let mut endpoints = Vec::with_capacity(disk_count);
-        for disk_idx in 0..disk_count {
-            let dir = tempfile::tempdir().expect("tempdir should be created");
+        for (disk_idx, dir) in dirs.iter().enumerate() {
             let mut endpoint =
                 Endpoint::try_from(dir.path().to_str().expect("tempdir path should be utf8")).expect("endpoint should parse");
             endpoint.set_pool_index(0);
             endpoint.set_set_index(0);
             endpoint.set_disk_index(disk_idx);
-            dirs.push(dir);
             endpoints.push(endpoint);
         }
         let endpoint_pools = EndpointServerPools(vec![PoolEndpoints {
@@ -5539,15 +5545,14 @@ pub mod test_support {
         init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
             .await
             .expect("local disks should initialize");
-        let ecstore = ECStore::new_with_instance_ctx(
+        ECStore::new_with_instance_ctx(
             "127.0.0.1:0".parse().expect("test address"),
             endpoint_pools,
             CancellationToken::new(),
             instance_ctx,
         )
         .await
-        .expect("ECStore should initialize");
-        (dirs, ecstore)
+        .expect("ECStore should initialize")
     }
 }
 
