@@ -60,15 +60,13 @@ fn evidence_copy(slot: usize, inspection: &DeleteRecoveryInspection) -> DeleteRe
 }
 
 async fn inspect_copy(
-    disk: Option<&DiskStore>,
-    disk_id: Option<Uuid>,
+    disk: &DiskStore,
+    disk_id: Uuid,
     bucket: &str,
     object: &str,
     transaction: Uuid,
     budget: &DeleteRecoveryWorkBudget,
 ) -> Result<DeleteRecoveryInspection> {
-    let disk = disk.ok_or(DiskError::DiskNotFound)?;
-    let disk_id = disk_id.ok_or(DiskError::InconsistentDisk)?;
     let admitted = budget.admit(DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)?;
     let DeleteRecoveryRpcReply::InspectedBounded(reply) = disk
         .read_delete_residue_on_disk(bucket, object, disk_id, Some(transaction), admitted)
@@ -169,39 +167,46 @@ impl SetDisks {
         let transaction_guard = self.acquire_delete_transaction_lock(bucket, object).await?;
         let fence = || can_commit() && !object_guard.is_lock_lost() && !transaction_guard.is_lock_lost();
         let disks = self.disk_inventory().await;
-        let budget = DeleteRecoveryWorkBudget::for_disks(self.set_drive_count);
-        let pages = join_all(disks.iter().map(|disk| async {
+        let budget = &DeleteRecoveryWorkBudget::for_disks(self.set_drive_count);
+        let pages = join_all(disks.iter().enumerate().map(|(slot, disk)| async move {
             let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
             let id = disk.probe_delete_residue_disk(bucket).await?;
+            if id.is_nil() || expected_disks.get(slot) != Some(&id) {
+                return Ok((disk, id, Err(DiskError::InconsistentDisk)));
+            }
             let admitted = budget.admit(DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)?;
             let page = match disk.read_delete_residue_on_disk(bucket, object, id, None, admitted).await {
                 Ok(DeleteRecoveryRpcReply::DiscoveredBounded(page)) => {
-                    checked_bounded_discovery(page, object, admitted, &budget).map(|(ids, _)| ids)
+                    checked_bounded_discovery(page, object, admitted, budget).map(|(ids, _)| ids)
                 }
                 Ok(_) => Err(DiskError::FileCorrupt),
                 Err(error) => Err(error),
             };
-            Ok::<_, DiskError>((id, page))
+            Ok::<_, DiskError>((disk, id, page))
         }))
         .await;
         let mut ids = BTreeSet::new();
         let mut disk_ids = HashSet::new();
+        // Keep one result per physical slot. A failed discovery cannot contribute
+        // evidence and must not trigger another locked RPC for every sibling.
+        let mut readers = Vec::with_capacity(disks.len());
         report.complete = disks.len() == self.set_drive_count && !disks.is_empty() && expected_disks.len() == disks.len();
         for (slot, page) in pages.into_iter().enumerate() {
-            let (disk_id, discovery) = match page {
-                Ok((id, Ok(page))) if !id.is_nil() && expected_disks.get(slot) == Some(&id) && disk_ids.insert(id) => {
+            let (disk_id, reader) = match page {
+                Ok((disk, id, Ok(page))) if disk_ids.insert(id) => {
                     ids.extend(page.into_iter().map(|item| item.transaction));
-                    (Some(id.to_string()), "complete")
+                    (Some(id.to_string()), Ok((disk, id)))
                 }
-                Ok((id, Ok(_))) => (Some(id.to_string()), "disk_identity_mismatch"),
-                Ok((id, Err(error))) => (Some(id.to_string()), status(&error)),
-                Err(error) => (None, status(&error)),
+                Ok((_, id, Ok(_))) => (Some(id.to_string()), Err("disk_identity_mismatch")),
+                Ok((_, id, Err(error))) => (Some(id.to_string()), Err(status(&error))),
+                Err(error) => (None, Err(status(&error))),
             };
-            report.complete &= discovery == "complete";
+            report.complete &= reader.is_ok();
+            readers.push(reader);
             report.participants.push(DeleteResidueParticipant {
                 slot,
                 disk_id,
-                discovery: discovery.to_owned(),
+                discovery: reader.err().unwrap_or("complete").to_owned(),
             });
         }
 
@@ -213,11 +218,13 @@ impl SetDisks {
         let truncated = ids.len() > MAX_BOUNDED_TRANSACTIONS;
         report.complete &= !truncated;
         for id in ids.into_iter().take(MAX_BOUNDED_TRANSACTIONS) {
-            let observations =
-                join_all(disks.iter().enumerate().map(|(slot, disk)| {
-                    inspect_copy(disk.as_ref(), expected_disks.get(slot).copied(), bucket, object, id, &budget)
-                }))
-                .await;
+            let observations = join_all(readers.iter().map(|&reader| async move {
+                let (disk, disk_id) = reader?;
+                inspect_copy(disk, disk_id, bucket, object, id, budget)
+                    .await
+                    .map_err(|error| status(&error))
+            }))
+            .await;
             let mut copies = Vec::with_capacity(observations.len());
             let mut states = Vec::with_capacity(observations.len());
             for (slot, observation) in observations.into_iter().enumerate() {
@@ -241,11 +248,11 @@ impl SetDisks {
                         }
                         states.push(state);
                     }
-                    Err(error) => {
+                    Err(failure) => {
                         report.complete = false;
                         copies.push(DeleteResidueCopy {
                             slot,
-                            state: status(&error).to_owned(),
+                            state: failure.to_owned(),
                             current_metadata_present: None,
                             backup_present: None,
                             journal_present: None,
@@ -283,7 +290,7 @@ impl SetDisks {
         if reason == "discard_eligible" {
             let participants = disks.iter().zip(expected_disks).enumerate();
             let plans = join_all(
-                participants.map(|(slot, (disk, id))| plan_disk_discard(bucket, disk.as_ref(), *id, slot, &groups, &budget)),
+                participants.map(|(slot, (disk, id))| plan_disk_discard(bucket, disk.as_ref(), *id, slot, &groups, budget)),
             )
             .await;
             for (slot, result) in plans.into_iter().enumerate() {
@@ -327,7 +334,7 @@ impl SetDisks {
         ));
         let work = RecoveryWorkScope {
             namespace_owner: Some(&owner),
-            budget: Some(&budget),
+            budget: Some(budget),
         };
         // All disks have been admitted before the first write. A partial I/O
         // failure still requires a new inspection of the remaining evidence.

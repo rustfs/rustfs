@@ -315,6 +315,21 @@ fn validate_and_charge_prepared_batch_reply<T>(
     Ok(results)
 }
 
+// Older peers reject unknown residue operations while decoding the request.
+// Apply this only after any compatible, identity-bound retry has been exhausted.
+fn delete_residue_rpc_error(error: Error) -> Error {
+    match error {
+        Error::MethodNotAllowed => Error::UnsupportedDisk,
+        Error::Io(source)
+            if embedded_tonic_status(&source)
+                .is_some_and(|status| matches!(status.code(), Code::Unimplemented | Code::InvalidArgument)) =>
+        {
+            Error::UnsupportedDisk
+        }
+        error => error,
+    }
+}
+
 fn validate_delete_residue_page(reply: DeleteRecoveryRpcReply, expected: Uuid, limit: u32) -> Result<DeleteRecoveryPage> {
     let DeleteRecoveryRpcReply::ListedResidueOnDisk { disk_id, page } = reply else {
         return Err(Error::FileCorrupt);
@@ -2535,23 +2550,11 @@ impl RemoteDisk {
         }
     }
 
-    async fn probe_delete_residue(&self, volume: &str, probe: DeleteRecoveryRpcOperation) -> Result<DeleteRecoveryRpcReply> {
-        match self.recover_delete_transaction(volume, probe).await {
-            Err(Error::MethodNotAllowed) => Err(Error::UnsupportedDisk),
-            Err(Error::Io(source))
-                if crate::cluster::rpc::client::embedded_tonic_status(&source)
-                    .is_some_and(|status| matches!(status.code(), Code::Unimplemented | Code::InvalidArgument)) =>
-            {
-                Err(Error::UnsupportedDisk)
-            }
-            result => result,
-        }
-    }
-
     pub(crate) async fn probe_delete_residue_disk(&self, volume: &str) -> Result<Uuid> {
         match self
-            .probe_delete_residue(volume, DeleteRecoveryRpcOperation::ProbeLegacyDiscard)
-            .await?
+            .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::ProbeLegacyDiscard)
+            .await
+            .map_err(delete_residue_rpc_error)?
         {
             DeleteRecoveryRpcReply::LegacyDiscardDisk { disk_id } if !disk_id.is_nil() => Ok(disk_id),
             _ => Err(Error::FileCorrupt),
@@ -2566,8 +2569,9 @@ impl RemoteDisk {
         let expected = request.residue_group_disk_id().ok_or(Error::InvalidPath)?;
         let limit = request.max_entries;
         match self
-            .probe_delete_residue(volume, DeleteRecoveryRpcOperation::ProbeLegacyDiscardGroup(request))
-            .await?
+            .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::ProbeLegacyDiscardGroup(request))
+            .await
+            .map_err(delete_residue_rpc_error)?
         {
             DeleteRecoveryRpcReply::LegacyDiscardGroupDisk { disk_id, visited }
                 if disk_id == expected && (1..=limit).contains(&visited) =>
@@ -2616,13 +2620,13 @@ impl RemoteDisk {
             Err(Error::Io(source))
                 if transaction.is_none()
                     && max_entries > LEGACY_DISCOVERY_LIMIT
-                    && crate::cluster::rpc::client::embedded_tonic_status(&source)
-                        .is_some_and(|status| status.code() == Code::InvalidArgument) =>
+                    && embedded_tonic_status(&source).is_some_and(|status| status.code() == Code::InvalidArgument) =>
             {
-                (read(LEGACY_DISCOVERY_LIMIT).await?, LEGACY_DISCOVERY_LIMIT)
+                (read(LEGACY_DISCOVERY_LIMIT).await, LEGACY_DISCOVERY_LIMIT)
             }
-            result => (result?, max_entries),
+            result => (result, max_entries),
         };
+        let reply = reply.map_err(delete_residue_rpc_error)?;
         match (&reply, transaction) {
             (DeleteRecoveryRpcReply::DiscoveredBounded(page), None) if page.visited <= admitted => {}
             (DeleteRecoveryRpcReply::InspectedBounded(page), Some(id)) if page.visited <= admitted => {
@@ -8184,13 +8188,16 @@ mod tests {
         disk.make_volume("bucket").await.expect("bucket");
         std::fs::create_dir(directory.path().join("bucket/key")).expect("key directory");
         let disk_id = Uuid::new_v4();
-        let fixture = Arc::new(TestBoundedDiscovery {
-            disk,
-            response_gate: TestFormatReadGate::default(),
-            residue_disk: Some(disk_id),
-        });
-        fixture.response_gate.release.cancel();
-        *peer.peer.bounded_discovery.lock().expect("bounded fixture") = Some(fixture);
+        let install_peer = |residue_disk| {
+            let fixture = Arc::new(TestBoundedDiscovery {
+                disk: Arc::clone(&disk),
+                response_gate: TestFormatReadGate::default(),
+                residue_disk,
+            });
+            fixture.response_gate.release.cancel();
+            *peer.peer.bounded_discovery.lock().expect("bounded fixture") = Some(fixture);
+        };
+        install_peer(Some(disk_id));
         let remote = remote_disk_for_addr(&peer.addr).await;
         let reply = remote
             .read_delete_residue_on_disk("bucket", "key", disk_id, None, crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)
@@ -8206,7 +8213,39 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // This peer accepts unbound discovery but rejects identity-bound reads
+        // with InvalidArgument, including the smaller discovery request.
+        install_peer(None);
+        for (transaction, limit) in [
+            (None, crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES),
+            (None, 4096),
+            (Some(Uuid::new_v4()), crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES),
+        ] {
+            assert!(matches!(
+                remote
+                    .read_delete_residue_on_disk("bucket", "key", disk_id, transaction, limit)
+                    .await,
+                Err(DiskError::UnsupportedDisk)
+            ));
+        }
         peer.stop().await;
+    }
+
+    #[test]
+    fn delete_residue_rpc_error_distinguishes_capability_from_other_failures() {
+        assert!(matches!(
+            delete_residue_rpc_error(DiskError::MethodNotAllowed),
+            DiskError::UnsupportedDisk
+        ));
+        assert!(matches!(delete_residue_rpc_error(DiskError::OutdatedXLMeta), DiskError::OutdatedXLMeta));
+        for status in [Status::permission_denied("denied"), Status::resource_exhausted("limit")] {
+            let code = status.code();
+            let DiskError::Io(source) = delete_residue_rpc_error(status.into()) else {
+                panic!("the original RPC status must survive");
+            };
+            assert_eq!(embedded_tonic_status(&source).map(Status::code), Some(code));
+        }
     }
 
     #[tokio::test]

@@ -8677,6 +8677,8 @@ mod tests {
             .await
             .expect("partially misconfigured set");
         assert_eq!(misplaced.participants[3].discovery, "disk_identity_mismatch");
+        assert_eq!(misplaced.transactions[0].copies[3].state, "disk_identity_mismatch");
+        assert!(misplaced.transactions[0].copies[3].fingerprint.is_none());
         assert!(!misplaced.complete && misplaced.fingerprint.is_none());
         assert!(matches!(
             store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
@@ -8735,6 +8737,48 @@ mod tests {
             store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
             Err(StorageError::PreconditionFailed)
         ));
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_skips_failed_discovery_for_every_sibling() {
+        let bucket = "recover-operator-failed-discovery";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, b"inline legacy", false).await;
+        let transaction = interrupt_legacy_delete(&disks, bucket).await.to_string();
+        let source = dirs[0].path().join(bucket).join("object");
+        let sibling = source.join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&sibling).expect("sibling transaction");
+        std::fs::copy(source.join(&transaction).join("xl.meta.bkp"), sibling.join("xl.meta.bkp")).expect("sibling backup");
+        // The participant answers the identity probe, but its discovery encounters
+        // a directory where the commit receipt must be a regular file.
+        let failed = dirs[3].path().join(bucket).join("object").join(&transaction);
+        std::fs::create_dir(failed.join(crate::disk::local::DELETE_QUORUM_COMMITTED_FILE)).expect("invalid receipt");
+        let inspections = |slot: usize| {
+            disks[slot]
+                .metrics_snapshot()
+                .expect("local disk metrics")
+                .api_calls
+                .get("inspect_delete_transaction")
+                .copied()
+                .unwrap_or(0)
+        };
+        let before = (inspections(0), inspections(3));
+        let report = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("retain partial evidence");
+        assert_eq!(report.transactions.len(), 2);
+        assert!(!report.complete && report.fingerprint.is_none());
+        assert_eq!(report.reason, "incomplete");
+        assert_ne!(report.participants[3].discovery, "complete");
+        for transaction in &report.transactions {
+            let copy = &transaction.copies[3];
+            assert_eq!(copy.slot, 3);
+            assert_eq!(copy.state, report.participants[3].discovery);
+            assert!(copy.fingerprint.is_none() && copy.backup_present.is_none());
+        }
+        assert_eq!(inspections(0) - before.0, 2, "both siblings checked on the healthy participant");
+        assert_eq!(inspections(3), before.1, "no per-transaction inspection after discovery failed");
     }
 
     #[tokio::test]
