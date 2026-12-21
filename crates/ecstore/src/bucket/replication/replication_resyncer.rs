@@ -5088,6 +5088,24 @@ fn replicate_delete_to_target(
     replicate_delete_to_target_inner(dobj, tgt_client, purge_source, None)
 }
 
+/// Record that a resync completed this delete on the target, whether it was
+/// sent now or found there. Without the stamp the scanner queues the resync
+/// again on every cycle.
+fn stamp_resynced_marker(dobj: &DeletedObjectReplicationInfo, target: &TargetClient, rinfo: &mut ReplicatedTargetInfo) {
+    if rinfo.replication_status == ReplicationStatusType::Completed
+        && !target.reset_id.is_empty()
+        && dobj.op_type == ReplicationType::ExistingObject
+    {
+        rinfo.resync_timestamp = format!(
+            "{};{}",
+            OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| "invalid-time".to_string()),
+            target.reset_id
+        );
+    }
+}
+
 /// The version id under which `arn` stored this delete marker when it was sent
 /// there before, if the source does not address that target by its own id.
 ///
@@ -5332,6 +5350,7 @@ fn replicate_delete_to_target_inner<'a>(
                 // id for any later marker purge.
                 rinfo.target_delete_marker_version_id = head.version_id.filter(|version_id| !version_id.is_empty());
                 rinfo.replication_status = ReplicationStatusType::Completed;
+                stamp_resynced_marker(dobj, &tgt_client, &mut rinfo);
                 return rinfo;
             }
             Ok(_) => {
@@ -5355,6 +5374,7 @@ fn replicate_delete_to_target_inner<'a>(
                             rinfo.target_delete_marker_version_id = Some(version_id);
                         }
                         rinfo.replication_status = ReplicationStatusType::Completed;
+                        stamp_resynced_marker(dobj, &tgt_client, &mut rinfo);
                         return rinfo;
                     }
                     DeleteMarkerHeadOutcome::Missing => {}
@@ -5540,18 +5560,7 @@ fn replicate_delete_to_target_inner<'a>(
         }
     }
 
-    if rinfo.replication_status == ReplicationStatusType::Completed
-        && !tgt_client.reset_id.is_empty()
-        && dobj.op_type == ReplicationType::ExistingObject
-    {
-        rinfo.resync_timestamp = format!(
-            "{};{}",
-            OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "invalid-time".to_string()),
-            tgt_client.reset_id
-        );
-    }
+    stamp_resynced_marker(dobj, &tgt_client, &mut rinfo);
 
     rinfo
         }
@@ -11500,6 +11509,66 @@ mod tests {
             }
         }
         lab.stop();
+    }
+
+    /// What the target answers for the version it assigned decides whether the
+    /// marker is sent again. A resync is finished either way once the target
+    /// holds the marker.
+    #[tokio::test]
+    async fn a_marker_is_sent_again_only_if_the_target_has_definitely_lost_it() {
+        use ReplicationStatusType::{Completed, Failed};
+
+        for op_type in [ReplicationType::Heal, ReplicationType::ExistingObject] {
+            for (answer, marker, sent, status) in [
+                ("405 Method Not Allowed", true, false, Completed),
+                ("200 OK", true, false, Completed),
+                // Not a marker: sending one would hide what is there.
+                ("200 OK", false, false, Failed),
+                ("404 Not Found", false, true, Completed),
+                // An id of another target.
+                ("400 Bad Request", false, true, Completed),
+                ("403 Forbidden", false, false, Failed),
+            ] {
+                let case = format!("{op_type:?}, HEAD answers {answer}, marker {marker}");
+                let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
+                    if line.starts_with("HEAD ") {
+                        let marker = if marker { "x-amz-delete-marker: true\r\n" } else { "" };
+                        format!("HTTP/1.1 {answer}\r\n{marker}Content-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nx-amz-version-id: second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                });
+                let mut target = test_target_client(endpoint.clone());
+                Arc::get_mut(&mut target).expect("unique test client").reset_id = "reset".to_owned();
+                target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+                register_test_target(&target).await;
+                let work = DeletedObjectReplicationInfo {
+                    bucket: "source".to_owned(),
+                    delete_object: ReplicationDeletedObject {
+                        object_name: "marker".to_owned(),
+                        delete_marker: true,
+                        delete_marker_version_id: Some(Uuid::new_v4()),
+                        delete_marker_mtime: Some(OffsetDateTime::now_utc()),
+                        replication_state: Some(ReplicationState {
+                            target_delete_marker_version_ids: HashMap::from([(target.arn.clone(), "first".to_owned())]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    op_type,
+                    ..Default::default()
+                };
+                let result = replicate_delete_to_target(&work, target, None).await;
+                stop_scripted_target_server(&endpoint);
+                let seen = server.join().expect("marker target server");
+                assert_eq!(result.replication_status, status, "{case}: {:?}", result.error);
+                assert_eq!(seen.iter().any(|line| line.starts_with("DELETE ")), sent, "{case}: {seen:?}");
+                assert!(seen.iter().any(|line| line.contains("versionId=first")), "{case}: {seen:?}");
+                let resynced = op_type == ReplicationType::ExistingObject && status == Completed;
+                assert_eq!(result.resync_timestamp.ends_with(";reset"), resynced, "{case}");
+            }
+        }
     }
 
     /// Where to look for a marker that was sent before.
