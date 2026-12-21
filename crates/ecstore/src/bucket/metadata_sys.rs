@@ -4581,14 +4581,19 @@ impl BucketMetadataSys {
         let namespace_guard = namespace_lock
             .get_read_lock(crate::set_disk::get_lock_acquire_timeout())
             .await?;
-        let Some((metadata, persisted)) = Box::pin(Self::read_present_bucket_metadata_under_guard(
+        let present = Box::pin(Self::read_present_bucket_metadata_under_guard(
             &store,
             bucket,
             &namespace_guard,
             for_pool_movement,
         ))
-        .await?
-        else {
+        .await;
+        // The guarded read can return early on lease loss. Preserve the same
+        // typed failure as a fence lost after the metadata read.
+        if namespace_guard.is_lock_lost() {
+            return Err(Error::PreconditionFailed);
+        }
+        let Some((metadata, persisted)) = present? else {
             return Err(Error::BucketNotFound(bucket.to_owned()));
         };
         if for_pool_movement {

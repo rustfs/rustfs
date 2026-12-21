@@ -12939,19 +12939,44 @@ async fn decommission_durable_ilm_terminal_receipt_recovers_failed_source_cleanu
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
 async fn decommission_final_sweep_uses_disk_when_bucket_cache_predates_legacy_admission() {
-    use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE};
-    use crate::bucket::metadata_sys::{bucket_metadata_sys_of, init_bucket_metadata_sys};
+    use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE, BucketMetadata};
+    use crate::bucket::metadata_sys::{bucket_metadata_sys_of, init_bucket_metadata_sys, load_data_movement_bucket_configs};
 
     let directory = tempfile::tempdir().expect("create final sweep fixture directory");
     let (_, store, shutdown) =
         without_storage_class_env(build_isolated_test_store(directory.path(), "legacy-final-sweep", &[4, 4])).await;
     init_bucket_metadata_sys(store.clone(), Vec::new()).await;
     let bucket = "legacy-final-sweep-bucket";
-    store
-        .make_bucket(bucket, &MakeBucketOptions::default())
+    for pool in &store.pools {
+        pool.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create the physical legacy bucket");
+    }
+    let mut cached_before_admission = BucketMetadata::new(bucket);
+    cached_before_admission.bucket_incarnation_id = Uuid::nil();
+    let mut legacy = cached_before_admission.clone();
+    legacy.lifecycle_config_xml = br#"<LifecycleConfiguration><Rule>
+        <ID>expire-old</ID><Status>Enabled</Status><Filter><Prefix>expired/</Prefix></Filter>
+        <Expiration><Days>1</Days><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration>
+    </Rule></LifecycleConfiguration>"#
+        .to_vec();
+    legacy
+        .save_with_store(store.clone())
         .await
-        .expect("create the bucket that is now durable after admission");
-    // Model a completed transfer before invoking the final sweep.
+        .expect("persist a legacy lifecycle rule absent from the peer cache");
+    let incarnation = load_data_movement_bucket_configs(&store, bucket)
+        .await
+        .expect("admit the legacy bucket for movement")
+        .bucket_incarnation_id
+        .expect("admission must establish the durable incarnation");
+    let old = ObjectOptions {
+        expected_bucket_incarnation_id: Some(incarnation),
+        mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(3)),
+        ..Default::default()
+    };
+    seed_decommission_source(&store, bucket, "expired/item", b"expired".to_vec(), &old).await;
+
+    // Move the bucket metadata to the retained pool before checking the remaining versions.
     for file in [BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE] {
         let path = format!("{BUCKET_META_PREFIX}/{bucket}/{file}");
         match com::read_config(store.pools[0].clone(), &path).await {
@@ -12967,15 +12992,8 @@ async fn decommission_final_sweep_uses_disk_when_bucket_cache_predates_legacy_ad
             Err(err) => panic!("read source bucket metadata: {err}"),
         }
     }
-    let incarnation = store
-        .bucket_incarnation_id_from_disk(bucket)
-        .await
-        .expect("durable incarnation");
     let sys = bucket_metadata_sys_of(&store.ctx).expect("fixture bucket metadata system");
     let sys = sys.read().await.clone();
-    let mut cached_before_admission = (*sys.get(bucket).await.expect("cached metadata")).clone();
-    cached_before_admission.bucket_incarnation_id = uuid::Uuid::nil();
-    cached_before_admission.bucket_incarnation_sidecar = false;
     // The verifying node may still have the startup cache after admission on a peer.
     sys.set(bucket.to_owned(), Arc::new(cached_before_admission)).await;
     let stale_error = crate::bucket::lifecycle::get_expiry_configs(&store, bucket)
@@ -13003,7 +13021,17 @@ async fn decommission_final_sweep_uses_disk_when_bucket_cache_predates_legacy_ad
     store
         .check_after_decommission_for_test(0)
         .await
-        .expect("the final sweep must read the durable bucket state instead of the stale cache");
+        .expect("the on-disk lifecycle rule must exclude the expired version from the final sweep");
+    assert_pool_object_present(&store.pools[0], bucket, "expired/item").await;
+    seed_decommission_source(&store, bucket, "live/item", b"live".to_vec(), &old).await;
+    let error = store
+        .check_after_decommission_for_test(0)
+        .await
+        .expect_err("a version outside the expiration prefix must block completion");
+    assert!(
+        error.to_string().contains(&format!("{bucket}/live/item")),
+        "unexpected sweep error: {error}"
+    );
     assert_eq!(
         store
             .bucket_incarnation_id_from_disk(bucket)
