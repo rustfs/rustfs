@@ -1341,11 +1341,16 @@ mod tests {
                     req.headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
                     let result =
                         authorized_object_lambda_get_request(&object_lambda_test_envelope(&req), &bucket, "object").await;
-                    // Version-only Allow covers current reads; Version Deny overrides
-                    // the explicit current-read Allow as well as version grants.
-                    if deny_versions || (version.is_some() && !grant_versions) {
+                    // GHSA-cfg2: version grants and denies apply only to explicit
+                    // version reads; current reads are decided by s3:GetObject.
+                    let allowed = if version.is_some() {
+                        grant_versions && !deny_versions
+                    } else {
+                        grant_current
+                    };
+                    if !allowed {
                         let Err(err) = result else {
-                            panic!("version read must be denied before usecase or webhook");
+                            panic!("read must be denied before usecase or webhook");
                         };
                         assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
                     } else {
