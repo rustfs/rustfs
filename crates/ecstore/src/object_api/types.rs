@@ -22,6 +22,7 @@ use crate::storage_api_contracts::{
 };
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
@@ -1582,6 +1583,10 @@ pub struct ReplicationWritebackStateExpectation {
     /// Pre-attempt expired-retention rejection value for each target whose
     /// rejection the writeback sets. `None` means the entry was absent.
     pub(crate) expired_retention_rejections: HashMap<String, Option<String>>,
+    /// The targets the bucket owes replication now, `None` when that is not
+    /// known. Decides whether the writeback may record a target whose status
+    /// the source has lost since the attempt started.
+    pub(crate) owed_targets: Option<HashSet<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2191,9 +2196,42 @@ impl ObjectInfo {
         self.replication_generation_snapshot_for_targets(target_arns)
     }
 
+    /// Whether `generation`, taken while this version recorded a status for
+    /// exactly `recorded_targets`, is still its generation.
+    ///
+    /// Every decision about recording a result compares generations here. (The
+    /// in-flight key compares snapshots as they are: a mismatch there only
+    /// admits a second task, which the version's replication lock serializes.)
+    /// The snapshot covers the set of recorded targets, and a writeback drops the
+    /// status of a target the bucket has given up without starting a new
+    /// generation. Work that began before such a drop must still be able to
+    /// record its result, so a version that only lost targets keeps its
+    /// generation. A target it gained, or any change of the payload, the
+    /// mutation or the metadata timestamps, does not.
+    pub(crate) fn is_replication_generation<'a>(
+        &self,
+        generation: &ReplicationGenerationSnapshot,
+        recorded_targets: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        let current = self.replication_generation_snapshot();
+        if generation.invalid || current.invalid {
+            return false;
+        }
+        if current == *generation {
+            return true;
+        }
+        let recorded: HashSet<&String> = recorded_targets.into_iter().collect();
+        let targets = replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default());
+        // A writeback never drops the last status, so a version without any
+        // did not get there by losing targets.
+        !targets.is_empty()
+            && targets.keys().all(|arn| recorded.contains(arn))
+            && self.replication_generation_snapshot_for_targets(recorded.into_iter().cloned().collect()) == *generation
+    }
+
     /// The generation this version would have if it recorded a status for
     /// exactly `target_arns`.
-    pub(crate) fn replication_generation_snapshot_for_targets(&self, target_arns: Vec<String>) -> ReplicationGenerationSnapshot {
+    fn replication_generation_snapshot_for_targets(&self, target_arns: Vec<String>) -> ReplicationGenerationSnapshot {
         let timestamp = replication_snapshot_internal_value(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP);
         let mutation_id =
             replication_snapshot_internal_value(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_GENERATION);
@@ -3072,6 +3110,56 @@ mod tests {
     mod m_compatible;
     #[cfg(not(feature = "m-compatible"))]
     mod native;
+
+    /// A version that only lost recorded targets keeps its replication
+    /// generation; nothing else that changes it does.
+    #[test]
+    fn a_replication_generation_outlives_a_dropped_target_only() {
+        let version = |statuses: &str, time: &str, mutation: u128, tags: &str| {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, time.to_owned());
+            rustfs_utils::http::insert_str(
+                &mut metadata,
+                rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
+                uuid::Uuid::from_u128(mutation).to_string(),
+            );
+            ObjectInfo {
+                replication_status_internal: Some(statuses.to_owned()),
+                user_tags: Arc::new(tags.to_owned()),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            }
+        };
+        let queued = version("arn:a=PENDING;arn:b=PENDING;arn:c=PENDING;", "t", 1, "");
+        let generation = queued.replication_generation_snapshot();
+        let recorded = ["arn:a", "arn:b", "arn:c"].map(str::to_owned);
+        for (case, now, same) in [
+            ("unchanged", queued, true),
+            ("newer statuses", version("arn:a=COMPLETED;arn:b=FAILED;arn:c=PENDING;", "t", 1, ""), true),
+            ("lost one", version("arn:a=COMPLETED;arn:b=PENDING;", "t", 1, ""), true),
+            ("lost two", version("arn:b=PENDING;", "t", 1, ""), true),
+            ("lost all", version("", "t", 1, ""), false),
+            (
+                "gained one",
+                version("arn:a=PENDING;arn:b=PENDING;arn:c=PENDING;arn:d=PENDING;", "t", 1, ""),
+                false,
+            ),
+            (
+                "lost one, gained one",
+                version("arn:a=PENDING;arn:b=PENDING;arn:d=PENDING;", "t", 1, ""),
+                false,
+            ),
+            ("lost one, new tags", version("arn:a=PENDING;", "t", 1, "k=v"), false),
+            ("lost one, new timestamp", version("arn:a=PENDING;", "u", 1, ""), false),
+            ("lost one, new mutation", version("arn:a=PENDING;", "t", 2, ""), false),
+            ("invalid", version("arn:a=PENDING;", "", 1, ""), false),
+        ] {
+            assert_eq!(now.is_replication_generation(&generation, &recorded), same, "{case}");
+        }
+        // Without the set the snapshot covers, a loss cannot be told apart.
+        let lost = version("arn:a=PENDING;", "t", 1, "");
+        assert!(!lost.is_replication_generation(&generation, &recorded[..2]));
+    }
 
     #[test]
     fn bulk_delete_windows_share_io_permits_only_for_the_same_erasure_set_and_request() {

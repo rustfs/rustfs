@@ -706,57 +706,77 @@ fn replication_status_writeback_is_current(object_info: &ObjectInfo, condition: 
     replication_status_writeback_is_current_for(object_info, condition, None)
 }
 
+fn replication_writeback_statuses(eval_metadata: &HashMap<String, String>) -> Option<HashMap<String, ReplicationStatusType>> {
+    rustfs_utils::http::metadata_compat::get_str(eval_metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
+        .map(|status| crate::bucket::replication::replication_statuses_map(&status))
+}
+
+/// The metadata a current writeback may store: its statuses without the
+/// targets the source recorded when the attempt started and has lost since.
+/// Another writeback gave those up, and this one, decided earlier, would put
+/// them back. A target that is owed again, because its rule was restored in
+/// between, is recorded like any other. What the attempt learned about a
+/// dropped target's replica stays true and is kept.
+pub(crate) fn replication_writeback_without_lost_targets<'a>(
+    object_info: &ObjectInfo,
+    condition: &ReplicationStatusWritebackCondition,
+    eval_metadata: &'a HashMap<String, String>,
+) -> Cow<'a, HashMap<String, String>> {
+    let (Some(expected), Some(next)) = (condition.expected_state.as_ref(), replication_writeback_statuses(eval_metadata)) else {
+        return Cow::Borrowed(eval_metadata);
+    };
+    let current = object_info.replication_state().targets;
+    let kept = |arn: &str| {
+        current.contains_key(arn)
+            || !expected.target_statuses.contains_key(arn)
+            || expected.owed_targets.as_ref().is_some_and(|owed| owed.contains(arn))
+    };
+    if next.keys().all(|arn| kept(arn)) {
+        return Cow::Borrowed(eval_metadata);
+    }
+    let mut next = crate::bucket::replication::ReplicationState {
+        targets: next,
+        ..Default::default()
+    };
+    next.retain_replication_targets(kept);
+    let mut stored = eval_metadata.clone();
+    match next.replication_status_internal {
+        Some(status) => {
+            rustfs_utils::http::insert_str(&mut stored, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, status);
+        }
+        None => {
+            rustfs_utils::http::metadata_compat::remove_str(&mut stored, rustfs_utils::http::SUFFIX_REPLICATION_STATUS);
+        }
+    }
+    Cow::Owned(stored)
+}
+
 pub(crate) fn replication_status_writeback_is_current_for(
     object_info: &ObjectInfo,
     condition: &ReplicationStatusWritebackCondition,
     next_eval_metadata: Option<&HashMap<String, String>>,
 ) -> bool {
-    let next_targets = next_eval_metadata
-        .and_then(|metadata| {
-            rustfs_utils::http::metadata_compat::get_str(metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
-        })
-        .map(|status| crate::bucket::replication::replication_statuses_map(&status));
-    let current_targets = object_info.replication_state().targets;
-    // Another writeback of the same generation drops the status of a target the
-    // bucket has given up. That is no newer source state, so it must not
-    // supersede this writeback, provided this one does not name the target
-    // either: its result for the targets still owed would be lost.
-    let pruned_from = condition
-        .expected_state
-        .as_ref()
-        .map(|state| &state.target_statuses)
-        .filter(|expected| {
-            !current_targets.is_empty()
-                && current_targets.len() < expected.len()
-                && next_targets.as_ref().is_some_and(|next| {
-                    expected
-                        .keys()
-                        .all(|arn| current_targets.contains_key(arn) || !next.contains_key(arn))
-                })
-        });
-    // The generation covers the set of recorded targets, so compare it over the
-    // set this writeback started from.
-    let current = match pruned_from {
-        Some(expected) => object_info.replication_generation_snapshot_for_targets(expected.keys().cloned().collect()),
-        None => object_info.replication_generation_snapshot(),
-    };
-    if condition.expected_generation.invalid || current.invalid || current != condition.expected_generation {
+    let recorded = condition.expected_state.iter().flat_map(|state| state.target_statuses.keys());
+    if !object_info.is_replication_generation(&condition.expected_generation, recorded) {
         return false;
     }
     let Some(expected) = condition.expected_state.as_ref() else {
         return true;
     };
-    if (pruned_from.is_none() && current_targets.len() != expected.target_statuses.len())
-        || !current_targets.iter().all(|(arn, current)| {
-            expected.target_statuses.get(arn).is_some_and(|expected| {
-                current == expected
-                    || next_targets
-                        .as_ref()
-                        .and_then(|targets| targets.get(arn))
-                        .is_some_and(|next| next == current)
-            })
-        })
-    {
+    let next_targets = next_eval_metadata.and_then(replication_writeback_statuses);
+    // Only the targets both sides record can conflict. One that the source has
+    // lost since was given up by another writeback, and this one must not
+    // restore it (`replication_writeback_without_lost_targets`). One that this
+    // writeback leaves out is given up by it, whatever its status is by now.
+    let superseded = object_info.replication_state().targets.iter().any(|(arn, current)| {
+        expected.target_statuses.get(arn) != Some(current)
+            && (!expected.target_statuses.contains_key(arn)
+                || match next_targets.as_ref() {
+                    Some(next) => next.get(arn).is_some_and(|next| next != current),
+                    None => true,
+                })
+    });
+    if superseded {
         return false;
     }
     expected.resync_stamps.iter().all(|(arn, expected)| {
@@ -1516,8 +1536,8 @@ mod replication_status_writeback_tests {
     }
 
     /// A sibling writeback of the same generation may drop a target the bucket
-    /// has given up. That alone does not supersede a writeback, but anything
-    /// newer still does.
+    /// has given up, and so may this one. Neither supersedes it, whatever that
+    /// target's status is by now, but anything newer still does.
     #[test]
     fn replication_status_writeback_tolerates_only_a_target_given_up_since() {
         let generation = Uuid::from_u128(1).to_string();
@@ -1544,6 +1564,7 @@ mod replication_status_writeback_tests {
             ..Default::default()
         };
         // (case, status now, tags now, status to write, accepted)
+        // What an accepted writeback stores is checked below.
         for (case, now, tags, next, accepted) in [
             ("given up", "arn:a=COMPLETED;arn:b=PENDING;", "", "arn:a=COMPLETED;arn:b=COMPLETED;", true),
             (
@@ -1551,7 +1572,21 @@ mod replication_status_writeback_tests {
                 "arn:a=COMPLETED;arn:b=PENDING;",
                 "",
                 "arn:a=COMPLETED;arn:b=COMPLETED;arn:gone=FAILED;",
-                false,
+                true,
+            ),
+            (
+                "given up here after a sibling recorded it",
+                "arn:a=PENDING;arn:b=PENDING;arn:gone=COMPLETED;",
+                "",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                true,
+            ),
+            (
+                "one given up there, another here",
+                "arn:a=PENDING;arn:b=FAILED;",
+                "",
+                "arn:a=COMPLETED;",
+                true,
             ),
             (
                 "payload changed",
@@ -1572,11 +1607,19 @@ mod replication_status_writeback_tests {
         ] {
             let mut metadata = HashMap::new();
             rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, next.to_string());
+            let source = source(now, tags);
             assert_eq!(
-                replication_status_writeback_is_current_for(&source(now, tags), &condition, Some(&metadata)),
+                replication_status_writeback_is_current_for(&source, &condition, Some(&metadata)),
                 accepted,
                 "{case}"
             );
+            if accepted {
+                let stored = replication_writeback_without_lost_targets(&source, &condition, &metadata);
+                let stored = replication_writeback_statuses(&stored).expect("stored statuses");
+                let mut expected = crate::bucket::replication::replication_statuses_map(next);
+                expected.retain(|arn, _| now.contains(arn.as_str()));
+                assert_eq!(stored, expected, "{case}");
+            }
         }
     }
 
@@ -15399,9 +15442,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         if replication_validate_only {
             return Ok(obj_info);
         }
+        let eval_metadata = opts
+            .eval_metadata
+            .as_ref()
+            .map(|metadata| match opts.replication_status_writeback.as_deref() {
+                Some(condition) => replication_writeback_without_lost_targets(&obj_info, condition, metadata),
+                None => Cow::Borrowed(metadata),
+            });
         drop(obj_info);
 
-        if let Some(mt) = &opts.eval_metadata
+        if let Some(mt) = eval_metadata.as_deref()
             && merge_evaluated_metadata(&mut fi.metadata, mt)?
         {
             rebuild_file_info_replication_state(&mut fi);
@@ -21651,6 +21701,73 @@ mod metadata_mutation_generation_tests {
             .await
             .expect("the queued null-version snapshot must match the storage reread");
         assert_eq!(completed.replication_status_internal.as_deref(), Some("arn:test=COMPLETED;"));
+    }
+
+    /// A result decided before another writeback dropped a given-up target
+    /// still names that target. The commit records the rest of it and does not
+    /// put the target back.
+    #[tokio::test]
+    async fn replication_status_writeback_does_not_restore_a_target_the_source_lost() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-status-writeback-lost-target";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+        let object = "object";
+        let mutation = Uuid::from_u128(1).to_string();
+        let mut reader = PutObjReader::from_vec(b"payload".to_vec());
+        set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    user_defined: replication_metadata(Some("time"), Some(&mutation), "arn:a=PENDING;arn:gone=PENDING;"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("source object should be written");
+        let queued = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("source object");
+        let writeback = |status: &str, owed: Option<&[&str]>| ObjectOptions {
+            eval_metadata: Some(replication_metadata(None, None, status)),
+            replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                expected_generation: queued.replication_generation_snapshot(),
+                expected_state: Some(crate::object_api::ReplicationWritebackStateExpectation {
+                    target_statuses: queued.replication_state().targets,
+                    owed_targets: owed.map(|owed| owed.iter().map(|arn| (*arn).to_string()).collect()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let stale = "arn:a=COMPLETED;arn:gone=FAILED;";
+        for (status, owed, stored) in [
+            ("arn:a=PENDING;", None, "arn:a=PENDING;"),
+            (stale, None, "arn:a=COMPLETED;"),
+            (stale, Some(["arn:a"].as_slice()), "arn:a=COMPLETED;"),
+            // Its rule was restored in between.
+            (stale, Some(["arn:a", "arn:gone"].as_slice()), stale),
+        ] {
+            set_disks
+                .put_object_metadata(bucket, object, &writeback(status, owed))
+                .await
+                .expect("writeback of the same generation");
+            let source = set_disks
+                .get_object_info(bucket, object, &ObjectOptions::default())
+                .await
+                .expect("source object");
+            assert_eq!(
+                source.replication_state().targets,
+                crate::bucket::replication::replication_statuses_map(stored),
+                "owed {owed:?}"
+            );
+        }
     }
 
     #[tokio::test]

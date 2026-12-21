@@ -40,9 +40,8 @@ use super::replication_resync_boundary::{
 };
 use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
-    drop_deleted_target_statuses, get_heal_replicate_object_info, owed_replication_arns,
-    persist_pending_replication_status_writeback, replicate_delete_attempt, replicate_delete_with_outcome,
-    replicate_object_with_outcome, update_resync_status_cas,
+    get_heal_replicate_object_info, owed_replication_arns, persist_pending_replication_status_writeback,
+    replicate_delete_attempt, replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -873,10 +872,11 @@ pub(super) fn replay_mrf_reconstructed_delete<'a, S: ReplicationStorage>(
         } else {
             None
         };
-        let Some(entry) = mrf_entry_for_owed_targets(entry, owed.as_ref()) else {
+        let limited = mrf_entry_for_owed_targets(entry, owed.as_ref());
+        if limited.target_arns.is_empty() && !entry.target_arns.is_empty() {
             return Some(ReplicationQueueAdmission::Queued);
-        };
-        let entry = entry.as_ref();
+        }
+        let entry = limited.as_ref();
         let versioned = ReplicationVersioningStore::prefix_enabled(&entry.bucket, &entry.object).await;
         let oi = ObjectInfo {
             bucket: entry.bucket.clone(),
@@ -1013,13 +1013,14 @@ fn clear_mrf_carried_writeback(entry: &mut MrfReplicateEntry) {
     entry.carried_replication_generation = None;
 }
 
-/// Keep only the carried writeback of the targets `keep` accepts.
+/// Keep only the carried writeback of the targets `keep` accepts. The
+/// expected statuses stay whole: they describe the source that the carried
+/// generation was taken from.
 fn retain_mrf_carried_writeback(entry: &mut MrfReplicateEntry, keep: impl Fn(&str) -> bool) {
     entry.carried_target_statuses.retain(|arn, _| keep(arn));
     entry.carried_target_version_ledger.retain(|(arn, _)| keep(arn));
     entry.carried_resync_stamps.retain(|(arn, _)| keep(arn));
     entry.carried_expired_retention_rejections.retain(|(arn, _)| keep(arn));
-    entry.carried_expected_target_statuses.retain(|arn, _| keep(arn));
     entry.carried_expected_resync_stamps.retain(|arn, _| keep(arn));
     entry.carried_expected_target_version_ledger.retain(|arn, _| keep(arn));
     entry.carried_expected_expired_retention_rejections.retain(|arn, _| keep(arn));
@@ -1037,7 +1038,10 @@ fn mrf_carried_writeback_arns(entry: &MrfReplicateEntry) -> impl Iterator<Item =
 }
 
 fn mrf_carried_generation_matches(entry: &MrfReplicateEntry, oi: &ObjectInfo) -> bool {
-    entry.carried_generation_matches(&oi.replication_generation_snapshot())
+    entry
+        .carried_replication_generation
+        .as_ref()
+        .is_some_and(|generation| oi.is_replication_generation(generation, entry.carried_expected_target_statuses.keys()))
 }
 
 /// Replays an object or metadata MRF entry against the live source object.
@@ -1070,15 +1074,13 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 return None;
             }
         };
-        let owed = owed_replication_arns(&entry.bucket).await;
         if let Some(pending) = entry.pending_replication_status_writeback.as_ref() {
-            let pending = pending_writeback_for_owed_targets(pending, owed.as_ref());
             let disposition = persist_pending_replication_status_writeback(
                 &entry.bucket,
                 &entry.object,
                 entry.version_id,
                 entry.op.replication_type(),
-                pending.as_ref(),
+                pending,
                 storage.clone(),
                 &oi,
             )
@@ -1099,10 +1101,10 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
             })
         } else {
             let recorded = entry;
-            let Some(entry) = mrf_entry_for_owed_targets(recorded, owed.as_ref()) else {
-                // Every recorded target has been given up: nothing is owed.
-                return Some(ReplicationQueueAdmission::Queued);
-            };
+            let owed = owed_replication_arns(&entry.bucket).await;
+            // With every recorded target given up no target is contacted, but
+            // the attempt still drops their statuses from the version.
+            let entry = mrf_entry_for_owed_targets(recorded, owed.as_ref());
             let entry = entry.as_ref();
             let carried_generation_matches = mrf_carried_generation_matches(entry, &oi);
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
@@ -1123,9 +1125,9 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                     return None;
                 }
                 ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => {
-                    // Keep the entry as recorded: limited to its carried
-                    // results it names no target, which would make the next
-                    // replay take it for a legacy entry and drop them.
+                    // Keep the entry as recorded: limited to the owed targets
+                    // it may name none, which would make the next replay take
+                    // it for a legacy entry and drop its carried results.
                     let mut retry_entry = recorded.clone();
                     if !carried_generation_matches {
                         clear_mrf_carried_writeback(&mut retry_entry);
@@ -1145,8 +1147,8 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
 }
 
 /// The entry limited to the recorded targets the bucket still owes (the
-/// `owed_target_arns` rule of the target configuration bridge), or `None`
-/// when it owes none of them any more and carries no result for one it does.
+/// `owed_target_arns` rule of the target configuration bridge). It names no
+/// target when all of them have been given up.
 ///
 /// A journal entry outlives the configuration that admitted it, and it is
 /// replayed for as long as its target keeps failing. A target whose rule was
@@ -1157,13 +1159,10 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
 ///
 /// The carried results belong to the synchronous targets of the same write,
 /// which are never among `target_arns`, so each is kept or dropped by its own
-/// target. An entry left with carried results only still has them to write.
-fn mrf_entry_for_owed_targets<'a>(
-    entry: &'a MrfReplicateEntry,
-    owed: Option<&HashSet<String>>,
-) -> Option<Cow<'a, MrfReplicateEntry>> {
+/// target.
+fn mrf_entry_for_owed_targets<'a>(entry: &'a MrfReplicateEntry, owed: Option<&HashSet<String>>) -> Cow<'a, MrfReplicateEntry> {
     let Some(owed) = owed else {
-        return Some(Cow::Borrowed(entry));
+        return Cow::Borrowed(entry);
     };
     if entry
         .target_arns
@@ -1171,55 +1170,11 @@ fn mrf_entry_for_owed_targets<'a>(
         .chain(mrf_carried_writeback_arns(entry))
         .all(|arn| owed.contains(arn))
     {
-        return Some(Cow::Borrowed(entry));
+        return Cow::Borrowed(entry);
     }
     let mut limited = entry.clone();
     limited.target_arns.retain(|arn| owed.contains(arn));
     retain_mrf_carried_writeback(&mut limited, |arn| owed.contains(arn));
-    if limited.target_arns.is_empty() && mrf_carried_writeback_arns(&limited).next().is_none() {
-        return None;
-    }
-    Some(Cow::Owned(limited))
-}
-
-/// The unwritten result limited to the targets the bucket still owes, by the
-/// same rule as any other status writeback: a result naming given-up targets
-/// only is written as it is, because leaving the version without one would
-/// keep its older status. The expected statuses stay whole, since they
-/// describe the source and not what is written.
-fn pending_writeback_for_owed_targets<'a>(
-    pending: &'a PendingReplicationStatusWriteback,
-    owed: Option<&HashSet<String>>,
-) -> Cow<'a, PendingReplicationStatusWriteback> {
-    let Some(owed) = owed else {
-        return Cow::Borrowed(pending);
-    };
-    let gone: HashSet<String> = pending
-        .target_statuses
-        .keys()
-        .filter(|arn| !owed.contains(*arn))
-        .cloned()
-        .collect();
-    let mut state = ReplicationState {
-        targets: pending.target_statuses.clone(),
-        replication_status_internal: pending.replication_status_internal.clone(),
-        ..Default::default()
-    };
-    if !drop_deleted_target_statuses(&mut state, &gone) {
-        return Cow::Borrowed(pending);
-    }
-    let mut limited = pending.clone();
-    limited.replication_status = state.composite_replication_status();
-    limited.replication_status_internal = state.replication_status_internal;
-    limited.target_statuses = state.targets;
-    limited.target_version_ledger.retain(|(arn, _)| !gone.contains(arn));
-    limited.resync_stamps.retain(|(arn, _)| !gone.contains(arn));
-    limited.expired_retention_rejections.retain(|(arn, _)| !gone.contains(arn));
-    limited.expected_target_version_ledger.retain(|arn, _| !gone.contains(arn));
-    limited.expected_resync_stamps.retain(|arn, _| !gone.contains(arn));
-    limited
-        .expected_expired_retention_rejections
-        .retain(|arn, _| !gone.contains(arn));
     Cow::Owned(limited)
 }
 
@@ -4337,16 +4292,9 @@ pub(super) async fn build_async_replication_info(
     let mut ri = replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation).await;
     ri.carried_target_statuses = carried_target_statuses;
     if let Some(pending) = pending_status_writeback {
-        ri.carried_expected_target_statuses = ri
-            .carried_target_statuses
-            .keys()
-            .filter_map(|arn| {
-                pending
-                    .expected_target_statuses
-                    .get(arn)
-                    .map(|status| (arn.clone(), status.clone()))
-            })
-            .collect();
+        // Every status the source recorded, not only those of the carried
+        // targets: the carried generation covers that whole set.
+        ri.carried_expected_target_statuses = pending.expected_target_statuses.clone();
         ri.carried_target_version_ledger = pending.target_version_ledger.clone();
         ri.carried_resync_stamps = pending.resync_stamps.clone();
         ri.carried_expired_retention_rejections = pending.expired_retention_rejections.clone();
@@ -7695,26 +7643,22 @@ mod tests {
         let all = ["async-a", "async-b", "sync-a", "sync-b"];
 
         // (owed targets, the targets replayed, the carried results kept)
-        type Case<'a> = (Option<&'a [&'a str]>, Option<(&'a [&'a str], &'a [&'a str])>);
+        type Case<'a> = (Option<&'a [&'a str]>, (&'a [&'a str], &'a [&'a str]));
         let cases: [Case; 7] = [
-            (None, Some((&["async-a", "async-b"], &["sync-a", "sync-b"]))),
-            (Some(&all), Some((&["async-a", "async-b"], &["sync-a", "sync-b"]))),
+            (None, (&["async-a", "async-b"], &["sync-a", "sync-b"])),
+            (Some(&all), (&["async-a", "async-b"], &["sync-a", "sync-b"])),
             // A dropped asynchronous target takes no carried result with it.
-            (Some(&["async-b", "sync-a", "sync-b"]), Some((&["async-b"], &["sync-a", "sync-b"]))),
+            (Some(&["async-b", "sync-a", "sync-b"]), (&["async-b"], &["sync-a", "sync-b"])),
             // A dropped synchronous target leaves although every recorded one stays.
-            (Some(&["async-a", "async-b", "sync-a"]), Some((&["async-a", "async-b"], &["sync-a"]))),
+            (Some(&["async-a", "async-b", "sync-a"]), (&["async-a", "async-b"], &["sync-a"])),
             // No target left to reach, but a result still to write.
-            (Some(&["sync-a"]), Some((&[], &["sync-a"]))),
-            (Some(&["other"]), None),
-            (Some(&[]), None),
+            (Some(&["sync-a"]), (&[], &["sync-a"])),
+            (Some(&["other"]), (&[], &[])),
+            (Some(&[]), (&[], &[])),
         ];
-        for (owed_names, kept) in cases {
+        for (owed_names, (replayed, carried)) in cases {
             let owed = owed_names.map(|names| names.iter().copied().map(arn).collect::<HashSet<_>>());
             let limited = mrf_entry_for_owed_targets(&entry, owed.as_ref());
-            assert_eq!(limited.is_some(), kept.is_some(), "owed {owed_names:?}");
-            let (Some(limited), Some((replayed, carried))) = (limited, kept) else {
-                continue;
-            };
             let replayed: Vec<String> = replayed.iter().copied().map(arn).collect();
             assert_eq!(limited.target_arns, replayed, "owed {owed_names:?}");
             let carried: HashSet<String> = carried.iter().copied().map(arn).collect();
@@ -7724,7 +7668,6 @@ mod tests {
                 ("ledger", arns(&limited.carried_target_version_ledger)),
                 ("stamp", arns(&limited.carried_resync_stamps)),
                 ("rejection", arns(&limited.carried_expired_retention_rejections)),
-                ("expected status", limited.carried_expected_target_statuses.keys().cloned().collect()),
                 ("expected stamp", limited.carried_expected_resync_stamps.keys().cloned().collect()),
                 (
                     "expected ledger",
@@ -7741,6 +7684,8 @@ mod tests {
             ] {
                 assert_eq!(kept, carried, "owed {owed_names:?}: carried {field}");
             }
+            // These describe the source the carried generation covers.
+            assert_eq!(limited.carried_expected_target_statuses, entry.carried_expected_target_statuses);
         }
     }
 
