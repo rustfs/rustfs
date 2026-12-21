@@ -3873,9 +3873,9 @@ impl BucketMetadataSys {
         self.revoke_pending_bucket_creation(&bm.name).await;
         bm.bucket_creation_committed = true;
         bm.bucket_creation_commit_record_present = true;
-        bm.save_with_store_committed(self.object_store()).await?;
         save_bucket_incarnation(self.object_store(), &bm.name, bm.bucket_incarnation_id).await?;
         bm.bucket_incarnation_sidecar = true;
+        bm.save_with_store_committed(self.object_store()).await?;
         self.set(bm.name.clone(), Arc::new(bm)).await;
         Ok(())
     }
@@ -3884,9 +3884,9 @@ impl BucketMetadataSys {
         self.revoke_pending_bucket_creation(&bm.name).await;
         bm.bucket_creation_committed = false;
         bm.bucket_creation_commit_record_present = true;
-        bm.save_with_store(self.object_store()).await?;
         save_bucket_incarnation(self.object_store(), &bm.name, bm.bucket_incarnation_id).await?;
         bm.bucket_incarnation_sidecar = true;
+        bm.save_with_store(self.object_store()).await?;
         // A pending creation intent must not enter the authoritative cache. The
         // caller publishes it only after physical creation and commit-marker write.
         Ok(())
@@ -6762,6 +6762,46 @@ mod tests {
             .await
             .expect_err("a nil sidecar must fail closed");
         assert!(err.to_string().contains("persisted bucket incarnation is nil"));
+    }
+
+    #[tokio::test]
+    async fn missing_sidecar_never_grants_metadata_authority_to_pending_or_retired_buckets() {
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        let sys = BucketMetadataSys::new(store.clone());
+        for (bucket, retired) in [("pending-no-sidecar", false), ("retired-no-sidecar", true)] {
+            for dir in &dirs {
+                std::fs::create_dir_all(dir.path().join(bucket)).expect("create physical bucket");
+            }
+            let mut metadata = BucketMetadata::new_with_default_durability(bucket);
+            metadata.bucket_creation_commit_record_present = true;
+            metadata.bucket_creation_committed = retired;
+            metadata
+                .save_with_store(store.clone())
+                .await
+                .expect("persist metadata without sidecar");
+            if retired {
+                super::super::retirement::commit_retirement(
+                    store.clone(),
+                    bucket,
+                    metadata.bucket_incarnation_id,
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("retire the persisted generation");
+            }
+
+            let error = sys
+                .get_metadata_authority(bucket)
+                .await
+                .err()
+                .expect("missing sidecar must prevent a cache fill");
+            assert!(error.to_string().contains("sidecar is missing"), "{bucket}: {error}");
+            assert!(!sys.metadata_map.read().await.contains_key(bucket));
+            let error = load_bucket_metadata_parse(store.clone(), bucket, false)
+                .await
+                .expect_err("raw metadata reads must enforce the same sidecar check");
+            assert!(error.to_string().contains("sidecar is missing"), "{bucket}: {error}");
+        }
     }
 
     #[tokio::test]

@@ -592,6 +592,26 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
         .await
     }
 
+    async fn delete_object_unlocked_if_match_fenced(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected_etag: &str,
+        write_guards: Vec<WriteCommitGuard>,
+        fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<()> {
+        let identity = (0, hex_simd::encode_to_string(Sha256::digest([]), hex_simd::AsciiCase::Lower));
+        self.intercept(
+            "delete_object_unlocked_if_match_fenced",
+            bucket,
+            object,
+            identity,
+            self.inner
+                .delete_object_unlocked_if_match_fenced(bucket, object, expected_etag, write_guards, fence),
+        )
+        .await
+    }
+
     async fn delete_object(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<()> {
         let identity = (0, hex_simd::encode_to_string(Sha256::digest([]), hex_simd::AsciiCase::Lower));
         self.intercept("delete_object", bucket, object, identity, self.inner.delete_object(bucket, object))
