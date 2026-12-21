@@ -34,7 +34,8 @@ use async_trait::async_trait;
 // not poison on panic, so a panic while a guard is held cannot cascade into
 // `.unwrap()` panics on every later access (backlog#983).
 use parking_lot::Mutex;
-use pulsar::error::{ProducerError, ServiceDiscoveryError};
+use pulsar::error::{AuthenticationError, ConnectionError, ConsumerError, ProducerError, ServiceDiscoveryError};
+use pulsar::proto::ServerError;
 use pulsar::{Authentication, Producer, Pulsar, TokioExecutor};
 use rustfs_tls_runtime::load_cert_bundle_der_bytes;
 use std::fmt;
@@ -42,13 +43,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{info, instrument, warn};
 use url::Url;
 use uuid::Uuid;
 
 const PULSAR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const PULSAR_FAILED_DELIVERY_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+const PULSAR_STATE_RETRY_ATTEMPTS: usize = 3;
 
 #[derive(Clone)]
 pub struct PulsarArgs {
@@ -212,26 +214,162 @@ pub async fn connect_pulsar(args: &PulsarArgs) -> Result<Pulsar<TokioExecutor>, 
         .map_err(|e| TargetError::Network(format!("Failed to connect to Pulsar broker: {e}")))
 }
 
+/// Returns whether a broker error code represents a transient server-side condition
+/// that is safe to retry. Broker rejections (authentication, authorization, schema,
+/// terminated/invalid topics, unknown codes, ...) are permanent and return `false`.
+fn is_retryable_pulsar_server_error(err: &ServerError) -> bool {
+    matches!(
+        err,
+        ServerError::ServiceNotReady
+            | ServerError::MetadataError
+            | ServerError::TooManyRequests
+            | ServerError::ConsumerBusy
+            | ServerError::ProducerBusy
+            | ServerError::ProducerBlockedQuotaExceededError
+            | ServerError::ProducerBlockedQuotaExceededException
+            | ServerError::ProducerFenced
+            | ServerError::TransactionConflict
+    )
+}
+
+fn is_retryable_pulsar_connection_error(err: &ConnectionError) -> bool {
+    match err {
+        ConnectionError::Io(_)
+        | ConnectionError::SlowDown
+        | ConnectionError::Disconnected
+        | ConnectionError::NotFound
+        | ConnectionError::Canceled
+        | ConnectionError::Shutdown => true,
+        ConnectionError::PulsarError(Some(server_error), _) => is_retryable_pulsar_server_error(server_error),
+        ConnectionError::Authentication(AuthenticationError::Retriable(_)) => true,
+        // Permanent failures: broker rejections (AuthenticationError, AuthorizationError,
+        // TopicTerminatedError, IncompatibleSchema, ...), AuthenticationError::Custom,
+        // client Encoding/Decoding errors, protocol mismatches, and TLS/address
+        // configuration failures.
+        _ => false,
+    }
+}
+
+fn is_retryable_pulsar_service_discovery_error(err: &ServiceDiscoveryError) -> bool {
+    match err {
+        ServiceDiscoveryError::Connection(inner) => is_retryable_pulsar_connection_error(inner),
+        ServiceDiscoveryError::Query(Some(server_error), _) => is_retryable_pulsar_server_error(server_error),
+        ServiceDiscoveryError::DnsLookupError | ServiceDiscoveryError::Canceled | ServiceDiscoveryError::Shutdown => true,
+        ServiceDiscoveryError::Query(None, _) | ServiceDiscoveryError::NotFound | ServiceDiscoveryError::Dummy => false,
+    }
+}
+
+fn is_retryable_pulsar_consumer_error(err: &ConsumerError) -> bool {
+    match err {
+        ConsumerError::Connection(inner) => is_retryable_pulsar_connection_error(inner),
+        ConsumerError::ChannelFull | ConsumerError::Closed => true,
+        ConsumerError::MissingPayload(_) | ConsumerError::Io(_) | ConsumerError::BuildError => false,
+    }
+}
+
+fn is_retryable_pulsar_producer_error(err: &ProducerError) -> bool {
+    match err {
+        ProducerError::Connection(inner) => is_retryable_pulsar_connection_error(inner),
+        ProducerError::Batch(inner) => is_retryable_pulsar_error(inner.as_ref()),
+        ProducerError::PartialSend(results) => {
+            let mut saw_failure = false;
+            for result in results {
+                if let Err(inner) = result {
+                    saw_failure = true;
+                    if !is_retryable_pulsar_error(inner) {
+                        return false;
+                    }
+                }
+            }
+            saw_failure
+        }
+        ProducerError::Closed | ProducerError::Fenced => true,
+        // 6.9.0 constructs this Custom variant when the receipt oneshot is dropped
+        // ("producer unexpectedly disconnected") or the batch loop channel closes.
+        // Both require rebuilding the producer; other Custom errors are permanent.
+        ProducerError::Custom(message) => message.contains("unexpectedly disconnected") || message.contains("batch_process_loop"),
+        // ProducerError::Io is a payload compression failure, not socket I/O.
+        ProducerError::Io(_) => false,
+    }
+}
+
+fn is_retryable_pulsar_error(err: &pulsar::Error) -> bool {
+    match err {
+        pulsar::Error::Connection(inner) => is_retryable_pulsar_connection_error(inner),
+        pulsar::Error::Producer(inner) => is_retryable_pulsar_producer_error(inner),
+        pulsar::Error::ServiceDiscovery(inner) => is_retryable_pulsar_service_discovery_error(inner),
+        pulsar::Error::Consumer(inner) => is_retryable_pulsar_consumer_error(inner),
+        pulsar::Error::Authentication(inner) => matches!(inner, AuthenticationError::Retriable(_)),
+        pulsar::Error::Executor => true,
+        // Custom errors and any feature-gated variants are permanent.
+        _ => false,
+    }
+}
+
 /// Classifies a Pulsar send or receipt failure as retryable connectivity when the
 /// broker connection, service discovery, or producer transport failed, and as a
 /// request-level failure otherwise.
 fn classify_pulsar_delivery_error(err: &pulsar::Error, operation: &str) -> TargetError {
-    match err {
-        pulsar::Error::Connection(_) | pulsar::Error::Executor => TargetError::NotConnected,
-        pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Connection(_) | ServiceDiscoveryError::DnsLookupError) => {
-            TargetError::NotConnected
-        }
-        pulsar::Error::Producer(producer_err) => match producer_err {
-            ProducerError::Connection(_)
-            | ProducerError::Io(_)
-            | ProducerError::Closed
-            | ProducerError::Fenced
-            | ProducerError::PartialSend(_)
-            | ProducerError::Custom(_) => TargetError::NotConnected,
-            ProducerError::Batch(inner) => classify_pulsar_delivery_error(inner, operation),
-        },
-        _ => TargetError::Request(format!("{operation}: {err}")),
+    if is_retryable_pulsar_error(err) {
+        TargetError::NotConnected
+    } else {
+        TargetError::Request(format!("{operation}: {err}"))
     }
+}
+
+/// A cached Pulsar client together with the TLS generation it was built from and
+/// a monotonic epoch bumped on every client rotation or invalidation.
+struct CachedPulsarClient<C> {
+    client: Option<C>,
+    tls_generation: TargetTlsGeneration,
+    epoch: u64,
+}
+
+impl<C> Default for CachedPulsarClient<C> {
+    fn default() -> Self {
+        Self {
+            client: None,
+            tls_generation: TargetTlsGeneration::default(),
+            epoch: 0,
+        }
+    }
+}
+
+impl<C> CachedPulsarClient<C> {
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+    }
+
+    fn clear(&mut self) {
+        self.client = None;
+        self.tls_generation = TargetTlsGeneration::default();
+        self.bump_epoch();
+    }
+
+    fn replace(&mut self, client: C, generation: TargetTlsGeneration) {
+        self.client = Some(client);
+        self.tls_generation = generation;
+        self.bump_epoch();
+    }
+
+    fn install_rotated(&mut self, client: C, generation: TargetTlsGeneration) -> bool {
+        if generation < self.tls_generation {
+            return false;
+        }
+        self.replace(client, generation);
+        true
+    }
+}
+
+/// Returns whether the adapter-managed client must be (re)seeded from published
+/// material. A cached client with a newer generation than the published state was
+/// applied by `apply_tls_material` before publication and must be kept.
+fn adapter_client_needs_refresh(
+    has_cached_client: bool,
+    cached_generation: TargetTlsGeneration,
+    published_generation: TargetTlsGeneration,
+) -> bool {
+    !has_cached_client || cached_generation < published_generation
 }
 
 pub struct PulsarTarget<E>
@@ -240,11 +378,17 @@ where
 {
     id: TargetID,
     args: PulsarArgs,
-    client: Mutex<Option<Pulsar<TokioExecutor>>>,
-    tls_state: Mutex<TargetTlsState>,
+    /// Lock ordering: the async `producer` lock is always acquired before this
+    /// synchronous `client` cache lock. `tls_state` is only locked after releasing
+    /// both. These handles are shared across clones.
+    client: Arc<Mutex<CachedPulsarClient<Pulsar<TokioExecutor>>>>,
+    tls_state: Arc<Mutex<TargetTlsState>>,
     /// When set, the coordinator drives TLS reload; inline fingerprint check is skipped.
     tls_adapter: Option<TlsReloadAdapter<Pulsar<TokioExecutor>>>,
-    producer: AsyncMutex<Option<Producer<TokioExecutor>>>,
+    producer: Arc<AsyncMutex<Option<Producer<TokioExecutor>>>>,
+    /// Serializes inline fingerprint rotations so concurrent sends cannot overwrite
+    /// a newer fingerprint with a stale one.
+    inline_tls_refresh_lock: Arc<AsyncMutex<()>>,
     store: Option<Box<dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync>>,
     connected: AtomicBool,
     delivery_counters: Arc<TargetDeliveryCounters>,
@@ -262,10 +406,11 @@ where
         Box::new(PulsarTarget::<E> {
             id: self.id.clone(),
             args: self.args.clone(),
-            client: Mutex::new(self.client.lock().clone()),
-            tls_state: Mutex::new(self.tls_state.lock().clone()),
+            client: Arc::clone(&self.client),
+            tls_state: Arc::clone(&self.tls_state),
             tls_adapter: self.tls_adapter.clone(),
-            producer: AsyncMutex::new(None),
+            producer: Arc::clone(&self.producer),
+            inline_tls_refresh_lock: Arc::clone(&self.inline_tls_refresh_lock),
             store: self.store.as_ref().map(|s| s.boxed_clone()),
             connected: AtomicBool::new(self.connected.load(Ordering::SeqCst)),
             delivery_counters: Arc::clone(&self.delivery_counters),
@@ -291,10 +436,11 @@ where
         Ok(Self {
             id: target_id,
             args,
-            client: Mutex::new(None),
-            tls_state: Mutex::new(TargetTlsState::default()),
+            client: Arc::new(Mutex::new(CachedPulsarClient::default())),
+            tls_state: Arc::new(Mutex::new(TargetTlsState::default())),
             tls_adapter: None,
-            producer: AsyncMutex::new(None),
+            producer: Arc::new(AsyncMutex::new(None)),
+            inline_tls_refresh_lock: Arc::new(AsyncMutex::new(())),
             store: queue_store,
             connected: AtomicBool::new(false),
             delivery_counters: Arc::new(TargetDeliveryCounters::default()),
@@ -304,8 +450,12 @@ where
         })
     }
 
+    fn client_epoch_is_current(&self, epoch: u64) -> bool {
+        self.client.lock().epoch == epoch
+    }
+
     fn clear_cached_client_connection(&self) {
-        self.client.lock().take();
+        self.client.lock().clear();
     }
 
     fn clear_cached_client(&self) {
@@ -342,7 +492,15 @@ where
 
     async fn clear_failed_delivery_state(&self) {
         self.clear_cached_producer().await;
-        self.clear_cached_client();
+        if self.tls_adapter.is_some() {
+            // The coordinator owns the adapter-backed client, and may have
+            // installed a newer generation before publication. Keep that client
+            // cached and only advance the epoch so in-flight producer builds from
+            // the failed state cannot be installed.
+            self.client.lock().bump_epoch();
+        } else {
+            self.clear_cached_client();
+        }
         self.connected.store(false, Ordering::SeqCst);
     }
 
@@ -350,6 +508,7 @@ where
         if self.tls_adapter.is_some() {
             return Ok(());
         }
+        let _refresh_guard = self.inline_tls_refresh_lock.lock().await;
         let next_fingerprint = build_target_tls_fingerprint(&self.args.tls_ca, "", "").await?;
         let tls_changed = {
             let tls_state_guard = self.tls_state.lock();
@@ -366,56 +525,132 @@ where
         Ok(())
     }
 
-    async fn get_or_connect_client(&self) -> Result<Pulsar<TokioExecutor>, TargetError> {
+    /// Keeps the adapter-backed client cache in step with the latest published
+    /// generation. If a cached client lags behind, any producer bound to it is
+    /// cleared before installing the published material.
+    async fn sync_adapter_client_generation(&self) {
+        let Some(adapter) = &self.tls_adapter else {
+            return;
+        };
+        let published_generation = TargetTlsGeneration(adapter.generation());
+        let needs_sync = {
+            let cache = self.client.lock();
+            adapter_client_needs_refresh(cache.client.is_some(), cache.tls_generation, published_generation)
+        };
+        if !needs_sync {
+            return;
+        }
+
+        let mut producer = self.producer.lock().await;
+        let published = adapter.runtime_state().current.load_full();
+        let mut cache = self.client.lock();
+        if adapter_client_needs_refresh(cache.client.is_some(), cache.tls_generation, published.generation) {
+            cache.replace((*published.material).clone(), published.generation);
+            *producer = None;
+            #[cfg(test)]
+            self.producer_cached_for_test.store(false, Ordering::SeqCst);
+        }
+    }
+
+    async fn get_or_connect_client(&self) -> Result<(Pulsar<TokioExecutor>, u64), TargetError> {
         // When a TLS reload adapter is attached, it installs rotated clients in
         // apply_tls_material before publishing the new material. Serve the cached
-        // client and only seed from published material when none is cached yet, so
-        // a concurrent checkout cannot overwrite a rotated client with the previous
-        // generation while apply_tls_material clears the producer.
+        // client only if it is at least as new as the published generation, and
+        // otherwise seed from published material so a failed-delivery cleanup
+        // that raced pre-publication cannot pin a retired client.
         if let Some(adapter) = &self.tls_adapter {
-            let mut guard = self.client.lock();
-            if let Some(client) = guard.as_ref() {
-                return Ok(client.clone());
+            let published = adapter.runtime_state().current.load_full();
+            let mut cache = self.client.lock();
+            if adapter_client_needs_refresh(cache.client.is_some(), cache.tls_generation, published.generation) {
+                cache.replace((*published.material).clone(), published.generation);
             }
-            let client = (*adapter.current_material()).clone();
-            *guard = Some(client.clone());
-            return Ok(client);
+            let epoch = cache.epoch;
+            let client = cache.client.clone().ok_or(TargetError::NotConnected)?;
+            return Ok((client, epoch));
         }
 
-        if let Some(client) = self.client.lock().clone() {
-            return Ok(client);
-        }
+        // Inline path: reconnect lazily while fencing against concurrent TLS
+        // rotations or failed-delivery invalidations.
+        for _ in 0..PULSAR_STATE_RETRY_ATTEMPTS {
+            let (cached, epoch) = {
+                let cache = self.client.lock();
+                (cache.client.clone(), cache.epoch)
+            };
+            if let Some(client) = cached {
+                return Ok((client, epoch));
+            }
 
-        let client = connect_pulsar(&self.args).await?;
-        self.connected.store(true, Ordering::SeqCst);
-        let mut guard = self.client.lock();
-        let shared = guard.get_or_insert_with(|| client.clone()).clone();
-        Ok(shared)
+            let client = connect_pulsar(&self.args).await?;
+            let generation = self.tls_state.lock().generation;
+            let mut cache = self.client.lock();
+            if cache.epoch != epoch {
+                // A rotation or invalidation happened while connecting; drop this
+                // client and re-evaluate the cache instead of installing it over
+                // the newer state.
+                continue;
+            }
+            if let Some(existing) = cache.client.as_ref() {
+                return Ok((existing.clone(), cache.epoch));
+            }
+            cache.replace(client.clone(), generation);
+            let installed_epoch = cache.epoch;
+            self.connected.store(true, Ordering::SeqCst);
+            return Ok((client, installed_epoch));
+        }
+        Err(TargetError::NotConnected)
     }
 
     async fn init_producer(&self) -> Result<(), TargetError> {
-        // Inline TLS rotation must run before the cached-producer check: a cached
-        // producer is bound to the old client, so returning early would ignore the
-        // rotated CA indefinitely.
-        self.refresh_inline_tls().await?;
-        if self.has_cached_producer().await {
+        for _ in 0..PULSAR_STATE_RETRY_ATTEMPTS {
+            // Inline TLS rotation must run before the cached-producer check: a cached
+            // producer is bound to the old client, so returning early would ignore the
+            // rotated CA indefinitely.
+            self.refresh_inline_tls().await?;
+            self.sync_adapter_client_generation().await;
+            if self.has_cached_producer().await {
+                return Ok(());
+            }
+
+            let (client, build_epoch) = self.get_or_connect_client().await?;
+            let build_result = client
+                .producer()
+                .with_topic(self.args.topic.clone())
+                .with_name(pulsar_producer_name(&self.id, self.args.target_type, Uuid::new_v4()))
+                .build()
+                .await;
+            if !self.client_epoch_is_current(build_epoch) {
+                // A client rotation or invalidation happened while building;
+                // discard this producer (or error) and rebuild on current state.
+                continue;
+            }
+            let producer = build_result.map_err(|e| classify_pulsar_delivery_error(&e, "Failed to create Pulsar producer"))?;
+
+            let mut guard = self.producer.lock().await;
+            if !self.client_epoch_is_current(build_epoch) {
+                drop(guard);
+                continue;
+            }
+            if guard.is_none() {
+                *guard = Some(producer);
+            }
             return Ok(());
         }
+        Err(TargetError::NotConnected)
+    }
 
-        let client = self.get_or_connect_client().await?;
-        let producer = client
-            .producer()
-            .with_topic(self.args.topic.clone())
-            .with_name(pulsar_producer_name(&self.id, self.args.target_type, Uuid::new_v4()))
-            .build()
-            .await
-            .map_err(|e| TargetError::Network(format!("Failed to create Pulsar producer: {e}")))?;
-
-        let mut guard = self.producer.lock().await;
-        if guard.is_none() {
-            *guard = Some(producer);
+    /// Acquires the cached producer after initialization. A rotation or close that
+    /// clears the producer between `init_producer` and re-locking is retried, and a
+    /// still-empty slot is a retryable `NotConnected` rather than a permanent
+    /// configuration error.
+    async fn acquire_producer(&self) -> Result<OwnedMutexGuard<Option<Producer<TokioExecutor>>>, TargetError> {
+        for _ in 0..PULSAR_STATE_RETRY_ATTEMPTS {
+            self.init_producer().await?;
+            let guard = Arc::clone(&self.producer).lock_owned().await;
+            if guard.is_some() {
+                return Ok(guard);
+            }
         }
-        Ok(())
+        Err(TargetError::NotConnected)
     }
 
     fn build_queued_payload(&self, event: &EntityTarget<E>) -> Result<QueuedPayload, TargetError> {
@@ -424,11 +659,8 @@ where
 
     async fn send_body(&self, body: Vec<u8>) -> Result<(), TargetError> {
         let result = with_delivery_deadline(PULSAR_DELIVERY_TIMEOUT, "Pulsar delivery", async {
-            self.init_producer().await?;
-            let mut guard = self.producer.lock().await;
-            let producer = guard
-                .as_mut()
-                .ok_or_else(|| TargetError::Configuration("Pulsar producer not initialized".to_string()))?;
+            let mut guard = self.acquire_producer().await?;
+            let producer = guard.as_mut().ok_or(TargetError::NotConnected)?;
             let receipt = producer
                 .send_non_blocking(body)
                 .await
@@ -477,17 +709,22 @@ where
 
     async fn apply_tls_material(
         &self,
-        _generation: TargetTlsGeneration,
+        generation: TargetTlsGeneration,
         material: Arc<Self::Material>,
         _mode: ReloadApplyMode,
     ) -> Result<(), TargetError> {
         // Producer is bound to the old client; clear it before installing the
         // rotated client so a concurrent send cannot build a producer on the new
-        // client while the old producer is still cached.
+        // client while the old producer is still cached. The epoch bump fences
+        // any producer build racing with this rotation.
         let mut producer = self.producer.lock().await;
-        {
-            let mut guard = self.client.lock();
-            *guard = Some((*material).clone());
+        let applied = {
+            let mut cache = self.client.lock();
+            cache.install_rotated((*material).clone(), generation)
+        };
+        if !applied {
+            // A newer generation is already installed; keep its producer intact.
+            return Ok(());
         }
         *producer = None;
         #[cfg(test)]
@@ -515,15 +752,12 @@ where
     }
 
     async fn is_active(&self) -> Result<bool, TargetError> {
-        self.init_producer().await?;
-        let guard = self.producer.lock().await;
-        let producer = guard
-            .as_ref()
-            .ok_or_else(|| TargetError::Configuration("Pulsar producer not initialized".to_string()))?;
+        let guard = self.acquire_producer().await?;
+        let producer = guard.as_ref().ok_or(TargetError::NotConnected)?;
         producer
             .check_connection()
             .await
-            .map_err(|e| TargetError::Network(format!("Pulsar health check failed: {e}")))?;
+            .map_err(|e| classify_pulsar_delivery_error(&e, "Pulsar health check failed"))?;
         Ok(true)
     }
 
@@ -564,6 +798,8 @@ where
                 .map_err(|e| TargetError::Network(format!("Failed to close Pulsar producer: {e}")))?;
         }
         *producer = None;
+        #[cfg(test)]
+        self.producer_cached_for_test.store(false, Ordering::SeqCst);
         self.clear_cached_client();
         self.connected.store(false, Ordering::SeqCst);
         // If a TLS reload adapter is attached, reset its error tracking
@@ -631,18 +867,62 @@ mod tests {
 
     #[test]
     fn pulsar_connectivity_errors_are_retryable() {
-        use pulsar::error::{ConnectionError, ProducerError, ServiceDiscoveryError};
-
         let cases = [
+            pulsar::Error::Connection(ConnectionError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))),
             pulsar::Error::Connection(ConnectionError::Disconnected),
+            pulsar::Error::Connection(ConnectionError::SlowDown),
+            pulsar::Error::Connection(ConnectionError::NotFound),
+            pulsar::Error::Connection(ConnectionError::Canceled),
+            pulsar::Error::Connection(ConnectionError::Shutdown),
+            pulsar::Error::Connection(ConnectionError::Authentication(AuthenticationError::Retriable(
+                "token endpoint unavailable".into(),
+            ))),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::ServiceNotReady), None)),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::MetadataError), None)),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::TooManyRequests), None)),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::ConsumerBusy), None)),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::ProducerBusy), None)),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::ProducerBlockedQuotaExceededError), None)),
+            pulsar::Error::Connection(ConnectionError::PulsarError(
+                Some(ServerError::ProducerBlockedQuotaExceededException),
+                None,
+            )),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::ProducerFenced), None)),
+            pulsar::Error::Connection(ConnectionError::PulsarError(Some(ServerError::TransactionConflict), None)),
             pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Connection(ConnectionError::Shutdown)),
             pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::DnsLookupError),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Query(Some(ServerError::ServiceNotReady), None)),
             pulsar::Error::Executor,
+            pulsar::Error::Authentication(AuthenticationError::Retriable("temporary auth failure".into())),
+            pulsar::Error::Consumer(ConsumerError::Connection(ConnectionError::Disconnected)),
+            pulsar::Error::Consumer(ConsumerError::ChannelFull),
+            pulsar::Error::Consumer(ConsumerError::Closed),
             pulsar::Error::Producer(ProducerError::Connection(ConnectionError::Disconnected)),
-            pulsar::Error::Producer(ProducerError::Io(std::io::Error::new(std::io::ErrorKind::NotConnected, "closed"))),
             pulsar::Error::Producer(ProducerError::Closed),
             pulsar::Error::Producer(ProducerError::Fenced),
             pulsar::Error::Producer(ProducerError::Custom("producer unexpectedly disconnected".into())),
+            pulsar::Error::Producer(ProducerError::Custom("failed to send message to batch_process_loop: closed".into())),
+            pulsar::Error::Producer(ProducerError::Batch(Arc::new(pulsar::Error::Connection(ConnectionError::Disconnected)))),
+            pulsar::Error::Producer(ProducerError::PartialSend(vec![Err::<pulsar::producer::SendFuture, _>(
+                pulsar::Error::Connection(ConnectionError::Disconnected),
+            )])),
+        ];
+        for err in cases {
+            let classified = classify_pulsar_delivery_error(&err, "Failed to send Pulsar message");
+            assert!(
+                matches!(classified, TargetError::NotConnected),
+                "{err:?} must stay retryable, got {classified:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pulsar_service_discovery_shutdown_and_canceled_are_retryable() {
+        let cases = [
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Shutdown),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Canceled),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Connection(ConnectionError::Shutdown)),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Connection(ConnectionError::Canceled)),
         ];
         for err in cases {
             let classified = classify_pulsar_delivery_error(&err, "Failed to send Pulsar message");
@@ -655,13 +935,191 @@ mod tests {
 
     #[test]
     fn pulsar_non_connectivity_errors_stay_permanent() {
-        use pulsar::error::AuthenticationError;
+        use pulsar::producer::SendFuture;
 
-        let err = pulsar::Error::Authentication(AuthenticationError::Custom("bad credentials".into()));
-        let classified = classify_pulsar_delivery_error(&err, "Failed to send Pulsar message");
+        let permanent_server_errors = [
+            ServerError::AuthenticationError,
+            ServerError::AuthorizationError,
+            ServerError::TopicTerminatedError,
+            ServerError::IncompatibleSchema,
+            ServerError::InvalidTopicName,
+            ServerError::TopicNotFound,
+            ServerError::NotAllowedError,
+            ServerError::UnsupportedVersionError,
+            ServerError::PersistenceError,
+            ServerError::UnknownError,
+        ];
+        for server_error in permanent_server_errors {
+            let cases = [
+                pulsar::Error::Connection(ConnectionError::PulsarError(Some(server_error), Some("rejected".into()))),
+                pulsar::Error::Producer(ProducerError::Connection(ConnectionError::PulsarError(Some(server_error), None))),
+                pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Query(Some(server_error), None)),
+            ];
+            for err in cases {
+                let classified = classify_pulsar_delivery_error(&err, "Failed to send Pulsar message");
+                assert!(
+                    matches!(classified, TargetError::Request(_)),
+                    "{err:?} must stay a permanent request error, got {classified:?}"
+                );
+            }
+        }
+
+        let cases = [
+            pulsar::Error::Authentication(AuthenticationError::Custom("bad credentials".into())),
+            pulsar::Error::Connection(ConnectionError::Authentication(AuthenticationError::Custom("bad credentials".into()))),
+            pulsar::Error::Connection(ConnectionError::PulsarError(None, Some("unknown server error".into()))),
+            pulsar::Error::Connection(ConnectionError::Encoding("cannot encode".into())),
+            pulsar::Error::Connection(ConnectionError::Decoding("cannot decode".into())),
+            pulsar::Error::Connection(ConnectionError::Unexpected("unexpected command".into())),
+            pulsar::Error::Connection(ConnectionError::UnexpectedResponse("bad response".into())),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::NotFound),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Query(None, Some("lookup failed".into()))),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Dummy),
+            pulsar::Error::Consumer(ConsumerError::MissingPayload("missing".into())),
+            pulsar::Error::Consumer(ConsumerError::Io(std::io::Error::other("decompression failed"))),
+            pulsar::Error::Consumer(ConsumerError::BuildError),
+            pulsar::Error::Producer(ProducerError::Io(std::io::Error::other("payload compression failed"))),
+            pulsar::Error::Producer(ProducerError::Custom("not a batching producer".into())),
+            pulsar::Error::Producer(ProducerError::PartialSend(Vec::new())),
+            pulsar::Error::Producer(ProducerError::Batch(Arc::new(pulsar::Error::Connection(ConnectionError::PulsarError(
+                Some(ServerError::AuthorizationError),
+                None,
+            ))))),
+            pulsar::Error::Producer(ProducerError::PartialSend(vec![
+                Err::<SendFuture, _>(pulsar::Error::Connection(ConnectionError::Encoding("cannot encode".into()))),
+                Err::<SendFuture, _>(pulsar::Error::Connection(ConnectionError::Disconnected)),
+            ])),
+        ];
+        for err in cases {
+            let classified = classify_pulsar_delivery_error(&err, "Failed to send Pulsar message");
+            assert!(
+                matches!(
+                    &classified,
+                    TargetError::Request(detail) if detail.contains("Failed to send Pulsar message")
+                ),
+                "{err:?} must stay a permanent request error, got {classified:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_client_refresh_tracks_generation_and_keeps_pre_publish_client() {
+        assert!(adapter_client_needs_refresh(false, TargetTlsGeneration(0), TargetTlsGeneration(1)));
+        assert!(adapter_client_needs_refresh(true, TargetTlsGeneration(1), TargetTlsGeneration(2)));
+        assert!(!adapter_client_needs_refresh(true, TargetTlsGeneration(2), TargetTlsGeneration(2)));
         assert!(
-            matches!(&classified, TargetError::Request(detail) if detail.contains("bad credentials")),
-            "broker authentication rejection stays a permanent request error, got {classified:?}"
+            !adapter_client_needs_refresh(true, TargetTlsGeneration(2), TargetTlsGeneration(1)),
+            "a client installed before publication must not be replaced by older published material"
+        );
+    }
+
+    #[test]
+    fn cached_client_rotation_rejects_older_generation_and_keeps_epoch_monotonic() {
+        let mut cache = CachedPulsarClient::<()>::default();
+        cache.replace((), TargetTlsGeneration(2));
+        let epoch = cache.epoch;
+        assert_eq!(cache.tls_generation, TargetTlsGeneration(2));
+
+        assert!(!cache.install_rotated((), TargetTlsGeneration(1)));
+        assert_eq!(cache.epoch, epoch, "a stale generation must not bump the epoch");
+        assert_eq!(cache.tls_generation, TargetTlsGeneration(2));
+
+        assert!(cache.install_rotated((), TargetTlsGeneration(3)));
+        assert_eq!(cache.tls_generation, TargetTlsGeneration(3));
+        assert_eq!(cache.epoch, epoch + 1);
+
+        cache.clear();
+        assert!(cache.client.is_none());
+        assert_eq!(cache.tls_generation, TargetTlsGeneration(0));
+        assert_eq!(cache.epoch, epoch + 2);
+    }
+
+    #[test]
+    fn clone_box_shares_client_tls_producer_and_refresh_handles() {
+        let target = PulsarTarget::<String>::new("pulsar:clone-test".to_string(), base_args()).expect("target should build");
+        let client_before = Arc::strong_count(&target.client);
+        let tls_before = Arc::strong_count(&target.tls_state);
+        let producer_before = Arc::strong_count(&target.producer);
+        let refresh_before = Arc::strong_count(&target.inline_tls_refresh_lock);
+
+        let clone = target.clone_box();
+
+        assert_eq!(Arc::strong_count(&target.client), client_before + 1, "client cache must be shared");
+        assert_eq!(Arc::strong_count(&target.tls_state), tls_before + 1, "TLS state must be shared");
+        assert_eq!(Arc::strong_count(&target.producer), producer_before + 1, "producer slot must be shared");
+        assert_eq!(
+            Arc::strong_count(&target.inline_tls_refresh_lock),
+            refresh_before + 1,
+            "inline refresh lock must be shared"
+        );
+        drop(clone);
+        assert_eq!(Arc::strong_count(&target.client), client_before);
+    }
+
+    #[tokio::test]
+    async fn concurrent_rotation_fences_producer_builds_from_the_old_epoch() {
+        let target =
+            Arc::new(PulsarTarget::<String>::new("pulsar:epoch-test".to_string(), base_args()).expect("target should build"));
+        let build_epoch = target.client.lock().epoch;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let rotating = Arc::clone(&target);
+        let rotation_barrier = Arc::clone(&barrier);
+        let rotation = tokio::spawn(async move {
+            rotation_barrier.wait().await;
+            rotating.clear_failed_delivery_state().await;
+        });
+        barrier.wait().await;
+        rotation.await.expect("rotation task joins");
+
+        assert!(
+            !target.client_epoch_is_current(build_epoch),
+            "rotation while a producer build is in flight must fence the stale install"
+        );
+        let next_epoch = target.client.lock().epoch;
+        assert_ne!(next_epoch, build_epoch);
+        assert!(target.client_epoch_is_current(next_epoch));
+    }
+
+    async fn prime_inline_tls_state(target: &PulsarTarget<String>) {
+        let fingerprint = build_target_tls_fingerprint(&target.args.tls_ca, "", "")
+            .await
+            .expect("fingerprint builds");
+        target.tls_state.lock().refresh(fingerprint);
+    }
+
+    #[tokio::test]
+    async fn send_body_treats_producer_cleared_after_init_as_retryable() {
+        let target = PulsarTarget::<String>::new("pulsar:send-race".to_string(), base_args()).expect("target should build");
+        prime_inline_tls_state(&target).await;
+        // init_producer observes a cached producer, then rotation clears the slot
+        // before send re-locks it.
+        target.producer_cached_for_test.store(true, Ordering::SeqCst);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), target.send_body(vec![1, 2, 3]))
+            .await
+            .expect("send_body returns promptly")
+            .expect_err("missing producer must fail");
+
+        assert!(
+            matches!(err, TargetError::NotConnected),
+            "a producer cleared between init and send must be retryable, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn is_active_treats_producer_cleared_after_init_as_retryable() {
+        let target = PulsarTarget::<String>::new("pulsar:active-race".to_string(), base_args()).expect("target should build");
+        prime_inline_tls_state(&target).await;
+        target.producer_cached_for_test.store(true, Ordering::SeqCst);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), target.is_active())
+            .await
+            .expect("is_active returns promptly")
+            .expect_err("missing producer must fail");
+
+        assert!(
+            matches!(err, TargetError::NotConnected),
+            "a producer cleared between init and is_active must be retryable, got {err:?}"
         );
     }
 
