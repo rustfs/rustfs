@@ -153,10 +153,11 @@ fn get_authorization_binds_version_and_explicit_denial() {
         let slot = ServerContextSlot::new();
         assert!(slot.install(Arc::clone(&context)));
         let mut failures = Vec::new();
+        // GHSA-cfg2: a version-only grant must not authorize current-object reads.
         for (actions, explicit_deny, current_allowed, version_allowed) in [
             (&["s3:PutObject"][..], false, false, false),
             (&["s3:GetObject"][..], false, true, false),
-            (&["s3:GetObjectVersion"][..], false, true, true),
+            (&["s3:GetObjectVersion"][..], false, false, true),
             (&["s3:GetObject", "s3:GetObjectVersion"][..], true, false, false),
         ] {
             let bucket = format!("get-auth-{}", uuid::Uuid::new_v4().simple());

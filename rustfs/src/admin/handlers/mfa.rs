@@ -633,6 +633,7 @@ impl Operation for UserMfaResetHandler {
         })?;
 
         if target == caller.access_key {
+            caller.ensure_mfa_management_allowed()?;
             SelfServiceMutation::Mfa
                 .check(&req, &caller.credentials, caller.is_owner)
                 .await?;
@@ -1080,6 +1081,31 @@ mod tests {
                 let bytes = body.store_all_limited(65536).await.expect("read re-enroll response");
                 let replacement: MfaEnrollResponse = serde_json::from_slice(&bytes).expect("parse replacement response");
                 assert!(!replacement.secret_base32.is_empty());
+
+                // GHSA-grp4-cc26-r43m: the administrative reset must honor the parent identity boundary.
+                let policy = rustfs_policy::policy::Policy::parse_config(
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:EnableUser"]}]}"#,
+                )
+                .expect("reset permission");
+                iam.set_policy(&user_a, policy).await.expect("store policy");
+                iam.policy_db_set(&user_a, rustfs_iam::store::UserType::Reg, false, &user_a).await.expect("grant reset");
+                let (service, _) = iam.new_service_account(&user_a, None, rustfs_iam::sys::NewServiceAccountOpts {
+                    access_key: format!("svc-{suffix}"),
+                    secret_key: secret.to_owned(),
+                    ..Default::default()
+                }).await.expect("create inherited service account");
+                let reset = |key: &str, secret: &str| {
+                    TestRequest::new(Method::DELETE, format!("{USER_MFA_ROUTE}?accessKey={user_a}"))
+                        .credentials(key, secret, None)
+                        .build()
+                };
+                let req = reset(&service.access_key, secret);
+                let store = store_from_req(&req).expect("MFA store");
+                let err = UserMfaResetHandler {}.call(req, Params::new()).await.expect_err("parent reset must be refused");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+                assert!(mfa_service::is_enabled(store.clone(), &user_a, OffsetDateTime::now_utc()).await.expect("preserved MFA"));
+                UserMfaResetHandler {}.call(reset(&active_root.access_key, &active_root.secret_key), Params::new()).await.expect("admin reset for another user");
+                assert!(!mfa_service::is_enabled(store, &user_a, OffsetDateTime::now_utc()).await.expect("reset MFA"));
             })
             .await;
         });

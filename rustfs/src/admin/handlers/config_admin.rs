@@ -1149,6 +1149,8 @@ fn is_sensitive_env_key_name(key: &str) -> bool {
         || normalized.contains("_client_key_")
         || normalized.contains("_tls_client_key_")
         || normalized.contains("_private_key_")
+        || normalized.contains("_dsn_string_")
+        || normalized.contains("_dsn_")
 }
 
 fn is_sensitive_config_key(sub_system: &str, key: &str) -> bool {
@@ -1182,22 +1184,26 @@ fn redact_config_history_line(line: &str) -> String {
         return String::new();
     };
 
-    if scope.contains('=') {
-        let assignments = tokens
-            .iter()
-            .map(|token| {
-                let Some((key, value)) = token.split_once('=') else {
-                    return REDACTED_VALUE.to_string();
-                };
-                let value = if is_sensitive_env_key_name(key) {
-                    REDACTED_VALUE
-                } else {
-                    value
-                };
-                format_kv_pair(key, value)
-            })
-            .collect::<Vec<_>>();
-        return format!("{comment_prefix}{}", assignments.join(" "));
+    let (export_prefix, env_tokens) = if scope == "export" {
+        ("export ", &tokens[1..])
+    } else {
+        ("", tokens.as_slice())
+    };
+    if env_tokens.first().is_some_and(|token| token.contains('=')) {
+        let mut assignments = Vec::with_capacity(env_tokens.len());
+        for token in env_tokens {
+            let Some((key, value)) = token.split_once('=') else {
+                assignments.push(REDACTED_VALUE.to_string());
+                continue;
+            };
+            if is_sensitive_env_key_name(key) {
+                // Environment overrides are written unquoted. Later key=value tokens can be part of this value.
+                assignments.push(format_kv_pair(key, REDACTED_VALUE));
+                break;
+            }
+            assignments.push(format_kv_pair(key, value));
+        }
+        return format!("{comment_prefix}{export_prefix}{}", assignments.join(" "));
     }
 
     let sub_system = scope.split_once(':').map_or(scope.as_str(), |(sub_system, _)| sub_system);
@@ -2223,13 +2229,16 @@ mod tests {
 
     #[test]
     fn config_rendering_redacts_database_dsn() {
-        let entry = KV {
-            key: BASE_DSN_STRING.to_string(),
-            value: "postgres://user:password@db.example/database".to_string(),
-            hidden_if_empty: true,
-        };
+        for key in [BASE_DSN_STRING, "dsn", "audit_dsn", "audit_dsn_string"] {
+            let entry = KV {
+                key: key.to_string(),
+                value: "postgres://user:password@db.example/database".to_string(),
+                hidden_if_empty: false,
+            };
 
-        assert_eq!(render_entry_value(&entry, true), REDACTED_VALUE);
+            assert_eq!(render_entry_value(&entry, true), REDACTED_VALUE, "{key}");
+            assert_eq!(render_entry_value(&entry, false), entry.value, "{key}");
+        }
     }
 
     #[test]
@@ -2820,6 +2829,58 @@ RUSTFS_IDENTITY_OPENID_CLIENT_SECRET="env-canary-secret""#;
         ] {
             assert!(!listed.contains(canary));
         }
+    }
+
+    #[test]
+    fn ghsa_rp6h_cp4x_7hp5_config_history_listing_redacts_dsn_env_lines() {
+        let history = br#"# RUSTFS_NOTIFY_POSTGRES_DSN_STRING=postgres://user:comment-pass@host/db
+RUSTFS_AUDIT_MYSQL_DSN_STRING="mysql://audit:env-pass@db/audit"
+notify_postgres:primary dsn_string="postgres://cfg-user:cfg-pass@host/db"
+RUSTFS_LOG_LEVEL=info"#;
+
+        let listed = redact_config_history_data(history).expect("redact legacy history with DSN lines");
+
+        assert!(listed.contains(r#"# RUSTFS_NOTIFY_POSTGRES_DSN_STRING="*redacted*""#));
+        assert!(listed.contains(r#"RUSTFS_AUDIT_MYSQL_DSN_STRING="*redacted*""#));
+        assert!(listed.contains(r#"dsn_string="*redacted*""#));
+        assert!(listed.contains(r#"RUSTFS_LOG_LEVEL="info""#), "non-sensitive env lines stay visible");
+        for canary in ["comment-pass", "env-pass", "cfg-pass"] {
+            assert!(!listed.contains(canary), "DSN credentials must not be listed: {canary}");
+        }
+    }
+
+    #[test]
+    fn ghsa_rp6h_cp4x_7hp5_history_redacts_complete_dsn_env_values() {
+        let history = br#"# RUSTFS_AUDIT_MYSQL_DSN_STRING=synthetic part=marker-a other=marker-b
+RUSTFS_NOTIFY_POSTGRES_DSN=host=db.example.test user=marker-c
+RUSTFS_LOG_LEVEL=info"#;
+
+        let listed = redact_config_history_data(history).expect("redact unquoted DSN values");
+
+        assert_eq!(
+            listed,
+            r#"# RUSTFS_AUDIT_MYSQL_DSN_STRING="*redacted*"
+RUSTFS_NOTIFY_POSTGRES_DSN="*redacted*"
+RUSTFS_LOG_LEVEL="info""#
+        );
+    }
+
+    #[test]
+    fn ghsa_rp6h_cp4x_7hp5_history_redacts_exported_dsn_env_values() {
+        let history = br#"export RUSTFS_NOTIFY_POSTGRES_DSN_STRING=marker-a
+# export RUSTFS_AUDIT_MYSQL_DSN=marker-b
+export RUSTFS_NOTIFY_POSTGRES_DSN_STRING_PRIMARY=host=db.example.test user=marker-c
+# export RUSTFS_LOG_LEVEL=debug"#;
+
+        let listed = redact_config_history_data(history).expect("redact exported DSN values");
+
+        assert_eq!(
+            listed,
+            r#"export RUSTFS_NOTIFY_POSTGRES_DSN_STRING="*redacted*"
+# export RUSTFS_AUDIT_MYSQL_DSN="*redacted*"
+export RUSTFS_NOTIFY_POSTGRES_DSN_STRING_PRIMARY="*redacted*"
+# export RUSTFS_LOG_LEVEL="debug""#
+        );
     }
 
     #[test]

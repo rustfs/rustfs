@@ -35,7 +35,7 @@ type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
 fn keystone_credentials(project_id: &str) -> Credentials {
     let mut claims = HashMap::new();
     claims.insert("keystone_project_id".to_string(), json!(project_id));
-    claims.insert("keystone_roles".to_string(), json!(["member"]));
+    claims.insert("keystone_roles".to_string(), json!(["admin"]));
 
     Credentials {
         access_key: format!("keystone:{project_id}"),

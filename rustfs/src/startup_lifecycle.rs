@@ -228,7 +228,12 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             local_trace_capture,
             iam_bootstrap,
             enable_scanner,
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
         } = service_runtime;
+
+        #[cfg(feature = "swift")]
+        let mut swift_expiration_worker = Some(swift_expiration_worker);
 
         info!(
             target: "rustfs::main::run",
@@ -241,7 +246,14 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             iam_bootstrap = ?iam_bootstrap,
             "RustFS server ready"
         );
-        publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await?;
+        let ready_result = publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await;
+        #[cfg(feature = "swift")]
+        if ready_result.is_err()
+            && let Some(handle) = swift_expiration_worker.take()
+        {
+            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
+        }
+        ready_result?;
         startup_runtime_sources::publish_init_time_now().await;
         let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
 
@@ -299,6 +311,8 @@ pub(crate) async fn run_startup_runtime_lifecycle(
                 table_rename_recovery,
                 #[cfg(feature = "internode-transport")]
                 peer_control: peer_control.take(),
+                #[cfg(feature = "swift")]
+                swift_expiration_worker,
             },
             shutdown_token,
         )

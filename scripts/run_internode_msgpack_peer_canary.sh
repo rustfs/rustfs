@@ -128,6 +128,7 @@ validate() {
 phase_is_old() {
   local phase="$1"
   local node="$2"
+  [[ "$phase" == "bootstrap" ]] ||
   [[ "$phase" == "mixed-old-peer" && "$node" == "node4" ]] ||
     [[ "$phase" == "rollback-old-peer" && "$node" == "node2" ]]
 }
@@ -296,7 +297,7 @@ root, phase, candidate, baseline, candidate_revision, baseline_revision, cluster
 root = Path(root)
 nodes = {}
 for node in ("node1", "node2", "node3", "node4"):
-    old = (phase == "mixed-old-peer" and node == "node4") or (phase == "rollback-old-peer" and node == "node2")
+    old = phase == "bootstrap" or (phase == "mixed-old-peer" and node == "node4") or (phase == "rollback-old-peer" and node == "node2")
     expected = baseline if old else candidate
     inspected = json.loads((root / f"{node}-container.json").read_text())
     if len(inspected) != 1:
@@ -339,7 +340,7 @@ wait_node() {
   local port start now
   port="$(node_port "$node")"
   start="$(date +%s)"
-  while ! curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; do
+  while ! curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:${port}/health/ready" >/dev/null 2>&1; do
     now="$(date +%s)"
     (( now - start < WAIT_TIMEOUT_SECS )) || die "timed out waiting for ${node}"
     sleep 2
@@ -498,9 +499,20 @@ Path(sys.argv[1]).write_text(json.dumps({"decisions": sys.argv[2], "fallback": s
 PY
 }
 
+bootstrap_cluster() {
+  # Older peers may not support the format writes a new node needs on empty disks.
+  local dir="$OUT_DIR/bootstrap"
+  mkdir -p "$dir"
+  ACTIVE_OVERRIDE="$dir/compose.override.yml"
+  write_override bootstrap "$ACTIVE_OVERRIDE"
+  compose up -d --no-build --force-recreate node1 node2 node3 node4
+  wait_cluster
+  record_running_images bootstrap "$dir"
+}
+
 phase_nodes() {
   case "$1" in
-    mixed-old-peer) printf 'node1 node2 node3 node4\n' ;;
+    mixed-old-peer) printf 'node1 node2 node3\n' ;;
     all-new) printf 'node4\n' ;;
     rollback-old-peer) printf 'node2\n' ;;
     *) die "unknown phase: $1" ;;
@@ -511,15 +523,17 @@ run_phase() {
   local phase="$1"
   local phase_dir="$OUT_DIR/$phase"
   local override="$phase_dir/compose.override.yml"
-  local summary start end rollback=false
+  local node summary start end rollback=false
   local -a nodes
   mkdir -p "$phase_dir"
   write_override "$phase" "$override"
   ACTIVE_OVERRIDE="$override"
   read -r -a nodes <<<"$(phase_nodes "$phase")"
   log "applying ${phase}: ${nodes[*]}"
-  compose up -d --no-build --force-recreate "${nodes[@]}"
-  wait_cluster
+  for node in "${nodes[@]}"; do
+    compose up -d --no-build --force-recreate "$node"
+    wait_cluster
+  done
   record_running_images "$phase" "$phase_dir"
   if [[ "$phase" == "mixed-old-peer" ]]; then
     prepare_readback_object
@@ -591,6 +605,7 @@ print_plan() {
   printf 'baseline_revision=%s\n' "$BASELINE_REVISION"
   printf 'project_name=%s\n' "$PROJECT_NAME"
   printf 'out_dir=%s\n' "$OUT_DIR"
+  printf 'bootstrap=baseline\n'
   printf 'phases=mixed-old-peer all-new rollback-old-peer\n'
   printf 'verifier=scripts/check_internode_msgpack_peer_canary.py\n'
   printf 'execute=false\n'
@@ -619,6 +634,7 @@ main() {
   preflight_prometheus
   : >"$OUT_DIR/phases.tsv"
   trap cleanup EXIT
+  bootstrap_cluster
   run_phase mixed-old-peer
   run_phase all-new
   run_phase rollback-old-peer

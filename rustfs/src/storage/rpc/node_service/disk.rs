@@ -2584,6 +2584,25 @@ impl NodeService {
             {
                 return Err(Status::invalid_argument("invalid bounded delete probe batch"));
             }
+            DeleteRecoveryRpcOperation::ReadResidueOnDisk {
+                disk_id,
+                transaction,
+                max_entries,
+                object,
+            } if object.is_empty()
+                || object.starts_with('/')
+                || disk_id.is_nil()
+                || transaction.is_some_and(|id| id.is_nil())
+                || *max_entries == 0
+                || *max_entries
+                    > if transaction.is_some() {
+                        DELETE_RECOVERY_MAX_INSPECTION_ENTRIES
+                    } else {
+                        DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES
+                    } =>
+            {
+                return Err(Status::invalid_argument("invalid identity-bound residue inspection"));
+            }
             DeleteRecoveryRpcOperation::DiscoverBounded { max_entries, .. }
                 if *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES =>
             {
@@ -2596,8 +2615,17 @@ impl NodeService {
             } if transaction.is_nil() || *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES => {
                 return Err(Status::invalid_argument("invalid bounded delete inspection"));
             }
+            DeleteRecoveryRpcOperation::Settle { transaction, action, .. }
+                if !action.valid_residue_target(*transaction, false) =>
+            {
+                return Err(Status::invalid_argument("invalid delete residue settlement"));
+            }
+            DeleteRecoveryRpcOperation::ProbeLegacyDiscardGroup(request) if request.residue_group_disk_id().is_none() => {
+                return Err(Status::invalid_argument("invalid bounded delete residue group"));
+            }
             DeleteRecoveryRpcOperation::SettleBounded(request)
                 if request.transaction.is_nil()
+                    || !request.action.valid_residue_target(request.transaction, true)
                     || request.max_entries == 0
                     || request.max_entries > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES =>
             {
@@ -2711,6 +2739,27 @@ impl NodeService {
                         futures_util::future::join_all(probes).await,
                     ))
                 }
+                DeleteRecoveryRpcOperation::ListResidueOnDisk { disk_id, cursor, limit } => disk
+                    .list_delete_residue_on_disk(&request.volume, disk_id, cursor, limit)
+                    .await
+                    .map(|page| DeleteRecoveryRpcReply::ListedResidueOnDisk { disk_id, page }),
+                DeleteRecoveryRpcOperation::ReadResidueOnDisk {
+                    object,
+                    disk_id,
+                    transaction,
+                    max_entries,
+                } => {
+                    disk.read_delete_residue_on_disk(&request.volume, &object, disk_id, transaction, max_entries)
+                        .await
+                }
+                DeleteRecoveryRpcOperation::ProbeLegacyDiscardGroup(operation) => disk
+                    .probe_delete_residue_group_disk(&request.volume, operation)
+                    .await
+                    .map(|(disk_id, visited)| DeleteRecoveryRpcReply::LegacyDiscardGroupDisk { disk_id, visited }),
+                DeleteRecoveryRpcOperation::ProbeLegacyDiscard => disk
+                    .probe_delete_residue_disk(&request.volume)
+                    .await
+                    .map(|disk_id| DeleteRecoveryRpcReply::LegacyDiscardDisk { disk_id }),
                 DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk
                     .discover_delete_transactions_bounded(&request.volume, &object, max_entries)
                     .await

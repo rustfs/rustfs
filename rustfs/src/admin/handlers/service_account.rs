@@ -460,6 +460,20 @@ fn create_and_replicate_service_account<R: Future<Output = S3Result<()>> + Send 
 }
 
 pub struct AddServiceAccount {}
+
+fn reject_add_service_account_user_query(uri: &hyper::Uri) -> S3Result<()> {
+    let Some(query) = uri.query() else {
+        return Ok(());
+    };
+    if url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "user") {
+        return Err(s3_error!(
+            InvalidArgument,
+            "the user query parameter is not supported; send targetUser in the request body"
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Operation for AddServiceAccount {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -473,6 +487,8 @@ impl Operation for AddServiceAccount {
         if !req_cred.secret_key_matches(&cred.secret_key) {
             return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "access denied"));
         }
+
+        reject_add_service_account_user_query(req.uri())?;
 
         let body =
             read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key).await?;
@@ -4085,6 +4101,86 @@ mod tests {
             if let Some(previous) = previous {
                 publish_test_app_context(previous);
             }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ghsa_j7pv_add_service_account_rejects_user_query_selector() {
+        crate::app::gating_test_env::run_large_stack_test("service-account-user-query-selector", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use rustfs_iam::store::object::ObjectStore;
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            iam.create_user(
+                "query-target",
+                &AddOrUpdateUserReq {
+                    secret_key: "query-target-secret-1234".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create target user");
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "query-root".to_owned(),
+                secret_key: "query-root-secret-1234".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+            let iam = crate::admin::runtime_sources::current_ready_iam_handle().expect("ready IAM");
+
+            let body = serde_json::to_vec(&json!({
+                "accessKey": "query-child",
+                "secretKey": "query-child-secret-1234"
+            }))
+            .expect("serialize create body");
+            let req = TestRequest::new(http::Method::PUT, "/rustfs/admin/v3/add-service-account?user=query-target")
+                .credentials("query-root", "query-root-secret-1234", None)
+                .body(body)
+                .build();
+            let result = AddServiceAccount {}.call(req, Params::new()).await;
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+
+            let err = result.expect_err("the user query selector must not be silently ignored");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+            assert!(
+                iam.get_service_account("query-child").await.is_err(),
+                "rejected request must not create a service account"
+            );
         });
     }
 
