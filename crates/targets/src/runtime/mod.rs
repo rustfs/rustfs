@@ -663,7 +663,6 @@ struct DeferredEntry {
     retry_at: Instant,
     listed: bool,
     reported: bool,
-    storage_deferred: bool,
     permanent_failures: u32,
     permanent_reported: bool,
 }
@@ -687,7 +686,6 @@ fn defer_replay_entry(
     let report = if let Some(entry) = deferred.get_mut(key) {
         entry.retry_at = retry_at;
         entry.listed = true;
-        entry.storage_deferred = true;
         let report = !entry.reported;
         entry.reported |= reason.is_some();
         report
@@ -698,7 +696,6 @@ fn defer_replay_entry(
                 retry_at,
                 listed: true,
                 reported: reason.is_some(),
-                storage_deferred: true,
                 permanent_failures: 0,
                 permanent_reported: false,
             },
@@ -731,11 +728,9 @@ fn defer_permanent_replay_entry(
         retry_at: Instant::now(),
         listed: true,
         reported: false,
-        storage_deferred: false,
         permanent_failures: 0,
         permanent_reported: false,
     });
-    entry.storage_deferred = false;
     entry.reported = false;
     entry.permanent_failures = entry.permanent_failures.saturating_add(1);
     entry.retry_at = Instant::now() + permanent_replay_backoff_term(entry.permanent_failures);
@@ -995,7 +990,6 @@ where
                 Ok(QueueReplay::Missing | QueueReplay::ReadError(QueueReadError::Retained(_))) | Err(TargetError::Storage(_))
             );
             if !storage_outcome && let Some(entry) = deferred.get_mut(key) {
-                entry.storage_deferred = false;
                 entry.reported = false;
             }
 
@@ -2053,7 +2047,6 @@ mod tests {
             let entry = deferred
                 .get(&key)
                 .expect("the entry stays deferred with its permanent backoff state");
-            assert!(!entry.storage_deferred, "the reachable-store delivery error ends the storage incident");
             assert!(!entry.reported, "the storage incident report state is cleared on recovery");
             assert_eq!(entry.permanent_failures, 1, "the permanent failure starts its backoff");
             assert!(entry.permanent_reported, "the permanent failure is reported once");
