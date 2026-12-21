@@ -1,0 +1,14 @@
+diff --git a/s3tests/functional/test_s3.py b/s3tests/functional/test_s3.py
+--- a/s3tests/functional/test_s3.py
++++ b/s3tests/functional/test_s3.py
+@@ -14209,3 +14209,3 @@ def test_get_nonpublicpolicy_principal_bucket_policy_status():
+         "Effect": "Allow",
+-        "Principal": {"AWS": "arn:aws:iam::s3tenant1:root"},
++        "Principal": {"AWS": "s3tenant1"},
+         "Action": "s3:ListBucket",
+@@ -14400,4 +14400,4 @@ def test_block_public_policy_with_principal():
+     policy_document = make_json_policy("s3:GetObject",
+-                                        resource, principal={"AWS": "arn:aws:iam::s3tenant1:root"})
++                                        resource, principal={"AWS": "s3tenant1"})
+
+     client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)

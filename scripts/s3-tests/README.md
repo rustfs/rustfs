@@ -289,6 +289,11 @@ lists `NoSuchBucketPolicy` as HTTP 404. The patch checks that response before
 the first PUT and after DELETE. It checks `IsPublic=false` on a stored deny-only
 policy and keeps the existing public and conditional policy checks.
 
+The two named-principal cases use the local name `s3tenant1`. RustFS
+[accepts local identities](../../docs/architecture/s3-compatibility-matrix.md#bucket-policy-principals)
+and rejects Ceph tenant ARNs. The cases still check that the policy stays
+private and that Block Public Policy allows a specific principal.
+
 ### Bypass-governance cleanup
 
 AWS S3 rejects `x-amz-bypass-governance-retention` on buckets without Object
