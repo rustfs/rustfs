@@ -1291,6 +1291,18 @@ impl Operation for ImportIam {
                         return Err(s3_error!(InvalidArgument, "can't set policy for temp user {user_name}"));
                     }
 
+                    match iam_store.is_service_account(&user_name).await {
+                        Ok((true, _)) => {
+                            return Err(s3_error!(InvalidArgument, "can't set policy for service account {user_name}"));
+                        }
+                        Ok((false, _)) => {}
+                        Err(e) => {
+                            if !matches!(e, rustfs_iam::error::Error::NoSuchUser(_)) {
+                                return Err(s3_error!(InternalError, "is service account failed, name: {user_name}, err: {e}"));
+                            }
+                        }
+                    }
+
                     if let Err(e) = iam_store
                         .policy_db_set(&user_name, UserType::Reg, false, &policies.policies)
                         .await
@@ -1377,6 +1389,18 @@ impl Operation for ImportIam {
 
                     if has_temp {
                         return Err(s3_error!(InvalidArgument, "can't set policy for temp user {user_name}"));
+                    }
+
+                    match iam_store.is_service_account(&user_name).await {
+                        Ok((true, _)) => {
+                            return Err(s3_error!(InvalidArgument, "can't set policy for service account {user_name}"));
+                        }
+                        Ok((false, _)) => {}
+                        Err(e) => {
+                            if !matches!(e, rustfs_iam::error::Error::NoSuchUser(_)) {
+                                return Err(s3_error!(InternalError, "is service account failed, name: {user_name}, err: {e}"));
+                            }
+                        }
                     }
 
                     if let Err(e) = iam_store

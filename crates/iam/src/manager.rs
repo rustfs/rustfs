@@ -1884,7 +1884,7 @@ where
                     .state()
                     .users
                     .get(access_key)
-                    .is_some_and(|identity| identity.credentials.is_temp())
+                    .is_some_and(|identity| identity.credentials.is_temp() && !identity.credentials.is_service_account())
                 {
                     cache.delete_user(access_key, deleted_at);
                 }

@@ -463,6 +463,29 @@ impl Operation for SetPolicyForUserOrGroup {
                 }
             };
 
+            match iam_store.is_service_account(&query.user_or_group).await {
+                Ok((is_service_account, _)) => {
+                    if is_service_account {
+                        return Err(s3_error!(InvalidArgument, "service account can't set policy"));
+                    }
+                }
+                Err(err) => {
+                    if !is_err_no_such_user(&err) {
+                        warn!(
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_POLICY,
+                            event = EVENT_ADMIN_POLICY_STATE,
+                            target = %query.user_or_group,
+                            check = "is_service_account",
+                            result = "target_validation_failed",
+                            error = ?err,
+                            "admin policy state"
+                        );
+                        return Err(S3Error::with_message(S3ErrorCode::InternalError, err.to_string()));
+                    }
+                }
+            };
+
             let Some(sys_cred) = current_action_credentials() else {
                 return Err(s3_error!(InternalError, "failed to load global credentials"));
             };
@@ -904,6 +927,26 @@ pub(crate) fn handle_builtin_policy_association(
                             event = EVENT_ADMIN_POLICY_STATE,
                             target = %assoc_req.user,
                             check = "is_temp_user",
+                            result = "target_validation_failed",
+                            error = ?err,
+                            "admin policy state"
+                        );
+                        return Err(S3Error::with_message(S3ErrorCode::InternalError, err.to_string()));
+                    }
+                }
+            }
+
+            match iam_store.is_service_account(&assoc_req.user).await {
+                Ok((true, _)) => return Err(s3_error!(InvalidArgument, "service account can't set policy")),
+                Ok((false, _)) => {}
+                Err(err) => {
+                    if !is_err_no_such_user(&err) {
+                        warn!(
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_POLICY,
+                            event = EVENT_ADMIN_POLICY_STATE,
+                            target = %assoc_req.user,
+                            check = "is_service_account",
                             result = "target_validation_failed",
                             error = ?err,
                             "admin policy state"
