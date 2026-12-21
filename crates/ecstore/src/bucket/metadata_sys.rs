@@ -726,6 +726,7 @@ pub(crate) struct DataMovementBucketConfigs {
 enum BucketMutationPurpose {
     Incarnation,
     PoolMovement,
+    PoolMovementVerification,
 }
 
 struct BucketMutationSnapshot {
@@ -740,6 +741,16 @@ pub(crate) async fn load_data_movement_bucket_configs(api: &ECStore, bucket: &st
         return Ok(DataMovementBucketConfigs::default());
     }
     let snapshot = load_current_bucket_mutation_snapshot(api, bucket, BucketMutationPurpose::PoolMovement).await?;
+    BucketMetadataSys::data_movement_bucket_configs(snapshot.metadata, snapshot.active_hourly_rules)
+}
+
+/// Verify completion against the fenced on-disk bucket snapshot. Admission
+/// owns legacy initialization; verification must not create bucket authority.
+pub(crate) async fn verify_data_movement_bucket_configs(api: &ECStore, bucket: &str) -> Result<DataMovementBucketConfigs> {
+    if bucket == RUSTFS_META_BUCKET {
+        return Ok(DataMovementBucketConfigs::default());
+    }
+    let snapshot = load_current_bucket_mutation_snapshot(api, bucket, BucketMutationPurpose::PoolMovementVerification).await?;
     BucketMetadataSys::data_movement_bucket_configs(snapshot.metadata, snapshot.active_hourly_rules)
 }
 
@@ -2673,16 +2684,6 @@ pub async fn get_replication_config(bucket: &str) -> Result<(PersistedReplicatio
     bucket_meta_sys.get_replication_config(bucket).await
 }
 
-pub(crate) async fn get_replication_config_in(
-    ctx: &crate::runtime::instance::InstanceContext,
-    bucket: &str,
-) -> Result<(PersistedReplicationConfiguration, OffsetDateTime)> {
-    let bucket_meta_sys_lock = bucket_metadata_sys_of(ctx)?;
-    let bucket_meta_sys = bucket_meta_sys_lock.read().await;
-
-    bucket_meta_sys.get_replication_config(bucket).await
-}
-
 pub async fn get_notification_config(bucket: &str) -> Result<Option<NotificationConfiguration>> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
     let bucket_meta_sys = bucket_meta_sys_lock.read().await;
@@ -4570,6 +4571,9 @@ impl BucketMetadataSys {
         if let Some(snapshot) = Box::pin(self.read_bucket_mutation_snapshot(bucket, &lifecycle_guard, purpose)).await? {
             return Ok(snapshot);
         }
+        if matches!(purpose, BucketMutationPurpose::PoolMovementVerification) {
+            return Err(Error::PreconditionFailed);
+        }
 
         let authority = await_bucket_namespace_operation(
             Some(&lifecycle_guard),
@@ -4605,7 +4609,10 @@ impl BucketMetadataSys {
         purpose: BucketMutationPurpose,
     ) -> Result<Option<BucketMutationSnapshot>> {
         let store = self.object_store();
-        let for_pool_movement = matches!(purpose, BucketMutationPurpose::PoolMovement);
+        let for_pool_movement = matches!(
+            purpose,
+            BucketMutationPurpose::PoolMovement | BucketMutationPurpose::PoolMovementVerification
+        );
         let transaction_guard = acquire_metadata_transaction_guard(
             store.clone(),
             bucket,
@@ -4617,14 +4624,19 @@ impl BucketMetadataSys {
         let namespace_guard = namespace_lock
             .get_read_lock(crate::set_disk::get_lock_acquire_timeout())
             .await?;
-        let Some((metadata, persisted)) = Box::pin(Self::read_present_bucket_metadata_under_guard(
+        let present = Box::pin(Self::read_present_bucket_metadata_under_guard(
             &store,
             bucket,
             &namespace_guard,
             for_pool_movement,
         ))
-        .await?
-        else {
+        .await;
+        // The guarded read can return early on lease loss. Preserve the same
+        // typed failure as a fence lost after the metadata read.
+        if namespace_guard.is_lock_lost() {
+            return Err(Error::PreconditionFailed);
+        }
+        let Some((metadata, persisted)) = present? else {
             return Err(Error::BucketNotFound(bucket.to_owned()));
         };
         if for_pool_movement {
