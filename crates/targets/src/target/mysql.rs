@@ -724,15 +724,18 @@ where
     /// | Existing table has incompatible schema | `Initialization` |
     /// | DSN parse failure / invalid config | `Configuration` |
     async fn get_or_init_pool(&self) -> Result<Pool, TargetError> {
-        // Adapter-managed path: use the material directly from the coordinator.
+        // Adapter-managed path: serve the pool installed by the last rotation, and only seed it
+        // from the coordinator's published material when no pool is cached yet. The coordinator
+        // publishes new material after apply_tls_material swaps self.pool, so reading
+        // current_material() on every checkout could overwrite the rotated pool with the previous
+        // generation while the retired pool drains.
         if let Some(adapter) = &self.tls_adapter {
-            let pool: Pool = (*adapter.current_material()).clone();
-
-            // Ensure the pool is also stored locally so that close() can drain it.
-            {
-                let mut guard = self.pool.lock().await;
-                *guard = Some(pool.clone());
+            let mut guard = self.pool.lock().await;
+            if let Some(pool) = guard.as_ref() {
+                return Ok(pool.clone());
             }
+            let pool: Pool = (*adapter.current_material()).clone();
+            *guard = Some(pool.clone());
             return Ok(pool);
         }
 
@@ -1168,10 +1171,13 @@ where
             let mut guard = self.pool.lock().await;
             guard.replace((*material).clone())
         };
-        if let Some(old_pool) = old_pool
-            && let Err(err) = old_pool.disconnect().await
-        {
-            warn!(target_id = %self.id, error = %err, "Failed to disconnect stale MySQL pool during TLS reload");
+        if let Some(old_pool) = old_pool {
+            // Re-applying the same pool must not disconnect the pool that stays installed.
+            if !Arc::ptr_eq(&old_pool.metrics(), &material.metrics())
+                && let Err(err) = old_pool.disconnect().await
+            {
+                warn!(target_id = %self.id, error = %err, "Failed to disconnect stale MySQL pool during TLS reload");
+            }
         }
         Ok(())
     }
@@ -1392,6 +1398,137 @@ mod tests {
             Arc::ptr_eq(&stored.metrics(), &new_pool.metrics()),
             "the rotated material becomes the cached pool"
         );
+    }
+
+    struct StaticPoolTlsTarget {
+        pool: Pool,
+    }
+
+    #[async_trait]
+    impl ReloadableTargetTls for StaticPoolTlsTarget {
+        type Material = Pool;
+
+        fn tls_input_set(&self) -> TargetTlsInputSet {
+            TargetTlsInputSet {
+                ca_path: String::new(),
+                client_cert_path: String::new(),
+                client_key_path: String::new(),
+                target_label: "mysql:adapter-race-test".to_string(),
+            }
+        }
+
+        async fn build_tls_material(&self) -> Result<Self::Material, TargetError> {
+            Ok(self.pool.clone())
+        }
+
+        async fn apply_tls_material(
+            &self,
+            _generation: TargetTlsGeneration,
+            _material: Arc<Self::Material>,
+            _mode: ReloadApplyMode,
+        ) -> Result<(), TargetError> {
+            Ok(())
+        }
+
+        async fn validate_tls_files(&self) -> Result<(), TargetError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_get_or_init_pool_never_overwrites_a_rotated_pool_with_stale_material() {
+        use crate::runtime::tls::{TargetTlsReloadCoordinator, config::TlsReloadOptions};
+
+        let old_pool = Pool::new(Opts::default());
+        let new_pool = Pool::new(Opts::default());
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = TlsReloadAdapter::try_register(
+            Arc::new(StaticPoolTlsTarget { pool: old_pool.clone() }),
+            TlsReloadOptions::default(),
+            &coordinator,
+        )
+        .await
+        .expect("fake adapter target registers");
+        let mut target = MySqlTarget::<String>::new(
+            "mysql:reload-race-test".to_string(),
+            MySqlArgs {
+                enable: false,
+                dsn_string: String::new(),
+                table: "events".to_string(),
+                format: "access".to_string(),
+                tls_ca: String::new(),
+                tls_client_cert: String::new(),
+                tls_client_key: String::new(),
+                queue_dir: String::new(),
+                queue_limit: 0,
+                max_open_connections: 0,
+                target_type: TargetType::NotifyEvent,
+            },
+        )
+        .expect("disabled target builds");
+        target.tls_adapter = Some(adapter.clone());
+        // apply_tls_material has installed the rotated pool, while the coordinator has not yet
+        // published the rotated material to runtime_state.current.
+        *target.pool.lock().await = Some(new_pool.clone());
+
+        let served = target
+            .get_or_init_pool()
+            .await
+            .expect("adapter-managed checkout serves the cached pool");
+        assert!(
+            Arc::ptr_eq(&served.metrics(), &new_pool.metrics()),
+            "checkout serves the rotated pool instead of the previous published material"
+        );
+        let stored = target.pool.lock().await.clone().expect("a pool stays cached");
+        assert!(
+            Arc::ptr_eq(&stored.metrics(), &new_pool.metrics()),
+            "stale material must not overwrite the rotated pool"
+        );
+        adapter.unregister(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn apply_tls_material_with_the_same_pool_keeps_it_usable() {
+        let target = MySqlTarget::<String>::new(
+            "mysql:reload-same-pool-test".to_string(),
+            MySqlArgs {
+                enable: false,
+                dsn_string: String::new(),
+                table: "events".to_string(),
+                format: "access".to_string(),
+                tls_ca: String::new(),
+                tls_client_cert: String::new(),
+                tls_client_key: String::new(),
+                queue_dir: String::new(),
+                queue_limit: 0,
+                max_open_connections: 0,
+                target_type: TargetType::NotifyEvent,
+            },
+        )
+        .expect("disabled target builds");
+        let opts = Opts::from(OptsBuilder::default().ip_or_hostname("127.0.0.1").tcp_port(1));
+        let pool = Pool::new(opts);
+        *target.pool.lock().await = Some(pool.clone());
+
+        <MySqlTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(pool.clone()),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("apply succeeds");
+
+        let err = tokio::time::timeout(Duration::from_secs(2), pool.get_conn())
+            .await
+            .expect("an open pool attempts a checkout promptly")
+            .expect_err("nothing is listening on the test port");
+        assert!(
+            !format!("{err:?}").contains("PoolDisconnected"),
+            "re-applying the installed pool must not disconnect it, got {err:?}"
+        );
+        let stored = target.pool.lock().await.clone().expect("the pool stays cached");
+        assert!(Arc::ptr_eq(&stored.metrics(), &pool.metrics()));
     }
 
     #[test]

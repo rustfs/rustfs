@@ -807,7 +807,11 @@ where
             let mut guard = self.pool.lock();
             std::mem::replace(&mut *guard, (*material).clone())
         };
-        old_pool.close();
+        // Clones of the installed pool share the manager allocation. Re-applying the same pool
+        // must not close the pool that stays installed.
+        if !std::ptr::eq(old_pool.manager(), material.manager()) {
+            old_pool.close();
+        }
         Ok(())
     }
 
@@ -953,6 +957,26 @@ mod tests {
         .expect("apply succeeds");
 
         assert!(old_pool.is_closed(), "the retired pool is closed on rotation");
+        assert!(!target.pool.lock().is_closed(), "the installed pool stays open");
+    }
+
+    #[tokio::test]
+    async fn apply_tls_material_with_the_same_pool_keeps_it_open() {
+        let target =
+            PostgresTarget::<String>::new("postgres:reload-same-pool-test".to_string(), base_args()).expect("target builds");
+        let pool = build_pool(&base_args()).expect("pool builds");
+        *target.pool.lock() = pool.clone();
+
+        <PostgresTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(pool.clone()),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("apply succeeds");
+
+        assert!(!pool.is_closed(), "re-applying the installed pool must not close it");
         assert!(!target.pool.lock().is_closed(), "the installed pool stays open");
     }
 
