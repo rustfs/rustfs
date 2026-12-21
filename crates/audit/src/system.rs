@@ -164,6 +164,7 @@ impl AuditSystem {
         AuditRegistry::new().create_dormant_audit_targets_from_config(config).await
     }
 
+    #[cfg(test)]
     async fn clear_runtime_targets(&self) -> AuditResult<()> {
         let lifecycle = self.lifecycle_lock.clone().lock_owned().await;
         {
@@ -179,6 +180,7 @@ impl AuditSystem {
         facade.close_detached_targets(detached).await
     }
 
+    #[cfg(test)]
     async fn commit_runtime_targets(
         &self,
         targets: Vec<Box<dyn Target<AuditEntry> + Send + Sync>>,

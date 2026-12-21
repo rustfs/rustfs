@@ -643,7 +643,7 @@ impl AuditRuntimeFacade {
     /// registry. Used only to restore the previous generation after it was
     /// quiesced and the replacement cannot activate any target.
     pub(crate) async fn restore_workers_for_current_targets(&self) -> AuditResult<()> {
-        let mut registry = self.registry.lock().await;
+        let registry = self.registry.lock().await;
         let mut replay_workers = self.replay_workers.write().await;
         let targets = registry.runtime_manager().values();
         let (restored, rejected) = self.runtime_adapter.try_activate_existing_targets(targets);

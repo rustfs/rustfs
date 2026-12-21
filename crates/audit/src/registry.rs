@@ -81,6 +81,7 @@ impl AuditRegistry {
     /// 4. Combine the default configuration, file configuration, and environment variable configuration for each instance.
     /// 5. If the instance is enabled, create an asynchronous task for it to instantiate.
     /// 6. Concurrency executes all creation tasks and collects results.
+    ///
     /// Creates all enabled audit targets from `config` while leaving their
     /// queue stores dormant. The runtime lifecycle opens stores only after the
     /// previous generation has been quiesced, so construction must not touch
@@ -308,9 +309,7 @@ mod tests {
     use super::AuditRegistry;
     use crate::AuditError;
     use rustfs_config::server_config::{Config, KVS};
-    use rustfs_targets::Target;
     use rustfs_targets::TargetError;
-    use rustfs_targets::store::Store;
     use rustfs_targets::target::ChannelTargetType;
     use rustfs_targets::testkit::MockTarget;
     use std::collections::HashMap;
