@@ -1593,7 +1593,8 @@ pub struct ReplicationWritebackStateExpectation {
 pub(crate) struct MergedTargetStatuses {
     /// The per-target statuses that the version records afterwards.
     pub(crate) statuses: HashMap<String, ReplicationStatusType>,
-    /// The targets whose result is superseded by a newer status.
+    /// The targets whose result is superseded by a newer status, whether or
+    /// not they keep a status. Nothing of such a result is written.
     pub(crate) superseded: HashSet<String>,
 }
 
@@ -1605,11 +1606,11 @@ pub(crate) struct MergedTargetStatuses {
 /// targets the bucket owes replication now, if that could be read. Every target
 /// is decided on its own, whatever becomes of the others:
 ///
-/// - One that is known not to be owed is left out: it neither gets a result nor
-///   keeps its status.
 /// - in `current` and `next`: `next` is recorded, unless another writeback
 ///   changed the status to something else in between. Then the newer status
-///   stays and supersedes the result.
+///   stays and supersedes the result, also for a target that is not owed.
+/// - One that is known not to be owed is left out: it neither gets a result nor
+///   keeps its status.
 /// - in `current` only: the attempt left the target out because the bucket had
 ///   given it up, or never knew it. Its rule may have been restored, so its
 ///   status stays.
@@ -1627,37 +1628,38 @@ pub(crate) fn merge_replication_target_statuses(
     owed: Option<&HashSet<String>>,
 ) -> MergedTargetStatuses {
     let given_up = |arn: &str| owed.is_some_and(|owed| !owed.contains(arn));
-    let settle = |keep: &dyn Fn(&str) -> bool| {
-        let mut merged = MergedTargetStatuses {
-            statuses: HashMap::with_capacity(current.len().max(next.len())),
-            superseded: HashSet::new(),
-        };
-        for (arn, status) in current.iter().filter(|(arn, _)| keep(arn)) {
-            let recorded = match next.get(arn) {
-                Some(result) if expected.get(arn) == Some(status) || result == status => result,
-                Some(_) => {
-                    merged.superseded.insert(arn.clone());
-                    status
-                }
-                None => status,
-            };
-            merged.statuses.insert(arn.clone(), recorded.clone());
-        }
-        merged
-    };
-    let mut merged = settle(&|arn| !given_up(arn));
+    let mut superseded = HashSet::new();
+    let settled: Vec<(&String, &ReplicationStatusType)> = current
+        .iter()
+        .map(|(arn, status)| match next.get(arn) {
+            Some(result) if expected.get(arn) == Some(status) || result == status => (arn, result),
+            Some(_) => {
+                superseded.insert(arn.clone());
+                (arn, status)
+            }
+            None => (arn, status),
+        })
+        .collect();
+    let mut statuses: HashMap<String, ReplicationStatusType> = settled
+        .iter()
+        .filter(|(arn, _)| !given_up(arn))
+        .map(|(arn, status)| ((*arn).clone(), (*status).clone()))
+        .collect();
     for (arn, result) in next {
         if !given_up(arn)
             && !current.contains_key(arn)
             && (!expected.contains_key(arn) || owed.is_some_and(|owed| owed.contains(arn)))
         {
-            merged.statuses.insert(arn.clone(), result.clone());
+            statuses.insert(arn.clone(), result.clone());
         }
     }
-    if merged.statuses.is_empty() {
-        merged = settle(&|_| true);
+    if statuses.is_empty() {
+        statuses = settled
+            .into_iter()
+            .map(|(arn, status)| (arn.clone(), status.clone()))
+            .collect();
     }
-    merged
+    MergedTargetStatuses { statuses, superseded }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3324,10 +3326,13 @@ mod tests {
                         // has a status, and then only those already recorded.
                         let others = targets.iter().any(|target| served(target) && settle(target).0.is_some());
                         for (arn, target) in arns.iter().zip(targets) {
-                            let (status, newer) = if served(target) || (!others && target.current.is_some()) {
-                                settle(target)
+                            // A newer status supersedes the result whether or
+                            // not the target keeps one.
+                            let newer = settle(target).1;
+                            let status = if served(target) || (!others && target.current.is_some()) {
+                                settle(target).0
                             } else {
-                                (None, false)
+                                None
                             };
                             assert_eq!(merged.statuses.get(*arn), status.as_ref(), "{arn}: {}", case());
                             assert_eq!(merged.superseded.contains(*arn), newer, "{arn}: {}", case());
