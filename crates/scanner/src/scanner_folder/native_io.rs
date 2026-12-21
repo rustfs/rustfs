@@ -35,23 +35,45 @@ pub(crate) struct DirectoryAnchor {
 
 /// File type for a scanned directory entry, supporting both host OS entries
 /// and virtual `DiskAPI`-backed entries without probing the host filesystem.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    Directory,
+    RegularFile,
+    Symlink,
+    Other,
+}
+
+#[cfg(target_os = "macos")]
+impl EntryKind {
+    pub(super) fn from_raw_mode(mode: rustix::fs::RawMode) -> Self {
+        match rustix::fs::FileType::from_raw_mode(mode) {
+            rustix::fs::FileType::Directory => Self::Directory,
+            rustix::fs::FileType::RegularFile => Self::RegularFile,
+            rustix::fs::FileType::Symlink => Self::Symlink,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum EntryFileType {
     Os(FileType),
-    Virtual { is_dir: bool },
+    Virtual {
+        is_dir: bool,
+    },
+    #[cfg(target_os = "macos")]
+    Stat(EntryKind),
 }
 
 impl EntryFileType {
-    #[inline(always)]
-    pub(super) const fn from_os(file_type: FileType) -> Self {
-        Self::Os(file_type)
-    }
-
     #[inline(always)]
     pub(super) fn is_dir(self) -> bool {
         match self {
             Self::Os(file_type) => file_type.is_dir(),
             Self::Virtual { is_dir } => is_dir,
+            #[cfg(target_os = "macos")]
+            Self::Stat(kind) => kind == EntryKind::Directory,
         }
     }
 
@@ -60,6 +82,8 @@ impl EntryFileType {
         match self {
             Self::Os(file_type) => file_type.is_file(),
             Self::Virtual { is_dir } => !is_dir,
+            #[cfg(target_os = "macos")]
+            Self::Stat(kind) => kind == EntryKind::RegularFile,
         }
     }
 
@@ -68,17 +92,150 @@ impl EntryFileType {
         match self {
             Self::Os(file_type) => file_type.is_symlink(),
             Self::Virtual { .. } => false,
+            #[cfg(target_os = "macos")]
+            Self::Stat(kind) => kind == EntryKind::Symlink,
         }
     }
 
     /// Convert to `std::fs::FileType` for `ScannerItem`. For `Os` entries this
-    /// is a zero-cost unwrap; for `Virtual` entries it returns a cached host
-    /// file/dir `FileType` without ever touching the virtual disk path.
+    /// is a zero-cost unwrap; for `Virtual` or relative-stat entries it returns
+    /// a cached host file/dir `FileType` without touching the original path.
     pub(super) fn to_os_file_type(self) -> io::Result<FileType> {
         match self {
             Self::Os(file_type) => Ok(file_type),
             Self::Virtual { is_dir } => cached_os_file_type(is_dir),
+            #[cfg(target_os = "macos")]
+            Self::Stat(kind) => cached_os_file_type(kind == EntryKind::Directory),
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum EntryMetadata {
+    Os(Metadata),
+    #[cfg(target_os = "macos")]
+    Stat {
+        file_type: EntryFileType,
+        len: u64,
+    },
+}
+
+impl EntryMetadata {
+    #[inline(always)]
+    pub(super) fn is_dir(&self) -> bool {
+        match self {
+            Self::Os(meta) => meta.is_dir(),
+            #[cfg(target_os = "macos")]
+            Self::Stat { file_type, .. } => file_type.is_dir(),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    #[inline(always)]
+    pub(super) fn is_file(&self) -> bool {
+        match self {
+            Self::Os(meta) => meta.is_file(),
+            #[cfg(target_os = "macos")]
+            Self::Stat { file_type, .. } => file_type.is_file(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn file_type(&self) -> EntryFileType {
+        match self {
+            Self::Os(meta) => EntryFileType::Os(meta.file_type()),
+            #[cfg(target_os = "macos")]
+            Self::Stat { file_type, .. } => *file_type,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn len(&self) -> u64 {
+        match self {
+            Self::Os(meta) => meta.len(),
+            #[cfg(target_os = "macos")]
+            Self::Stat { len, .. } => *len,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn is_name_too_long(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
+}
+
+/// Open a directory on macOS even when its full path exceeds Darwin's `PATH_MAX`
+/// by anchoring at the deepest ancestor that fits and stepping down with `openat`.
+#[cfg(target_os = "macos")]
+pub(super) fn open_dir(path: &Path, nofollow_last: bool) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let base = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let final_flags = if nofollow_last { base | OFlags::NOFOLLOW } else { base };
+    match rustix::fs::open(path, final_flags, Mode::empty()) {
+        Ok(fd) => return Ok(fd),
+        Err(Errno::NAMETOOLONG) => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut components = Vec::new();
+    let mut current = path;
+    let mut fd = loop {
+        let Some(name) = current.file_name() else {
+            return Err(Errno::NAMETOOLONG.into());
+        };
+        let Some(parent) = current.parent() else {
+            return Err(Errno::NAMETOOLONG.into());
+        };
+        if parent.as_os_str().is_empty() {
+            return Err(Errno::NAMETOOLONG.into());
+        }
+        components.push(name);
+        match rustix::fs::open(parent, base, Mode::empty()) {
+            Ok(parent_fd) => break parent_fd,
+            Err(Errno::NAMETOOLONG) => current = parent,
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    while let Some(name) = components.pop() {
+        let flags = if components.is_empty() { final_flags } else { base };
+        fd = rustix::fs::openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "macos")]
+fn stat_at_path(path: &Path, flags: rustix::fs::AtFlags) -> io::Result<rustix::fs::Stat> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or(rustix::io::Errno::NAMETOOLONG)?;
+    let name = path.file_name().ok_or(rustix::io::Errno::NAMETOOLONG)?;
+    let parent_fd = open_dir(parent, false)?;
+    rustix::fs::statat(&parent_fd, name, flags).map_err(Into::into)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn stat_no_follow(path: &Path) -> io::Result<rustix::fs::Stat> {
+    stat_at_path(path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+}
+
+#[cfg(target_os = "macos")]
+fn stat_follow(path: &Path) -> io::Result<rustix::fs::Stat> {
+    stat_at_path(path, rustix::fs::AtFlags::empty())
+}
+
+fn symlink_file_type(path: &Path) -> io::Result<EntryFileType> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(EntryFileType::Os(meta.file_type())),
+        #[cfg(target_os = "macos")]
+        Err(error) if is_name_too_long(&error) => {
+            let stat = stat_no_follow(path)?;
+            Ok(EntryFileType::Stat(EntryKind::from_raw_mode(stat.st_mode)))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -215,17 +372,20 @@ impl DirEntry {
             EntrySource::Virtual { is_dir, .. } => Ok(EntryFileType::Virtual { is_dir: *is_dir }),
             EntrySource::Native(entry) => {
                 let entry = entry.clone();
-                spawn_native(move || entry.file_type())
-                    .await
-                    .map_err(io::Error::other)?
-                    .map(EntryFileType::Os)
+                spawn_native(move || match entry.file_type() {
+                    Ok(file_type) => Ok(EntryFileType::Os(file_type)),
+                    #[cfg(target_os = "macos")]
+                    Err(error) if is_name_too_long(&error) => symlink_file_type(&entry.path()),
+                    Err(error) => Err(error),
+                })
+                .await
+                .map_err(io::Error::other)?
             }
             _ => {
                 let path = self.path();
-                spawn_native(move || std::fs::symlink_metadata(path).map(|meta| meta.file_type()))
+                spawn_native(move || symlink_file_type(&path))
                     .await
                     .map_err(io::Error::other)?
-                    .map(EntryFileType::Os)
             }
         }
     }
@@ -251,9 +411,9 @@ impl PhysicalReader {
         let reader = std::fs::read_dir(path);
         #[cfg(target_os = "macos")]
         if let Err(error) = &reader
-            && error.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
+            && is_name_too_long(error)
         {
-            return positioned::Reader::open(path, None).map(Box::new).map(Self::Positioned);
+            return positioned::Reader::open_unindexed(path).map(Box::new).map(Self::Positioned);
         }
         reader.map(Self::Standard)
     }
@@ -430,11 +590,22 @@ impl ReadDir {
     }
 }
 
-pub(super) async fn metadata(path: &str) -> io::Result<Metadata> {
+pub(super) async fn metadata(path: &str) -> io::Result<EntryMetadata> {
     let path = PathBuf::from(path);
-    spawn_native(move || std::fs::metadata(path))
-        .await
-        .map_err(io::Error::other)?
+    spawn_native(move || match std::fs::metadata(&path) {
+        Ok(meta) => Ok(EntryMetadata::Os(meta)),
+        #[cfg(target_os = "macos")]
+        Err(error) if is_name_too_long(&error) => {
+            let stat = stat_follow(&path)?;
+            Ok(EntryMetadata::Stat {
+                file_type: EntryFileType::Stat(EntryKind::from_raw_mode(stat.st_mode)),
+                len: u64::try_from(stat.st_size).unwrap_or(0),
+            })
+        }
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Measure `xl.meta` length for byte-budget accounting without invoking
@@ -703,6 +874,78 @@ mod tests {
                 assert!(info.is_file());
                 assert_eq!(info.len(), 4);
             }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_long_path_uncached_entry_preserves_not_found_and_nested_stat() {
+        use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, symlinkat, unlinkat};
+        use std::io::Write as _;
+
+        runtime().block_on(async {
+            let root = tempfile::tempdir().expect("owned directory");
+            let base = std::fs::canonicalize(root.path()).expect("canonical root");
+            let available = 1008_usize
+                .checked_sub(base.as_os_str().len().saturating_add(1))
+                .filter(|&len| len >= 2)
+                .expect("temp dir leaves room under PATH_MAX");
+            let mut key = format!("{}/", "a".repeat(95)).repeat((available - 1) / 96);
+            key.push_str(&"z".repeat(available - key.len()));
+            let parent_path = base.join(&key);
+            std::fs::create_dir_all(&parent_path).expect("create parent dir");
+
+            let parent_fd = std::fs::File::open(&parent_path).expect("open parent");
+            let child_name = "01234567-89ab-cdef-0123-456789abcdef";
+            mkdirat(&parent_fd, child_name, Mode::RWXU).expect("create long dir");
+            let child_fd = openat(&parent_fd, child_name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).expect("open child");
+            let mut backup = std::fs::File::from(
+                openat(
+                    &child_fd,
+                    "xl.meta.bkp",
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .expect("create backup"),
+            );
+            backup.write_all(b"payload").expect("write backup");
+            drop(backup);
+
+            // Create a nested subdir beyond PATH_MAX as well to verify multi-hop open_dir.
+            mkdirat(&child_fd, "nested", Mode::RWXU).expect("create nested dir");
+            let nested_fd = openat(&child_fd, "nested", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).expect("open nested");
+            symlinkat("../xl.meta.bkp", &nested_fd, "rel-link").expect("create relative symlink");
+
+            let child_path = parent_path.join(child_name);
+            assert!(child_path.as_os_str().len() >= 1024);
+
+            // Simulate concurrent unlink between readdir and statat (DirEntry with file_type == None).
+            let mut reader = ReadDir::open(child_path.to_str().expect("child path"), true)
+                .await
+                .expect("open long dir");
+            let mut backup_entry = None;
+            while let Some(entry) = reader.next_entry().await.expect("read long entry") {
+                if entry.file_name() == "xl.meta.bkp" {
+                    backup_entry = Some(entry);
+                }
+            }
+            let mut backup_entry = backup_entry.expect("backup entry present");
+            backup_entry.file_type = None;
+
+            // Nested symlink metadata follows through two overlong directory components.
+            let nested_link = child_path.join("nested").join("rel-link");
+            let link_meta = metadata(nested_link.to_str().expect("nested link"))
+                .await
+                .expect("follow nested symlink");
+            assert!(link_meta.is_file());
+            assert_eq!(link_meta.len(), 7);
+
+            unlinkat(&child_fd, "xl.meta.bkp", AtFlags::empty()).expect("unlink backup");
+            let err = backup_entry
+                .file_type()
+                .await
+                .expect_err("uncached unlinked entry must return NotFound");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
         });
     }
 }

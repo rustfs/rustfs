@@ -212,39 +212,23 @@ fn charged_ops(root: &std::path::Path) -> u64 {
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test]
-#[serial]
-async fn long_inline_rollback_directory_keeps_scanner_coverage() {
-    check_long_rollback(false).await;
-    check_long_rollback(true).await;
-}
-
-#[cfg(target_os = "macos")]
-async fn check_long_rollback(indexed: bool) {
+async fn create_long_rollback_fixture(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, String, String, std::fs::File, rustix::fd::OwnedFd, Vec<u8>) {
     use rustix::fs::{Mode, OFlags, mkdirat, openat};
     use std::io::Write as _;
 
-    let (mut scanner, root) = build_test_scanner().await;
-    let _guard = TestGuard::new(60, 100, &mut scanner, root.clone());
-    scanner.old_cache.info.name = "bucket".into();
-    scanner.new_cache.info.name = "bucket".into();
-    if indexed {
-        enable_checkpoint(&mut scanner);
-    }
-    scanner.is_erasure_mode = true;
-    bind_budget(&mut scanner, &root, 1_000_000);
-
     // The object metadata fits, but its temporary UUID subdirectory exceeds PATH_MAX.
     // LocalDisk resolves /var to /private/var on macOS. Size the key against its actual I/O root.
-    let bucket = tokio::fs::canonicalize(&root)
-        .await
-        .expect("resolve disk root")
-        .join("bucket");
-    let available = 1008 - bucket.as_os_str().len() - 1;
+    let bucket = tokio::fs::canonicalize(root).await.expect("resolve disk root").join("bucket");
+    let available = 1008_usize
+        .checked_sub(bucket.as_os_str().len().saturating_add(1))
+        .filter(|&len| len >= 2)
+        .expect("test temp dir path must leave room for object key under Darwin PATH_MAX");
     let mut key = format!("{}/", "a".repeat(95)).repeat((available - 1) / 96);
     key.push_str(&"z".repeat(available - key.len()));
     let metadata = metadata_for_object_version("bucket", &key, None);
-    write_test_object_metadata_bytes(&root, "bucket", &key, &metadata).await;
+    write_test_object_metadata_bytes(root, "bucket", &key, &metadata).await;
     let parent = std::fs::File::open(bucket.join(&key)).expect("open object");
     let name = Uuid::new_v4().to_string();
     mkdirat(&parent, name.as_str(), Mode::RWXU).expect("make rollback directory");
@@ -260,6 +244,30 @@ async fn check_long_rollback(indexed: bool) {
     );
     backup.write_all(&metadata).expect("write backup");
     drop(backup);
+    (bucket, key, name, parent, rollback, metadata)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[serial]
+async fn long_inline_rollback_directory_keeps_scanner_coverage() {
+    check_long_rollback(false).await;
+    check_long_rollback(true).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn check_long_rollback(indexed: bool) {
+    let (mut scanner, root) = build_test_scanner().await;
+    let _guard = TestGuard::new(60, 100, &mut scanner, root.clone());
+    scanner.old_cache.info.name = "bucket".into();
+    scanner.new_cache.info.name = "bucket".into();
+    if indexed {
+        enable_checkpoint(&mut scanner);
+    }
+    scanner.is_erasure_mode = true;
+    bind_budget(&mut scanner, &root, 1_000_000);
+
+    let (bucket, key, name, parent, _rollback, _metadata) = create_long_rollback_fixture(&root).await;
 
     scanner
         .scan_folder(
@@ -293,6 +301,8 @@ async fn check_long_rollback(indexed: bool) {
         let anchor = entry.anchor().expect("indexed entry");
         let mut resumed = native_io::ReadDir::open_at(path, anchor).await.expect("resume after backup");
         assert!(resumed.next_entry().await.expect("finish resumed listing").is_none());
+    } else {
+        assert!(entry.anchor().is_none(), "unindexed long-path read must not expose an anchor");
     }
 
     let link = Uuid::new_v4().to_string();
@@ -303,6 +313,232 @@ async fn check_long_rollback(indexed: bool) {
             .await
             .is_err()
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[serial]
+async fn long_inline_rollback_directory_resumes_checkpointed_scan() {
+    use crate::storage_api::owner::EcstoreDiskAPI;
+    use rustix::fs::{Mode, OFlags, openat};
+
+    for cold_resume in [false, true] {
+        let (mut scanner, root) = build_test_scanner().await;
+        let _guard = TestGuard::new(60, 100, &mut scanner, root.clone());
+        scanner.old_cache.info.name = "bucket".into();
+        scanner.new_cache.info.name = "bucket".into();
+        enable_checkpoint(&mut scanner);
+        scanner.is_erasure_mode = true;
+        bind_budget(&mut scanner, &root, 1_000_000);
+
+        let (bucket, key, name, _parent, rollback, _metadata) = create_long_rollback_fixture(&root).await;
+        for index in 0..70 {
+            let sidecar = format!("part.{index}.integrity.orphan");
+            let fd = openat(
+                &rollback,
+                sidecar.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .expect("create long-path sidecar");
+            drop(fd);
+        }
+
+        let directory = bucket.join(&key).join(&name);
+        assert!(directory.as_os_str().len() >= 1024);
+        let rollback_folder = format!("bucket/{key}/{name}");
+        let key_segments = u64::try_from(key.split('/').count()).expect("segment count");
+
+        let ctx = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(
+            &ctx,
+            crate::scanner_budget::ScannerCycleBudgetConfig {
+                // Walk down bucket -> key segments -> rollback UUID dir, then stop mid-listing inside rollback dir.
+                max_entries: Some(key_segments + 1 + 20),
+                ..Default::default()
+            },
+        );
+        scanner.budget = budget.clone();
+        let bucket_folder = CachedFolder {
+            name: "bucket".into(),
+            parent: None,
+            object_heal_prob_div: 1,
+        };
+        let mut into = DataUsageEntry::default();
+        let first = scanner.scan_folder(budget.token(), bucket_folder.clone(), &mut into).await;
+        assert!(first.is_err(), "first pass must interrupt inside long rollback directory");
+        assert_eq!(budget.reason(), Some(crate::scanner_budget::ScannerCycleBudgetReason::Entries));
+
+        let snapshot = scanner
+            .checkpoint_snapshot(&bucket_folder, &hash_path("bucket"), &into)
+            .expect("partial checkpoint inside long rollback directory");
+        let cursor = snapshot
+            .validated_raw_enumeration_cursor()
+            .expect("validated raw enumeration cursor");
+        assert_eq!(
+            cursor.parent, rollback_folder,
+            "checkpoint must resume specifically inside the >= PATH_MAX rollback directory"
+        );
+
+        let bytes = serde_json::to_vec(&snapshot).expect("serialize partial checkpoint");
+        let reloaded: DataUsageCache = serde_json::from_slice(&bytes).expect("reload partial checkpoint");
+        if cold_resume {
+            scanner.directory_checkpoints.clear();
+            for state in &reloaded.info.scan_directory_work {
+                scanner
+                    .directory_checkpoints
+                    .entry(state.parent().to_owned())
+                    .or_default()
+                    .insert(state.endpoint().to_owned(), Arc::new(std::sync::Mutex::new(Some(state.clone()))));
+            }
+            scanner.local_disk = new_disk(
+                &scanner.local_disk.endpoint(),
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+            )
+            .await
+            .expect("reopen cold scanner disk");
+        }
+        scanner.old_cache = reloaded.clone();
+        scanner.new_cache = reloaded;
+        scanner.raw_enumeration_progress.clear();
+        let resume_budget = ScannerCycleBudget::new_with_progress_tracking(&ctx, Default::default());
+        scanner.budget = resume_budget.clone();
+
+        scanner
+            .scan_folder(resume_budget.token(), bucket_folder, &mut DataUsageEntry::default())
+            .await
+            .expect("resume checkpointed scan through >= PATH_MAX rollback directory");
+        assert!(
+            !scanner.coverage_gap,
+            "resumed scan through >= PATH_MAX rollback directory must not record a coverage gap (cold={cold_resume})"
+        );
+        let total = scanner.new_cache.size_recursive("bucket").expect("retain bucket accounting");
+        assert_eq!((total.objects, total.size, total.failed_objects), (1, 1, 0));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[serial]
+async fn long_inline_rollback_directory_handles_concurrent_unlink_symlinks_and_special_files() {
+    use rustix::fs::{AtFlags, renameat, symlinkat, unlinkat};
+
+    let (mut scanner, root) = build_test_scanner().await;
+    let _guard = TestGuard::new(60, 100, &mut scanner, root.clone());
+    scanner.old_cache.info.name = "bucket".into();
+    scanner.new_cache.info.name = "bucket".into();
+    enable_checkpoint(&mut scanner);
+    scanner.is_erasure_mode = true;
+    bind_budget(&mut scanner, &root, 1_000_000);
+
+    let (bucket, key, name, parent, rollback, _metadata) = create_long_rollback_fixture(&root).await;
+    let directory = bucket.join(&key).join(&name);
+    assert!(directory.as_os_str().len() >= 1024);
+
+    // Populate symlinks (file, directory, dangling) and a non-regular FIFO inside >= PATH_MAX dir.
+    symlinkat("xl.meta.bkp", &rollback, "file-link").expect("create file symlink");
+    symlinkat(".", &rollback, "dir-link").expect("create directory symlink");
+    symlinkat("missing-target", &rollback, "dangling-link").expect("create dangling symlink");
+
+    let tmp_fifo = root.join("long-rollback-fifo");
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&tmp_fifo)
+        .status()
+        .expect("invoke mkfifo");
+    assert!(status.success(), "mkfifo must succeed");
+    let root_fd = std::fs::File::open(&root).expect("open test root");
+    renameat(&root_fd, "long-rollback-fifo", &rollback, "named-pipe").expect("move fifo into rollback dir");
+
+    // Also place a >= PATH_MAX symlink sibling at the object directory level pointing to the rollback dir.
+    let dir_link_name = Uuid::new_v4().to_string();
+    symlinkat(name.as_str(), &parent, dir_link_name.as_str()).expect("create rollback directory symlink");
+
+    scanner
+        .scan_folder(
+            CancellationToken::new(),
+            CachedFolder {
+                name: "bucket".into(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            &mut DataUsageEntry::default(),
+        )
+        .await
+        .expect("scan bucket with symlinks and special files inside >= PATH_MAX rollback dir");
+    assert!(
+        !scanner.coverage_gap,
+        "symlinks and special files inside >= PATH_MAX rollback dir must not cause a coverage gap"
+    );
+    let total = scanner.new_cache.size_recursive("bucket").expect("retain bucket accounting");
+    assert_eq!((total.objects, total.size, total.failed_objects), (1, 1, 0));
+
+    // Add a symlink loop to confirm native_io preserves ELOOP (not ENAMETOOLONG) on >= PATH_MAX paths.
+    symlinkat("loop-b", &rollback, "loop-a").expect("create loop symlink a");
+    symlinkat("loop-a", &rollback, "loop-b").expect("create loop symlink b");
+
+    // Verify direct classification of every entry class through ReadDir and native_io::metadata.
+    let path = directory.to_str().expect("long rollback path");
+    let mut reader = native_io::ReadDir::open(path, true).await.expect("open long rollback dir");
+    let mut seen = HashMap::new();
+    while let Some(entry) = reader.next_entry().await.expect("read entry") {
+        let ty = entry.file_type().await.expect("classify long-path entry");
+        seen.insert(entry.file_name().to_string_lossy().into_owned(), ty);
+    }
+    assert!(seen["xl.meta.bkp"].is_file());
+    assert!(seen["file-link"].is_symlink());
+    assert!(seen["dir-link"].is_symlink());
+    assert!(seen["dangling-link"].is_symlink());
+    assert!(seen["loop-a"].is_symlink());
+    assert!(!seen["named-pipe"].is_dir() && !seen["named-pipe"].is_file() && !seen["named-pipe"].is_symlink());
+
+    assert!(
+        native_io::metadata(directory.join("file-link").to_str().expect("file link path"))
+            .await
+            .expect("follow file symlink")
+            .is_file()
+    );
+    assert!(
+        native_io::metadata(directory.join("dir-link").to_str().expect("dir link path"))
+            .await
+            .expect("follow dir symlink")
+            .is_dir()
+    );
+    assert_eq!(
+        native_io::metadata(directory.join("dangling-link").to_str().expect("dangling link path"))
+            .await
+            .expect_err("dangling symlink must be NotFound")
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        native_io::metadata(directory.join("loop-a").to_str().expect("loop link path"))
+            .await
+            .expect_err("symlink loop must preserve ELOOP")
+            .raw_os_error(),
+        Some(rustix::io::Errno::LOOP.raw_os_error())
+    );
+
+    // Recorded cold marker classification before and after concurrent unlink of xl.meta.bkp.
+    let recorded = native_io::DirEntry::recorded(Arc::from(directory.as_path()), "xl.meta.bkp".into(), None);
+    assert!(recorded.file_type().await.expect("recorded backup before unlink").is_file());
+
+    unlinkat(&rollback, "xl.meta.bkp", AtFlags::empty()).expect("concurrently unlink xl.meta.bkp");
+    let err = recorded
+        .file_type()
+        .await
+        .expect_err("unlinked >= PATH_MAX backup must fail with NotFound");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::NotFound,
+        "concurrent unlink must return NotFound, not ENAMETOOLONG: {err}"
+    );
+    let meta_err = native_io::metadata(directory.join("xl.meta.bkp").to_str().expect("unlinked backup path"))
+        .await
+        .expect_err("metadata on unlinked >= PATH_MAX backup must fail with NotFound");
+    assert_eq!(meta_err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[tokio::test]
