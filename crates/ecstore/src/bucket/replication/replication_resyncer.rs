@@ -3624,14 +3624,39 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 let fenced_owed = scoped.as_ref().map(|replay| replay.fence.configured());
                 deleted_target_arns(&bucket, &previous_state, &rinfos, fenced_owed).await
             };
-            // Another attempt may have given a target up while this one was
-            // queued. Having reached it must not put it back on the marker.
+            // A marker that records other targets but not this one may have lost
+            // it: another attempt gave it up while this one was queued. (An MRF
+            // replay does not know what was recorded when it was queued.) Its
+            // result is recorded only if the target is known to be owed. While
+            // that cannot be read, a failure leaves no trace on the marker for
+            // the scanner to find, so the caller has to keep the delete. A
+            // manual resync names its target itself.
+            let mut unrecorded_failure = false;
             if current_dobj.is_some()
-                && let Some(queued) = dobj.delete_object.replication_state.as_ref()
-                && queued.targets.keys().any(|arn| !previous_state.targets.contains_key(arn))
-                && let Some(owed) = owed_replication_arns(&bucket).await
+                && resync_marker.is_none()
+                && !previous_state.targets.is_empty()
+                && rinfos
+                    .targets
+                    .iter()
+                    .any(|target| !previous_state.targets.contains_key(&target.arn))
             {
-                gone_targets.extend(lost_target_arns(&queued.targets, &previous_state, Some(&owed)));
+                let owed = owed_replication_arns(&bucket).await;
+                for target in &rinfos.targets {
+                    if previous_state.targets.contains_key(&target.arn)
+                        || owed.as_ref().is_some_and(|owed| owed.contains(&target.arn))
+                    {
+                        continue;
+                    }
+                    gone_targets.insert(target.arn.clone());
+                    unrecorded_failure |= owed.is_none() && target.replication_status != ReplicationStatusType::Completed;
+                    // The target keeps the marker, and a later purge needs the
+                    // version id that it assigned.
+                    if let Some(version_id) = target.target_delete_marker_version_id.clone() {
+                        previous_state
+                            .target_delete_marker_version_ids
+                            .insert(target.arn.clone(), version_id);
+                    }
+                }
             }
             let dropped_results = drop_deleted_target_results(&mut rinfos, &gone_targets);
             let expected_targets = expected_targets - dropped_results;
@@ -3792,7 +3817,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 }
             };
 
-            if !state_persisted {
+            if !state_persisted || unrecorded_failure {
                 // The targets were driven, but the result never reached the source
                 // metadata, so a scanner pass would still see the pre-attempt state.
                 return DeleteReplicationAttempt::SourceDeferred;
@@ -10880,23 +10905,32 @@ mod tests {
     }
 
     /// A marker task queued for two targets reaches one that another attempt
-    /// has given up since. Its result is recorded only if that target's rule
-    /// came back in between.
+    /// has given up since. Its result is recorded only if that target is known
+    /// to be owed again. While the configuration cannot be read, a failure that
+    /// was not recorded keeps the delete for a later attempt. An MRF replay
+    /// follows the same rule, though it does not know what was recorded before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_marker_attempt_does_not_restore_a_target_given_up_since() {
         use super::super::replication_storage_boundary::ObjectOperations;
-        use ReplicationStatusType::{Completed, Pending};
+        use ReplicationStatusType::{Completed, Failed, Pending};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let bucket = format!("marker-lost-{}", Uuid::new_v4());
         let kept = "arn:rustfs:replication::kept:dst";
         let (_dirs, store) = install_owed_targets(&bucket, &[kept]).await;
-        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
-            empty_response(if line.starts_with("HEAD ") {
-                "404 Not Found"
-            } else {
-                "204 No Content"
-            })
+        let refusing = Arc::new(AtomicBool::new(false));
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, {
+            let refusing = refusing.clone();
+            move |line| {
+                if line.starts_with("HEAD ") {
+                    empty_response("404 Not Found")
+                } else if refusing.load(Ordering::SeqCst) {
+                    empty_response("403 Forbidden")
+                } else {
+                    empty_response("204 No Content")
+                }
+            }
         });
         let mut lost = test_target_client(endpoint.clone());
         Arc::get_mut(&mut lost).expect("unique test client").source_bucket = bucket.clone();
@@ -10904,66 +10938,74 @@ mod tests {
         let client = Arc::get_mut(&mut settled).expect("unique test client");
         client.source_bucket = bucket.clone();
         client.arn = kept.to_owned();
-        for owed_again in [false, true] {
-            let object = format!("marker-{owed_again}");
-            let mut owed = vec![kept];
-            if owed_again {
-                owed.push(&lost.arn);
+        for owed_again in [Some(false), Some(true), None] {
+            match owed_again {
+                Some(false) => set_owed_targets(&store, &bucket, &[kept]).await,
+                Some(true) => set_owed_targets(&store, &bucket, &[kept, &lost.arn]).await,
+                None => make_owed_targets_unreadable(&store, &bucket).await,
             }
-            set_owed_targets(&store, &bucket, &owed).await;
-            let marker = store
-                .delete_object(
-                    &bucket,
-                    &object,
-                    ObjectOptions {
-                        versioned: true,
-                        delete_replication: Some(ReplicationState {
-                            replication_status_internal: Some(format!("{kept}=COMPLETED;")),
-                            targets: HashMap::from([(kept.to_owned(), Completed)]),
+            for (fails, replay) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("owed again: {owed_again:?}, target fails: {fails}, MRF replay: {replay}");
+                let object = format!("marker-{owed_again:?}-{fails}-{replay}");
+                refusing.store(fails, Ordering::SeqCst);
+                let marker = store
+                    .delete_object(
+                        &bucket,
+                        &object,
+                        ObjectOptions {
+                            versioned: true,
+                            delete_replication: Some(ReplicationState {
+                                replication_status_internal: Some(format!("{kept}=COMPLETED;")),
+                                targets: HashMap::from([(kept.to_owned(), Completed)]),
+                                ..Default::default()
+                            }),
                             ..Default::default()
-                        }),
+                        },
+                    )
+                    .await
+                    .expect("create source marker");
+                let version = marker.version_id.expect("marker version");
+                let both = [kept.to_owned(), lost.arn.clone()];
+                let mut state = ReplicationState {
+                    replicate_decision_str: replicate_decision_for_admitted_targets(&both).to_string(),
+                    ..Default::default()
+                };
+                if !replay {
+                    state.merge_target_statuses(&both.map(|arn| (arn, Pending)).into());
+                }
+                let task = DeletedObjectReplicationInfo {
+                    bucket: bucket.clone(),
+                    delete_object: ReplicationDeletedObject {
+                        object_name: object.clone(),
+                        delete_marker: true,
+                        delete_marker_version_id: Some(version),
+                        delete_marker_mtime: marker.mod_time,
+                        replication_state: Some(state),
                         ..Default::default()
                     },
-                )
-                .await
-                .expect("create source marker");
-            let version = marker.version_id.expect("marker version");
-            let both = [kept.to_owned(), lost.arn.clone()];
-            let task = DeletedObjectReplicationInfo {
-                bucket: bucket.clone(),
-                delete_object: ReplicationDeletedObject {
-                    object_name: object.clone(),
-                    delete_marker: true,
-                    delete_marker_version_id: Some(version),
-                    delete_marker_mtime: marker.mod_time,
-                    replication_state: Some(ReplicationState {
-                        replicate_decision_str: replicate_decision_for_admitted_targets(&both).to_string(),
-                        replication_status_internal: Some(format!("{kept}=PENDING;{}=PENDING;", lost.arn)),
-                        targets: both.map(|arn| (arn, Pending)).into(),
-                        ..Default::default()
-                    }),
+                    op_type: ReplicationType::Heal,
                     ..Default::default()
-                },
-                op_type: ReplicationType::Heal,
-                ..Default::default()
-            };
-            // Both, since looking up a target without a client reloads the
-            // bucket's targets and drops the test clients.
-            for client in [&settled, &lost] {
-                register_test_target(client).await;
+                };
+                // Both, since looking up a target without a client reloads the
+                // bucket's targets and drops the test clients.
+                for client in [&settled, &lost] {
+                    register_test_target(client).await;
+                }
+                let expected = match owed_again {
+                    Some(true) if fails => DeleteReplicationAttempt::Unfinished,
+                    None if fails => DeleteReplicationAttempt::SourceDeferred,
+                    _ => DeleteReplicationAttempt::Completed,
+                };
+                assert_eq!(replicate_delete_attempt(&task, store.clone(), false).await, expected, "{case}");
+                let source = read_source_delete_marker(&*store, &bucket, &object, version)
+                    .await
+                    .expect("source marker");
+                let mut recorded = HashMap::from([(kept.to_owned(), Completed)]);
+                if owed_again == Some(true) {
+                    recorded.insert(lost.arn.clone(), if fails { Failed } else { Completed });
+                }
+                assert_eq!(source.replication_state().targets, recorded, "{case}");
             }
-            assert_eq!(
-                replicate_delete_attempt(&task, store.clone(), false).await,
-                DeleteReplicationAttempt::Completed
-            );
-            let source = read_source_delete_marker(&*store, &bucket, &object, version)
-                .await
-                .expect("source marker");
-            assert_eq!(
-                source.replication_state().targets,
-                owed.iter().map(|arn| ((*arn).to_owned(), Completed)).collect(),
-                "owed again: {owed_again}"
-            );
         }
         stop_scripted_target_server(&endpoint);
         let seen = server.join().expect("target requests");
@@ -12753,6 +12795,20 @@ mod tests {
             owed_replication_arns(bucket).await,
             Some(arns.iter().map(|arn| (*arn).to_owned()).collect())
         );
+    }
+
+    /// Break the stored configuration, so that what the bucket owes cannot be
+    /// told.
+    async fn make_owed_targets_unreadable(store: &Arc<ReplicationObjectStore>, bucket: &str) {
+        use super::super::replication_metadata_boundary::{bucket_metadata_sys_of, set_bucket_metadata_in};
+
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let mut metadata = (*sys.read().await.get(bucket).await.expect("bucket metadata")).clone();
+        metadata.replication_config_xml = b"<ReplicationConfiguration><Rule>".to_vec();
+        set_bucket_metadata_in(&store.ctx, metadata)
+            .await
+            .expect("install broken replication configuration");
+        assert_eq!(owed_replication_arns(bucket).await, None);
     }
 
     /// Install the configuration under a mixed fixture, keeping its clients.
