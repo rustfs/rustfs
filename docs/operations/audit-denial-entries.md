@@ -27,13 +27,11 @@ With audit enabled (`RUSTFS_AUDIT_ENABLE=true`), a request refused by the author
 
 ## Rate limit
 
-A caller can cause denials at will, so the number of entries is bounded by a process-wide token bucket per caller class. The burst equals the per-second rate.
+A caller can cause denials at will, so the number of entries is bounded by a process-wide token bucket. Authenticated callers have a per-access-key bucket with the authenticated rate, bounded to the most recent 1024 principals (evicting the oldest entry); anonymous callers share one class bucket. Each bucket's burst equals its per-second rate.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `RUSTFS_AUDIT_DENIAL_RATE` | `50` | Entries per second for authenticated callers. `0` turns denial entries off for them. |
+| `RUSTFS_AUDIT_DENIAL_RATE` | `50` | Entries per second for each authenticated access key. `0` turns denial entries off for them. |
 | `RUSTFS_AUDIT_DENIAL_ANONYMOUS_RATE` | `5` | Entries per second for anonymous callers. `0` turns denial entries off for them. |
 
-Denials dropped by the limit are counted per caller class, and the count is reported in `tags.suppressedDenials` on the next entry of the same class that is let through. The limit is per process, not per node group.
-
-Trade-off: all authenticated callers share one bucket. A valid, low-privilege account that causes more denials per second than `RUSTFS_AUDIT_DENIAL_RATE` can use up the budget and crowd out other principals' denial entries during that time. Its own drops are still counted in `tags.suppressedDenials`, so the loss is visible, but the other principals' denials in that window are not recorded. A per-principal sub-limit would remove this and is a follow-up, not part of this change.
+Denials dropped by the limit are counted per bucket, and the count is reported in `tags.suppressedDenials` on the next entry from that bucket that is let through. The limit is per process, not per node group. A noisy authenticated account cannot exhaust another principal's budget; evicting an inactive principal after 1024 newer access keys resets that principal's suppressed count.

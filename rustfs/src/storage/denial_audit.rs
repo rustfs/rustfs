@@ -27,11 +27,15 @@ use rustfs_audit::{AuditEntry, global::AuditLogger};
 use rustfs_policy::policy::action::Action;
 use rustfs_s3_types::S3Result;
 use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Tag on an entry that reports how many denials were suppressed since the previous entry.
 pub(crate) const SUPPRESSED_DENIALS_TAG: &str = "suppressedDenials";
+
+/// Upper bound on the number of per-access-key authenticated buckets retained at once.
+const MAX_PRINCIPAL_BUCKETS: usize = 1024;
 
 struct Bucket {
     rate: f64,
@@ -76,6 +80,9 @@ impl Bucket {
 
 struct LimiterState {
     authenticated: Bucket,
+    authenticated_rate: u64,
+    principals: HashMap<String, Bucket>,
+    principal_order: VecDeque<String>,
     anonymous: Bucket,
     last: Instant,
 }
@@ -99,6 +106,9 @@ impl DenialRateLimiter {
         Self {
             state: Mutex::new(LimiterState {
                 authenticated: Bucket::new(authenticated_rate),
+                authenticated_rate,
+                principals: HashMap::new(),
+                principal_order: VecDeque::new(),
                 anonymous: Bucket::new(anonymous_rate),
                 last: now,
             }),
@@ -106,17 +116,43 @@ impl DenialRateLimiter {
     }
 
     pub(crate) fn admit(&self, anonymous: bool, now: Instant) -> Admission {
+        self.admit_for(anonymous, None, now)
+    }
+
+    /// Admits one denial for `principal`. Authenticated callers with an access key get a
+    /// dedicated bucket (bounded to [`MAX_PRINCIPAL_BUCKETS`] entries, evicting the oldest key),
+    /// so one noisy account cannot starve the denial audit entries of other principals.
+    pub(crate) fn admit_for(&self, anonymous: bool, principal: Option<&str>, now: Instant) -> Admission {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let elapsed = now.saturating_duration_since(state.last).as_secs_f64();
         state.last = now.max(state.last);
         state.authenticated.refill(elapsed);
         state.anonymous.refill(elapsed);
+        for bucket in state.principals.values_mut() {
+            bucket.refill(elapsed);
+        }
 
         if anonymous {
-            state.anonymous.admit()
-        } else {
-            state.authenticated.admit()
+            return state.anonymous.admit();
         }
+        let Some(principal) = principal.filter(|key| !key.is_empty()) else {
+            return state.authenticated.admit();
+        };
+        if !state.principals.contains_key(principal) {
+            if state.principal_order.len() >= MAX_PRINCIPAL_BUCKETS
+                && let Some(evicted) = state.principal_order.pop_front()
+            {
+                state.principals.remove(&evicted);
+            }
+            let rate = state.authenticated_rate;
+            state.principal_order.push_back(principal.to_owned());
+            state.principals.insert(principal.to_owned(), Bucket::new(rate));
+        }
+        state
+            .principals
+            .get_mut(principal)
+            .expect("the principal bucket was just inserted")
+            .admit()
     }
 }
 
@@ -184,7 +220,11 @@ impl DenialAuditor {
 
     /// Audits a denial for a request an owned edge decoded into `view`.
     pub(crate) fn audit_owned(&self, view: &AuditRequestView<'_>, action: &Action, reason: &'static str, scope: DenialScope) {
-        self.audit_if_admitted(view.req_info.is_none_or(|info| info.cred.is_none()), || {
+        let principal = view
+            .req_info
+            .and_then(|info| info.cred.as_ref())
+            .map(|cred| cred.access_key.as_str());
+        self.audit_if_admitted_for(principal.is_none(), principal, || {
             (view.request_context(), authorization_denial_entry_for_view(view, action, reason, scope))
         });
     }
@@ -195,10 +235,19 @@ impl DenialAuditor {
 
     /// Build and publish one confirmed refusal under the shared suppression budget.
     pub(crate) fn audit_if_admitted(&self, anonymous: bool, build: impl FnOnce() -> (Option<RequestContext>, AuditEntry)) {
+        self.audit_if_admitted_for(anonymous, None, build);
+    }
+
+    fn audit_if_admitted_for(
+        &self,
+        anonymous: bool,
+        principal: Option<&str>,
+        build: impl FnOnce() -> (Option<RequestContext>, AuditEntry),
+    ) {
         if !self.enabled() {
             return;
         }
-        let Admission::Emit { suppressed } = self.limiter.admit(anonymous, (self.clock)()) else {
+        let Admission::Emit { suppressed } = self.limiter.admit_for(anonymous, principal, (self.clock)()) else {
             return;
         };
         let (context, mut entry) = build();
@@ -259,7 +308,7 @@ impl BulkDenialAudit {
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, DenialRateLimiter};
+    use super::{Admission, DenialRateLimiter, MAX_PRINCIPAL_BUCKETS};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -295,6 +344,48 @@ mod tests {
         let limiter = DenialRateLimiter::new(2, 0, t0);
         assert_eq!(limiter.admit(true, t0), Admission::Suppress);
         assert_eq!(limiter.admit(false, t0), Admission::Emit { suppressed: 0 });
+    }
+
+    #[test]
+    fn noisy_principal_does_not_starve_another_authenticated_principal() {
+        let t0 = Instant::now();
+        let limiter = DenialRateLimiter::new(2, 1, t0);
+        assert_eq!(limiter.admit_for(false, Some("noisy"), t0), Admission::Emit { suppressed: 0 });
+        assert_eq!(limiter.admit_for(false, Some("noisy"), t0), Admission::Emit { suppressed: 0 });
+        for _ in 0..5 {
+            assert_eq!(limiter.admit_for(false, Some("noisy"), t0), Admission::Suppress);
+        }
+        assert_eq!(limiter.admit_for(false, Some("quiet"), t0), Admission::Emit { suppressed: 0 });
+        assert_eq!(limiter.admit_for(false, Some("quiet"), t0), Admission::Emit { suppressed: 0 });
+        assert_eq!(limiter.admit_for(false, Some("quiet"), t0), Admission::Suppress);
+        assert_eq!(
+            limiter.admit_for(false, Some("noisy"), t0 + Duration::from_secs(1)),
+            Admission::Emit { suppressed: 5 },
+            "suppressed counts stay with the principal that was suppressed"
+        );
+        assert_eq!(
+            limiter.admit_for(false, Some("quiet"), t0 + Duration::from_secs(1)),
+            Admission::Emit { suppressed: 1 }
+        );
+    }
+
+    #[test]
+    fn principal_bucket_map_is_bounded_and_evicts_oldest() {
+        let t0 = Instant::now();
+        let limiter = DenialRateLimiter::new(10, 1, t0);
+        for index in 0..(MAX_PRINCIPAL_BUCKETS + 10) {
+            let key = format!("principal-{index}");
+            assert_eq!(limiter.admit_for(false, Some(&key), t0), Admission::Emit { suppressed: 0 });
+        }
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.principals.len(), MAX_PRINCIPAL_BUCKETS);
+        assert_eq!(state.principal_order.len(), MAX_PRINCIPAL_BUCKETS);
+        assert!(!state.principals.contains_key("principal-0"));
+        assert!(
+            state
+                .principals
+                .contains_key(&format!("principal-{}", MAX_PRINCIPAL_BUCKETS + 9))
+        );
     }
 
     #[test]
