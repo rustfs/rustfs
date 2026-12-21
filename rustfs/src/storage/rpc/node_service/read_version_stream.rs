@@ -145,7 +145,7 @@ impl ReadVersionService for Service {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ReadVersionStreamRequest, validate_frame};
     use rustfs_protos::proto_gen::node_service::ReadVersionRequest;
 
     proptest::proptest! {

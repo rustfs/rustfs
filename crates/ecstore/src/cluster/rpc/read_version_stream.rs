@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{
-    client::{peer_authenticated_boot_epoch_for_addr, probe_authenticated_peer_boot_epoch_for_addr, read_stream_client},
-    spawn_background_monitor,
+use super::spawn_background_monitor;
+use crate::cluster::rpc::client::{
+    peer_authenticated_boot_epoch_for_addr, probe_authenticated_peer_boot_epoch_for_addr, read_stream_client,
 };
 use crate::disk::error::{DiskError, Result};
 use rustfs_common::{GrpcConnectionSnapshot, GrpcConnectionState};
