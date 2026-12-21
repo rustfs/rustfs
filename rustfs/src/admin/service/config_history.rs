@@ -230,6 +230,9 @@ pub(crate) fn is_sensitive_key_name(key: &str) -> bool {
         || normalized == "private_key"
         || normalized.ends_with("_private_key")
         || normalized == BASE_DSN_STRING
+        || normalized.ends_with("_dsn_string")
+        || normalized == "dsn"
+        || normalized.ends_with("_dsn")
 }
 
 pub(crate) fn render_entry_value(entry: &KV, redact_secrets: bool) -> String {
