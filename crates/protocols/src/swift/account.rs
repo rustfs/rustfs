@@ -206,20 +206,31 @@ pub async fn update_account_metadata(
     update_swift_bucket_tagging(bucket_name, |current| update.apply_to_tags(current, ACCOUNT_META_TAG_PREFIX)).await
 }
 
-/// Build a tenant-scoped credential for a validated TempURL request.
-///
-/// TempURL signatures are validated before any user credentials exist. The
-/// resulting credential carries only the account's project id so the object
-/// storage helpers enforce tenant isolation without requiring a user token.
+const FORMPOST_ACCESS_KEY_PREFIX: &str = "swift-formpost:";
 pub(crate) const TEMPURL_ACCESS_KEY_PREFIX: &str = "swift-tempurl:";
 
-/// Returns true when the credentials are the synthetic account-scoped identity
-/// created for a validated TempURL request rather than an authenticated user.
-pub(crate) fn is_tempurl_credentials(credentials: &Credentials) -> bool {
-    credentials.access_key.starts_with(TEMPURL_ACCESS_KEY_PREFIX)
+/// Build account-scoped credentials for an unauthenticated signed FormPost upload.
+///
+/// FormPost authorizes the request with the account TempURL key rather than a
+/// Keystone token. The resulting identity carries only the URL account's
+/// project so object writes still pass account validation and container ACL
+/// checks (with no user id, only account-level or default grants apply).
+pub(crate) fn account_scoped_credentials(account: &str) -> SwiftResult<Credentials> {
+    signed_account_credentials(account, FORMPOST_ACCESS_KEY_PREFIX)
 }
 
+/// Signed requests without a Keystone token carry only a synthetic account identity.
+pub(crate) fn is_signed_account_credentials(credentials: &Credentials) -> bool {
+    credentials.access_key.starts_with(TEMPURL_ACCESS_KEY_PREFIX)
+        || credentials.access_key.starts_with(FORMPOST_ACCESS_KEY_PREFIX)
+}
+
+/// Build a tenant-scoped credential for a validated TempURL request.
 pub(crate) fn tempurl_account_credentials(account: &str) -> SwiftResult<Credentials> {
+    signed_account_credentials(account, TEMPURL_ACCESS_KEY_PREFIX)
+}
+
+fn signed_account_credentials(account: &str, access_key_prefix: &str) -> SwiftResult<Credentials> {
     let project_id = account
         .strip_prefix("AUTH_")
         .filter(|project| !project.is_empty())
@@ -227,7 +238,7 @@ pub(crate) fn tempurl_account_credentials(account: &str) -> SwiftResult<Credenti
     let mut claims = HashMap::new();
     claims.insert("keystone_project_id".to_string(), serde_json::json!(project_id));
     Ok(Credentials {
-        access_key: format!("{TEMPURL_ACCESS_KEY_PREFIX}{project_id}"),
+        access_key: format!("{access_key_prefix}{project_id}"),
         claims: Some(claims),
         ..Default::default()
     })

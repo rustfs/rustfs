@@ -331,6 +331,34 @@ async fn handle_swift_request(
         };
     }
 
+    // FormPost is authorized by the account TempURL key signature, not by a
+    // Keystone token, so it must be handled before the authentication gate.
+    if let SwiftRoute::Container {
+        ref account,
+        ref container,
+        method: Method::POST,
+    } = route
+        && let Some(content_type) = parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+        && super::formpost::is_formpost_content_type(content_type)
+    {
+        let boundary = super::formpost::parse_boundary(content_type)
+            .ok_or_else(|| SwiftError::BadRequest("Invalid Content-Type for FormPost".to_string()))?;
+        let account = account.clone();
+        let container = container.clone();
+        let credentials = match credentials {
+            Some(credentials) => credentials,
+            None => super::account::account_scoped_credentials(&account)?,
+        };
+        let request_headers = parts.headers.clone();
+        return match handle_formpost_request(&account, &container, &parts.headers, &boundary, body, &credentials).await {
+            Ok(response) => Ok(inject_cors_headers(response, Some(&container), &account, &credentials, &request_headers).await),
+            Err(error) => Err(error),
+        };
+    }
+
     // No TempURL or TempURL validation failed - require normal authentication
     let credentials = credentials.ok_or_else(|| SwiftError::Unauthorized("Authentication required".to_string()))?;
 
@@ -365,6 +393,31 @@ async fn handle_swift_request(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Handle a Swift FormPost container upload. The caller has already resolved
+/// the authenticated identity or the account-scoped identity for a signed
+/// anonymous upload.
+async fn handle_formpost_request(
+    account: &str,
+    container: &str,
+    headers: &http::HeaderMap,
+    boundary: &str,
+    body: SwiftRequestBody,
+    credentials: &Credentials,
+) -> Result<Response<Body>, SwiftError> {
+    let tempurl_key = super::account::get_tempurl_key(account, &None).await?;
+    let Some(tempurl_key) = tempurl_key else {
+        return Err(SwiftError::Unauthorized("TempURL key not configured for FormPost".to_string()));
+    };
+    // Collect the multipart body under the shared streaming cap before parsing
+    // or validating the signature.
+    check_declared_body_limit(headers, super::formpost::MAX_FORMPOST_BODY_SIZE, "FormPost request body")?;
+    let body_bytes = collect_limited_body(body, super::formpost::MAX_FORMPOST_BODY_SIZE, "FormPost request body").await?;
+    let path = format!("/v1/{}/{}", account, container);
+
+    super::formpost::handle_formpost_with_boundary(account, container, &path, boundary, &body_bytes, &tempurl_key, credentials)
+        .await
 }
 
 /// Handle TempURL-authenticated object requests
@@ -622,42 +675,8 @@ async fn handle_authenticated_request(
                         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))?)
                 }
                 Method::POST => {
-                    // Check for FormPost (multipart/form-data upload)
-                    if let Some(content_type) = headers.get("content-type")
-                        && let Ok(ct_str) = content_type.to_str()
-                        && ct_str.starts_with("multipart/form-data")
-                    {
-                        // FormPost upload - get TempURL key for signature validation
-                        let tempurl_key = super::account::get_tempurl_key(&account, &Some(credentials.clone())).await?;
-
-                        return if let Some(key) = tempurl_key {
-                            // Collect body for multipart parsing under a hard streaming cap
-                            check_declared_body_limit(
-                                &headers,
-                                super::formpost::MAX_FORMPOST_BODY_SIZE,
-                                "FormPost request body",
-                            )?;
-                            let body_bytes =
-                                collect_limited_body(body, super::formpost::MAX_FORMPOST_BODY_SIZE, "FormPost request body")
-                                    .await?;
-
-                            // Build path for signature validation
-                            let path = format!("/v1/{}/{}", account, container);
-
-                            super::formpost::handle_formpost(
-                                &account,
-                                &container,
-                                &path,
-                                ct_str,
-                                Vec::from(body_bytes),
-                                &key,
-                                &credentials,
-                            )
-                            .await
-                        } else {
-                            Err(SwiftError::Unauthorized("TempURL key not configured for FormPost".to_string()))
-                        };
-                    }
+                    // FormPost is routed before the authentication gate so signed
+                    // browser uploads work without a Keystone token.
 
                     // Check for versioning headers first
                     if let Some(versions_location) = headers.get("x-versions-location") {
