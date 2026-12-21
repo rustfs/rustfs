@@ -23,8 +23,9 @@
 //!
 //! Lease-bound tokens (AppRole) are kept fresh by a background renewal task
 //! (see [`VaultCredentialProvider::spawn_renewal_task`]): it renews at half the
-//! lease TTL, falls back to a fresh login when renewal is not possible, and
-//! keeps retrying after failures. If the token still reaches the configured
+//! lease TTL, falls back to a fresh login when renewal is not possible or no
+//! longer yields a full lease (the token is reaching its max TTL), and keeps
+//! retrying after failures. If the token still reaches the configured
 //! safety window before expiry, [`VaultCredentialProvider::current`] fails
 //! closed rather than handing out a token that may lapse mid-request.
 
@@ -204,6 +205,12 @@ pub(crate) trait TokenSource: fmt::Debug + Send + Sync {
             error: KmsError::invalid_operation("this token source does not support renewal"),
         })
     }
+
+    /// Whether [`TokenSource::acquire`] can yield a token with a lifetime of
+    /// its own, so logging in again outlives the current token's max TTL.
+    fn issues_new_tokens(&self) -> bool {
+        true
+    }
 }
 
 /// Token source for [`VaultAuthMethod::Token`]: always yields the token fixed
@@ -293,6 +300,10 @@ impl TokenSource for StaticToken {
             .await
             .map_err(|error| attempt_error("token renewal", error))?;
         Ok(TokenLease::from_auth(auth))
+    }
+
+    fn issues_new_tokens(&self) -> bool {
+        false
     }
 }
 
@@ -984,6 +995,12 @@ impl VaultCredentialProvider {
     /// caller that finds a newer generation already installed returns without
     /// touching Vault. Renewable tokens are renewed in place; anything else
     /// (or a failed renewal) falls back to a fresh login.
+    ///
+    /// A renewal that grants less than the previous lease means the token is
+    /// reaching its max TTL: every further renewal only returns what is left,
+    /// down into the safety window. The token is replaced right away, while the
+    /// renewed lease still leaves time to retry. That lease is installed first,
+    /// so a slow or failing login never costs the token that still works.
     pub(crate) async fn refresh(&self, observed: u64, cancel: &CancellationToken) -> Result<()> {
         let _guard = self.refresh_lock.lock().await;
         let current = self.snapshot();
@@ -1013,14 +1030,44 @@ impl VaultCredentialProvider {
             None
         };
 
-        let lease = match renewed {
-            Some(lease) => lease,
-            None => policy::execute("vault_login", OpClass::Auth, &self.policy.retry, cancel, || self.source.acquire()).await?,
+        let Some(renewed) = renewed else {
+            let lease = self.login(cancel).await?;
+            return self.install(current.generation + 1, &lease);
         };
 
+        let previous_ttl = current.lease.map(|lease| lease.ttl);
+        let renewed_ttl = renewed.lease_info().map(|lease| lease.ttl);
+        self.install(current.generation + 1, &renewed)?;
+
+        let capped = matches!((previous_ttl, renewed_ttl), (Some(previous), Some(renewed)) if renewed < previous);
+        if !capped || !self.source.issues_new_tokens() {
+            return Ok(());
+        }
+        match self.login(cancel).await {
+            Ok(lease) => self.install(current.generation + 2, &lease),
+            Err(error @ KmsError::OperationCancelled { .. }) => Err(error),
+            Err(error) => {
+                warn!(
+                    generation = current.generation + 1,
+                    remaining_ttl = ?renewed_ttl,
+                    error = %error,
+                    "Vault token is reaching its max TTL and a fresh login failed; keeping the renewed token until the next refresh"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// One login cycle under the login retry budget.
+    async fn login(&self, cancel: &CancellationToken) -> Result<TokenLease> {
+        policy::execute("vault_login", OpClass::Auth, &self.policy.retry, cancel, || self.source.acquire()).await
+    }
+
+    /// Make `lease` the current client generation. Callers hold `refresh_lock`.
+    fn install(&self, generation: u64, lease: &TokenLease) -> Result<()> {
         let client = self.settings.build_client(lease.expose())?;
         self.current.store(Arc::new(VaultClientHandle {
-            generation: current.generation + 1,
+            generation,
             client,
             issued_at: Instant::now(),
             lease: lease.lease_info(),
@@ -1759,6 +1806,258 @@ mod tests {
         assert!(handle.generation >= 1);
 
         task.shutdown().await;
+    }
+
+    /// Token source that enforces a max TTL the way Vault and OpenBao do: a
+    /// renewal succeeds with the lease capped to whatever is left of the max
+    /// TTL, and is only refused once nothing is left. Capped leases are
+    /// reported in whole seconds, and the refusal is an HTTP 500, which the
+    /// policy layer classifies as retryable.
+    #[derive(Debug)]
+    struct MaxTtlSource {
+        state: Arc<ScriptedState>,
+        ttl: Duration,
+        max_ttl: Duration,
+        logged_in_at: std::sync::Mutex<Instant>,
+        issues_new_tokens: bool,
+        login_delay: Duration,
+    }
+
+    impl MaxTtlSource {
+        fn lease(&self) -> Option<LeaseInfo> {
+            let logged_in_at = *self.logged_in_at.lock().expect("login instant mutex");
+            let remaining = self.max_ttl.saturating_sub(logged_in_at.elapsed());
+            let capped = Duration::from_secs(remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
+            (!capped.is_zero()).then_some(LeaseInfo {
+                ttl: capped.min(self.ttl),
+                renewable: true,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TokenSource for MaxTtlSource {
+        async fn acquire(&self) -> AttemptResult<TokenLease> {
+            let call = self.state.login_calls.fetch_add(1, Ordering::SeqCst);
+            if call > 0 {
+                tokio::time::sleep(self.login_delay).await;
+            }
+            if self.state.fail_login.load(Ordering::SeqCst) {
+                return Err(ScriptedSource::failure());
+            }
+            *self.logged_in_at.lock().expect("login instant mutex") = Instant::now();
+            Ok(TokenLease::new(format!("max-ttl-login-{call}"), self.lease()))
+        }
+
+        async fn renew(&self, _client: &VaultClient) -> AttemptResult<TokenLease> {
+            let call = self.state.renew_calls.fetch_add(1, Ordering::SeqCst);
+            match self.lease() {
+                Some(lease) => Ok(TokenLease::new(format!("max-ttl-renew-{call}"), Some(lease))),
+                None => Err(AttemptError {
+                    class: ErrorClass::RetryableStatus,
+                    error: KmsError::backend_error("past the max TTL, cannot renew (500)"),
+                }),
+            }
+        }
+
+        fn issues_new_tokens(&self) -> bool {
+            self.issues_new_tokens
+        }
+    }
+
+    /// Token TTL shared by the max-TTL tests; renewals run every 30 s.
+    const CAPPED_TTL: Duration = Duration::from_secs(60);
+
+    fn max_ttl_source(max_ttl: Duration) -> MaxTtlSource {
+        MaxTtlSource {
+            state: Arc::new(ScriptedState::default()),
+            ttl: CAPPED_TTL,
+            max_ttl,
+            logged_in_at: std::sync::Mutex::new(Instant::now()),
+            issues_new_tokens: true,
+            login_delay: Duration::ZERO,
+        }
+    }
+
+    async fn provider_for(
+        source: MaxTtlSource,
+        policy: VaultCredentialPolicy,
+    ) -> (Arc<VaultCredentialProvider>, Arc<ScriptedState>) {
+        let state = source.state.clone();
+        let provider = VaultCredentialProvider::new(test_settings(), Box::new(source), policy)
+            .await
+            .expect("max-TTL provider must build without a live Vault");
+        (Arc::new(provider), state)
+    }
+
+    async fn max_ttl_provider(max_ttl: Duration, safety_window: Duration) -> (Arc<VaultCredentialProvider>, Arc<ScriptedState>) {
+        provider_for(max_ttl_source(max_ttl), test_policy(safety_window, Duration::from_secs(5))).await
+    }
+
+    /// Poll the request gate for `period` and report how long it refused.
+    async fn refused_for(provider: &VaultCredentialProvider, period: Duration) -> Duration {
+        const STEP: Duration = Duration::from_millis(100);
+        let started = Instant::now();
+        let mut refused = Duration::ZERO;
+        while started.elapsed() < period {
+            tokio::time::sleep(STEP).await;
+            if provider.current().is_err() {
+                refused += STEP;
+            }
+        }
+        refused
+    }
+
+    /// Regression for rustfs/rustfs#10798: with a healthy Vault, a token
+    /// reaching its max TTL must never make the provider refuse requests.
+    #[tokio::test(start_paused = true)]
+    async fn test_max_ttl_never_interrupts_requests_while_login_works() {
+        // (max TTL, safety window). Renewals land at 30 s, 60 s, ..., so 90 s is
+        // the last max TTL whose first renewal still returns the full lease.
+        // The 29 s window is the widest one a renewal at half TTL can beat.
+        let cases = [(60, 10), (89, 10), (90, 10), (91, 10), (90, 1), (90, 29)];
+        let mut interrupted = Vec::new();
+        for (max_ttl, safety_window) in cases {
+            let (provider, _state) = max_ttl_provider(Duration::from_secs(max_ttl), Duration::from_secs(safety_window)).await;
+            let task = provider.spawn_renewal_task().expect("renewal task");
+            // Two max-TTL periods, so recovering once is not enough to pass.
+            let refused = refused_for(&provider, Duration::from_secs(2 * max_ttl + 30)).await;
+            task.shutdown().await;
+            if !refused.is_zero() {
+                interrupted.push(format!("max_ttl={max_ttl}s safety_window={safety_window}s refused for {refused:?}"));
+            }
+        }
+        assert!(interrupted.is_empty(), "requests were refused although login works: {interrupted:#?}");
+    }
+
+    /// One second below the boundary: the first renewal returns 59 s instead of
+    /// 60 s, so the token can no longer be extended and must be replaced now.
+    #[tokio::test(start_paused = true)]
+    async fn test_renewal_capped_by_max_ttl_logs_in_again() {
+        let (provider, state) = max_ttl_provider(Duration::from_secs(89), Duration::from_secs(10)).await;
+        let task = provider.spawn_renewal_task().expect("renewal task");
+
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(
+            state.login_calls.load(Ordering::SeqCst),
+            2,
+            "a renewal capped by the max TTL must trigger a fresh login"
+        );
+        assert_eq!(
+            provider.snapshot().lease.map(|lease| lease.ttl),
+            Some(CAPPED_TTL),
+            "the installed generation must carry a full lease"
+        );
+
+        task.shutdown().await;
+    }
+
+    /// Exactly at the boundary: the first renewal still returns the full lease,
+    /// so logging in again would only add load on Vault.
+    #[tokio::test(start_paused = true)]
+    async fn test_renewal_with_a_full_lease_does_not_log_in_again() {
+        let (provider, state) = max_ttl_provider(Duration::from_secs(90), Duration::from_secs(10)).await;
+        let task = provider.spawn_renewal_task().expect("renewal task");
+
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(state.renew_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.login_calls.load(Ordering::SeqCst),
+            1,
+            "an uncapped renewal must not trigger a fresh login"
+        );
+
+        task.shutdown().await;
+    }
+
+    /// A capped lease is still valid. While login is down it must stay in use
+    /// up to its own safety window (89 s minus 10 s), not the previous one's
+    /// (60 s minus 10 s).
+    #[tokio::test(start_paused = true)]
+    async fn test_capped_lease_stays_in_use_while_login_is_down() {
+        let (provider, state) = max_ttl_provider(Duration::from_secs(89), Duration::from_secs(10)).await;
+        state.fail_login.store(true, Ordering::SeqCst);
+        let task = provider.spawn_renewal_task().expect("renewal task");
+
+        let refused = refused_for(&provider, Duration::from_secs(78)).await;
+        assert_eq!(refused, Duration::ZERO, "a capped lease outside the safety window must be served");
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        provider
+            .current()
+            .expect_err("a capped lease inside the safety window must be refused");
+
+        task.shutdown().await;
+    }
+
+    /// The renewed lease must be in use while the login is still in flight: a
+    /// login stalled past the previous lease's safety window (at 50 s) must not
+    /// refuse requests that the renewed one (good until 79 s) can serve.
+    #[tokio::test(start_paused = true)]
+    async fn test_slow_login_does_not_withhold_the_capped_lease() {
+        let source = MaxTtlSource {
+            login_delay: Duration::from_secs(25),
+            ..max_ttl_source(Duration::from_secs(89))
+        };
+        let mut policy = test_policy(Duration::from_secs(10), Duration::from_secs(5));
+        policy.retry.attempt_timeout = Duration::from_secs(40);
+        policy.retry.op_deadline = Duration::from_secs(40);
+        let (provider, state) = provider_for(source, policy).await;
+        let task = provider.spawn_renewal_task().expect("renewal task");
+
+        assert_eq!(refused_for(&provider, Duration::from_secs(60)).await, Duration::ZERO);
+        assert_eq!(state.login_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.snapshot().lease.map(|lease| lease.ttl), Some(CAPPED_TTL));
+
+        task.shutdown().await;
+    }
+
+    /// A configured token cannot be replaced by logging in, so its capped lease
+    /// is kept and the provider still fails closed near the max TTL.
+    #[tokio::test(start_paused = true)]
+    async fn test_capped_static_token_is_not_logged_in_again() {
+        let source = MaxTtlSource {
+            issues_new_tokens: false,
+            ..max_ttl_source(Duration::from_secs(89))
+        };
+        let (provider, state) = provider_for(source, test_policy(Duration::from_secs(10), Duration::from_secs(5))).await;
+        let task = provider.spawn_renewal_task().expect("renewal task");
+
+        assert_eq!(refused_for(&provider, Duration::from_secs(78)).await, Duration::ZERO);
+        assert_eq!(state.login_calls.load(Ordering::SeqCst), 1, "a capped static token must not be re-read");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        provider.current().expect_err("the token must be refused near its max TTL");
+
+        task.shutdown().await;
+
+        let real = StaticToken::new(&test_settings(), TEST_TOKEN.to_string()).expect("static source");
+        assert!(!real.issues_new_tokens());
+    }
+
+    /// Login recovering while the capped lease is still usable must leave no gap.
+    #[tokio::test(start_paused = true)]
+    async fn test_login_recovering_before_max_ttl_leaves_no_gap() {
+        let (provider, state) = max_ttl_provider(Duration::from_secs(89), Duration::from_secs(10)).await;
+        state.fail_login.store(true, Ordering::SeqCst);
+        let task = provider.spawn_renewal_task().expect("renewal task");
+
+        let mut refused = refused_for(&provider, Duration::from_secs(50)).await;
+        state.fail_login.store(false, Ordering::SeqCst);
+        refused += refused_for(&provider, Duration::from_secs(60)).await;
+        assert_eq!(refused, Duration::ZERO, "login recovered 29 s before the safety window");
+
+        task.shutdown().await;
+    }
+
+    /// The gate closes at exactly `safety_window` before expiry, not later.
+    #[tokio::test(start_paused = true)]
+    async fn test_safety_window_boundary_is_inclusive() {
+        let (provider, _state) = max_ttl_provider(Duration::from_secs(90), Duration::from_secs(10)).await;
+
+        tokio::time::advance(Duration::from_secs(50) - Duration::from_millis(1)).await;
+        provider.current().expect("one millisecond outside the safety window");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        provider.current().expect_err("exactly at the safety window");
     }
 
     #[tokio::test(start_paused = true)]

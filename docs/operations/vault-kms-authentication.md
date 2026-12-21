@@ -67,6 +67,8 @@ RUSTFS_KMS_VAULT_APPROLE_SECRET_ID_FILE=/etc/rustfs/approle-secret-id
 
 RustFS logs in at startup, then renews the token at half its TTL in the background. If renewal fails (network, Vault sealed, token revoked), it falls back to a full re-login; if that also fails, it keeps retrying every few seconds until Vault recovers.
 
+When a token approaches `token_max_ttl`, Vault still accepts renewals but grants only the time that is left. RustFS treats a renewal that grants less than the previous lease as the end of that token and logs in again right away, so reaching the max TTL does not interrupt requests. If that login fails, the renewed token stays in use and the login is attempted again at the next refresh, half of the remaining lease later. A static token cannot be replaced this way: it is renewed until its max TTL and then fails closed.
+
 ### SecretID delivery and rotation
 
 Deliver the SecretID out of band (a secrets-manager-mounted file, an init-container writing `RUSTFS_KMS_VAULT_APPROLE_SECRET_ID_FILE`, or Vault response wrapping unwrapped by your deployment tooling). Treat it like a password: owner-readable file permissions, never in logs or shell history.
@@ -175,6 +177,7 @@ The window is a symptom threshold, not the fault itself: by the time it trips, r
 | --- | --- | --- |
 | Requests fail with `KMS credentials unavailable` | `Vault credential refresh failed; retrying until the credentials recover` (warn, repeated) | Vault unreachable/sealed, or the credential source is broken; the provider recovers on its own once refresh succeeds. Fix the cause; no restart needed. |
 | Renewal succeeded but re-login later fails | `Vault token renewal failed; falling back to a fresh login` followed by login errors | SecretID expired/revoked or AppRole role changed; rotate the secret_id file. |
+| Token replacement is failing ahead of the max TTL | `Vault token is reaching its max TTL and a fresh login failed; keeping the renewed token until the next refresh` (warn) | Requests still work, but fail closed once the remaining lease runs out. Same causes as a failed re-login: check the SecretID, role and auth mount. |
 | Token file mode error at startup or during polls | `has insecure permissions` in the error | Fix the sink `mode` (0600) and the file owner; the next poll heals the provider. |
 | Token file missing/empty errors | `Failed to read Vault token file` / `token file ... is empty` | Vault Agent down or sink misconfigured; restart the agent, the next poll heals the provider. |
 | Kubernetes login fails with a permission error | `Vault Kubernetes login failed` | The pod's ServiceAccount is not in the role's `bound_service_account_names`/`_namespaces`, or `auth/kubernetes/config` names the wrong API server. |
