@@ -644,7 +644,7 @@ impl DefaultMultipartUsecase {
             };
 
         let requested_part_number = opts.part_number.unwrap_or(0);
-        let complete_commit = spawn_traced_join({
+        let complete_commit = spawn_detached_mutation_owner({
             let store = Arc::clone(&store);
             let bucket = bucket.clone();
             let key = key.clone();

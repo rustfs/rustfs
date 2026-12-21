@@ -228,7 +228,7 @@ impl InternalPutObjectEvent {
         let event_args = builder
             .resp_elements(build_owned_event_resp_elements(headers, &request_context.request_id))
             .build();
-        spawn_background_with_context(Some(request_context), async move {
+        spawn_delivery_with_context(Some(request_context), async move {
             notify.notify(event_args).await;
         });
     }
@@ -725,7 +725,7 @@ impl DefaultObjectUsecase {
 
             // The spawned task owns the commit so a cancelled caller cannot leave
             // the bookkeeping half done.
-            let complete_commit = spawn_traced_join({
+            let complete_commit = spawn_detached_mutation_owner({
                 let store = Arc::clone(&store);
                 let bucket = bucket.clone();
                 let key = key.clone();

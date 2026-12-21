@@ -1658,12 +1658,13 @@ pub(crate) mod head_prefix {
 }
 
 pub(crate) mod helper {
+    pub(crate) use crate::storage::storage_api::helper_consumer::{
+        DetachedMutationOwnerGuard, OperationHelper, build_owned_event_resp_elements, run_owned_mutation,
+        spawn_background_with_context, spawn_delivery_with_context, spawn_detached_mutation_owner,
+    };
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::helper_consumer::{
         MutationCompletionProbe, capture_mutation_event_for_test, pause_committed_mutation_for_test,
-    };
-    pub(crate) use crate::storage::storage_api::helper_consumer::{
-        OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
     };
 }
 
@@ -1947,9 +1948,10 @@ pub(crate) mod multipart_usecase {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) use super::request_context;
     pub(crate) use super::{
-        access, bucket, compression, data_usage, error, helper, io, options, request_context, s3_api, set_disk, sse,
-        storage_class,
+        access, bucket, compression, data_usage, error, helper, io, options, s3_api, set_disk, sse, storage_class,
     };
     pub(crate) use crate::storage::storage_api::{
         ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,

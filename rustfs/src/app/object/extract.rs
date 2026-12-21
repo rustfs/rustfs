@@ -891,7 +891,7 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = T> + Send + 'static,
 {
-    let handle = spawn_traced_join(task);
+    let handle = spawn_detached_mutation_owner(task);
     async move {
         handle.await.map_err(|error| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("Snowball commit owner task failed: {error}"))
@@ -1103,7 +1103,7 @@ fn spawn_extract_notification_batch<F, Fut>(
     F: Fn(rustfs_notify::EventArgs) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    spawn_background_with_context(request_context, async move {
+    spawn_delivery_with_context(request_context, async move {
         for event in events {
             notify(event).await;
         }

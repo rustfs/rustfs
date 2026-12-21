@@ -83,7 +83,8 @@ use super::storage_api::object_usecase::error::{
 };
 use super::storage_api::object_usecase::head_prefix::{head_prefix_not_found_message, probe_prefix_has_children};
 use super::storage_api::object_usecase::helper::{
-    OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
+    DetachedMutationOwnerGuard, OperationHelper, build_owned_event_resp_elements, run_owned_mutation,
+    spawn_background_with_context, spawn_delivery_with_context, spawn_detached_mutation_owner,
 };
 use super::storage_api::object_usecase::io::{
     DynReader, EtagAlgorithm, HashReader, WritePlan, compression_metadata_value, wrap_reader,

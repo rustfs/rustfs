@@ -43,42 +43,90 @@ use tokio::runtime::{Builder, Handle};
 use tokio::sync::Notify;
 use tracing::{Instrument, info_span, warn};
 
-static ACTIVE_BACKGROUND_TASKS: AtomicUsize = AtomicUsize::new(0);
-static BACKGROUND_TASKS_IDLE: Notify = Notify::const_new();
-
-struct BackgroundTaskGuard;
-
-impl BackgroundTaskGuard {
-    fn acquire() -> Self {
-        ACTIVE_BACKGROUND_TASKS.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
+struct BackgroundTaskTracker {
+    active: AtomicUsize,
+    idle: Notify,
 }
 
-impl Drop for BackgroundTaskGuard {
-    fn drop(&mut self) {
-        if ACTIVE_BACKGROUND_TASKS.fetch_sub(1, Ordering::AcqRel) == 1 {
-            BACKGROUND_TASKS_IDLE.notify_waiters();
+impl BackgroundTaskTracker {
+    const fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            idle: Notify::const_new(),
         }
     }
-}
 
-/// Waits for background tasks spawned through [`spawn_background`] to finish, bounded by
-/// `timeout`. Returns `false` if the deadline elapsed first.
-pub(crate) async fn drain_background_tasks(timeout: Duration) -> bool {
-    tokio::time::timeout(timeout, async {
-        loop {
-            let notified = BACKGROUND_TASKS_IDLE.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if ACTIVE_BACKGROUND_TASKS.load(Ordering::Acquire) == 0 {
-                return;
+    fn enter(&self) -> BackgroundTaskGuard<'_> {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        BackgroundTaskGuard { tracker: self }
+    }
+
+    /// Waits until no task tracked by this tracker remains, bounded by `timeout`.
+    /// Returns `false` if the deadline elapsed first.
+    async fn wait_idle(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.idle.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
             }
-            notified.await;
+        })
+        .await
+        .is_ok()
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+struct BackgroundTaskGuard<'a> {
+    tracker: &'a BackgroundTaskTracker,
+}
+
+impl Drop for BackgroundTaskGuard<'_> {
+    fn drop(&mut self) {
+        if self.tracker.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.idle.notify_waiters();
         }
-    })
-    .await
-    .is_ok()
+    }
+}
+
+static DELIVERY_TASKS: BackgroundTaskTracker = BackgroundTaskTracker::new();
+static DETACHED_MUTATION_OWNER_TASKS: BackgroundTaskTracker = BackgroundTaskTracker::new();
+
+/// Keeps a detached storage mutation owner counted until its task and result are dropped.
+pub(crate) struct DetachedMutationOwnerGuard {
+    _guard: BackgroundTaskGuard<'static>,
+}
+
+impl DetachedMutationOwnerGuard {
+    pub(crate) fn acquire() -> Self {
+        let tracker: &'static BackgroundTaskTracker = &DETACHED_MUTATION_OWNER_TASKS;
+        Self { _guard: tracker.enter() }
+    }
+}
+
+/// Waits for audit/notification delivery tasks to finish, bounded by `timeout`.
+/// Returns `false` if the deadline elapsed first.
+pub(crate) async fn drain_background_deliveries(timeout: Duration) -> bool {
+    DELIVERY_TASKS.wait_idle(timeout).await
+}
+
+/// Waits for detached mutation owner tasks to finish, bounded by `timeout`.
+/// Returns `false` if the deadline elapsed first.
+pub(crate) async fn drain_detached_mutation_owners(timeout: Duration) -> bool {
+    DETACHED_MUTATION_OWNER_TASKS.wait_idle(timeout).await
+}
+
+#[cfg(test)]
+pub(crate) fn in_flight_delivery_tasks() -> usize {
+    DELIVERY_TASKS.in_flight()
 }
 
 /// The decoded request fields used to build an audit entry.
@@ -127,15 +175,13 @@ use crate::storage::storage_api::helper_consumer::StorageObjectInfo as ObjectInf
 
 /// Schedules an asynchronous task on the current runtime;
 /// if there is no runtime, creates a minimal runtime execution on a new thread.
+///
+/// Long-running background work (lifecycle scans, on-demand migration pulls, peer
+/// metadata RPCs) uses this entry point and is not part of shutdown delivery drain.
 pub(crate) fn spawn_background<F>(fut: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let guard = BackgroundTaskGuard::acquire();
-    let fut = async move {
-        let _guard = guard;
-        fut.await;
-    };
     // Capture before handing work to either runtime; request task-locals are not inherited.
     #[cfg(feature = "diagnostic-read-version-caller")]
     let fut = ecstore_diagnostic::with_captured_read_version_context(
@@ -160,7 +206,7 @@ where
 
 /// Spawn a background task with request context correlation.
 /// Creates a child span with the request_id for tracing continuity,
-/// ensuring audit/notify tasks can be traced back to the original request.
+/// ensuring background tasks can be traced back to the original request.
 pub(crate) fn spawn_background_with_context<F>(request_context: Option<RequestContext>, fut: F)
 where
     F: Future<Output = ()> + Send + 'static,
@@ -173,6 +219,42 @@ where
         }
         None => spawn_background(fut),
     }
+}
+
+/// Schedules an audit or notification delivery task tracked by the shutdown delivery drain.
+pub(crate) fn spawn_delivery<F>(fut: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_delivery_with_context(None, fut);
+}
+
+/// Spawns a tracked audit or notification delivery task with request context correlation.
+pub(crate) fn spawn_delivery_with_context<F>(request_context: Option<RequestContext>, fut: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let tracker: &'static BackgroundTaskTracker = &DELIVERY_TASKS;
+    let guard: BackgroundTaskGuard<'static> = tracker.enter();
+    let tracked = async move {
+        let _guard = guard;
+        fut.await;
+    };
+    spawn_background_with_context(request_context, tracked);
+}
+
+/// Spawns a storage mutation owner that outlives a dropped or cancelled request and
+/// must finish before shutdown drains its audit/notification deliveries.
+pub(crate) fn spawn_detached_mutation_owner<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let guard = DetachedMutationOwnerGuard::acquire();
+    super::request_context::spawn_traced_join(async move {
+        let _guard = guard;
+        fut.await
+    })
 }
 
 /// Own a parsed mutation through its storage and event/audit completion.
@@ -197,7 +279,7 @@ where
         rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
         operation,
     );
-    super::request_context::spawn_traced_join(operation)
+    spawn_detached_mutation_owner(operation)
         .await
         .map_err(|_| E::from(rustfs_s3_types::s3_error!(InternalError, "object mutation owner task failed")))?
 }
@@ -842,7 +924,7 @@ impl Drop for OperationHelper {
                 probe.changed.notify_one();
             }
             let ctx = Some(state.request_context.clone());
-            spawn_background_with_context(ctx, async move {
+            spawn_delivery_with_context(ctx, async move {
                 AuditLogger::log(entry).await;
             });
         }
@@ -858,7 +940,7 @@ impl Drop for OperationHelper {
                 #[cfg(test)]
                 capture_mutation_event_for_test(&event_args);
                 let ctx = Some(state.request_context.clone());
-                spawn_background_with_context(ctx, async move {
+                spawn_delivery_with_context(ctx, async move {
                     runtime_sources::current_notify_interface().notify(event_args).await;
                 });
             }

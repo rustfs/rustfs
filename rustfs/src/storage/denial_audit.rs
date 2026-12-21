@@ -22,7 +22,7 @@
 
 use crate::module_switches::is_audit_module_enabled;
 use crate::storage::authorization::{AuthorizationRequest, req_info_mut};
-use crate::storage::helper::{AuditRequestView, DenialScope, authorization_denial_entry_for_view, spawn_background_with_context};
+use crate::storage::helper::{AuditRequestView, DenialScope, authorization_denial_entry_for_view, spawn_delivery_with_context};
 use crate::storage::request_context::RequestContext;
 use rustfs_audit::{AuditEntry, global::AuditLogger};
 use rustfs_policy::policy::action::Action;
@@ -401,7 +401,7 @@ impl DenialAuditor {
                 Instant::now(),
             );
             DenialAuditor::new(limiter, is_audit_module_enabled, |context, entry| {
-                spawn_background_with_context(context, async move {
+                spawn_delivery_with_context(context, async move {
                     AuditLogger::log(entry).await;
                 });
             })

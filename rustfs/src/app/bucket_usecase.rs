@@ -64,7 +64,7 @@ use super::storage_api::bucket_usecase::contract::list::{
     ListObjectVersionsInfo as StorageListObjectVersionsInfo, ListObjectsV2Info as StorageListObjectsV2Info,
 };
 use super::storage_api::bucket_usecase::error::StorageError;
-use super::storage_api::bucket_usecase::helper::{OperationHelper, spawn_background_with_context};
+use super::storage_api::bucket_usecase::helper::{OperationHelper, spawn_background_with_context, spawn_detached_mutation_owner};
 use super::storage_api::bucket_usecase::s3_api::bucket::{
     ListObjectVersionsParams, ListObjectsV2Params, encode_list_objects_v2_continuation_token, parse_list_object_versions_params,
     parse_list_objects_v2_params, rustfs_owner,
@@ -690,7 +690,7 @@ where
             rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
             future,
         );
-        tokio::spawn(future.in_current_span())
+        spawn_detached_mutation_owner(future)
             .await
             .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("{operation} task failed: {err}")))?
     }

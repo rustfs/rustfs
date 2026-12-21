@@ -1247,6 +1247,7 @@ pub(super) struct PutObjectCommitted {
     pub(super) put_extra_checksum_headers: Vec<(&'static str, String)>,
     pub(super) ec_block_size_hint_outcome: EcBlockSizeHintOutcome,
     completion: Option<PutObjectCompletion>,
+    _mutation_owner: DetachedMutationOwnerGuard,
     put_request_guard: PutObjectGuard,
     record_s3_metrics: bool,
     bucket: String,
@@ -2773,6 +2774,7 @@ impl DefaultObjectUsecase {
         );
         let commit_stage_guard = large_put_stage_guard.take();
         let commit_owner_submit_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
+        let mutation_owner = DetachedMutationOwnerGuard::acquire();
         let put_commit = spawn_traced_join(async move {
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START,
@@ -2826,6 +2828,7 @@ impl DefaultObjectUsecase {
                 put_extra_checksum_headers,
                 ec_block_size_hint_outcome: ec_block_size_hint_resolution.outcome,
                 completion: Some(completion),
+                _mutation_owner: mutation_owner,
                 put_request_guard,
                 record_s3_metrics,
                 bucket,

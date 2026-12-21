@@ -1037,7 +1037,7 @@ impl DefaultObjectUsecase {
         let _ = invalidate_object_data_cache_before_mutation(&cache_adapter, &bucket, &key).await;
         let table_data_plane_publication_guards = retained_table_data_plane_publication_guards(&envelope);
 
-        let copy_commit = spawn_traced_join({
+        let copy_commit = spawn_detached_mutation_owner({
             let store = Arc::clone(&store);
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
             Box::pin(async move {
