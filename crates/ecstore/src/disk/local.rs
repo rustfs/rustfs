@@ -34,6 +34,8 @@ mod delete_timing;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
+#[cfg(any(target_os = "linux", test))]
+mod inline_sync;
 mod multipart_index;
 pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
@@ -9570,6 +9572,8 @@ pub struct LocalDisk {
     exit_signal: Option<tokio::sync::broadcast::Sender<()>>,
     io_backend: Arc<dyn LocalIoBackend>,
     file_sync_permits: Arc<Semaphore>,
+    #[cfg(target_os = "linux")]
+    inline_sync: Option<Arc<inline_sync::InlineSync>>,
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
     volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
@@ -10492,6 +10496,8 @@ impl LocalDisk {
             )
             .await,
             file_sync_permits: os::disk_file_sync_limiter(&root),
+            #[cfg(target_os = "linux")]
+            inline_sync: None,
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
             volume_mutation_fences: volume_mutation_fence_registry(&root),
@@ -10505,6 +10511,10 @@ impl LocalDisk {
         disk.major = info.major;
         disk.minor = info.minor;
         disk.fstype = info.fstype;
+        #[cfg(target_os = "linux")]
+        {
+            disk.inline_sync = inline_sync::InlineSync::for_filesystem(&disk.fstype);
+        }
 
         // if root {
         //     return Err(Error::new(DiskError::DriveIsRoot));
