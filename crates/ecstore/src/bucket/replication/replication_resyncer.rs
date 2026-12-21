@@ -5796,6 +5796,16 @@ pub(crate) fn persist_pending_replication_status_writeback<'a, S: ReplicationSto
                         }
                     }
                 }
+                // A failure that may not be recorded while the configuration
+                // cannot be read would be lost with the entry.
+                if owed.is_none()
+                    && pending
+                        .target_statuses
+                        .iter()
+                        .any(|(arn, status)| *status == ReplicationStatusType::Failed && !stored_state.targets.contains_key(arn))
+                {
+                    return ReplicationAttemptDisposition::Retry;
+                }
                 let event_name = if stored_state.composite_replication_status() == ReplicationStatusType::Completed {
                     EventName::ObjectReplicationComplete.to_string()
                 } else {
@@ -6271,15 +6281,25 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             }
             active_carried.drop_targets(&gone_targets);
             // Without a readable configuration a target the source lost may be
-            // owed again: its status is left out, but its retry is not.
-            let unverified_target_needs_retry = owed.is_none() && rinfos.targets.iter().any(target_requires_mrf_retry);
+            // owed again. Its failure is left out of the version, where the
+            // scanner would find it, so the attempt has to be repeated.
+            let unverified_target_needs_retry = owed.is_none()
+                && rinfos.targets.iter().any(|target| {
+                    gone_targets.contains(&target.arn) && target.replication_status == ReplicationStatusType::Failed
+                });
+            // Only this task may still hold the result it carries.
+            let unverified_carried_failure = owed.is_none()
+                && roi
+                    .carried_target_statuses
+                    .iter()
+                    .any(|(arn, status)| gone_targets.contains(arn) && *status == ReplicationStatusType::Failed);
             let target_count = target_count - drop_deleted_target_results(&mut rinfos, &gone_targets);
             let missing_target_outcome = rinfos.targets.len() != target_count;
             // An attempt whose only targets are gone has no result to record,
             // but the version may still carry their statuses beside others.
             let prunes_previous_state = drop_deleted_target_statuses(&mut previous_state.clone(), &gone_targets);
             if rinfos.targets.iter().all(ReplicatedTargetInfo::is_empty) && !prunes_previous_state && active_carried.is_empty() {
-                let disposition = if missing_target_outcome || unverified_target_needs_retry {
+                let disposition = if missing_target_outcome || unverified_target_needs_retry || unverified_carried_failure {
                     ReplicationAttemptDisposition::Retry
                 } else {
                     ReplicationAttemptDisposition::Persisted
@@ -6295,7 +6315,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             let new_replication_internal = merged_state.replication_status_internal.clone();
             let mut object_info = roi.to_object_info();
             let any_target_needs_retry = unverified_target_needs_retry || rinfos.targets.iter().any(target_requires_mrf_retry);
-            let mut disposition = if missing_target_outcome {
+            let mut disposition = if missing_target_outcome || unverified_carried_failure {
                 ReplicationAttemptDisposition::Retry
             } else {
                 ReplicationAttemptDisposition::Persisted
@@ -6406,7 +6426,13 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                     merged_state.targets = stored_state.targets;
                     merged_state.replication_status_internal = stored_state.replication_status_internal;
                     replication_status = merged_state.composite_replication_status();
-                    if any_target_needs_retry && !missing_target_outcome {
+                    // The commit may have left out a target the source lost.
+                    let unrecorded_failure = owed.is_none()
+                        && rinfos.targets.iter().any(|target| {
+                            target.replication_status == ReplicationStatusType::Failed
+                                && !merged_state.targets.contains_key(&target.arn)
+                        });
+                    if (any_target_needs_retry || unrecorded_failure) && disposition != ReplicationAttemptDisposition::Retry {
                         disposition = ReplicationAttemptDisposition::PersistedTargetNeedsRetry;
                     }
                 }
@@ -12909,23 +12935,75 @@ mod tests {
     }
 
     /// With an unreadable configuration a target the source lost is not put
-    /// back, but it may be owed again, so a failure to reach it is retried.
+    /// back, but it may be owed again, so a failure to reach it is retried,
+    /// whatever the failure was. A journal entry does not know what the source
+    /// had recorded, so it waits until the configuration can be read.
     #[tokio::test]
     async fn an_unreadable_configuration_keeps_the_retry_of_a_lost_target() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+
         let fixture = mixed_sync_async_fixture().await;
-        let lost = test_target_client("http://127.0.0.1:1".to_string());
-        register_test_target(&lost).await;
-        ReplicationTargetStore::mark_target_offline_for_test(&lost).await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        let offline = test_target_client("http://127.0.0.1:1".to_string());
+        register_test_target(&offline).await;
+        ReplicationTargetStore::mark_target_offline_for_test(&offline).await;
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            empty_response(if line.starts_with("HEAD ") {
+                "404 Not Found"
+            } else {
+                "403 Forbidden"
+            })
+        });
+        let refusing = test_target_client(endpoint.clone());
+        refusing.record_version_identity_capability(VersionIdentityCapability::Adopts);
+        register_test_target(&refusing).await;
         assert_eq!(owed_replication_arns("source").await, None);
-        let (carrying, plain) = tasks_reaching(&fixture, &lost.arn).await;
-        for task in [&carrying, &plain] {
-            let case = format!("carrying: {}", has_carried_writeback(task));
+        for (failure, lost) in [("offline", &offline), ("refused", &refusing)] {
+            let (mut carrying, mut plain) = tasks_reaching(&fixture, &lost.arn).await;
+            for task in [&mut carrying, &mut plain] {
+                task.op_type = ReplicationType::Object;
+                let case = format!("{failure}, carrying: {}", has_carried_writeback(task));
+                let storage = stateful_replay_storage(fixture.source.clone());
+                let (_, disposition, _) =
+                    replicate_object_with_outcome(task, storage.clone(), ReplicationAttemptOrigin::Live).await;
+                assert_eq!(disposition, ReplicationAttemptDisposition::PersistedTargetNeedsRetry, "{case}");
+                assert_recorded(&storage, &[], &[async_arn], &case);
+                assert_only_recorded_targets(&storage, &[sync_arn, async_arn], &case);
+
+                let entry = task.to_mrf_entry();
+                let mut retained = Vec::new();
+                let admission = super::super::replication_pool::replay_mrf_object_entry(&entry, &storage, &mut retained).await;
+                assert_eq!((admission, retained), (None, vec![entry]), "{case}");
+                assert_only_recorded_targets(&storage, &[sync_arn, async_arn], &case);
+            }
+
+            // The same failure in a result that waits in the journal.
+            let source = three_target_source(&fixture);
+            let mut pending = three_target_pending(&source, &fixture.pending_async);
+            pending.target_statuses.insert(EXTRA.to_owned(), Failed);
+            pending.replication_status_internal = Some(format!("{sync_arn}=COMPLETED;{async_arn}=COMPLETED;{EXTRA}=FAILED;"));
             let storage = stateful_replay_storage(fixture.source.clone());
-            let (_, disposition, _) = replicate_object_with_outcome(task, storage.clone(), ReplicationAttemptOrigin::Live).await;
-            assert_eq!(disposition, ReplicationAttemptDisposition::PersistedTargetNeedsRetry, "{case}");
-            assert_recorded(&storage, &[], &[&fixture.async_arn], &case);
-            assert_only_recorded_targets(&storage, &[&fixture.sync_arn, &fixture.async_arn], &case);
+            let disposition = replay_pending_writeback(&storage, fixture.version, fixture.op_type, &pending).await;
+            assert_eq!(disposition, ReplicationAttemptDisposition::Retry);
+            assert_eq!(
+                recorded_statuses(&storage),
+                HashMap::from([(sync_arn.to_owned(), Completed), (async_arn.to_owned(), Completed)])
+            );
         }
+
+        // And in the result of a synchronous target that a task carries.
+        let mut task = fixture.ri_async.clone();
+        task.carried_target_statuses.insert(sync_arn.to_owned(), Failed);
+        let mut source = fixture.source.clone();
+        for async_status in [Pending, Completed] {
+            source.replication_status_internal = Some(format!("{async_arn}={};", async_status.as_str()));
+            let storage = stateful_replay_storage(source.clone());
+            let (_, disposition, _) = replicate_object_with_outcome(&task, storage.clone(), ReplicationAttemptOrigin::Live).await;
+            assert_eq!(disposition, ReplicationAttemptDisposition::Retry, "{async_status:?}");
+            assert_eq!(recorded_statuses(&storage), HashMap::from([(async_arn.to_owned(), Completed)]));
+        }
+        stop_scripted_target_server(&endpoint);
+        server.join().expect("refusing target server must finish");
         fixture.stop();
     }
 

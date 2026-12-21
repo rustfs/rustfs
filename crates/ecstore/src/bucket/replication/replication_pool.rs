@@ -1102,6 +1102,17 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
         } else {
             let recorded = entry;
             let owed = owed_replication_arns(&entry.bucket).await;
+            // The entry does not say which targets the version recorded when it
+            // was queued. One that the version does not record may have been
+            // given up since, and the attempt could not tell it from a target
+            // that is new to the version: its result would put it back.
+            if owed.is_none() {
+                let listed = oi.replication_state().targets;
+                if !listed.is_empty() && entry.target_arns.iter().any(|arn| !listed.contains_key(arn)) {
+                    retry_entries.push(entry.clone());
+                    return None;
+                }
+            }
             // With every recorded target given up no target is contacted, but
             // the attempt still drops their statuses from the version.
             let entry = mrf_entry_for_owed_targets(recorded, owed.as_ref());
