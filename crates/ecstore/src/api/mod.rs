@@ -823,6 +823,9 @@ pub mod store_list {
 pub mod storage {
     pub use crate::core::pools::{HealLifecycleExpiryContext, POOL_META_NAME};
     pub use crate::store::HealWalkVersion;
+    pub use crate::store::delete_recovery_inventory::{
+        DeleteResidueInventoryPage, DeleteResidueSource, DeleteResidueSourceStatus,
+    };
     #[cfg(feature = "internode-transport")]
     pub use crate::store::external_rpc_disk;
     pub use crate::store::{

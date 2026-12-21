@@ -208,7 +208,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::put_v3_site_replication_peer_remove_v2::NAME
         | ops::put_v3_site_replication_remove_v2::NAME => (AdminAction::SiteReplicationRemoveAction, ResourceShape::Service),
         ops::delete_v3_target_by_target_type_by_target_name::NAME => (AdminAction::SetBucketTargetAction, ResourceShape::Service),
-        ops::get_v4_heal_mrf_cluster::NAME
+        ops::get_v4_heal_delete_residue::NAME
+        | ops::get_v4_heal_delete_residue_inspect::NAME
+        | ops::post_v4_heal_delete_residue_discard::NAME
+        | ops::get_v4_heal_mrf_cluster::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
@@ -380,6 +383,21 @@ mod tests {
                 ops::get_v3_version_check::NAME,
                 ops::get_v3_version_check::AUTH,
                 AdminAction::ServerInfoAdminAction,
+            ),
+            (
+                ops::get_v4_heal_delete_residue::NAME,
+                ops::get_v4_heal_delete_residue::AUTH,
+                AdminAction::HealAdminAction,
+            ),
+            (
+                ops::get_v4_heal_delete_residue_inspect::NAME,
+                ops::get_v4_heal_delete_residue_inspect::AUTH,
+                AdminAction::HealAdminAction,
+            ),
+            (
+                ops::post_v4_heal_delete_residue_discard::NAME,
+                ops::post_v4_heal_delete_residue_discard::AUTH,
+                AdminAction::HealAdminAction,
             ),
             (
                 ops::get_v4_heal_mrf_cluster::NAME,

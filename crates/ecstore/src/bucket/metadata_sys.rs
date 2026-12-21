@@ -2718,6 +2718,47 @@ pub(crate) async fn has_authoritative_never_versioned_state(bucket: &str) -> Res
     bucket_meta_sys.has_authoritative_never_versioned_state(bucket).await
 }
 
+/// Hold the shared bucket config transaction through an operator's inspection and
+/// discard. Read the authoritative disk snapshot under that lock without migrating
+/// historical metadata or accepting a stale notification cache.
+pub(crate) async fn legacy_discard_config_guard_in(
+    ctx: &crate::runtime::instance::InstanceContext,
+    bucket: &str,
+    incarnation: Uuid,
+) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
+    let sys = require_bucket_metadata_sys_in(ctx)?.read().await.clone();
+    let guard =
+        acquire_metadata_transaction_guard(sys.object_store(), bucket, "delete_residue_config", rustfs_lock::LockType::Shared)
+            .await?;
+    // The caller already holds the bucket lifecycle fence. The config transaction
+    // guard excludes writers while this scoped read and the eventual discard run.
+    let authority = sys
+        .read_authoritative_metadata_from_disk_under_guard(bucket, &guard, None)
+        .await?;
+    let eligible = match authority {
+        BucketMetadataAuthority::Authoritative(metadata) => metadata_allows_legacy_discard(&metadata, incarnation),
+        BucketMetadataAuthority::Fabricated | BucketMetadataAuthority::MissingBucket => false,
+    };
+    if guard.is_lock_lost() {
+        return Err(Error::PreconditionFailed);
+    }
+    Ok((guard, eligible))
+}
+
+// Admission snapshots parse Object Lock but deliberately leave versioning XML
+// undecoded. Any persisted versioning configuration (including suspended or
+// malformed XML) rules out discard without making diagnostics unavailable.
+fn metadata_allows_legacy_discard(metadata: &BucketMetadata, incarnation: Uuid) -> bool {
+    metadata.bucket_incarnation_sidecar
+        && metadata.bucket_incarnation_id == incarnation
+        && metadata.versioning_config.is_none()
+        && metadata.versioning_config_xml.is_empty()
+        && matches!(
+            object_lock_config_state_from_authoritative_metadata(metadata),
+            Ok(ObjectLockConfigState::ConfirmedAbsent)
+        )
+}
+
 /// Recheck versioning under the same lifecycle and metadata fences as the
 /// foreground delete. Reacquiring the bucket namespace here could deadlock
 /// when the object name is the bucket name.
@@ -2747,18 +2788,8 @@ pub(crate) async fn historical_delete_incarnation_in(
     else {
         return None;
     };
-    (metadata.bucket_incarnation_sidecar
-        && metadata.bucket_incarnation_id == expected
-        && metadata.versioning_config.is_none()
-        && metadata.versioning_config_xml.is_empty()
-        && metadata
-            .xml_config_unreadable_len(super::metadata::BUCKET_VERSIONING_CONFIG)
-            .is_none()
-        && matches!(
-            object_lock_config_state_from_authoritative_metadata(&metadata),
-            Ok(ObjectLockConfigState::ConfirmedAbsent)
-        ))
-    .then(|| snapshot.validated_bucket_incarnation_for(store.id, bucket, Some(expected)))?
+    metadata_allows_legacy_discard(&metadata, expected)
+        .then(|| snapshot.validated_bucket_incarnation_for(store.id, bucket, Some(expected)))?
 }
 
 pub(crate) async fn has_authoritative_never_versioned_state_in(
@@ -5522,6 +5553,29 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_discard_requires_absent_protections_in_admission_snapshots() {
+        let mut metadata = BucketMetadata::new("legacy-discard");
+        let id = Uuid::new_v4();
+        metadata.bucket_incarnation_id = id;
+        metadata.bucket_incarnation_sidecar = true;
+        assert!(metadata_allows_legacy_discard(&metadata, id));
+        assert!(!metadata_allows_legacy_discard(&metadata, Uuid::new_v4()));
+        for raw in [
+            "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+            "<malformed",
+        ] {
+            metadata.versioning_config_xml = raw.as_bytes().to_vec();
+            metadata.parse_admission_configs();
+            assert!(metadata.versioning_config.is_none());
+            assert!(!metadata_allows_legacy_discard(&metadata, id));
+        }
+        metadata.versioning_config_xml.clear();
+        metadata.object_lock_config_xml = b"<malformed".to_vec();
+        assert!(!metadata_allows_legacy_discard(&metadata, id));
+    }
+
     #[tokio::test]
     async fn managed_bucket_config_mutation_rejects_expired_guards_before_save() {
         use crate::storage_api_contracts::bucket::{
