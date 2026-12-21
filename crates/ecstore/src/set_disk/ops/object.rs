@@ -25963,6 +25963,7 @@ mod transition_upload_integrity_tests {
             .get_object_info(bucket, object, &ObjectOptions::default())
             .await
             .expect("cleaned object metadata should remain readable");
+        assert_eq!(cleaned.data_dir, None, "metadata must no longer reference the failed copy-back");
         assert!(!cleaned.user_defined.contains_key(rustfs_filemeta::metadata_keys::RESTORE));
         assert!(
             rustfs_utils::http::metadata_compat::get_consistent_str(

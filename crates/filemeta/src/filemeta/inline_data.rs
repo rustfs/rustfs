@@ -1203,6 +1203,51 @@ mod tests {
     }
 
     #[test]
+    fn restore_cleanup_detaches_only_the_expected_copyback() {
+        let version = Uuid::new_v4();
+        let dir = Uuid::new_v4();
+        let mut cleanup = make_plain_file_info(version, dir);
+        cleanup.transition_status = TRANSITION_COMPLETE.to_string();
+        cleanup.transition_tier = "WARM".to_string();
+        cleanup.transitioned_objname = "remote-key".to_string();
+        let mut pending = cleanup.clone();
+        pending
+            .metadata
+            .insert(metadata_keys::RESTORE.to_string(), r#"ongoing-request="true""#.to_string());
+        rustfs_utils::http::metadata_compat::insert_str(
+            &mut pending.metadata,
+            SUFFIX_RESTORE_COPYBACK,
+            RESTORE_COPYBACK_PROTOCOL_V1.to_string(),
+        );
+        let mut meta = FileMeta::new();
+        meta.add_version(pending).expect("seed pending copyback");
+        let mut finalized = meta.clone();
+        finalized
+            .update_object_version_with_opts(cleanup.clone(), true)
+            .expect("ordinary metadata replacement");
+        assert_eq!(finalized.get_data_dirs().unwrap(), vec![Some(dir)]);
+
+        cleanup.expire_restored = true;
+        let mut stale = cleanup.clone();
+        stale.data_dir = Some(Uuid::new_v4());
+        let before = meta.marshal_msg().unwrap();
+        assert!(meta.update_object_version_with_opts(stale, true).is_err());
+        assert_eq!(meta.marshal_msg().unwrap(), before);
+        assert!(finalized.update_object_version_with_opts(cleanup.clone(), true).is_err());
+        assert_eq!(finalized.get_data_dirs().unwrap(), vec![Some(dir)]);
+
+        meta.update_object_version_with_opts(cleanup, true)
+            .expect("cancel matching copyback");
+        let stored = FileMeta::load(&meta.marshal_msg().unwrap()).unwrap();
+        assert_eq!(stored.get_data_dirs().unwrap(), vec![None]);
+        let info = stored.get_idx(0).unwrap().into_fileinfo("bucket", "key", true).unwrap();
+        assert_eq!(info.version_id, Some(version));
+        assert_eq!(info.transition_status, TRANSITION_COMPLETE);
+        assert_eq!(info.transition_tier, "WARM");
+        assert_eq!(info.transitioned_objname, "remote-key");
+    }
+
+    #[test]
     fn find_unshared_data_dir_for_version_keeps_pending_copyback_data_dir() {
         let target_version = Uuid::new_v4();
         let target_data_dir = Uuid::new_v4();

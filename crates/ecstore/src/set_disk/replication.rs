@@ -18,6 +18,7 @@ use super::{
 };
 use crate::bucket::lifecycle::lifecycle;
 use crate::core::pools::DecommissionCapacityAdmission;
+use crate::disk::DiskAPI;
 use rustfs_filemeta::metadata_keys;
 use rustfs_filemeta::{RestoreStatus, RestoreStatusOps};
 #[cfg(all(test, feature = "test-util"))]
@@ -329,6 +330,11 @@ impl SetDisks {
         )
         .filter(|value| *value == rustfs_utils::http::metadata_compat::RESTORE_COPYBACK_PROTOCOL_V1)
         .and_then(|_| fi.data_dir.filter(|data_dir| !data_dir.is_nil()));
+        // The data directory participates in the read-quorum identity. Keep
+        // the old representation on every drive if any peer might retain it.
+        fi.expire_restored = copyback_data_dir.is_some()
+            && (disks.iter().all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()))
+                || crate::services::notification_sys::restore_copyback_retirement_supported().await);
         ensure_restore_metadata_lock_held(bucket, object, opts, "restore_cleanup_metadata")?;
         fi.metadata.remove(metadata_keys::RESTORE);
         fi.metadata.remove(metadata_keys::RESTORE_EXPIRY_DAYS);

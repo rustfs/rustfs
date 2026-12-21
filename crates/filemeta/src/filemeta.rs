@@ -24,11 +24,11 @@ use byteorder::ByteOrder;
 use bytes::Bytes;
 use rustfs_utils::http::headers::{AMZ_META_UNENCRYPTED_CONTENT_LENGTH, AMZ_META_UNENCRYPTED_CONTENT_MD5};
 use rustfs_utils::http::{
-    MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX, SUFFIX_CRC, SUFFIX_DATA_MOV, SUFFIX_HEALING, SUFFIX_PURGESTATUS,
-    SUFFIX_REPLICA_STATUS, SUFFIX_REPLICA_TIMESTAMP, SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX,
+    MINIO_INTERNAL_PREFIX, RESTORE_COPYBACK_PROTOCOL_V1, RUSTFS_INTERNAL_PREFIX, SUFFIX_CRC, SUFFIX_DATA_MOV, SUFFIX_HEALING,
+    SUFFIX_PURGESTATUS, SUFFIX_REPLICA_STATUS, SUFFIX_REPLICA_TIMESTAMP, SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX,
     SUFFIX_REPLICATION_RESET, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TIMESTAMP, SUFFIX_RESTORE_COPYBACK,
-    SUFFIX_RESTORE_OPERATION_ID, SUFFIX_RESTORE_WORKER_LOCK, contains_key_str, has_internal_suffix, insert_bytes,
-    is_internal_key, remove_bytes,
+    SUFFIX_RESTORE_OPERATION_ID, SUFFIX_RESTORE_WORKER_LOCK, contains_key_str, get_consistent_bytes, has_internal_suffix,
+    insert_bytes, is_internal_key, remove_bytes,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -562,7 +562,20 @@ impl FileMeta {
                             })
                             .then(|| ver.clone());
 
+                        // A failed restore names the exact copy-back being retired. A
+                        // lagging disk may still hold a different local generation.
+                        let retire_copyback = replace_user_metadata && fi.expire_restored;
                         if let Some(ref mut obj) = ver.object {
+                            if retire_copyback
+                                && (fi.data_dir.is_none_or(|dir| dir.is_nil())
+                                    || fi.data_dir != obj.data_dir
+                                    || get_consistent_bytes(&obj.meta_sys, SUFFIX_RESTORE_COPYBACK)
+                                        != Some(RESTORE_COPYBACK_PROTOCOL_V1.as_bytes())
+                                    || contains_key_str(&fi.metadata, SUFFIX_RESTORE_COPYBACK)
+                                    || fi.metadata.contains_key(metadata_keys::RESTORE))
+                            {
+                                return Err(Error::FileVersionNotFound);
+                            }
                             if replace_user_metadata {
                                 obj.meta_user.clear();
                                 for suffix in [
@@ -623,6 +636,9 @@ impl FileMeta {
 
                         if let Some(previous) = previous {
                             transition_reconcile::preserve_reconciled_transition(&previous, &mut ver)?;
+                        }
+                        if retire_copyback {
+                            ver.object.as_mut().ok_or(Error::FileCorrupt)?.data_dir = None;
                         }
                         // Update
                         version.header = ver.header();
