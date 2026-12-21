@@ -320,23 +320,19 @@ where
     }
 
     async fn get_or_connect(&self) -> Result<async_nats::Client, TargetError> {
-        // Adapter-managed path: use the material directly from the TLS reload adapter.
+        // Adapter-managed path: serve the client installed by the last rotation, and only seed it
+        // from the coordinator's published material when no client is cached yet. Reading
+        // current_material() before taking the lock could overwrite a rotated client with the
+        // previous generation while the retired client drains.
         if let Some(adapter) = &self.tls_adapter {
+            let mut guard = self.client.lock().await;
+            if let Some(client) = guard.as_ref() {
+                return Ok(client.clone());
+            }
             let client: async_nats::Client = (*adapter.current_material()).clone();
-
-            // Ensure the client is also stored locally so that close() can drain it. A client
-            // replacing a different cached connection invalidates the context bound to that one.
-            let previous_context = {
-                let mut guard = self.client.lock().await;
-                let replaced = guard.as_ref().is_none_or(|cached| !clients_share_connection(cached, &client));
-                let previous_context = if replaced {
-                    self.jetstream_context.lock().await.take()
-                } else {
-                    None
-                };
-                *guard = Some(client.clone());
-                previous_context
-            };
+            let previous_context = self.jetstream_context.lock().await.take();
+            *guard = Some(client.clone());
+            drop(guard);
             retire_jetstream_context(previous_context.map(|cached| cached.context));
             return Ok(client);
         }
@@ -1054,6 +1050,83 @@ mod tests {
             .await
             .expect("the context rebuilds from the rotated client");
         assert!(clients_share_connection(&rebuilt.context.client(), &new_client));
+    }
+
+    struct StaticNatsTlsTarget {
+        client: async_nats::Client,
+    }
+
+    #[async_trait]
+    impl ReloadableTargetTls for StaticNatsTlsTarget {
+        type Material = async_nats::Client;
+
+        fn tls_input_set(&self) -> TargetTlsInputSet {
+            TargetTlsInputSet {
+                ca_path: String::new(),
+                client_cert_path: String::new(),
+                client_key_path: String::new(),
+                target_label: "nats:adapter-race-test".to_string(),
+            }
+        }
+
+        async fn build_tls_material(&self) -> Result<Self::Material, TargetError> {
+            Ok(self.client.clone())
+        }
+
+        async fn apply_tls_material(
+            &self,
+            _generation: TargetTlsGeneration,
+            _material: Arc<Self::Material>,
+            _mode: ReloadApplyMode,
+        ) -> Result<(), TargetError> {
+            Ok(())
+        }
+
+        async fn validate_tls_files(&self) -> Result<(), TargetError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_get_or_connect_never_overwrites_a_rotated_client_with_stale_material() {
+        use crate::runtime::tls::{TargetTlsReloadCoordinator, config::TlsReloadOptions};
+
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = TlsReloadAdapter::try_register(
+            Arc::new(StaticNatsTlsTarget {
+                client: old_client.clone(),
+            }),
+            TlsReloadOptions::default(),
+            &coordinator,
+        )
+        .await
+        .expect("fake adapter target registers");
+        let mut target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        target.tls_adapter = Some(adapter.clone());
+        *target.client.lock().await = Some(new_client.clone());
+        let new_context = async_nats::jetstream::new(new_client.clone());
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(new_context.clone()));
+
+        let served = target
+            .get_or_connect()
+            .await
+            .expect("adapter-managed checkout serves the cached client");
+        assert!(
+            clients_share_connection(&served, &new_client),
+            "checkout serves the rotated client instead of the previous published material"
+        );
+        let stored = target.client.lock().await.clone().expect("a client stays cached");
+        assert!(
+            clients_share_connection(&stored, &new_client),
+            "stale material must not overwrite the rotated client"
+        );
+        assert!(
+            target.jetstream_context.lock().await.is_some(),
+            "a warm checkout must not evict the cached JetStream context"
+        );
+        adapter.unregister(&coordinator).await;
     }
 
     #[tokio::test]
