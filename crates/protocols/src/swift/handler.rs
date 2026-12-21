@@ -511,6 +511,7 @@ async fn handle_authenticated_request(
                     // everything it does not name keeps its stored value. The
                     // TempURL signing key lives here, so a replacing POST would
                     // invalidate every outstanding signature for the account.
+                    require_project_admin(&account, &credentials)?;
                     let update = MetadataUpdate::from_account_headers(&headers);
 
                     super::account::update_account_metadata(&account, &update, &credentials_opt).await?;
@@ -561,7 +562,7 @@ async fn handle_authenticated_request(
                     if let Some(versions_location) = headers.get("x-versions-location")
                         && let Ok(archive_container) = versions_location.to_str()
                     {
-                        // Enable versioning on this container
+                        authorize_container_mutation(&account, &container, &credentials, &headers).await?;
                         container::enable_versioning(&account, &container, archive_container, &credentials).await?;
                     }
 
@@ -678,38 +679,33 @@ async fn handle_authenticated_request(
                     // FormPost is routed before the authentication gate so signed
                     // browser uploads work without a Keystone token.
 
-                    // Check for versioning headers first
+                    // Authorize the entire POST before changing versioning or tags. A write
+                    // grant permits metadata changes, but cannot alter grants or quotas.
+                    let read_patch = container_acl_patch(&headers, "x-container-read", "x-remove-container-read")?;
+                    let write_patch = container_acl_patch(&headers, "x-container-write", "x-remove-container-write")?;
+                    let changes_acl = !matches!(read_patch, container::ContainerAclPatch::Keep)
+                        || !matches!(write_patch, container::ContainerAclPatch::Keep);
+                    let update = MetadataUpdate::from_container_headers(&headers);
+                    if changes_acl || update.changes_quota() {
+                        require_project_admin(&account, &credentials)?;
+                    } else {
+                        authorize_container_mutation(&account, &container, &credentials, &headers).await?;
+                    }
+
                     if let Some(versions_location) = headers.get("x-versions-location") {
                         if let Ok(archive_container) = versions_location.to_str() {
-                            // Enable versioning
                             container::enable_versioning(&account, &container, archive_container, &credentials).await?;
                         }
                     } else if headers.contains_key("x-remove-versions-location") {
-                        // Disable versioning
                         container::disable_versioning(&account, &container, &credentials).await?;
                     }
 
-                    // Check for ACL headers. Swift container POST is additive:
-                    // a request carrying only one ACL header must leave the
-                    // other side's stored grant intact, while an empty value or
-                    // explicit X-Remove-Container-* header clears the side it
-                    // names. Apply both sides atomically under the tagging lock.
-                    let read_patch = container_acl_patch(&headers, "x-container-read", "x-remove-container-read")?;
-                    let write_patch = container_acl_patch(&headers, "x-container-write", "x-remove-container-write")?;
-                    if !matches!(read_patch, container::ContainerAclPatch::Keep)
-                        || !matches!(write_patch, container::ContainerAclPatch::Keep)
-                    {
+                    // A one-sided ACL patch keeps the other grant under the same tagging lock.
+                    if changes_acl {
                         container::patch_container_acl(&account, &container, read_patch, write_patch, &credentials).await?;
                     }
 
-                    // Update container metadata. Additive, per Swift: items the
-                    // request does not name keep their stored value, and removal
-                    // is explicit (X-Remove-Container-Meta-*, or an empty value).
-                    // Still called when the request named no item — an ACL-only
-                    // or versioning-only POST — because this is what reports 404
-                    // for a container that does not exist.
-                    let update = MetadataUpdate::from_container_headers(&headers);
-
+                    // Empty updates still check that the container exists.
                     container::update_container_metadata(&account, &container, &credentials, update).await?;
 
                     let trans_id = generate_trans_id();
@@ -723,7 +719,7 @@ async fn handle_authenticated_request(
                         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
                 }
                 Method::DELETE => {
-                    // Delete container
+                    authorize_container_mutation(&account, &container, &credentials, &headers).await?;
                     container::delete_container(&account, &container, &credentials).await?;
 
                     let trans_id = generate_trans_id();
@@ -1576,6 +1572,26 @@ pub(super) fn generate_trans_id() -> String {
         .unwrap_or_else(|_| std::time::Duration::from_secs(0))
         .as_micros();
     format!("tx{:x}", timestamp)
+}
+
+fn require_project_admin(account: &str, credentials: &Credentials) -> Result<(), SwiftError> {
+    super::account::validate_account_access(account, credentials)?;
+    if !super::account::is_admin_user(credentials) {
+        return Err(SwiftError::Forbidden("Project administrator required".to_string()));
+    }
+    Ok(())
+}
+
+async fn authorize_container_mutation(
+    account: &str,
+    container: &str,
+    credentials: &Credentials,
+    headers: &http::HeaderMap,
+) -> Result<(), SwiftError> {
+    if super::account::is_admin_user(credentials) {
+        return super::account::validate_account_access(account, credentials).map(|_| ());
+    }
+    check_container_acl(account, container, credentials, true, headers).await
 }
 
 /// Check container ACL for read or write access

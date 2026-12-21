@@ -235,6 +235,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             "quota-copy-src",
             "quota-copy-dst",
             "quota-copy-overwrite",
+            "acl-settings",
             "acl-readonly",
             "acl-writable",
             "acl-user-scoped",
@@ -258,6 +259,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
         Box::pin(scenario_slo_put_atomic_two_object_quota(&account, &creds)).await;
         Box::pin(scenario_dlo_register_quota(&account, &creds)).await;
         Box::pin(scenario_copy_object_destination_quota(&account, &creds)).await;
+        Box::pin(ghsa_q8f2_container_and_account_mutations(project_id, &account)).await;
         Box::pin(ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id, &account, &creds)).await;
         Box::pin(ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id, &account, &creds)).await;
         Box::pin(ghsa_5vv7_swift_user_metadata_is_inert(&account, &creds)).await;
@@ -1315,7 +1317,7 @@ async fn ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id: &str, a
             ("x-container-write", "AUTH_a_different_project"),
         ],
         Vec::new(),
-        Some(creds.clone()),
+        Some(keystone_admin_credentials(project_id)),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -1424,7 +1426,7 @@ async fn ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id: &str, a
         &format!("/v1/{account}/acl-user-scoped"),
         &[("x-container-write", &user_write_acl)],
         Vec::new(),
-        Some(alice.clone()),
+        Some(keystone_admin_credentials(project_id)),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -1566,7 +1568,7 @@ async fn ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id: &str, 
         &format!("/v1/{account}/acl-readonly"),
         &[("x-container-read", ".r:*"), ("x-container-write", account)],
         Vec::new(),
-        Some(creds.clone()),
+        Some(keystone_admin_credentials(project_id)),
     )
     .await;
     assert_eq!(post_status, StatusCode::NO_CONTENT);
@@ -1583,4 +1585,101 @@ async fn ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id: &str, 
     let ok_parsed: BulkExtractResponse = serde_json::from_slice(&ok_body).expect("parse positive control bulk-extract JSON");
     assert_eq!(ok_parsed.number_files_created, 2);
     assert!(ok_parsed.errors.is_empty());
+}
+
+/// GHSA-q8f2-7ppv-q4gc: a container write grant does not confer project administration.
+async fn ghsa_q8f2_container_and_account_mutations(project_id: &str, account: &str) {
+    use rustfs_protocols::swift::{
+        account::get_tempurl_key,
+        container::{get_container_acl, get_versions_location},
+    };
+
+    let admin = keystone_admin_credentials(project_id);
+    let writer = keystone_user_credentials(project_id, "writer");
+    let member = keystone_user_credentials(project_id, "member");
+    let other_admin = keystone_admin_credentials("other-project");
+    let request = async |method, uri: &str, headers: &[(&str, &str)], actor: &Credentials| {
+        send_swift_http(method, uri, headers, Vec::new(), Some(actor.clone())).await.0
+    };
+
+    let account_path = format!("/v1/{account}");
+    let account_meta = [("x-account-meta-color", "blue")];
+    assert_eq!(request(Method::POST, &account_path, &account_meta, &member).await, StatusCode::FORBIDDEN);
+    let key = [("x-account-meta-temp-url-key", "fixture")];
+    assert_eq!(request(Method::POST, &account_path, &key, &admin).await, StatusCode::NO_CONTENT);
+    for actor in [&member, &other_admin] {
+        let remove = [("x-remove-account-meta-temp-url-key", "1")];
+        assert_eq!(request(Method::POST, &account_path, &remove, actor).await, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(get_tempurl_key(account, &None).await.expect("stored key").as_deref(), Some("fixture"));
+
+    let container = "acl-settings";
+    let path = format!("{account_path}/{container}");
+    let grant = format!("{account}:writer");
+    let settings = [
+        ("x-container-read", ".r:*"),
+        ("x-container-write", grant.as_str()),
+        ("x-container-meta-quota-count", "3"),
+    ];
+    assert_eq!(request(Method::POST, &path, &settings, &admin).await, StatusCode::NO_CONTENT);
+
+    // Even a writer cannot combine a privileged edit with an otherwise legal versioning change.
+    for (name, value) in [
+        ("x-container-read", ""),
+        ("x-container-write", account),
+        ("x-remove-container-read", "1"),
+        ("x-remove-container-write", "1"),
+        ("x-container-meta-quota-bytes", "100"),
+        ("x-container-meta-quota-count", ""),
+        ("x-remove-container-meta-quota-count", "1"),
+        ("x-container-meta-x-container-meta-quota-bytes", "100"),
+        ("x-remove-container-meta-x-container-meta-quota-count", "1"),
+    ] {
+        let edits = [(name, value), ("x-versions-location", "acl-writable")];
+        assert_eq!(request(Method::POST, &path, &edits, &writer).await, StatusCode::FORBIDDEN, "{name}");
+    }
+    let acl = get_container_acl(account, container, &admin).await.expect("protected ACL");
+    assert_eq!(acl.read_to_header().as_deref(), Some(".r:*"));
+    assert_eq!(acl.write_to_header().as_deref(), Some(grant.as_str()));
+    let versioning = [("x-versions-location", "acl-writable")];
+    let color = [("x-container-meta-color", "blue")];
+    for actor in [&member, &other_admin] {
+        assert_eq!(request(Method::PUT, &path, &versioning, actor).await, StatusCode::FORBIDDEN);
+        assert_eq!(request(Method::POST, &path, &color, actor).await, StatusCode::FORBIDDEN);
+        assert_eq!(request(Method::DELETE, &path, &[], actor).await, StatusCode::FORBIDDEN);
+    }
+    let metadata = get_container_metadata(account, container, &admin)
+        .await
+        .expect("protected quota");
+    assert_eq!(metadata.custom_metadata, HashMap::from([("quota-count".to_string(), "3".to_string())]));
+
+    assert_eq!(
+        get_versions_location(account, container, &admin)
+            .await
+            .expect("no partial mutation"),
+        None
+    );
+    assert_eq!(request(Method::PUT, &path, &versioning, &writer).await, StatusCode::ACCEPTED);
+    let disable = [("x-remove-versions-location", "1")];
+    assert_eq!(request(Method::POST, &path, &disable, &member).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get_versions_location(account, container, &admin)
+            .await
+            .expect("versioning")
+            .as_deref(),
+        Some("acl-writable")
+    );
+    assert_eq!(request(Method::POST, &path, &disable, &writer).await, StatusCode::NO_CONTENT);
+    assert_eq!(request(Method::POST, &path, &color, &writer).await, StatusCode::NO_CONTENT);
+    let updated = get_container_metadata(account, container, &admin)
+        .await
+        .expect("updated metadata");
+    assert_eq!(updated.custom_metadata.get("color").map(String::as_str), Some("blue"));
+    assert_eq!(
+        get_versions_location(account, container, &admin)
+            .await
+            .expect("versioning disabled"),
+        None
+    );
+    assert_eq!(request(Method::DELETE, &path, &[], &writer).await, StatusCode::NO_CONTENT);
 }
