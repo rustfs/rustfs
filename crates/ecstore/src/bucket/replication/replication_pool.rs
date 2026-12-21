@@ -40,8 +40,9 @@ use super::replication_resync_boundary::{
 };
 use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
-    get_heal_replicate_object_info, owed_replication_arns, persist_pending_replication_status_writeback,
-    replicate_delete_attempt, replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
+    drop_deleted_target_statuses, get_heal_replicate_object_info, owed_replication_arns,
+    persist_pending_replication_status_writeback, replicate_delete_attempt, replicate_delete_with_outcome,
+    replicate_object_with_outcome, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -858,12 +859,24 @@ fn force_delete_heal_replication_info(entry: &MrfReplicateEntry, operation_id: u
 /// Reconstruct a heal delete and re-queue it.  We do NOT call
 /// get_object_info here because the delete-marker or version may
 /// already be absent from the local store — that is expected.
-fn replay_mrf_reconstructed_delete<'a, S: ReplicationStorage>(
+pub(super) fn replay_mrf_reconstructed_delete<'a, S: ReplicationStorage>(
     entry: &'a MrfReplicateEntry,
     storage: &'a Arc<S>,
     retry_entries: &'a mut Vec<MrfReplicateEntry>,
 ) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
     Box::pin(async move {
+        // The delete worker settles a version delete for a target that has been
+        // given up. A delete marker has no such step: replaying it there would
+        // write that target's failure back onto the marker on every pass.
+        let owed = if entry.version_id.is_none() && entry.delete_marker {
+            owed_replication_arns(&entry.bucket).await
+        } else {
+            None
+        };
+        let Some(entry) = mrf_entry_for_owed_targets(entry, owed.as_ref()) else {
+            return Some(ReplicationQueueAdmission::Queued);
+        };
+        let entry = entry.as_ref();
         let versioned = ReplicationVersioningStore::prefix_enabled(&entry.bucket, &entry.object).await;
         let oi = ObjectInfo {
             bucket: entry.bucket.clone(),
@@ -1000,6 +1013,29 @@ fn clear_mrf_carried_writeback(entry: &mut MrfReplicateEntry) {
     entry.carried_replication_generation = None;
 }
 
+/// Keep only the carried writeback of the targets `keep` accepts.
+fn retain_mrf_carried_writeback(entry: &mut MrfReplicateEntry, keep: impl Fn(&str) -> bool) {
+    entry.carried_target_statuses.retain(|arn, _| keep(arn));
+    entry.carried_target_version_ledger.retain(|(arn, _)| keep(arn));
+    entry.carried_resync_stamps.retain(|(arn, _)| keep(arn));
+    entry.carried_expired_retention_rejections.retain(|(arn, _)| keep(arn));
+    entry.carried_expected_target_statuses.retain(|arn, _| keep(arn));
+    entry.carried_expected_resync_stamps.retain(|arn, _| keep(arn));
+    entry.carried_expected_target_version_ledger.retain(|arn, _| keep(arn));
+    entry.carried_expected_expired_retention_rejections.retain(|arn, _| keep(arn));
+}
+
+/// The targets this entry carries an unwritten result for. They belong to a
+/// synchronous sibling attempt, so they are never among `target_arns`.
+fn mrf_carried_writeback_arns(entry: &MrfReplicateEntry) -> impl Iterator<Item = &String> {
+    entry
+        .carried_target_statuses
+        .keys()
+        .chain(entry.carried_target_version_ledger.iter().map(|(arn, _)| arn))
+        .chain(entry.carried_resync_stamps.iter().map(|(arn, _)| arn))
+        .chain(entry.carried_expired_retention_rejections.iter().map(|(arn, _)| arn))
+}
+
 fn mrf_carried_generation_matches(entry: &MrfReplicateEntry, oi: &ObjectInfo) -> bool {
     entry.carried_generation_matches(&oi.replication_generation_snapshot())
 }
@@ -1034,13 +1070,15 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 return None;
             }
         };
+        let owed = owed_replication_arns(&entry.bucket).await;
         if let Some(pending) = entry.pending_replication_status_writeback.as_ref() {
+            let pending = pending_writeback_for_owed_targets(pending, owed.as_ref());
             let disposition = persist_pending_replication_status_writeback(
                 &entry.bucket,
                 &entry.object,
                 entry.version_id,
                 entry.op.replication_type(),
-                pending,
+                pending.as_ref(),
                 storage.clone(),
                 &oi,
             )
@@ -1060,8 +1098,8 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
             })
         } else {
-            let owed = owed_replication_arns(&entry.bucket).await;
-            let Some(entry) = mrf_entry_for_owed_targets(entry, owed.as_ref()) else {
+            let recorded = entry;
+            let Some(entry) = mrf_entry_for_owed_targets(recorded, owed.as_ref()) else {
                 // Every recorded target has been given up: nothing is owed.
                 return Some(ReplicationQueueAdmission::Queued);
             };
@@ -1085,7 +1123,10 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                     return None;
                 }
                 ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => {
-                    let mut retry_entry = entry.clone();
+                    // Keep the entry as recorded: limited to its carried
+                    // results it names no target, which would make the next
+                    // replay take it for a legacy entry and drop them.
+                    let mut retry_entry = recorded.clone();
                     if !carried_generation_matches {
                         clear_mrf_carried_writeback(&mut retry_entry);
                     }
@@ -1105,7 +1146,7 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
 
 /// The entry limited to the recorded targets the bucket still owes (the
 /// `owed_target_arns` rule of the target configuration bridge), or `None`
-/// when it owes none of them any more.
+/// when it owes none of them any more and carries no result for one it does.
 ///
 /// A journal entry outlives the configuration that admitted it, and it is
 /// replayed for as long as its target keeps failing. A target whose rule was
@@ -1113,6 +1154,10 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
 /// it would write its failure back onto a version the bucket no longer
 /// replicates there, on every replay. `owed` is `None` when the
 /// configuration cannot be read right now, which keeps every target.
+///
+/// The carried results belong to the synchronous targets of the same write,
+/// which are never among `target_arns`, so each is kept or dropped by its own
+/// target. An entry left with carried results only still has them to write.
 fn mrf_entry_for_owed_targets<'a>(
     entry: &'a MrfReplicateEntry,
     owed: Option<&HashSet<String>>,
@@ -1120,18 +1165,62 @@ fn mrf_entry_for_owed_targets<'a>(
     let Some(owed) = owed else {
         return Some(Cow::Borrowed(entry));
     };
-    if entry.target_arns.iter().all(|arn| owed.contains(arn)) {
+    if entry
+        .target_arns
+        .iter()
+        .chain(mrf_carried_writeback_arns(entry))
+        .all(|arn| owed.contains(arn))
+    {
         return Some(Cow::Borrowed(entry));
     }
-    let target_arns: Vec<String> = entry.target_arns.iter().filter(|arn| owed.contains(*arn)).cloned().collect();
-    if target_arns.is_empty() {
+    let mut limited = entry.clone();
+    limited.target_arns.retain(|arn| owed.contains(arn));
+    retain_mrf_carried_writeback(&mut limited, |arn| owed.contains(arn));
+    if limited.target_arns.is_empty() && mrf_carried_writeback_arns(&limited).next().is_none() {
         return None;
     }
-    let mut limited = entry.clone();
-    limited.target_arns = target_arns;
-    // Verdicts carried for the whole admitted set may name a dropped target.
-    clear_mrf_carried_writeback(&mut limited);
     Some(Cow::Owned(limited))
+}
+
+/// The unwritten result limited to the targets the bucket still owes, by the
+/// same rule as any other status writeback: a result naming given-up targets
+/// only is written as it is, because leaving the version without one would
+/// keep its older status. The expected statuses stay whole, since they
+/// describe the source and not what is written.
+fn pending_writeback_for_owed_targets<'a>(
+    pending: &'a PendingReplicationStatusWriteback,
+    owed: Option<&HashSet<String>>,
+) -> Cow<'a, PendingReplicationStatusWriteback> {
+    let Some(owed) = owed else {
+        return Cow::Borrowed(pending);
+    };
+    let gone: HashSet<String> = pending
+        .target_statuses
+        .keys()
+        .filter(|arn| !owed.contains(*arn))
+        .cloned()
+        .collect();
+    let mut state = ReplicationState {
+        targets: pending.target_statuses.clone(),
+        replication_status_internal: pending.replication_status_internal.clone(),
+        ..Default::default()
+    };
+    if !drop_deleted_target_statuses(&mut state, &gone) {
+        return Cow::Borrowed(pending);
+    }
+    let mut limited = pending.clone();
+    limited.replication_status = state.composite_replication_status();
+    limited.replication_status_internal = state.replication_status_internal;
+    limited.target_statuses = state.targets;
+    limited.target_version_ledger.retain(|(arn, _)| !gone.contains(arn));
+    limited.resync_stamps.retain(|(arn, _)| !gone.contains(arn));
+    limited.expired_retention_rejections.retain(|(arn, _)| !gone.contains(arn));
+    limited.expected_target_version_ledger.retain(|arn, _| !gone.contains(arn));
+    limited.expected_resync_stamps.retain(|arn, _| !gone.contains(arn));
+    limited
+        .expected_expired_retention_rejections
+        .retain(|arn, _| !gone.contains(arn));
+    Cow::Owned(limited)
 }
 
 /// Rebuild admitted object work with its original retry count.
@@ -7570,41 +7659,83 @@ mod tests {
     }
 
     /// A journal entry is replayed only to the recorded targets the bucket
-    /// still owes; with none left it is finished, and an unreadable
-    /// configuration changes nothing.
+    /// still owes. The results it carries belong to the synchronous targets of
+    /// the same write, never to a recorded one, so each follows its own
+    /// target. An unreadable configuration changes nothing.
     #[test]
     fn mrf_replay_keeps_only_the_targets_still_owed() {
+        let arn = |name: &str| format!("arn:{name}");
+        let both = || vec![(arn("sync-a"), "a".to_string()), (arn("sync-b"), "b".to_string())];
+        let expected = || HashMap::from([(arn("sync-a"), None), (arn("sync-b"), None)]);
         let entry = MrfReplicateEntry {
             bucket: "mrf-owed-bucket".to_string(),
             object: "object".to_string(),
             op: MrfOpKind::Object,
-            target_arns: vec!["arn:old".to_string(), "arn:new".to_string()],
-            carried_target_statuses: HashMap::from([("arn:old".to_string(), ReplicationStatusType::Failed)]),
+            target_arns: vec![arn("async-a"), arn("async-b")],
+            carried_target_statuses: HashMap::from([
+                (arn("sync-a"), ReplicationStatusType::Completed),
+                (arn("sync-b"), ReplicationStatusType::Failed),
+            ]),
+            carried_target_version_ledger: both(),
+            carried_resync_stamps: both(),
+            carried_expired_retention_rejections: both(),
+            carried_expected_target_statuses: HashMap::from([
+                (arn("sync-a"), ReplicationStatusType::Pending),
+                (arn("sync-b"), ReplicationStatusType::Pending),
+            ]),
+            carried_expected_resync_stamps: expected(),
+            carried_expected_target_version_ledger: expected(),
+            carried_expected_expired_retention_rejections: expected(),
             ..Default::default()
         };
-        let owed = |arns: &[&str]| arns.iter().map(|arn| (*arn).to_string()).collect::<HashSet<_>>();
+        let all = ["async-a", "async-b", "sync-a", "sync-b"];
 
-        // (owed set, the targets replayed)
-        let cases = [
-            (None, Some(vec!["arn:old", "arn:new"])),
-            (Some(owed(&["arn:old", "arn:new", "arn:other"])), Some(vec!["arn:old", "arn:new"])),
-            (Some(owed(&["arn:new"])), Some(vec!["arn:new"])),
-            (Some(owed(&["arn:other"])), None),
-            (Some(owed(&[])), None),
+        // (owed targets, the targets replayed, the carried results kept)
+        type Case<'a> = (Option<&'a [&'a str]>, Option<(&'a [&'a str], &'a [&'a str])>);
+        let cases: [Case; 7] = [
+            (None, Some((&["async-a", "async-b"], &["sync-a", "sync-b"]))),
+            (Some(&all), Some((&["async-a", "async-b"], &["sync-a", "sync-b"]))),
+            // A dropped asynchronous target takes no carried result with it.
+            (Some(&["async-b", "sync-a", "sync-b"]), Some((&["async-b"], &["sync-a", "sync-b"]))),
+            // A dropped synchronous target leaves although every recorded one stays.
+            (Some(&["async-a", "async-b", "sync-a"]), Some((&["async-a", "async-b"], &["sync-a"]))),
+            // No target left to reach, but a result still to write.
+            (Some(&["sync-a"]), Some((&[], &["sync-a"]))),
+            (Some(&["other"]), None),
+            (Some(&[]), None),
         ];
-        for (owed, expected) in cases {
+        for (owed_names, kept) in cases {
+            let owed = owed_names.map(|names| names.iter().copied().map(arn).collect::<HashSet<_>>());
             let limited = mrf_entry_for_owed_targets(&entry, owed.as_ref());
-            assert_eq!(
-                limited
-                    .as_ref()
-                    .map(|entry| entry.target_arns.iter().map(String::as_str).collect::<Vec<_>>()),
-                expected,
-                "owed {owed:?}"
-            );
-            // A verdict carried for a dropped target must not be written back.
-            if let Some(limited) = limited {
-                let dropped_a_target = limited.target_arns.len() != entry.target_arns.len();
-                assert_eq!(limited.carried_target_statuses.is_empty(), dropped_a_target, "owed {owed:?}");
+            assert_eq!(limited.is_some(), kept.is_some(), "owed {owed_names:?}");
+            let (Some(limited), Some((replayed, carried))) = (limited, kept) else {
+                continue;
+            };
+            let replayed: Vec<String> = replayed.iter().copied().map(arn).collect();
+            assert_eq!(limited.target_arns, replayed, "owed {owed_names:?}");
+            let carried: HashSet<String> = carried.iter().copied().map(arn).collect();
+            let arns = |pairs: &[(String, String)]| pairs.iter().map(|(arn, _)| arn.clone()).collect::<HashSet<_>>();
+            for (field, kept) in [
+                ("status", limited.carried_target_statuses.keys().cloned().collect()),
+                ("ledger", arns(&limited.carried_target_version_ledger)),
+                ("stamp", arns(&limited.carried_resync_stamps)),
+                ("rejection", arns(&limited.carried_expired_retention_rejections)),
+                ("expected status", limited.carried_expected_target_statuses.keys().cloned().collect()),
+                ("expected stamp", limited.carried_expected_resync_stamps.keys().cloned().collect()),
+                (
+                    "expected ledger",
+                    limited.carried_expected_target_version_ledger.keys().cloned().collect(),
+                ),
+                (
+                    "expected rejection",
+                    limited
+                        .carried_expected_expired_retention_rejections
+                        .keys()
+                        .cloned()
+                        .collect(),
+                ),
+            ] {
+                assert_eq!(kept, carried, "owed {owed_names:?}: carried {field}");
             }
         }
     }
