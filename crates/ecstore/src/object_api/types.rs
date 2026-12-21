@@ -1584,9 +1584,55 @@ pub struct ReplicationWritebackStateExpectation {
     /// rejection the writeback sets. `None` means the entry was absent.
     pub(crate) expired_retention_rejections: HashMap<String, Option<String>>,
     /// The targets the bucket owes replication now, `None` when that is not
-    /// known. Decides whether the writeback may record a target whose status
-    /// the source has lost since the attempt started.
+    /// known (see [`merge_replication_target_statuses`]).
     pub(crate) owed_targets: Option<HashSet<String>>,
+}
+
+/// The per-target statuses a version records after a writeback, or `None` when
+/// the writeback is superseded.
+///
+/// `current` is what the version records now, `expected` what it recorded when
+/// the attempt started, `next` what the attempt wants to record, and `owed` the
+/// targets the bucket owes replication now, if that could be read. Every target
+/// is decided on its own:
+///
+/// - in `current` and `next`: `next` is recorded, unless another writeback
+///   changed the status to something else in between. That is the only
+///   conflict, and it supersedes the writeback as a whole.
+/// - in `current` only: the attempt left the target out because the bucket had
+///   given it up, or never knew it. Its status is dropped only if the target is
+///   known not to be owed now, because its rule may have been restored.
+/// - in `next` only: recorded, unless the version recorded the target when the
+///   attempt started. Then another writeback has given it up since, and only a
+///   target known to be owed again is put back.
+///
+/// The last status is never dropped: a version written back without one would
+/// look as if it had never been replicated.
+pub(crate) fn merge_replication_target_statuses(
+    current: &HashMap<String, ReplicationStatusType>,
+    expected: &HashMap<String, ReplicationStatusType>,
+    next: &HashMap<String, ReplicationStatusType>,
+    owed: Option<&HashSet<String>>,
+) -> Option<HashMap<String, ReplicationStatusType>> {
+    let mut merged = HashMap::with_capacity(current.len().max(next.len()));
+    for (arn, status) in current {
+        match next.get(arn) {
+            Some(result) if expected.get(arn) == Some(status) || result == status => {
+                merged.insert(arn.clone(), result.clone());
+            }
+            Some(_) => return None,
+            None if owed.is_some_and(|owed| !owed.contains(arn)) => {}
+            None => {
+                merged.insert(arn.clone(), status.clone());
+            }
+        }
+    }
+    for (arn, result) in next {
+        if !current.contains_key(arn) && (!expected.contains_key(arn) || owed.is_some_and(|owed| owed.contains(arn))) {
+            merged.insert(arn.clone(), result.clone());
+        }
+    }
+    Some(if merged.is_empty() { current.clone() } else { merged })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1595,7 +1641,8 @@ pub struct ReplicationStatusWritebackCondition {
     pub(crate) expected_generation: ReplicationGenerationSnapshot,
     pub(crate) mode: ReplicationStatusWritebackMode,
     /// When set, the writeback is rejected if same-generation commits changed
-    /// per-target statuses or the stamps it is about to overwrite.
+    /// a target status or a stamp that it is about to overwrite. Its target
+    /// statuses are those of exactly the targets `expected_generation` covers.
     pub(crate) expected_state: Option<ReplicationWritebackStateExpectation>,
 }
 
@@ -2202,12 +2249,12 @@ impl ObjectInfo {
     /// Every decision about recording a result compares generations here. (The
     /// in-flight key compares snapshots as they are: a mismatch there only
     /// admits a second task, which the version's replication lock serializes.)
-    /// The snapshot covers the set of recorded targets, and a writeback drops the
-    /// status of a target the bucket has given up without starting a new
-    /// generation. Work that began before such a drop must still be able to
-    /// record its result, so a version that only lost targets keeps its
-    /// generation. A target it gained, or any change of the payload, the
-    /// mutation or the metadata timestamps, does not.
+    /// A change of the payload, the mutation or the metadata timestamps starts
+    /// a new generation. The snapshot also covers the set of recorded targets,
+    /// but writebacks change that set without one: they drop the status of a
+    /// target the bucket has given up and add that of a target it owes now.
+    /// What became of each target is for [`merge_replication_target_statuses`]
+    /// to weigh, not a reason to discard the results for all of them.
     pub(crate) fn is_replication_generation<'a>(
         &self,
         generation: &ReplicationGenerationSnapshot,
@@ -2220,13 +2267,10 @@ impl ObjectInfo {
         if current == *generation {
             return true;
         }
-        let recorded: HashSet<&String> = recorded_targets.into_iter().collect();
-        let targets = replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default());
         // A writeback never drops the last status, so a version without any
         // did not get there by losing targets.
-        !targets.is_empty()
-            && targets.keys().all(|arn| recorded.contains(arn))
-            && self.replication_generation_snapshot_for_targets(recorded.into_iter().cloned().collect()) == *generation
+        !replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default()).is_empty()
+            && self.replication_generation_snapshot_for_targets(recorded_targets.into_iter().cloned().collect()) == *generation
     }
 
     /// The generation this version would have if it recorded a status for
@@ -3111,10 +3155,10 @@ mod tests {
     #[cfg(not(feature = "m-compatible"))]
     mod native;
 
-    /// A version that only lost recorded targets keeps its replication
-    /// generation; nothing else that changes it does.
+    /// A version whose writebacks dropped or added targets keeps its
+    /// replication generation; nothing else that changes it does.
     #[test]
-    fn a_replication_generation_outlives_a_dropped_target_only() {
+    fn a_replication_generation_outlives_its_recorded_targets_only() {
         let version = |statuses: &str, time: &str, mutation: u128, tags: &str| {
             let mut metadata = HashMap::new();
             rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, time.to_owned());
@@ -3142,12 +3186,12 @@ mod tests {
             (
                 "gained one",
                 version("arn:a=PENDING;arn:b=PENDING;arn:c=PENDING;arn:d=PENDING;", "t", 1, ""),
-                false,
+                true,
             ),
             (
                 "lost one, gained one",
                 version("arn:a=PENDING;arn:b=PENDING;arn:d=PENDING;", "t", 1, ""),
-                false,
+                true,
             ),
             ("lost one, new tags", version("arn:a=PENDING;", "t", 1, "k=v"), false),
             ("lost one, new timestamp", version("arn:a=PENDING;", "u", 1, ""), false),
@@ -3159,6 +3203,132 @@ mod tests {
         // Without the set the snapshot covers, a loss cannot be told apart.
         let lost = version("arn:a=PENDING;", "t", 1, "");
         assert!(!lost.is_replication_generation(&generation, &recorded[..2]));
+    }
+
+    /// Every combination of three targets, each absent or PENDING, COMPLETED
+    /// or FAILED when the attempt started, now and in its result, with the
+    /// owed targets unreadable or any subset. The targets are interchangeable,
+    /// so each combination is checked in one order only.
+    #[test]
+    fn replication_target_statuses_merge_target_by_target() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+
+        #[derive(Clone)]
+        struct Target {
+            expected: Option<ReplicationStatusType>,
+            current: Option<ReplicationStatusType>,
+            next: Option<ReplicationStatusType>,
+            owed: Option<bool>,
+        }
+
+        let arns = ["arn:a", "arn:b", "arn:c"];
+        let statuses = [None, Some(Pending), Some(Completed), Some(Failed)];
+        let (mut accepted, mut superseded) = (0, 0);
+        for readable in [true, false] {
+            let mut cases = Vec::new();
+            for expected in &statuses {
+                for current in &statuses {
+                    for next in &statuses {
+                        for owed in if readable {
+                            &[Some(true), Some(false)][..]
+                        } else {
+                            &[None][..]
+                        } {
+                            cases.push(Target {
+                                expected: expected.clone(),
+                                current: current.clone(),
+                                next: next.clone(),
+                                owed: *owed,
+                            });
+                        }
+                    }
+                }
+            }
+            for a in 0..cases.len() {
+                for b in a..cases.len() {
+                    for c in b..cases.len() {
+                        let targets = [&cases[a], &cases[b], &cases[c]];
+                        let map =
+                            |status: fn(&Target) -> &Option<ReplicationStatusType>| -> HashMap<String, ReplicationStatusType> {
+                                arns.iter()
+                                    .zip(targets)
+                                    .filter_map(|(arn, target)| Some(((*arn).to_owned(), status(target).clone()?)))
+                                    .collect()
+                            };
+                        let current = map(|target| &target.current);
+                        let owed: Option<HashSet<String>> = readable.then(|| {
+                            arns.iter()
+                                .zip(targets)
+                                .filter(|(_, target)| target.owed == Some(true))
+                                .map(|(arn, _)| (*arn).to_owned())
+                                .collect()
+                        });
+                        let merged = merge_replication_target_statuses(
+                            &current,
+                            &map(|target| &target.expected),
+                            &map(|target| &target.next),
+                            owed.as_ref(),
+                        );
+                        let case = || {
+                            targets
+                                .map(|target| {
+                                    format!(
+                                        "expected {:?}, current {:?}, next {:?}, owed {:?}",
+                                        target.expected, target.current, target.next, target.owed
+                                    )
+                                })
+                                .join(" | ")
+                        };
+
+                        // Only a status that both sides changed, to different
+                        // values, is a conflict.
+                        let conflict = targets.iter().any(|target| {
+                            target.current.is_some()
+                                && target.next.is_some()
+                                && target.current != target.next
+                                && target.current != target.expected
+                        });
+                        assert_eq!(merged.is_none(), conflict, "{}", case());
+                        let Some(merged) = merged else {
+                            superseded += 1;
+                            continue;
+                        };
+                        accepted += 1;
+                        assert!(current.is_empty() || !merged.is_empty(), "last status dropped: {}", case());
+                        // The version keeps its statuses if none would be left.
+                        let settles_nothing = targets.iter().all(|target| match (&target.current, &target.next) {
+                            (Some(_), Some(_)) => false,
+                            (Some(_), None) => target.owed == Some(false),
+                            (None, Some(_)) => target.expected.is_some() && target.owed != Some(true),
+                            (None, None) => true,
+                        });
+                        for (arn, target) in arns.iter().zip(targets) {
+                            let given_up_since = target.current.is_none() && target.expected.is_some();
+                            let stored = match (&target.current, &target.next) {
+                                _ if settles_nothing => target.current.as_ref(),
+                                (_, Some(_)) if given_up_since && target.owed != Some(true) => None,
+                                (_, Some(next)) => Some(next),
+                                (Some(_), None) if target.owed == Some(false) => None,
+                                (current, None) => current.as_ref(),
+                            };
+                            assert_eq!(merged.get(*arn), stored, "{arn}: {}", case());
+
+                            if target.current.is_some() && target.owed != Some(false) {
+                                assert!(merged.contains_key(*arn), "{arn} may be owed and vanished: {}", case());
+                            }
+                            if given_up_since && target.owed != Some(true) {
+                                assert!(!merged.contains_key(*arn), "{arn} was given up and is back: {}", case());
+                            }
+                            if target.current.is_some() && target.current != target.expected {
+                                let kept = merged.get(*arn).is_none_or(|stored| Some(stored) == target.current.as_ref());
+                                assert!(kept, "newer status of {arn} overwritten: {}", case());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 0 && superseded > 0);
     }
 
     #[test]
