@@ -53,7 +53,7 @@ use super::replication_resync_boundary::{RESYNC_META_FORMAT, RESYNC_META_VERSION
 use super::replication_storage_boundary::{
     EcstoreObjectOperations, GetObjectReader, HTTPPreconditions, HTTPRangeSpec, ObjectInfo, ObjectOptions, ObjectToDelete,
     ReplicationObjectIO, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode, ReplicationStorage,
-    ReplicationWritebackStateExpectation, StorageObjectInfoOrErr, WalkOptions,
+    ReplicationWritebackStateExpectation, StorageObjectInfoOrErr, WalkOptions, merge_replication_target_statuses,
 };
 #[cfg(test)]
 use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence, ReplicationDeletedObject};
@@ -2926,7 +2926,10 @@ pub fn get_heal_replicate_object_info<'a>(
 ) -> BoxFuture<'a, Result<ReplicateObjectInfo>> {
     Box::pin(async move {
         let mut oi = Cow::Borrowed(oi);
+        // Both describe the stored version, so they are taken together and
+        // before a legacy role status is synthesized below.
         let durable_target_statuses = oi.replication_state().targets;
+        let replication_generation = oi.replication_generation_snapshot();
         let delete_path = heal_uses_delete_replication_path(oi.delete_marker, &oi.version_purge_status);
 
         if let Some(rc) = rcfg.config.as_ref()
@@ -2985,7 +2988,6 @@ pub fn get_heal_replicate_object_info<'a>(
         let target_purge_statuses = replication_state.purge_targets.clone();
         replication_state.replicate_decision_str = dsc.to_string();
         let actual_size = oi.get_actual_size_or_physical();
-        let replication_generation = oi.replication_generation_snapshot();
         let (baseline_target_version_ledger, baseline_expired_retention_rejections) =
             replication_writeback_baselines(&oi.user_defined);
 
@@ -5607,11 +5609,9 @@ fn filter_carried_writeback(
             if current.as_ref() != Some(carried) {
                 // A target that was given up and is owed again has no status;
                 // its result is as good as when it was carried away.
-                if roi.carried_expected_target_statuses.get(&arn).is_some_and(|expected| {
-                    current
-                        .as_ref()
-                        .map_or_else(|| owed.is_some_and(|owed| owed.contains(&arn)), |current| current == expected)
-                }) {
+                if current.as_ref() == roi.carried_expected_target_statuses.get(&arn)
+                    || (current.is_none() && owed.is_some_and(|owed| owed.contains(&arn)))
+                {
                     keep_status = true;
                 } else {
                     stale = true;
@@ -5774,9 +5774,14 @@ pub(crate) fn persist_pending_replication_status_writeback<'a, S: ReplicationSto
         .await
         {
             Ok(ReplicationStatePersistOutcome::Updated) => {
+                // The commit decides target by target what is recorded.
+                let stored_state = updated_info.replication_state();
                 if let Some(stats) = runtime_sources::replication_stats() {
                     let size = oi.get_actual_size_or_physical();
                     for (arn, status) in &pending.target_statuses {
+                        if stored_state.targets.get(arn) != Some(status) {
+                            continue;
+                        }
                         let previous = previous_state.targets.get(arn).cloned().unwrap_or_default();
                         if previous != *status {
                             let target = ReplicatedTargetInfo {
@@ -5791,7 +5796,7 @@ pub(crate) fn persist_pending_replication_status_writeback<'a, S: ReplicationSto
                         }
                     }
                 }
-                let event_name = if pending.replication_status == ReplicationStatusType::Completed {
+                let event_name = if stored_state.composite_replication_status() == ReplicationStatusType::Completed {
                     EventName::ObjectReplicationComplete.to_string()
                 } else {
                     EventName::ObjectReplicationFailed.to_string()
@@ -5885,14 +5890,22 @@ fn stage_replica_replay_marker(source: &ObjectInfo, arn: &str, suffix: &str, met
     }
 }
 
+/// The statuses the source recorded when `roi` was built. The generation of
+/// `roi` covers exactly these targets, so a writeback that expects that
+/// generation has to expect these statuses, without one more or less.
+fn queued_target_statuses(roi: &ReplicateObjectInfo) -> HashMap<String, ReplicationStatusType> {
+    roi.baseline_target_statuses
+        .clone()
+        .unwrap_or_else(|| replication_statuses_map(roi.replication_status_internal.as_deref().unwrap_or_default()))
+}
+
 /// The generation `source` has now, if it is still the one `roi` was built
 /// from (see [`ObjectInfo::is_replication_generation`]). A writeback based on a
-/// newer read of the source has to expect this one: the source may have lost
-/// a given-up target since the task was queued.
+/// newer read of the source has to expect this one: the source may record other
+/// targets than it did when the task was queued.
 fn current_task_generation(roi: &ReplicateObjectInfo, source: &ObjectInfo) -> Option<ReplicationGenerationSnapshot> {
-    let recorded = replication_statuses_map(roi.replication_status_internal.as_deref().unwrap_or_default());
     source
-        .is_replication_generation(&roi.replication_generation, recorded.keys())
+        .is_replication_generation(&roi.replication_generation, queued_target_statuses(roi).keys())
         .then(|| source.replication_generation_snapshot())
 }
 
@@ -6212,7 +6225,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 .as_ref()
                 .and_then(|info| current_task_generation(roi, info));
             let fresh_same_generation = fresh_generation.is_some();
-            let queued_targets = replication_statuses_map(roi.replication_status_internal.as_deref().unwrap_or_default());
+            let queued_targets = queued_target_statuses(roi);
             // The writeback below builds on the fresh statuses, so it expects
             // the generation that covers exactly those.
             let roi = match fresh_generation {
@@ -6266,19 +6279,19 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             // but the version may still carry their statuses beside others.
             let prunes_previous_state = drop_deleted_target_statuses(&mut previous_state.clone(), &gone_targets);
             if rinfos.targets.iter().all(ReplicatedTargetInfo::is_empty) && !prunes_previous_state && active_carried.is_empty() {
-                let disposition = if missing_target_outcome {
+                let disposition = if missing_target_outcome || unverified_target_needs_retry {
                     ReplicationAttemptDisposition::Retry
                 } else {
                     ReplicationAttemptDisposition::Persisted
                 };
-                return (roi.replication_state.clone().unwrap_or_default(), disposition, None);
+                return (previous_state, disposition, None);
             }
             let version_id = roi.version_id.map(|v| v.to_string());
 
             let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
             drop_deleted_target_statuses(&mut merged_state, &gone_targets);
             merged_state.merge_target_statuses(&active_carried.target_statuses);
-            let replication_status = merged_state.composite_replication_status();
+            let mut replication_status = merged_state.composite_replication_status();
             let new_replication_internal = merged_state.replication_status_internal.clone();
             let mut object_info = roi.to_object_info();
             let any_target_needs_retry = unverified_target_needs_retry || rinfos.targets.iter().any(target_requires_mrf_retry);
@@ -6325,20 +6338,13 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             let writeback_mode = replication_status_writeback_mode(state_update_needed);
             let mut pending_status_writeback = None;
             let fence_writeback = fresh_same_generation || roi.replication_state.is_some() || !active_carried.is_empty();
-            let mut expected_target_statuses = if fresh_same_generation {
-                previous_state.targets.clone()
-            } else if let Some(baseline) = roi.baseline_target_statuses.as_ref() {
-                baseline.clone()
-            } else if roi.replication_state.is_some() {
+            // The statuses that `roi.replication_generation` covers. A carried
+            // result for a target outside of them is a new one to record.
+            let expected_target_statuses = if fresh_same_generation {
                 previous_state.targets.clone()
             } else {
-                roi.target_statuses.clone()
+                queued_targets
             };
-            for (arn, status) in &roi.carried_expected_target_statuses {
-                if active_carried.target_statuses.contains_key(arn) {
-                    expected_target_statuses.insert(arn.clone(), status.clone());
-                }
-            }
             let baseline_stamps = normalized_resync_stamps(&previous_state);
             let expected_resync_stamps = expected_writeback_metadata(
                 &resync_stamps,
@@ -6373,12 +6379,14 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             let mut persisted =
                 persist_replication_state_if_current(roi, &storage, &obj_lock_guard, writeback, writeback_mode, &mut object_info)
                     .await;
-            // The result may equal the status the task was queued with while
-            // the source has lost one of its targets since, which was only
-            // validated above.
+            // The result may equal the statuses the task was queued with while
+            // the source records others by now, which was only validated above.
             if writeback_mode == ReplicationStatusWritebackMode::ValidateOnly
+                && fence_writeback
                 && matches!(persisted, Ok(ReplicationStatePersistOutcome::Updated))
-                && object_info.replication_state().targets != merged_state.targets
+                && let current = object_info.replication_state().targets
+                && merge_replication_target_statuses(&current, &expected_target_statuses, &merged_state.targets, owed.as_ref())
+                    .is_some_and(|merged| merged != current)
             {
                 persisted = persist_replication_state_if_current(
                     roi,
@@ -6392,6 +6400,12 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             }
             match persisted {
                 Ok(ReplicationStatePersistOutcome::Updated) => {
+                    // The commit decides target by target what is recorded, and
+                    // that is what gets reported.
+                    let stored_state = object_info.replication_state();
+                    merged_state.targets = stored_state.targets;
+                    merged_state.replication_status_internal = stored_state.replication_status_internal;
+                    replication_status = merged_state.composite_replication_status();
                     if any_target_needs_retry && !missing_target_outcome {
                         disposition = ReplicationAttemptDisposition::PersistedTargetNeedsRetry;
                     }
@@ -6450,7 +6464,9 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 && let Some(stats) = runtime_sources::replication_stats()
             {
                 for tgt in &rinfos.targets {
-                    if tgt.replication_status != tgt.prev_replication_status {
+                    if tgt.replication_status != tgt.prev_replication_status
+                        && merged_state.targets.get(&tgt.arn) == Some(&tgt.replication_status)
+                    {
                         stats
                             .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
                             .await;
@@ -6483,7 +6499,9 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 && let Some(stats) = runtime_sources::replication_stats()
             {
                 for tgt in &rinfos.targets {
-                    if tgt.replication_status != tgt.prev_replication_status {
+                    if tgt.replication_status != tgt.prev_replication_status
+                        && merged_state.targets.get(&tgt.arn) == Some(&tgt.replication_status)
+                    {
                         stats
                             .update(&bucket, tgt, tgt.replication_status.clone(), tgt.prev_replication_status.clone())
                             .await;
@@ -11405,6 +11423,7 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 2);
     }
 
+    use super::super::replication_filemeta_boundary::MrfReplicateEntry;
     use super::super::replication_storage_boundary::{
         DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, StorageListObjectVersionsInfo,
         StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
@@ -11553,15 +11572,9 @@ mod tests {
                 && let Some(condition) = opts.replication_status_writeback.as_deref()
             {
                 let current = self.current_info.lock().expect("info lock").clone();
-                if !crate::set_disk::replication_status_writeback_is_current_for(&current, condition, opts.eval_metadata.as_ref())
-                {
-                    return Err(Error::PreconditionFailed);
-                }
-                if let Some(metadata) = opts.eval_metadata.as_ref() {
-                    eval_metadata = Some(
-                        crate::set_disk::replication_writeback_without_lost_targets(&current, condition, metadata).into_owned(),
-                    );
-                }
+                eval_metadata =
+                    crate::set_disk::replication_writeback_metadata(&current, condition, opts.eval_metadata.as_ref())?
+                        .map(Cow::into_owned);
             }
             if opts
                 .replication_status_writeback
@@ -11573,21 +11586,13 @@ mod tests {
             if let Some(result) = self.put_metadata_queue.lock().expect("queue lock").pop_front() {
                 return match result {
                     Some(err) => Err(err),
-                    None => {
-                        if self.stateful_writeback {
-                            return Ok(self.apply_writeback(eval_metadata.as_ref()));
-                        }
-                        Ok(self.current_info.lock().expect("info lock").clone())
-                    }
+                    None => Ok(self.apply_writeback(eval_metadata.as_ref())),
                 };
             }
             if let Some(err) = self.put_metadata_result.lock().expect("result lock").clone() {
                 return Err(err);
             }
-            if self.stateful_writeback {
-                return Ok(self.apply_writeback(eval_metadata.as_ref()));
-            }
-            Ok(self.current_info.lock().expect("info lock").clone())
+            Ok(self.apply_writeback(eval_metadata.as_ref()))
         }
 
         async fn get_object_tags(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<String> {
@@ -12655,6 +12660,254 @@ mod tests {
         fixture.stop();
     }
 
+    fn recorded_statuses(storage: &ReplayTestStorage) -> HashMap<String, ReplicationStatusType> {
+        storage.current_info.lock().expect("info lock").replication_state().targets
+    }
+
+    fn pending_entry(fixture: &MixedSyncAsyncFixture, pending: PendingReplicationStatusWriteback) -> MrfReplicateEntry {
+        let mut entry = fixture.ri_async.to_mrf_entry();
+        entry.pending_replication_status_writeback = Some(pending);
+        entry
+    }
+
+    async fn assert_replayed(storage: &Arc<ReplayTestStorage>, entry: &MrfReplicateEntry, case: &str) {
+        let mut retained = Vec::new();
+        let admission = super::super::replication_pool::replay_mrf_object_entry(entry, storage, &mut retained).await;
+        assert_eq!((admission, retained.len()), (Some(ReplicationQueueAdmission::Queued), 0), "{case}");
+    }
+
+    /// An attempt runs while the rule of another target is removed, leaves that
+    /// target out of its result, and the result waits in the journal. By the
+    /// time it is written the rule is back: the version still owes the target,
+    /// and its status is what says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_pending_result_keeps_the_status_of_a_target_owed_again() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+
+        let fixture = mixed_sync_async_fixture().await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        let (_dirs, store) = install_owed_targets_for(&fixture, &[async_arn]).await;
+        let task = super::super::replication_pool::replicate_object_info_from_object_info(
+            fixture.source.clone(),
+            replicate_decision_for_admitted_targets(std::slice::from_ref(&fixture.async_arn)),
+            fixture.op_type,
+            None,
+        )
+        .await;
+        let storage = stateful_attempt_storage(fixture.source.clone());
+        let (_, _, pending) = replicate_object_with_outcome(&task, storage, ReplicationAttemptOrigin::Live).await;
+        let entry = pending_entry(&fixture, pending.expect("unwritten result"));
+        assert_eq!(
+            entry.pending_replication_status_writeback.as_ref().unwrap().target_statuses,
+            HashMap::from([(async_arn.to_owned(), Completed)]),
+            "the attempt must have left out the target without a rule"
+        );
+
+        for (owed, kept) in [([sync_arn, async_arn].as_slice(), true), ([async_arn].as_slice(), false)] {
+            set_owed_targets(&store, "source", owed).await;
+            for status in [Pending, Failed, Completed] {
+                let case = format!("sync {status:?}, owed: {kept}");
+                let mut source = fixture.source.clone();
+                source.replication_status_internal = Some(format!("{sync_arn}={};{async_arn}=PENDING;", status.as_str()));
+                let storage = stateful_replay_storage(source);
+                assert_replayed(&storage, &entry, &case).await;
+                let mut expected = HashMap::from([(async_arn.to_owned(), Completed)]);
+                if kept {
+                    expected.insert(sync_arn.to_owned(), status);
+                }
+                assert_eq!(recorded_statuses(&storage), expected, "{case}");
+            }
+        }
+        fixture.stop();
+    }
+
+    /// The same result, written while the configuration cannot be read.
+    #[tokio::test]
+    async fn a_pending_result_keeps_the_status_of_a_target_that_may_be_owed() {
+        use ReplicationStatusType::{Completed, Failed};
+
+        let fixture = mixed_sync_async_fixture().await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        assert_eq!(owed_replication_arns("source").await, None);
+        let mut pending = fixture.pending_async.clone();
+        pending.target_statuses.remove(sync_arn);
+        pending.replication_status_internal = Some(format!("{async_arn}=COMPLETED;"));
+        let mut source = fixture.source.clone();
+        source.replication_status_internal = Some(format!("{sync_arn}=FAILED;{async_arn}=PENDING;"));
+        let storage = stateful_replay_storage(source);
+        assert_replayed(&storage, &pending_entry(&fixture, pending), "unreadable").await;
+        assert_eq!(
+            recorded_statuses(&storage),
+            HashMap::from([(sync_arn.to_owned(), Failed), (async_arn.to_owned(), Completed)])
+        );
+        fixture.stop();
+    }
+
+    /// A target was given up and is owed again, and its result is carried by an
+    /// attempt whose own result then waits in the journal. What the version
+    /// records by the time that one is written, without a third target or with
+    /// the first one's own result, supersedes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_carried_result_for_a_target_owed_again_survives_in_the_journal() {
+        use ReplicationStatusType::{Completed, Pending};
+
+        let fixture = mixed_sync_async_fixture().await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        let (_dirs, store) = install_owed_targets_for(&fixture, &[sync_arn, async_arn, EXTRA]).await;
+        let queued = three_target_source(&fixture);
+        let task = three_target_async_task(&fixture, &queued).await;
+        let mut lost_sync = fixture.source.clone();
+        lost_sync.replication_status_internal = Some(format!("{async_arn}=PENDING;{EXTRA}=PENDING;"));
+        let storage = stateful_attempt_storage(lost_sync.clone());
+        let (_, _, pending) = replicate_object_with_outcome(&task, storage, ReplicationAttemptOrigin::Live).await;
+        let pending = pending.expect("unwritten result");
+        assert_eq!(
+            pending.expected_target_statuses,
+            HashMap::from([(async_arn.to_owned(), Pending), (EXTRA.to_owned(), Pending)]),
+            "exactly the targets that the version recorded"
+        );
+        assert_eq!(pending.target_statuses.get(sync_arn), Some(&Completed));
+        let asynchronous = pending_entry(&fixture, pending);
+        let sync = pending_entry(&fixture, three_target_pending(&queued, &fixture.pending_sync));
+
+        let mut lost_both = lost_sync.clone();
+        lost_both.replication_status_internal = Some(format!("{async_arn}=PENDING;"));
+        for (case, source, entries, owed) in [
+            (
+                "third target dropped",
+                &lost_both,
+                [&asynchronous].as_slice(),
+                [sync_arn, async_arn].as_slice(),
+            ),
+            ("sync result first", &lost_sync, &[&sync, &asynchronous], &[sync_arn, async_arn, EXTRA]),
+            ("async result first", &lost_sync, &[&asynchronous], &[sync_arn, async_arn, EXTRA]),
+        ] {
+            set_owed_targets(&store, "source", owed).await;
+            let storage = stateful_replay_storage(source.clone());
+            for entry in entries {
+                assert_replayed(&storage, entry, case).await;
+            }
+            assert_recorded(&storage, &[&fixture.pending_sync], &[sync_arn, async_arn], case);
+            assert_only_recorded_targets(&storage, owed, case);
+        }
+        fixture.stop();
+    }
+
+    /// The version never recorded the target of a carried result. That is no
+    /// sign of a target given up, so the result is recorded even while the
+    /// configuration cannot be read.
+    #[tokio::test]
+    async fn a_carried_result_for_a_target_never_recorded_is_recorded() {
+        let fixture = mixed_sync_async_fixture().await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        assert_eq!(owed_replication_arns("source").await, None);
+        let mut source = fixture.source.clone();
+        source.replication_status_internal = Some(format!("{async_arn}=PENDING;"));
+        let mut sync = fixture.pending_sync.clone();
+        sync.replication_generation = source.replication_generation_snapshot();
+        sync.expected_target_statuses = source.replication_state().targets;
+        let task = super::super::replication_pool::build_async_replication_info(
+            source.clone(),
+            replicate_decision_for_admitted_targets(std::slice::from_ref(&fixture.async_arn)),
+            fixture.op_type,
+            None,
+            Some(&sync),
+            HashMap::from([(sync_arn.to_owned(), ReplicationStatusType::Completed)]),
+        )
+        .await;
+        let storage = stateful_replay_storage(source);
+        let (_, disposition, _) = replicate_object_with_outcome(&task, storage.clone(), ReplicationAttemptOrigin::Live).await;
+        assert_eq!(disposition, ReplicationAttemptDisposition::Persisted);
+        assert_recorded(&storage, &[&fixture.pending_sync], &[sync_arn, async_arn], "never recorded");
+        fixture.stop();
+    }
+
+    /// The only target an attempt reached was dropped from the source and
+    /// failed, and nothing else is left to record. While the configuration
+    /// cannot be read the target may be owed again, so the task is retried.
+    #[tokio::test]
+    async fn an_unreadable_configuration_keeps_the_retry_without_a_result_to_record() {
+        let fixture = mixed_sync_async_fixture().await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        let lost = test_target_client("http://127.0.0.1:1".to_string());
+        register_test_target(&lost).await;
+        ReplicationTargetStore::mark_target_offline_for_test(&lost).await;
+        assert_eq!(owed_replication_arns("source").await, None);
+        let (mut task, _) = tasks_reaching(&fixture, &lost.arn).await;
+        task.dsc = replicate_decision_for_admitted_targets(std::slice::from_ref(&lost.arn));
+        task.existing_obj_resync = Default::default();
+        // The carried result was recorded by its own journal entry.
+        let mut source = fixture.source.clone();
+        source.replication_status_internal = Some(format!("{sync_arn}=COMPLETED;{async_arn}=COMPLETED;"));
+        let mut metadata = (*source.user_defined).clone();
+        for (prefix, entries) in [
+            (
+                rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
+                &task.carried_target_version_ledger,
+            ),
+            (rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX, &task.carried_resync_stamps),
+            (
+                rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
+                &task.carried_expired_retention_rejections,
+            ),
+        ] {
+            for (arn, value) in entries {
+                insert_str(&mut metadata, &format!("{prefix}{arn}"), value.clone());
+            }
+        }
+        source.user_defined = Arc::new(metadata);
+
+        let live = stateful_replay_storage(source.clone());
+        let (state, disposition, pending) = replicate_object_with_outcome(&task, live, ReplicationAttemptOrigin::Live).await;
+        assert_eq!((disposition, pending.is_some()), (ReplicationAttemptDisposition::Retry, false));
+        assert_eq!(state.targets, source.replication_state().targets, "the state the version records");
+        fixture.stop();
+    }
+
+    /// The version gained a target after the task was queued. The attempt does
+    /// not know it, keeps its status and reports it: the version is not
+    /// COMPLETED while that target is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn an_attempt_reports_the_statuses_that_the_version_records() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+
+        let fixture = mixed_sync_async_fixture().await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        let _installed = install_owed_targets_for(&fixture, &[sync_arn, async_arn, EXTRA]).await;
+        for async_status in [Pending, Completed] {
+            let statuses = format!("{sync_arn}=COMPLETED;{async_arn}={};", async_status.as_str());
+            let mut queued = fixture.source.clone();
+            queued.replication_status_internal = Some(statuses.clone());
+            let task = super::super::replication_pool::replicate_object_info_from_object_info(
+                queued.clone(),
+                replicate_decision_for_admitted_targets(std::slice::from_ref(&fixture.async_arn)),
+                fixture.op_type,
+                None,
+            )
+            .await;
+            queued.replication_status_internal = Some(format!("{statuses}{EXTRA}=FAILED;"));
+            let storage = stateful_replay_storage(queued);
+            let (state, disposition, _) =
+                replicate_object_with_outcome(&task, storage.clone(), ReplicationAttemptOrigin::Live).await;
+            assert_eq!(disposition, ReplicationAttemptDisposition::Persisted, "{async_status:?}");
+            assert_eq!(
+                recorded_statuses(&storage),
+                HashMap::from([
+                    (sync_arn.to_owned(), Completed),
+                    (async_arn.to_owned(), Completed),
+                    (EXTRA.to_owned(), Failed),
+                ]),
+                "{async_status:?}"
+            );
+            assert_eq!(state.targets, recorded_statuses(&storage), "{async_status:?}");
+            assert_eq!(state.composite_replication_status(), Failed, "{async_status:?}");
+        }
+        fixture.stop();
+    }
+
     /// With an unreadable configuration a target the source lost is not put
     /// back, but it may be owed again, so a failure to reach it is retried.
     #[tokio::test]
@@ -12720,7 +12973,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_journal_entry_with_no_owed_target_left_settles_the_version() {
-        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
+        use super::super::replication_filemeta_boundary::MrfOpKind;
 
         let fixture = mixed_sync_async_fixture().await;
         let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
@@ -12855,7 +13108,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn an_mrf_delete_marker_is_not_replayed_to_a_given_up_target() {
-        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
+        use super::super::replication_filemeta_boundary::MrfOpKind;
         use super::super::replication_storage_boundary::ObjectOperations;
         use ReplicationStatusType::{Completed, Failed};
 
@@ -13024,6 +13277,44 @@ mod tests {
             Some(HashMap::new()),
             "the synthesized legacy role must not become the durable writeback baseline"
         );
+        assert_eq!(
+            roi.replication_generation,
+            source.replication_generation_snapshot(),
+            "nor may it enter the generation, which covers the targets of that baseline"
+        );
+    }
+
+    /// A writeback expects a status for exactly the targets its generation
+    /// covers. With one more or less, the generation of a version that lost or
+    /// gained a target can no longer be recognized.
+    #[tokio::test]
+    async fn every_task_expects_the_targets_its_generation_covers() {
+        let fixture = mixed_sync_async_fixture().await;
+        let source = three_target_source(&fixture);
+        // It records none of the targets, so only the covered set can match.
+        let mut changed = source.clone();
+        changed.replication_status_internal = Some("arn:other=PENDING;".to_owned());
+        let covers =
+            |generation: &ReplicationGenerationSnapshot, expected: &HashMap<String, ReplicationStatusType>, case: &str| {
+                assert!(changed.is_replication_generation(generation, expected.keys()), "{case}");
+            };
+
+        let task = three_target_async_task(&fixture, &source).await;
+        covers(&task.replication_generation, &queued_target_statuses(&task), "queued task");
+        covers(&task.replication_generation, &task.carried_expected_target_statuses, "carried result");
+        let entry = task.to_mrf_entry();
+        let carried_generation = entry.carried_replication_generation.as_ref().expect("carried generation");
+        covers(carried_generation, &entry.carried_expected_target_statuses, "journal entry");
+        let heal = get_heal_replicate_object_info(&source, &ReplicationConfig::new(None, None))
+            .await
+            .expect("heal task");
+        covers(&heal.replication_generation, &queued_target_statuses(&heal), "heal task");
+        let replayed = super::super::replication_pool::admitted_mrf_replicate_object(source, &entry, fixture.op_type).await;
+        covers(&replayed.replication_generation, &queued_target_statuses(&replayed), "replayed task");
+        for (pending, case) in [(&fixture.pending_sync, "sync"), (&fixture.pending_async, "async")] {
+            covers(&pending.replication_generation, &pending.expected_target_statuses, case);
+        }
+        fixture.stop();
     }
 
     #[tokio::test]
@@ -13170,7 +13461,7 @@ mod tests {
 
     #[tokio::test]
     async fn mrf_object_target_retry_clears_persisted_carried_writeback() {
-        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry, replication_statuses_map};
+        use super::super::replication_filemeta_boundary::{MrfOpKind, replication_statuses_map};
 
         let version = Uuid::new_v4();
         let target = test_target_client("http://127.0.0.1:1".to_string());
@@ -13252,7 +13543,7 @@ mod tests {
 
     #[tokio::test]
     async fn mrf_object_target_retry_applies_matching_carried_then_clears() {
-        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry, replication_statuses_map};
+        use super::super::replication_filemeta_boundary::{MrfOpKind, replication_statuses_map};
 
         let version = Uuid::new_v4();
         let target = test_target_client("http://127.0.0.1:1".to_string());
@@ -13450,7 +13741,7 @@ mod tests {
 
     #[tokio::test]
     async fn replay_mrf_retry_preserves_carried_writeback() {
-        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
+        use super::super::replication_filemeta_boundary::MrfOpKind;
 
         let version = Uuid::new_v4();
         let target = test_target_client("http://127.0.0.1:1".to_string());
