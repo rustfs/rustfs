@@ -42,7 +42,6 @@ const DELETE_POLICY: AdminActionRef = AdminActionRef::new("DeletePolicyAdminActi
 const DELETE_TABLE: AdminActionRef = AdminActionRef::new("DeleteTableAction");
 const DELETE_TABLE_NAMESPACE: AdminActionRef = AdminActionRef::new("DeleteTableNamespaceAction");
 const DELETE_USER: AdminActionRef = AdminActionRef::new("DeleteUserAdminAction");
-const ENABLE_GROUP: AdminActionRef = AdminActionRef::new("EnableGroupAdminAction");
 const ENABLE_USER: AdminActionRef = AdminActionRef::new("EnableUserAdminAction");
 const EXPORT_BUCKET_METADATA: AdminActionRef = AdminActionRef::new("ExportBucketMetadataAction");
 const EXPORT_IAM: AdminActionRef = AdminActionRef::new("ExportIAMAction");
@@ -186,7 +185,6 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         REMOVE_USER_FROM_GROUP,
         RouteRiskLevel::High,
     ),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/set-group-status", ENABLE_GROUP, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v3/temporary-account-info",
@@ -1974,6 +1972,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Put,
+        "/rustfs/admin/v3/set-group-status",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Put,
         "/rustfs/admin/v3/update-group-members",
         DeferredRoutePolicyReason::MultipleActions,
     ),
@@ -2803,6 +2806,11 @@ mod tests {
 
     #[test]
     fn route_policy_keeps_contextual_auth_deferred() {
+        assert_deferred(
+            HttpMethod::Put,
+            "/rustfs/admin/v3/set-group-status",
+            DeferredRoutePolicyReason::MultipleActions,
+        );
         assert_deferred(
             HttpMethod::Get,
             "/rustfs/admin/v3/info-service-account",

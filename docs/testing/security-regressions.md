@@ -36,6 +36,7 @@ Every fixed RustFS GitHub Security Advisory maps to at least one named regressio
 | GHSA-485h-632w-vqmc | The single-hop Nginx example replaces client forwarding headers with the observed address, scheme and host | this fix | `test_ghsa_485h_nginx_sets_forwarded_identity` (`scripts/ci/test_reverse_proxy_docs.py`) | Python CI tests |
 | GHSA-6r37-qvqf-w7c3 | Bucket metadata import must preserve Object Lock and require full versioning, regardless of archive order | this fix | `ghsa_6r37_import_preserves_lock_and_requires_full_versioning` (`rustfs/src/admin/handlers/bucket_meta.rs`) rejects invalid lock and versioning updates before persistence and restores a valid pair over broken legacy settings | unit |
 | GHSA-grp4-cc26-r43m | Administrative MFA reset honors the caller's own MFA capability when targeting its durable identity | this fix | `reenroll_requires_step_up_and_enforces_lockout` (`rustfs/src/admin/handlers/mfa.rs`) verifies that a service account cannot clear its parent’s factor and an administrator can still reset another user | unit |
+| GHSA-8279-3fg8-5gqr | Group status changes require the permission for the requested state | this fix | `group_members_handler_enforces_add_and_remove_permissions` (`rustfs/src/admin/handlers/group.rs`) covers enable-only, disable-only and unprivileged callers, including the persisted group status | unit |
 
 ## Closed advisory dispositions
 
