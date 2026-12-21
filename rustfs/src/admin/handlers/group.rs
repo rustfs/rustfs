@@ -511,6 +511,13 @@ impl Operation for UpdateGroupMembers {
                             format!("can't add temp user {member}"),
                         ));
                     }
+                    let (is_service_account, _) = iam_store.is_service_account(member).await.map_err(iam_error_to_s3_error)?;
+                    if is_service_account {
+                        return Err(S3Error::with_message(
+                            S3ErrorCode::MethodNotAllowed,
+                            format!("can't add service account {member}"),
+                        ));
+                    }
 
                     current_action_credentials()
                         .map(|cred| {
