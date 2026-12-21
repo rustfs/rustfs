@@ -1458,6 +1458,108 @@ async fn inline_overwrite_does_not_report_rollback_dir_for_cleanup() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn inline_overwrite_with_long_rollback_path() {
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-inline";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let template = base.join(Uuid::nil().to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+    let segment = format!("{}/", "é".repeat(48));
+    let path_max = libc::PATH_MAX as usize;
+
+    for bytes in [
+        os::MACOS_PATH_LIMIT,
+        os::MACOS_PATH_LIMIT + 1,
+        path_max - 1,
+        path_max,
+        path_max + 12,
+    ] {
+        let key_size = bytes - template.as_os_str().len() - 1;
+        let mut key = segment.repeat((key_size - 1) / segment.len());
+        key.push_str(&"k".repeat(key_size - key.len()));
+        let object = base.join(&key);
+        let metadata = object.join(STORAGE_FORMAT_FILE);
+        let version = Uuid::new_v4();
+        let info = |data| test_file_info(&key, version, None, Some(Bytes::from_static(data)));
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "first", info(b"old"), bucket, &key)
+            .await
+            .expect("initial write");
+        let original = fs::read(&metadata).await.expect("read initial metadata");
+
+        set_rename_data_fail_after_metadata_commit(&key);
+        let err = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "failed", info(b"failed"), bucket, &key)
+            .await
+            .expect_err("injected post-commit error");
+        assert!(matches!(err, DiskError::Io(ref e) if e.kind() == ErrorKind::Other), "{err:?}");
+        assert_eq!(fs::read(&metadata).await.expect("read after rollback"), original, "backup length {bytes}");
+
+        let response = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "second", info(b"new"), bucket, &key)
+            .await
+            .expect("overwrite");
+        let rollback = response.rollback_data_dir.expect("rollback ID");
+        let backup_dir = object.join(rollback.to_string());
+        assert!(os::fsync_dir_recorder::was_limited(&backup_dir));
+        assert!(os::fsync_dir_recorder::was_fsynced(&backup_dir));
+        restore_metadata_backup(&object, &metadata, rollback, &disk.publication_root)
+            .await
+            .expect("undo write after a failed quorum");
+        assert_eq!(fs::read(&metadata).await.expect("read after undo"), original);
+
+        os::fsync_dir_recorder::set_failure(&backup_dir, ErrorKind::Other);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "unsynced", info(b"unsynced"), bucket, &key)
+            .await
+            .expect_err("cannot publish when the backup directory fails to sync");
+        assert!(os::fsync_dir_recorder::take_failure(&backup_dir).is_none());
+        assert_eq!(fs::read(&metadata).await.expect("read after failed sync"), original);
+
+        let committed = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "third", info(b"committed"), bucket, &key)
+            .await
+            .expect("retry write");
+        assert_eq!(committed.rollback_data_dir, Some(rollback));
+        let replacement = fs::read(&metadata).await.expect("read committed metadata");
+        assert_ne!(replacement, original);
+        let backup = format!("{key}/{rollback}/{STORAGE_FORMAT_FILE_BACKUP}");
+        assert_eq!(base.join(&backup).as_os_str().len(), bytes);
+        disk.delete(bucket, &backup, DeleteOptions::default())
+            .await
+            .expect("reclaim backup");
+        disk.delete(bucket, &backup, DeleteOptions::default())
+            .await
+            .expect("idempotent cleanup");
+        assert_eq!(fs::read(&metadata).await.expect("read after cleanup"), replacement);
+        let entries = std::fs::read_dir(&object).expect("list object");
+        assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn long_rollback_keeps_nonempty_data_dir_and_requires_canonical_backup_name() {
+    let dir = tempfile::tempdir().expect("temporary object");
+    let id = Uuid::new_v4();
+    let data = dir.path().join(id.to_string());
+    std::fs::create_dir(&data).expect("create data directory");
+    let backup = data.join(STORAGE_FORMAT_FILE_BACKUP);
+    let part = data.join("part.1");
+    std::fs::write(&part, b"shard").expect("write part");
+    std::fs::write(&backup, b"metadata").expect("write backup");
+    macos_rollback::reclaim(&backup).expect("remove backup");
+    assert!(!backup.exists());
+    assert_eq!(std::fs::read(&part).expect("read part"), b"shard");
+    for invalid in [id.simple().to_string(), Uuid::nil().to_string(), "x".repeat(36)] {
+        assert!(macos_rollback::split_backup(&format!("key/{invalid}/{STORAGE_FORMAT_FILE_BACKUP}")).is_none());
+    }
+    assert!(macos_rollback::split_backup(&format!("key/{id}/part.1")).is_none());
+}
+
 #[test]
 fn local_inline_rollback_backup_falls_back_when_hardlink_fails() {
     let dir = tempfile::tempdir().expect("temp dir should be created");

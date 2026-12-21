@@ -36,6 +36,8 @@ mod delete_timing;
 mod fd_cache_tests;
 #[cfg(any(target_os = "linux", test))]
 mod inline_sync;
+#[cfg(target_os = "macos")]
+mod macos_rollback;
 mod multipart_index;
 pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
@@ -1813,6 +1815,26 @@ async fn restore_metadata_backup_with_namespace_owner(
 ) -> Result<()> {
     let rollback_path = object_dir.join(rollback_dir.to_string());
     let backup_path = rollback_path.join(STORAGE_FORMAT_FILE_BACKUP);
+    #[cfg(target_os = "macos")]
+    if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+        os::record_native_publication(xl_path);
+        let lease = os::acquire_namespace_mutation_lease_with_owner(xl_path, namespace_owner).await;
+        let target = xl_path.to_path_buf();
+        return os::run_blocking_namespace_operation(lease, move || {
+            dir_listing_cache::with_namespace_change([backup_path.as_path(), target.as_path()], || {
+                #[cfg(any(test, feature = "test-util"))]
+                {
+                    use os::prepared_publication_test_hooks::{Stage, run};
+                    run(Stage::Rename, &backup_path);
+                    run(Stage::Rename, &target);
+                }
+                macos_rollback::restore(&rollback_path)
+            })
+        })
+        .await
+        .map_err(to_file_error)
+        .map_err(DiskError::from);
+    }
     os::rename_all_with_owner(&backup_path, xl_path, object_dir, publication_root, namespace_owner.clone()).await?;
     // A synthetic inline rollback dir held only the backup the rename above
     // just consumed; reclaim it so the object dir can empty out. A real data
@@ -13030,7 +13052,23 @@ impl LocalDisk {
         staging_cleanup: Option<&StagingCleanupLease>,
     ) -> Result<()> {
         let namespace_owner = self.validate_multipart_delete_owner(&source_owner, volume, path)?;
-        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+        #[cfg(target_os = "macos")]
+        let backup = if !opt.recursive
+            && staging_cleanup.is_none()
+            && !opt.orphan_data_dir
+            && opt.old_data_dir.is_none()
+            && self.io_root().as_os_str().len() + volume.len() + path.len() + 2 > os::MACOS_PATH_LIMIT
+            && !crate::bucket::utils::is_meta_bucketname(volume)
+        {
+            macos_rollback::split_backup(path)
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let checked = backup.map_or(path, |(object, _)| object);
+        #[cfg(not(target_os = "macos"))]
+        let checked = path;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, checked)?;
         if !skip_access_checks(volume)
             && let Err(e) = cached_access(&volume_dir).await
         {
@@ -13038,6 +13076,16 @@ impl LocalDisk {
         }
 
         check_path_length(file_path.to_string_lossy().as_ref())?;
+        #[cfg(target_os = "macos")]
+        let file_path = if let Some((_, rollback)) = backup {
+            let full = file_path.join(rollback).join(STORAGE_FORMAT_FILE_BACKUP);
+            if full.as_os_str().len() <= os::MACOS_PATH_LIMIT {
+                self.check_valid_path(&full)?;
+            }
+            full
+        } else {
+            file_path
+        };
         let mut multipart_check = self.multipart_delete_check_prevalidated(&file_path, opt.recursive)?;
         if !source_owner.is_validated()
             && (opt.orphan_data_dir || opt.old_data_dir.is_some() || !opt.recursive)
@@ -13319,6 +13367,10 @@ impl LocalDisk {
                     let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([target_path.as_path()]);
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &target_path);
+                    #[cfg(target_os = "macos")]
+                    if target_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                        return macos_rollback::reclaim(&target_path);
+                    }
                     #[cfg(not(target_os = "linux"))]
                     let start_as_dir = target_path.is_dir();
                     #[cfg(target_os = "linux")]

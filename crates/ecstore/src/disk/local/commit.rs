@@ -17,6 +17,8 @@
 
 #[cfg(target_os = "linux")]
 use super::has_rename_data_test_failpoints;
+#[cfg(target_os = "macos")]
+use super::macos_rollback::sync_backup_dir;
 #[cfg(all(test, windows))]
 use super::run_destination_commit_directory_preparation;
 #[cfg(any(not(windows), test))]
@@ -32,6 +34,8 @@ use super::{
 #[cfg(test)]
 use super::{run_inline_before_file_sync_admission, run_owned_file_before_open, run_rename_data_after_first_publication};
 use crate::crash_inject::{self, CrashPoint};
+#[cfg(not(target_os = "macos"))]
+use crate::disk::os::fsync_dir_with_namespace_file_sync_limit as sync_backup_dir;
 use crate::disk::{
     QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RenameDataResp, STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, SnapshotLeaseToken,
     error::{DiskError, Result},
@@ -235,6 +239,10 @@ fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<
         };
         let rollback_parent = dst_parent.join(old_data_dir.to_string());
         let backup_path = rollback_parent.join(STORAGE_FORMAT_FILE_BACKUP);
+        #[cfg(target_os = "macos")]
+        if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            return super::macos_rollback::restore(&rollback_parent);
+        }
         std::fs::rename(&backup_path, destination_metadata)?;
         let _ = remove_file_if_exists(&backup_path);
         let _ = std::fs::remove_dir(rollback_parent);
@@ -2849,10 +2857,7 @@ impl LocalDisk {
                 {
                     let _backup_dir = os::StageTimer::new(native_timing, "pool_meta_native_backup_dir_sync");
                     let fsync_started = rustfs_io_metrics::put_stage_timer();
-                    if let Err(err) =
-                        os::fsync_dir_with_namespace_file_sync_limit(backup_parent, commit.mutation_lease.clone(), admission)
-                            .await
-                    {
+                    if let Err(err) = sync_backup_dir(backup_parent, commit.mutation_lease.clone(), admission).await {
                         rustfs_io_metrics::record_put_object_stage_duration_from(
                             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_BACKUP_DIR_FSYNC,
                             fsync_started,
