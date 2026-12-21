@@ -52,11 +52,12 @@ use super::replication_resync_boundary::{
 use super::replication_resync_boundary::{RESYNC_META_FORMAT, RESYNC_META_VERSION, WIRE_ZERO_TIME_UNIX};
 use super::replication_storage_boundary::{
     EcstoreObjectOperations, GetObjectReader, HTTPPreconditions, HTTPRangeSpec, ObjectInfo, ObjectOptions, ObjectToDelete,
-    ReplicationObjectIO, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode, ReplicationStorage,
-    ReplicationWritebackStateExpectation, StorageObjectInfoOrErr, WalkOptions, merge_replication_target_statuses,
+    ReplicationDeletedObject, ReplicationObjectIO, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode,
+    ReplicationStorage, ReplicationWritebackStateExpectation, StorageObjectInfoOrErr, WalkOptions,
+    merge_replication_target_statuses,
 };
 #[cfg(test)]
-use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence, ReplicationDeletedObject};
+use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence};
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{
     ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError,
