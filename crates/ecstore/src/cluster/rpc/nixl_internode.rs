@@ -1117,6 +1117,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_shared_window_holds_the_chunk_after_its_sibling_succeeds() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::{Instant, timeout};
+
+        let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: 4\r\n\r\n";
+        let (endpoint, peer) = read_test_support::read_peer(response.to_vec()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind silent peer");
+        let address = listener.local_addr().expect("silent peer address");
+        let pool = LimitedPool::new(1, 8);
+        let shared = WritePool::new(pool.clone());
+        let mut acknowledged = NixlFileWriter::new(shared.clone(), write_request(endpoint.grid_host(), 4));
+        let mut cancelled = NixlFileWriter::new(shared.clone(), write_request(format!("http://{address}"), 4));
+        let mut waiter = NixlFileWriter::new(shared, write_request(endpoint.grid_host(), 8));
+        let mut write = std::pin::pin!(waiter.write(b"12345678"));
+        let socket = timeout(Duration::from_secs(5), async {
+            acknowledged.write_all(b"abcd").await.expect("stage first window");
+            cancelled.write_all(b"efgh").await.expect("stage second window");
+            // Waiting for a whole chunk dispatches both windows through the pool.
+            assert!(futures::poll!(&mut write).is_pending());
+            let (mut socket, _) = listener.accept().await.expect("accept second window");
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.expect("read request").expect("request line");
+            assert!(request.contains(NIXL_BUFFERS_QUERY));
+            acknowledged.shutdown().await.expect("first window acknowledged");
+            peer.await.expect("first peer received the request");
+            socket
+        })
+        .await
+        .expect("both windows must reach their peers");
+        assert!(futures::poll!(&mut write).is_pending(), "the second window still owns the chunk");
+
+        // Keep the peer connected without replying. Only dropping the writer cancels the request.
+        tokio::time::pause();
+        let cancelled_at = Instant::now();
+        drop(cancelled);
+        let deadline = ABANDONED_BUFFER_HOLD + Duration::from_secs(1);
+        let written = timeout(deadline, write)
+            .await
+            .expect("waiting writer did not recover the chunk after the hold")
+            .expect("reuse the whole chunk");
+        let elapsed = cancelled_at.elapsed();
+        assert!((ABANDONED_BUFFER_HOLD..deadline).contains(&elapsed), "waiter resumed after {elapsed:?}");
+        assert_eq!(written, 8);
+        assert_eq!(pool.permits.available_permits(), 0);
+        drop(waiter);
+        assert_eq!(pool.permits.available_permits(), 1);
+        drop(socket);
+    }
+
+    #[tokio::test]
     async fn cancelling_a_transfer_waiting_for_capacity_does_not_leak_a_permit() {
         use futures::FutureExt;
         use tokio::io::AsyncWriteExt;
