@@ -19,6 +19,8 @@ const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 pub(super) enum VectorBucketPausePoint {
     BeforeIndexCatalogParent,
     BeforeBucketControlMutationLock,
+    AfterDeletePreparation,
+    AfterPhysicalDelete,
     AfterListIndexesPageFetched,
 }
 
@@ -404,7 +406,7 @@ impl DefaultVectorUsecase {
         async move {
             let guard = self
                 .buckets()
-                .acquire_bucket_handle_guard(bucket)
+                .acquire_active_vector_bucket_guard(bucket)
                 .await
                 .map_err(bucket_error)?;
             let metadata = self
@@ -417,35 +419,6 @@ impl DefaultVectorUsecase {
                 return Err(unavailable());
             }
             Ok((guard, metadata, facts))
-        }
-        .boxed()
-    }
-
-    fn map_delete_storage_error<'a>(
-        &'a self,
-        identity: &'a BucketHandle,
-        error: crate::app::bucket_usecase::BucketResolveError,
-    ) -> BoxFuture<'a, ProtocolError> {
-        async move {
-            use crate::app::bucket_usecase::BucketResolveError as E;
-            use crate::app::storage_api::vector_usecase::StorageError;
-
-            if matches!(&error, E::Storage(StorageError::PreconditionFailed) | E::Storage(StorageError::Io(_)))
-                && let Err(recheck) = self.buckets().acquire_bucket_handle_guard(identity).await
-                && matches!(
-                    recheck,
-                    E::MissingIdentity
-                        | E::Storage(
-                            StorageError::BucketNotFound(_)
-                                | StorageError::ConfigNotFound
-                                | StorageError::VolumeNotFound
-                                | StorageError::ObjectNotFound(_, _)
-                        )
-                )
-            {
-                return ProtocolError::new(ErrorCode::NotFound, "Vector bucket does not exist");
-            }
-            bucket_error(error)
         }
         .boxed()
     }
@@ -467,26 +440,35 @@ impl DefaultVectorUsecase {
             let store = buckets
                 .checked_vector_store(identity)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
+            let _active_cleanup = buckets
+                .register_active_vector_bucket_cleanup(identity)
+                .map_err(ManagedBucketPrecheckError::Storage)?;
             #[cfg(test)]
             let mut diagnostic = crate::table_catalog::CatalogRetirementDeleteProbe::begin(identity, store.id);
-            let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(
-                crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone()),
-                identity.clone(),
-            )
-            .await
-            .map_err(StorageError::other);
+            let binding = buckets
+                .verify_committed_vector_bucket_directory_handle(identity)
+                .await
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone());
+            let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), identity.clone())
+                .await
+                .map_err(StorageError::other);
             #[cfg(test)]
             diagnostic.catalog_scope_returned(&catalog);
             let catalog = catalog
                 .map_err(crate::app::bucket_usecase::BucketResolveError::Storage)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
             let prepared_identity = identity.clone();
+            let pending = std::sync::Mutex::new(None);
+            let pending_slot = &pending;
+            let prepare_backend = &backend;
+            let finalize_backend = &backend;
             let cleanup_instance_id = store.id;
             #[cfg(test)]
             diagnostic.managed_started();
             #[cfg(test)]
             let mut callback_diagnostic = diagnostic.callback();
-            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation(
+            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_preparation_and_finalize(
                 &store,
                 identity,
                 precheck,
@@ -500,13 +482,46 @@ impl DefaultVectorUsecase {
                         callback_diagnostic.returned(&execution);
                     }
                     let execution = execution?;
-                    let result = catalog
-                        .prepare_vector_bucket_delete(&prepared_identity, guard, execution)
-                        .await
-                        .map_err(StorageError::other);
+                    let result = async {
+                        crate::table_catalog::verify_vector_bucket_snapshot(prepare_backend, &binding)
+                            .await
+                            .map_err(StorageError::other)?;
+                        catalog
+                            .prepare_vector_bucket_delete(&prepared_identity, guard.clone(), execution)
+                            .await
+                            .map_err(StorageError::other)?;
+                        if guard.is_lock_lost() {
+                            return Err(StorageError::PreconditionFailed);
+                        }
+                        let claimed = crate::table_catalog::begin_vector_bucket_cleanup(prepare_backend, &binding)
+                            .await
+                            .map_err(StorageError::other)?;
+                        *pending_slot.lock().expect("pending vector bucket cleanup") = Some(claimed);
+                        #[cfg(feature = "e2e-test-hooks")]
+                        crate::app::bucket_usecase::pause_vector_bucket_for_crash(&prepared_identity, "after-delete-preparation")
+                            .await?;
+                        #[cfg(test)]
+                        maybe_pause_vector_bucket(&prepared_identity, VectorBucketPausePoint::AfterDeletePreparation).await;
+                        Ok(())
+                    }
+                    .await;
                     #[cfg(test)]
                     callback_diagnostic.returned(&result);
                     result
+                },
+                move || async move {
+                    #[cfg(feature = "e2e-test-hooks")]
+                    crate::app::bucket_usecase::pause_vector_bucket_for_crash(identity, "after-physical-delete").await?;
+                    #[cfg(test)]
+                    maybe_pause_vector_bucket(identity, VectorBucketPausePoint::AfterPhysicalDelete).await;
+                    let pending = pending_slot
+                        .lock()
+                        .expect("pending vector bucket cleanup")
+                        .take()
+                        .ok_or(StorageError::PreconditionFailed)?;
+                    crate::table_catalog::finish_vector_bucket_cleanup(finalize_backend, &pending)
+                        .await
+                        .map_err(StorageError::other)
                 },
             )
             .await;
@@ -583,9 +598,7 @@ impl DefaultVectorUsecase {
                     match deletion.await {
                         Ok(()) => Ok(Response::DeleteVectorBucket(dto::DeleteVectorBucketOutput {})),
                         Err(ManagedBucketPrecheckError::Precheck(error)) => Err(error),
-                        Err(ManagedBucketPrecheckError::Storage(error)) => {
-                            Err(self.map_delete_storage_error(bucket, error).await)
-                        }
+                        Err(ManagedBucketPrecheckError::Storage(error)) => Err(bucket_error(error)),
                     }
                 }
                 AuthorizedBucketMutationPlan::MutateConfig { mutation, response } => {
@@ -624,7 +637,7 @@ impl DefaultVectorUsecase {
             let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?;
             let lifecycle = Arc::new(
                 self.buckets()
-                    .acquire_bucket_handle_guard(bucket)
+                    .acquire_active_vector_bucket_guard(bucket)
                     .await
                     .map_err(bucket_error)?,
             );
@@ -678,19 +691,6 @@ impl DefaultVectorUsecase {
                 encryption::preflight(&self.server, &envelope, &effective, true).await?;
                 let account = AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?;
                 let public_name = BucketPublicName::try_new(input.vector_bucket_name.clone()).map_err(|_| denied())?;
-                let usecase = self.buckets();
-                let storage_id = usecase
-                    .checked_storage_bucket_id(BucketKind::Vector, &account, &self.region, &public_name)
-                    .map_err(bucket_error)?;
-                let handle = BucketHandle::try_from_parts(
-                    BucketKind::Vector,
-                    account,
-                    self.region.clone(),
-                    public_name,
-                    storage_id,
-                    BucketIncarnation::try_new(Uuid::new_v4()).map_err(|_| unavailable())?,
-                )
-                .map_err(|_| denied())?;
                 let tagging = PersistedTagging {
                     tag_set: input
                         .tags
@@ -707,8 +707,9 @@ impl DefaultVectorUsecase {
                 } else {
                     crate::app::storage_api::vector_usecase::serialize(&tagging).map_err(|_| unavailable())?
                 };
-                let handle = usecase
-                    .create_managed_bucket(handle, encryption::configuration_xml(&effective)?, tags)
+                let handle = self
+                    .buckets()
+                    .create_vector_bucket(&account, &self.region, &public_name, encryption::configuration_xml(&effective)?, tags)
                     .await
                     .map_err(bucket_error)?;
                 return Ok(Response::CreateVectorBucket(dto::CreateVectorBucketOutput {
@@ -726,40 +727,34 @@ impl DefaultVectorUsecase {
                 let cursor = pagination
                     .decode(input.next_token.as_deref())
                     .map_err(normalize_resource_list_error)?;
-                let snapshots = self
-                    .buckets()
-                    .list_managed_buckets(&AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?, &self.region)
-                    .await
-                    .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
+                let account = AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?;
                 let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
+                let usecase = self.buckets();
                 if let Some(cursor) = &cursor
-                    && let Some((handle, _)) = snapshots
-                        .iter()
-                        .find(|(handle, _)| handle.public_name().as_str() == cursor.after)
+                    && let Some(anchor) = usecase
+                        .resolve_listed_vector_bucket_anchor(&account, &self.region, &cursor.after)
+                        .await
+                        .map_err(|error| normalize_resource_list_error(bucket_error(error)))?
                 {
                     pagination
-                        .check_identity(cursor, handle, None)
+                        .check_identity(cursor, &anchor, None)
                         .map_err(normalize_resource_list_error)?;
                 }
-                let mut buckets: Vec<_> = snapshots
-                    .into_iter()
-                    .filter(|(handle, _)| {
-                        cursor
-                            .as_ref()
-                            .is_none_or(|cursor| handle.public_name().as_str() > cursor.after.as_str())
-                            && input
-                                .prefix
-                                .as_ref()
-                                .is_none_or(|prefix| handle.public_name().as_str().starts_with(prefix))
-                    })
-                    .take(max.checked_add(1).ok_or_else(unavailable)?)
-                    .collect();
-                let next_token = if buckets.len() > max {
-                    buckets.pop();
-                    let (last, _) = buckets.last().ok_or_else(unavailable)?;
+                let page = usecase
+                    .list_vector_buckets_page(
+                        &account,
+                        &self.region,
+                        input.prefix.as_deref(),
+                        cursor.as_ref().map(|cursor| cursor.after.as_str()),
+                        max,
+                    )
+                    .await
+                    .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
+                let next_token = if page.has_more {
+                    let last = page.entries.last().ok_or_else(unavailable)?;
                     Some(
                         pagination
-                            .encode(last.public_name().as_str(), last, None)
+                            .encode(last.handle.public_name().as_str(), &last.handle, None)
                             .map_err(normalize_resource_list_error)?,
                     )
                 } else {
@@ -771,12 +766,13 @@ impl DefaultVectorUsecase {
                     .await
                     .map_err(normalize_resource_list_error)?;
                 return Ok(Response::ListVectorBuckets(dto::ListVectorBucketsOutput {
-                    vector_buckets: buckets
+                    vector_buckets: page
+                        .entries
                         .into_iter()
-                        .map(|(handle, snapshot)| dto::VectorBucketSummary {
-                            vector_bucket_name: handle.public_name().as_str().into(),
-                            vector_bucket_arn: arn(&handle),
-                            creation_time: snapshot.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
+                        .map(|entry| dto::VectorBucketSummary {
+                            vector_bucket_name: entry.handle.public_name().as_str().into(),
+                            vector_bucket_arn: arn(&entry.handle),
+                            creation_time: entry.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
                         })
                         .collect(),
                     next_token,
@@ -841,7 +837,7 @@ impl DefaultVectorUsecase {
         async move {
             let guard = self
                 .buckets()
-                .acquire_bucket_handle_guard(bucket)
+                .acquire_active_vector_bucket_guard(bucket)
                 .await
                 .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
             if guard.is_lock_lost() {

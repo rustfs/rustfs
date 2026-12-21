@@ -16,7 +16,7 @@ use crate::common::{RustFSTestClusterEnvironment, RustFSTestEnvironment, init_lo
 use aws_sdk_s3::primitives::ByteStream;
 use http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, SET_COOKIE, X_CONTENT_TYPE_OPTIONS};
 use reqwest::StatusCode;
-use rustfs_config::{ENV_DRIVE_ACTIVE_CHECK_INTERVAL_SECS, ENV_NOTIFY_ENABLE};
+use rustfs_config::{ENV_DRIVE_ACTIVE_CHECK_INTERVAL_SECS, ENV_NOTIFY_ENABLE, ENV_OBJECT_LAMBDA_SOURCE_ORIGIN};
 use rustfs_s3_types::Body;
 use rustfs_signer::pre_sign_v4;
 use rustfs_utils::egress::ENV_OUTBOUND_ALLOW_ORIGINS;
@@ -397,10 +397,12 @@ async fn start_rustfs_server_for_endpoint(
     endpoint: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let origin = endpoint_origin(endpoint)?;
+    let s3_origin = env.url.clone();
     env.start_rustfs_server_with_env(
         vec![],
         &[
             (ENV_OUTBOUND_ALLOW_ORIGINS, origin.as_str()),
+            (ENV_OBJECT_LAMBDA_SOURCE_ORIGIN, s3_origin.as_str()),
             ("RUSTFS_NOTIFY_ENABLE", "true"),
         ],
     )
@@ -409,9 +411,11 @@ async fn start_rustfs_server_for_endpoint(
 
 async fn restart_rustfs_server(env: &mut RustFSTestEnvironment, endpoint: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     let origin = endpoint_origin(endpoint)?;
+    let s3_origin = env.url.clone();
     env.stop_server();
     env.start_rustfs_server_without_cleanup_with_env(&[
         (ENV_OUTBOUND_ALLOW_ORIGINS, origin.as_str()),
+        (ENV_OBJECT_LAMBDA_SOURCE_ORIGIN, s3_origin.as_str()),
         ("RUSTFS_NOTIFY_ENABLE", "true"),
     ])
     .await
@@ -814,7 +818,7 @@ async fn test_console_object_lambda_preserves_representation_and_filters_headers
     init_logging();
 
     let transformed = b"<p>Transformed object</p>";
-    let (webhook_url, _request_rx, webhook_handle) = spawn_object_lambda_webhook_server_with_response(WebhookResponseSpec {
+    let (webhook_url, request_rx, webhook_handle) = spawn_object_lambda_webhook_server_with_response(WebhookResponseSpec {
         status_line: "200 OK".to_owned(),
         body: transformed.to_vec(),
         headers: vec![
@@ -834,10 +838,12 @@ async fn test_console_object_lambda_preserves_representation_and_filters_headers
     let console_address = format!("127.0.0.1:{console_port}");
     let console_base = format!("http://{console_address}");
     let origin = endpoint_origin(&webhook_url)?;
+    let s3_origin = env.url.clone();
     env.start_rustfs_server_with_env(
         vec![],
         &[
             (ENV_OUTBOUND_ALLOW_ORIGINS, origin.as_str()),
+            (ENV_OBJECT_LAMBDA_SOURCE_ORIGIN, s3_origin.as_str()),
             (ENV_NOTIFY_ENABLE, "true"),
             ("RUSTFS_CONSOLE_ENABLE", "true"),
             ("RUSTFS_CONSOLE_ADDRESS", console_address.as_str()),
@@ -876,6 +882,12 @@ async fn test_console_object_lambda_preserves_representation_and_filters_headers
             .any(|directive| directive.trim() == "sandbox")
     );
     assert_eq!(response.bytes().await?.as_ref(), transformed);
+    // GHSA-whc2-72vq-hgmw: the Console and S3 listeners have distinct origins.
+    let captured = timeout(Duration::from_secs(10), request_rx).await??;
+    let input_s3_url = captured.payload["getObjectContext"]["inputS3Url"]
+        .as_str()
+        .ok_or("missing inputS3Url in object lambda payload")?;
+    assert_eq!(endpoint_origin(input_s3_url)?, s3_origin);
     webhook_handle.await??;
 
     Ok(())

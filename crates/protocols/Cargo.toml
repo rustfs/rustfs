@@ -93,6 +93,7 @@ swift = [
     "dep:tokio-util",
     "dep:sync_wrapper",
     "dep:serde",
+    "dep:url",
     "dep:urlencoding",
     "dep:md-5",
     "dep:hmac",
@@ -163,6 +164,7 @@ tokio-util = { workspace = true, optional = true, features = ["rt", "io", "compa
 # storage writer take; the stream is only ever polled through `&mut`.
 sync_wrapper = { workspace = true, optional = true, features = ["futures"] }
 serde = { workspace = true, optional = true, features = ["derive"] }
+url = { workspace = true, optional = true }
 urlencoding = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }

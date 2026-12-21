@@ -1676,8 +1676,17 @@ mod tests {
             .await
             .expect("original body");
         let mut replacement = StoragePutObjReader::from_vec(b"replacement survives recovery".to_vec());
+        // Wait for the overwrite to clear its rollback backups before recovery inspects every disk.
         let current = store
-            .put_object(bucket, &key, &mut replacement, &StorageObjectOptions::default())
+            .put_object(
+                bucket,
+                &key,
+                &mut replacement,
+                &StorageObjectOptions {
+                    write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("new body");
         assert_ne!(old.data_dir, current.data_dir);

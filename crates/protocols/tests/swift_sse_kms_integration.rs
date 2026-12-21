@@ -817,6 +817,7 @@ async fn run_swift_default_bucket_sse_and_pre_unwrap_kms_decrypt_authz() {
         "default-sse-s3",
         "encrypted-dlo",
         "default-sse-s3/dlo-segs/",
+        &HeaderMap::new(),
         &Some(creds_denied.clone()),
     )
     .await

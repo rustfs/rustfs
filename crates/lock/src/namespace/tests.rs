@@ -1476,7 +1476,7 @@ async fn test_namespace_lock_distributed_contention_quorum_miss_times_out() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_quorum_failure_rolls_back_successful_nodes() {
     let manager1 = Arc::new(GlobalLockManager::new());
     let manager2 = Arc::new(GlobalLockManager::new());
@@ -1493,9 +1493,8 @@ async fn test_namespace_lock_distributed_quorum_failure_rolls_back_successful_no
         .await
         .expect_err("write lock should fail when quorum requires all three nodes");
 
-    let err_str = err.to_string().to_lowercase();
     assert!(
-        err_str.contains("quorum") || err_str.contains("not reached"),
+        matches!(err, LockError::QuorumNotReached { required: 3, .. }),
         "expected quorum error, got: {err}"
     );
 

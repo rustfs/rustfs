@@ -26,7 +26,7 @@ use md5::{Digest as Md5Digest, Md5};
 use rustfs_credentials::Credentials;
 use rustfs_s3_types::Body;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 /// Maximum accepted size of an SLO manifest document (2 MiB).
@@ -65,9 +65,16 @@ pub struct SLOManifest {
 }
 
 impl SLOManifest {
-    /// Parse manifest from JSON body
+    /// Apply the same segment limit to uploaded and stored manifests.
     pub fn from_json(data: &[u8]) -> Result<Self, SwiftError> {
-        serde_json::from_slice(data).map_err(|e| SwiftError::BadRequest(format!("Invalid SLO manifest: {}", e)))
+        let manifest: Self =
+            serde_json::from_slice(data).map_err(|e| SwiftError::BadRequest(format!("Invalid SLO manifest: {}", e)))?;
+        if manifest.segments.len() > MAX_SLO_SEGMENTS {
+            return Err(SwiftError::BadRequest(format!(
+                "SLO manifest exceeds maximum of {MAX_SLO_SEGMENTS} segments"
+            )));
+        }
+        Ok(manifest)
     }
 
     /// Calculate total assembled size
@@ -95,10 +102,12 @@ impl SLOManifest {
     }
 
     /// Validate manifest against actual segments
-    pub async fn validate(&self, account: &str, credentials: &Credentials) -> Result<(), SwiftError> {
+    pub async fn validate(&self, account: &str, credentials: &Credentials, headers: &HeaderMap) -> Result<(), SwiftError> {
         if self.segments.is_empty() {
             return Err(SwiftError::BadRequest("SLO manifest must contain at least one segment".to_string()));
         }
+
+        authorize_slo_segment_containers(account, self, credentials, headers, false).await?;
 
         for segment in &self.segments {
             // Parse path: "/container/object"
@@ -141,6 +150,26 @@ fn parse_segment_path(path: &str) -> Result<(String, String), SwiftError> {
     }
 
     Ok((parts[0].to_string(), parts[1].to_string()))
+}
+
+/// Authorize each distinct segment container before any segment metadata is read or
+/// streamed. The caller already authorized the manifest container; segment paths may
+/// name other containers in the same account, whose ACLs must be enforced separately.
+async fn authorize_slo_segment_containers(
+    account: &str,
+    manifest: &SLOManifest,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+    is_write: bool,
+) -> Result<(), SwiftError> {
+    let mut authorized = HashSet::new();
+    for segment in &manifest.segments {
+        let (container, _) = parse_segment_path(&segment.path)?;
+        if authorized.insert(container.clone()) {
+            super::handler::check_container_acl(account, &container, credentials, is_write, headers).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Check if object is an SLO by querying metadata
@@ -236,15 +265,9 @@ pub async fn handle_slo_put(
 
     // 2. Parse manifest
     let manifest = SLOManifest::from_json(&manifest_bytes)?;
-    if manifest.segments.len() > MAX_SLO_SEGMENTS {
-        return Err(SwiftError::BadRequest(format!(
-            "SLO manifest exceeds maximum of {} segments",
-            MAX_SLO_SEGMENTS
-        )));
-    }
 
     // 3. Validate segments exist and match ETags/sizes
-    manifest.validate(account, creds).await?;
+    manifest.validate(account, creds, headers).await?;
 
     // 4. Atomically reserve container quota for both the manifest object and marker object
     let manifest_len = manifest_bytes.len() as u64;
@@ -405,6 +428,10 @@ async fn handle_slo_get_internal(
         validate_slo_container_scope(&manifest, allowed_container)?;
     }
 
+    // Every segment container in the manifest is authorized separately from the
+    // manifest container; segments may live in other containers of the account.
+    authorize_slo_segment_containers(account, &manifest, creds, headers, false).await?;
+
     // 2. Parse Range header if present
     let range = if let Some(value) = headers.get("range") {
         match value
@@ -553,12 +580,20 @@ pub async fn handle_slo_delete(
     account: &str,
     container: &str,
     object: &str,
+    headers: &HeaderMap,
     credentials: &Option<Credentials>,
 ) -> Result<Response<Body>, SwiftError> {
     // Require credentials for delete operations
     let creds = credentials
         .as_ref()
         .ok_or_else(|| SwiftError::Unauthorized("Credentials required for SLO delete".to_string()))?;
+
+    // The request handler checked write access. Reading the marker and manifest
+    // also requires read access to their container.
+    super::handler::check_container_acl(account, container, creds, false, headers).await?;
+    if !is_slo_object(account, container, object, credentials).await? {
+        return Err(SwiftError::BadRequest("Object is not a static large object".to_string()));
+    }
 
     // 1. Load manifest
     let manifest_key = format!("{}.slo-manifest", object);
@@ -567,6 +602,9 @@ pub async fn handle_slo_delete(
     let manifest_bytes = read_manifest_bytes(manifest_reader.stream).await?;
 
     let manifest = SLOManifest::from_json(&manifest_bytes)?;
+
+    // Deleting segments in another container requires that container's write ACL.
+    authorize_slo_segment_containers(account, &manifest, creds, headers, true).await?;
 
     // 2. Delete all segments
     for segment in &manifest.segments {
@@ -915,6 +953,27 @@ mod tests {
         let manifest = SLOManifest::from_json(json.as_bytes()).unwrap();
         assert_eq!(manifest.segments.len(), 1);
         assert_eq!(manifest.segments[0].range, Some("0-499".to_string()));
+    }
+
+    /// GHSA-5vv7-r7jv-3rx3: GET and DELETE must also bound stored manifests.
+    #[test]
+    fn ghsa_5vv7_stored_manifest_segment_limit() {
+        let segment = SLOSegment {
+            path: "/example/part".to_string(),
+            size_bytes: 1,
+            etag: "a".to_string(),
+            range: None,
+        };
+        let mut manifest = SLOManifest {
+            segments: vec![segment.clone(); MAX_SLO_SEGMENTS],
+            created_at: None,
+        };
+        let bytes = serde_json::to_vec(&manifest).expect("serialize manifest at limit");
+        assert_eq!(SLOManifest::from_json(&bytes).expect("at limit").segments.len(), MAX_SLO_SEGMENTS);
+        manifest.segments.push(segment);
+        let bytes = serde_json::to_vec(&manifest).expect("serialize oversized manifest");
+        assert!(bytes.len() <= MAX_SLO_MANIFEST_SIZE);
+        assert!(matches!(SLOManifest::from_json(&bytes), Err(SwiftError::BadRequest(_))));
     }
 
     #[test]

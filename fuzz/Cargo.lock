@@ -5218,6 +5218,15 @@ version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
  "encoding_rs",
  "memchr",
  "serde",
@@ -5863,7 +5872,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "path-absolutize",
  "pin-project-lite",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "ratelimit",
  "reed-solomon-simd",
@@ -5988,7 +5997,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "libfuzzer-sys",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-ecstore",
@@ -6021,7 +6030,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.75.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b#ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b"
+source = "git+https://github.com/rustfs/gateway.git?rev=f98e8fef93460dfba5ab7571566abb3ff9f457fb#f98e8fef93460dfba5ab7571566abb3ff9f457fb"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6043,7 +6052,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b#ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b"
+source = "git+https://github.com/rustfs/gateway.git?rev=f98e8fef93460dfba5ab7571566abb3ff9f457fb#f98e8fef93460dfba5ab7571566abb3ff9f457fb"
 dependencies = [
  "hmac 0.13.0",
  "http",
@@ -6062,7 +6071,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.19.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b#ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b"
+source = "git+https://github.com/rustfs/gateway.git?rev=f98e8fef93460dfba5ab7571566abb3ff9f457fb#f98e8fef93460dfba5ab7571566abb3ff9f457fb"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -6074,7 +6083,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b#ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b"
+source = "git+https://github.com/rustfs/gateway.git?rev=f98e8fef93460dfba5ab7571566abb3ff9f457fb#f98e8fef93460dfba5ab7571566abb3ff9f457fb"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6085,7 +6094,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.51.0+aws.2026-12-10"
-source = "git+https://github.com/rustfs/gateway.git?rev=ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b#ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b"
+source = "git+https://github.com/rustfs/gateway.git?rev=f98e8fef93460dfba5ab7571566abb3ff9f457fb#f98e8fef93460dfba5ab7571566abb3ff9f457fb"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6109,9 +6118,9 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.5.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b#ba9a8a5b7944222d8e6e33ecdc5b73f9ff26bf0b"
+source = "git+https://github.com/rustfs/gateway.git?rev=f98e8fef93460dfba5ab7571566abb3ff9f457fb#f98e8fef93460dfba5ab7571566abb3ff9f457fb"
 dependencies = [
- "quick-xml",
+ "quick-xml 0.42.0",
 ]
 
 [[package]]
@@ -6337,7 +6346,7 @@ dependencies = [
  "jiff",
  "metrics",
  "percent-encoding",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rayon",
  "rustc-hash",
  "rustfs-config",
@@ -6495,7 +6504,7 @@ dependencies = [
  "hyper-util",
  "lazy_static",
  "md-5",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "rustfs-checksums",
  "rustfs-config",
@@ -7644,9 +7653,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -7655,7 +7664,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]

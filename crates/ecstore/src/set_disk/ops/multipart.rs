@@ -7498,6 +7498,16 @@ impl SetDisks {
         } else {
             0
         };
+        // A version recorded at initiation survives retries independently of
+        // the options supplied to Complete. Bind the final UUID before rename.
+        if !opts.data_movement
+            && !opts.restore_copyback
+            && let (Some((store, _)), Some(version)) = (routing, fi.version_id)
+        {
+            crate::disk::version_placement::reserve(store, &self, bucket, object, version, &mut parts_metadatas)
+                .boxed()
+                .await?;
+        }
         let quota_reservation = quota_context.reserve(quota_old_size, quota_new_size).await?;
         let (commit_disks, quota_fence_tokens) = if quota_mutation_fence {
             match Self::prepare_quota_mutation_fences(&shuffle_disks, bucket, object, write_quorum).await {
@@ -7818,6 +7828,7 @@ impl SetDisks {
             }
 
             fi = committed_file_info;
+            rustfs_utils::http::remove_str(&mut fi.metadata, crate::disk::version_placement::CLAIM);
             let committed_dir = fi.data_dir.unwrap_or_default().to_string();
 
             fi.is_latest = true;

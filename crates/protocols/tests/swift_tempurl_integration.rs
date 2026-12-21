@@ -42,10 +42,10 @@ use ecstore_test_compat::{invalidate_data_usage_snapshot_cache, store_data_usage
 
 type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
 
-fn keystone_credentials(project_id: &str) -> Credentials {
+fn keystone_credentials(project_id: &str, role: &str) -> Credentials {
     let mut claims = HashMap::new();
     claims.insert("keystone_project_id".to_string(), json!(project_id));
-    claims.insert("keystone_roles".to_string(), json!(["member"]));
+    claims.insert("keystone_roles".to_string(), json!([role]));
 
     Credentials {
         access_key: format!("keystone:{project_id}"),
@@ -123,7 +123,8 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         let env = TestECStoreEnv::builder().prefix("swift_tempurl").build().await;
         let project_id = "tempurlproj";
         let account_name = format!("AUTH_{project_id}");
-        let creds = keystone_credentials(project_id);
+        let creds = keystone_credentials(project_id, "member");
+        let admin = keystone_credentials(project_id, "admin");
         let container = "tempurl";
         let object = "hello.txt";
         let scope_mapper = ContainerMapper::default();
@@ -818,7 +819,7 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
             &format!("/v1/{account_name}/ver-acl-archive"),
             &[("x-container-write", "AUTH_a_different_project")],
             &[],
-            Some(creds.clone()),
+            Some(admin),
             None,
         )
         .await;

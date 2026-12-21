@@ -273,11 +273,11 @@ async fn receiver() {
     let local = storage::get_global_lock_client().expect("one production receiver LocalClient");
     let counts = Arc::new(RpcCounts::default());
     let (faults, _) = watch::channel(Fault::default());
-    let node = InterceptedService::new(NodeServiceServer::new(make_server()), check_auth);
+    let node = NodeServiceServer::new(make_server());
     let fallback = tower::service_fn(|_| async { Ok::<_, Infallible>(Response::new(rustfs_s3_types::Body::empty())) });
     let production = hybrid(
         InternodeRpcService::new(fallback),
-        RpcRequestPathService::new(Routes::new(node).prepare()),
+        RpcRequestPathService::new(node_rpc_routes(node, Routes::default())),
     );
     let observed_counts = Arc::clone(&counts);
     let observed_faults = faults.clone();

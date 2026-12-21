@@ -94,6 +94,14 @@ Start with a fresh Vector catalog. To keep preview data, pause writes and export
 
 For rollback, the preserved deployment contains only the data from before the switch. If writes have resumed, repeat the export and reload procedure in reverse using a fresh deployment of the earlier build. Otherwise, drain the new deployment and return to the preserved one.
 
+### Upgrading to the Vector bucket directory
+
+Pause Vector writes and drain the old servers before starting the directory-aware release. Keep the existing region, account, storage volumes and `.rustfs.sys` data. On startup each node discovers legacy Vector buckets and registers their validated names, storage IDs, creation times and incarnations in the directory. This leaves existing indexes, tags and policies in place. Vector requests wait for the initial pass. Verify `ListVectorBuckets` and read a known index before resuming writes.
+
+A new or recreated bucket receives a unique storage ID. An older server can still locate imported buckets by their original IDs when the index and Catalog formats are compatible. It cannot locate buckets created or recreated by the directory-aware release. Before rolling back, export those buckets and reload their data on the earlier release, or restore a complete pre-upgrade backup. Keep all writers on the same directory format.
+
+With the endpoint enabled, each node retries interrupted operations every 30 seconds. An expired creation from another node can be published if its committed metadata matches the reservation. Pending deletion keeps the name reserved until the matching volume and metadata have been removed. If recovery reports errors, restore disk and quorum availability and preserve the directory and retirement records for the next pass.
+
 ### Rolling upgrades with compatible Vector formats
 
 A rolling upgrade serving Vector traffic requires both releases to read and write the same Vector schema and Catalog records. Writers pin `LanceFileVersion::V2_2`, use ordinary fragment addressing, disable automatic Lance cleanup, and use external deletion files. Readers validate the dataset features, prefix and manifest bindings while accepting additive JSON fields. The persisted-format tests in `crates/vector-lance/src/lance/golden_corpus_tests.rs` cover these rules for the current layout. A later writer format or sticky Lance feature requires reader support on every node, including any intended rollback version.
