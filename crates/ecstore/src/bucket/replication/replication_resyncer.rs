@@ -5609,7 +5609,10 @@ fn filter_carried_writeback(
                 {
                     keep_status = true;
                 } else {
-                    stale = true;
+                    // Without a status the target was given up. Where its
+                    // replica is stays true, but if it may be owed again the
+                    // entry keeps the whole result.
+                    stale = has_status || owed.is_none();
                 }
             }
         }
@@ -13836,11 +13839,15 @@ mod tests {
             );
         };
 
-        let live = stateful_replay_storage(fixture.source.clone());
-        let (_, disposition, _) =
-            replicate_object_with_outcome(&fixture.ri_async, live.clone(), ReplicationAttemptOrigin::Live).await;
-        assert_eq!(disposition, ReplicationAttemptDisposition::Persisted);
-        assert_only_async(&live, "live attempt");
+        let mut lost = fixture.source.clone();
+        lost.replication_status_internal = Some(format!("{async_arn}=PENDING;"));
+        for (case, source) in [("live attempt", &fixture.source), ("already dropped", &lost)] {
+            let live = stateful_replay_storage(source.clone());
+            let (_, disposition, _) =
+                replicate_object_with_outcome(&fixture.ri_async, live.clone(), ReplicationAttemptOrigin::Live).await;
+            assert_eq!(disposition, ReplicationAttemptDisposition::Persisted, "{case}");
+            assert_only_async(&live, case);
+        }
 
         let carried = fixture.ri_async.to_mrf_entry();
         let mut pending = carried.clone();
