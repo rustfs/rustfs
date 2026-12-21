@@ -4188,25 +4188,33 @@ pub(crate) fn journal_pending_status_writeback(
     })
 }
 
-/// The entry for the work of an attempt that no queue worker will repeat, if it
-/// has a result for a target that the version does not record. Any other target
-/// that needs another attempt is found by the scanner, by its status.
-fn unrecorded_targets_entry(
+/// The entry for the work of an attempt that no queue worker will repeat: when
+/// the attempt cannot tell what the version records, or the version does not
+/// record a target that needs another attempt. Any other such target is found
+/// by the scanner, by its status.
+pub(crate) fn unrecorded_targets_entry(
     object: &ReplicateObjectInfo,
     state: &ReplicationState,
     disposition: ReplicationAttemptDisposition,
     pending: Option<&PendingReplicationStatusWriteback>,
 ) -> Option<MrfReplicateEntry> {
-    // A busy version has no result yet, and one with a corrupt generation
-    // would fail every replay.
-    let unrecorded = pending.is_none()
-        && !disposition.consumes_mrf_entry()
-        && disposition != ReplicationAttemptDisposition::LockBusy
-        && !object.replication_generation.invalid
-        && object
+    // A pending result is journaled itself. A busy version has no result yet,
+    // and one with a corrupt generation would fail every replay.
+    if pending.is_some() || object.replication_generation.invalid {
+        return None;
+    }
+    let unrecorded = match disposition {
+        // The state is the one the task was queued with, or the last one
+        // read; neither tells what the version records now.
+        ReplicationAttemptDisposition::Retry => true,
+        ReplicationAttemptDisposition::PersistedTargetNeedsRetry => object
             .admitted_target_arns()
             .iter()
-            .any(|arn| !state.targets.contains_key(arn));
+            .any(|arn| !state.targets.contains_key(arn)),
+        ReplicationAttemptDisposition::Persisted
+        | ReplicationAttemptDisposition::Superseded
+        | ReplicationAttemptDisposition::LockBusy => false,
+    };
     unrecorded.then(|| object.to_mrf_entry())
 }
 
@@ -7649,8 +7657,9 @@ mod tests {
         assert!(stats.runtime_target_backlog_snapshot().is_empty());
     }
 
-    /// A synchronous attempt has no queue behind it. Its work is journaled only
-    /// if the version does not even name the target that needs it.
+    /// A synchronous attempt has no queue behind it. Its work is journaled when
+    /// it cannot tell what the version records, or the version does not even
+    /// name the target that needs it.
     #[test]
     fn a_synchronous_attempt_journals_a_target_the_version_does_not_record() {
         use ReplicationAttemptDisposition::{LockBusy, Persisted, PersistedTargetNeedsRetry, Retry, Superseded};
@@ -7665,6 +7674,7 @@ mod tests {
         for (recorded, disposition, pending, journaled) in [
             (false, PersistedTargetNeedsRetry, None, true),
             (false, Retry, None, true),
+            (true, Retry, None, true),
             (true, PersistedTargetNeedsRetry, None, false),
             (false, Persisted, None, false),
             (false, Superseded, None, false),
