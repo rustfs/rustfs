@@ -122,12 +122,12 @@ async fn test_delete_group_requires_empty_membership() -> Result<(), Box<dyn std
     .await?;
     assert_eq!(
         delete_status,
-        reqwest::StatusCode::BAD_REQUEST,
-        "deleting a non-empty group must return HTTP 400, body: {delete_body}"
+        reqwest::StatusCode::CONFLICT,
+        "deleting a non-empty group must return HTTP 409, body: {delete_body}"
     );
     assert!(
-        delete_body.contains("<Code>InvalidRequest</Code>"),
-        "deleting a non-empty group must return InvalidRequest, body: {delete_body}"
+        delete_body.contains("<Code>GroupNotEmpty</Code>"),
+        "deleting a non-empty group must return GroupNotEmpty, body: {delete_body}"
     );
     assert!(
         delete_body.contains("<Message>group is not empty</Message>"),
