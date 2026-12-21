@@ -8054,6 +8054,203 @@ async fn data_movement_cleanup_discovery_rejects_quorum_visible_upload_without_m
 }
 
 #[tokio::test]
+async fn decommission_multipart_quorum_lost_after_upload_creation() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "decommission-degraded-upload";
+    let key = "object.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    set.disks.write().await[3] = None;
+    let upload = set
+        .new_multipart_upload(bucket, key, &ObjectOptions::default())
+        .await
+        .expect("three disks can commit the upload");
+    let path = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+    {
+        let mut slots = set.disks.write().await;
+        slots[3] = Some(disks[3].clone());
+        slots[0] = None;
+        slots[1] = None;
+    }
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    set.disks.write().await[0] = Some(disks[0].clone());
+    assert_eq!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("two visible copies prove the upload remains even with one disk down"),
+        Some((path, Some(bucket.to_owned())))
+    );
+}
+
+#[tokio::test]
+async fn decommission_multipart_quorum_cannot_exclude_hidden_orphan() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    // Intentionally leave the user volume absent. The staging area is set-wide.
+    let bucket = "decommission-hidden-orphan";
+    let root = |slot: usize| dirs[slot].path().join(RUSTFS_META_MULTIPART_BUCKET);
+    let path = format!("{}/{}", SetDisks::get_multipart_sha_dir(bucket, "orphan"), Uuid::new_v4());
+    for slot in 0..2 {
+        tokio::fs::create_dir_all(root(slot).join(&path))
+            .await
+            .expect("create orphan");
+    }
+    // Two successful empty listings cannot rule out an entirely unseen two-disk orphan.
+    {
+        let mut slots = set.disks.write().await;
+        slots[0] = None;
+        slots[1] = None;
+    }
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    {
+        let mut slots = set.disks.write().await;
+        slots[0] = Some(disks[0].clone());
+        slots[1] = Some(disks[1].clone());
+    }
+    // A failed traversal on a nominally online disk must count as unknown too.
+    let bad_dir = root(0).join(SetDisks::get_multipart_sha_dir(bucket, "other"));
+    tokio::fs::write(&bad_dir, b"not a directory")
+        .await
+        .expect("break enumeration");
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    tokio::fs::remove_file(bad_dir).await.expect("restore enumeration");
+    assert_eq!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("rediscover orphan"),
+        Some((path.clone(), None))
+    );
+    tokio::fs::remove_dir(root(0).join(&path)).await.expect("leave only one copy");
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("proven minority")
+            .is_none()
+    );
+    set.disks.write().await[1] = None;
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("one unknown disk cannot hide two copies")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn decommission_multipart_quorum_uses_verified_upload_layout_for_legacy_markers() {
+    let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity(6, 0, 1).await;
+    let bucket = "decommission-legacy-quorum";
+    let key = "object.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    assert_eq!(set.default_write_quorum(), 5);
+    for max_parity in [true, false] {
+        let opts = ObjectOptions {
+            max_parity,
+            ..Default::default()
+        };
+        let upload = set.new_multipart_upload(bucket, key, &opts).await.expect("create upload");
+        let path = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+        let marker = multipart_aborted_record_path(&path);
+        for disk in &disks[..4] {
+            disk.write_all(RUSTFS_META_BUCKET, &marker, Bytes::from_static(MULTIPART_ABORTED_LEGACY_PAYLOAD))
+                .await
+                .expect("write four legacy markers");
+        }
+        // Keep every directory and marker visible while withholding layout evidence.
+        let staging = |dir: &TempDir| dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path);
+        for dir in &dirs[..4] {
+            tokio::fs::rename(staging(dir), dir.path().join("saved-upload"))
+                .await
+                .expect("hide upload metadata");
+            tokio::fs::create_dir(staging(dir)).await.expect("retain staging directory");
+        }
+        assert!(matches!(
+            set.first_multipart_upload_path_for_decommission(bucket).await,
+            Err(Error::ErasureReadQuorum)
+        ));
+        for dir in &dirs[..4] {
+            tokio::fs::remove_dir(staging(dir)).await.expect("remove empty directory");
+            tokio::fs::rename(dir.path().join("saved-upload"), staging(dir))
+                .await
+                .expect("restore upload metadata");
+        }
+        let remaining = set
+            .first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("read all six disks");
+        if max_parity {
+            assert!(remaining.is_none(), "four markers meet the higher-parity upload's quorum");
+        } else {
+            assert_eq!(remaining, Some((path, Some(bucket.to_owned()))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn decommission_multipart_quorum_retries_inconclusive_abort_markers() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "decommission-degraded-abort";
+    let key = "object.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    let upload = set
+        .new_multipart_upload(bucket, key, &ObjectOptions::default())
+        .await
+        .expect("create upload");
+    let path = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+    let marker = multipart_aborted_record_path(&path);
+    for disk in &disks[..3] {
+        disk.write_all(RUSTFS_META_BUCKET, &marker, Bytes::from_static(MULTIPART_ABORTED_LEGACY_PAYLOAD))
+            .await
+            .expect("write legacy abort marker");
+    }
+    set.disks.write().await[2] = None;
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    set.disks.write().await[2] = Some(disks[2].clone());
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("legacy quorum")
+            .is_none()
+    );
+
+    let round = Uuid::new_v4();
+    for (slot, disk) in disks.iter().take(2).enumerate() {
+        disk.write_all(RUSTFS_META_BUCKET, &marker, encode_staged_aborted_record(round, 3, slot, &path))
+            .await
+            .expect("write prepare record");
+    }
+    disks[2]
+        .write_all(RUSTFS_META_BUCKET, &marker, Bytes::from_static(b"invalid"))
+        .await
+        .expect("simulate an unreadable commit");
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    let committed = encode_committed_aborted_record(round, 3, &[0, 1, 2], &path);
+    disks[2]
+        .write_all(RUSTFS_META_BUCKET, &marker, committed)
+        .await
+        .expect("restore commit evidence");
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("committed abort")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn data_movement_cleanup_discovery_rejects_minority_upload_until_disks_recover() {
     let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
     let bucket = "data-movement-minority-upload";
