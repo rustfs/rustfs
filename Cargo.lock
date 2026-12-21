@@ -9592,24 +9592,24 @@ dependencies = [
 
 [[package]]
 name = "qrcode-core"
-version = "2.2.4"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b854008723c90b3e6cfec13fbe97bd1e85d4af31c16045e057e52a0613bf020"
+checksum = "e6e86f2f1596d1a82cbe58ba5820bd5a32eef0fba968e6f4a4107f1f452248b2"
 
 [[package]]
 name = "qrcode-decode"
-version = "2.2.3"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "163934ec2836e28e5fc8eceb1eba63ae09c2ecc5a7321972b8634beda455a911"
+checksum = "13dcdb27b6e5f6df1c920ca850a4c47cff811aa36d0c6d5b1642dad17aab6d9a"
 dependencies = [
  "qrcode-core",
 ]
 
 [[package]]
 name = "qrcode-eps"
-version = "2.2.3"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da06e6dfd1a5ff1fdfc995db132e3e89e84fcf9dda5f51d186de5124fb89166"
+checksum = "fc04ffc2cd57240c4c8452f40483c6966eb6fc5df11c646ed36105ff00c6e03f"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9617,9 +9617,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-html"
-version = "2.2.3"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47f01373436e9b636b1e6480cb4db3422c70919e0a7f51f731ec4ece361d5669"
+checksum = "62a48fd0aa1d84c7a423bed0aedee84d446bff8b1b0a9e060d809e701488c06f"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9627,9 +9627,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-image"
-version = "2.2.4"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f55dcd2966629fdafcaad52d927851f8ed9ff12995601197381abf9098c3d9f4"
+checksum = "fec124133347b2c560dbb2b2e101e1f3fc989e1ee231e935c08e9e4594f46f1c"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9637,15 +9637,15 @@ dependencies = [
 
 [[package]]
 name = "qrcode-parse"
-version = "2.2.4"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce82a05c11b4930565b8061a1fd2ce9cbb90bb4dc076a5b6d981404498166a39"
+checksum = "c306fd0fdc27d31a1bff80f3a7e49c5728d81bf3b6d16ad9f3d84df59f16f40e"
 
 [[package]]
 name = "qrcode-pdf"
-version = "2.2.3"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bf676d7597873321fa9e2fa3ad8352bb65451400f6b9c5f49e9f2aa38ec3453"
+checksum = "3e7ac07a81a6596ac630a90e0a511f89cf89b8cf5fc32e25bcf0fabb1834fdc7"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9653,9 +9653,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-pic"
-version = "2.2.3"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16691bec14a3838a5f49353994488fe31561d19e8cfda6bd1e01cf857a8d454e"
+checksum = "adc0a1ae444cb64513cc01535d39e74607da8052179743bb586e15efc0ffeda2"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9663,18 +9663,18 @@ dependencies = [
 
 [[package]]
 name = "qrcode-render"
-version = "2.2.4"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a71367936cac6b85212c4962c4fdd9b4378d3aed9591a63ced6081880b27cdf6"
+checksum = "4eae057871923a853548bcc55312c87725536c012e48ab4c750905cf5e95c3a3"
 dependencies = [
  "qrcode-core",
 ]
 
 [[package]]
 name = "qrcode-rs"
-version = "2.2.3"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8417b4ceb8a7a36758cf70ddc1bdcf4737fdaf439018b9c466ee47e7cf0ee2c8"
+checksum = "e6f535910a0b666d8efc10e8596b49a7df1109b9d564ec37576416f5da8adf3b"
 dependencies = [
  "qrcode-core",
  "qrcode-decode",
@@ -9690,9 +9690,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-svg"
-version = "2.2.3"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9258159f3fb3eab14d9399fe579e73bf738477e18a27ce12745131642623a7"
+checksum = "680d66196385b0f631861e339b7e479cb4fcff15af3bcfa69d506d28d9c802eb"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9730,6 +9730,16 @@ name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "encoding_rs",
  "memchr",
@@ -10655,7 +10665,7 @@ dependencies = [
  "pin-project-lite",
  "proptest",
  "prost 0.14.6",
- "quick-xml",
+ "quick-xml 0.43.0",
  "quinn",
  "rand 0.10.5",
  "rcgen",
@@ -10891,7 +10901,7 @@ dependencies = [
  "p256",
  "prost 0.14.6",
  "pyroscope",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "rcgen",
  "regex",
@@ -11088,7 +11098,7 @@ dependencies = [
  "path-absolutize",
  "pin-project-lite",
  "proptest",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "ratelimit",
  "rcgen",
@@ -11405,7 +11415,7 @@ name = "rustfs-gateway-xml"
 version = "0.5.0"
 source = "git+https://github.com/rustfs/gateway.git?rev=aac6a700337400af37ddb736b96ef1d5b1c262cf#aac6a700337400af37ddb736b96ef1d5b1c262cf"
 dependencies = [
- "quick-xml",
+ "quick-xml 0.42.0",
 ]
 
 [[package]]
@@ -11800,7 +11810,7 @@ dependencies = [
  "memmap2",
  "nixl-sys",
  "parking_lot 0.13.0",
- "quick-xml",
+ "quick-xml 0.43.0",
  "reqwest",
  "rustix",
  "serde",
@@ -11822,7 +11832,7 @@ dependencies = [
  "jiff 1.1.1",
  "metrics 0.25.1",
  "percent-encoding",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rayon",
  "rustc-hash",
  "rustfs-config",
@@ -11967,7 +11977,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "percent-encoding",
  "proptest",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "reqwest",
  "rustfs-signer",
@@ -12224,7 +12234,7 @@ dependencies = [
  "hyper-util",
  "lazy_static",
  "md-5",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "rustfs-checksums",
  "rustfs-config",
@@ -12270,7 +12280,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "pin-project-lite",
- "quick-xml",
+ "quick-xml 0.43.0",
  "s3s",
  "serde",
  "serde_json",
@@ -13120,7 +13130,7 @@ dependencies = [
  "numeric_cast",
  "phf 0.14.0",
  "pin-project-lite",
- "quick-xml",
+ "quick-xml 0.42.0",
  "regex",
  "s3s-multipart",
  "s3s-rfc2047",
@@ -14595,9 +14605,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -14606,7 +14616,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
