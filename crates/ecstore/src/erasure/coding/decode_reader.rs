@@ -868,15 +868,17 @@ where
     }
 
     let emit_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    reserve_output_capacity(output, engine.block_size().min(remaining));
+    // A block emits at most `block_size` bytes; the shards also hold padding.
+    let limit = engine.block_size().min(remaining);
+    reserve_output_capacity(output, limit);
     for shard in state.shards_mut().iter().take(engine.data_shards()) {
-        if output.len() >= remaining {
+        if output.len() >= limit {
             break;
         }
         let Some(shard) = shard else {
             return Err(io::Error::new(ErrorKind::UnexpectedEof, "decoded stripe is missing a data shard"));
         };
-        let copy_len = shard.len().min(remaining - output.len());
+        let copy_len = shard.len().min(limit - output.len());
         output.extend_from_slice(&shard[..copy_len]);
     }
     record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_EMIT, emit_stage_start);
@@ -905,15 +907,17 @@ fn emit_data_shards_into(
     output: &mut Vec<u8>,
 ) -> io::Result<()> {
     output.clear();
-    reserve_output_capacity(output, block_size.min(remaining));
+    // A block emits at most `block_size` bytes; the shards also hold padding.
+    let limit = block_size.min(remaining);
+    reserve_output_capacity(output, limit);
     for index in 0..data_shards {
-        if output.len() >= remaining {
+        if output.len() >= limit {
             break;
         }
         let Some(shard) = state.data_bytes(index) else {
             return Err(io::Error::new(ErrorKind::UnexpectedEof, "decoded stripe is missing a data shard"));
         };
-        let copy_len = shard.len().min(remaining - output.len());
+        let copy_len = shard.len().min(limit - output.len());
         output.extend_from_slice(&shard[..copy_len]);
     }
     Ok(())
@@ -1893,6 +1897,33 @@ mod tests {
                         "EC {}+{}, legacy format {}, block {}, len {}, missing {:?}, {:?}, {} engine: {:?}",
                         data_shards, parity_shards, uses_legacy, block_size, len, missing, policy, engine_name, mismatch
                     );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn erasure_decode_reader_trims_shard_padding_from_each_block() {
+        // Three 6-byte shards carry each 16-byte block, so every full block
+        // has 2 padding bytes that must not reach the output (#10777).
+        let erasure = Erasure::new(3, 1, 16);
+        let object = (0..50u8).collect::<Vec<_>>();
+        let missing_cases: [&[usize]; 2] = [&[], &[1]];
+        for len in [1, 15, 16, 17, 48, 50] {
+            let data = &object[..len];
+            for missing in missing_cases {
+                for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+                    let legacy = LegacyEcDecodeEngine::new(erasure.clone());
+                    let decoded = decode_all_with_engine_and_policy(&erasure, legacy, data, missing, policy)
+                        .await
+                        .expect("legacy engine should decode a padded multi-block object");
+                    assert_eq!(decoded, data, "legacy engine, len {len}, missing {missing:?}, {policy:?}");
+
+                    let rustfs = RustfsCodecDecodeEngine::new(&erasure).expect("engine should be created");
+                    let decoded = decode_all_with_engine_and_policy(&erasure, rustfs, data, missing, policy)
+                        .await
+                        .expect("rustfs engine should decode a padded multi-block object");
+                    assert_eq!(decoded, data, "rustfs engine, len {len}, missing {missing:?}, {policy:?}");
                 }
             }
         }
