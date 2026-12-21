@@ -505,6 +505,9 @@ pub(crate) struct AuthzPrincipal<'a> {
     principal_type: PrincipalType,
     groups: &'a Option<Vec<String>>,
     claims: Option<&'a HashMap<String, Value>>,
+    /// Whether the credential is a short-lived STS session (not a static service account).
+    is_temporary_credential: bool,
+    is_service_account: bool,
     is_owner: bool,
 }
 
@@ -525,7 +528,8 @@ impl<'a> AuthzPrincipal<'a> {
         original_session: Option<bool>,
     ) -> Self {
         let is_temp = original_session.map_or_else(|| credentials.is_temp(), |present| present && !credentials.is_expired());
-        let username = if is_temp || credentials.is_service_account() {
+        let is_service_account = credentials.is_service_account();
+        let username = if is_temp || is_service_account {
             credentials.parent_user.as_str()
         } else {
             credentials.access_key.as_str()
@@ -545,6 +549,8 @@ impl<'a> AuthzPrincipal<'a> {
             principal_type,
             groups: &credentials.groups,
             claims: credentials.claims.as_ref(),
+            is_temporary_credential: is_temp && !is_service_account,
+            is_service_account,
             is_owner: false,
         }
     }
@@ -576,7 +582,12 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
     args.insert("SecureTransport".to_owned(), vec![facts.transport_secure.to_string()]);
     args.insert(
         "MultiFactorAuthPresent".to_owned(),
-        vec![principal.claims.is_some_and(multi_factor_auth_present).to_string()],
+        vec![
+            (principal.is_temporary_credential
+                && !principal.is_service_account
+                && principal.claims.is_some_and(multi_factor_auth_present))
+            .to_string(),
+        ],
     );
     // An unknown client address is the empty string, not an absent key.
     args.insert("SourceIp".to_owned(), vec![facts.source_ip.map(|ip| ip.to_string()).unwrap_or_default()]);

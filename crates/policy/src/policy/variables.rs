@@ -31,6 +31,16 @@ pub fn multi_factor_auth_present(claims: &HashMap<String, Value>) -> bool {
     if claims.get(MFA_VERIFIED_CLAIM) != Some(&Value::Bool(true)) {
         return false;
     }
+    // Static service-account claims persist a copy of the creating session and are never a
+    // live second-factor session, even when they carry the verified claim.
+    if claims.contains_key("sa-policy") {
+        return false;
+    }
+    // Only a temporary STS session (parent plus expiry claims) can carry a verified factor;
+    // long-term credentials or a bare spoofed claim evaluate to false.
+    if !claims.contains_key("parent") || !claims.contains_key("exp") {
+        return false;
+    }
     let is_oidc = claims.get("iss").and_then(Value::as_str) == Some("rustfs-oidc")
         && claims
             .get("oidc_provider")
@@ -554,28 +564,48 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), value.clone()))
                 .collect::<HashMap<String, Value>>()
         };
+        let verified_session = |extra: &[(&str, Value)]| {
+            let mut claims = claims_of(&[
+                ("parent", Value::String("parent-user".into())),
+                ("exp", Value::Number(4_102_444_800u64.into())),
+                (MFA_VERIFIED_CLAIM, Value::Bool(true)),
+            ]);
+            for (name, value) in extra {
+                claims.insert((*name).to_owned(), value.clone());
+            }
+            claims
+        };
 
-        assert!(multi_factor_auth_present(&claims_of(&[(MFA_VERIFIED_CLAIM, Value::Bool(true))])));
+        assert!(multi_factor_auth_present(&verified_session(&[])));
         assert!(!multi_factor_auth_present(&claims_of(&[])));
         assert!(!multi_factor_auth_present(&claims_of(&[(
             MFA_VERIFIED_CLAIM,
             Value::String("true".into())
         )])));
-        assert!(!multi_factor_auth_present(&claims_of(&[
+        assert!(
+            !multi_factor_auth_present(&claims_of(&[(MFA_VERIFIED_CLAIM, Value::Bool(true))])),
+            "a bare verified claim without temporary session claims must not count"
+        );
+        assert!(
+            !multi_factor_auth_present(&verified_session(&[("sa-policy", Value::String("inherited-policy".into()))])),
+            "a static service account copied from an MFA session never evaluates as MFA"
+        );
+        assert!(!multi_factor_auth_present(&verified_session(&[
             ("iss", Value::String("rustfs-oidc".into())),
             ("oidc_provider", Value::String("provider".into())),
             ("sub", Value::String("subject".into())),
-            (MFA_VERIFIED_CLAIM, Value::Bool(true)),
         ])));
-        assert!(!multi_factor_auth_present(&claims_of(&[
-            ("auth_source", Value::String("keystone".into())),
-            (MFA_VERIFIED_CLAIM, Value::Bool(true)),
-        ])));
+        assert!(!multi_factor_auth_present(&verified_session(&[(
+            "auth_source",
+            Value::String("keystone".into())
+        )])));
     }
 
     #[tokio::test]
     async fn test_resolve_aws_variables_with_multi_factor_auth_present() {
         let mut claims = HashMap::new();
+        claims.insert("parent".to_string(), Value::String("parent-user".to_string()));
+        claims.insert("exp".to_string(), Value::Number(4_102_444_800u64.into()));
         claims.insert(MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true));
         let resolver = VariableResolver::new(VariableContext {
             claims: Some(claims),

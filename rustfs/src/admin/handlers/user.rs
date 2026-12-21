@@ -1212,6 +1212,7 @@ impl Operation for ImportIam {
                     if !owner {
                         let _ = rustfs_iam::sys::remove_verified_federated_policy(&mut req.claims);
                     }
+                    req.claims.remove(rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM);
                     let opts = NewServiceAccountOpts {
                         session_policy: sp,
                         access_key: ak.clone(),

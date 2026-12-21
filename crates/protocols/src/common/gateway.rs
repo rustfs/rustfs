@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use rustfs_policy::policy::action::S3Action as PolicyS3Action;
+use rustfs_policy::policy::variables::multi_factor_auth_present;
 use serde_json;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -20,7 +21,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tracing::error;
 
-use super::session::SessionContext;
+use super::session::{SessionContext, is_temporary_credential};
 
 /// Authorization errors
 #[derive(Debug, Error)]
@@ -332,6 +333,14 @@ fn policy_conditions_for_session_at(
     conditions.insert("CurrentTime".to_owned(), vec![now.format(&Rfc3339).unwrap_or_default()]);
     conditions.insert("EpochTime".to_owned(), vec![now.unix_timestamp().to_string()]);
     conditions.insert("SecureTransport".to_owned(), vec![session_context.secure_transport.to_string()]);
+    let credentials = session_context.credentials();
+    conditions.insert(
+        "MultiFactorAuthPresent".to_owned(),
+        vec![
+            (is_temporary_credential(credentials) && credentials.claims.as_ref().is_some_and(multi_factor_auth_present))
+                .to_string(),
+        ],
+    );
     // An unspecified source address renders as the empty string so IpAddress / NotIpAddress
     // conditions evaluate deterministically without matching 0.0.0.0/0 as a concrete peer.
     let source_ip = if session_context.source_ip.is_unspecified() {
@@ -357,10 +366,9 @@ fn policy_conditions_for_session_at(
         conditions.insert("userid".to_owned(), vec![username.to_owned()]);
         conditions.insert("username".to_owned(), vec![username.to_owned()]);
     }
-    let creds = session_context.credentials();
     let principal_type = if is_owner {
         "Account"
-    } else if creds.is_temp() && !creds.is_service_account() {
+    } else if credentials.is_temp() && !credentials.is_service_account() {
         "AssumedRole"
     } else {
         "User"
@@ -806,6 +814,54 @@ mod tests {
         assert!(
             !policy.is_allowed(&unspecified_args).await,
             "unspecified SourceIp must never satisfy an IpAddress allow condition"
+        );
+    }
+
+    #[test]
+    fn policy_conditions_report_mfa_only_for_temporary_verified_sessions() {
+        let now = OffsetDateTime::now_utc();
+        let base_claims = HashMap::from([
+            ("parent".to_string(), Value::String("alice".into())),
+            ("exp".to_string(), Value::from(now.unix_timestamp() + 3600)),
+            (rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true)),
+        ]);
+        let session = |claims: HashMap<String, Value>, temporary: bool, parent_user: &str| {
+            let identity = UserIdentity::new(rustfs_credentials::Credentials {
+                access_key: "session-key".to_string(),
+                secret_key: "session-secret".to_string(),
+                session_token: temporary.then(|| "session-token".to_string()).unwrap_or_default(),
+                expiration: temporary.then_some(now + time::Duration::hours(1)),
+                parent_user: parent_user.to_string(),
+                claims: Some(claims),
+                ..Default::default()
+            });
+            SessionContext::new(
+                ProtocolPrincipal::new(Arc::new(identity)),
+                Protocol::Sftp,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )
+        };
+
+        let verified = session(base_claims.clone(), true, "alice");
+        assert_eq!(
+            policy_conditions_for_session(&verified, false).get("MultiFactorAuthPresent"),
+            Some(&vec!["true".to_string()])
+        );
+
+        let mut service_account_claims = base_claims.clone();
+        service_account_claims.insert(IAM_POLICY_CLAIM_NAME_SA.to_string(), Value::String(INHERITED_POLICY_TYPE.to_string()));
+        let service_account = session(service_account_claims, true, "alice");
+        assert_eq!(
+            policy_conditions_for_session(&service_account, false).get("MultiFactorAuthPresent"),
+            Some(&vec!["false".to_string()]),
+            "a static service account must not inherit the minting session's MFA state"
+        );
+
+        let long_term = session(base_claims, false, "alice");
+        assert_eq!(
+            policy_conditions_for_session(&long_term, false).get("MultiFactorAuthPresent"),
+            Some(&vec!["false".to_string()]),
+            "non-temporary credentials never evaluate as MFA"
         );
     }
 }

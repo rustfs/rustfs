@@ -5269,6 +5269,73 @@ mod test {
             .await
     }
 
+    #[tokio::test]
+    async fn multi_factor_auth_present_condition_enforces_bool_and_bool_if_exists() -> Result<()> {
+        use crate::policy::variables::multi_factor_auth_present;
+        use serde_json::json;
+
+        let conditions_for = |claims: &HashMap<String, Value>| {
+            HashMap::from([("MultiFactorAuthPresent".to_string(), vec![multi_factor_auth_present(claims).to_string()])])
+        };
+        let verified = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
+        let service_account = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+            ("sa-policy".to_string(), json!("inherited-policy")),
+        ]);
+        let long_term = HashMap::from([("x-rustfs-mfa-verified".to_string(), json!(true))]);
+
+        let mfa_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"Bool":{"aws:MultiFactorAuthPresent":"true"}}}]}"#,
+        )?;
+        for (claims, expected) in [(&verified, true), (&service_account, false), (&long_term, false)] {
+            let conditions = conditions_for(claims);
+            let args = Args {
+                account: "alice",
+                groups: &None,
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "bucket",
+                conditions: &conditions,
+                is_owner: false,
+                object: "object",
+                claims,
+                deny_only: false,
+            };
+            assert_eq!(
+                mfa_policy.is_allowed(&args).await,
+                expected,
+                "Bool aws:MultiFactorAuthPresent == true must only allow verified temporary sessions"
+            );
+        }
+
+        let bucket_policy: BucketPolicy = serde_json::from_str(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"BoolIfExists":{"aws:MultiFactorAuthPresent":"false"}}}]}"#,
+        )?;
+        for (claims, expected) in [(&long_term, true), (&service_account, true), (&verified, false)] {
+            let conditions = conditions_for(claims);
+            let args = BucketPolicyArgs {
+                account: "alice",
+                groups: &None,
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "bucket",
+                conditions: &conditions,
+                is_owner: false,
+                object: "object",
+            };
+            assert_eq!(
+                bucket_policy.is_allowed(&args).await,
+                expected,
+                "BoolIfExists aws:MultiFactorAuthPresent == false matches non-MFA and service-account callers"
+            );
+        }
+        Ok(())
+    }
+
     async fn allows(policy: &Policy, action: &str) -> bool {
         let conditions = HashMap::new();
         let claims = HashMap::new();

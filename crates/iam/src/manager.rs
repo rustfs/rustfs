@@ -1079,6 +1079,9 @@ where
             get_claims_from_token_with_secret(&cr.session_token, &current_secret_key)?
         };
         m.remove(SESSION_POLICY_NAME_EXTRACTED);
+        // A service account is a static credential; never preserve a session-only MFA marker
+        // when an update re-signs its token.
+        m.remove(rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM);
 
         let nosp = if let Some(policy) = &opts.session_policy {
             policy.version.is_empty() && policy.statements.is_empty()

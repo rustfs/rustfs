@@ -1043,10 +1043,46 @@ fn multi_factor_auth_condition_is_true_only_for_verified_rustfs_sessions() {
         session_token: "token".to_owned(),
         expiration: Some(now + Duration::hours(1)),
         parent_user: "mfa-parent".to_owned(),
-        claims: claims(&[("x-rustfs-mfa-verified", json!(true))]),
+        claims: claims(&[
+            ("parent", json!("mfa-parent")),
+            ("exp", json!(4_102_444_800_u64)),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
         ..Default::default()
     };
     assert_eq!(condition(&verified), Some(vec!["true".to_owned()]));
+
+    let mfa_minted_service_account = Credentials {
+        access_key: "mfa-service-account".to_owned(),
+        secret_key: "secret".to_owned(),
+        session_token: "token".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        parent_user: "mfa-parent".to_owned(),
+        claims: claims(&[
+            ("parent", json!("mfa-parent")),
+            ("exp", json!(4_102_444_800_u64)),
+            ("sa-policy", json!("inherited-policy")),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(
+        condition(&mfa_minted_service_account),
+        Some(vec!["false".to_owned()]),
+        "a static service account minted from an MFA session must never evaluate as MFA"
+    );
+
+    let spoofed_claim = Credentials {
+        access_key: "long-term-spoof".to_owned(),
+        secret_key: "secret".to_owned(),
+        claims: claims(&[("x-rustfs-mfa-verified", json!(true))]),
+        ..Default::default()
+    };
+    assert_eq!(
+        condition(&spoofed_claim),
+        Some(vec!["false".to_owned()]),
+        "a bare verified claim on a non-temporary credential must not count"
+    );
 
     let oidc = Credentials {
         access_key: "oidc-session".to_owned(),
@@ -1058,6 +1094,8 @@ fn multi_factor_auth_condition_is_true_only_for_verified_rustfs_sessions() {
             ("iss", json!("rustfs-oidc")),
             ("oidc_provider", json!("provider")),
             ("sub", json!("subject")),
+            ("parent", json!("oidc-parent")),
+            ("exp", json!(4_102_444_800_u64)),
             ("x-rustfs-mfa-verified", json!(true)),
         ]),
         ..Default::default()
@@ -1068,10 +1106,29 @@ fn multi_factor_auth_condition_is_true_only_for_verified_rustfs_sessions() {
         access_key: "keystone:user".to_owned(),
         parent_user: "keystone:user".to_owned(),
         expiration: Some(now + Duration::hours(1)),
-        claims: claims(&[("auth_source", json!("keystone")), ("x-rustfs-mfa-verified", json!(true))]),
+        claims: claims(&[
+            ("auth_source", json!("keystone")),
+            ("parent", json!("keystone:user")),
+            ("exp", json!(4_102_444_800_u64)),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
         ..Default::default()
     };
     assert_eq!(condition(&keystone), Some(vec!["false".to_owned()]));
+
+    let spoofed_headers = Case::new("mfa-header-spoof", Who::User)
+        .header("MultiFactorAuthPresent", "true")
+        .header("x-rustfs-mfa-verified", "true")
+        .facts(now);
+    let long_term = credentials(Who::User);
+    let principal = AuthzPrincipal::new(&long_term, "");
+    assert_eq!(
+        build_conditions(&principal, &spoofed_headers)
+            .get("MultiFactorAuthPresent")
+            .cloned(),
+        Some(vec!["false".to_owned()]),
+        "caller-supplied MFA headers must never satisfy the condition"
+    );
 }
 
 #[test]

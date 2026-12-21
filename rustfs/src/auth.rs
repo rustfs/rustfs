@@ -4407,10 +4407,12 @@ pub(crate) mod legacy_condition_oracle {
         args.insert(
             "MultiFactorAuthPresent".to_owned(),
             vec![
-                claims
-                    .as_ref()
-                    .is_some_and(rustfs_policy::policy::variables::multi_factor_auth_present)
-                    .to_string(),
+                (cred.is_temp()
+                    && !cred.is_service_account()
+                    && claims
+                        .as_ref()
+                        .is_some_and(rustfs_policy::policy::variables::multi_factor_auth_present))
+                .to_string(),
             ],
         );
         args.insert("SourceIp".to_owned(), vec![source_ip]);
