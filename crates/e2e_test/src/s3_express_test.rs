@@ -1797,13 +1797,55 @@ async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
     init_logging();
     let mut env = RustFSTestEnvironment::new().await?;
     let master_key = base64_simd::STANDARD.encode_to_string(rand::random::<[u8; 32]>());
+    let custom_account_id = "987654321098";
     let settings = [
         ("RUSTFS_ZONE_ID", AZ_ID),
-        ("RUSTFS_ACCOUNT_ID", ACCOUNT_ID),
+        ("RUSTFS_ACCOUNT_ID", custom_account_id),
         ("RUSTFS_SSE_S3_MASTER_KEY", master_key.as_str()),
+        ("RUSTFS_CORS_ALLOWED_ORIGINS", "http://127.0.0.1:9001"),
     ];
     env.start_rustfs_server_with_env(vec![], &settings).await?;
     let client = ExpressHttpClient::new(&env);
+    let caps_resp = client
+        .signed_request(
+            Method::GET,
+            &env.address,
+            "/rustfs/admin/v4/runtime/capabilities",
+            &[],
+            &[("origin", "http://127.0.0.1:9001")],
+            b"",
+            "s3",
+            &env.access_key,
+            &env.secret_key,
+            None,
+        )
+        .await;
+    assert_eq!(caps_resp.status, 200, "runtime capabilities: {}", caps_resp.text());
+    let caps_json: serde_json::Value = serde_json::from_slice(&caps_resp.body)?;
+    assert_eq!(caps_json["s3_express"]["contract_version"], 1);
+    assert_eq!(caps_json["s3_express"]["account_id"], custom_account_id);
+    assert_eq!(caps_resp.header("access-control-allow-origin"), Some("http://127.0.0.1:9001"));
+    let exposed_cors = caps_resp.header("access-control-expose-headers").unwrap_or_default();
+    assert!(exposed_cors.contains("x-amz-bucket-location-name"), "{exposed_cors}");
+    assert!(exposed_cors.contains("x-amz-object-size"), "{exposed_cors}");
+    assert!(!exposed_cors.contains("x-amz-s3session-token"), "{exposed_cors}");
+
+    let ctrl_list = client
+        .signed_request(
+            Method::GET,
+            &env.address,
+            "/v20180820/accesspointfordirectory",
+            &[],
+            &[("x-amz-account-id", custom_account_id), ("origin", "http://127.0.0.1:9001")],
+            b"",
+            "s3control",
+            &env.access_key,
+            &env.secret_key,
+            None,
+        )
+        .await;
+    assert_eq!(ctrl_list.status, 200, "S3 Control with custom account_id: {}", ctrl_list.text());
+    assert_eq!(ctrl_list.header("access-control-allow-origin"), Some("http://127.0.0.1:9001"));
     let regional = format!("s3express-control.{REGION}.amazonaws.com");
     let bucket = format!("e2e-paged--{AZ_ID}--x-s3");
     let host = format!("{bucket}.s3express-{AZ_ID}.{REGION}.amazonaws.com");

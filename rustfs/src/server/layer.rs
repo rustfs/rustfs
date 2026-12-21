@@ -1482,7 +1482,9 @@ impl GlobalCorsPolicy {
         response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
         response_headers.insert(
             cors::response::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("x-request-id, x-amz-request-id, content-type, content-length, etag"),
+            HeaderValue::from_static(
+                "x-request-id, x-amz-request-id, x-amz-id-2, content-type, content-length, etag, last-modified, accept-ranges, content-range, location, x-amz-bucket-arn, x-amz-bucket-location-name, x-amz-bucket-location-type, x-amz-bucket-region, x-amz-access-point-alias, x-amz-object-size, x-amz-mp-parts-count, x-amz-storage-class, x-amz-version-id, x-amz-copy-source-version-id, x-amz-checksum-crc32, x-amz-checksum-crc32c, x-amz-checksum-crc64nvme, x-amz-checksum-sha1, x-amz-checksum-sha256, x-amz-checksum-type, x-amz-checksum-algorithm, x-amz-server-side-encryption, x-amz-server-side-encryption-aws-kms-key-id, x-amz-server-side-encryption-bucket-key-enabled",
+            ),
         );
         // Credentials are only safe for origins matched from an explicit allow-list.
         if allow_credentials {
@@ -3620,6 +3622,27 @@ pub(in crate::server) mod tests {
             .expect("exposed response headers");
         assert!(exposed.split(',').any(|header| header.trim() == "x-request-id"));
         assert!(exposed.split(',').any(|header| header.trim() == "x-amz-request-id"));
+        for express_header in [
+            "x-amz-bucket-location-name",
+            "x-amz-bucket-location-type",
+            "x-amz-access-point-alias",
+            "x-amz-object-size",
+            "x-amz-checksum-crc32",
+            "x-amz-checksum-crc64nvme",
+            "x-amz-checksum-type",
+            "x-amz-server-side-encryption",
+        ] {
+            assert!(
+                exposed.split(',').any(|header| header.trim() == express_header),
+                "missing exposed header {express_header} in {exposed}"
+            );
+        }
+        assert!(
+            !exposed
+                .split(',')
+                .any(|header| matches!(header.trim(), "x-amz-s3session-token" | "x-amz-security-token")),
+            "session/security credential tokens must never be added to Access-Control-Expose-Headers: {exposed}"
+        );
     }
 
     #[test]

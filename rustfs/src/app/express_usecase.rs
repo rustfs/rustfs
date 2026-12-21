@@ -182,11 +182,15 @@ pub(crate) async fn acquire_express_memory_lease(bytes: u64) -> Result<ExpressMe
     EXPRESS_MEMORY_BUDGET.acquire(bytes).await
 }
 
-pub(crate) fn configured_account_id() -> String {
-    std::env::var("RUSTFS_ACCOUNT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+pub(crate) fn resolve_configured_account_id(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_owned())
+}
+
+pub(crate) fn configured_account_id() -> String {
+    resolve_configured_account_id(std::env::var("RUSTFS_ACCOUNT_ID").ok().as_deref())
 }
 
 /// Resolved directory bucket target (either addressed directly or via a `--<az>--xa-s3` access point alias).

@@ -1065,6 +1065,7 @@ pub struct S3ExpressZonePoolCapability {
 pub struct S3ExpressCapabilities {
     pub contract_version: u32,
     pub status: CapabilityStatus,
+    pub account_id: String,
     pub directory_read_v1: bool,
     pub directory_write_v1: bool,
     pub available_zones: Vec<String>,
@@ -1073,7 +1074,7 @@ pub struct S3ExpressCapabilities {
 
 impl S3ExpressCapabilities {
     fn current() -> Self {
-        let (available_zones, zones) = if let Some(engine) = rustfs_s3express::global_express_engine() {
+        let (account_id, available_zones, zones) = if let Some(engine) = rustfs_s3express::global_express_engine() {
             let reg = engine.zones.read();
             let azs = reg.available_zones();
             let zlist = azs
@@ -1084,7 +1085,7 @@ impl S3ExpressCapabilities {
                     pool_indices: reg.active_pool_indices_in_zone(z),
                 })
                 .collect();
-            (azs, zlist)
+            (engine.account_id.clone(), azs, zlist)
         } else {
             let pool_count = crate::runtime_sources::current_object_store_handle()
                 .map(|s| s.pools.len().max(1))
@@ -1116,7 +1117,7 @@ impl S3ExpressCapabilities {
                     pool_indices,
                 })
                 .collect();
-            (azs, zlist)
+            (crate::app::express_usecase::configured_account_id(), azs, zlist)
         };
         let enabled = !available_zones.is_empty();
         Self {
@@ -1127,6 +1128,7 @@ impl S3ExpressCapabilities {
                 CapabilityStatus::unsupported()
                     .with_reason("S3 Express One Zone requires RUSTFS_ZONES or RUSTFS_ZONE_ID pool-to-AZ configuration")
             },
+            account_id,
             directory_read_v1: enabled,
             directory_write_v1: enabled,
             available_zones,
@@ -2868,5 +2870,21 @@ mod tests {
                 publish_test_app_context(previous);
             }
         });
+    }
+
+    #[test]
+    fn s3_express_capabilities_exposes_additive_account_id_with_contract_version_1() {
+        assert_eq!(crate::app::express_usecase::resolve_configured_account_id(None), "123456789012");
+        assert_eq!(crate::app::express_usecase::resolve_configured_account_id(Some("   ")), "123456789012");
+        assert_eq!(
+            crate::app::express_usecase::resolve_configured_account_id(Some(" 987654321098 ")),
+            "987654321098"
+        );
+        let caps = super::S3ExpressCapabilities::current();
+        assert_eq!(caps.contract_version, 1);
+        assert!(!caps.account_id.trim().is_empty());
+        let json = serde_json::to_value(&caps).expect("serialize S3ExpressCapabilities");
+        assert_eq!(json["contract_version"], 1);
+        assert_eq!(json["account_id"], caps.account_id);
     }
 }
