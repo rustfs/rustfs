@@ -432,6 +432,39 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     Ok(true)
 }
 
+/// The recorded targets that a replay of `delete` drives, and whether another
+/// one is still owed but cannot be driven: the target `stored` under its ARN is
+/// not the one the delete was admitted for.
+fn replay_targets(
+    record: &DeleteRetryRecord,
+    delete: &DeletedObjectReplicationInfo,
+    configured: &HashSet<String>,
+    stored: impl Fn(&str) -> Option<DeleteRetryTarget>,
+) -> (BTreeMap<String, DeleteRetryTarget>, bool) {
+    let mut targets = BTreeMap::new();
+    let mut conflicted = false;
+    for (arn, target) in &record.targets {
+        // A target whose rule was removed and restored while the record waited
+        // for another one has lost its status. The heal leaves every target of
+        // the record to this replay, so it is still pending here.
+        if !target_pending(delete, arn) && !(lost_status(delete, arn) && configured.contains(arn)) {
+            continue;
+        }
+        if !configured.contains(arn) {
+            if is_version_delete_replication(&delete.delete_object) {
+                targets.insert(arn.clone(), target.clone());
+            }
+            continue;
+        }
+        if stored(arn).is_none_or(|current| target.fingerprint != current.fingerprint) {
+            conflicted = true;
+            continue;
+        }
+        targets.insert(arn.clone(), target.clone());
+    }
+    (targets, conflicted)
+}
+
 /// `true` means this retry is terminal for the recorded identity. If the
 /// source disappeared or now belongs to a newer bucket generation, there is
 /// no ordinary delete to replay. Special marker purges keep their own journal.
@@ -486,34 +519,7 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
     };
     let mut delete = reconstruct(record, source);
     let configured = configured_target_arns(&metadata);
-    let mut targets = BTreeMap::new();
-    let mut conflicted = false;
-    for (arn, target) in &record.targets {
-        if !target_pending(&delete, arn) {
-            // A target whose rule was removed and restored while the record
-            // waited for another one has lost its status. The heal leaves every
-            // target of the record to this replay, so it is still pending here.
-            // Unless the target itself was replaced: then the record does not
-            // cover it, and the heal delivers once the record retires.
-            if !lost_status(&delete, arn)
-                || !configured.contains(arn)
-                || stored_target(&metadata, arn).is_none_or(|current| target.fingerprint != current.fingerprint)
-            {
-                continue;
-            }
-        }
-        if !configured.contains(arn) {
-            if is_version_delete_replication(&delete.delete_object) {
-                targets.insert(arn.clone(), target.clone());
-            }
-            continue;
-        }
-        if stored_target(&metadata, arn).is_none_or(|current| target.fingerprint != current.fingerprint) {
-            conflicted = true;
-            continue;
-        }
-        targets.insert(arn.clone(), target.clone());
-    }
+    let (targets, conflicted) = replay_targets(record, &delete, &configured, |arn| stored_target(&metadata, arn));
     if targets.is_empty() {
         return if conflicted {
             Err(Error::PreconditionFailed)
@@ -902,5 +908,52 @@ mod tests {
         let mut live = live_delete(Uuid::from_u128(9), true, true);
         live.heal_target_arns = vec!["arn:later".to_owned()];
         assert!(heal_targets_outside_journal(&live, &held).is_empty());
+    }
+
+    /// What a replay does for a recorded target, by the status the source holds
+    /// for it, whether its rule exists, and whether the target was edited.
+    #[test]
+    fn a_replay_drives_a_recorded_target_that_is_owed_again() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+        const ARN: &str = "arn:replication:target";
+
+        for (status, owed, edited, driven, conflicted) in [
+            (Some(Pending), true, false, true, false),
+            (Some(Failed), true, false, true, false),
+            (Some(Completed), true, false, false, false),
+            (Some(Failed), false, false, false, false),
+            (Some(Failed), true, true, false, true),
+            // Its rule was removed while the record waited for another target.
+            (None, false, false, false, false),
+            // And restored: nobody else delivers to it.
+            (None, true, false, true, false),
+            // The record is kept, and the warning with it, instead of being
+            // retired with the target unserved.
+            (None, true, true, false, true),
+        ] {
+            let case = format!("status {status:?}, owed {owed}, edited {edited}");
+            let record = record(Uuid::from_u128(1), Uuid::from_u128(9), true);
+            let mut statuses = vec![("arn:other", Failed)];
+            statuses.extend(status.map(|status| (ARN, status)));
+            let delete = heal_delete(true, &[], &statuses);
+            let mut stored = record.targets[ARN].clone();
+            if edited {
+                stored.fingerprint = [0; 32];
+            }
+            let configured = if owed {
+                HashSet::from([ARN.to_owned()])
+            } else {
+                HashSet::new()
+            };
+            let (targets, conflict) = replay_targets(&record, &delete, &configured, |_| Some(stored.clone()));
+            assert_eq!((targets.contains_key(ARN), conflict), (driven, conflicted), "{case}");
+        }
+
+        // A version delete is owed to the targets that the source records.
+        let purge = heal_delete(false, &[], &[]);
+        let record = record(Uuid::from_u128(1), Uuid::from_u128(9), false);
+        let configured = HashSet::from([ARN.to_owned()]);
+        let (targets, conflict) = replay_targets(&record, &purge, &configured, |_| None);
+        assert_eq!((targets.is_empty(), conflict), (true, false));
     }
 }

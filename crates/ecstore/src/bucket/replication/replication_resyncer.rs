@@ -3491,14 +3491,16 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                     }
                     // The marker lost the status of a target that is owed again.
                     // It is the same marker, so one that was delivered before
-                    // still is.
+                    // still is: the task saw it completed, or the source knows
+                    // the version id that the target gave it.
                     if !recorded
                         && let Some(current) = current_dobj.as_mut()
-                        && dobj
-                            .delete_object
-                            .replication_state
-                            .as_ref()
-                            .is_some_and(|queued| queued.targets.get(*arn) == Some(&ReplicationStatusType::Completed))
+                        && (previous_state.target_delete_marker_version_ids.contains_key(*arn)
+                            || dobj
+                                .delete_object
+                                .replication_state
+                                .as_ref()
+                                .is_some_and(|queued| queued.targets.get(*arn) == Some(&ReplicationStatusType::Completed)))
                     {
                         current
                             .delete_object
@@ -3819,7 +3821,8 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 let bucket_clone = bucket.clone();
                 let mut dobj_clone = dobj.clone();
                 dobj_clone.delete_object.replication_state = Some(drs.clone());
-                let dsc_clone = dsc.clone();
+                let mut dsc_clone = dsc.clone();
+                dsc_clone.targets_map.retain(|arn, _| !withheld.contains(arn));
                 let storage_clone = storage.clone();
                 tokio::spawn(async move {
                     watch_and_purge_source_delete_marker(bucket_clone, dobj_clone, dsc_clone, storage_clone).await;
@@ -11413,6 +11416,101 @@ mod tests {
                 let result = if refuses { Failed } else { Completed };
                 assert_eq!(lab.source(&work).await.targets, lab.statuses(Completed, Some(result)), "{case}");
             }
+        }
+        lab.stop();
+    }
+
+    /// The rule of a target goes while the marker is being sent and comes back
+    /// later. The marker kept the version id that the target assigned, which
+    /// proves the delivery: a target that assigns its own ids would add another
+    /// marker for a second request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_marker_with_a_known_target_version_is_not_sent_again() {
+        use ReplicationStatusType::{Completed, Pending};
+        use std::sync::atomic::Ordering;
+
+        let mut lab = MarkerLab::new().await;
+        for path in MARKER_PATHS {
+            for later in [Some(false), None] {
+                let case = format!("{path:?}, rule after sending: {later:?}");
+                lab.set_rule(Some(true)).await;
+                let stored = lab.statuses(Completed, None);
+                let queued = lab.statuses(Completed, Some(Pending));
+                let work = lab.queue(path, stored, queued).await;
+                lab.old.holding.store(true, Ordering::SeqCst);
+                let attempt = lab.start(&work);
+                while lab.deletes().1 == 0 {
+                    tokio::time::sleep(TokioDuration::from_millis(5)).await;
+                }
+                lab.set_rule(later).await;
+                lab.old.holding.store(false, Ordering::SeqCst);
+                assert_eq!(attempt.await.expect("marker attempt"), DeleteReplicationAttempt::Completed, "{case}");
+                assert_eq!(lab.source(&work).await.targets, lab.statuses(Completed, None), "{case}");
+
+                lab.set_rule(Some(true)).await;
+                assert_eq!(lab.run(&work).await, DeleteReplicationAttempt::Completed, "{case}");
+                assert_eq!(lab.deletes(), (0, 1), "{case}");
+                let source = lab.source(&work).await;
+                assert_eq!(source.targets, lab.statuses(Completed, Some(Completed)), "{case}");
+                assert_eq!(
+                    source
+                        .target_delete_marker_version_ids
+                        .get(&lab.old.client.arn)
+                        .map(String::as_str),
+                    Some("assigned"),
+                    "{case}"
+                );
+            }
+        }
+        lab.stop();
+    }
+
+    /// A marker that is removed from the source is purged from the targets it
+    /// was sent to, right after the attempt and by a later replay. A target
+    /// without a rule was not sent it, or was given up since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_removed_marker_is_not_purged_from_a_given_up_target() {
+        use super::super::replication_storage_boundary::ObjectOperations;
+        use ReplicationStatusType::{Completed, Failed};
+
+        let mut lab = MarkerLab::new().await;
+        for owed in [false, true] {
+            lab.set_rule(Some(owed)).await;
+            let statuses = lab.statuses(Failed, Some(Failed));
+            let work = lab.queue(MarkerPath::Heal, statuses.clone(), statuses).await;
+            assert_eq!(lab.run(&work).await, DeleteReplicationAttempt::Completed);
+            assert_eq!(lab.deletes(), (1, usize::from(owed)));
+            assert_eq!(lab.source(&work).await.targets, lab.statuses(Completed, owed.then_some(Completed)));
+            lab.store
+                .delete_object(
+                    &lab.bucket,
+                    &work.object,
+                    ObjectOptions {
+                        versioned: true,
+                        version_id: Some(work.version.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("remove the source marker");
+            let purged = async {
+                while lab.deletes().0 < 2 || lab.deletes().1 < usize::from(owed) * 2 {
+                    tokio::time::sleep(TokioDuration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(DELETE_MARKER_PURGE_WATCH_INTERVAL * 5, purged)
+                .await
+                .expect("the marker must be purged from the targets that were sent it");
+            assert_eq!(lab.deletes(), (2, usize::from(owed) * 2), "watched, owed {owed}");
+
+            let replay = MarkerWork {
+                path: MarkerPath::MrfReplay,
+                ..work
+            };
+            assert_eq!(lab.run(&replay).await, DeleteReplicationAttempt::Completed);
+            assert_eq!(lab.deletes(), (3, usize::from(owed) * 3), "replayed, owed {owed}");
         }
         lab.stop();
     }
