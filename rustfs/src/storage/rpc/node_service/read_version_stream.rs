@@ -35,26 +35,32 @@ static DISK_READS: Semaphore = Semaphore::const_new(256);
 pub(crate) struct Service {
     node: Arc<NodeService>,
     shutdown: CancellationToken,
+    rotation: CancellationToken,
 }
 
 impl NodeService {
-    pub(crate) fn into_read_version_service(self, shutdown: CancellationToken) -> ReadVersionServiceServer<Service> {
+    pub(crate) fn into_read_version_service(
+        self,
+        shutdown: CancellationToken,
+        rotation: CancellationToken,
+    ) -> ReadVersionServiceServer<Service> {
         let limit = rustfs_protos::internode_rpc_max_message_size();
         ReadVersionServiceServer::new(Service {
             node: Arc::new(self),
             shutdown,
+            rotation,
         })
         .max_decoding_message_size(READ_STREAM_REQUEST_LIMIT.min(limit))
         .max_encoding_message_size(READ_STREAM_RESPONSE_LIMIT.min(limit))
     }
 }
 
-fn validate_frame(frame: &ReadVersionStreamRequest, previous: u64) -> Result<(), Status> {
+fn validate_frame(frame: &ReadVersionStreamRequest, previous: &mut u64) -> Result<(), Status> {
     let request = frame
         .request
         .as_ref()
         .ok_or_else(|| Status::invalid_argument("missing read"))?;
-    if frame.request_id <= previous
+    if frame.request_id <= *previous
         || frame.timeout_ms == 0
         || request.disk.is_empty()
         || request.volume.is_empty()
@@ -64,6 +70,7 @@ fn validate_frame(frame: &ReadVersionStreamRequest, previous: u64) -> Result<(),
     {
         return Err(Status::invalid_argument("invalid read stream frame"));
     }
+    *previous = frame.request_id;
     Ok(())
 }
 
@@ -109,26 +116,31 @@ impl ReadVersionService for Service {
         if self.shutdown.is_cancelled() {
             return Err(Status::unavailable("server draining"));
         }
-        let session = SESSIONS
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("read stream capacity"))?;
+        if self.rotation.is_cancelled() {
+            return Err(Status::unavailable("TLS generation retired"));
+        }
+        // Reserve ID zero for pre-dispatch outcomes. A generic gRPC
+        // ResourceExhausted may also be an authentication rejection.
+        let Ok(session) = SESSIONS.try_acquire() else {
+            return Ok(Response::new(Box::pin(stream::once(async { Ok(reply(0, Outcome::Busy(true))) }))));
+        };
         let shutdown = self.shutdown.clone();
+        let rotation = self.rotation.clone();
         let generation = rustfs_tls_runtime::load_global_outbound_tls_generation();
         let node = self.node.clone();
         let mut previous = 0;
         let reads = request
             .into_inner()
-            .map_ok(move |frame| {
-                let valid = validate_frame(&frame, previous);
-                previous = frame.request_id;
+            .map(move |item| {
+                let frame = item?;
+                validate_frame(&frame, &mut previous)?;
                 let node = node.clone();
-                async move {
-                    valid?;
+                Ok::<_, Status>(async move {
                     if generation != rustfs_tls_runtime::load_global_outbound_tls_generation() {
                         return Err(Status::unavailable("TLS generation changed"));
                     }
                     read(node, frame).await
-                }
+                })
             })
             .try_buffer_unordered(PARALLEL_READS);
         let ready = stream::once(async { Ok(reply(0, Outcome::ReadyVersion(READ_STREAM_VERSION))) });
@@ -136,6 +148,7 @@ impl ReadVersionService for Service {
             let _session = session;
             tokio::select! {
                 () = shutdown.cancelled() => {},
+                () = rotation.cancelled() => {},
                 () = tokio::time::sleep(READ_STREAM_LIFETIME) => {},
             }
         });
@@ -148,6 +161,26 @@ mod tests {
     use super::{ReadVersionStreamRequest, validate_frame};
     use rustfs_protos::proto_gen::node_service::ReadVersionRequest;
 
+    #[test]
+    fn read_version_stream_rejected_frame_never_rewinds_sequence() {
+        let mut previous = 0;
+        for id in [10, 5, 6] {
+            let frame = ReadVersionStreamRequest {
+                request_id: id,
+                timeout_ms: 1,
+                request: Some(ReadVersionRequest {
+                    disk: "d".into(),
+                    volume: "v".into(),
+                    path: "k".into(),
+                    opts_bin: vec![1].into(),
+                    ..Default::default()
+                }),
+            };
+            assert_eq!(validate_frame(&frame, &mut previous).is_ok(), id == 10);
+            assert_eq!(previous, 10);
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn read_version_stream_frame_admission(id: u64, previous: u64, timeout_ms: u32, with_request: bool, data: Vec<u8>) {
@@ -158,7 +191,10 @@ mod tests {
                     opts_bin: data.clone().into(), ..Default::default()
                 }),
             };
-            proptest::prop_assert_eq!(validate_frame(&frame,previous).is_ok(), id > previous && timeout_ms > 0 && with_request && !data.is_empty());
+            let mut cursor = previous;
+            let valid = id > previous && timeout_ms > 0 && with_request && !data.is_empty();
+            proptest::prop_assert_eq!(validate_frame(&frame,&mut cursor).is_ok(), valid);
+            proptest::prop_assert_eq!(cursor, if valid { id } else { previous });
         }
     }
 }

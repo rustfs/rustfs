@@ -3557,7 +3557,8 @@ fn process_connection(
             // Whether this listener terminated TLS for this connection; the SSE-C
             // transport policy needs the connection's own answer, not a
             // deployment-wide setting.
-            let connection_is_tls = tls_acceptor.is_some();
+            let tls_handshake = tls_acceptor.as_ref().map(|holder| holder.handshake_snapshot());
+            let connection_is_tls = tls_handshake.is_some();
 
             // Build the hybrid service per-connection.
             // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
@@ -3596,14 +3597,15 @@ fn process_connection(
             ))
             .add_service(heal_control_service)
             .add_service(tier_mutation_control_service);
-            if connection_is_tls
+            if let Some((_, rotation)) = &tls_handshake
                 && matches!(
                     rustfs_protos::ReadStreamMode::configured(),
                     Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
                 )
             {
                 controls = controls.add_service(InterceptedService::new(
-                    make_server_for_slot(Arc::clone(&server_ctx)).into_read_version_service(internode_rpc_shutdown.clone()),
+                    make_server_for_slot(Arc::clone(&server_ctx))
+                        .into_read_version_service(internode_rpc_shutdown.clone(), rotation.clone()),
                     check_auth,
                 ));
             }
@@ -3715,13 +3717,12 @@ fn process_connection(
             };
 
             // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
-            if let Some(holder) = tls_acceptor {
+            if let Some((acceptor, _)) = tls_handshake {
                 trace!("TLS handshake start");
                 let peer_addr = socket
                     .peer_addr()
                     .ok()
                     .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
-                let acceptor = holder.get();
                 #[cfg(test)]
                 if let Some(control) = task_owner.test_control() {
                     control.tls_handshake_started.cancel();
@@ -3993,7 +3994,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         .path()
         .strip_prefix(TONIC_RPC_PREFIX)
         .and_then(|suffix| suffix.strip_prefix('/'))
-        .or_else(|| (target.uri.path() == "/node_service.ReadVersionService/ReadVersionStream").then_some("ReadVersionStream"))
+        .or_else(|| (target.uri.path() == rustfs_protos::READ_STREAM_PATH).then_some("ReadVersionStream"))
         .or_else(|| (target.uri.path() == HEAL_CONTROL_TONIC_RPC_PATH).then_some("HealControl"))
         .or_else(|| (target.uri.path() == SCANNER_SCOPED_DIRTY_USAGE_ACK_TONIC_RPC_PATH).then_some("ScannerScopedDirtyUsageAck"))
         .or_else(|| (target.uri.path() == SCANNER_USAGE_WATCH_TONIC_RPC_PATH).then_some("ScannerUsageWatch"))
@@ -10140,6 +10141,11 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn read_version_stream_signed_handshake_and_shutdown() {
+        check_read_stream_retirement(false).await;
+        check_read_stream_retirement(true).await;
+    }
+
+    async fn check_read_stream_retirement(rotate: bool) {
         use rustfs_protos::proto_gen::node_service::{
             ReadVersionRequest, ReadVersionStreamRequest, read_version_service_client::ReadVersionServiceClient,
             read_version_stream_response::Result as Outcome,
@@ -10150,7 +10156,9 @@ mod tests {
         let audience = "127.0.0.1:9000";
         rustfs_common::set_global_local_node_name(audience).await;
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let service = InterceptedService::new(make_server().into_read_version_service(shutdown.clone()), check_auth);
+        let rotation = tokio_util::sync::CancellationToken::new();
+        let service =
+            InterceptedService::new(make_server().into_read_version_service(shutdown.clone(), rotation.clone()), check_auth);
         let routes = RpcRequestPathService::new(node_rpc_routes(NodeServiceServer::new(make_server()), Routes::new(service)));
         let mut client = ReadVersionServiceClient::with_origin(routes, format!("https://{audience}").parse().expect("origin"));
         let (tx, rx) = tokio::sync::mpsc::channel(2);
@@ -10196,7 +10204,11 @@ mod tests {
                 assert_eq!(frame.request_id, id);
                 assert!(matches!(frame.result,Some(Outcome::Response(r)) if !r.success && r.error.is_some()));
             }
-            shutdown.cancel();
+            if rotate {
+                rotation.cancel();
+            } else {
+                shutdown.cancel();
+            }
             assert!(inbound.message().await.expect("clean shutdown").is_none());
         })
         .await;

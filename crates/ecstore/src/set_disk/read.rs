@@ -1465,7 +1465,7 @@ impl SetDisks {
         let metadata_fanout_complete = metadata_read.is_complete();
         // Keep the original cache exclusion even when only admission failed.
         let bypass_error_snapshot = !opts.suppress_read_repair && metadata_read.has_disk_error();
-        let metadata_read_needs_repair = bypass_error_snapshot && metadata_read.has_repair_evidence();
+        let observed_disk_failure = bypass_error_snapshot && metadata_read.has_repair_evidence();
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
@@ -1654,7 +1654,17 @@ impl SetDisks {
             && allow_early_stop
             && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
             && late_materialization_candidate_is_safe(&fi);
-        let mut snapshot = if metadata_read_needs_repair {
+        // A returning drive can answer successfully with an older version.
+        // Unlike a busy or cancelled slot, its exclusion by quorum selection
+        // is positive repair evidence even if no shard reader was opened.
+        let stale_replica = !opts.suppress_read_repair
+            && op_online_disks.iter().enumerate().any(|(i, selected)| {
+                selected.is_none()
+                    && disks[i].is_some()
+                    && errs[i].is_none()
+                    && super::file_info_is_valid_for_metadata(&parts_metadata[i])
+            });
+        let mut snapshot = if observed_disk_failure || stale_replica {
             let version_id = resolved_read_repair_version_id(&fi, opts.version_id.as_deref());
             let has_metadata_corruption = errs.iter().any(|err| {
                 matches!(
@@ -5526,6 +5536,66 @@ mod metadata_cache_tests {
             get_object_metadata_cache_request_bypass_reason("bucket", &opts, true),
             Some(GET_METADATA_CACHE_REASON_RAW_DATA_MOVEMENT_READ)
         );
+    }
+
+    #[test]
+    fn stale_metadata_after_overwrite_requests_read_repair() {
+        use crate::object_api::{PutObjReader, WriteCompletion};
+        use crate::storage_api_contracts::object::ObjectIO;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let recorder = crate::test_metrics::CapturingRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                let (dirs, set) = crate::ecstore_validation_blackbox::make_local_set_disks_with_ctx(4, 2, ctx).await;
+                let bucket = format!("stale-{}", Uuid::new_v4());
+                let object = "overwrite";
+                for disk in set.disks.read().await.iter().flatten() {
+                    disk.make_volume(&bucket).await.expect("bucket");
+                }
+                let opts = ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                };
+                let path = dirs[0].path().join(&bucket).join(object).join("xl.meta");
+                set.put_object(&bucket, object, &mut PutObjReader::from_vec(vec![1; 1024]), &opts)
+                    .await
+                    .expect("first put");
+                let stale = tokio::fs::read(&path).await.expect("older metadata");
+                let written = set
+                    .put_object(&bucket, object, &mut PutObjReader::from_vec(vec![2; 2048]), &opts)
+                    .await
+                    .expect("overwrite");
+                tokio::fs::write(path, stale).await.expect("restore stale drive");
+                let version = written.version_id.map(|id| id.to_string());
+                let reservation = reserve_read_repair_heal(&bucket, object, version.as_deref(), 0, 0)
+                    .await
+                    .expect("reservation");
+                let lookup = set
+                    .get_object_fileinfo(
+                        &bucket,
+                        object,
+                        &ObjectOptions {
+                            include_part_checksums: true,
+                            ..Default::default()
+                        },
+                        true,
+                        false,
+                    )
+                    .await
+                    .expect("latest quorum");
+                assert_eq!(lookup.fi().size, 2048);
+                assert_eq!(
+                    recorder.counter_value("rustfs_heal_read_repair_dedup_total", &[("reason", "duplicate")]),
+                    1
+                );
+                release_read_repair_heal_reservation(&reservation).await;
+            })
+        });
     }
 
     #[test]

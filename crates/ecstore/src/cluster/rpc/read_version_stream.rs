@@ -67,6 +67,24 @@ struct Session {
     expires: Instant,
 }
 
+fn check_handshake(frame: Option<ReadVersionStreamResponse>, epoch: Option<Uuid>) -> Result<()> {
+    if let (
+        Some(_),
+        Some(ReadVersionStreamResponse {
+            request_id: 0,
+            result: Some(outcome),
+        }),
+    ) = (epoch, frame)
+    {
+        match outcome {
+            Outcome::ReadyVersion(READ_STREAM_VERSION) => return Ok(()),
+            Outcome::Busy(true) => return Err(DiskError::DiskOngoingReq),
+            _ => {}
+        }
+    }
+    Err(Status::failed_precondition("invalid read stream handshake").into())
+}
+
 impl Session {
     fn current(&self, addr: &str) -> bool {
         Instant::now() < self.expires
@@ -95,17 +113,7 @@ impl Session {
             Err(status) => return Err(status.into()),
             Ok(response) => {
                 let mut inbound = response.into_inner();
-                let ready = inbound.message().await?;
-                if !matches!(
-                    ready,
-                    Some(ReadVersionStreamResponse {
-                        request_id: 0,
-                        result: Some(Outcome::ReadyVersion(READ_STREAM_VERSION))
-                    })
-                ) || epoch.is_none()
-                {
-                    return Err(Status::failed_precondition("invalid read stream handshake").into());
-                }
+                check_handshake(inbound.message().await?, epoch)?;
                 let (tx, rx) = mpsc::channel(WINDOW);
                 spawn_background_monitor(tracing::Span::none(), drive(rx, wire, inbound));
                 Some(tx)
@@ -190,6 +198,55 @@ impl PeerReads {
             QUEUE_WAIT
         };
         let until = queued + limit.min(deadline.saturating_duration_since(queued) / 2);
+        // Only one caller establishes the session. Neither the handshake nor
+        // its waiters may hold response capacity needed by unrelated peers.
+        let mut slot = if let Ok(slot) = self.session.try_lock() {
+            slot
+        } else {
+            let Ok(_waiter) = ADMISSION_WAITERS.try_acquire() else {
+                return fallback(mode, "connecting", DiskError::DiskOngoingReq);
+            };
+            match tokio::time::timeout_at(until, self.session.lock()).await {
+                Ok(slot) => slot,
+                Err(_) => return fallback(mode, "connecting", DiskError::DiskOngoingReq),
+            }
+        };
+        if !slot.as_ref().is_some_and(|s| s.current(addr)) {
+            let now = Instant::now();
+            let budget = deadline.saturating_duration_since(now).min(Duration::from_secs(3));
+            let session = match tokio::time::timeout_at(now + budget, Session::connect(addr, budget)).await {
+                Err(_) => return Err(DiskError::Timeout),
+                Ok(Err(DiskError::DiskOngoingReq)) => return fallback(mode, "session_busy", DiskError::DiskOngoingReq),
+                Ok(result) => result?,
+            };
+            *slot = Some(Arc::new(session));
+        }
+        let session = slot.as_ref().cloned().ok_or(DiskError::UnsupportedDisk)?;
+        drop(slot);
+        let Some(sender) = session.sender.as_ref() else {
+            return fallback(mode, "unsupported", DiskError::UnsupportedDisk);
+        };
+        metrics::histogram!("rustfs_read_version_stream_queue_depth").record((WINDOW - sender.capacity()) as f64);
+        // Reserve the peer slot first. A full peer cannot pin GLOBAL, even
+        // when the remote reader stops consuming the response stream.
+        let reservation = match sender.try_reserve() {
+            Ok(reservation) => reservation,
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(Status::unavailable("read stream closed").into()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let Ok(_waiter) = ADMISSION_WAITERS.try_acquire() else {
+                    return fallback(mode, "queue", DiskError::DiskOngoingReq);
+                };
+                event("queue_wait");
+                match tokio::time::timeout_at(until, sender.reserve()).await {
+                    Ok(Ok(reservation)) if Instant::now() < until => {
+                        event("queue_admitted");
+                        reservation
+                    }
+                    Ok(Err(_)) => return Err(Status::unavailable("read stream closed").into()),
+                    _ => return fallback(mode, "queue", DiskError::DiskOngoingReq),
+                }
+            }
+        };
         let permit = if let Ok(permit) = GLOBAL.try_acquire() {
             permit
         } else {
@@ -202,49 +259,24 @@ impl PeerReads {
                 _ => return fallback(mode, "node_busy", DiskError::DiskOngoingReq),
             }
         };
-        let mut slot = self.session.lock().await;
-        if !slot.as_ref().is_some_and(|s| s.current(addr)) {
-            let session = Session::connect(addr, deadline.saturating_duration_since(Instant::now())).await?;
-            if !session.current(addr) {
-                return Err(Status::unavailable("read stream generation changed").into());
-            }
-            *slot = Some(Arc::new(session));
+        if !session.current(addr) {
+            return Err(Status::unavailable("read stream generation changed").into());
         }
-        let session = slot.as_ref().ok_or(DiskError::UnsupportedDisk)?;
-        let Some(sender) = session.sender.as_ref() else {
-            return fallback(mode, "unsupported", DiskError::UnsupportedDisk);
-        };
-        metrics::histogram!("rustfs_read_version_stream_queue_depth").record((WINDOW - sender.capacity()) as f64);
+        if Instant::now() >= deadline {
+            return Err(DiskError::Timeout);
+        }
         let (tx, rx) = oneshot::channel();
-        let call = Call {
+        reservation.send(Call {
             frame,
             queued,
             deadline,
             pending: Pending { tx, _permit: permit },
-        };
-        match sender.try_send(call) {
-            Ok(()) => drop(slot),
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(Status::unavailable("read stream closed").into()),
-            Err(mpsc::error::TrySendError::Full(call)) => {
-                let session = Arc::clone(session);
-                let sender = sender.clone();
-                drop(slot);
-                // GLOBAL bounds both waiters and dispatched calls. Cancelling
-                // reserve drops the unsent call and releases its permit.
-                event("queue_wait");
-                let reservation = match tokio::time::timeout_at(until, sender.reserve()).await {
-                    Ok(Ok(reservation)) if Instant::now() < until => reservation,
-                    Ok(Err(_)) => return Err(Status::unavailable("read stream closed").into()),
-                    _ => return fallback(mode, "queue", DiskError::DiskOngoingReq),
-                };
-                if !session.current(addr) {
-                    return Err(Status::unavailable("read stream generation changed").into());
-                }
-                reservation.send(call);
-                event("queue_admitted");
-            }
-        }
-        match rx.await.map_err(|_| Status::unavailable("read stream closed"))?? {
+        });
+        match tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| DiskError::Timeout)?
+            .map_err(|_| Status::unavailable("read stream closed"))??
+        {
             Outcome::Response(response) => Ok(Some(response)),
             Outcome::TooLarge(true) => fallback(mode, "response_size", DiskError::UnsupportedDisk),
             Outcome::Busy(true) => {
@@ -481,6 +513,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn read_version_stream_contended_peer_has_a_bounded_lock_wait() {
+        let reads = PeerReads::default();
+        let _held = reads.session.lock().await;
+        for mode in [ReadStreamMode::Auto, ReadStreamMode::On] {
+            let start = Instant::now();
+            let result = reads
+                .read(PEER, mode, ReadVersionRequest::default(), start + READ_STREAM_LIFETIME)
+                .await;
+            assert!(Instant::now() - start <= FORCED_QUEUE_WAIT + Duration::from_millis(1));
+            if mode == ReadStreamMode::On {
+                assert!(matches!(result, Err(DiskError::DiskOngoingReq)));
+            } else {
+                assert!(result.expect("no dispatch").is_none());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn read_version_stream_absorbs_queue_burst_without_locking_session() {
         let (reads, mut receiver, _) = saturated_peer();
         let mut read =
@@ -542,6 +592,30 @@ mod tests {
         assert!(matches!(futures::poll!(&mut waiting), std::task::Poll::Ready(Err(DiskError::Io(_)))));
         assert_eq!(receiver.len(), WINDOW - 1);
         assert_eq!(receiver.capacity(), 1);
+    }
+
+    #[test]
+    fn read_version_stream_capacity_is_only_retryable_before_dispatch() {
+        let frame = |request_id| {
+            Some(ReadVersionStreamResponse {
+                request_id,
+                result: Some(Outcome::Busy(true)),
+            })
+        };
+        let epoch = Some(Uuid::new_v4());
+        let busy = check_handshake(frame(0), epoch).expect_err("capacity");
+        assert!(matches!(busy, DiskError::DiskOngoingReq));
+        assert!(
+            fallback(ReadStreamMode::Auto, "session_busy", busy)
+                .expect("fallback allowed")
+                .is_none()
+        );
+        assert!(matches!(
+            fallback(ReadStreamMode::On, "session_busy", DiskError::DiskOngoingReq),
+            Err(DiskError::DiskOngoingReq)
+        ));
+        assert!(matches!(check_handshake(frame(1), epoch), Err(DiskError::Io(_))));
+        assert!(matches!(check_handshake(frame(0), None), Err(DiskError::Io(_))));
     }
 
     #[test]
