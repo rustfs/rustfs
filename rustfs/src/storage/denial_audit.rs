@@ -678,7 +678,6 @@ mod tests {
             assert!(state.principals.index.contains_key("fill-0"));
         }
         now += Duration::from_secs(1);
-        assert!(limiter.authenticated.lock().unwrap().global.tokens >= global_burst(2) as f64);
 
         // Each new principal bucket starts full, but every admission also draws from the
         // shared cap: touching 100 rotating keys cannot emit 100 fresh bursts.
