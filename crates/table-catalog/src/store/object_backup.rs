@@ -14,8 +14,9 @@
 
 use super::backup_types::TableCatalogRestoreStatus;
 use super::object::{
-    ObjectTableCatalogStore, validate_namespace_entry_object, validate_table_bucket_entry_object, validate_table_entry_object,
-    validate_view_entry_object,
+    ObjectTableCatalogStore, table_warehouse_index_state_ready, validate_external_catalog_bridge_entry_object,
+    validate_namespace_entry_object, validate_table_bucket_entry_object, validate_table_entry_object,
+    validate_table_rename_intent_object, validate_table_warehouse_index_entry_object, validate_view_entry_object,
 };
 use super::*;
 use futures::future::BoxFuture;
@@ -346,11 +347,15 @@ where
                 }
                 continue;
             }
-            if !object.object.starts_with(&prefix) || self.is_catalog_directory_sidecar(table_bucket, &object.object) {
+            let Some(relative) = object
+                .object
+                .strip_prefix(&prefix)
+                .filter(|_| !self.is_catalog_directory_sidecar(table_bucket, &object.object))
+            else {
                 return Err(TableCatalogStoreError::Invalid(
                     "catalog backup object is outside its catalog prefix".to_string(),
                 ));
-            }
+            };
             if object.object == bucket_path {
                 let entry: TableBucketEntry = serde_json::from_slice(&object.data)
                     .map_err(|_| TableCatalogStoreError::Invalid("invalid table bucket in catalog backup".to_string()))?;
@@ -390,6 +395,8 @@ where
                         "catalog backup contains a pending view operation".to_string(),
                     ));
                 }
+            } else {
+                self.validate_backup_sidecar(table_bucket, relative, object)?;
             }
         }
         if !has_bucket {
@@ -405,6 +412,58 @@ where
             }
         }
         Ok(())
+    }
+
+    fn validate_backup_sidecar(
+        &self,
+        table_bucket: &str,
+        relative: &str,
+        object: &ObjectCatalogBackupObject,
+    ) -> TableCatalogStoreResult<()> {
+        // Raw transfers may carry pending commit and maintenance records. Restore
+        // validates their contents and recovery state before publishing any data.
+        match relative.split_once('/') {
+            Some((COMMIT_LOG_ROOT | COMMIT_IDEMPOTENCY_ROOT, path))
+                if path.split_once('/').is_some_and(|(table, record)| {
+                    is_sha256_lowercase_hex(table) && record.strip_suffix(".json").is_some_and(is_sha256_lowercase_hex)
+                }) =>
+            {
+                Ok(())
+            }
+            Some((MAINTENANCE_ROOT, MAINTENANCE_CONFIG_FILE)) => Ok(()),
+            Some((NAMESPACE_ROOT, _))
+                if self
+                    .paths
+                    .historical_table_maintenance_path(table_bucket, &object.object)
+                    .is_some() =>
+            {
+                Ok(())
+            }
+            Some((WAREHOUSE_INDEX_ROOT, WAREHOUSE_INDEX_STATE_FILE)) => {
+                let state: TableWarehouseIndexStateEntry = serde_json::from_slice(&object.data).map_err(|_| {
+                    TableCatalogStoreError::Invalid("invalid warehouse index state in catalog backup".to_string())
+                })?;
+                table_warehouse_index_state_ready(&state, table_bucket)?;
+                Ok(())
+            }
+            Some((WAREHOUSE_INDEX_ROOT, _)) => {
+                let index: TableWarehouseIndexEntry = serde_json::from_slice(&object.data)
+                    .map_err(|_| TableCatalogStoreError::Invalid("invalid warehouse index in catalog backup".to_string()))?;
+                validate_table_warehouse_index_entry_object(&self.paths, &object.object, &index)
+            }
+            Some((TABLE_RENAME_ROOT, _)) => {
+                let intent: TableRenameIntent = serde_json::from_slice(&object.data)
+                    .map_err(|_| TableCatalogStoreError::Invalid("invalid rename intent in catalog backup".to_string()))?;
+                validate_table_rename_intent_object(&self.paths, &object.object, &intent)
+            }
+            Some((NAMESPACE_ROOT, path)) if path.ends_with(EXTERNAL_CATALOG_BRIDGE_FILE) => {
+                let bridge: ExternalCatalogBridgeEntry = serde_json::from_slice(&object.data).map_err(|_| {
+                    TableCatalogStoreError::Invalid("invalid external catalog bridge in catalog backup".to_string())
+                })?;
+                validate_external_catalog_bridge_entry_object(&self.paths, &object.object, &bridge)
+            }
+            _ => Err(TableCatalogStoreError::Invalid("unrecognized catalog backup object".to_string())),
+        }
     }
 
     fn decode_object_catalog_restore_state(
