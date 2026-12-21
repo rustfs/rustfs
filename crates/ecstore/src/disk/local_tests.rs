@@ -403,7 +403,7 @@ async fn read_dir_entries_skip_symlinks_without_truncating_listing() {
     symlink(dir.path().join("before"), dir.path().join("link")).expect("symlink should be created");
     std::fs::write(dir.path().join("after"), b"file").expect("file should be created");
 
-    let names = read_dir_entries_with_walk_stall(dir.path(), -1, None)
+    let names = read_dir_entries_with_walk_stall(dir.path(), -1, None, None)
         .await
         .expect("directory listing should complete");
 
@@ -411,6 +411,34 @@ async fn read_dir_entries_skip_symlinks_without_truncating_listing() {
     assert!(names.iter().any(|name| name == "before"));
     assert!(names.iter().any(|name| name == "after"));
     assert!(!names.iter().any(|name| name == "link"));
+}
+
+#[tokio::test]
+async fn completed_walk_batches_report_local_scan_progress() {
+    let dir = tempfile::tempdir().expect("scan directory");
+    for i in 0..(READ_DIR_BATCH_SIZE + 1) {
+        std::fs::write(dir.path().join(format!("object-{i}")), b"data").expect("scan fixture file");
+    }
+    let (progress, mut observed) = tokio::sync::watch::channel(());
+    let names = read_dir_entries_with_walk_stall(dir.path(), -1, Some(Duration::from_secs(5)), Some(&progress))
+        .await
+        .expect("multi-batch scan should complete");
+    assert_eq!(names.len(), READ_DIR_BATCH_SIZE + 1);
+    assert!(
+        observed.has_changed().expect("progress channel is open"),
+        "successful batches must report progress"
+    );
+    observed.borrow_and_update();
+
+    let empty = tempfile::tempdir().expect("empty scan directory");
+    let names = read_dir_entries_with_walk_stall(empty.path(), -1, Some(Duration::from_secs(5)), Some(&progress))
+        .await
+        .expect("empty scan should complete");
+    assert!(names.is_empty());
+    assert!(
+        !observed.has_changed().expect("progress channel is open"),
+        "empty reads must not manufacture progress"
+    );
 }
 
 #[tokio::test]

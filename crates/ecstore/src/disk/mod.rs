@@ -3120,6 +3120,11 @@ pub struct WalkDirOptions {
     /// Include private directory-progress records for an internal recursive walk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub report_directory_progress: bool,
+
+    /// Local-only scan progress; never sent to peers or exposed as list entries.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub local_walk_progress: Option<tokio::sync::watch::Sender<()>>,
 }
 
 pub(crate) fn is_identifier_tree_component(value: &str) -> bool {
@@ -4802,6 +4807,7 @@ mod tests {
             stall_timeout_ms: Some(20_000),
             identifier_tree_leaf: None,
             report_directory_progress: false,
+            local_walk_progress: None,
         };
 
         assert_eq!(opts.bucket, "test-bucket");
@@ -4845,9 +4851,16 @@ mod tests {
         assert!(!decoded.report_directory_progress);
 
         options.report_directory_progress = true;
+        let (progress, _receiver) = tokio::sync::watch::channel(());
+        options.local_walk_progress = Some(progress);
         let wire = serde_json::to_value(&options).expect("opt-in walk options should serialize");
+        assert!(
+            wire.get("local_walk_progress").is_none(),
+            "local progress must not change the peer protocol"
+        );
         let decoded: WalkDirOptions = serde_json::from_value(wire).expect("opt-in walk options should deserialize");
         assert!(decoded.report_directory_progress);
+        assert!(decoded.local_walk_progress.is_none());
     }
 
     #[test]
