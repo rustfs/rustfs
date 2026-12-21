@@ -494,6 +494,21 @@ impl Operation for ExportBucketMetadata {
     }
 }
 
+fn validate_import_bucket_metadata_query(uri: &hyper::Uri) -> S3Result<()> {
+    let Some(query) = uri.query() else {
+        return Ok(());
+    };
+    let mut params = url::form_urlencoded::parse(query.as_bytes());
+    match params.next() {
+        None => Ok(()),
+        Some((key, value)) if key == "bucket" && value.is_empty() && params.next().is_none() => Ok(()),
+        Some(_) => Err(s3_error!(
+            InvalidArgument,
+            "import-bucket-metadata does not accept query parameters other than a single empty bucket"
+        )),
+    }
+}
+
 pub struct ImportBucketMetadata {}
 
 #[async_trait::async_trait]
@@ -505,9 +520,7 @@ impl Operation for ImportBucketMetadata {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ImportBucketMetadataAction)]).await?;
 
-        if req.uri().query().is_some_and(|query| !query.is_empty()) {
-            return Err(s3_error!(InvalidArgument, "import-bucket-metadata does not accept query parameters"));
-        }
+        validate_import_bucket_metadata_query(req.uri())?;
 
         let mut input = req.take_body();
         let body = match input.store_all_limited(MAX_BUCKET_METADATA_IMPORT_SIZE).await {
@@ -2404,7 +2417,12 @@ mod backup_zip_compatibility_tests {
         }
         let archive = writer.finish().expect("finish query-parameter archive").into_inner();
 
-        for query in ["bucket=query-param-never-created", "diagnostic=true"] {
+        for query in [
+            "bucket=query-param-never-created",
+            "diagnostic=true",
+            "bucket=&bucket=",
+            "bucket=&diagnostic=true",
+        ] {
             let uri: Uri = format!("/rustfs/admin/v3/import-bucket-metadata?{query}")
                 .parse()
                 .expect("query-parameter import URI");
@@ -2439,6 +2457,30 @@ mod backup_zip_compatibility_tests {
                 "rejected query import must not create buckets"
             );
         }
+
+        let mut existing_writer = ZipWriter::new(Cursor::new(Vec::new()));
+        existing_writer
+            .start_file(format!("{BUCKET}/{BUCKET_VERSIONING_CONFIG}"), SimpleFileOptions::default())
+            .expect("start existing-bucket archive entry");
+        existing_writer
+            .write_all(SUSPENDED_VERSIONING_XML)
+            .expect("write existing-bucket archive entry");
+        let existing_archive = existing_writer.finish().expect("finish existing-bucket archive").into_inner();
+        let empty_selector_uri: Uri = "/rustfs/admin/v3/import-bucket-metadata?bucket="
+            .parse()
+            .expect("empty bucket selector import URI");
+        ImportBucketMetadata {}
+            .call(admin_request(Method::PUT, empty_selector_uri, existing_archive), Params::new())
+            .await
+            .expect("an empty bucket query selector must allow whole-cluster import");
+        assert_eq!(
+            metadata_sys::get_config_from_disk(BUCKET)
+                .await
+                .expect("read imported bucket")
+                .versioning_config_xml,
+            SUSPENDED_VERSIONING_XML,
+            "the accepted empty bucket selector must apply the archive"
+        );
     }
 }
 
