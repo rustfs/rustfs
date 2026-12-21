@@ -7110,7 +7110,11 @@ mod tests {
         );
 
         // (object, the first target's status on the source, replayed from the MRF journal)
-        for (object, recorded, from_mrf) in [("replayed", Failed, true), ("healed", Completed, false)] {
+        for (object, recorded, from_mrf) in [
+            ("replayed", Failed, true),
+            ("replayed-beside-completed", Completed, true),
+            ("healed", Completed, false),
+        ] {
             let marker = store
                 .delete_object(
                     bucket,
