@@ -1235,6 +1235,8 @@ pub enum MultipartCommitPause {
     ListPartsAfterMetadata,
     #[cfg(test)]
     PartBindingAfterMetadata,
+    #[cfg(test)]
+    DecommissionBeforeUploadLock,
     PutPartBeforeLockAcquire,
     PutPartBeforeLockLost,
     PutPartAfterCapacityAdmission,
@@ -2013,6 +2015,42 @@ struct MultipartUploadListScope<'a> {
     exact_key: bool,
 }
 
+fn decommission_upload_path_present(probes: &[disk::error::Result<Vec<String>>], discovery_quorum: usize) -> Result<bool> {
+    let mut present = 0;
+    let mut missing = 0;
+    for probe in probes {
+        match probe {
+            // Even an empty staging directory is physical evidence of a residual.
+            Ok(_) => present += 1,
+            Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => missing += 1,
+            Err(_) => {}
+        }
+    }
+    if present >= discovery_quorum {
+        Ok(true)
+    } else if probes.len() - missing < discovery_quorum {
+        // Even if every unreachable disk had the path, it would be below the discovery threshold.
+        Ok(false)
+    } else {
+        Err(Error::ErasureReadQuorum)
+    }
+}
+
+#[test]
+fn decommission_upload_recheck_distinguishes_minority_and_unknown_directories() {
+    let mut probes = [
+        Ok(Vec::new()),
+        Err(DiskError::FileNotFound),
+        Err(DiskError::PathNotFound),
+        Err(DiskError::VolumeNotFound),
+    ];
+    assert!(matches!(decommission_upload_path_present(&probes, 2), Ok(false)));
+    probes[3] = Err(DiskError::Timeout);
+    assert!(matches!(decommission_upload_path_present(&probes, 2), Err(Error::ErasureReadQuorum)));
+    probes[2] = Ok(Vec::new());
+    assert!(matches!(decommission_upload_path_present(&probes, 2), Ok(true)));
+}
+
 async fn probe_multipart_aborted_marker_quorum<F, Fut>(
     total_disks: usize,
     online_count: usize,
@@ -2452,17 +2490,70 @@ impl SetDisks {
         Ok((disks, candidate_paths, minority_paths, discovery_quorum))
     }
 
-    pub(crate) async fn first_multipart_upload_path_for_decommission(&self, bucket: &str) -> Result<Option<String>> {
-        let (disks, paths, _, _) = self
+    pub(crate) async fn first_multipart_upload_path_for_decommission(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let (disks, paths, discovery_quorum, _) = self
             .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "", false)
             .await?;
         let write_quorum = self.default_write_quorum();
         for path in paths {
-            if !Self::has_multipart_aborted_marker(&disks, &path, write_quorum).await {
-                return Ok(Some(path));
+            // The staging root spans buckets. Follow the lifecycle -> upload lock order
+            // and let a concurrent Complete/Abort in another bucket finish its cleanup.
+            #[cfg(test)]
+            pause_multipart_commit(bucket, &path, MultipartCommitPause::DecommissionBeforeUploadLock).await;
+            let guard = self
+                .acquire_read_lock_diag("decommission_multipart_drain", RUSTFS_META_MULTIPART_BUCKET, &path)
+                .await?;
+            fence_commit_on_lock_loss(Some(&guard), "decommission_multipart_drain", &path)?;
+            let remaining = Self::recheck_decommission_upload(&disks, &path, discovery_quorum, write_quorum).await?;
+            let owner = if remaining {
+                self.decommission_upload_owner_bucket(&disks, &path).await
+            } else {
+                None
+            };
+            fence_commit_on_lock_loss(Some(&guard), "decommission_multipart_drain", &path)?;
+            if remaining {
+                return Ok(Some((path, owner)));
             }
         }
         Ok(None)
+    }
+
+    async fn recheck_decommission_upload(
+        disks: &[Option<DiskStore>],
+        path: &str,
+        discovery_quorum: usize,
+        write_quorum: usize,
+    ) -> Result<bool> {
+        if Self::has_multipart_aborted_marker(disks, path, write_quorum).await {
+            return Ok(false);
+        }
+        let probes = join_all(disks.iter().map(|disk| async move {
+            let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+            disk.list_dir("", RUSTFS_META_MULTIPART_BUCKET, path, 1).await
+        }))
+        .await;
+        decommission_upload_path_present(&probes, discovery_quorum)
+    }
+
+    // Attribution is diagnostic only. Missing or unverifiable metadata must never hide an orphan.
+    async fn decommission_upload_owner_bucket(&self, disks: &[Option<DiskStore>], path: &str) -> Option<String> {
+        let (sha_dir, _) = path.rsplit_once('/')?;
+        let (metadata, errors) = Self::read_all_fileinfo(disks, "", RUSTFS_META_MULTIPART_BUCKET, path, "", false, false, false)
+            .await
+            .ok()?;
+        let quorum = multipart_metadata_read_quorum(disks.len(), self.default_parity_count);
+        let (_, modified, etag) = Self::list_online_disks(disks, &metadata, &errors, quorum);
+        let file = Self::pick_valid_fileinfo(&metadata, modified, etag, quorum).ok()?;
+        let bucket = get_consistent_str(&file.metadata, "multipart-bucket")?;
+        let object = get_consistent_str(&file.metadata, "multipart-object")?;
+        crate::bucket::utils::check_valid_bucket_name(bucket).ok()?;
+        if object.is_empty() || Self::get_multipart_sha_dir(bucket, object) != sha_dir {
+            return None;
+        }
+        Some(bucket.to_owned())
     }
 
     /// Returns `true` when any reachable disk carries a verified Phase-2
