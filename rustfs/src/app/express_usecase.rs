@@ -26,11 +26,13 @@ use super::storage_api::express_usecase::{
     StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, WriteCompletion, get_opts,
     is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
 };
+use crate::app::RequestEnvelope;
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_action_credentials_shared, current_object_store_handle_for_context, current_region,
 };
-use http::HeaderMap;
-use rustfs_s3_types::{S3Error, S3ErrorCode};
+use http::{HeaderMap, StatusCode};
+use rustfs_s3_ops::S3Operation;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_s3express::checksum::{ExpressChecksumAlgorithm, ExpressChecksumType};
 use rustfs_s3express::encryption::{
     DirectoryBucketEncryptionConfig, DirectoryEncryptionIdentity, DirectorySseAlgorithm, resolve_and_validate_write_encryption,
@@ -234,19 +236,66 @@ impl DirectoryTarget {
     }
 }
 
+struct ExpressSyncHookThrottle {
+    last_sync: Option<std::time::Instant>,
+    last_absent_probe: Option<std::time::Instant>,
+}
+
+static EXPRESS_SYNC_HOOK_THROTTLE: tokio::sync::Mutex<ExpressSyncHookThrottle> =
+    tokio::sync::Mutex::const_new(ExpressSyncHookThrottle {
+        last_sync: None,
+        last_absent_probe: None,
+    });
+
+const EXPRESS_SYNC_COOLDOWN: Duration = Duration::from_millis(500);
+const EXPRESS_ABSENT_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
+
 /// Register the global cluster sync callback used by `rustfs-gateway-adapter` on cross-node session misses.
+///
+/// Serializes concurrent pre-authentication refreshes with singleflight + cooldown and refuses to
+/// lazily initialize the Express engine when `.rustfs.sys/s3express/state.json` does not exist.
 pub(crate) fn install_express_sync_hook(server_ctx: Arc<ServerContextSlot>) {
     install_global_express_sync_hook(Arc::new(move || {
         let slot = Arc::clone(&server_ctx);
         Box::pin(async move {
+            let mut throttle = EXPRESS_SYNC_HOOK_THROTTLE.lock().await;
+            let now = std::time::Instant::now();
+            if throttle
+                .last_sync
+                .is_some_and(|last| now.saturating_duration_since(last) < EXPRESS_SYNC_COOLDOWN)
+            {
+                return Ok(());
+            }
             let app_ctx = slot.app_context();
+            let store = current_object_store_handle_for_context(app_ctx.as_deref())
+                .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
             if let Some(engine) = global_express_engine() {
-                let store = current_object_store_handle_for_context(app_ctx.as_deref())
-                    .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
-                sync_from_ecstore(&store, &engine).await
-            } else {
-                // Initial installation already reads both state and watermark.
-                get_or_init_express_engine(app_ctx.as_deref()).await.map(|_| ())
+                sync_from_ecstore(&store, &engine).await?;
+                throttle.last_sync = Some(std::time::Instant::now());
+                throttle.last_absent_probe = None;
+                return Ok(());
+            }
+            if throttle
+                .last_absent_probe
+                .is_some_and(|last| now.saturating_duration_since(last) < EXPRESS_ABSENT_PROBE_COOLDOWN)
+            {
+                return Err(ExpressError::NoSuchBucket("S3 Express state not initialized".into()));
+            }
+            match store
+                .get_object_info(RUSTFS_META_BUCKET, EXPRESS_STATE_META_KEY, &ObjectOptions::default())
+                .await
+            {
+                Ok(_) => {
+                    get_or_init_express_engine(app_ctx.as_deref()).await?;
+                    throttle.last_sync = Some(std::time::Instant::now());
+                    throttle.last_absent_probe = None;
+                    Ok(())
+                }
+                Err(err) if is_err_object_not_found(&err) || is_err_bucket_not_found(&err) => {
+                    throttle.last_absent_probe = Some(std::time::Instant::now());
+                    Err(ExpressError::NoSuchBucket("S3 Express state not initialized".into()))
+                }
+                Err(err) => Err(ExpressError::ServiceUnavailable(format!("Failed to probe S3 Express state: {err}"))),
             }
         })
     }));
@@ -1539,6 +1588,40 @@ impl ExpressUsecase {
         Ok((page, next))
     }
 
+    /// Audited gateway wrapper for `CreateSession`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_create_session(
+        envelope: RequestEnvelope,
+        context: Option<&AppContext>,
+        bucket_or_ap: &str,
+        principal: &str,
+        parent_user: Option<String>,
+        is_root: bool,
+        parent_expiration_unix: Option<i64>,
+        requested_mode: Option<SessionMode>,
+        caller_can_write: bool,
+        caller_can_read: bool,
+        requested_encryption: SessionEncryptionSpec,
+    ) -> S3Result<IssuedSession> {
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::CreateSession, StatusCode::OK, |_| async move {
+            Self::create_session(
+                context,
+                bucket_or_ap,
+                principal,
+                parent_user,
+                is_root,
+                parent_expiration_unix,
+                requested_mode,
+                caller_can_write,
+                caller_can_read,
+                requested_encryption,
+            )
+            .await
+            .map_err(express_err_to_s3_error)
+        })
+        .await
+    }
+
     /// Issue a sealed AES-256-GCM S3 Express session (`CreateSession`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_session(
@@ -1801,6 +1884,36 @@ impl ExpressUsecase {
         Err(ExpressError::ServiceUnavailable(
             "Concurrent append contention exceeded retry limit".into(),
         ))
+    }
+
+    /// Audited gateway wrapper for `RenameObject`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_rename_object(
+        envelope: RequestEnvelope,
+        context: Option<&AppContext>,
+        bucket_name: &str,
+        principal: &str,
+        client_token: Option<String>,
+        source_key: String,
+        dest_key: String,
+        source_conditions: ObjectConditions,
+        dest_conditions: ObjectConditions,
+    ) -> S3Result<CommandResult> {
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::RenameObject, StatusCode::OK, |_| async move {
+            Self::rename_object(
+                context,
+                bucket_name,
+                principal,
+                client_token,
+                source_key,
+                dest_key,
+                source_conditions,
+                dest_conditions,
+            )
+            .await
+            .map_err(express_err_to_s3_error)
+        })
+        .await
     }
 
     /// Zero-copy atomic `RenameObject`.
@@ -2128,6 +2241,46 @@ impl ExpressUsecase {
         Ok(())
     }
 
+    /// Audited gateway wrapper for `PutBucketInventoryConfiguration`.
+    pub(crate) async fn execute_put_bucket_inventory(
+        envelope: RequestEnvelope,
+        context: Option<&AppContext>,
+        bucket_name: &str,
+        config: InventoryConfiguration,
+    ) -> S3Result<()> {
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::PutBucketInventoryConfiguration,
+            StatusCode::OK,
+            |_| async move {
+                Self::put_bucket_inventory(context, bucket_name, config)
+                    .await
+                    .map_err(express_err_to_s3_error)
+            },
+        )
+        .await
+    }
+
+    /// Audited gateway wrapper for `PutBucketMetricsConfiguration`.
+    pub(crate) async fn execute_put_bucket_metrics(
+        envelope: RequestEnvelope,
+        context: Option<&AppContext>,
+        bucket_name: &str,
+        config: MetricsConfiguration,
+    ) -> S3Result<()> {
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::PutBucketMetricsConfiguration,
+            StatusCode::OK,
+            |_| async move {
+                Self::put_bucket_metrics(context, bucket_name, config)
+                    .await
+                    .map_err(express_err_to_s3_error)
+            },
+        )
+        .await
+    }
+
     /// Put/Get/Delete Inventory & Metrics & Policy & Encryption configs cleanly.
     pub(crate) async fn put_bucket_inventory(
         context: Option<&AppContext>,
@@ -2300,6 +2453,46 @@ impl ExpressUsecase {
         )
         .await?;
         Ok(())
+    }
+
+    /// Audited gateway wrapper for `DeleteBucketInventoryConfiguration`.
+    pub(crate) async fn execute_delete_bucket_inventory(
+        envelope: RequestEnvelope,
+        context: Option<&AppContext>,
+        bucket_name: &str,
+        id: &str,
+    ) -> S3Result<()> {
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::DeleteBucketInventoryConfiguration,
+            StatusCode::NO_CONTENT,
+            |_| async move {
+                Self::delete_bucket_inventory(context, bucket_name, id)
+                    .await
+                    .map_err(express_err_to_s3_error)
+            },
+        )
+        .await
+    }
+
+    /// Audited gateway wrapper for `DeleteBucketMetricsConfiguration`.
+    pub(crate) async fn execute_delete_bucket_metrics(
+        envelope: RequestEnvelope,
+        context: Option<&AppContext>,
+        bucket_name: &str,
+        id: &str,
+    ) -> S3Result<()> {
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::DeleteBucketMetricsConfiguration,
+            StatusCode::NO_CONTENT,
+            |_| async move {
+                Self::delete_bucket_metrics(context, bucket_name, id)
+                    .await
+                    .map_err(express_err_to_s3_error)
+            },
+        )
+        .await
     }
 
     pub(crate) async fn delete_bucket_inventory(

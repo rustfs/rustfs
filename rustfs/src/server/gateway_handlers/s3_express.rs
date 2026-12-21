@@ -42,8 +42,8 @@ use http_body_util::BodyExt;
 use rustfs_gateway::{ExpressEndpointKind, Req, Resp, dto};
 use rustfs_gateway_stream::ByteStream;
 use rustfs_gateway_types::{BucketName, ETag, ObjectKey, OpaqueString, RecordedUpload, Timestamp, UploadIdClaim, resolve_upload};
-use rustfs_policy::policy::Args;
-use rustfs_policy::policy::action::{Action, S3ExpressAction};
+use rustfs_policy::policy::action::{Action, KmsAction, S3ExpressAction};
+use rustfs_policy::policy::{Args, BucketPolicy, Validator};
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_s3express::ExpressError;
@@ -374,6 +374,119 @@ pub(super) async fn authorize_directory_operation(
 
     // 5. Caller IAM + Bucket Policy + AP Policy authorization (bidirectional explicit-Deny enforced!)
     let action = express_action_for_operation(operation);
+    if operation == "CreateSession" {
+        let requested_mode = envelope
+            .headers()
+            .get("x-amz-create-session-mode")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        return match requested_mode {
+            Some(mode) if mode.eq_ignore_ascii_case("ReadWrite") => {
+                authorize_express_iam(
+                    app_context,
+                    envelope,
+                    action,
+                    &target.bucket_name,
+                    Some(&bucket_rec.arn),
+                    "",
+                    Some(&bucket_rec.zone_id),
+                    target.ap_record.as_ref(),
+                    Some("ReadWrite"),
+                )
+                .await
+            }
+            Some(mode) if mode.eq_ignore_ascii_case("ReadOnly") => {
+                authorize_express_iam(
+                    app_context,
+                    envelope,
+                    action,
+                    &target.bucket_name,
+                    Some(&bucket_rec.arn),
+                    "",
+                    Some(&bucket_rec.zone_id),
+                    target.ap_record.as_ref(),
+                    Some("ReadOnly"),
+                )
+                .await
+            }
+            // When omitted (or invalid, which execute validates), allow if either ReadWrite or ReadOnly is granted.
+            _ => {
+                let rw = authorize_express_iam(
+                    app_context,
+                    envelope,
+                    action,
+                    &target.bucket_name,
+                    Some(&bucket_rec.arn),
+                    "",
+                    Some(&bucket_rec.zone_id),
+                    target.ap_record.as_ref(),
+                    Some("ReadWrite"),
+                )
+                .await;
+                if rw.is_ok() {
+                    return Ok(());
+                }
+                authorize_express_iam(
+                    app_context,
+                    envelope,
+                    action,
+                    &target.bucket_name,
+                    Some(&bucket_rec.arn),
+                    "",
+                    Some(&bucket_rec.zone_id),
+                    target.ap_record.as_ref(),
+                    Some("ReadOnly"),
+                )
+                .await
+            }
+        };
+    }
+    if action == Action::S3ExpressAction(S3ExpressAction::CreateSessionAction) {
+        // Direct IAM-signed zonal requests must obey s3express:SessionMode scoping so ReadOnly
+        // principals cannot bypass CreateSession via direct SigV4 writes/deletes.
+        if is_read_only_zonal_op(operation) {
+            let ro = authorize_express_iam(
+                app_context,
+                envelope,
+                action,
+                &target.bucket_name,
+                Some(&bucket_rec.arn),
+                key.unwrap_or(""),
+                Some(&bucket_rec.zone_id),
+                target.ap_record.as_ref(),
+                Some("ReadOnly"),
+            )
+            .await;
+            if ro.is_ok() {
+                return Ok(());
+            }
+            return authorize_express_iam(
+                app_context,
+                envelope,
+                action,
+                &target.bucket_name,
+                Some(&bucket_rec.arn),
+                key.unwrap_or(""),
+                Some(&bucket_rec.zone_id),
+                target.ap_record.as_ref(),
+                Some("ReadWrite"),
+            )
+            .await;
+        }
+        return authorize_express_iam(
+            app_context,
+            envelope,
+            action,
+            &target.bucket_name,
+            Some(&bucket_rec.arn),
+            key.unwrap_or(""),
+            Some(&bucket_rec.zone_id),
+            target.ap_record.as_ref(),
+            Some("ReadWrite"),
+        )
+        .await;
+    }
     authorize_express_iam(
         app_context,
         envelope,
@@ -386,6 +499,129 @@ pub(super) async fn authorize_directory_operation(
         None,
     )
     .await
+}
+
+fn is_read_only_zonal_op(operation: &str) -> bool {
+    matches!(
+        operation,
+        "GetObject"
+            | "HeadObject"
+            | "HeadBucket"
+            | "GetObjectAttributes"
+            | "ListObjectsV2"
+            | "ListMultipartUploads"
+            | "ListParts"
+    )
+}
+
+async fn authorize_express_fallback(envelope: &RequestEnvelope, bucket: Option<&BucketName>, operation: &str) -> S3Result<()> {
+    let app_ctx = envelope.server_context().and_then(|s| s.app_context());
+    let bucket_name = bucket.map(BucketName::as_str).unwrap_or("");
+    let action = express_action_for_operation(operation);
+    let session_mode = if action == Action::S3ExpressAction(S3ExpressAction::CreateSessionAction) && operation != "CreateSession"
+    {
+        Some(if is_read_only_zonal_op(operation) {
+            "ReadOnly"
+        } else {
+            "ReadWrite"
+        })
+    } else {
+        None
+    };
+    authorize_express_iam(app_ctx.as_deref(), envelope, action, bucket_name, None, "", None, None, session_mode).await
+}
+
+async fn authorize_express_kms(envelope: &RequestEnvelope, action: KmsAction, kms_key_id: &str) -> S3Result<()> {
+    let Some(info) = envelope.req_info() else {
+        return Err(s3_error!(AccessDenied, "Missing caller identity"));
+    };
+    if info.is_owner {
+        return Ok(());
+    }
+    let Some(cred) = info.cred.as_ref() else {
+        return Err(s3_error!(AccessDenied, "Anonymous access cannot use SSE-KMS on directory buckets"));
+    };
+    let Some(iam) = current_iam_handle() else {
+        return Err(s3_error!(AccessDenied, "IAM subsystem unavailable"));
+    };
+    let effective_account = if !cred.parent_user.is_empty() {
+        cred.parent_user.as_str()
+    } else {
+        cred.access_key.as_str()
+    };
+    let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
+    conditions.insert("SecureTransport".into(), vec![envelope_secure_transport(envelope).to_string()]);
+    let claims = cred.claims.clone().unwrap_or_default();
+    let allowed = iam
+        .is_allowed(&Args {
+            account: effective_account,
+            groups: &cred.groups,
+            action: Action::KmsAction(action),
+            bucket: "",
+            object: kms_key_id,
+            conditions: &conditions,
+            is_owner: false,
+            claims: &claims,
+            deny_only: false,
+        })
+        .await;
+    if allowed {
+        Ok(())
+    } else {
+        Err(s3_error!(AccessDenied, "Caller lacks required KMS key permission"))
+    }
+}
+
+async fn authorize_express_write_kms(
+    context: Option<&AppContext>,
+    envelope: &RequestEnvelope,
+    bucket_name: &str,
+    requested_sse: Option<DirectorySseAlgorithm>,
+    requested_kms_key_id: Option<&str>,
+) -> S3Result<()> {
+    if let Ok(encryption) = ExpressUsecase::select_active_bucket(context, bucket_name, |b| b.encryption.clone()).await {
+        let effective_alg = requested_sse.unwrap_or(encryption.algorithm);
+        if effective_alg == DirectorySseAlgorithm::AwsKms
+            && let Some(key_id) = requested_kms_key_id.or(encryption.kms_master_key_id.as_deref())
+        {
+            authorize_express_kms(envelope, KmsAction::GenerateDataKeyAction, key_id).await?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_directory_policy_document(policy_json: &str) -> S3Result<BucketPolicy> {
+    let policy: BucketPolicy =
+        serde_json::from_str(policy_json).map_err(|e| s3_error!(MalformedPolicy, "Invalid directory bucket policy JSON: {e}"))?;
+    policy
+        .is_valid()
+        .map_err(|e| s3_error!(MalformedPolicy, "Invalid directory bucket policy: {e}"))?;
+    Ok(policy)
+}
+
+fn build_express_condition_map(
+    secure_transport: bool,
+    region: String,
+    account_id: String,
+    zone_id: Option<&str>,
+    ap_arn: Option<&str>,
+    session_mode: Option<&str>,
+) -> HashMap<String, Vec<String>> {
+    // rustfs_policy's KeyName::name() strips the "s3express:" namespace prefix before map lookup.
+    let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
+    conditions.insert("SecureTransport".into(), vec![secure_transport.to_string()]);
+    conditions.insert("RequestedRegion".into(), vec![region]);
+    conditions.insert("RequestedAccountId".into(), vec![account_id]);
+    if let Some(z) = zone_id {
+        conditions.insert("LocationName".into(), vec![z.to_owned()]);
+    }
+    if let Some(arn) = ap_arn {
+        conditions.insert("AccessPointArn".into(), vec![arn.to_owned()]);
+    }
+    if let Some(m) = session_mode {
+        conditions.insert("SessionMode".into(), vec![m.to_owned()]);
+    }
+    conditions
 }
 
 fn express_action_for_operation(operation: &str) -> Action {
@@ -466,19 +702,14 @@ pub(super) async fn authorize_express_iam(
         directory_bucket_arn(&region, &account_id, bucket_name)
     };
 
-    let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
-    conditions.insert("SecureTransport".into(), vec![envelope_secure_transport(envelope).to_string()]);
-    conditions.insert("RequestedRegion".into(), vec![region]);
-    conditions.insert("RequestedAccountId".into(), vec![account_id]);
-    if let Some(z) = zone_id {
-        conditions.insert("s3express:LocationName".into(), vec![z.to_owned()]);
-    }
-    if let Some(ap) = ap_record {
-        conditions.insert("s3express:AccessPointArn".into(), vec![ap.arn.clone()]);
-    }
-    if let Some(m) = session_mode {
-        conditions.insert("s3express:SessionMode".into(), vec![m.to_owned()]);
-    }
+    let conditions = build_express_condition_map(
+        envelope_secure_transport(envelope),
+        region,
+        account_id,
+        zone_id,
+        ap_record.map(|ap| ap.arn.as_str()),
+        session_mode,
+    );
     let claims = cred.claims.clone().unwrap_or_default();
 
     // 1. Evaluate IAM explicit Deny first (IAM Deny ALWAYS overrides bucket/AP policy Allow!)
@@ -510,15 +741,18 @@ pub(super) async fn authorize_express_iam(
     };
     let iam_allowed = iam.is_allowed(&iam_allow_args).await;
 
-    // 2. Evaluate Directory Bucket Policy across ALL bucket-scoped actions (bidirectional Deny + CreateSession Allow)
+    // 2. Evaluate Directory Bucket Policy across ALL bucket-scoped actions (bidirectional Deny + CreateSession Allow).
+    //    Fail closed if a persisted policy cannot be parsed so a corrupt policy can never drop an explicit Deny.
     let mut bp_denied = false;
     let mut bp_allowed = false;
     if !bucket_name.is_empty()
         && bucket_name != "*"
         && let Ok(bucket_rec) = ExpressUsecase::get_bucket_settings(app_context, bucket_name).await
         && let Some(ref policy_json) = bucket_rec.policy_json
-        && let Ok(policy) = serde_json::from_str::<rustfs_policy::policy::BucketPolicy>(policy_json)
     {
+        let policy = serde_json::from_str::<BucketPolicy>(policy_json).map_err(|err| {
+            s3_error!(AccessDenied, "Stored directory bucket policy could not be parsed (failing closed): {err}")
+        })?;
         let bp_deny_args = rustfs_policy::policy::BucketPolicyArgs {
             account: &cred.access_key,
             groups: &cred.groups,
@@ -548,12 +782,14 @@ pub(super) async fn authorize_express_iam(
     }
 
     // 3. Evaluate Access Point Policy when addressed via a directory bucket Access Point!
+    //    Fail closed on corrupt persisted policy documents.
     let mut has_ap_policy = false;
     let mut ap_allowed = false;
     if let Some(ap) = ap_record
         && let Some(ref ap_policy_json) = ap.policy_json
-        && let Ok(ap_policy) = serde_json::from_str::<rustfs_policy::policy::BucketPolicy>(ap_policy_json)
     {
+        let ap_policy = serde_json::from_str::<BucketPolicy>(ap_policy_json)
+            .map_err(|err| s3_error!(AccessDenied, "Stored access point policy could not be parsed (failing closed): {err}"))?;
         has_ap_policy = true;
         let ap_deny_args = rustfs_policy::policy::BucketPolicyArgs {
             account: &cred.access_key,
@@ -623,9 +859,10 @@ fn caller_principal(envelope: &RequestEnvelope) -> (String, Option<String>, bool
 impl Served for dto::CreateSession {
     const METRIC: S3Operation = S3Operation::CreateSession;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        // Authorized in GatewayBackend::serve (via authorize_directory_operation) and re-checked per mode in execute
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        // Directory buckets are authorized in GatewayBackend::serve; fallback path (non-directory or
+        // missing buckets) must still enforce IAM so unauthenticated callers receive 403 AccessDenied.
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
@@ -694,7 +931,8 @@ impl Served for dto::CreateSession {
                 bucket_key_enabled: input.bucket_key_enabled,
             };
 
-            let issued = ExpressUsecase::create_session(
+            let issued = ExpressUsecase::execute_create_session(
+                envelope,
                 ctx_ref,
                 bucket_or_ap,
                 &principal,
@@ -706,8 +944,7 @@ impl Served for dto::CreateSession {
                 can_ro,
                 req_enc,
             )
-            .await
-            .map_err(express_err_to_s3_error)?;
+            .await?;
 
             let exp_ts = unix_ts(issued.expiration_unix);
             let output = dto::CreateSessionOutput {
@@ -815,8 +1052,8 @@ impl Served for dto::ListDirectoryBuckets {
 impl Served for dto::RenameObject {
     const METRIC: S3Operation = S3Operation::RenameObject;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
@@ -868,7 +1105,8 @@ impl Served for dto::RenameObject {
                 }
                 None => input.client_token,
             };
-            ExpressUsecase::rename_object(
+            ExpressUsecase::execute_rename_object(
+                envelope,
                 ctx_ref,
                 &target.bucket_name,
                 &principal,
@@ -878,8 +1116,7 @@ impl Served for dto::RenameObject {
                 source_conditions,
                 dest_conditions,
             )
-            .await
-            .map_err(express_err_to_s3_error)?;
+            .await?;
             Ok(Resp::new(dto::RenameObjectOutput {}))
         })
     }
@@ -888,13 +1125,13 @@ impl Served for dto::RenameObject {
 impl Served for dto::PutBucketInventoryConfiguration {
     const METRIC: S3Operation = S3Operation::PutBucketInventoryConfiguration;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
         context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
+        envelope: RequestEnvelope,
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
@@ -942,9 +1179,7 @@ impl Served for dto::PutBucketInventoryConfiguration {
                 raw_xml: String::new(),
                 version: 0,
             };
-            ExpressUsecase::put_bucket_inventory(ctx_ref, &target.bucket_name, record)
-                .await
-                .map_err(express_err_to_s3_error)?;
+            ExpressUsecase::execute_put_bucket_inventory(envelope, ctx_ref, &target.bucket_name, record).await?;
             Ok(Resp::new(dto::PutBucketInventoryConfigurationOutput {}))
         })
     }
@@ -989,8 +1224,8 @@ fn inventory_record_to_dto(rec: &InventoryConfiguration) -> S3Result<dto::Invent
 impl Served for dto::GetBucketInventoryConfiguration {
     const METRIC: S3Operation = S3Operation::GetBucketInventoryConfiguration;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
@@ -1023,8 +1258,8 @@ impl Served for dto::GetBucketInventoryConfiguration {
 impl Served for dto::ListBucketInventoryConfigurations {
     const METRIC: S3Operation = S3Operation::ListBucketInventoryConfigurations;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
@@ -1073,13 +1308,13 @@ impl Served for dto::ListBucketInventoryConfigurations {
 impl Served for dto::DeleteBucketInventoryConfiguration {
     const METRIC: S3Operation = S3Operation::DeleteBucketInventoryConfiguration;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
         context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
+        envelope: RequestEnvelope,
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
@@ -1088,9 +1323,7 @@ impl Served for dto::DeleteBucketInventoryConfiguration {
             let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
                 .await?
                 .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
-            ExpressUsecase::delete_bucket_inventory(ctx_ref, &target.bucket_name, &input.id)
-                .await
-                .map_err(express_err_to_s3_error)?;
+            ExpressUsecase::execute_delete_bucket_inventory(envelope, ctx_ref, &target.bucket_name, &input.id).await?;
             Ok(Resp::with_status(dto::DeleteBucketInventoryConfigurationOutput {}, 204))
         })
     }
@@ -1099,13 +1332,13 @@ impl Served for dto::DeleteBucketInventoryConfiguration {
 impl Served for dto::PutBucketMetricsConfiguration {
     const METRIC: S3Operation = S3Operation::PutBucketMetricsConfiguration;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
         context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
+        envelope: RequestEnvelope,
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
@@ -1145,9 +1378,7 @@ impl Served for dto::PutBucketMetricsConfiguration {
                 raw_xml: String::new(),
                 version: 0,
             };
-            ExpressUsecase::put_bucket_metrics(ctx_ref, &target.bucket_name, record)
-                .await
-                .map_err(express_err_to_s3_error)?;
+            ExpressUsecase::execute_put_bucket_metrics(envelope, ctx_ref, &target.bucket_name, record).await?;
             Ok(Resp::new(dto::PutBucketMetricsConfigurationOutput {}))
         })
     }
@@ -1173,8 +1404,8 @@ fn metrics_record_to_dto(rec: &MetricsConfiguration) -> dto::MetricsConfiguratio
 impl Served for dto::GetBucketMetricsConfiguration {
     const METRIC: S3Operation = S3Operation::GetBucketMetricsConfiguration;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
@@ -1205,8 +1436,8 @@ impl Served for dto::GetBucketMetricsConfiguration {
 impl Served for dto::ListBucketMetricsConfigurations {
     const METRIC: S3Operation = S3Operation::ListBucketMetricsConfigurations;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
@@ -1251,13 +1482,13 @@ impl Served for dto::ListBucketMetricsConfigurations {
 impl Served for dto::DeleteBucketMetricsConfiguration {
     const METRIC: S3Operation = S3Operation::DeleteBucketMetricsConfiguration;
 
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
     fn execute(
         context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
+        envelope: RequestEnvelope,
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
@@ -1266,9 +1497,7 @@ impl Served for dto::DeleteBucketMetricsConfiguration {
             let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
                 .await?
                 .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
-            ExpressUsecase::delete_bucket_metrics(ctx_ref, &target.bucket_name, &input.id)
-                .await
-                .map_err(express_err_to_s3_error)?;
+            ExpressUsecase::execute_delete_bucket_metrics(envelope, ctx_ref, &target.bucket_name, &input.id).await?;
             Ok(Resp::with_status(dto::DeleteBucketMetricsConfigurationOutput {}, 204))
         })
     }
@@ -1459,9 +1688,8 @@ pub(super) async fn execute_put_bucket_policy(
     target: &DirectoryTarget,
     policy_json: &str,
 ) -> S3Result<Resp<dto::PutBucketPolicy>> {
-    // Validate JSON syntax before committing
-    let _: serde_json::Value =
-        serde_json::from_str(policy_json).map_err(|e| s3_error!(MalformedPolicy, "Invalid bucket policy JSON: {e}"))?;
+    // Parse and validate full BucketPolicy structure before committing.
+    let _ = validate_directory_policy_document(policy_json)?;
     ExpressUsecase::put_bucket_policy(context, &target.bucket_name, policy_json.to_owned())
         .await
         .map_err(express_err_to_s3_error)?;
@@ -2072,6 +2300,7 @@ pub(super) async fn execute_put_object(
         .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
         .transpose()
         .map_err(express_err_to_s3_error)?;
+    authorize_express_write_kms(context, &envelope, &target.bucket_name, requested_sse, input.ssekms_key_id.as_deref()).await?;
 
     let (body, trailers, _body_lease) = read_express_body(input.body, Some(input.content_length)).await?;
     let body_len = body.len() as u64;
@@ -2299,6 +2528,11 @@ pub(super) async fn execute_get_object(
         .await
         .map_err(express_err_to_s3_error)?;
     let entry = &snapshot.entry;
+    if entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms
+        && let Some(key_id) = entry.kms_key_id.as_deref()
+    {
+        authorize_express_kms(&envelope, KmsAction::DecryptAction, key_id).await?;
+    }
 
     if let Some(304) = evaluate_read_preconditions(
         entry,
@@ -2753,6 +2987,7 @@ pub(super) async fn execute_create_multipart_upload(
         .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
         .transpose()
         .map_err(express_err_to_s3_error)?;
+    authorize_express_write_kms(context, &envelope, &target.bucket_name, requested_sse, input.ssekms_key_id.as_deref()).await?;
     let (checksum_alg, checksum_type, _) = extract_checksum_request(
         envelope.headers(),
         &HeaderMap::new(),
@@ -3341,6 +3576,14 @@ pub(super) async fn execute_copy_object(
         .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
         .transpose()
         .map_err(express_err_to_s3_error)?;
+    authorize_express_write_kms(
+        context,
+        &envelope,
+        &dest_target.bucket_name,
+        requested_sse,
+        input.ssekms_key_id.as_deref(),
+    )
+    .await?;
     let checksum_alg = input
         .checksum_algorithm
         .as_ref()
@@ -3781,5 +4024,90 @@ mod projected_read_tests {
         entry.logical_size = 384;
         let empty = select_read_window(&entry, None, Some(65), 64).expect("empty part");
         assert_eq!((empty.content_length, empty.range, empty.parts_count), (0, None, Some(65)));
+    }
+
+    #[tokio::test]
+    async fn express_condition_keys_resolve_session_mode_location_and_ap_arn() {
+        let arn = "arn:aws:s3express:us-east-1:123456789012:bucket/demo--use1-az1--x-s3";
+        let ap_arn = "arn:aws:s3express:us-east-1:123456789012:accesspoint/ap--use1-az1--xa-s3";
+        let policy_json = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": {"AWS": ["alice"]},
+                "Action": ["s3express:CreateSession"],
+                "Resource": [arn],
+                "Condition": {
+                    "StringEquals": {
+                        "s3express:SessionMode": "ReadOnly",
+                        "s3express:LocationName": "use1-az1",
+                        "s3express:AccessPointArn": ap_arn
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let policy = validate_directory_policy_document(&policy_json).expect("valid express policy");
+        let ro_conds = build_express_condition_map(
+            true,
+            "us-east-1".into(),
+            "123456789012".into(),
+            Some("use1-az1"),
+            Some(ap_arn),
+            Some("ReadOnly"),
+        );
+        let rw_conds = build_express_condition_map(
+            true,
+            "us-east-1".into(),
+            "123456789012".into(),
+            Some("use1-az1"),
+            Some(ap_arn),
+            Some("ReadWrite"),
+        );
+        let wrong_az_conds = build_express_condition_map(
+            true,
+            "us-east-1".into(),
+            "123456789012".into(),
+            Some("use1-az2"),
+            Some(ap_arn),
+            Some("ReadOnly"),
+        );
+        let no_groups: Option<Vec<String>> = None;
+        fn bp_args<'a>(
+            arn: &'a str,
+            groups: &'a Option<Vec<String>>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> rustfs_policy::policy::BucketPolicyArgs<'a> {
+            rustfs_policy::policy::BucketPolicyArgs {
+                account: "alice",
+                groups,
+                action: Action::S3ExpressAction(S3ExpressAction::CreateSessionAction),
+                bucket: arn,
+                conditions,
+                is_owner: false,
+                object: "",
+            }
+        }
+        assert!(policy.is_allowed(&bp_args(arn, &no_groups, &ro_conds)).await);
+        assert!(!policy.is_allowed(&bp_args(arn, &no_groups, &rw_conds)).await);
+        assert!(!policy.is_allowed(&bp_args(arn, &no_groups, &wrong_az_conds)).await);
+    }
+
+    #[test]
+    fn zonal_session_mode_classification_and_policy_validation_fail_closed() {
+        assert!(is_read_only_zonal_op("GetObject"));
+        assert!(is_read_only_zonal_op("ListObjectsV2"));
+        assert!(!is_read_only_zonal_op("PutObject"));
+        assert!(!is_read_only_zonal_op("DeleteObject"));
+        assert!(!is_read_only_zonal_op("RenameObject"));
+        assert!(!is_read_only_zonal_op("CompleteMultipartUpload"));
+
+        assert!(validate_directory_policy_document(r#"{"not":"a policy"}"#).is_err());
+        assert!(
+            validate_directory_policy_document(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["*"]},"Action":[],"Resource":["*"]}]}"#
+            )
+            .is_err()
+        );
     }
 }

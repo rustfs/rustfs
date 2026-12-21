@@ -1517,7 +1517,8 @@ impl SetDisks {
         };
         // Absence proofs that need every drive keep the full fan-out; every
         // other mode reports a decided not-found answer unchanged.
-        let allow_absence_cutoff = !matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut);
+        let allow_absence_cutoff = !matches!(purpose, MetadataReadPurpose::CreateOnly)
+            && !matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut);
         let metadata_read = Self::read_metadata_for_object_lookup(
             &disks,
             bucket,

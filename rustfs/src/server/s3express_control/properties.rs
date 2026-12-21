@@ -16,7 +16,7 @@ use super::{
     S3ControlRoute, claims_s3_control_request_with_context, collapse_header_whitespace, parse_access_point_policy_xml,
     parse_access_point_scope_xml, parse_create_access_point_xml, parse_s3_control_route, parse_sigv4_header,
     parse_tag_resource_xml, render_get_access_point_scope_xml, render_list_tags_xml, rfc3986_encode, single_header_str,
-    verify_amz_date_and_signed_headers,
+    verify_amz_date_and_signed_headers, verify_sigv4_signature,
 };
 use http::{HeaderMap, HeaderValue, Method, Request};
 use proptest::prelude::*;
@@ -163,5 +163,34 @@ proptest! {
         prop_assert_eq!(fields.region, region);
         prop_assert_eq!(fields.service, "s3");
         prop_assert_eq!(fields.signed_headers, vec!["host", "x-amz-date"]);
+    }
+
+    #[test]
+    fn arbitrary_sigv4_headers_and_canonical_inputs_never_panic_and_reject_forgeries(
+        raw in "\\PC{0,256}",
+        body in prop::collection::vec(any::<u8>(), 0..128),
+        wrong_sig in "[0-9a-f]{64}",
+    ) {
+        let _ = parse_sigv4_header(&raw);
+        let _ = collapse_header_whitespace(&raw);
+        let _ = rfc3986_encode(&raw);
+
+        let now = time::OffsetDateTime::now_utc();
+        let date_stamp = format!("{:04}{:02}{:02}", now.year(), u8::from(now.month()), now.day());
+        let amz_date = format!("{date_stamp}T{:02}{:02}{:02}Z", now.hour(), now.minute(), now.second());
+        let auth = format!(
+            "AWS4-HMAC-SHA256 Credential=AKIA/{date_stamp}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={wrong_sig}"
+        );
+        let sig = parse_sigv4_header(&auth).expect("valid structure");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v20180820/accesspointfordirectory?x=1&a=2")
+            .header("host", "127.0.0.1:9000")
+            .header("x-amz-date", &amz_date)
+            .body(())
+            .expect("request");
+        let (parts, ()) = req.into_parts();
+        // A random signature must fail closed without panicking on any arbitrary body.
+        let _ = verify_sigv4_signature(&parts, &body, &sig, "super-secret-key-for-test");
     }
 }

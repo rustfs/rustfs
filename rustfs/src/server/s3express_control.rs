@@ -33,8 +33,8 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rustfs_gateway::Body;
-use rustfs_policy::policy::Args;
 use rustfs_policy::policy::action::{Action, S3ExpressAction};
+use rustfs_policy::policy::{Args, BucketPolicy, Validator};
 use rustfs_s3express::ExpressError;
 use rustfs_s3express::control::{
     S3ControlRoute, claims_s3_control_request_with_context, parse_access_point_policy_xml, parse_access_point_scope_xml,
@@ -418,15 +418,29 @@ fn parse_sigv4_header(auth: &str) -> Result<SigV4Parts, ExpressError> {
     let sh = signed_headers.ok_or_else(|| ExpressError::AccessDenied("Missing SigV4 SignedHeaders".into()))?;
     let sig = signature.ok_or_else(|| ExpressError::AccessDenied("Missing SigV4 Signature".into()))?;
     let segments: Vec<&str> = cred.split('/').collect();
-    if segments.len() != 5 || segments[4] != "aws4_request" {
+    if segments.len() != 5
+        || segments[0].is_empty()
+        || segments[1].len() != 8
+        || !segments[1].bytes().all(|b| b.is_ascii_digit())
+        || segments[2].is_empty()
+        || segments[3].is_empty()
+        || segments[4] != "aws4_request"
+    {
         return Err(ExpressError::AccessDenied("Malformed SigV4 Credential scope".into()));
+    }
+    if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ExpressError::AccessDenied("Malformed SigV4 Signature".into()));
+    }
+    let parsed_headers: Vec<String> = sh.split(';').map(|s| s.to_ascii_lowercase()).collect();
+    if parsed_headers.is_empty() || parsed_headers.iter().any(String::is_empty) {
+        return Err(ExpressError::AccessDenied("Malformed SigV4 SignedHeaders".into()));
     }
     Ok(SigV4Parts {
         access_key: segments[0].to_owned(),
         date_stamp: segments[1].to_owned(),
         region: segments[2].to_owned(),
         service: segments[3].to_owned(),
-        signed_headers: sh.split(';').map(|s| s.to_ascii_lowercase()).collect(),
+        signed_headers: parsed_headers,
         signature_hex: sig.to_ascii_lowercase(),
     })
 }
@@ -738,6 +752,29 @@ where
         }
         S3ControlRoute::PutAccessPointPolicy { name } => match parse_access_point_policy_xml(&body_bytes) {
             Ok(policy_json) => {
+                let parsed: BucketPolicy = match serde_json::from_str(&policy_json) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return xml_error_response(
+                            &ExpressError::Custom {
+                                status: 400,
+                                code: "MalformedPolicy".into(),
+                                message: format!("Invalid access point policy document: {e}"),
+                            },
+                            &request_id,
+                        );
+                    }
+                };
+                if let Err(e) = parsed.is_valid() {
+                    return xml_error_response(
+                        &ExpressError::Custom {
+                            status: 400,
+                            code: "MalformedPolicy".into(),
+                            message: format!("Invalid access point policy: {e}"),
+                        },
+                        &request_id,
+                    );
+                }
                 let res = distributed_commit(
                     &store,
                     &engine,

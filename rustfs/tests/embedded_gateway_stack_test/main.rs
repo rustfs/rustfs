@@ -26,6 +26,7 @@ mod bucket_access;
 mod bucket_configs;
 mod bucket_core;
 mod bucket_replication_lifecycle;
+mod express;
 mod hourly_lifecycle;
 mod listing_multipart;
 mod object_attributes;
@@ -85,6 +86,7 @@ const MATRIX: &[&[MatrixRow]] = &[
     object_write::MATRIX,
     object_commit::MATRIX,
     object_misc::MATRIX,
+    express::MATRIX,
 ];
 
 fn matrix() -> impl Iterator<Item = &'static MatrixRow> {
@@ -367,6 +369,7 @@ async fn every_served_operation_serves_root_and_refuses_the_callers_it_cannot_ad
     create_user_without_a_policy(NO_POLICY_USER).await;
     let endpoint = server.endpoint();
     let root = s3_client(&endpoint, server.access_key(), server.secret_key());
+    express::seed_matrix(&root).await;
     // The caller, its client, the code it is refused with, and whether authentication refuses it
     // before any operation is known.
     let refused = [
@@ -474,9 +477,17 @@ async fn every_served_operation_serves_root_and_refuses_the_callers_it_cannot_ad
 
 #[test]
 fn the_refusal_matrix_holds_on_the_gateway_stack() {
-    bucket_access::with_notification_stack(GATEWAY, |server| {
-        every_served_operation_serves_root_and_refuses_the_callers_it_cannot_admit(server, false)
-    });
+    temp_env::with_vars(
+        [
+            ("RUSTFS_ZONE_ID", Some(express::MATRIX_ZONE_ID)),
+            ("RUSTFS_SSE_S3_MASTER_KEY", Some(express::MATRIX_SSE_MASTER_KEY)),
+        ],
+        || {
+            bucket_access::with_notification_stack(GATEWAY, |server| {
+                every_served_operation_serves_root_and_refuses_the_callers_it_cannot_admit(server, false)
+            });
+        },
+    );
 }
 
 /// Names RustFS creates and the AWS bucket grammar refuses. An IP-shaped name such as `256.1.1.1`

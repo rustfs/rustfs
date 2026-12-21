@@ -763,6 +763,24 @@ impl SessionManager {
         })
     }
 
+    /// Lightweight pure-CPU wire-envelope check for pre-authentication fast-rejection.
+    ///
+    /// Rejects empty, oversized, non-base64url, truncated, unsupported-version, or zero-key-id
+    /// tokens without touching disk, ECStore, or initializing the Express engine.
+    #[must_use]
+    pub fn has_valid_wire_envelope(session_token: &str) -> bool {
+        if session_token.is_empty() || session_token.len() > MAX_SEALED_TOKEN_BYTES {
+            return false;
+        }
+        let Ok(raw) = URL_SAFE_NO_PAD.decode_to_vec(session_token.as_bytes()) else {
+            return false;
+        };
+        if raw.len() < 1 + 4 + NONCE_LEN + 16 || raw[0] != SEALED_TOKEN_VERSION_V1 {
+            return false;
+        }
+        u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) != 0
+    }
+
     /// Unseal and validate a session token against the expected bucket/zone/account/region scope,
     /// current server time, key ring, and monotonic revocation watermark.
     ///
@@ -1326,5 +1344,23 @@ mod tests {
                 .verify_for_gateway_auth(&tok.session_token, Some(&tok.access_key_id), &aad, Some(now + 125))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn wire_envelope_check_rejects_malformed_tokens_without_io() {
+        assert!(!SessionManager::has_valid_wire_envelope(""));
+        assert!(!SessionManager::has_valid_wire_envelope("not-base64!!!"));
+        assert!(!SessionManager::has_valid_wire_envelope("AAAA"));
+        let mut wrong_ver = vec![0u8; 40];
+        wrong_ver[0] = 99;
+        wrong_ver[4] = 1;
+        assert!(!SessionManager::has_valid_wire_envelope(&URL_SAFE_NO_PAD.encode_to_string(&wrong_ver)));
+        let mut zero_key = vec![0u8; 40];
+        zero_key[0] = SEALED_TOKEN_VERSION_V1;
+        assert!(!SessionManager::has_valid_wire_envelope(&URL_SAFE_NO_PAD.encode_to_string(&zero_key)));
+        let mut valid_shape = vec![0u8; 40];
+        valid_shape[0] = SEALED_TOKEN_VERSION_V1;
+        valid_shape[4] = 1;
+        assert!(SessionManager::has_valid_wire_envelope(&URL_SAFE_NO_PAD.encode_to_string(&valid_shape)));
     }
 }

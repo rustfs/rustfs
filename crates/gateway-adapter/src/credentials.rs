@@ -178,13 +178,14 @@ fn to_gateway_credentials(access_key: &str, identity: &UserIdentity, valid: bool
 }
 
 /// A cold node, newly created bucket or expired local lease may need one authoritative
-/// refresh. A read failure must remain an availability error and must not be cached.
+/// refresh. Cryptographic/framing `InvalidToken` failures on an initialized, fresh node
+/// never trigger cluster state I/O so unauthenticated requests cannot amplify ECStore traffic.
 async fn verify_with_express_refresh<T>(
     verify: impl Fn() -> Result<T, ExpressError>,
     refresh: impl Future<Output = Result<(), ExpressError>>,
 ) -> Result<T, ExpressError> {
     match verify() {
-        Err(ExpressError::NoSuchBucket(_) | ExpressError::InvalidToken(_) | ExpressError::ServiceUnavailable(_)) => {
+        Err(ExpressError::NoSuchBucket(_) | ExpressError::ServiceUnavailable(_)) => {
             refresh
                 .await
                 .map_err(|_| ExpressError::ServiceUnavailable("Express state refresh failed".into()))?;
@@ -212,6 +213,9 @@ impl CredentialProvider for IamCredentials {
                 let Some(bucket) = ctx.bucket else {
                     return Ok(CredentialLookup::NotFound);
                 };
+                if !rustfs_s3express::session::SessionManager::has_valid_wire_envelope(token) {
+                    return Ok(CredentialLookup::NotFound);
+                }
                 let verified = verify_with_express_refresh(
                     || {
                         let engine = rustfs_s3express::global_express_engine()
@@ -687,5 +691,40 @@ mod tests {
         );
         assert!(expired_service_account.is_disabled());
         assert!(expired_service_account.session_binding().is_none());
+    }
+
+    /// Negative — `InvalidToken` never triggers a cluster state refresh (preventing pre-SigV4
+    /// refresh amplification), while `NoSuchBucket`/`ServiceUnavailable` refreshes at most once.
+    #[tokio::test]
+    async fn express_refresh_skips_invalid_token_and_refreshes_once_on_missing_bucket() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&refreshes);
+        let invalid = verify_with_express_refresh(|| Err::<(), _>(ExpressError::InvalidToken("bad tag".into())), async move {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(matches!(invalid, Err(ExpressError::InvalidToken(_))));
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&attempts);
+        let r2 = Arc::clone(&refreshes);
+        let recovered = verify_with_express_refresh(
+            move || {
+                if a.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ExpressError::NoSuchBucket("b--use1-az1--x-s3".into()))
+                } else {
+                    Ok("recovered")
+                }
+            },
+            async move {
+                r2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(recovered, Ok("recovered"));
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     }
 }
