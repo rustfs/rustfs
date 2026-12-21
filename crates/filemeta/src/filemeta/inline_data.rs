@@ -1248,6 +1248,128 @@ mod tests {
     }
 
     #[test]
+    fn restore_cleanup_clears_inline_copyback_payload_and_marker() {
+        let target_version = Uuid::new_v4();
+        let target_dir = Uuid::new_v4();
+        let sibling_version = Uuid::new_v4();
+        let sibling_dir = Uuid::new_v4();
+
+        let mut cleanup = make_plain_file_info(target_version, target_dir);
+        cleanup.size = 16;
+        cleanup.transition_status = TRANSITION_COMPLETE.to_string();
+        cleanup.transition_tier = "WARM".to_string();
+        cleanup.transitioned_objname = "remote-small".to_string();
+        cleanup.set_inline_data();
+
+        let mut pending = cleanup.clone();
+        pending.data = Some(Bytes::from_static(b"inline-copy-back"));
+        pending
+            .metadata
+            .insert(metadata_keys::RESTORE.to_string(), r#"ongoing-request="true""#.to_string());
+        rustfs_utils::http::metadata_compat::insert_str(
+            &mut pending.metadata,
+            SUFFIX_RESTORE_COPYBACK,
+            RESTORE_COPYBACK_PROTOCOL_V1.to_string(),
+        );
+
+        let mut sibling = make_plain_file_info(sibling_version, sibling_dir);
+        sibling.size = 13;
+        sibling.set_inline_data();
+        sibling.data = Some(Bytes::from_static(b"sibling-bytes"));
+
+        let mut meta = FileMeta::new();
+        meta.add_version(pending).expect("seed inline pending copyback");
+        meta.add_version(sibling).expect("seed inline sibling version");
+        assert_eq!(meta.data.find(&target_version.to_string()).unwrap(), Some(b"inline-copy-back".to_vec()));
+        assert_eq!(meta.data.find(&sibling_version.to_string()).unwrap(), Some(b"sibling-bytes".to_vec()));
+
+        cleanup.expire_restored = true;
+        meta.update_object_version_with_opts(cleanup, true)
+            .expect("retire inline copyback");
+
+        let stored = FileMeta::load(&meta.marshal_msg().unwrap()).unwrap();
+        let (target_idx, target_ver) = stored.find_version(Some(target_version)).unwrap();
+        let target_obj = target_ver.object.as_ref().expect("target object version");
+        assert_eq!(target_obj.data_dir, None);
+        assert!(!target_obj.inlinedata(), "retire_copyback must clear SUFFIX_INLINE_DATA");
+        assert!(
+            !stored.versions[target_idx].header.inline_data(),
+            "retire_copyback must clear Flags::InlineData from version header"
+        );
+        assert_eq!(
+            stored.data.find(&target_version.to_string()).unwrap(),
+            None,
+            "retire_copyback must remove retired version inline bytes"
+        );
+        assert_eq!(
+            stored.data.find(&sibling_version.to_string()).unwrap(),
+            Some(b"sibling-bytes".to_vec()),
+            "retire_copyback must preserve sibling inline bytes"
+        );
+        let (_, sibling_ver) = stored.find_version(Some(sibling_version)).unwrap();
+        assert!(sibling_ver.object.as_ref().expect("sibling object").inlinedata());
+
+        // Unversioned (null-key) inline copy-back must leave InlineData completely empty.
+        let null_dir = Uuid::new_v4();
+        let mut null_cleanup = make_plain_null_version_file_info(null_dir);
+        null_cleanup.size = 10;
+        null_cleanup.transition_status = TRANSITION_COMPLETE.to_string();
+        null_cleanup.transition_tier = "WARM".to_string();
+        null_cleanup.transitioned_objname = "remote-null".to_string();
+        null_cleanup.set_inline_data();
+
+        let mut null_pending = null_cleanup.clone();
+        null_pending.data = Some(Bytes::from_static(b"null-bytes"));
+        null_pending
+            .metadata
+            .insert(metadata_keys::RESTORE.to_string(), r#"ongoing-request="true""#.to_string());
+        rustfs_utils::http::metadata_compat::insert_str(
+            &mut null_pending.metadata,
+            SUFFIX_RESTORE_COPYBACK,
+            RESTORE_COPYBACK_PROTOCOL_V1.to_string(),
+        );
+
+        let mut null_meta = FileMeta::new();
+        null_meta.add_version(null_pending).expect("seed unversioned inline copyback");
+        assert_eq!(null_meta.data.find(NULL_VERSION_ID).unwrap(), Some(b"null-bytes".to_vec()));
+
+        null_cleanup.expire_restored = true;
+        null_meta
+            .update_object_version_with_opts(null_cleanup, true)
+            .expect("retire unversioned inline copyback");
+        let null_stored = FileMeta::load(&null_meta.marshal_msg().unwrap()).unwrap();
+        assert_eq!(null_stored.get_data_dirs().unwrap(), vec![None]);
+        assert!(!null_stored.versions[0].header.inline_data());
+        assert!(!null_stored.get_idx(0).unwrap().object.unwrap().inlinedata());
+        assert!(null_stored.data.as_slice().is_empty());
+        assert_eq!(null_stored.data.entries().unwrap(), 0);
+    }
+
+    #[test]
+    fn restore_cleanup_retire_copyback_rejects_missing_target_version() {
+        let existing_version = Uuid::new_v4();
+        let missing_version = Uuid::new_v4();
+        let mut meta = FileMeta::new();
+        meta.add_version(make_plain_file_info(existing_version, Uuid::new_v4()))
+            .expect("seed unrelated existing version");
+        let before = meta.marshal_msg().unwrap();
+
+        let mut cleanup = make_plain_file_info(missing_version, Uuid::new_v4());
+        cleanup.expire_restored = true;
+        let err = meta
+            .update_object_version_with_opts(cleanup.clone(), true)
+            .expect_err("missing target version must fail retire_copyback");
+        assert!(matches!(err, Error::FileVersionNotFound), "unexpected error: {err:?}");
+        assert_eq!(meta.marshal_msg().unwrap(), before);
+
+        let mut empty = FileMeta::new();
+        let empty_err = empty
+            .update_object_version_with_opts(cleanup, true)
+            .expect_err("empty FileMeta must fail retire_copyback");
+        assert!(matches!(empty_err, Error::FileVersionNotFound), "unexpected error: {empty_err:?}");
+    }
+
+    #[test]
     fn find_unshared_data_dir_for_version_keeps_pending_copyback_data_dir() {
         let target_version = Uuid::new_v4();
         let target_data_dir = Uuid::new_v4();

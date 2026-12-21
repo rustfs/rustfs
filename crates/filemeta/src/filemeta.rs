@@ -541,7 +541,13 @@ impl FileMeta {
     }
 
     pub fn update_object_version_with_opts(&mut self, fi: FileInfo, replace_user_metadata: bool) -> Result<()> {
-        for version in self.versions.iter_mut() {
+        // A failed restore names the exact copy-back being retired. A
+        // lagging disk may still hold a different local generation.
+        let retire_copyback = replace_user_metadata && fi.expire_restored;
+        let mut matched = false;
+        let Self { versions, data, .. } = self;
+
+        for version in versions.iter_mut() {
             match version.header.version_type {
                 VersionType::Invalid | VersionType::Legacy => (),
                 VersionType::Object => {
@@ -550,6 +556,7 @@ impl FileMeta {
                     let ver_vid = version.header.version_id.or(Some(Uuid::nil()));
 
                     if ver_vid == fi_vid {
+                        matched = true;
                         let mut ver = FileMetaVersion::try_from(version.meta.as_slice())?;
                         let previous = ver
                             .object
@@ -562,9 +569,6 @@ impl FileMeta {
                             })
                             .then(|| ver.clone());
 
-                        // A failed restore names the exact copy-back being retired. A
-                        // lagging disk may still hold a different local generation.
-                        let retire_copyback = replace_user_metadata && fi.expire_restored;
                         if let Some(ref mut obj) = ver.object {
                             if retire_copyback
                                 && (fi.data_dir.is_none_or(|dir| dir.is_nil())
@@ -637,12 +641,23 @@ impl FileMeta {
                         if let Some(previous) = previous {
                             transition_reconcile::preserve_reconciled_transition(&previous, &mut ver)?;
                         }
-                        if retire_copyback {
-                            ver.object.as_mut().ok_or(Error::FileCorrupt)?.data_dir = None;
-                        }
+                        let next_inline_data = if retire_copyback {
+                            let obj = ver.object.as_mut().ok_or(Error::FileCorrupt)?;
+                            let retired_data_dir = obj.data_dir;
+                            let version_id = obj.version_id.unwrap_or_default();
+                            obj.data_dir = None;
+                            obj.reset_inline_data();
+                            data.without_pair(version_id, retired_data_dir.unwrap_or(version_id), version_id.is_nil())?
+                        } else {
+                            None
+                        };
+                        let next_meta = ver.marshal_msg()?;
                         // Update
                         version.header = ver.header();
-                        version.meta = ver.marshal_msg()?;
+                        version.meta = next_meta;
+                        if let Some(next_inline_data) = next_inline_data {
+                            *data = next_inline_data;
+                        }
                     }
                 }
                 VersionType::Delete => {
@@ -653,7 +668,11 @@ impl FileMeta {
             }
         }
 
-        self.versions.sort_by(cmp_shallow_versions_for_order);
+        if retire_copyback && !matched {
+            return Err(Error::FileVersionNotFound);
+        }
+
+        versions.sort_by(cmp_shallow_versions_for_order);
         Ok(())
     }
 
