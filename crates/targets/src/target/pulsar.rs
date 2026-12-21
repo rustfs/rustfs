@@ -34,6 +34,7 @@ use async_trait::async_trait;
 // not poison on panic, so a panic while a guard is held cannot cascade into
 // `.unwrap()` panics on every later access (backlog#983).
 use parking_lot::Mutex;
+use pulsar::error::{ProducerError, ServiceDiscoveryError};
 use pulsar::{Authentication, Producer, Pulsar, TokioExecutor};
 use rustfs_tls_runtime::load_cert_bundle_der_bytes;
 use std::fmt;
@@ -211,6 +212,28 @@ pub async fn connect_pulsar(args: &PulsarArgs) -> Result<Pulsar<TokioExecutor>, 
         .map_err(|e| TargetError::Network(format!("Failed to connect to Pulsar broker: {e}")))
 }
 
+/// Classifies a Pulsar send or receipt failure as retryable connectivity when the
+/// broker connection, service discovery, or producer transport failed, and as a
+/// request-level failure otherwise.
+fn classify_pulsar_delivery_error(err: &pulsar::Error, operation: &str) -> TargetError {
+    match err {
+        pulsar::Error::Connection(_) | pulsar::Error::Executor => TargetError::NotConnected,
+        pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Connection(_) | ServiceDiscoveryError::DnsLookupError) => {
+            TargetError::NotConnected
+        }
+        pulsar::Error::Producer(producer_err) => match producer_err {
+            ProducerError::Connection(_)
+            | ProducerError::Io(_)
+            | ProducerError::Closed
+            | ProducerError::Fenced
+            | ProducerError::PartialSend(_)
+            | ProducerError::Custom(_) => TargetError::NotConnected,
+            ProducerError::Batch(inner) => classify_pulsar_delivery_error(inner, operation),
+        },
+        _ => TargetError::Request(format!("{operation}: {err}")),
+    }
+}
+
 pub struct PulsarTarget<E>
 where
     E: PluginEvent,
@@ -283,7 +306,7 @@ where
         self.tls_state.lock().reset();
     }
 
-    async fn clear_failed_delivery_state(&self) {
+    async fn clear_cached_producer(&self) {
         match tokio::time::timeout(PULSAR_FAILED_DELIVERY_CLEANUP_TIMEOUT, self.producer.lock()).await {
             Ok(mut producer) => {
                 producer.take();
@@ -292,10 +315,14 @@ where
                 warn!(
                     target_id = %self.id,
                     reason = "producer_cleanup_lock_timeout",
-                    "Timed out clearing the Pulsar producer after a failed delivery"
+                    "Timed out clearing the cached Pulsar producer"
                 );
             }
         }
+    }
+
+    async fn clear_failed_delivery_state(&self) {
+        self.clear_cached_producer().await;
         self.clear_cached_client();
         self.connected.store(false, Ordering::SeqCst);
     }
@@ -316,6 +343,9 @@ where
                 tls_state_guard.needs_update(&next_fingerprint)
             };
             if tls_changed {
+                // The producer is bound to the old client, so clear it with the client
+                // before rebuilding on the next send.
+                self.clear_cached_producer().await;
                 self.clear_cached_client_connection();
                 self.tls_state.lock().refresh(next_fingerprint);
             }
@@ -367,10 +397,10 @@ where
             let receipt = producer
                 .send_non_blocking(body)
                 .await
-                .map_err(|e| TargetError::Request(format!("Failed to send Pulsar message: {e}")))?;
+                .map_err(|e| classify_pulsar_delivery_error(&e, "Failed to send Pulsar message"))?;
             receipt
                 .await
-                .map_err(|e| TargetError::Request(format!("Failed to receive Pulsar receipt: {e}")))?;
+                .map_err(|e| classify_pulsar_delivery_error(&e, "Failed to receive Pulsar receipt"))?;
             self.delivery_counters.record_success();
             Ok(())
         })
@@ -561,6 +591,42 @@ mod tests {
             queue_limit: 0,
             target_type: TargetType::NotifyEvent,
         }
+    }
+
+    #[test]
+    fn pulsar_connectivity_errors_are_retryable() {
+        use pulsar::error::{ConnectionError, ProducerError, ServiceDiscoveryError};
+
+        let cases = [
+            pulsar::Error::Connection(ConnectionError::Disconnected),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Connection(ConnectionError::Shutdown)),
+            pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::DnsLookupError),
+            pulsar::Error::Executor,
+            pulsar::Error::Producer(ProducerError::Connection(ConnectionError::Disconnected)),
+            pulsar::Error::Producer(ProducerError::Io(std::io::Error::new(std::io::ErrorKind::NotConnected, "closed"))),
+            pulsar::Error::Producer(ProducerError::Closed),
+            pulsar::Error::Producer(ProducerError::Fenced),
+            pulsar::Error::Producer(ProducerError::Custom("producer unexpectedly disconnected".into())),
+        ];
+        for err in cases {
+            let classified = classify_pulsar_delivery_error(&err, "Failed to send Pulsar message");
+            assert!(
+                matches!(classified, TargetError::NotConnected),
+                "{err:?} must stay retryable, got {classified:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pulsar_non_connectivity_errors_stay_permanent() {
+        use pulsar::error::AuthenticationError;
+
+        let err = pulsar::Error::Authentication(AuthenticationError::Custom("bad credentials".into()));
+        let classified = classify_pulsar_delivery_error(&err, "Failed to send Pulsar message");
+        assert!(
+            matches!(&classified, TargetError::Request(detail) if detail.contains("bad credentials")),
+            "broker authentication rejection stays a permanent request error, got {classified:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
