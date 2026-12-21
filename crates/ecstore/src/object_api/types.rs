@@ -2181,6 +2181,19 @@ impl ObjectInfo {
     /// the storage CAS boundary, so an older writer that preserves an unknown
     /// UUID and collides on the timestamp still cannot hide a payload change.
     pub(crate) fn replication_generation_snapshot(&self) -> ReplicationGenerationSnapshot {
+        let target_arns = self
+            .replication_status_internal
+            .as_deref()
+            .map(replication_statuses_map)
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
+        self.replication_generation_snapshot_for_targets(target_arns)
+    }
+
+    /// The generation this version would have if it recorded a status for
+    /// exactly `target_arns`.
+    pub(crate) fn replication_generation_snapshot_for_targets(&self, target_arns: Vec<String>) -> ReplicationGenerationSnapshot {
         let timestamp = replication_snapshot_internal_value(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP);
         let mutation_id =
             replication_snapshot_internal_value(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_GENERATION);
@@ -2221,6 +2234,7 @@ impl ObjectInfo {
 
         let payload_fingerprint = (!invalid).then(|| {
             self.replication_payload_fingerprint(
+                target_arns,
                 tagging_timestamp.as_deref(),
                 retention_timestamp.as_deref(),
                 legalhold_timestamp.as_deref(),
@@ -2237,6 +2251,7 @@ impl ObjectInfo {
 
     fn replication_payload_fingerprint(
         &self,
+        mut target_arns: Vec<String>,
         tagging_timestamp: Option<&str>,
         retention_timestamp: Option<&str>,
         legalhold_timestamp: Option<&str>,
@@ -2282,13 +2297,6 @@ impl ObjectInfo {
         update_replication_fingerprint_optional_str(&mut hasher, retention_timestamp);
         update_replication_fingerprint_optional_str(&mut hasher, legalhold_timestamp);
 
-        let mut target_arns = self
-            .replication_status_internal
-            .as_deref()
-            .map(replication_statuses_map)
-            .unwrap_or_default()
-            .into_keys()
-            .collect::<Vec<_>>();
         target_arns.sort_unstable();
         hasher.update(u64::try_from(target_arns.len()).unwrap_or(u64::MAX).to_le_bytes());
         for arn in target_arns {

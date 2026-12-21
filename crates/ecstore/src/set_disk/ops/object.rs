@@ -711,22 +711,44 @@ pub(crate) fn replication_status_writeback_is_current_for(
     condition: &ReplicationStatusWritebackCondition,
     next_eval_metadata: Option<&HashMap<String, String>>,
 ) -> bool {
-    let current = object_info.replication_generation_snapshot();
-    if condition.expected_generation.invalid || current.invalid || current != condition.expected_generation {
-        return false;
-    }
-    let Some(expected) = condition.expected_state.as_ref() else {
-        return true;
-    };
     let next_targets = next_eval_metadata
         .and_then(|metadata| {
             rustfs_utils::http::metadata_compat::get_str(metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
         })
         .map(|status| crate::bucket::replication::replication_statuses_map(&status));
     let current_targets = object_info.replication_state().targets;
-    if current_targets.len() != expected.target_statuses.len()
-        || !expected.target_statuses.iter().all(|(arn, expected)| {
-            current_targets.get(arn).is_some_and(|current| {
+    // Another writeback of the same generation drops the status of a target the
+    // bucket has given up. That is no newer source state, so it must not
+    // supersede this writeback, provided this one does not name the target
+    // either: its result for the targets still owed would be lost.
+    let pruned_from = condition
+        .expected_state
+        .as_ref()
+        .map(|state| &state.target_statuses)
+        .filter(|expected| {
+            !current_targets.is_empty()
+                && current_targets.len() < expected.len()
+                && next_targets.as_ref().is_some_and(|next| {
+                    expected
+                        .keys()
+                        .all(|arn| current_targets.contains_key(arn) || !next.contains_key(arn))
+                })
+        });
+    // The generation covers the set of recorded targets, so compare it over the
+    // set this writeback started from.
+    let current = match pruned_from {
+        Some(expected) => object_info.replication_generation_snapshot_for_targets(expected.keys().cloned().collect()),
+        None => object_info.replication_generation_snapshot(),
+    };
+    if condition.expected_generation.invalid || current.invalid || current != condition.expected_generation {
+        return false;
+    }
+    let Some(expected) = condition.expected_state.as_ref() else {
+        return true;
+    };
+    if (pruned_from.is_none() && current_targets.len() != expected.target_statuses.len())
+        || !current_targets.iter().all(|(arn, current)| {
+            expected.target_statuses.get(arn).is_some_and(|expected| {
                 current == expected
                     || next_targets
                         .as_ref()
@@ -1491,6 +1513,71 @@ mod replication_status_writeback_tests {
         same_state.replication_status_internal = Some(format!("{arn_a}=PENDING;{arn_b}=PENDING;"));
         same_state.user_defined = stamp_changed.user_defined;
         assert!(!replication_status_writeback_is_current(&same_state, &reopened));
+    }
+
+    /// A sibling writeback of the same generation may drop a target the bucket
+    /// has given up. That alone does not supersede a writeback, but anything
+    /// newer still does.
+    #[test]
+    fn replication_status_writeback_tolerates_only_a_target_given_up_since() {
+        let generation = Uuid::from_u128(1).to_string();
+        let source = |status: &str, etag_tag: &str| {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, "same".to_string());
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_GENERATION, generation.clone());
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, status.to_string());
+            ObjectInfo {
+                replication_status_internal: Some(status.to_string()),
+                user_tags: Arc::new(etag_tag.to_string()),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            }
+        };
+        let condition = ReplicationStatusWritebackCondition {
+            expected_generation: source("arn:a=PENDING;arn:b=PENDING;arn:gone=PENDING;", "").replication_generation_snapshot(),
+            expected_state: Some(crate::object_api::ReplicationWritebackStateExpectation {
+                target_statuses: ["arn:a", "arn:b", "arn:gone"]
+                    .map(|arn| (arn.to_string(), ReplicationStatusType::Pending))
+                    .into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // (case, status now, tags now, status to write, accepted)
+        for (case, now, tags, next, accepted) in [
+            ("given up", "arn:a=COMPLETED;arn:b=PENDING;", "", "arn:a=COMPLETED;arn:b=COMPLETED;", true),
+            (
+                "still named",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                "",
+                "arn:a=COMPLETED;arn:b=COMPLETED;arn:gone=FAILED;",
+                false,
+            ),
+            (
+                "payload changed",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                "k=v",
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                false,
+            ),
+            (
+                "newer status",
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                "",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                false,
+            ),
+            ("unknown target", "arn:a=COMPLETED;arn:new=PENDING;", "", "arn:a=COMPLETED;", false),
+            ("no target left", "", "", "arn:a=COMPLETED;arn:b=COMPLETED;", false),
+        ] {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, next.to_string());
+            assert_eq!(
+                replication_status_writeback_is_current_for(&source(now, tags), &condition, Some(&metadata)),
+                accepted,
+                "{case}"
+            );
+        }
     }
 
     #[test]
