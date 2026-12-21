@@ -3720,28 +3720,31 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 let fenced_owed = scoped.as_ref().map(|replay| replay.fence.configured());
                 deleted_target_arns(&bucket, &previous_state, &rinfos, fenced_owed).await
             };
-            // A target that the marker does not record was owed when it was sent
-            // the marker, but its rule may be gone by now. Its result is recorded
-            // only if the target is still known to be owed.
-            if current_dobj.is_some()
-                && !previous_state.targets.is_empty()
-                && rinfos
-                    .targets
-                    .iter()
-                    .any(|target| !previous_state.targets.contains_key(&target.arn))
-            {
+            // Every target was owed when it was sent the marker, but its rule may
+            // be gone by now: its result is recorded only if the target still is
+            // owed, by the rules of `merge_replication_target_statuses`. A
+            // journal replay holds its rules in place.
+            if creates_marker && scoped.is_none() {
                 let owed = owed_replication_arns(&bucket).await;
+                let given_up = |arn: &str| owed.as_ref().is_some_and(|owed| !owed.contains(arn));
+                let others = previous_state
+                    .targets
+                    .keys()
+                    .chain(rinfos.targets.iter().map(|target| &target.arn))
+                    .any(|arn| !given_up(arn));
                 for target in &rinfos.targets {
-                    // A manual resync names its target itself.
-                    if previous_state.targets.contains_key(&target.arn)
-                        || owed
-                            .as_ref()
-                            .map_or(resync_marker.is_some(), |owed| owed.contains(&target.arn))
-                    {
+                    let recorded = previous_state.targets.contains_key(&target.arn);
+                    let keeps_result = match owed.as_ref() {
+                        // The last status of the marker is never dropped.
+                        Some(owed) => owed.contains(&target.arn) || (recorded && !others),
+                        // A manual resync names its target itself.
+                        None => recorded || resync_marker.is_some(),
+                    };
+                    if keeps_result {
                         continue;
                     }
                     gone_targets.insert(target.arn.clone());
-                    undecided |= owed.is_none() && target.replication_status != ReplicationStatusType::Completed;
+                    undecided |= owed.is_none();
                     // The target keeps the marker, and a later purge needs the
                     // version id that it assigned.
                     if let Some(version_id) = target.target_delete_marker_version_id.clone() {
@@ -3795,7 +3798,11 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             if every_target_gone && drs.targets.is_empty() {
                 // No status to record (an MRF replay reconstructs the state
                 // blank), and writing back none would remove the marker.
-                return DeleteReplicationAttempt::Completed;
+                return if undecided {
+                    DeleteReplicationAttempt::SourceDeferred
+                } else {
+                    DeleteReplicationAttempt::Completed
+                };
             }
             // Only this attempt can acknowledge delivery. The merged state may
             // also contain IDs and successful statuses from an earlier run.
@@ -11366,8 +11373,8 @@ mod tests {
 
     /// The rule of a target is removed while its marker is queued, or while the
     /// attempt waits for the replication lock. The target is not sent the
-    /// marker, and its status is dropped. Removed after the marker was sent,
-    /// the rule still keeps a target that the marker does not record out of it.
+    /// marker, and its status is dropped. Removed after the marker was sent, the
+    /// rule still keeps the result out of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_marker_is_not_sent_to_a_target_whose_rule_is_gone() {
@@ -11427,8 +11434,7 @@ mod tests {
                     assert_eq!(outcome, DeleteReplicationAttempt::Completed, "{case}");
                     assert_eq!(lab.deletes(), (0, usize::from(sent)), "{case}");
                     let source = lab.source(&work).await;
-                    // A result is recorded beside the status it replaces.
-                    assert_eq!(source.targets, lab.statuses(Completed, (sent && recorded).then_some(Completed)), "{case}");
+                    assert_eq!(source.targets, lab.statuses(Completed, None), "{case}");
                     assert_eq!(
                         source
                             .target_delete_marker_version_ids
@@ -11439,6 +11445,40 @@ mod tests {
                     );
                 }
             }
+        }
+        lab.stop();
+    }
+
+    /// The only target of a marker loses its rule while the marker is being
+    /// sent. The marker keeps a status, and that is the result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn the_last_status_of_a_marker_takes_its_result() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+        use std::sync::atomic::Ordering;
+
+        let mut lab = MarkerLab::new().await;
+        for refuses in [false, true] {
+            lab.set_rule(Some(true)).await;
+            lab.old.refusing.store(refuses, Ordering::SeqCst);
+            let only = |status| HashMap::from([(lab.old.client.arn.clone(), status)]);
+            let (pending, result) = (only(Pending), only(if refuses { Failed } else { Completed }));
+            let mut work = lab.queue(MarkerPath::Live, pending.clone(), pending).await;
+            work.task
+                .delete_object
+                .replication_state
+                .get_or_insert_default()
+                .replicate_decision_str =
+                replicate_decision_for_admitted_targets(std::slice::from_ref(&lab.old.client.arn)).to_string();
+            lab.old.holding.store(true, Ordering::SeqCst);
+            let attempt = lab.start(&work);
+            while lab.deletes().1 == 0 {
+                tokio::time::sleep(TokioDuration::from_millis(5)).await;
+            }
+            set_owed_targets(&lab.store, &lab.bucket, &["arn:rustfs:replication::other:dst"]).await;
+            lab.old.holding.store(false, Ordering::SeqCst);
+            attempt.await.expect("marker attempt");
+            assert_eq!(lab.source(&work).await.targets, result, "refuses {refuses}");
         }
         lab.stop();
     }
@@ -11539,7 +11579,12 @@ mod tests {
                     }
                     lab.set_rule(later).await;
                     lab.old.holding.store(false, Ordering::SeqCst);
-                    assert_eq!(attempt.await.expect("marker attempt"), DeleteReplicationAttempt::Completed, "{case}");
+                    // A result that may not be recorded keeps the work.
+                    let expected = match later {
+                        Some(_) => DeleteReplicationAttempt::Completed,
+                        None => DeleteReplicationAttempt::SourceDeferred,
+                    };
+                    assert_eq!(attempt.await.expect("marker attempt"), expected, "{case}");
                     assert_eq!(lab.source(&work).await.targets, lab.statuses(Completed, None), "{case}");
 
                     lab.old.stores.store(!emptied, Ordering::SeqCst);
