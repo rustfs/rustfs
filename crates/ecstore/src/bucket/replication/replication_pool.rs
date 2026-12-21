@@ -3400,7 +3400,7 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             }
             ReplicationOperation::Delete(del_info) => {
                 let backlog = ReplicationBacklogGuard::for_delete(stats.clone(), del_info.as_ref());
-                let in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), del_info.as_ref());
+                let mut in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), del_info.as_ref());
                 let mut retry_key = ReplicationInFlightKey::retry_key_for_delete(del_info.as_ref());
                 let is_version_purge =
                     super::replication_object_decision_boundary::is_version_delete_replication(&del_info.delete_object);
@@ -3421,7 +3421,9 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
                         return;
                     }
                     del_for_retry.heal_target_arns = remaining;
-                    retry_key = ReplicationInFlightKey::retry_key_for_delete(&del_for_retry);
+                    if !move_delete_claim(&del_for_retry, &mut retry_key, &mut in_flight_guard, &in_flight, fast_retry) {
+                        return;
+                    }
                 }
                 let retry_entry = del_for_retry.to_mrf_entry();
                 if replicate_delete_attempt(&del_for_retry, storage, true).await == DeleteReplicationAttempt::SourceDeferred {
@@ -3460,6 +3462,36 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             }
         }
     })
+}
+
+/// Moves a delete's in-flight claim and fast-retry count to `narrowed`, the
+/// same delete cut down to the targets the journal does not hold.
+///
+/// The old key would otherwise keep its retry count forever, and the in-flight
+/// set would not stop a heal queued for the narrowed targets from driving
+/// them alongside this worker. Returns false when another worker already
+/// drives exactly these targets: the delete is theirs.
+fn move_delete_claim(
+    narrowed: &DeletedObjectReplicationInfo,
+    retry_key: &mut ReplicationInFlightKey,
+    in_flight_guard: &mut ReplicationInFlightGuard,
+    in_flight: &Arc<ReplicationInFlight>,
+    fast_retry: Option<&FastRetryContext>,
+) -> bool {
+    let narrowed_key = ReplicationInFlightKey::retry_key_for_delete(narrowed);
+    if narrowed_key == *retry_key {
+        return true;
+    }
+    if let Some(fast_retry) = fast_retry {
+        fast_retry.clear_attempts(retry_key);
+    }
+    *retry_key = narrowed_key;
+    if !in_flight.try_begin_delete(narrowed) {
+        return false;
+    }
+    // Replacing the guard releases the old claim.
+    *in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), narrowed);
+    true
 }
 
 fn queue_mrf_save_entry<'a>(
@@ -6876,6 +6908,64 @@ mod tests {
                 "MRF replay must not infer a bucket instance from a reused name"
             );
         }
+    }
+
+    /// A heal the journal partly holds is cut down to the other targets. Its
+    /// claim and retry count move with it: the old key must not keep a retry
+    /// count nobody clears, nor leave the narrowed targets unclaimed.
+    #[test]
+    fn a_narrowed_delete_moves_its_claim_and_retry_count() {
+        let (first, later) = ("arn:rustfs:replication::first:dst", "arn:rustfs:replication::later:dst");
+        let whole = DeletedObjectReplicationInfo {
+            bucket: "source".to_owned(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "held".to_owned(),
+                delete_marker: true,
+                delete_marker_version_id: Some(Uuid::new_v4()),
+                ..Default::default()
+            },
+            op_type: ReplicationType::Heal,
+            heal_target_arns: vec![first.to_owned(), later.to_owned()],
+            ..Default::default()
+        };
+        let mut narrowed = whole.clone();
+        narrowed.heal_target_arns = vec![later.to_owned()];
+        let whole_key = ReplicationInFlightKey::retry_key_for_delete(&whole);
+        let narrowed_key = ReplicationInFlightKey::retry_key_for_delete(&narrowed);
+        let (retry_tx, _retry_rx) = mpsc::channel(1);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 4, Duration::ZERO);
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let attempts = |key: &ReplicationInFlightKey| {
+            fast_retry
+                .attempts
+                .lock()
+                .expect("attempts lock should not be poisoned")
+                .contains_key(key)
+        };
+
+        // Claimed: the worker now holds the narrowed key alone.
+        assert!(in_flight.try_begin_delete(&whole));
+        let mut guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), &whole);
+        let mut retry_key = whole_key.clone();
+        drop(fast_retry.try_reserve_retry(&retry_key).expect("first fast retry"));
+        assert!(move_delete_claim(&narrowed, &mut retry_key, &mut guard, &in_flight, Some(&fast_retry)));
+        assert_eq!(retry_key, narrowed_key);
+        assert!(!attempts(&whole_key), "the old key's retry count must be cleared");
+        assert_eq!(*in_flight.lock(), HashSet::from([narrowed_key.clone()]));
+        drop(guard);
+        assert!(in_flight.lock().is_empty(), "dropping the moved guard releases the narrowed claim");
+
+        // Another worker already drives the narrowed targets: this one stops
+        // and gives up its own claim.
+        assert!(in_flight.try_begin_delete(&narrowed));
+        assert!(in_flight.try_begin_delete(&whole));
+        let mut guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), &whole);
+        let mut retry_key = whole_key.clone();
+        drop(fast_retry.try_reserve_retry(&retry_key).expect("first fast retry"));
+        assert!(!move_delete_claim(&narrowed, &mut retry_key, &mut guard, &in_flight, Some(&fast_retry)));
+        assert!(!attempts(&whole_key));
+        drop(guard);
+        assert_eq!(*in_flight.lock(), HashSet::from([narrowed_key]), "the other worker keeps its claim");
     }
 
     /// An attempt that covers only some of a marker's targets leaves what the

@@ -113,7 +113,7 @@ The worker merges the per-target results and writes them back to the source with
 - Every target completed: the status becomes `COMPLETED`, `ObjectReplicationComplete` is emitted, and the journal record is removed. For a version delete this is the step that physically removes the source version.
 - Any target failed: the status becomes `FAILED`, `ObjectReplicationFailed` is emitted, and the journal record is kept.
 
-An attempt on a delete marker may cover only some of its targets, so its results are merged into the per-target statuses the source holds at that moment (`current_marker_state`), read under the replication lock. A journal replay reads them under its fence. The copy a work item carries is not enough: a scanner snapshot may be outdated, and an entry from `mrf.bin` carries none.
+An attempt on a delete marker may cover only some of its targets, so it starts from the per-target statuses the source holds (`current_marker_state`), read under the replication lock before any target is contacted. A target already `COMPLETED` there is not sent the marker again, except by a resync, and the results are merged into the same statuses. A journal replay reads them under its fence. The copy a work item carries is not enough: a scanner snapshot may be outdated, and an entry from `mrf.bin` carries none. If the lock is lost before the writeback, the result is not written and the delete is kept for a later attempt.
 
 ## Failure handling
 

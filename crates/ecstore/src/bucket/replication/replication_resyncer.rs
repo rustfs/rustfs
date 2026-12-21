@@ -3277,7 +3277,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                     .or(dobj.delete_object.version_id),
             );
             let mut lock_timeout = ReplicationLockTiming::acquire_timeout();
-            let _lock_guard = loop {
+            let lock_guard = loop {
                 if scoped.is_some() {
                     break None;
                 }
@@ -3376,6 +3376,60 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                     }
                 }
             };
+            // The replication lock keeps a journal replay from changing the
+            // source between this attempt's read and its writeback. Once the
+            // lock is lost, neither may be trusted.
+            let lock_lost = || {
+                lock_guard
+                    .as_ref()
+                    .is_some_and(rustfs_lock::NamespaceLockGuard::is_lock_lost)
+            };
+
+            // This attempt may cover only some of the marker's targets, and the
+            // item's copy of the state predates the replication lock: a scanner
+            // snapshot, or nothing at all for an MRF replay. Read what the source
+            // records now, before any target is driven, so a target another
+            // attempt already completed is not sent the marker again and the
+            // writeback does not undo what was recorded for the others. A
+            // journal replay already carries the state read under its fence.
+            let mut previous_state = dobj.delete_object.replication_state.clone().unwrap_or_default();
+            let mut current_dobj = None;
+            if scoped.is_none()
+                && delete_replication_creates_marker(&dobj.delete_object)
+                && let Some(marker_version) = dobj.delete_object.delete_marker_version_id
+            {
+                match read_source_delete_marker(&*storage, &bucket, &dobj.delete_object.object_name, marker_version).await {
+                    Ok(source) if source.delete_marker && source.version_id == Some(marker_version) => {
+                        previous_state = current_marker_state(source.replication_state(), previous_state);
+                        let mut current = dobj.clone();
+                        current.delete_object.replication_state = Some(previous_state.clone());
+                        current_dobj = Some(current);
+                    }
+                    // The marker changed or vanished after the check above: the
+                    // writeback below finds that out and reports it.
+                    Ok(_) => {}
+                    Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => {}
+                    Err(error) => {
+                        warn!(
+                            event = EVENT_REPLICATION_DELETE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %dobj.delete_object.object_name,
+                            version_id = %marker_version,
+                            error = %error,
+                            reason = "source_state_reload_failed",
+                            "Leaving the delete-marker replication for a later attempt"
+                        );
+                        notify_untracked();
+                        return DeleteReplicationAttempt::SourceDeferred;
+                    }
+                }
+            }
+            if lock_lost() {
+                return DeleteReplicationAttempt::SourceDeferred;
+            }
+            let delivered = current_dobj.as_ref().unwrap_or(dobj);
 
             // Initialize replicated infos
             let mut rinfos = ReplicatedInfos {
@@ -3443,7 +3497,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                         reason = "target_client_missing",
                         "Skipping replication delete because target client is unavailable"
                     );
-                    rinfos.targets.push(unavailable_delete_target_info(dobj, &tgt_entry.arn));
+                    rinfos.targets.push(unavailable_delete_target_info(delivered, &tgt_entry.arn));
                     continue;
                 };
 
@@ -3451,7 +3505,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                     let fence = &replay.fence;
                     let serialization = replay.serialization;
                     let Some(target) = fence.target(&tgt_entry.arn).filter(|target| delete_retry_target_matches(target, &tgt_client)) else {
-                        let mut result = unavailable_delete_target_info(dobj, &tgt_entry.arn);
+                        let mut result = unavailable_delete_target_info(delivered, &tgt_entry.arn);
                         result.error = Some("target identity changed after the source delete".to_string());
                         rinfos.targets.push(result);
                         continue;
@@ -3465,7 +3519,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 } else {
                     None
                 };
-                let dobj_clone = dobj.clone();
+                let dobj_clone = delivered.clone();
                 let purge_source = purge_source.clone();
 
                 // Spawn task in the join set
@@ -3532,41 +3586,6 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             }
 
             let is_version_purge = is_version_delete_replication(&dobj.delete_object);
-            let mut previous_state = dobj.delete_object.replication_state.clone().unwrap_or_default();
-            // This attempt may cover only some of the marker's targets, and the
-            // item's copy of the state predates the replication lock: a scanner
-            // snapshot, or nothing at all for an MRF replay. Merging into that
-            // copy would undo what another attempt recorded for the others. A
-            // journal replay already carries the state read under its fence.
-            let mut source_state_unknown = false;
-            if scoped.is_none()
-                && delete_replication_creates_marker(&dobj.delete_object)
-                && let Some(marker_version) = dobj.delete_object.delete_marker_version_id
-            {
-                match read_source_delete_marker(&*storage, &bucket, &dobj.delete_object.object_name, marker_version).await {
-                    Ok(source) if source.delete_marker && source.version_id == Some(marker_version) => {
-                        previous_state = current_marker_state(source.replication_state(), previous_state);
-                    }
-                    // The marker changed or vanished while it was delivered: the
-                    // writeback below finds that out and reports it.
-                    Ok(_) => {}
-                    Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => {}
-                    Err(error) => {
-                        warn!(
-                            event = EVENT_REPLICATION_DELETE_SKIPPED,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                            bucket = %bucket,
-                            object = %dobj.delete_object.object_name,
-                            version_id = %marker_version,
-                            error = %error,
-                            reason = "source_state_reload_failed",
-                            "Leaving the delete-marker replication result for a later attempt"
-                        );
-                        source_state_unknown = true;
-                    }
-                }
-            }
             // Version purge statuses are left to the delete worker, which
             // abandons a purge for a removed target on its own evidence.
             let gone_targets = if is_version_purge {
@@ -3629,18 +3648,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 });
                 delivery.version_id = drs.target_delete_marker_version_ids.get(&dobj.target_arn).cloned();
             }
-            // A delete-marker heal may drive only some of the marker's targets
-            // while the journal holds the others, so what it reports is the
-            // merged status, not the status of its own targets.
-            let source_status = if scoped.is_some() || (dobj.op_type == ReplicationType::Heal && !is_version_purge) {
-                if is_version_purge {
-                    ReplicationStatusType::from(drs.composite_version_purge_status())
-                } else {
-                    drs.composite_replication_status()
-                }
-            } else {
-                replication_status.clone()
-            };
+            let source_status = reported_delete_status(scoped.is_some(), is_version_purge, &drs, &replication_status);
             if source_status != prev_status {
                 drs.replication_timestamp = Some(OffsetDateTime::now_utc());
             }
@@ -3663,9 +3671,9 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 });
             }
 
-            if source_state_unknown {
-                // Writing the item's copy back could undo another target's
-                // status. The watcher above already has the ids assigned here.
+            if lock_lost() {
+                // A journal replay may have changed the source since it was
+                // read. The watcher above already has the ids assigned here.
                 return DeleteReplicationAttempt::SourceDeferred;
             }
 
@@ -3787,6 +3795,27 @@ fn current_marker_state(source: ReplicationState, item: ReplicationState) -> Rep
         .extend(source.target_delete_marker_version_ids);
     state.target_delete_marker_version_ids_corrupt |= source.target_delete_marker_version_ids_corrupt;
     state
+}
+
+/// The status a delete attempt reports for the source version, in its event
+/// and its status-change timestamp.
+///
+/// A delete-marker attempt may cover only some of the marker's targets (a
+/// heal outside the journal, a resync of one target, an MRF replay), so it
+/// reports the merged status rather than the status of its own targets. A
+/// version purge outside the journal reports its own result, which is what
+/// its retries key on.
+fn reported_delete_status(
+    scoped: bool,
+    is_version_purge: bool,
+    merged: &ReplicationState,
+    attempt: &ReplicationStatusType,
+) -> ReplicationStatusType {
+    match (is_version_purge, scoped) {
+        (false, _) => merged.composite_replication_status(),
+        (true, true) => ReplicationStatusType::from(merged.composite_version_purge_status()),
+        (true, false) => attempt.clone(),
+    }
 }
 
 /// Reads the source version addressed by `delete_marker_version_id` so a
@@ -10536,6 +10565,144 @@ mod tests {
         let requests = server.join().expect("target requests");
         assert!(requests[1].starts_with("DELETE "));
         assert!(requests[2].contains("versionId="));
+    }
+
+    /// A marker attempt starts from the per-target statuses the source holds,
+    /// not from the item's copy. An MRF replay carries no statuses at all: from
+    /// that copy a target the heal has since completed looked never sent, so a
+    /// target that mints its own ids was sent another versionless DELETE (a
+    /// second marker), and a refusal turned its COMPLETED back into FAILED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_marker_attempt_starts_from_the_statuses_the_source_records() {
+        use super::super::replication_metadata_boundary::{
+            bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in,
+            test_support::isolated_store_over_temp_disks,
+        };
+        use super::super::replication_storage_boundary::{BucketOperations, MakeBucketOptions, ObjectOperations};
+        use ReplicationStatusType::{Completed, Failed};
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        runtime_sources::set_test_object_layer(store.clone()).await;
+        let bucket = format!("marker-attempt-{}", Uuid::new_v4());
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create source bucket");
+        // Every request but a bucket heartbeat is recorded and refused.
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |_| empty_response("503 Slow Down"));
+        let mut target = test_target_client(endpoint.clone());
+        Arc::get_mut(&mut target).expect("unique test client").source_bucket = bucket.clone();
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        let (first, later) = ("arn:rustfs:replication::first:dst", target.arn.as_str());
+        let rule = |arn: &str, priority: u8| {
+            format!(
+                "<Rule><ID>rule-{priority}</ID><Priority>{priority}</Priority><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><Destination><Bucket>{arn}</Bucket></Destination></Rule>"
+            )
+        };
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let mut metadata = (*sys.read().await.get(&bucket).await.expect("bucket metadata")).clone();
+        metadata.replication_config_xml = format!(
+            "<ReplicationConfiguration><Role></Role>{}{}</ReplicationConfiguration>",
+            rule(first, 1),
+            rule(later, 2)
+        )
+        .into_bytes();
+        set_bucket_metadata_in(&store.ctx, metadata)
+            .await
+            .expect("install replication configuration");
+
+        // The first target keeps failing; a heal has delivered the marker to
+        // the later one.
+        let recorded = HashMap::from([(first.to_owned(), Failed), (later.to_owned(), Completed)]);
+        let marker = store
+            .delete_object(
+                &bucket,
+                "held",
+                ObjectOptions {
+                    versioned: true,
+                    delete_replication: Some(ReplicationState {
+                        replication_status_internal: Some(format!("{first}=FAILED;{later}=COMPLETED;")),
+                        targets: recorded.clone(),
+                        target_delete_marker_version_ids: HashMap::from([(later.to_owned(), "minted-1".to_owned())]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create source marker");
+        let version = marker.version_id.expect("marker version");
+        // The shape an MRF replay reconstructs: a decision and no statuses.
+        let replay = DeletedObjectReplicationInfo {
+            bucket: bucket.clone(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "held".to_owned(),
+                delete_marker: true,
+                delete_marker_version_id: Some(version),
+                delete_marker_mtime: marker.mod_time,
+                replication_state: Some(ReplicationState {
+                    replicate_decision_str: replicate_decision_for_admitted_targets(&[later.to_owned()]).to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            op_type: ReplicationType::Heal,
+            heal_target_arns: vec![later.to_owned()],
+            ..Default::default()
+        };
+
+        let attempt_keeps_recorded = |case: &'static str| {
+            let (store, bucket, replay, recorded) = (store.clone(), bucket.clone(), replay.clone(), recorded.clone());
+            async move {
+                assert_eq!(
+                    replicate_delete_attempt(&replay, store.clone(), false).await,
+                    DeleteReplicationAttempt::Completed,
+                    "{case}"
+                );
+                let source = read_source_delete_marker(&*store, &bucket, "held", version)
+                    .await
+                    .expect("the source marker survives the writeback");
+                assert_eq!(source.replication_state().targets, recorded, "{case}");
+            }
+        };
+
+        // Installing the configuration republished the bucket's targets
+        // without this test client, so the attempt finds no client for it.
+        attempt_keeps_recorded("no target client").await;
+        register_test_target(&target).await;
+        assert!(ReplicationTargetStore::remote_target_client(&bucket, later).await.is_some());
+        attempt_keeps_recorded("refusing target").await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("target requests");
+        assert!(seen.is_empty(), "a completed target must not be sent the marker again: {seen:?}");
+    }
+
+    /// An attempt for some of a marker's targets reports the marker's status,
+    /// whatever kind of attempt it is: a later target succeeding while the
+    /// first still fails leaves the marker FAILED.
+    #[test]
+    fn a_partial_marker_attempt_reports_the_merged_status() {
+        use ReplicationStatusType::{Completed, Failed};
+
+        let merged = ReplicationState {
+            replication_status_internal: Some("arn:first=FAILED;arn:later=COMPLETED;".to_owned()),
+            targets: HashMap::from([("arn:first".to_owned(), Failed), ("arn:later".to_owned(), Completed)]),
+            ..Default::default()
+        };
+        for scoped in [false, true] {
+            assert_eq!(reported_delete_status(scoped, false, &merged, &Completed), Failed);
+        }
+        // A version purge outside the journal keeps reporting its own result.
+        assert_eq!(reported_delete_status(false, true, &merged, &Completed), Completed);
     }
 
     #[tokio::test]
