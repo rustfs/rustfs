@@ -13451,6 +13451,16 @@ mod crash_consistency {
     #[tokio::test]
     #[serial(storage_class_env)]
     async fn post_commit_crash_reclaims_old_data_after_restart() {
+        assert_cleanup_receipt_after_restart(None).await;
+    }
+
+    #[tokio::test]
+    #[serial(storage_class_env)]
+    async fn post_commit_crash_preserves_uuid_child_after_restart() {
+        assert_cleanup_receipt_after_restart(Some(b"child at the old UUID prefix")).await;
+    }
+
+    async fn assert_cleanup_receipt_after_restart(child_body: Option<&[u8]>) {
         let _proof = install_remote_version_state_fleet_proof_for_test("object-transaction-fencing-test");
         let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "multipart-crash-old-data-receipt";
@@ -13475,6 +13485,14 @@ mod crash_consistency {
                         .expect("the initial multipart tail should drain before inspecting one disk"),
                 );
                 let old_dir = current_data_dir(&disk_stores[0], bucket, object).await;
+                // The old shard directory is also a user key. Reclamation owns only the retired payload.
+                let child = format!("{object}/{old_dir}");
+                if let Some(body) = child_body {
+                    set_disks
+                        .put_object(bucket, &child, &mut PutObjReader::from_vec(body.to_vec()), &ObjectOptions::default())
+                        .await
+                        .expect("the UUID child should commit alongside the old shard");
+                }
 
                 let new = payload(0x52);
                 let (u_new, parts_new) = stage_upload(&set_disks, bucket, object, &new).await;
@@ -13576,8 +13594,18 @@ mod crash_consistency {
                 for disk in &reloaded {
                     assert!(
                         !data_dir_exists(disk, bucket, object, old_dir).await,
-                        "restart reconciler must reclaim the old data dir"
+                        "restart reconciler must reclaim the old shard"
                     );
+                    assert!(!cleanup_receipt_exists(disk, bucket, object, old_dir).await);
+                }
+                let again = restarted_set
+                    .reconcile_old_data_cleanup_receipts(bucket, object)
+                    .await
+                    .expect("restart receipt reconciliation should be retryable");
+                assert_eq!(again, 0, "a drained receipt must not be counted twice");
+                assert_eq!(read_object(&restarted_set, bucket, object).await.0, new);
+                if let Some(body) = child_body {
+                    assert_eq!(read_object(&restarted_set, bucket, &child).await.0, body);
                 }
             },
         )
