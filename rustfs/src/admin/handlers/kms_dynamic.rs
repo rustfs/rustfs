@@ -1658,11 +1658,13 @@ mod tests {
 
     #[test]
     fn kms_decode_errors_do_not_echo_secret_values() {
-        let secret = "hvs-secret-token-must-not-leak";
-        let body = format!(r#"{{"backend_type":"Static","key_id":"k","secret_key":"secret","timeout_seconds":"{secret}"}}"#);
+        let credential_value = "hvs-secret-token-must-not-leak";
+        let body = format!(
+            r#"{{"backend_type":"Static","key_id":"k","secret_key":"field-value","timeout_seconds":"{credential_value}"}}"#
+        );
         let error = serde_json::from_str::<rustfs_kms::ConfigureKmsRequest>(&body).expect_err("wrong type must fail to decode");
         let summary = super::sanitized_json_decode_error(&error);
-        assert!(!summary.contains(secret), "decode error echoed a request secret: {summary}");
+        assert!(!summary.contains(credential_value), "decode error echoed a credential value: {summary}");
         assert!(summary.contains("at line "), "decode error must keep the position: {summary}");
         assert!(summary.contains(", column "), "decode error must keep the position: {summary}");
     }
