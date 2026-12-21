@@ -598,6 +598,11 @@ fn gateway_lifecycle_put_preserves_responses_and_storage() {
 
 #[test]
 fn gateway_lifecycle_put_accepts_owned_configuration() {
+    const SCOPED: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>scoped</ID><Status>Enabled</Status>",
+        "<Filter><Prefix><![CDATA[logs/archive/]]></Prefix></Filter>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
     const EMPTY_FILTER: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>all</ID><Status>Enabled</Status><Filter/>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
@@ -613,6 +618,12 @@ fn gateway_lifecycle_put_accepts_owned_configuration() {
         create_bucket_in_the_store(WRITER_BUCKET).await;
         let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
+        assert_eq!(put_lifecycle(&client, WRITER_BUCKET, SCOPED).await, Ok(()));
+        assert!(
+            stored_lifecycle(WRITER_BUCKET)
+                .await
+                .contains("<Prefix>logs/archive/</Prefix>")
+        );
         let empty_filter = aws_sdk_s3::types::LifecycleRuleFilter::builder().build();
         for (document, id, count) in [(EMPTY_FILTER, "all", 1), (MIXED, "second", 2)] {
             assert_eq!(put_lifecycle(&client, WRITER_BUCKET, document).await, Ok(()));
@@ -709,6 +720,11 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
         "<Expiration><Date>2031-01-01T00:00:00Z<![CDATA[.5]]></Date></Expiration></Rule></LifecycleConfiguration>"
     );
+    const MARKER_WITH_SUFFIX: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><ExpiredObjectDeleteMarker>true<![CDATA[x]]></ExpiredObjectDeleteMarker></Expiration>",
+        "</Rule></LifecycleConfiguration>"
+    );
     const EXPLICIT_ALL: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>current</ID><Status>Enabled</Status><Filter/>",
         "<Expiration><Days>7</Days></Expiration></Rule><Rule><ID>legacy</ID><Status>Disabled</Status><Prefix/>",
@@ -726,6 +742,7 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
             MISSING_SECOND_SCOPE,
             TWO_PREDICATES,
             INVALID_SECOND_FILTER,
+            MARKER_WITH_SUFFIX,
             CONFLICT,
         ] {
             let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
