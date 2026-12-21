@@ -1588,51 +1588,76 @@ pub struct ReplicationWritebackStateExpectation {
     pub(crate) owed_targets: Option<HashSet<String>>,
 }
 
-/// The per-target statuses a version records after a writeback, or `None` when
-/// the writeback is superseded.
+/// What a writeback leaves on a version; see [`merge_replication_target_statuses`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MergedTargetStatuses {
+    /// The per-target statuses that the version records afterwards.
+    pub(crate) statuses: HashMap<String, ReplicationStatusType>,
+    /// The targets whose result is superseded by a newer status.
+    pub(crate) superseded: HashSet<String>,
+}
+
+/// Merge the result of a replication attempt into the per-target statuses of
+/// the version.
 ///
 /// `current` is what the version records now, `expected` what it recorded when
 /// the attempt started, `next` what the attempt wants to record, and `owed` the
 /// targets the bucket owes replication now, if that could be read. Every target
-/// is decided on its own:
+/// is decided on its own, whatever becomes of the others:
 ///
+/// - One that is known not to be owed is left out: it neither gets a result nor
+///   keeps its status.
 /// - in `current` and `next`: `next` is recorded, unless another writeback
-///   changed the status to something else in between. That is the only
-///   conflict, and it supersedes the writeback as a whole.
+///   changed the status to something else in between. Then the newer status
+///   stays and supersedes the result.
 /// - in `current` only: the attempt left the target out because the bucket had
-///   given it up, or never knew it. Its status is dropped only if the target is
-///   known not to be owed now, because its rule may have been restored.
+///   given it up, or never knew it. Its rule may have been restored, so its
+///   status stays.
 /// - in `next` only: recorded, unless the version recorded the target when the
 ///   attempt started. Then another writeback has given it up since, and only a
 ///   target known to be owed again is put back.
 ///
 /// The last status is never dropped: a version written back without one would
-/// look as if it had never been replicated.
+/// look as if it had never been replicated. Where the targets that are not owed
+/// are the only ones with a status, they keep it and take their results.
 pub(crate) fn merge_replication_target_statuses(
     current: &HashMap<String, ReplicationStatusType>,
     expected: &HashMap<String, ReplicationStatusType>,
     next: &HashMap<String, ReplicationStatusType>,
     owed: Option<&HashSet<String>>,
-) -> Option<HashMap<String, ReplicationStatusType>> {
-    let mut merged = HashMap::with_capacity(current.len().max(next.len()));
-    for (arn, status) in current {
-        match next.get(arn) {
-            Some(result) if expected.get(arn) == Some(status) || result == status => {
-                merged.insert(arn.clone(), result.clone());
-            }
-            Some(_) => return None,
-            None if owed.is_some_and(|owed| !owed.contains(arn)) => {}
-            None => {
-                merged.insert(arn.clone(), status.clone());
-            }
+) -> MergedTargetStatuses {
+    let given_up = |arn: &str| owed.is_some_and(|owed| !owed.contains(arn));
+    let settle = |keep: &dyn Fn(&str) -> bool| {
+        let mut merged = MergedTargetStatuses {
+            statuses: HashMap::with_capacity(current.len().max(next.len())),
+            superseded: HashSet::new(),
+        };
+        for (arn, status) in current.iter().filter(|(arn, _)| keep(arn)) {
+            let recorded = match next.get(arn) {
+                Some(result) if expected.get(arn) == Some(status) || result == status => result,
+                Some(_) => {
+                    merged.superseded.insert(arn.clone());
+                    status
+                }
+                None => status,
+            };
+            merged.statuses.insert(arn.clone(), recorded.clone());
         }
-    }
+        merged
+    };
+    let mut merged = settle(&|arn| !given_up(arn));
     for (arn, result) in next {
-        if !current.contains_key(arn) && (!expected.contains_key(arn) || owed.is_some_and(|owed| owed.contains(arn))) {
-            merged.insert(arn.clone(), result.clone());
+        if !given_up(arn)
+            && !current.contains_key(arn)
+            && (!expected.contains_key(arn) || owed.is_some_and(|owed| owed.contains(arn)))
+        {
+            merged.statuses.insert(arn.clone(), result.clone());
         }
     }
-    Some(if merged.is_empty() { current.clone() } else { merged })
+    if merged.statuses.is_empty() {
+        merged = settle(&|_| true);
+    }
+    merged
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1640,9 +1665,11 @@ pub(crate) fn merge_replication_target_statuses(
 pub struct ReplicationStatusWritebackCondition {
     pub(crate) expected_generation: ReplicationGenerationSnapshot,
     pub(crate) mode: ReplicationStatusWritebackMode,
-    /// When set, the writeback is rejected if same-generation commits changed
-    /// a target status or a stamp that it is about to overwrite. Its target
-    /// statuses are those of exactly the targets `expected_generation` covers.
+    /// When set, the result for a target is superseded if a same-generation
+    /// commit changed its status or a stamp that it is about to overwrite, and
+    /// the writeback is rejected if nothing else of it is left to record. The
+    /// target statuses are those of exactly the targets `expected_generation`
+    /// covers.
     pub(crate) expected_state: Option<ReplicationWritebackStateExpectation>,
 }
 
@@ -3223,7 +3250,7 @@ mod tests {
 
         let arns = ["arn:a", "arn:b", "arn:c"];
         let statuses = [None, Some(Pending), Some(Completed), Some(Failed)];
-        let (mut accepted, mut superseded) = (0, 0);
+        let (mut checked, mut superseded) = (0, 0);
         for readable in [true, false] {
             let mut cases = Vec::new();
             for expected in &statuses {
@@ -3280,55 +3307,60 @@ mod tests {
                                 .join(" | ")
                         };
 
-                        // Only a status that both sides changed, to different
-                        // values, is a conflict.
-                        let conflict = targets.iter().any(|target| {
-                            target.current.is_some()
-                                && target.next.is_some()
-                                && target.current != target.next
-                                && target.current != target.expected
-                        });
-                        assert_eq!(merged.is_none(), conflict, "{}", case());
-                        let Some(merged) = merged else {
-                            superseded += 1;
-                            continue;
-                        };
-                        accepted += 1;
-                        assert!(current.is_empty() || !merged.is_empty(), "last status dropped: {}", case());
-                        // The version keeps its statuses if none would be left.
-                        let settles_nothing = targets.iter().all(|target| match (&target.current, &target.next) {
-                            (Some(_), Some(_)) => false,
-                            (Some(_), None) => target.owed == Some(false),
-                            (None, Some(_)) => target.expected.is_some() && target.owed != Some(true),
-                            (None, None) => true,
-                        });
-                        for (arn, target) in arns.iter().zip(targets) {
-                            let given_up_since = target.current.is_none() && target.expected.is_some();
-                            let stored = match (&target.current, &target.next) {
-                                _ if settles_nothing => target.current.as_ref(),
-                                (_, Some(_)) if given_up_since && target.owed != Some(true) => None,
-                                (_, Some(next)) => Some(next),
-                                (Some(_), None) if target.owed == Some(false) => None,
-                                (current, None) => current.as_ref(),
-                            };
-                            assert_eq!(merged.get(*arn), stored, "{arn}: {}", case());
-
-                            if target.current.is_some() && target.owed != Some(false) {
-                                assert!(merged.contains_key(*arn), "{arn} may be owed and vanished: {}", case());
+                        // The status that stays or is written for one target,
+                        // and whether a newer one supersedes the result.
+                        let settle = |target: &Target| match (&target.current, &target.next) {
+                            (Some(current), Some(next)) if target.current == target.expected || current == next => {
+                                (Some(next.clone()), false)
                             }
-                            if given_up_since && target.owed != Some(true) {
-                                assert!(!merged.contains_key(*arn), "{arn} was given up and is back: {}", case());
+                            (Some(current), next) => (Some(current.clone()), next.is_some()),
+                            (None, Some(next)) if target.expected.is_none() || target.owed == Some(true) => {
+                                (Some(next.clone()), false)
+                            }
+                            (None, _) => (None, false),
+                        };
+                        let served = |target: &Target| target.owed != Some(false);
+                        // Targets that are not owed count only if no other one
+                        // has a status, and then only those already recorded.
+                        let others = targets.iter().any(|target| served(target) && settle(target).0.is_some());
+                        for (arn, target) in arns.iter().zip(targets) {
+                            let (status, newer) = if served(target) || (!others && target.current.is_some()) {
+                                settle(target)
+                            } else {
+                                (None, false)
+                            };
+                            assert_eq!(merged.statuses.get(*arn), status.as_ref(), "{arn}: {}", case());
+                            assert_eq!(merged.superseded.contains(*arn), newer, "{arn}: {}", case());
+
+                            if target.current.is_some() && served(target) {
+                                assert!(status.is_some(), "{arn} may be owed and vanished: {}", case());
+                            }
+                            if target.current.is_none() && target.expected.is_some() && target.owed != Some(true) {
+                                assert!(status.is_none(), "{arn} was given up and is back: {}", case());
                             }
                             if target.current.is_some() && target.current != target.expected {
-                                let kept = merged.get(*arn).is_none_or(|stored| Some(stored) == target.current.as_ref());
+                                let kept = status.is_none() || status == target.current;
                                 assert!(kept, "newer status of {arn} overwritten: {}", case());
                             }
+                            superseded += usize::from(newer);
                         }
+                        assert!(current.is_empty() || !merged.statuses.is_empty(), "last status dropped: {}", case());
+                        // A target that is not owed cannot take a version back
+                        // from completed.
+                        let served_statuses: Vec<_> = targets
+                            .iter()
+                            .filter(|target| served(target))
+                            .filter_map(|target| settle(target).0)
+                            .collect();
+                        if others && served_statuses.iter().all(|status| *status == Completed) {
+                            assert!(merged.statuses.values().all(|status| *status == Completed), "{}", case());
+                        }
+                        checked += 1;
                     }
                 }
             }
         }
-        assert!(accepted > 0 && superseded > 0);
+        assert!(checked > 0 && superseded > 0);
     }
 
     #[test]

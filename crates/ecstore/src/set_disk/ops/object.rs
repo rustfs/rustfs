@@ -707,12 +707,15 @@ fn replication_writeback_statuses(eval_metadata: &HashMap<String, String>) -> Op
 }
 
 /// Decide a replication writeback against the version it is about to change:
-/// the metadata to store, or `PreconditionFailed` when it is superseded.
+/// the metadata to store, or `PreconditionFailed` when it is superseded: the
+/// version belongs to another generation, or newer results leave nothing of
+/// this one to record.
 ///
-/// The statuses are merged target by target (see
+/// Every target is decided on its own (see
 /// [`merge_replication_target_statuses`]), so what is stored can differ from
-/// what the attempt asked for. What it learned about the replica of a target it
-/// may not record stays true and is stored.
+/// what the attempt asked for. A newer status or stamp of a target supersedes
+/// what this attempt has for that target and nothing else. What it learned
+/// about the replica of a target that gets no status stays true and is stored.
 pub(crate) fn replication_writeback_metadata<'a>(
     object_info: &ObjectInfo,
     condition: &ReplicationStatusWritebackCondition,
@@ -738,64 +741,79 @@ pub(crate) fn replication_writeback_metadata<'a>(
                 && current.keys().all(|arn| expected.target_statuses.contains_key(arn))),
         "a writeback must expect a status for exactly the targets its generation covers"
     );
-    let next = eval_metadata.and_then(replication_writeback_statuses);
-    let merged = match next.as_ref() {
-        Some(next) => Some(
-            merge_replication_target_statuses(&current, &expected.target_statuses, next, expected.owed_targets.as_ref())
-                .ok_or(Error::PreconditionFailed)?,
-        ),
-        // Without a status to record, any change of one supersedes it.
-        None if current
-            .iter()
-            .any(|(arn, status)| expected.target_statuses.get(arn) != Some(status)) =>
-        {
-            return Err(Error::PreconditionFailed);
-        }
-        None => None,
-    };
-    let metadata_is_current = expected.resync_stamps.iter().all(|(arn, expected)| {
-        replication_writeback_metadata_matches(
-            object_info,
-            eval_metadata,
-            rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX,
-            arn,
-            expected.as_deref(),
-        )
-    }) && expected.target_version_ledger.iter().all(|(arn, expected)| {
-        replication_writeback_metadata_matches(
-            object_info,
-            eval_metadata,
+    let stamps = [
+        (rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX, &expected.resync_stamps),
+        (
             rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
-            arn,
-            expected.as_deref(),
-        )
-    }) && expected.expired_retention_rejections.iter().all(|(arn, expected)| {
-        replication_writeback_metadata_matches(
-            object_info,
-            eval_metadata,
+            &expected.target_version_ledger,
+        ),
+        (
             rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
-            arn,
-            expected.as_deref(),
-        )
-    });
-    if !metadata_is_current {
-        return Err(Error::PreconditionFailed);
-    }
+            &expected.expired_retention_rejections,
+        ),
+    ];
+    let stamps = || {
+        stamps
+            .into_iter()
+            .flat_map(|(prefix, expected)| expected.iter().map(move |(arn, expected)| (prefix, arn, expected)))
+    };
+    let newer_stamps: HashSet<(&str, &String)> = stamps()
+        .filter(|(prefix, arn, expected)| {
+            !replication_writeback_metadata_matches(object_info, eval_metadata, prefix, arn, expected.as_deref())
+        })
+        .map(|(prefix, arn, _)| (prefix, arn))
+        .collect();
+    let Some(mut next) = eval_metadata.and_then(replication_writeback_statuses) else {
+        // Without a status to record, any newer status or stamp supersedes it.
+        let changed = current
+            .iter()
+            .any(|(arn, status)| expected.target_statuses.get(arn) != Some(status));
+        return if changed || !newer_stamps.is_empty() {
+            Err(Error::PreconditionFailed)
+        } else {
+            Ok(eval_metadata.map(Cow::Borrowed))
+        };
+    };
     let Some(eval_metadata) = eval_metadata else {
         return Ok(None);
     };
-    let Some(merged) = merged.filter(|merged| next.as_ref() != Some(merged)) else {
+    // A status and the stamps written with it belong together: a newer stamp
+    // of a target that has a status supersedes the status too.
+    let mut superseded: HashSet<String> = newer_stamps
+        .iter()
+        .filter(|(_, arn)| current.contains_key(*arn))
+        .map(|(_, arn)| (*arn).clone())
+        .collect();
+    let requested = next.clone();
+    next.retain(|arn, _| !superseded.contains(arn));
+    let merged = merge_replication_target_statuses(&current, &expected.target_statuses, &next, expected.owed_targets.as_ref());
+    superseded.extend(merged.superseded);
+    if merged.statuses == requested && newer_stamps.is_empty() {
         return Ok(Some(Cow::Borrowed(eval_metadata)));
-    };
-    let mut state = crate::bucket::replication::ReplicationState::default();
-    state.merge_target_statuses(&merged);
+    }
+
     let mut stored = eval_metadata.clone();
+    let mut records_something = merged.statuses != current;
+    for (prefix, arn, _) in stamps() {
+        let suffix = format!("{prefix}{arn}");
+        if superseded.contains(arn) || newer_stamps.contains(&(prefix, arn)) {
+            rustfs_utils::http::remove_str(&mut stored, &suffix);
+        } else {
+            records_something |= replication_writeback_metadata_value(&object_info.user_defined, prefix, arn)
+                != replication_writeback_metadata_value(eval_metadata, prefix, arn);
+        }
+    }
+    if !superseded.is_empty() && !records_something {
+        return Err(Error::PreconditionFailed);
+    }
+    let mut state = crate::bucket::replication::ReplicationState::default();
+    state.merge_target_statuses(&merged.statuses);
     match state.replication_status_internal {
         Some(status) => {
             rustfs_utils::http::insert_str(&mut stored, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, status);
         }
         None => {
-            rustfs_utils::http::metadata_compat::remove_str(&mut stored, rustfs_utils::http::SUFFIX_REPLICATION_STATUS);
+            rustfs_utils::http::remove_str(&mut stored, rustfs_utils::http::SUFFIX_REPLICATION_STATUS);
         }
     }
     Ok(Some(Cow::Owned(stored)))
@@ -1634,6 +1652,38 @@ mod replication_status_writeback_tests {
                 None,
             ),
             ("no target left", both, "", "", "arn:a=COMPLETED;arn:b=COMPLETED;", None),
+            (
+                "newer status of one target only",
+                both,
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                "",
+                "arn:a=FAILED;arn:b=COMPLETED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "newer status of a target that is not owed",
+                both,
+                "arn:a=PENDING;arn:b=PENDING;arn:gone=FAILED;",
+                "",
+                "arn:a=COMPLETED;arn:b=COMPLETED;arn:gone=COMPLETED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "result of a target that is not owed",
+                both,
+                "arn:a=COMPLETED;arn:b=COMPLETED;arn:gone=PENDING;",
+                "",
+                "arn:gone=FAILED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "only targets that are not owed are left",
+                Some(""),
+                "arn:gone=PENDING;",
+                "",
+                "arn:a=FAILED;arn:gone=FAILED;",
+                Some("arn:gone=FAILED;"),
+            ),
         ] {
             let mut metadata = HashMap::new();
             rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, next.to_string());
@@ -22106,7 +22156,7 @@ mod metadata_mutation_generation_tests {
             )
             .await
             .expect("same-generation status commit should succeed");
-        let rejected = set_disks
+        set_disks
             .put_object_metadata(
                 bucket,
                 status_object,
@@ -22121,16 +22171,19 @@ mod metadata_mutation_generation_tests {
                 },
             )
             .await
-            .expect_err("pending writeback must not revert a newer same-generation target status");
-        assert!(matches!(rejected, Error::PreconditionFailed));
+            .expect("the newer status of one target must not discard the result for the other");
         let current = set_disks
             .get_object_info(bucket, status_object, &ObjectOptions::default())
             .await
             .expect("newer status should remain readable");
-        assert_eq!(current.replication_status_internal.as_deref(), Some(completed_status.as_str()));
+        assert_eq!(
+            current.replication_state().targets,
+            crate::bucket::replication::replication_statuses_map(&completed_status),
+            "pending writeback must not revert a newer same-generation target status"
+        );
         assert_eq!(
             rustfs_utils::http::get_str(current.user_defined.as_ref(), &stamp_suffix).as_deref(),
-            Some("old-stamp")
+            Some("new-stamp")
         );
 
         // A newer same-generation resync stamp must also reject the pending writeback.
