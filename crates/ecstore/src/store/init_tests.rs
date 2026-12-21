@@ -8370,16 +8370,19 @@ fn data_movement_real_copies_keep_historical_publication_and_converge() {
             rustfs_rio::HashReader::from_stream(reader.stream, actual_size, actual_size, None, None, false)
                 .expect("real materialized Copy body"),
         ));
-        let copied_version = uuid::Uuid::new_v4();
-        let copied_opts = ObjectOptions {
-            version_id: Some(copied_version.to_string()),
+        // Let Copy assign the version. A caller-selected ID reserves its original
+        // set, while this test needs an ordinary version that can move between pools.
+        let mut copied_opts = ObjectOptions {
             write_completion: crate::object_api::WriteCompletion::TailDrained,
             ..versioned.clone()
         };
-        store
+        let copied = store
             .copy_object(&bucket, object, &copied_bucket, copied_object, &mut copy_info, &exact, &copied_opts)
             .await
             .expect("actual cross-bucket/key full Copy producer");
+        let copied_version = copied.version_id.expect("versioned Copy assigns a version ID");
+        assert!(!copied_version.is_nil());
+        copied_opts.version_id = Some(copied_version.to_string());
         let full_copy = store.pools[0]
             .get_object_info(&copied_bucket, copied_object, &copied_opts)
             .await
