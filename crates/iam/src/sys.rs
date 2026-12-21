@@ -1451,11 +1451,14 @@ where
     /// expired account remains readable and renewable; request authentication
     /// must use the strict claim paths instead.
     async fn get_account_with_claims_allow_expired(&self, access_key: &str) -> Result<(UserIdentity, HashMap<String, Value>)> {
-        let Some(acc) = self.store.get_user(access_key).await else {
+        let Some(mut acc) = self.store.get_user(access_key).await else {
             return Err(IamError::NoSuchAccount(access_key.to_string()));
         };
 
         let m = crate::manager::extract_jwt_claims_allow_expired(&acc)?;
+        if acc.credentials.is_service_account() {
+            crate::manager::hydrate_expiration_from_claims(&mut acc.credentials, &m);
+        }
 
         Ok((acc, m))
     }

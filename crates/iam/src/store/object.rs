@@ -942,6 +942,9 @@ impl ObjectStore {
 
             match claims_result {
                 Ok(claims) => {
+                    if user_type == UserType::Svc {
+                        crate::manager::hydrate_expiration_from_claims(&mut u.credentials, &claims);
+                    }
                     u.credentials.claims = Some(claims);
                 }
                 Err(err) => {
@@ -1273,7 +1276,9 @@ impl Store for ObjectStore {
             identity.credentials.access_key = name.to_owned();
         }
         if identity.credentials.claims.is_none() && !identity.credentials.session_token.is_empty() {
-            identity.credentials.claims = Some(extract_jwt_claims_allow_expired(&identity)?);
+            let claims = extract_jwt_claims_allow_expired(&identity)?;
+            crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
+            identity.credentials.claims = Some(claims);
         }
         let claim_parent_matches = identity
             .credentials
@@ -2843,6 +2848,7 @@ mod tests {
         parent_user: &str,
         secret_key: &str,
         expired_at: time::OffsetDateTime,
+        stored_expiration: Option<time::OffsetDateTime>,
     ) -> crate::store::UserIdentity {
         let claims = std::collections::HashMap::from([
             ("accessKey".to_owned(), serde_json::Value::String(access_key.to_owned())),
@@ -2858,7 +2864,7 @@ mod tests {
             access_key: access_key.to_owned(),
             secret_key: secret_key.to_owned(),
             session_token,
-            expiration: Some(expired_at),
+            expiration: stored_expiration,
             parent_user: parent_user.to_owned(),
             status: rustfs_policy::auth::ACCOUNT_ON.to_owned(),
             claims: None,
@@ -2889,16 +2895,38 @@ mod tests {
             .await
             .expect("seed IAM format config");
         let access_key = "sa-expired-reload";
+        let legacy_access_key = "sa-expired-legacy-no-expiration";
         let expired_at = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
         store
             .save_user_identity(
                 access_key,
                 UserType::Svc,
-                test_expired_service_account_identity(access_key, "alice", "expiredServiceSecret123", expired_at),
+                test_expired_service_account_identity(
+                    access_key,
+                    "alice",
+                    "expiredServiceSecret123",
+                    expired_at,
+                    Some(expired_at),
+                ),
                 None,
             )
             .await
             .expect("persist expired service account");
+        store
+            .save_user_identity(
+                legacy_access_key,
+                UserType::Svc,
+                test_expired_service_account_identity(
+                    legacy_access_key,
+                    "alice",
+                    "expiredLegacyServiceSecret123",
+                    expired_at,
+                    None,
+                ),
+                None,
+            )
+            .await
+            .expect("persist legacy service account without stored expiration");
         store
             .save_mapped_policy(access_key, UserType::Svc, false, MappedPolicy::new("readonly"), None)
             .await
@@ -2918,6 +2946,18 @@ mod tests {
                 .and_then(|parent| parent.as_str()),
             Some("alice")
         );
+        let loaded_legacy = store
+            .load_user_identity(legacy_access_key, UserType::Svc)
+            .await
+            .expect("legacy expired service account identity should load");
+        assert_eq!(
+            loaded_legacy
+                .credentials
+                .expiration
+                .map(|expiration| expiration.unix_timestamp()),
+            Some(expired_at.unix_timestamp()),
+            "the verified token exp backfills the missing stored expiration"
+        );
         let (revision_identity, _) = store
             .service_account_revision(access_key)
             .await
@@ -2933,6 +2973,15 @@ mod tests {
         assert!(
             iam.get_user(access_key).await.is_some(),
             "initial load_all must retain the expired service account"
+        );
+        let (legacy_cached, legacy_valid) = iam
+            .check_key(legacy_access_key)
+            .await
+            .expect("legacy expired service account key lookup should resolve");
+        assert!(legacy_cached.is_some());
+        assert!(
+            !legacy_valid,
+            "a legacy service account with no stored expiration must fail key validation when its signed token exp is past"
         );
         iam.load_service_account(access_key)
             .await

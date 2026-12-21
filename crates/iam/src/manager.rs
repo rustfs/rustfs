@@ -1009,7 +1009,7 @@ where
             .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
             .await?;
 
-        self.update_user_with_claims(&u.credentials.access_key, u.clone())?;
+        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
 
         Ok(updated_at)
     }
@@ -1159,7 +1159,7 @@ where
         self.api
             .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
             .await?;
-        self.update_user_with_claims(&u.credentials.access_key, u.clone())?;
+        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
 
         Ok(updated_at)
     }
@@ -1755,7 +1755,7 @@ where
             .upsert_regular_user(access_key, &mut user_entry, allow_status_change)
             .await?;
 
-        self.update_user_with_claims(access_key, user_entry)?;
+        self.update_user_with_claims(access_key, user_entry, false)?;
 
         Ok((updated_at, secret_changed, parent_guard))
     }
@@ -2030,7 +2030,7 @@ where
 
         self.api.save_regular_user_revision(access_key, &u, Some(&revision)).await?;
 
-        self.update_user_with_claims(access_key, u)?;
+        self.update_user_with_claims(access_key, u, false)?;
         Ok((updated_at, status, parent_guard))
     }
 
@@ -2053,7 +2053,7 @@ where
             .save_regular_user_revision(access_key, &user_identity, Some(&revision))
             .await?;
 
-        self.update_user_with_claims(access_key, user_identity)
+        self.update_user_with_claims(access_key, user_identity, false)
     }
 
     pub async fn set_user_status(&self, access_key: &str, status: AccountStatus) -> Result<OffsetDateTime> {
@@ -2108,16 +2108,18 @@ where
             .save_regular_user_revision(access_key, &user_entry, Some(&revision))
             .await?;
 
-        self.update_user_with_claims(access_key, user_entry)?;
+        self.update_user_with_claims(access_key, user_entry, false)?;
 
         Ok(updated_at)
     }
 
-    fn update_user_with_claims(&self, k: &str, u: UserIdentity) -> Result<()> {
+    fn update_user_with_claims(&self, k: &str, u: UserIdentity, is_service_account: bool) -> Result<()> {
         let mut u = u;
         if !u.credentials.session_token.is_empty() {
-            u.credentials.claims = Some(if u.credentials.is_service_account() || u.credentials.is_expired() {
-                extract_jwt_claims_allow_expired(&u)?
+            u.credentials.claims = Some(if is_service_account {
+                let claims = extract_jwt_claims_allow_expired(&u)?;
+                hydrate_expiration_from_claims(&mut u.credentials, &claims);
+                claims
             } else if u.credentials.expiration.is_none() {
                 extract_jwt_claims_allow_missing_exp(&u)?
             } else {
@@ -2125,7 +2127,7 @@ where
             });
         }
 
-        if u.credentials.is_temp() && !u.credentials.is_service_account() {
+        if u.credentials.is_temp() && !is_service_account {
             self.cache.add_or_update_sts_account(k, &u, OffsetDateTime::now_utc());
         } else {
             self.cache.add_or_update_user(k, &u, OffsetDateTime::now_utc());
@@ -2805,6 +2807,17 @@ pub fn extract_jwt_claims(u: &UserIdentity) -> Result<HashMap<String, Value>> {
         }
     }
     Err(Error::other("unable to extract claims"))
+}
+
+/// Backfill a legacy service account's missing stored expiration from its verified
+/// signed token so `Credentials::is_expired()`/`check_key()` cannot accept it.
+pub fn hydrate_expiration_from_claims(credentials: &mut Credentials, claims: &HashMap<String, Value>) {
+    if credentials.expiration.is_none()
+        && let Some(exp) = claims.get("exp").and_then(Value::as_i64)
+        && let Ok(expiration) = OffsetDateTime::from_unix_timestamp(exp)
+    {
+        credentials.expiration = Some(expiration);
+    }
 }
 
 pub fn extract_jwt_claims_allow_missing_exp(u: &UserIdentity) -> Result<HashMap<String, Value>> {
@@ -3562,13 +3575,11 @@ mod tests {
         let cache = build_test_iam_cache(FailingInitialLoadStore);
         let access_key = "EXPIREDSERVICE01";
         let secret_key = "expiredServiceSecret123";
+        let expired_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
         let metadata = HashMap::from([
             ("parent".to_string(), Value::String("parent-user".to_string())),
             (iam_policy_claim_name_sa().to_string(), Value::String(INHERITED_POLICY_TYPE.to_string())),
-            (
-                "exp".to_string(),
-                Value::Number((OffsetDateTime::now_utc().unix_timestamp() - 3600).into()),
-            ),
+            ("exp".to_string(), Value::Number(expired_at.unix_timestamp().into())),
         ]);
         let credentials = Credentials {
             access_key: access_key.to_string(),
@@ -3577,12 +3588,12 @@ mod tests {
             status: auth::ACCOUNT_ON.to_string(),
             parent_user: "parent-user".to_string(),
             expiration: None,
-            claims: Some(metadata),
+            claims: None,
             ..Default::default()
         };
 
         cache
-            .update_user_with_claims(access_key, UserIdentity::new(credentials))
+            .update_user_with_claims(access_key, UserIdentity::new(credentials), true)
             .expect("expired service account token with no stored expiration should cache");
 
         let snapshot = cache.cache.snapshot();
@@ -3591,6 +3602,12 @@ mod tests {
             cached.credentials.claims.as_ref().and_then(|claims| claims.get("parent")),
             Some(&json!("parent-user"))
         );
+        assert_eq!(
+            cached.credentials.expiration.map(|expiration| expiration.unix_timestamp()),
+            Some(expired_at.unix_timestamp()),
+            "the verified token exp backfills the missing expiration"
+        );
+        assert!(!cached.credentials.is_valid(), "a hydrated expired service account must not authenticate");
     }
 
     #[tokio::test]
