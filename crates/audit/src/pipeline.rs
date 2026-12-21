@@ -14,8 +14,8 @@
 
 use crate::{AuditEntry, AuditResult, observability, system::AuditTargetMetricSnapshot};
 use rustfs_targets::{
-    BuiltinPluginRuntimeAdapter, PluginRuntimeAdapter, ReplayEvent, ReplayWorkerManager, RuntimeActivation, SharedTarget, Target,
-    target::EntityTarget,
+    BuiltinPluginRuntimeAdapter, OpenedActivation, PluginRuntimeAdapter, PreparedActivation, ReplayEvent, ReplayWorkerManager,
+    RuntimeActivation, SharedTarget, Target, target::EntityTarget,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -402,7 +402,7 @@ impl AuditRuntimeView {
 pub struct AuditRuntimeFacade {
     registry: Arc<Mutex<crate::AuditRegistry>>,
     replay_workers: Arc<RwLock<ReplayWorkerManager>>,
-    runtime_adapter: Arc<dyn PluginRuntimeAdapter<AuditEntry>>,
+    runtime_adapter: Arc<BuiltinPluginRuntimeAdapter<AuditEntry>>,
 }
 
 impl AuditRuntimeFacade {
@@ -556,6 +556,48 @@ impl AuditRuntimeFacade {
         targets: Vec<Box<dyn Target<AuditEntry> + Send + Sync>>,
     ) -> RuntimeActivation<AuditEntry> {
         self.runtime_adapter.activate_with_replay(targets).await
+    }
+
+    pub async fn prepare_targets(
+        &self,
+        targets: Vec<Box<dyn Target<AuditEntry> + Send + Sync>>,
+    ) -> PreparedActivation<AuditEntry> {
+        self.runtime_adapter.prepare_targets(targets).await
+    }
+
+    pub fn open_prepared_stores(
+        &self,
+        prepared: PreparedActivation<AuditEntry>,
+    ) -> (OpenedActivation<AuditEntry>, PreparedActivation<AuditEntry>) {
+        self.runtime_adapter.open_prepared_stores(prepared)
+    }
+
+    pub fn try_activate_prepared(
+        &self,
+        opened: OpenedActivation<AuditEntry>,
+    ) -> (RuntimeActivation<AuditEntry>, PreparedActivation<AuditEntry>) {
+        self.runtime_adapter.try_activate_prepared(opened)
+    }
+
+    pub async fn close_prepared(&self, prepared: PreparedActivation<AuditEntry>) -> AuditResult<()> {
+        self.runtime_adapter
+            .close_prepared(prepared)
+            .await
+            .map_err(crate::AuditError::Target)
+    }
+
+    pub async fn close_opened(&self, opened: OpenedActivation<AuditEntry>) -> AuditResult<()> {
+        self.runtime_adapter
+            .close_opened(opened)
+            .await
+            .map_err(crate::AuditError::Target)
+    }
+
+    pub async fn close_activation(&self, activation: RuntimeActivation<AuditEntry>) -> AuditResult<()> {
+        self.runtime_adapter
+            .close_compat_activation(activation)
+            .await
+            .map_err(crate::AuditError::Target)
     }
 
     pub async fn stop_replay_workers(&self) {

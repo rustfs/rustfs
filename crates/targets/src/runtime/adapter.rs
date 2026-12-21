@@ -360,6 +360,15 @@ where
         let mut replay_workers = ReplayWorkerManager::new();
         self.shutdown(&mut runtime, &mut replay_workers).await
     }
+
+    pub async fn close_opened(&self, opened: OpenedActivation<E>) -> Result<(), TargetError> {
+        let mut runtime = TargetRuntimeManager::new();
+        for target in opened.targets {
+            runtime.add_arc(target);
+        }
+        let mut replay_workers = ReplayWorkerManager::new();
+        self.shutdown(&mut runtime, &mut replay_workers).await
+    }
 }
 
 #[async_trait]

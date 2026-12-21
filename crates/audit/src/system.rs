@@ -103,11 +103,10 @@ impl AuditSystem {
     }
 
     async fn clear_runtime_targets(&self) -> AuditResult<()> {
-        self.shutdown_runtime_targets().await?;
-
+        let shutdown_result = self.shutdown_runtime_targets().await;
         let mut state = self.state.write().await;
         *state = AuditSystemState::Stopped;
-        Ok(())
+        shutdown_result
     }
 
     async fn commit_runtime_targets(
@@ -130,18 +129,51 @@ impl AuditSystem {
             "audit system state"
         );
 
-        // Stop-before-start (backlog#970): tear down the existing replay workers
-        // and close the currently installed targets *before* activating the new
-        // set. Activation spawns fresh replay workers for store-backed targets,
-        // so if the old workers were still running they would drain the same
-        // persistent queue concurrently with the new ones and re-deliver
-        // entries. Shutting the old runtime down first keeps at most one active
-        // worker per store across a reload. `replace_targets` performs a second
-        // (now no-op) shutdown before installing, which is idempotent.
-        self.shutdown_runtime_targets().await?;
+        // Stage and validate the replacement runtime before touching the old one, so a
+        // target preparation or store-open failure rolls back without leaving a running
+        // system with an empty or partial target registry.
+        let facade = self.runtime_facade();
+        let prepared = facade.prepare_targets(targets).await;
+        if let Some(summary) = prepared.failure_summary() {
+            if let Err(err) = facade.close_prepared(prepared).await {
+                error!(error = %err, "Failed to close rejected audit targets");
+            }
+            return Err(crate::AuditError::Target(rustfs_targets::TargetError::Initialization(summary)));
+        }
+        let (opened, rejected) = facade.open_prepared_stores(prepared);
+        if let Some(summary) = rejected.failure_summary() {
+            if let Err(err) = facade.close_opened(opened).await {
+                error!(error = %err, "Failed to close staged audit targets");
+            }
+            if let Err(err) = facade.close_prepared(rejected).await {
+                error!(error = %err, "Failed to close rejected audit targets");
+            }
+            return Err(crate::AuditError::Target(rustfs_targets::TargetError::Initialization(summary)));
+        }
+        if let Err(err) = facade.close_prepared(rejected).await {
+            error!(error = %err, "Failed to close empty rejected audit target set");
+        }
 
-        let activation = self.runtime_facade().activate_targets_with_replay(targets).await;
-        self.runtime_facade().replace_targets(activation).await?;
+        // Stop-before-start (backlog#970): do not start replacement replay workers
+        // while the previous generation's workers can still drain the same stores.
+        facade.stop_replay_workers().await;
+        let (activation, activation_rejected) = facade.try_activate_prepared(opened);
+        if let Some(summary) = activation_rejected.failure_summary() {
+            if let Err(err) = facade.close_activation(activation).await {
+                error!(error = %err, "Failed to close rejected audit activation");
+            }
+            if let Err(err) = facade.close_prepared(activation_rejected).await {
+                error!(error = %err, "Failed to close rejected audit targets");
+            }
+            return Err(crate::AuditError::Target(rustfs_targets::TargetError::Initialization(summary)));
+        }
+        if let Err(err) = facade.close_prepared(activation_rejected).await {
+            error!(error = %err, "Failed to close empty rejected audit target set");
+        }
+
+        // Replacing the runtime stops the now-idle old workers, logs any old-target
+        // close errors, and installs the fully staged new generation.
+        facade.replace_targets(activation).await?;
 
         let mut state = self.state.write().await;
         *state = final_state;
@@ -198,12 +230,26 @@ impl AuditSystem {
         }
 
         match self.create_targets_from_config(&config).await {
-            Ok(targets) => {
-                // State is already `Starting` (claimed atomically above).
-                self.commit_runtime_targets(targets, AuditSystemState::Running).await?;
-                info_audit_state("running", None, None);
-                Ok(())
-            }
+            Ok(targets) => match self.commit_runtime_targets(targets, AuditSystemState::Running).await {
+                Ok(()) => {
+                    info_audit_state("running", None, None);
+                    Ok(())
+                }
+                Err(e) => {
+                    error!(
+                        event = EVENT_AUDIT_SYSTEM_STATE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_SYSTEM,
+                        state = "stopped",
+                        reason = "runtime_activation_failed",
+                        error = %e,
+                        "Failed to activate audit runtime"
+                    );
+                    let mut state = self.state.write().await;
+                    *state = AuditSystemState::Stopped;
+                    Err(e)
+                }
+            },
             Err(e) => {
                 error!(
                     event = EVENT_AUDIT_SYSTEM_STATE,
@@ -490,17 +536,29 @@ impl AuditSystem {
         };
 
         match self.create_targets_from_config(&new_config).await {
-            Ok(targets) => {
-                self.commit_runtime_targets(targets, final_state).await?;
-                info!(
-                    event = EVENT_AUDIT_CONFIG_RELOADED,
-                    component = LOG_COMPONENT_AUDIT,
-                    subsystem = LOG_SUBSYSTEM_SYSTEM,
-                    state = "reloaded",
-                    "audit config reload"
-                );
-                Ok(())
-            }
+            Ok(targets) => match self.commit_runtime_targets(targets, final_state).await {
+                Ok(()) => {
+                    info!(
+                        event = EVENT_AUDIT_CONFIG_RELOADED,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_SYSTEM,
+                        state = "reloaded",
+                        "audit config reload"
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    error!(
+                        event = EVENT_AUDIT_CONFIG_RELOADED,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_SYSTEM,
+                        state = "reload_failed",
+                        error = %e,
+                        "Failed to reload audit configuration"
+                    );
+                    Err(e)
+                }
+            },
             Err(e) => {
                 error!(
                     event = EVENT_AUDIT_CONFIG_RELOADED,
@@ -723,6 +781,59 @@ mod tests {
             .expect("concurrent start deadlocked (backlog#978 regression)");
 
         assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn failed_activation_preserves_existing_runtime_targets() {
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook");
+        let old_observer = old.clone();
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        let failing = MockTarget::new("new", "webhook").with_init_failures(1);
+        let failing_observer = failing.clone();
+        let result = system
+            .commit_runtime_targets(vec![Box::new(failing)], AuditSystemState::Running)
+            .await;
+
+        assert!(result.is_err(), "activation failure must be returned");
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        assert_eq!(system.list_targets().await, vec!["old:webhook".to_string()]);
+        assert_eq!(old_observer.close_call_count(), 0, "old target must not be closed");
+        assert_eq!(failing_observer.close_call_count(), 1, "staged target is closed on rollback");
+    }
+
+    #[tokio::test]
+    async fn empty_reload_close_failure_does_not_leave_running_without_targets() {
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook").with_close_failures(usize::MAX);
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        let result = system
+            .reload_config(rustfs_config::server_config::Config(HashMap::new()))
+            .await;
+
+        assert!(result.is_err(), "the close failure must be reported");
+        assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+        assert!(system.list_targets().await.is_empty());
+        assert!(
+            matches!(system.dispatch(Arc::new(AuditEntry::default())).await, Err(AuditError::NotInitialized(_))),
+            "a stopped system must reject dispatch rather than silently accepting it"
+        );
     }
 
     /// backlog#970: a reload/commit must tear down the previous replay workers
