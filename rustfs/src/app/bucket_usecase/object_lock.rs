@@ -90,7 +90,7 @@ fn validate_default_retention_configuration(default_retention: &PersistedDefault
     Ok(())
 }
 
-fn validate_object_lock_configuration_input(input_cfg: &ObjectLockConfiguration) -> S3Result<()> {
+pub(crate) fn validate_object_lock_configuration_input(input_cfg: &ObjectLockConfiguration) -> S3Result<()> {
     let enabled = input_cfg.object_lock_enabled.as_deref();
     if enabled != Some("Enabled") {
         return Err(invalid_object_lock_configuration(

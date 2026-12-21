@@ -66,6 +66,8 @@ native_routes!(
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
     get_v3_version_check::GetV3VersionCheck,
     get_v4_buckets_by_bucket_lifecycle_hourly::GetV4BucketsByBucketLifecycleHourly,
+    get_v4_heal_delete_residue::GetV4HealDeleteResidue,
+    get_v4_heal_delete_residue_inspect::GetV4HealDeleteResidueInspect,
     get_v4_heal_mrf_cluster::GetV4HealMrfCluster,
     get_v4_heal_mrf_cluster_responsibilities::GetV4HealMrfClusterResponsibilities,
     get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::GetV4HealMrfClusterResponsibilitiesByNodeIdById,
@@ -78,6 +80,7 @@ native_routes!(
     post_v3_replication_replica_metadata_by_bucket::PostV3ReplicationReplicaMetadataByBucket,
     post_v3_replication_replica_tags_by_bucket::PostV3ReplicationReplicaTagsByBucket,
     post_v4_account_permissions::PostV4AccountPermissions,
+    post_v4_heal_delete_residue_discard::PostV4HealDeleteResidueDiscard,
     post_v4_heal_mrf_cluster_responsibilities_actions::PostV4HealMrfClusterResponsibilitiesActions,
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
     put_v3_site_replication_peer_remove_v2::PutV3SiteReplicationPeerRemoveV2,
@@ -127,8 +130,8 @@ mod tests {
             ],
             "unexpected routes on the control-plane catch-all"
         );
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 12);
-        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 18);
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 14);
+        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 19);
         assert_eq!(ROWS.len() + deferred.len(), added.len());
 
         for record in added {

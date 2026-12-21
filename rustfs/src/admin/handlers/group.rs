@@ -336,8 +336,6 @@ impl Operation for SetGroupStatus {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::EnableGroupAdminAction)]).await?;
-
         let query = {
             if let Some(query) = req.uri().query() {
                 let input: GroupQuery =
@@ -352,47 +350,35 @@ impl Operation for SetGroupStatus {
             return Err(s3_error!(InvalidArgument, "group is required"));
         }
 
+        let status = query
+            .status
+            .as_deref()
+            .ok_or_else(|| s3_error!(InvalidArgument, "status is required"))?;
+        let (enabled, action) = match status {
+            "enabled" => (true, AdminAction::EnableGroupAdminAction),
+            "disabled" => (false, AdminAction::DisableGroupAdminAction),
+            _ => return Err(s3_error!(InvalidArgument, "invalid status")),
+        };
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
-        let updated_at = if let Some(status) = query.status.as_deref() {
-            match status {
-                "enabled" => iam_store.set_group_status(&query.group, true).await.map_err(|e| {
-                    warn!(
-                        event = EVENT_ADMIN_GROUP_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_GROUP,
-                        action = "set_group_status",
-                        group = %query.group,
-                        status = "enabled",
-                        result = "update_failed",
-                        error = ?e,
-                        "admin group state"
-                    );
-                    iam_error_to_s3_error(e)
-                })?,
-                "disabled" => iam_store.set_group_status(&query.group, false).await.map_err(|e| {
-                    warn!(
-                        event = EVENT_ADMIN_GROUP_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_GROUP,
-                        action = "set_group_status",
-                        group = %query.group,
-                        status = "disabled",
-                        result = "update_failed",
-                        error = ?e,
-                        "admin group state"
-                    );
-                    iam_error_to_s3_error(e)
-                })?,
-                _ => {
-                    return Err(s3_error!(InvalidArgument, "invalid status"));
-                }
-            }
-        } else {
-            return Err(s3_error!(InvalidArgument, "status is required"));
-        };
+        let updated_at = iam_store.set_group_status(&query.group, enabled).await.map_err(|e| {
+            warn!(
+                event = EVENT_ADMIN_GROUP_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_GROUP,
+                result = "update_failed",
+                action = "set_group_status",
+                group = %query.group,
+                status,
+                error = %e,
+                "admin group state"
+            );
+            iam_error_to_s3_error(e)
+        })?;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "group-info".to_string(),
@@ -400,10 +386,10 @@ impl Operation for SetGroupStatus {
                 update_req: GroupAddRemove {
                     group: query.group.clone(),
                     members: vec![],
-                    status: if matches!(query.status.as_deref(), Some("disabled")) {
-                        GroupStatus::Disabled
-                    } else {
+                    status: if enabled {
                         GroupStatus::Enabled
+                    } else {
+                        GroupStatus::Disabled
                     },
                     is_remove: false,
                 },
@@ -866,7 +852,13 @@ mod tests {
             .await
             .expect("seed IAM format");
         let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
-        for key in ["group-adder", "group-remover", "group-member"] {
+        for key in [
+            "group-adder",
+            "group-remover",
+            "group-member",
+            "group-enabler",
+            "group-disabler",
+        ] {
             iam.create_user(
                 key,
                 &AddOrUpdateUserReq {
@@ -881,6 +873,8 @@ mod tests {
         for (key, allow, deny) in [
             ("group-adder", "admin:AddUserToGroup", "admin:RemoveUserFromGroup"),
             ("group-remover", "admin:RemoveUserFromGroup", "admin:AddUserToGroup"),
+            ("group-enabler", "admin:EnableGroup", "admin:DisableGroup"),
+            ("group-disabler", "admin:DisableGroup", "admin:EnableGroup"),
         ] {
             let document = serde_json::json!({"Version": "2012-10-17", "Statement": [
                 {"Effect": "Allow", "Action": [allow]}, {"Effect": "Deny", "Action": [deny]}
@@ -906,6 +900,31 @@ mod tests {
             ..Default::default()
         }));
         publish_test_app_context(context);
+
+        // GHSA-8279-3fg8-5gqr: status changes must authorize the selected direction before mutation.
+        for (key, status, allowed) in [
+            ("group-enabler", "disabled", false),
+            ("group-member", "disabled", false),
+            ("group-disabler", "disabled", true),
+            ("group-disabler", "enabled", false),
+            ("group-member", "enabled", false),
+            ("group-enabler", "enabled", true),
+        ] {
+            let before = iam.get_group_description("guardrail").await.expect("read group").status;
+            let uri = format!("/rustfs/admin/v3/set-group-status?group=guardrail&status={status}");
+            let req = crate::admin::operation::test_support::TestRequest::new(Method::PUT, uri.as_str())
+                .credentials(key, "group-user-secret", None)
+                .build();
+            let result = SetGroupStatus {}.call(req, Params::new()).await;
+            let after = iam.get_group_description("guardrail").await.expect("read group").status;
+            if allowed {
+                result.expect("matching status permission");
+                assert_eq!(after, status);
+            } else {
+                assert_eq!(result.expect_err("wrong status permission").code(), &S3ErrorCode::AccessDenied);
+                assert_eq!(after, before);
+            }
+        }
 
         for (key, remove, allowed) in [
             ("group-adder", true, false),
@@ -981,7 +1000,6 @@ mod tests {
             ("ListGroups", "ListGroupsAdminAction"),
             ("GetGroup", "GetGroupAdminAction"),
             ("DeleteGroup", "RemoveUserFromGroupAdminAction"),
-            ("SetGroupStatus", "EnableGroupAdminAction"),
         ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert_eq!(
@@ -1000,6 +1018,11 @@ mod tests {
             );
         }
 
+        let status = source_block(production, "impl Operation for SetGroupStatus");
+        assert_eq!(status.matches("authorize_admin_envelope(").count(), 1);
+        assert_eq!(status.matches("Action::AdminAction(").count(), 1);
+        assert!(status.contains("AdminAction::EnableGroupAdminAction"));
+        assert!(status.contains("AdminAction::DisableGroupAdminAction"));
         assert!(!production.contains("check_key_valid(get_session_token"));
     }
 }

@@ -256,9 +256,16 @@ fn unsatisfiable_ranges_return_416_for_regular_slo_and_dlo_objects() {
             assert_eq!(status, StatusCode::CREATED, "seed {name}");
         }
         let manifest_value = format!("{container}/dlo-segs/");
-        let dlo_register = handle_dlo_register(&account, container, "dlo-object", &manifest_value, &Some(creds.clone()))
-            .await
-            .expect("DLO register");
+        let dlo_register = handle_dlo_register(
+            &account,
+            container,
+            "dlo-object",
+            &manifest_value,
+            &HeaderMap::new(),
+            &Some(creds.clone()),
+        )
+        .await
+        .expect("DLO register");
         assert_eq!(dlo_register.status(), StatusCode::CREATED);
 
         let dlo_range = handle_dlo_get(

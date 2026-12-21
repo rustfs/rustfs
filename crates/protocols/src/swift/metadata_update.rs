@@ -130,6 +130,14 @@ impl MetadataUpdate {
         update
     }
 
+    /// Match both key forms read by `QuotaConfig::from_custom_metadata`, including removals.
+    pub(crate) fn changes_quota(&self) -> bool {
+        self.items
+            .keys()
+            .chain(&self.removals)
+            .any(|key| key.starts_with("quota-") || key.starts_with("x-container-meta-quota-"))
+    }
+
     /// Whether this update changes anything.
     ///
     /// An ACL-only or versioning-only container POST produces an empty update:

@@ -154,15 +154,8 @@ stays on the internode HTTP connection; only the data moves over the rails.
   file). The buffer reaches the decoder as a zero-copy `Bytes`.
 - `RUSTFS_NIXL_INTERNODE_DEPTH` (default `4`) chunk requests run per stream;
   a chunk is one staging chunk (`RUSTFS_NIXL_CHUNK_BYTES`).
-- Shard writes: the writing node stages the file's bytes in registered
-  buffers and, once the file is complete (or every four buffers for a large
-  file), sends a signed `PUT /rustfs/rpc/write_file_nixl` naming them
-  (`nixl_buffers`, in file order), its agent, the metadata digest and a
-  one-time `nixl_nonce`. The disk's node records the nonce (a replay is
-  refused), pulls every buffer with a NIXL READ and writes it through the
-  same disk writer as the TCP path (create, or append for later segments),
-  checks the declared size on the last segment and flushes. The buffers
-  return to the writer's pool only after the node answered.
+- Remote shard writers copy checksums and data directly into registered memory. Small shards of known size can share a chunk. Each writer owns a disjoint range large enough for its entire shard. A writer can batch up to four chunks per segment. When a writer cannot reserve space, the pool starts sending buffered segments so the current erasure stripe can finish. Sustained pressure can increase the number of requests per shard.
+- Each segment uses a signed `PUT /rustfs/rpc/write_file_nixl` with descriptors in `nixl_buffers`, the agent, the metadata digest and a one-time `nixl_nonce`. The disk's node rejects nonce replays, pulls the data with a NIXL READ and writes it through the same disk writer as the TCP path. It creates the file on the first segment, appends later segments and checks the declared length on the last segment. The sender checks the acknowledged byte count before sending more data for that shard. The pool recycles a chunk after all its ranges have been released. An uncertain transfer keeps its range out of the pool for two minutes.
 - Shard reads and writes require NIXL on both peers. After a non-inline EC:0 upload, the owning peer reads its staged shard locally and returns the verification result over the control channel. Directory walks, scanner requests and format metadata use the control transport, including during first startup.
 - A receive buffer whose request was abandoned (a dropped reader, chunks past
   the end of the file) stays out of the pool for two minutes, longer than

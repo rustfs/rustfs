@@ -130,7 +130,8 @@ const DECOMMISSION_TARGET_FENCE_POLICY_SUPPORTED_VERSION: u32 = 4;
 // Keep this synchronized with the version served by node_service. Including
 // the local member in the minimum prevents an older coordinator from
 // self-authorizing a policy implemented only by newer remote peers.
-const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 6;
+const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 7;
+const VERSION_PLACEMENT_POLICY_SUPPORTED_VERSION: u32 = 7;
 const SHARDED_QUOTA_POLICY_SUPPORTED_VERSION: u32 = 6;
 /// Version 5 preserves explicit transition state/destination bindings and
 /// supports exact-generation metadata repair with strong all-copy readback.
@@ -990,6 +991,26 @@ pub fn configured_fleet_topology_fingerprint_shared() -> Option<Arc<String>> {
 /// Startup layout identity remains available when peers or the live fleet proof are unavailable.
 pub fn configured_fleet_topology_fingerprint() -> Option<String> {
     configured_fleet_topology_fingerprint_shared().map(|topology| topology.as_ref().clone())
+}
+
+// Placement records are durable. Only send them to peers that implement
+// create-only publication and understand the check on RenameData.
+pub(crate) async fn version_placement_fleet() -> Result<(Arc<String>, BTreeMap<String, Uuid>)> {
+    let topology = configured_fleet_topology_fingerprint_shared().ok_or(Error::ErasureWriteQuorum)?;
+    let notification_sys = get_global_notification_sys().ok_or(Error::ErasureWriteQuorum)?;
+    let (peers, minimum) = timeout(
+        CROSS_POOL_FENCE_ON_DEMAND_PROBE_TIMEOUT,
+        notification_sys.probe_cross_pool_fence_fleet(&topology),
+    )
+    .await
+    .map_err(|_| Error::ErasureWriteQuorum)??;
+    if peers.is_empty()
+        || minimum < VERSION_PLACEMENT_POLICY_SUPPORTED_VERSION
+        || configured_fleet_topology_fingerprint_shared().as_ref() != Some(&topology)
+    {
+        return Err(Error::ErasureWriteQuorum);
+    }
+    Ok((topology, peers))
 }
 
 pub fn cross_pool_fence_fleet_proof_matches(proof: &CrossPoolFenceFleetProofToken) -> bool {

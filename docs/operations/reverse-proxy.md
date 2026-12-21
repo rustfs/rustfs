@@ -89,6 +89,8 @@ your-domain.example.com {
 
 ## Nginx equivalent (essentials)
 
+This example assumes Nginx is the edge proxy. Set the forwarded client address, scheme, and host from the connection Nginx handles. Clear alternate client identity headers so the upstream never inherits them from the request. If another proxy terminates TLS first, configure its trusted addresses and header handling before using this example.
+
 ```nginx
 location / {
     proxy_pass http://127.0.0.1:9000;
@@ -99,6 +101,12 @@ location / {
     proxy_set_header Connection "";
 
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Real-IP "";
+    proxy_set_header X-Forwarded-Scheme "";
     proxy_set_header Accept-Encoding "identity";
 
     # Do not buffer/limit large uploads.

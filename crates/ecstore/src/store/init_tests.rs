@@ -5080,6 +5080,221 @@ async fn stage_multipart_on_first_pool(
     )
 }
 
+#[cfg(all(feature = "test-util", unix))]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_multipart_preserves_put_version_in_another_pool() {
+    run_large_stack_async_test("ghsa-3qr4-put-first", || cross_pool_version_conflict(false));
+}
+
+#[cfg(all(feature = "test-util", unix))]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_put_preserves_multipart_version_in_another_pool() {
+    run_large_stack_async_test("ghsa-3qr4-multipart-first", || cross_pool_version_conflict(true));
+}
+
+#[cfg(all(feature = "test-util", unix))]
+async fn cross_pool_version_conflict(multipart_first: bool) {
+    let dirs = tempfile::tempdir().expect("store directory");
+    let (ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(dirs.path(), "cross-pool-version-conflict", &[4, 4])).await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = format!("version-conflict-{}", Uuid::new_v4().simple());
+    let key = "object";
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    crate::bucket::metadata_sys::update_in(
+        &ctx,
+        &bucket,
+        BUCKET_VERSIONING_CONFIG,
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await
+    .expect("enable versioning");
+
+    let id = Uuid::new_v4();
+    let opts = ObjectOptions {
+        versioned: true,
+        ..Default::default()
+    };
+    let named = ObjectOptions {
+        version_id: Some(id.to_string()),
+        ..opts.clone()
+    };
+    let multipart_bytes = b"multipart content";
+    let put_bytes = b"PUT content";
+    let (upload, parts) = stage_multipart_on_first_pool(&store, &bucket, key, multipart_bytes, &named).await;
+    let part_etag = parts[0].etag.clone();
+    // Completion must honor the version recorded at initiation.
+    let complete = store.clone().complete_multipart_upload(&bucket, key, &upload, parts, &opts);
+    let put = async {
+        // Exclude the upload's pool from PUT placement only, without running a rebalance worker.
+        *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+        assert_eq!(
+            store
+                .get_pool_idx(&bucket, key, put_bytes.len() as i64)
+                .await
+                .expect("PUT pool"),
+            1
+        );
+        let result = store
+            .put_object(&bucket, key, &mut PutObjReader::from_vec(put_bytes.to_vec()), &named)
+            .await;
+        *store.rebalance_meta.write().await = None;
+        result
+    };
+
+    let (committed, original, rejected_pool) = if multipart_first {
+        let committed = complete.await.expect("commit the multipart version in pool 0");
+        let err = put.await.expect_err("PUT must not replace the version from pool 0");
+        assert_eq!(err, StorageError::PreconditionFailed);
+        (committed, multipart_bytes.as_slice(), 1)
+    } else {
+        let committed = put.await.expect("commit the PUT version in pool 1");
+        let err = complete
+            .await
+            .expect_err("completion must not replace the version from pool 1");
+        assert_eq!(err, StorageError::PreconditionFailed);
+        let remaining = store
+            .list_object_parts(&bucket, key, &upload, None, 100, &opts)
+            .await
+            .expect("the rejected upload is still available");
+        assert_eq!(remaining.parts.len(), 1);
+        assert_eq!(remaining.parts[0].part_num, 1);
+        assert_eq!(remaining.parts[0].etag, part_etag);
+        (committed, put_bytes.as_slice(), 0)
+    };
+    assert_eq!(committed.version_id, Some(id));
+    assert!(!rustfs_utils::http::contains_key_str(
+        &committed.user_defined,
+        crate::disk::version_placement::CLAIM
+    ));
+    assert_pool_object_absent(&store.pools[rejected_pool], &bucket, key).await;
+    assert_eq!(read_store_body(&store, &bucket, key, None, &named).await, original);
+    let versions = store
+        .clone()
+        .inner_list_object_versions(&bucket, key, None, None, None, 100)
+        .await
+        .expect("list the preserved version");
+    assert_eq!(versions.objects.len(), 1);
+    assert_eq!(versions.objects[0].version_id, Some(id));
+    assert_eq!(versions.objects[0].etag, committed.etag);
+    shutdown.cancel();
+}
+
+#[cfg(all(feature = "test-util", unix))]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_placement_survives_restart_and_requires_every_drive() {
+    run_large_stack_async_test("version-placement-restart", || async {
+        use crate::disk::version_placement::reserve;
+        let dirs = tempfile::tempdir().expect("store directory");
+        let layout = "version-placement-restart";
+        let (ctx, store, shutdown) = without_storage_class_env(build_isolated_test_store(dirs.path(), layout, &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("placement-{}", Uuid::new_v4().simple());
+        let key = "reserved";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let version = Uuid::new_v4();
+        let first = store.pools[0].get_disks_by_key(key);
+        let second = store.pools[1].get_disks_by_key(key);
+        // No object has been published. A crash after admission must not let
+        // another set win while the first writer's rename is still in flight.
+        let (a, b) = tokio::join!(
+            reserve(&store, &first, &bucket, key, version, &mut []),
+            reserve(&store, &second, &bucket, key, version, &mut []),
+        );
+        let winner = match (a, b) {
+            (Ok(()), Err(StorageError::PreconditionFailed)) => 0,
+            (Err(StorageError::PreconditionFailed), Ok(())) => 1,
+            other => panic!("expected one durable winner, got {other:?}"),
+        };
+        shutdown.cancel();
+        drop((first, second, store, ctx));
+        let (_, reopened, shutdown) = without_storage_class_env(build_isolated_test_store(dirs.path(), layout, &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(reopened.clone(), Vec::new()).await;
+        let owner = reopened.pools[winner].get_disks_by_key(key);
+        let peer = reopened.pools[1 - winner].get_disks_by_key(key);
+        let guard = force_set_disk_range_offline_for_test(&peer, 0..1).await;
+        let uncertain = reserve(&reopened, &owner, &bucket, key, version, &mut []).await;
+        assert!(
+            matches!(uncertain, Err(StorageError::ErasureWriteQuorum)),
+            "missing media must not be treated as absence: {uncertain:?}"
+        );
+        drop(guard);
+        assert_eq!(
+            reserve(&reopened, &peer, &bucket, key, version, &mut []).await,
+            Err(StorageError::PreconditionFailed)
+        );
+        reserve(&reopened, &owner, &bucket, key, version, &mut [])
+            .await
+            .expect("same set can reconfirm its decision");
+        shutdown.cancel();
+    });
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_preserves_both_legacy_copies_without_picking_a_winner() {
+    run_large_stack_async_test("version-placement-legacy", || async {
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "placement-legacy", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("placement-legacy-{}", Uuid::new_v4().simple());
+        let key = "legacy";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let version = Uuid::new_v4();
+        let opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(version.to_string()),
+            ..Default::default()
+        };
+        let payloads = [b"old left".as_slice(), b"old right".as_slice()];
+        let mut before = Vec::new();
+        for (pool, bytes) in store.pools.iter().zip(payloads) {
+            pool.put_object(&bucket, key, &mut PutObjReader::from_vec(bytes.to_vec()), &opts)
+                .await
+                .expect("seed a pre-upgrade inline version");
+            let set = pool.get_disks_by_key(key);
+            for disk in set.disk_inventory().await {
+                let disk = disk.expect("fixture disk");
+                let raw = disk
+                    .read_xl(&bucket, key, true)
+                    .await
+                    .expect("read pre-upgrade inline contents");
+                assert!(!raw.buf.is_empty());
+                before.push((disk, raw.buf));
+            }
+        }
+        for pool in &store.pools {
+            let target = pool.get_disks_by_key(key);
+            assert_eq!(
+                crate::disk::version_placement::reserve(&store, &target, &bucket, key, version, &mut []).await,
+                Err(StorageError::PreconditionFailed)
+            );
+        }
+        for (disk, expected) in before {
+            assert_eq!(disk.read_xl(&bucket, key, true).await.expect("version remains on disk").buf, expected);
+        }
+        shutdown.cancel();
+    });
+}
+
 #[cfg(feature = "test-util")]
 async fn seed_multipart_predecessors(
     store: &crate::store::ECStore,
@@ -6044,10 +6259,10 @@ async fn assert_pool_object_absent(pool: &Arc<crate::core::sets::Sets>, bucket: 
     let err = pool
         .get_object_info(bucket, object, &ObjectOptions::default())
         .await
-        .expect_err("fenced decommission target must remain absent");
+        .expect_err("object must be absent from the pool");
     assert!(
         matches!(err, StorageError::ObjectNotFound(_, _) | StorageError::VersionNotFound(_, _, _)),
-        "unexpected fenced target result: {err:?}"
+        "unexpected lookup result for {object}: {err:?}"
     );
 }
 
@@ -7233,79 +7448,268 @@ async fn active_multipart_upload_routes_before_faulted_suspended_source() {
     shutdown.cancel();
 }
 
+async fn seed_active_rebalance_delete(store: &Arc<crate::store::ECStore>, bucket: &str) {
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create unversioned rebalance bucket");
+
+    // Keep the source strictly older even on clocks with coarse resolution.
+    let source_opts = ObjectOptions {
+        mod_time: Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid source timestamp")),
+        ..Default::default()
+    };
+    for key in ["source-only", "overwritten"] {
+        let mut reader = PutObjReader::from_vec(b"v1".to_vec());
+        store.pools[0]
+            .put_object(bucket, key, &mut reader, &source_opts)
+            .await
+            .expect("seed v1 on the source pool");
+    }
+    *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+    assert!(store.is_pool_rebalancing(0).await);
+
+    for key in ["overwritten", "target-only"] {
+        let mut reader = PutObjReader::from_vec(b"v2".to_vec());
+        store
+            .put_object(bucket, key, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("write v2 during rebalance");
+        assert_pool_object_present(&store.pools[1], bucket, key).await;
+    }
+    assert_pool_object_present(&store.pools[0], bucket, "overwritten").await;
+    assert_eq!(
+        read_store_body(store, bucket, "overwritten", None, &ObjectOptions::default()).await,
+        b"v2"
+    );
+}
+
+async fn complete_test_rebalance(store: &crate::store::ECStore) {
+    store
+        .rebalance_meta
+        .write()
+        .await
+        .as_mut()
+        .expect("active rebalance")
+        .pool_stats[0]
+        .info
+        .status = RebalStatus::Completed;
+    assert!(!store.is_pool_rebalancing(0).await);
+}
+
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
-async fn delete_objects_skips_active_rebalance_source_pool() {
+async fn delete_objects_fences_only_affected_keys_during_active_rebalance() {
     let temp_dir = tempfile::tempdir().expect("create batch-delete writer-fencing store dir");
     let (_ctx, store, shutdown) =
         without_storage_class_env(build_isolated_test_store(temp_dir.path(), "batch-delete-rebalance", &[4, 4])).await;
-    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let _shutdown_guard = shutdown.drop_guard();
+    let bucket = format!("batch-delete-rebalance-{}", Uuid::new_v4());
+    seed_active_rebalance_delete(&store, &bucket).await;
 
-    let bucket = format!("batch-delete-rebalance-{}", uuid::Uuid::new_v4());
-    let object = "delete-me.bin";
-    store
-        .make_bucket(&bucket, &MakeBucketOptions::default())
-        .await
-        .expect("create batch delete rebalance bucket");
+    assert_active_rebalance_batch_delete(&store, &bucket, ObjectOptions::default()).await;
+}
 
-    let mut source_reader = PutObjReader::from_vec(b"source-body".to_vec());
-    store.pools[0]
-        .put_object(&bucket, object, &mut source_reader, &ObjectOptions::default())
-        .await
-        .expect("write object on active source pool");
-    let mut target_reader = PutObjReader::from_vec(b"target-body".to_vec());
-    store.pools[1]
-        .put_object(&bucket, object, &mut target_reader, &ObjectOptions::default())
-        .await
-        .expect("write object on non-rebalancing target pool");
-
-    let mut pool_stats = vec![RebalanceStats::default(); store.pools.len()];
-    pool_stats[0] = RebalanceStats {
-        participating: true,
-        info: RebalanceInfo {
-            start_time: Some(OffsetDateTime::now_utc()),
-            status: RebalStatus::Started,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    *store.rebalance_meta.write().await = Some(RebalanceMeta {
-        id: uuid::Uuid::new_v4().to_string(),
-        pool_stats,
+async fn assert_active_rebalance_batch_delete(store: &Arc<crate::store::ECStore>, bucket: &str, opts: ObjectOptions) {
+    let keys = ["source-only", "target-only", "overwritten", "missing"];
+    let objects = keys.map(|key| ObjectToDelete {
+        object_name: key.to_string(),
         ..Default::default()
     });
-    assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as an active rebalance source");
+    let (deleted, errs) = store.delete_objects(bucket, objects.to_vec(), opts.clone()).await;
+    assert!(
+        matches!(errs.as_slice(), [Some(StorageError::SlowDown), None, Some(StorageError::SlowDown), None]),
+        "only keys still on the source should require retry: {errs:?}"
+    );
+    assert_eq!(deleted.len(), keys.len());
+    for (result, key) in deleted.iter().zip(keys) {
+        assert_eq!(result.object_name, key);
+        assert_eq!(result.found, key == "target-only", "unexpected deletion for {key}");
+    }
+    assert_pool_object_absent(&store.pools[1], bucket, "target-only").await;
+    assert_pool_object_present(&store.pools[0], bucket, "overwritten").await;
+    let read = ObjectOptions::default();
+    assert_eq!(read_store_body(store, bucket, "source-only", None, &read).await, b"v1");
+    assert_eq!(read_store_body(store, bucket, "overwritten", None, &read).await, b"v2");
 
-    let (deleted, errs) = store
-        .delete_objects(
+    complete_test_rebalance(store).await;
+    let (retried, errors) = store.delete_objects(bucket, objects.into(), opts).await;
+    assert!(matches!(errors.as_slice(), [None, None, None, None]), "batch retry failed: {errors:?}");
+    assert!(retried[0].found && retried[2].found);
+    assert!(!retried[1].found && !retried[3].found);
+    for pool in &store.pools {
+        for key in keys {
+            assert_pool_object_absent(pool, bucket, key).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn delete_object_preserves_overwrite_during_active_rebalance() {
+    let temp_dir = tempfile::tempdir().expect("create single-delete rebalance store dir");
+    let (_ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "single-delete-rebalance", &[4, 4])).await;
+    let _shutdown_guard = shutdown.drop_guard();
+    let bucket = format!("single-delete-rebalance-{}", Uuid::new_v4());
+    seed_active_rebalance_delete(&store, &bucket).await;
+
+    let opts = ObjectOptions::default();
+    for (key, body) in [("overwritten", b"v2"), ("source-only", b"v1")] {
+        let err = store
+            .delete_object(&bucket, key, opts.clone())
+            .await
+            .expect_err("source copy must block deletion");
+        assert_eq!(err, StorageError::SlowDown, "unexpected delete result for {key}");
+        assert_pool_object_present(&store.pools[0], &bucket, key).await;
+        assert_eq!(read_store_body(&store, &bucket, key, None, &opts).await, body);
+    }
+    store
+        .delete_object(&bucket, "target-only", opts.clone())
+        .await
+        .expect("delete target-only key");
+    assert_pool_object_absent(&store.pools[1], &bucket, "target-only").await;
+
+    complete_test_rebalance(&store).await;
+    store
+        .delete_object(&bucket, "overwritten", opts)
+        .await
+        .expect("retry after rebalance");
+    for pool in &store.pools {
+        assert_pool_object_absent(pool, &bucket, "overwritten").await;
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn replicated_physical_deletes_fence_source_copies_during_active_rebalance() {
+    let temp_dir = tempfile::tempdir().expect("create replica delete rebalance store dir");
+    let (_ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "replica-delete-rebalance", &[4, 4])).await;
+    let _shutdown_guard = shutdown.drop_guard();
+    let bucket = format!("replica-delete-rebalance-{}", Uuid::new_v4());
+    seed_active_rebalance_delete(&store, &bucket).await;
+
+    let mut opts = ObjectOptions {
+        replication_request: true,
+        ..Default::default()
+    };
+    opts.set_replica_status(ReplicationStatusType::Replica);
+    let err = store
+        .delete_object(&bucket, "overwritten", opts.clone())
+        .await
+        .expect_err("replication must not remove v2 while v1 is on the source");
+    assert_eq!(err, StorageError::SlowDown);
+    let read = ObjectOptions::default();
+    assert_eq!(read_store_body(&store, &bucket, "overwritten", None, &read).await, b"v2");
+
+    // The authorized recursive plan addresses unversioned objects by the null ID.
+    let force = ObjectOptions {
+        delete_prefix: true,
+        recursive_delete_targets: Some(vec![("overwritten".to_owned(), Uuid::nil())].into()),
+        delete_replication_config_snapshot: Some(Arc::default()),
+        ..opts.clone()
+    };
+    let err = store
+        .delete_object(&bucket, "overwritten", force)
+        .await
+        .expect_err("replicated force delete must fence its planned null version");
+    assert_eq!(err, StorageError::SlowDown);
+    assert_eq!(read_store_body(&store, &bucket, "overwritten", None, &read).await, b"v2");
+
+    assert_active_rebalance_batch_delete(&store, &bucket, opts).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn replicated_version_purges_distinguish_marker_creation_during_active_rebalance() {
+    let temp_dir = tempfile::tempdir().expect("create replica purge rebalance store dir");
+    let (_ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "replica-purge-rebalance", &[4, 4])).await;
+    let _shutdown_guard = shutdown.drop_guard();
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = format!("replica-purge-rebalance-{}", Uuid::new_v4());
+    store
+        .make_bucket(
             &bucket,
-            vec![crate::storage_api_contracts::object::ObjectToDelete {
-                object_name: object.to_string(),
+            &MakeBucketOptions {
+                versioning_enabled: true,
                 ..Default::default()
-            }],
-            ObjectOptions::default(),
+            },
         )
-        .await;
-    assert!(matches!(errs.as_slice(), [None]), "batch delete must not fail: {errs:?}");
-    assert!(
-        matches!(deleted.as_slice(), [deleted] if deleted.found && deleted.object_name == object),
-        "batch delete must report the non-rebalancing pool deletion"
-    );
+        .await
+        .expect("create versioned replica bucket");
 
+    let key = "replica";
+    let version = store.pools[0]
+        .put_object(
+            &bucket,
+            key,
+            &mut PutObjReader::from_vec(b"history".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(OffsetDateTime::now_utc() - time::Duration::SECOND),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed the source data version")
+        .version_id
+        .expect("versioned PUT must return a version ID");
+    let marker = Uuid::new_v4();
+    let mut creation = ObjectOptions {
+        versioned: true,
+        version_id: Some(marker.to_string()),
+        replication_request: true,
+        delete_marker: true,
+        replica_delete_marker_create: true,
+        mod_time: Some(OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    creation.set_replica_status(ReplicationStatusType::Replica);
     store.pools[0]
-        .get_object_info(&bucket, object, &ObjectOptions::default())
+        .delete_object(&bucket, key, creation.clone())
         .await
-        .expect("active source pool object must not be deleted by DeleteObjects");
-    let target_err = store.pools[1]
-        .get_object_info(&bucket, object, &ObjectOptions::default())
-        .await
-        .expect_err("non-rebalancing target pool object must be deleted");
-    assert!(
-        matches!(target_err, StorageError::ObjectNotFound(_, _)),
-        "target pool should report object not found after DeleteObjects, got {target_err:?}"
-    );
+        .expect("seed the replicated marker on the source");
+    *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
 
-    shutdown.cancel();
+    // An explicit version query can carry the same marker header as a creation.
+    for (id, delete_marker) in [(version, false), (marker, false), (marker, true)] {
+        let purge = ObjectOptions {
+            version_id: Some(id.to_string()),
+            delete_marker,
+            replica_delete_marker_create: false,
+            ..creation.clone()
+        };
+        let err = store
+            .delete_object(&bucket, key, purge.clone())
+            .await
+            .expect_err("replicated version purge must wait for the source");
+        assert_eq!(err, StorageError::SlowDown, "version {id}, marker header {delete_marker}");
+        let retained = store.pools[0]
+            .get_object_info(&bucket, key, &purge)
+            .await
+            .expect("the requested version must remain on the source");
+        assert_eq!(retained.version_id, Some(id));
+        assert_eq!(retained.delete_marker, id == marker);
+    }
+    assert_pool_object_absent(&store.pools[1], &bucket, key).await;
+
+    let redelivered = store
+        .delete_object(&bucket, key, creation.clone())
+        .await
+        .expect("redelivering a header-addressed marker creation is not a purge");
+    assert!(redelivered.delete_marker);
+    assert_eq!(redelivered.version_id, Some(marker));
+    for pool in &store.pools {
+        let replica = pool
+            .get_object_info(&bucket, key, &creation)
+            .await
+            .expect("redelivery must publish the marker on the target and leave the source intact");
+        assert!(replica.delete_marker);
+        assert_eq!(replica.version_id, Some(marker));
+    }
 }
 
 #[tokio::test]
@@ -7513,6 +7917,20 @@ async fn delete_objects_worm_locked_version_on_rebalancing_pool_returns_access_d
         .await
         .expect("write GOVERNANCE version on source pool 0");
 
+    // The same key has an unlocked version in each pool. Only the requested
+    // version on the source should be fenced.
+    let source_vid = Uuid::new_v4();
+    let mut source_reader = PutObjReader::from_vec(b"source-body".to_vec());
+    let source_opts = ObjectOptions {
+        versioned: true,
+        version_id: Some(source_vid.to_string()),
+        ..Default::default()
+    };
+    store.pools[0]
+        .put_object(&bucket, target_object, &mut source_reader, &source_opts)
+        .await
+        .expect("write unlocked version on source pool 0");
+
     let target_vid = uuid::Uuid::new_v4();
     let mut target_reader = PutObjReader::from_vec(b"target-body".to_vec());
     store.pools[1]
@@ -7529,21 +7947,7 @@ async fn delete_objects_worm_locked_version_on_rebalancing_pool_returns_access_d
         .await
         .expect("write unlocked version on target pool 1");
 
-    let mut pool_stats = vec![RebalanceStats::default(); store.pools.len()];
-    pool_stats[0] = RebalanceStats {
-        participating: true,
-        info: RebalanceInfo {
-            start_time: Some(OffsetDateTime::now_utc()),
-            status: RebalStatus::Started,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    *store.rebalance_meta.write().await = Some(RebalanceMeta {
-        id: uuid::Uuid::new_v4().to_string(),
-        pool_stats,
-        ..Default::default()
-    });
+    *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
     assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as actively rebalancing");
 
     let (deleted, errs) = store
@@ -7563,6 +7967,11 @@ async fn delete_objects_worm_locked_version_on_rebalancing_pool_returns_access_d
                 crate::storage_api_contracts::object::ObjectToDelete {
                     object_name: target_object.to_string(),
                     version_id: Some(target_vid),
+                    ..Default::default()
+                },
+                ObjectToDelete {
+                    object_name: target_object.to_string(),
+                    version_id: Some(source_vid),
                     ..Default::default()
                 },
             ],
@@ -7591,6 +8000,12 @@ async fn delete_objects_worm_locked_version_on_rebalancing_pool_returns_access_d
         deleted[2],
         errs[2]
     );
+
+    assert_eq!(errs[3], Some(StorageError::SlowDown));
+    assert_eq!(deleted[3].version_id, Some(source_vid));
+    assert!(!deleted[3].found);
+    assert_eq!(read_store_body(&store, &bucket, target_object, None, &source_opts).await, b"source-body");
+    assert_pool_object_absent(&store.pools[1], &bucket, target_object).await;
 
     let (_deleted_bypass, errs_bypass) = store
         .delete_objects(
@@ -7622,8 +8037,8 @@ async fn delete_objects_worm_locked_version_on_rebalancing_pool_returns_access_d
         errs_bypass[0]
     );
     assert!(
-        !matches!(errs_bypass[1], Some(StorageError::PrefixAccessDenied(_, _))),
-        "GOVERNANCE version with bypass_governance=true must not fail Object Lock check, got {:?}",
+        matches!(errs_bypass[1], Some(StorageError::SlowDown)),
+        "GOVERNANCE bypass must still respect the active rebalance, got {:?}",
         errs_bypass[1]
     );
     store.pools[0]
@@ -12924,6 +13339,113 @@ async fn decommission_durable_ilm_terminal_receipt_recovers_failed_source_cleanu
 #[cfg(feature = "test-util")]
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
+async fn decommission_final_sweep_uses_disk_when_bucket_cache_predates_legacy_admission() {
+    use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE, BucketMetadata};
+    use crate::bucket::metadata_sys::{bucket_metadata_sys_of, init_bucket_metadata_sys, load_data_movement_bucket_configs};
+
+    let directory = tempfile::tempdir().expect("create final sweep fixture directory");
+    let (_, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(directory.path(), "legacy-final-sweep", &[4, 4])).await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = "legacy-final-sweep-bucket";
+    for pool in &store.pools {
+        pool.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create the physical legacy bucket");
+    }
+    let mut cached_before_admission = BucketMetadata::new(bucket);
+    cached_before_admission.bucket_incarnation_id = Uuid::nil();
+    let mut legacy = cached_before_admission.clone();
+    legacy.lifecycle_config_xml = br#"<LifecycleConfiguration><Rule>
+        <ID>expire-old</ID><Status>Enabled</Status><Filter><Prefix>expired/</Prefix></Filter>
+        <Expiration><Days>1</Days><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration>
+    </Rule></LifecycleConfiguration>"#
+        .to_vec();
+    legacy
+        .save_with_store(store.clone())
+        .await
+        .expect("persist a legacy lifecycle rule absent from the peer cache");
+    let incarnation = load_data_movement_bucket_configs(&store, bucket)
+        .await
+        .expect("admit the legacy bucket for movement")
+        .bucket_incarnation_id
+        .expect("admission must establish the durable incarnation");
+    let old = ObjectOptions {
+        expected_bucket_incarnation_id: Some(incarnation),
+        mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(3)),
+        ..Default::default()
+    };
+    seed_decommission_source(&store, bucket, "expired/item", b"expired".to_vec(), &old).await;
+
+    // Move the bucket metadata to the retained pool before checking the remaining versions.
+    for file in [BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE] {
+        let path = format!("{BUCKET_META_PREFIX}/{bucket}/{file}");
+        match com::read_config(store.pools[0].clone(), &path).await {
+            Ok(data) => {
+                com::save_config(store.pools[1].clone(), &path, data)
+                    .await
+                    .expect("transfer bucket metadata to the retained pool");
+                com::delete_config(store.pools[0].clone(), &path)
+                    .await
+                    .expect("remove transferred bucket metadata from the source pool");
+            }
+            Err(Error::ConfigNotFound) => {}
+            Err(err) => panic!("read source bucket metadata: {err}"),
+        }
+    }
+    let sys = bucket_metadata_sys_of(&store.ctx).expect("fixture bucket metadata system");
+    let sys = sys.read().await.clone();
+    // The verifying node may still have the startup cache after admission on a peer.
+    sys.set(bucket.to_owned(), Arc::new(cached_before_admission)).await;
+    let stale_error = crate::bucket::lifecycle::get_expiry_configs(&store, bucket)
+        .await
+        .expect_err("the previous completion lookup combines the disk identity with the stale cached configuration");
+    assert!(
+        stale_error
+            .to_string()
+            .contains("bucket lifecycle metadata is not authoritative")
+    );
+
+    let active_pool_meta = {
+        let mut pool_meta = store.pool_meta.write().await;
+        pool_meta.pools[0].decommission = Some(PoolDecommissionInfo {
+            start_time: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        });
+        pool_meta.clone()
+    };
+    active_pool_meta
+        .save(store.pools.clone())
+        .await
+        .expect("persist the active decommission generation");
+
+    store
+        .check_after_decommission_for_test(0)
+        .await
+        .expect("the on-disk lifecycle rule must exclude the expired version from the final sweep");
+    assert_pool_object_present(&store.pools[0], bucket, "expired/item").await;
+    seed_decommission_source(&store, bucket, "live/item", b"live".to_vec(), &old).await;
+    let error = store
+        .check_after_decommission_for_test(0)
+        .await
+        .expect_err("a version outside the expiration prefix must block completion");
+    assert!(
+        error.to_string().contains(&format!("{bucket}/live/item")),
+        "unexpected sweep error: {error}"
+    );
+    assert_eq!(
+        store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("same durable incarnation"),
+        incarnation
+    );
+    shutdown.cancel();
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
 async fn decommission_final_sweep_blocks_cancel_until_source_cleanup_finishes() {
     let temp_dir = tempfile::tempdir().expect("create final sweep gate store dir");
     let (_ctx, store, _shutdown) =
@@ -17268,7 +17790,6 @@ async fn rewrite_transitioned_xlmeta_as_legacy_unknown(
     }
 }
 
-#[cfg(feature = "test-util")]
 async fn read_store_body(
     store: &Arc<crate::store::ECStore>,
     bucket: &str,
@@ -26968,6 +27489,26 @@ async fn lifecycle_expiry_requires_namespace_locking_before_mutation() {
                 .contains("current-version lifecycle expiry requires namespace locking")
         );
 
+        let swift_expiry_opts = ObjectOptions {
+            swift_expiration_target: Some(Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                original.version_id,
+                original.data_dir,
+                original.mod_time,
+                original.etag.clone(),
+                100,
+            ))),
+            ..Default::default()
+        };
+        let swift_expiry_error = store
+            .delete_object_with_tier_delete_journal(bucket, object, swift_expiry_opts)
+            .await
+            .expect_err("swift expiration delete must reject disabled namespace locking");
+        assert!(
+            swift_expiry_error
+                .to_string()
+                .contains("swift expiration delete requires namespace locking")
+        );
+
         let err = store
             .delete_object_with_tier_delete_journal(bucket, object, delete_opts)
             .await
@@ -26982,6 +27523,130 @@ async fn lifecycle_expiry_requires_namespace_locking_before_mutation() {
         assert_eq!(tier_delete_journal_count(store).await, 0, "rejected delete-all must not prepare journals");
     })
     .await;
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+#[serial_test::serial(storage_class_env)]
+fn swift_expiration_delete_requires_observed_generation_and_delete_at() {
+    run_large_stack_async_test("swift-expiration-target", || async {
+        temp_env::async_with_vars([("RUSTFS_LOCK_ENABLED", Some("true"))], async {
+            let temp_dir = tempfile::tempdir().expect("create swift expiration store dir");
+            let (_ctx, store, _shutdown) =
+                without_storage_class_env(build_isolated_test_store(temp_dir.path(), "swift-expiration-target", &[4])).await;
+            crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+            let bucket = "swift-expiration-target-bucket";
+            let object = "object";
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("bucket should be created");
+            let metadata = std::collections::HashMap::from([("x-delete-at".to_string(), "100".to_string())]);
+            let put_opts = ObjectOptions {
+                user_defined: metadata.clone(),
+                ..Default::default()
+            };
+            let mut reader = PutObjReader::from_vec(b"same-etag-body".to_vec());
+            let original = store.pools[0]
+                .put_object(bucket, object, &mut reader, &put_opts)
+                .await
+                .expect("object should be written");
+            let no_lock_opts = ObjectOptions {
+                no_lock: true,
+                ..Default::default()
+            };
+            let observed = store
+                .handle_get_object_info(bucket, object, &no_lock_opts)
+                .await
+                .expect("observed object info");
+            assert_eq!(observed.etag, original.etag);
+
+            let wrong_delete_at = Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                observed.version_id,
+                observed.data_dir,
+                observed.mod_time,
+                observed.etag.clone(),
+                999,
+            ));
+            let err = store
+                .handle_delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        swift_expiration_target: Some(wrong_delete_at),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("changed x-delete-at must reject the conditional delete");
+            assert!(matches!(err, Error::PreconditionFailed), "unexpected error: {err}");
+            assert!(
+                store.handle_get_object_info(bucket, object, &no_lock_opts).await.is_ok(),
+                "rejected conditional delete must retain the object"
+            );
+
+            // A same-content overwrite preserves the ETag but changes the observed
+            // generation fields; the old expiration target must no longer match.
+            let mut reader = PutObjReader::from_vec(b"same-etag-body".to_vec());
+            store.pools[0]
+                .put_object(bucket, object, &mut reader, &put_opts)
+                .await
+                .expect("same-content overwrite");
+            let overwritten = store
+                .handle_get_object_info(bucket, object, &no_lock_opts)
+                .await
+                .expect("overwritten object info");
+            assert_eq!(overwritten.etag, observed.etag, "same content keeps the ETag");
+            assert_ne!(overwritten.data_dir, observed.data_dir, "overwrite changes data_dir");
+            let stale_generation = Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                observed.version_id,
+                observed.data_dir,
+                observed.mod_time,
+                observed.etag.clone(),
+                100,
+            ));
+            let err = store
+                .handle_delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        swift_expiration_target: Some(stale_generation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("same-ETag overwrite must invalidate the observed generation");
+            assert!(matches!(err, Error::PreconditionFailed), "unexpected error: {err}");
+            assert!(
+                store.handle_get_object_info(bucket, object, &no_lock_opts).await.is_ok(),
+                "stale generation delete must retain the overwritten object"
+            );
+
+            let matching = Arc::new(crate::object_api::SwiftExpirationTarget::new(
+                overwritten.version_id,
+                overwritten.data_dir,
+                overwritten.mod_time,
+                overwritten.etag.clone(),
+                100,
+            ));
+            store
+                .handle_delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        swift_expiration_target: Some(matching),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("matching generation and x-delete-at should delete");
+            assert!(
+                store.handle_get_object_info(bucket, object, &no_lock_opts).await.is_err(),
+                "matching conditional delete removes the object"
+            );
+        })
+        .await;
+    });
 }
 
 #[cfg(feature = "test-util")]

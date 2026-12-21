@@ -156,24 +156,30 @@ impl PoolMetaNativeCasCondition {
 enum ProtectedPathKind {
     Object,
     Descendant,
+    PlacementClaim,
 }
 
 fn protected_path_kind(root: &Path, volume: &str, path: &str) -> Option<ProtectedPathKind> {
     if volume == RUSTFS_META_BUCKET && path == OBJECT {
         return Some(ProtectedPathKind::Object);
     }
+    if volume == RUSTFS_META_BUCKET && path.starts_with(crate::disk::version_placement::PREFIX) {
+        return Some(ProtectedPathKind::PlacementClaim);
+    }
     let mut volume_parts = volume.split('/');
     let starts_with_object = volume_parts
         .next()
         .is_some_and(|part| part.eq_ignore_ascii_case(RUSTFS_META_BUCKET))
-        && volume_parts.next().is_some_and(|part| part.eq_ignore_ascii_case(OBJECT));
+        && volume_parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case(OBJECT) || part.eq_ignore_ascii_case(placement_claim::DIRECTORY));
     if !volume.eq_ignore_ascii_case(RUSTFS_META_BUCKET)
         && !starts_with_object
         && !volume.contains('\\')
         && volume.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
     {
         // Object containment prevents a canonical other volume from reaching
-        // pool.bin. Ordinary buckets and multipart volumes need no allocation.
+        // protected metadata. Ordinary buckets and multipart volumes need no allocation.
         return None;
     }
     let root = normalize_path_components(root);
@@ -185,8 +191,14 @@ fn protected_path_kind(root: &Path, volume: &str, path: &str) -> Option<Protecte
         .as_os_str()
         .to_str()?
         .eq_ignore_ascii_case(RUSTFS_META_BUCKET)
-        || !components.next()?.as_os_str().to_str()?.eq_ignore_ascii_case(OBJECT)
     {
+        return None;
+    }
+    let object = components.next()?.as_os_str().to_str()?;
+    if object.eq_ignore_ascii_case(placement_claim::DIRECTORY) {
+        return Some(ProtectedPathKind::PlacementClaim);
+    }
+    if !object.eq_ignore_ascii_case(OBJECT) {
         return None;
     }
     Some(if components.next().is_none() {
@@ -194,6 +206,12 @@ fn protected_path_kind(root: &Path, volume: &str, path: &str) -> Option<Protecte
     } else {
         ProtectedPathKind::Descendant
     })
+}
+
+pub(super) fn is_placement_claim(root: &Path, volume: &str, path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|part| part.eq_ignore_ascii_case(placement_claim::DIRECTORY))
+        && protected_path_kind(root, volume, path) == Some(ProtectedPathKind::PlacementClaim)
 }
 
 pub(super) fn is_object(root: &Path, volume: &str, path: &str) -> bool {
@@ -347,8 +365,10 @@ impl LocalDisk {
         opts: &DeleteOptions,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<Arc<dyn Send + Sync>>> {
-        if reject_raw_path(&self.root, volume, path).is_ok() {
-            return Ok(owner);
+        match protected_path_kind(&self.root, volume, path) {
+            None => return Ok(owner),
+            Some(ProtectedPathKind::PlacementClaim) => return Err(DiskError::ConditionalDeleteConflict),
+            Some(_) => {}
         }
         let normalized = clean(&path.replace('\\', "/"));
         let parts = normalized.trim_matches('/').split('/').collect::<Vec<_>>();

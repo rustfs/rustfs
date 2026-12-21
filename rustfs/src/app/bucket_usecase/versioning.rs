@@ -28,7 +28,7 @@ fn versioning_configuration_has_object_lock_incompatible_settings(config: &Persi
     config.suspended() || versioning_configuration_excludes_keys(config)
 }
 
-fn versioning_configuration_excludes_keys(config: &PersistedVersioningConfiguration) -> bool {
+pub(crate) fn versioning_configuration_excludes_keys(config: &PersistedVersioningConfiguration) -> bool {
     config.exclude_folders.unwrap_or(false)
         || config
             .excluded_prefixes
@@ -36,7 +36,7 @@ fn versioning_configuration_excludes_keys(config: &PersistedVersioningConfigurat
             .is_some_and(|excluded_prefixes| !excluded_prefixes.is_empty())
 }
 
-fn validate_versioning_configuration_shape(config: &PersistedVersioningConfiguration) -> S3Result<()> {
+pub(crate) fn validate_versioning_configuration_shape(config: &PersistedVersioningConfiguration) -> S3Result<()> {
     if config
         .status
         .as_ref()
