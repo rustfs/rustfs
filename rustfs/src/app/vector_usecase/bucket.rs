@@ -497,6 +497,9 @@ impl DefaultVectorUsecase {
                             .await
                             .map_err(StorageError::other)?;
                         *pending_slot.lock().expect("pending vector bucket cleanup") = Some(claimed);
+                        #[cfg(feature = "e2e-test-hooks")]
+                        crate::app::bucket_usecase::pause_vector_bucket_for_crash(&prepared_identity, "after-delete-preparation")
+                            .await?;
                         #[cfg(test)]
                         maybe_pause_vector_bucket(&prepared_identity, VectorBucketPausePoint::AfterDeletePreparation).await;
                         Ok(())
@@ -507,6 +510,8 @@ impl DefaultVectorUsecase {
                     result
                 },
                 move || async move {
+                    #[cfg(feature = "e2e-test-hooks")]
+                    crate::app::bucket_usecase::pause_vector_bucket_for_crash(identity, "after-physical-delete").await?;
                     #[cfg(test)]
                     maybe_pause_vector_bucket(identity, VectorBucketPausePoint::AfterPhysicalDelete).await;
                     let pending = pending_slot

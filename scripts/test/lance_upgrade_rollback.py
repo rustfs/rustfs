@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import tempfile
@@ -193,18 +194,8 @@ def upgrade_and_rollback(previous, current, directory):
         check_vectors(client, keep, rolled_back)
 
 
-def verify_restart_and_interruption_recovery(binary, directory):
-    env = server_environment(directory)
-    keep = vector("keep", [1, 0], "seed")
-    original = vector("update", [0, 1], "seed")
-    removed = vector("remove", [1, 1], "seed")
-    updated = vector("update", [3, 4], "restart-1")
-    added = vector("added", [5, 6], "restart-1")
-    post_crash = vector("post-crash", [7, 8], "crash-window")
-    recovered_write = vector("recovered", [9, 10], "post-recovery")
-
-    bucket_arn = f"arn:aws:s3vectors:us-east-1::bucket/{BUCKET}"
-    policy_doc = json.dumps(
+def bucket_policy(env, bucket_arn):
+    return json.dumps(
         {
             "Version": "2012-10-17",
             "Statement": [
@@ -218,6 +209,19 @@ def verify_restart_and_interruption_recovery(binary, directory):
             ],
         }
     )
+
+
+def verify_restart_and_interruption_recovery(binary, directory):
+    env = server_environment(directory)
+    keep = vector("keep", [1, 0], "seed")
+    original = vector("update", [0, 1], "seed")
+    removed = vector("remove", [1, 1], "seed")
+    updated = vector("update", [3, 4], "restart-1")
+    added = vector("added", [5, 6], "restart-1")
+    post_crash = vector("post-crash", [7, 8], "crash-window")
+    recovered_write = vector("recovered", [9, 10], "post-recovery")
+    bucket_arn = f"arn:aws:s3vectors:us-east-1::bucket/{BUCKET}"
+    policy_doc = bucket_policy(env, bucket_arn)
 
     print("Stage 1: Creating vector buckets, policies, tags, and writing initial vectors", flush=True)
     with server(binary, directory, env) as (client, _proc):
@@ -317,15 +321,96 @@ def verify_restart_and_interruption_recovery(binary, directory):
         check_vectors(client, keep, added, post_crash, recovered_write)
 
 
+def expect_missing(operation):
+    try:
+        operation(vectorBucketName=BUCKET)
+    except ClientError as exc:
+        if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+            raise
+    else:
+        raise AssertionError(f"{operation.__name__} unexpectedly succeeded for {BUCKET}")
+
+
+def verify_bucket_interruption(binary, directory, stage):
+    print(f"Interrupting {stage} with SIGKILL", flush=True)
+    env = server_environment(directory)
+    armed = dict(env, RUSTFS_E2E_VECTOR_BUCKET_PAUSE=f"{stage}:{BUCKET}")
+    arn = f"arn:aws:s3vectors:us-east-1::bucket/{BUCKET}"
+    old_tags = {"generation": "original", "original-only": "yes"}
+    deleting = stage in ("after-delete-preparation", "after-physical-delete")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with server(binary, directory, armed, crash_on_exit=True) as (client, proc):
+            if deleting:
+                client.create_vector_bucket(vectorBucketName=BUCKET, tags=old_tags)
+                policy = bucket_policy(env, arn)
+                client.put_vector_bucket_policy(vectorBucketName=BUCKET, policy=policy)
+                if json.loads(client.get_vector_bucket_policy(vectorBucketName=BUCKET)["policy"]) != json.loads(policy):
+                    raise AssertionError("Original bucket policy was not persisted")
+                pending = executor.submit(client.delete_vector_bucket, vectorBucketName=BUCKET)
+            else:
+                pending = executor.submit(client.create_vector_bucket, vectorBucketName=BUCKET, tags=old_tags)
+            deadline = time.monotonic() + 25
+            while not (directory / stage).is_dir():
+                if pending.done():
+                    pending.result()
+                    raise AssertionError(f"Request completed before reaching {stage}")
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f"Server did not reach {stage} (exit {proc.poll()})")
+                time.sleep(0.05)
+        if proc.returncode != -signal.SIGKILL:
+            raise AssertionError(f"Expected SIGKILL at {stage}, got {proc.returncode}")
+        try:
+            pending.result(timeout=35)
+        except (ConnectionClosedError, EndpointConnectionError):
+            pass
+        else:
+            raise AssertionError(f"Interrupted request at {stage} unexpectedly succeeded")
+
+    with server(binary, directory, env) as (client, _proc):
+        published = stage == "before-directory-publish"
+        if list_all_buckets(client) != ([BUCKET] if published else []):
+            raise AssertionError(f"Unexpected visible buckets after {stage}")
+        if published:
+            client.get_vector_bucket(vectorBucketName=BUCKET)
+            expected_tags = old_tags
+        else:
+            expect_missing(client.get_vector_bucket)
+            expected_tags = {"generation": "replacement"}
+            client.create_vector_bucket(vectorBucketName=BUCKET, tags=expected_tags)
+        if client.list_tags_for_resource(resourceArn=arn)["tags"] != expected_tags:
+            raise AssertionError(f"Incorrect generation tags after {stage}")
+        expect_missing(client.get_vector_bucket_policy)
+        indexes = client.list_indexes(vectorBucketName=BUCKET)
+        if indexes["indexes"] or indexes.get("nextToken"):
+            raise AssertionError(f"Unexpected indexes after {stage}")
+        client.create_index(**INDEX, dataType="float32", dimension=2, distanceMetric="euclidean")
+        saved = vector("recovered", [9, 10], stage)
+        client.put_vectors(**INDEX, vectors=[saved])
+        check_vectors(client, saved)
+
+    with server(binary, directory, env) as (client, _proc):
+        check_vectors(client, saved)
+    print(f"Recovery and cold reopen passed at {stage}", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("previous", type=Path, help="RustFS binary built with Lance 14.0.2")
+    parser.add_argument("previous", type=Path, nargs="?", help="RustFS binary built with Lance 14.0.2")
     parser.add_argument("current", type=Path, help="RustFS binary built with Lance 15.0.0")
+    parser.add_argument("--interruptions-only", action="store_true", help="Exercise a current binary built with e2e-test-hooks")
     parser.add_argument("--previous-source", type=Path, default=ROOT, help="repository containing the previous build revision")
     args = parser.parse_args()
-    previous, current = args.previous.resolve(), args.current.resolve()
-    require_lance_version(previous, args.previous_source, "14.0.2")
+    if args.interruptions_only != (args.previous is None):
+        parser.error("provide the previous binary for rollback or use --interruptions-only with the current binary alone")
+    current = args.current.resolve()
     require_lance_version(current, ROOT, "15.0.0")
+    if args.interruptions_only:
+        for stage in ("after-directory-reserve", "before-directory-publish", "after-delete-preparation", "after-physical-delete"):
+            with tempfile.TemporaryDirectory(prefix="rustfs-vector-interruption-") as temp:
+                verify_bucket_interruption(current, Path(temp), stage)
+        raise SystemExit(0)
+    previous = args.previous.resolve()
+    require_lance_version(previous, args.previous_source, "14.0.2")
     with tempfile.TemporaryDirectory(prefix="rustfs-lance-upgrade-") as temp:
         upgrade_and_rollback(previous, current, Path(temp))
     print("Lance 14.0.2 -> 15.0.0 -> 14.0.2 read/write and cold reopen passed", flush=True)

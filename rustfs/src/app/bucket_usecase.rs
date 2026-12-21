@@ -482,6 +482,21 @@ pub(crate) enum VectorBucketRecoveryOutcome {
     Published(BucketHandle),
 }
 
+/// Signal the exact lifecycle boundary to the crash harness and hold the operation until SIGKILL.
+#[cfg(feature = "e2e-test-hooks")]
+pub(super) async fn pause_vector_bucket_for_crash(handle: &BucketHandle, stage: &str) -> Result<(), StorageError> {
+    let Ok(target) = std::env::var("RUSTFS_E2E_VECTOR_BUCKET_PAUSE") else {
+        return Ok(());
+    };
+    if target.split_once(':') != Some((stage, handle.public_name().as_str())) {
+        return Ok(());
+    }
+    // The harness runs each server in a private working directory. Only fixed stage names become paths.
+    tokio::fs::create_dir(stage).await.map_err(StorageError::other)?;
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    Err(StorageError::other("Vector bucket crash harness timed out"))
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VectorBucketCreateFaultPoint {
@@ -1185,6 +1200,8 @@ impl DefaultBucketUsecase {
                 Err(err) => return Err(StorageError::other(err).into()),
             };
 
+            #[cfg(feature = "e2e-test-hooks")]
+            pause_vector_bucket_for_crash(&identity, "after-directory-reserve").await?;
             #[cfg(test)]
             if should_inject_vector_bucket_create_fault(&identity, VectorBucketCreateFaultPoint::AfterDirectoryReserve) {
                 return Err(StorageError::other("injected interruption after Vector bucket directory reservation").into());
@@ -1236,6 +1253,8 @@ impl DefaultBucketUsecase {
                 Err(error) => return Err(error.into()),
             };
 
+            #[cfg(feature = "e2e-test-hooks")]
+            pause_vector_bucket_for_crash(&identity, "before-directory-publish").await?;
             #[cfg(test)]
             if should_inject_vector_bucket_create_fault(&identity, VectorBucketCreateFaultPoint::BeforeDirectoryPublish) {
                 return Err(StorageError::other("injected interruption before Vector bucket directory publication").into());
