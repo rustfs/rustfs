@@ -147,6 +147,7 @@ mod logging;
 mod notification;
 pub(crate) use notification::NotificationDestination;
 mod object_lock;
+pub(crate) use object_lock::validate_object_lock_configuration_input;
 mod policy;
 mod public_access_block;
 mod replication;
@@ -155,6 +156,7 @@ mod tagging;
 #[cfg(test)]
 mod test_support;
 mod versioning;
+pub(crate) use versioning::{validate_versioning_configuration_shape, versioning_configuration_excludes_keys};
 mod website;
 
 const LOG_COMPONENT_APP: &str = "app";

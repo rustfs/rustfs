@@ -29,7 +29,8 @@ pub use rustfs_ecstore::api::bucket::metadata_sys::{
 };
 pub use rustfs_ecstore::api::data_usage::{invalidate_data_usage_snapshot_cache, store_data_usage_in_backend};
 pub use rustfs_ecstore::api::object::{
-    EncryptionResolutionError, EncryptionResolutionErrorKind, ObjectEncryptionResolver, ReadEncryptionMaterial,
-    ReadEncryptionMode, ReadEncryptionRequest,
+    EncryptionResolutionError, EncryptionResolutionErrorKind, ObjectEncryptionResolver, ObjectOptions, PutObjReader,
+    ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest,
 };
 pub use rustfs_ecstore::api::runtime::{bootstrap_ctx, object_store_handle};
+pub use rustfs_storage_api::{ObjectIO, ObjectOperations};

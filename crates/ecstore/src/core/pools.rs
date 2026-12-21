@@ -3812,16 +3812,6 @@ fn resolve_decommission_preflight_heal_result<T>(bucket: &str, result: Result<T>
     })
 }
 
-fn resolve_decommission_optional_bucket_config_result<T>(bucket: &str, stage: &str, result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(config) => Ok(Some(config)),
-        Err(Error::ConfigNotFound) => Ok(None),
-        Err(err) => Err(Error::other(format!(
-            "decommission {stage} config load failed for bucket {bucket}: {err}"
-        ))),
-    }
-}
-
 fn decommission_source_cleanup_error_source(mut err: &Error) -> &Error {
     while let Some(source) = data_movement::data_movement_stage_source(err) {
         err = source;
@@ -4089,9 +4079,39 @@ async fn load_decommission_entry_exact_versions(
     resolve_decommission_entry_exact_versions(set.load_file_info_versions_exact(bucket, &entry.name).await, entry, bucket, stage)
 }
 
-fn resolve_decommission_check_after_list_result(list_result: Result<()>, entry_error: Option<Error>) -> Result<()> {
+/// A bucket can disappear or lose its creation or lock proof after enumeration.
+/// Retry the entire sweep with a fresh bucket list: a missing snapshot can also
+/// mean a retired incarnation, so it is never evidence that the source is empty.
+#[derive(Debug, thiserror::Error)]
+#[error("decommission must recheck bucket {bucket}: {source}")]
+struct DecommissionBucketRecheck {
+    bucket: String,
+    #[source]
+    source: Error,
+}
+
+fn decommission_bucket_check_error(bucket: &str, source: Error) -> Error {
+    if bucket != RUSTFS_META_BUCKET
+        && matches!(
+            source,
+            Error::BucketNotFound(_) | Error::VolumeNotFound | Error::FileNotFound | Error::PreconditionFailed
+        )
+    {
+        return Error::other(DecommissionBucketRecheck {
+            bucket: bucket.to_owned(),
+            source,
+        });
+    }
+    source
+}
+
+fn resolve_decommission_check_after_list_result(bucket: &str, list_result: Result<()>, entry_error: Option<Error>) -> Result<()> {
     match list_result {
         Ok(()) => entry_error.map_or(Ok(()), Err),
+        // A missing volume or prefix during the walk must not mask a callback failure.
+        Err(err @ (Error::BucketNotFound(_) | Error::VolumeNotFound | Error::FileNotFound)) => {
+            Err(entry_error.unwrap_or_else(|| decommission_bucket_check_error(bucket, err)))
+        }
         Err(list_err) => decommission_root_cause(Some(list_err), entry_error).map_or(Ok(()), Err),
     }
 }
@@ -5875,61 +5895,73 @@ fn resolve_decommission_listing_worker_result(
 /// capacity; see [`PoolDecommissionInfo::is_source_cleanup_blocked`].
 pub(crate) const DECOMMISSION_SOURCE_CLEANUP_BLOCKED: &str = "source cleanup blocked";
 
-/// Keep the deferral cause the pause reason should name. A stale target
-/// selection or a source cleanup that kept failing outranks transient
-/// contention such as a busy gate: neither clears by waiting, so it is what an
-/// operator has to act on, whichever entry of the set finished last.
-fn record_decommission_deferral_cause(recorded: &mut Option<(bool, String)>, err: &Error) {
-    let source_cleanup = is_decommission_source_cleanup_retryable_error(err);
-    let durable = source_cleanup
-        || is_decommission_copy_quorum_deferral(err)
-        || matches!(
-            classify_decommission_capacity_failure(err),
-            DecommissionCapacityFailure::StaleTargetSelection { .. }
-        );
-    if recorded
-        .as_ref()
-        .is_none_or(|(recorded_durable, _)| durable || !recorded_durable)
-    {
-        let cause = if source_cleanup {
-            format!("{DECOMMISSION_SOURCE_CLEANUP_BLOCKED}: {err}")
-        } else {
-            err.to_string()
+/// The last replay must account for every unresolved entry. Keep only the
+/// representative cause, with its type intact until we decide how to pause.
+#[derive(Debug, Default)]
+struct DecommissionDeferralSummary {
+    remaining: usize,
+    selected: Option<DecommissionDeferral>,
+}
+
+impl DecommissionDeferralSummary {
+    fn record(&mut self, deferral: DecommissionDeferral) {
+        use DecommissionEntryDeferralCause::GateBusy;
+
+        self.remaining += 1;
+        if let Some(previous) = &self.selected {
+            // A persistent problem takes precedence over transient contention.
+            if previous.cause.is_durable() && !deferral.cause.is_durable() {
+                return;
+            }
+            // The watchdog compares pause reasons. Make a busy-only replay
+            // independent of the order in which its workers settled.
+            if let (GateBusy { target_pool_index: old }, GateBusy { target_pool_index: new }) = (previous.cause, deferral.cause)
+                && old <= new
+            {
+                return;
+            }
+        }
+        self.selected = Some(deferral);
+    }
+
+    fn ensure_drained(self, bucket: &str, set_idx: usize) -> Result<()> {
+        let Some(selected) = self.selected else {
+            return Ok(());
         };
-        *recorded = Some((durable, cause));
+        let remaining = format!(
+            "decommission bucket {bucket} set {set_idx} finished with {} deferred entries remaining",
+            self.remaining
+        );
+        match selected.cause {
+            DecommissionEntryDeferralCause::GateBusy { target_pool_index } => {
+                // Canonicalize legacy and stage-wrapped errors. The generic capacity
+                // error would incorrectly report a free-space threshold violation.
+                let busy = decommission_target_gate_busy_error(target_pool_index);
+                Err(data_movement::data_movement_context_error(format!("{busy}; {remaining}"), busy))
+            }
+            DecommissionEntryDeferralCause::SourceCleanup => Err(decommission_capacity_blocked_error(format!(
+                "{DECOMMISSION_SOURCE_CLEANUP_BLOCKED}: {remaining}; deferral cause: {}",
+                selected.error
+            ))),
+            _ => Err(decommission_capacity_blocked_error(format!(
+                "{remaining}; deferral cause: {}",
+                selected.error
+            ))),
+        }
     }
 }
 
-/// A bucket set may only finish once every deferred entry has been resolved.
-///
-/// The deferred round is the last chance for a contended entry; leaving one
-/// unresolved would mark the bucket done and drop the object. This is reported
-/// as a capacity failure so the pool takes the existing durable-pause path
-/// instead of a terminal failure. The pause reason carries the cause of a
-/// remaining deferral (see `record_decommission_deferral_cause`), which would
-/// otherwise only appear in the logs.
-fn ensure_decommission_deferred_drained(
-    bucket: &str,
-    set_idx: usize,
-    deferred_remaining: usize,
-    deferral_cause: Option<&str>,
-) -> Result<()> {
-    if deferred_remaining == 0 {
-        return Ok(());
+#[cfg(test)]
+fn decommission_replay_summary_for_test(errors: impl IntoIterator<Item = Error>) -> DecommissionDeferralSummary {
+    let mut summary = DecommissionDeferralSummary::default();
+    for err in errors {
+        let DecommissionEntryOutcome::Deferred(deferral) = resolve_decommission_entry_failure(err).expect("retryable entry")
+        else {
+            panic!("the entry must be deferred");
+        };
+        summary.record(deferral);
     }
-    let remaining =
-        format!("decommission bucket {bucket} set {set_idx} finished with {deferred_remaining} deferred entries remaining");
-    // A source cleanup pause leads with its own label so the persisted reason
-    // does not read as a target capacity problem.
-    if let Some(cause) = deferral_cause.and_then(|cause| cause.strip_prefix(DECOMMISSION_SOURCE_CLEANUP_BLOCKED)) {
-        return Err(decommission_capacity_blocked_error(format!(
-            "{DECOMMISSION_SOURCE_CLEANUP_BLOCKED}: {remaining}; deferral cause{cause}"
-        )));
-    }
-    let cause = deferral_cause
-        .map(|cause| format!("; deferral cause: {cause}"))
-        .unwrap_or_default();
-    Err(decommission_capacity_blocked_error(format!("{remaining}{cause}")))
+    summary
 }
 
 /// The reason persisted for a durable decommission pause. A source cleanup
@@ -5962,7 +5994,7 @@ fn decommission_entry_budget_acquire_error(err: impl Display) -> Error {
 fn resolve_decommission_entry_test_outcome(outcome: Result<DecommissionEntryOutcome>) -> Result<()> {
     match outcome? {
         DecommissionEntryOutcome::Complete => Ok(()),
-        DecommissionEntryOutcome::Deferred(err) => Err(err),
+        DecommissionEntryOutcome::Deferred(deferral) => Err(deferral.error),
     }
 }
 
@@ -6361,7 +6393,9 @@ fn is_transient_decommission_infra_error(err: &Error) -> bool {
 }
 
 fn is_retryable_post_decommission_check_error(err: &Error) -> bool {
-    if is_transient_decommission_infra_error(err) {
+    if matches!(err, Error::Io(inner) if inner.get_ref().is_some_and(|source| source.is::<DecommissionBucketRecheck>()))
+        || is_transient_decommission_infra_error(err)
+    {
         return true;
     }
     let msg = err.to_string();
@@ -6415,7 +6449,13 @@ enum DecommissionEntryOutcome {
     /// instead of failing the whole bucket. The carried error is the last
     /// contention failure, which becomes terminal only if the deferred round
     /// cannot make progress either.
-    Deferred(Error),
+    Deferred(DecommissionDeferral),
+}
+
+#[derive(Debug)]
+struct DecommissionDeferral {
+    cause: DecommissionEntryDeferralCause,
+    error: Error,
 }
 
 /// Bounded metric cause of an entry failure that is deferred to the round's
@@ -6423,7 +6463,7 @@ enum DecommissionEntryOutcome {
 /// cardinality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecommissionEntryDeferralCause {
-    GateBusy,
+    GateBusy { target_pool_index: usize },
     IntentConflict,
     StaleTarget,
     SourceCleanup,
@@ -6432,9 +6472,13 @@ enum DecommissionEntryDeferralCause {
 }
 
 impl DecommissionEntryDeferralCause {
+    fn is_durable(self) -> bool {
+        matches!(self, Self::SourceCleanup | Self::CopyQuorum | Self::StaleTarget)
+    }
+
     fn label(self) -> &'static str {
         match self {
-            Self::GateBusy => "gate_busy",
+            Self::GateBusy { .. } => "gate_busy",
             Self::IntentConflict => "intent_conflict",
             Self::StaleTarget => "stale_target",
             Self::SourceCleanup => "source_cleanup",
@@ -6475,8 +6519,8 @@ fn classify_decommission_entry_failure(err: &Error) -> DecommissionEntryFailure 
         return DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::CopyLockUnavailable);
     }
     match classify_decommission_capacity_failure(err) {
-        DecommissionCapacityFailure::TargetGateBusy { .. } => {
-            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::GateBusy)
+        DecommissionCapacityFailure::TargetGateBusy { target_pool_index } => {
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::GateBusy { target_pool_index })
         }
         DecommissionCapacityFailure::IntentConflict => {
             DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::IntentConflict)
@@ -6497,7 +6541,7 @@ fn resolve_decommission_entry_failure(err: Error) -> Result<DecommissionEntryOut
     match classify_decommission_entry_failure(&err) {
         DecommissionEntryFailure::Deferred(cause) => {
             metrics::counter!(METRIC_DECOMMISSION_ENTRY_DEFERRALS_TOTAL, "cause" => cause.label()).increment(1);
-            Ok(DecommissionEntryOutcome::Deferred(err))
+            Ok(DecommissionEntryOutcome::Deferred(DecommissionDeferral { cause, error: err }))
         }
         DecommissionEntryFailure::Complete => Ok(DecommissionEntryOutcome::Complete),
         DecommissionEntryFailure::Fatal => Err(err),
@@ -18452,7 +18496,8 @@ impl ECStore {
             let pool_meta = self.pool_meta.read().await;
             carry_decommission_progress_counters(&mut snapshot, &pool_meta, idx);
         }
-        snapshot.mark_decommission_capacity_blocked(idx, decommission_pause_reason(err), OffsetDateTime::now_utc())?;
+        let reason = decommission_pause_reason(err);
+        snapshot.mark_decommission_capacity_blocked(idx, reason.clone(), OffsetDateTime::now_utc())?;
         let outcome = snapshot
             .save_no_lock_armed(
                 self.pools.clone(),
@@ -18478,7 +18523,6 @@ impl ECStore {
         let progress = cleaned_entries.saturating_add(u64::try_from(completed_buckets).unwrap_or(u64::MAX));
         ensure_pool_meta_write_fence(&pool_meta_guard, "decommission capacity pause failed")?;
         outcome.disarm();
-        let reason = decommission_pause_reason(err);
         let now = tokio::time::Instant::now();
         let record = self
             .ctx
@@ -18870,7 +18914,7 @@ impl ECStore {
 
             match result {
                 Ok(DecommissionEntryOutcome::Complete) => drop(queue_permit),
-                Ok(DecommissionEntryOutcome::Deferred(err)) => {
+                Ok(DecommissionEntryOutcome::Deferred(deferral)) => {
                     // Release the outstanding permit before deferring: the
                     // listing drain waits for the full budget to return, and the
                     // listing has already finished for this round.
@@ -18893,7 +18937,7 @@ impl ECStore {
                         bucket = %bucket,
                         object = %entry.name,
                         state = "entry_deferred_to_round_end",
-                        error = %err,
+                        error = %deferral.error,
                         "Decommission entry deferred to the end of the current round"
                     );
                 }
@@ -19223,8 +19267,7 @@ impl ECStore {
         // Replaying the deferred set is the last chance for this round; a
         // bucket must not be reported complete while a deferred entry remains.
         let deferred_entries = std::mem::take(&mut *deferred.lock().await);
-        let deferred_remaining = Arc::new(AtomicUsize::new(0));
-        let deferral_cause = Arc::new(std::sync::Mutex::new(None::<(bool, String)>));
+        let summary = std::sync::Mutex::new(DecommissionDeferralSummary::default());
         if !deferred_entries.is_empty() {
             // The replay keeps the set's own worker bound: a whole-bucket
             // deferral must not spawn one task per object.
@@ -19240,8 +19283,7 @@ impl ECStore {
                     let source_changed_exhaustions = Arc::clone(&source_changed_exhaustions);
                     let entry_budget = entry_budget.clone();
                     let entry_error = entry_error.clone();
-                    let deferred_remaining = Arc::clone(&deferred_remaining);
-                    let deferral_cause = Arc::clone(&deferral_cause);
+                    let summary = &summary;
                     async move {
                         let outcome = this
                             .replay_deferred_decommission_entry(
@@ -19261,12 +19303,11 @@ impl ECStore {
                                 entry_error,
                             )
                             .await;
-                        if let Ok(DecommissionEntryOutcome::Deferred(err)) = outcome {
-                            deferred_remaining.fetch_add(1, Ordering::Relaxed);
-                            record_decommission_deferral_cause(
-                                &mut deferral_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-                                &err,
-                            );
+                        if let Ok(DecommissionEntryOutcome::Deferred(deferral)) = outcome {
+                            summary
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .record(deferral);
                         }
                     }
                 })
@@ -19275,15 +19316,10 @@ impl ECStore {
                 return Err(err);
             }
         }
-        let deferred_remaining = deferred_remaining.load(Ordering::Relaxed);
-        // A set must not report success while an entry is still deferred: the
-        // bucket would be marked done and the object silently dropped.
-        let deferral_cause = deferral_cause
-            .lock()
+        summary
+            .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .map(|(_, cause)| cause);
-        ensure_decommission_deferred_drained(bi.name.as_str(), set_idx, deferred_remaining, deferral_cause.as_deref())
+            .ensure_drained(&bi.name, set_idx)
     }
 
     async fn track_decommission_entry_progress_stage(
@@ -19874,7 +19910,7 @@ impl ECStore {
                 }
                 Err(err) => {
                     return match resolve_decommission_entry_failure(err) {
-                        Ok(DecommissionEntryOutcome::Deferred(err)) => {
+                        Ok(DecommissionEntryOutcome::Deferred(deferral)) => {
                             // Contention belongs to the target pool, not to this
                             // object: failing the entry would discard every
                             // in-flight object's progress for a condition the
@@ -19888,10 +19924,10 @@ impl ECStore {
                                 bucket = %bucket,
                                 object = %entry.name,
                                 attempts = DECOMMISSION_ENTRY_MAX_ATTEMPTS,
-                                error = %err,
-                                "Decommission entry deferred after exhausting its attempts on target capacity contention"
+                                error = %deferral.error,
+                                "Decommission entry deferred after exhausting its attempts"
                             );
-                            Ok(DecommissionEntryOutcome::Deferred(err))
+                            Ok(DecommissionEntryOutcome::Deferred(deferral))
                         }
                         Ok(DecommissionEntryOutcome::Complete) => {
                             warn!(
@@ -24145,20 +24181,17 @@ impl ECStore {
         for (set_index, set) in pool.disk_set.iter().enumerate() {
             let require_all_disks = unresolved_entries.iter().any(|entry| entry.set_index == set_index);
             for bucket_info in &buckets {
-                let mut lifecycle_config = None;
-                let mut object_lock_config = None;
-                let mut replication_configured = false;
-                if bucket_info.name != RUSTFS_META_BUCKET {
-                    let expiry_configs = get_expiry_configs(self, &bucket_info.name).await?;
-                    lifecycle_config = expiry_configs.lifecycle.map(|config| (*config).clone());
-                    object_lock_config = expiry_configs.object_lock.map(|config| (*config).clone());
-                    replication_configured = resolve_decommission_optional_bucket_config_result(
-                        &bucket_info.name,
-                        "replication",
-                        metadata_sys::get_replication_config_in(&self.ctx, &bucket_info.name).await,
-                    )?
-                    .is_some();
-                }
+                // Admission may have persisted a legacy bucket identity on another
+                // node. Verify with one disk snapshot, without pairing it with cached rules.
+                let metadata_sys::DataMovementBucketConfigs {
+                    lifecycle_config,
+                    object_lock_config,
+                    replication_config,
+                    ..
+                } = metadata_sys::verify_data_movement_bucket_configs(self, &bucket_info.name)
+                    .await
+                    .map_err(|err| decommission_bucket_check_error(&bucket_info.name, err))?;
+                let replication_configured = replication_config.is_some();
 
                 let versions_found = Arc::new(AtomicUsize::new(0));
                 let entry_error = Arc::new(tokio::sync::Mutex::new(None::<Error>));
@@ -24369,7 +24402,7 @@ impl ECStore {
                     )
                     .await;
                 let entry_error = entry_error.lock().await.clone();
-                resolve_decommission_check_after_list_result(list_result, entry_error)?;
+                resolve_decommission_check_after_list_result(&bucket_info.name, list_result, entry_error)?;
 
                 let versions_found = versions_found.load(Ordering::Relaxed);
                 if versions_found > 0 {
@@ -32244,7 +32277,7 @@ mod tests {
             "one version must commit before the next version times out"
         );
         assert!(
-            matches!(&outcome, DecommissionEntryOutcome::Deferred(err) if is_decommission_copy_lock_unavailable_deferral(err)),
+            matches!(&outcome, DecommissionEntryOutcome::Deferred(deferral) if is_decommission_copy_lock_unavailable_deferral(&deferral.error)),
             "{outcome:?}"
         );
         assert_eq!(
@@ -32316,7 +32349,7 @@ mod tests {
         );
         let (outcome, _) = fixture.run_entry().await;
         assert!(
-            matches!(&outcome, DecommissionEntryOutcome::Deferred(err) if is_decommission_copy_lock_unavailable_deferral(err)),
+            matches!(&outcome, DecommissionEntryOutcome::Deferred(deferral) if is_decommission_copy_lock_unavailable_deferral(&deferral.error)),
             "{outcome:?}"
         );
         fixture.assert_source_retained().await;
@@ -32402,7 +32435,7 @@ mod tests {
 
             let (outcome, _) = fixture.run_entry().await;
             assert!(
-                matches!(&outcome, DecommissionEntryOutcome::Deferred(err) if is_decommission_copy_lock_unavailable_deferral(err)),
+                matches!(&outcome, DecommissionEntryOutcome::Deferred(deferral) if is_decommission_copy_lock_unavailable_deferral(&deferral.error)),
                 "{outcome:?}"
             );
             assert_eq!(
@@ -32463,6 +32496,59 @@ mod tests {
     }
 
     #[test]
+    fn decommission_gate_pause_preserves_the_target_and_set_context() {
+        let blocked = decommission_replay_summary_for_test([decommission_target_gate_busy_error(2)])
+            .ensure_drained("bucket-a", 3)
+            .expect_err("an undrained gate must pause the set");
+        let reason = decommission_pause_reason(&blocked);
+        assert!(reason.contains("decommission_capacity_gate_busy"), "{reason}");
+        assert!(!reason.contains("minimum free drive threshold"), "{reason}");
+        assert!(reason.contains("target pool 2"), "{reason}");
+        assert!(
+            reason.contains("bucket-a set 3") && reason.contains("1 deferred entries remaining"),
+            "{reason}"
+        );
+        assert_eq!(decommission_capacity_target_gate_busy_index(&blocked), Some(2));
+        assert!(is_decommission_capacity_blocked_error(&blocked));
+        assert!(is_decommission_target_capacity_error(&blocked));
+    }
+
+    #[test]
+    fn decommission_gate_pause_is_stable_across_targets_and_wrapped_legacy_errors() {
+        let pause = |indices: [usize; 3]| {
+            let errors = indices.map(|idx| {
+                let legacy = decommission_capacity_blocked_error(format!(
+                    "{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_PREFIX}{idx}{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_SUFFIX}"
+                ));
+                data_movement::data_movement_stage_error_for_test(
+                    "decommission",
+                    "copy",
+                    "bucket-a",
+                    "object",
+                    data_movement::data_movement_stage_error_for_test("decommission", "put", "bucket-a", "object", legacy),
+                )
+            });
+            let blocked = decommission_replay_summary_for_test(errors)
+                .ensure_drained("bucket-a", 3)
+                .expect_err("the gate must pause the replay");
+            let wrapped = data_movement::data_movement_stage_error_for_test("decommission", "bucket", "bucket-a", "", blocked);
+            assert_eq!(decommission_capacity_target_gate_busy_index(&wrapped), Some(1));
+            let reason = decommission_pause_reason(&wrapped);
+            assert_eq!(reason.matches("decommission_capacity_gate_busy").count(), 1, "{reason}");
+            assert!(!reason.contains("minimum free drive threshold"), "{reason}");
+            assert!(reason.contains("target pool 1 capacity mutation gate is busy"), "{reason}");
+            assert!(reason.contains("3 deferred entries remaining"), "{reason}");
+            reason
+        };
+        assert_eq!(pause([2, 1, 3]), pause([3, 2, 1]));
+
+        let full = Error::StorageFull;
+        assert!(decommission_pause_reason(&full).contains("minimum free drive threshold"));
+        assert_eq!(decommission_capacity_target_gate_busy_index(&full), None);
+        assert!(matches!(resolve_decommission_entry_failure(full), Err(Error::StorageFull)));
+    }
+
+    #[test]
     fn decommission_target_gate_busy_error_names_gate_contention_not_capacity() {
         let busy = decommission_target_gate_busy_error(2);
         let rendered = busy.to_string();
@@ -32488,43 +32574,35 @@ mod tests {
         let busy = decommission_target_gate_busy_error(2);
         let conflict =
             decommission_capacity_blocked_error("source pool 0 target pool 2 has an unresolved target capacity intent");
-        let named = |errors: &[&Error]| {
-            let mut recorded = None;
-            for err in errors {
-                record_decommission_deferral_cause(&mut recorded, err);
-            }
-            recorded.map(|(_, cause)| cause)
-        };
-        assert_eq!(named(&[&stale, &busy]), Some(stale.to_string()));
-        assert_eq!(named(&[&busy, &stale]), Some(stale.to_string()));
-        assert_eq!(named(&[&busy, &conflict]), Some(conflict.to_string()));
-        assert_eq!(named(&[]), None);
+        let named = |errors: [Error; 2]| decommission_replay_summary_for_test(errors).selected.expect("deferral").cause;
+        assert_eq!(named([stale.clone(), busy.clone()]), DecommissionEntryDeferralCause::StaleTarget);
+        assert_eq!(named([busy.clone(), stale]), DecommissionEntryDeferralCause::StaleTarget);
+        assert_eq!(named([busy.clone(), conflict.clone()]), DecommissionEntryDeferralCause::IntentConflict);
+        assert_eq!(named([conflict, busy]), DecommissionEntryDeferralCause::GateBusy { target_pool_index: 2 });
+        assert!(decommission_replay_summary_for_test([]).selected.is_none());
     }
 
     /// A copy that lost drive quorum stays the named pause cause when a
     /// transient contention settles after it (rustfs/backlog#2873, defect F).
     #[test]
     fn decommission_deferral_cause_keeps_a_copy_quorum_loss() {
-        let quorum = decommission_copy_quorum_deferral(
-            "delete_marker_copy",
-            "bucket",
-            "object",
-            Error::InsufficientWriteQuorum("bucket".to_owned(), "object".to_owned()),
-        );
-        let busy = decommission_target_gate_busy_error(2);
-        let named = |errors: &[&Error]| {
-            let mut recorded = None;
-            for err in errors {
-                record_decommission_deferral_cause(&mut recorded, err);
-            }
-            recorded.map(|(_, cause)| cause)
-        };
-        assert_eq!(named(&[&quorum, &busy]), Some(quorum.to_string()));
-        assert_eq!(named(&[&busy, &quorum]), Some(quorum.to_string()));
-        let reason = ensure_decommission_deferred_drained("bucket", 0, 1, named(&[&quorum, &busy]).as_deref())
-            .expect_err("a remaining deferral pauses the set")
-            .to_string();
-        assert!(reason.contains("lost drive quorum"), "{reason}");
+        for busy_first in [true, false] {
+            let quorum = decommission_copy_quorum_deferral(
+                "delete_marker_copy",
+                "bucket",
+                "object",
+                Error::InsufficientWriteQuorum("bucket".to_owned(), "object".to_owned()),
+            );
+            let expected = quorum.to_string();
+            let busy = decommission_target_gate_busy_error(2);
+            let errors = if busy_first { [busy, quorum] } else { [quorum, busy] };
+            let reason = decommission_replay_summary_for_test(errors)
+                .ensure_drained("bucket", 0)
+                .expect_err("a remaining deferral pauses the set")
+                .to_string();
+            assert!(reason.contains(&expected) && reason.contains("lost drive quorum"), "{reason}");
+            assert!(!reason.contains("decommission_capacity_gate_busy"), "{reason}");
+        }
     }
 
     /// A first pause relaunches on the next watchdog pass; only a repeat of
@@ -32579,16 +32657,20 @@ mod tests {
     /// A set that still holds a deferred entry must not report success.
     #[test]
     fn decommission_deferred_drain_invariant_rejects_unresolved_entries() {
-        assert!(ensure_decommission_deferred_drained("bucket-a", 2, 0, None).is_ok());
-
-        let err = ensure_decommission_deferred_drained("bucket-a", 2, 3, Some("target pool 1 no longer fits"))
+        assert!(DecommissionDeferralSummary::default().ensure_drained("bucket-a", 2).is_ok());
+        let stale = decommission_target_no_longer_fits_error(1, "reservation exhausted");
+        let errors = [
+            stale.clone(),
+            decommission_target_gate_busy_error(2),
+            decommission_target_gate_busy_error(1),
+        ];
+        let err = decommission_replay_summary_for_test(errors)
+            .ensure_drained("bucket-a", 2)
             .expect_err("a set with deferred entries remaining must not complete");
         let message = err.to_string();
-        assert!(message.contains("bucket-a"), "{message}");
-        assert!(message.contains('2'), "{message}");
-        assert!(message.contains('3'), "{message}");
+        assert!(message.contains("bucket-a set 2 finished with 3 deferred entries remaining"), "{message}");
         assert!(
-            message.contains("deferral cause: target pool 1 no longer fits"),
+            message.contains(&format!("deferral cause: {stale}")),
             "the pause must name its cause: {message}"
         );
     }
@@ -32608,7 +32690,7 @@ mod tests {
             let outcome = resolve_decommission_entry_failure(err.clone())
                 .expect("transient capacity contention must defer, not fail the entry");
             match outcome {
-                DecommissionEntryOutcome::Deferred(retained) => assert_eq!(retained, err),
+                DecommissionEntryOutcome::Deferred(retained) => assert_eq!(retained.error, err),
                 DecommissionEntryOutcome::Complete => panic!("contention must not complete the entry"),
             }
         }
@@ -32653,7 +32735,7 @@ mod tests {
             (source_cleanup, DecommissionEntryDeferralCause::SourceCleanup),
             (copy_quorum, DecommissionEntryDeferralCause::CopyQuorum),
             (copy_lock_unavailable, DecommissionEntryDeferralCause::CopyLockUnavailable),
-            (gate_busy, DecommissionEntryDeferralCause::GateBusy),
+            (gate_busy, DecommissionEntryDeferralCause::GateBusy { target_pool_index: 2 }),
             (intent_conflict, DecommissionEntryDeferralCause::IntentConflict),
             (stale_target, DecommissionEntryDeferralCause::StaleTarget),
         ]
@@ -34363,15 +34445,14 @@ mod pools_tests {
         reserve_decommission_start_target_capacity, resolve_decommission_bucket_state,
         resolve_decommission_check_after_list_result, resolve_decommission_entry_cleanup_delete_result,
         resolve_decommission_entry_exact_versions, resolve_decommission_entry_reload_result,
-        resolve_decommission_listing_worker_result, resolve_decommission_optional_bucket_config_result,
-        resolve_decommission_pool_meta_reload_result, resolve_decommission_preflight_heal_result,
-        resolve_decommission_progress_save_result, resolve_decommission_terminal_mark_after_error_result,
-        resolve_decommission_terminal_mark_result, resolve_decommission_update_after_result,
-        resolve_start_decommission_pool_meta_reload_result, resumable_decommission_queue_indices,
-        rollback_start_decommission_pool_meta, run_decommission_buckets_bounded, run_decommission_listing_with_retry,
-        run_decommission_listing_with_retry_and_drain, run_decommission_phases, run_decommission_side_effect,
-        save_pool_meta_object_cas, select_decommission_capacity_model, should_cleanup_decommission_source_entry,
-        should_continue_decommission_queue, should_count_decommission_version_complete,
+        resolve_decommission_listing_worker_result, resolve_decommission_pool_meta_reload_result,
+        resolve_decommission_preflight_heal_result, resolve_decommission_progress_save_result,
+        resolve_decommission_terminal_mark_after_error_result, resolve_decommission_terminal_mark_result,
+        resolve_decommission_update_after_result, resolve_start_decommission_pool_meta_reload_result,
+        resumable_decommission_queue_indices, rollback_start_decommission_pool_meta, run_decommission_buckets_bounded,
+        run_decommission_listing_with_retry, run_decommission_listing_with_retry_and_drain, run_decommission_phases,
+        run_decommission_side_effect, save_pool_meta_object_cas, select_decommission_capacity_model,
+        should_cleanup_decommission_source_entry, should_continue_decommission_queue, should_count_decommission_version_complete,
         should_fail_decommission_pool_after_exhausted_source_changed, should_preserve_decommission_canceled_state,
         should_reject_decommission_cancel_as_terminal, should_retry_decommission_cancel_reload,
         should_retry_decommission_listing, should_skip_canceled_decommission_routine, spawn_decommission_index_cancelers,
@@ -39759,31 +39840,6 @@ mod pools_tests {
     }
 
     #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_passthrough() {
-        let result = resolve_decommission_optional_bucket_config_result("bucket-a", "replication", Ok(42_u8))
-            .expect("bucket config should pass through");
-        assert_eq!(result, Some(42));
-    }
-
-    #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_returns_none_for_missing_config() {
-        let result =
-            resolve_decommission_optional_bucket_config_result::<()>("bucket-a", "versioning", Err(Error::ConfigNotFound))
-                .expect("missing bucket config should map to None");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_wraps_other_errors() {
-        let err = resolve_decommission_optional_bucket_config_result::<()>("bucket-a", "replication", Err(Error::SlowDown))
-            .expect_err("unexpected bucket config errors should be wrapped with context");
-        assert!(
-            err.to_string()
-                .contains("decommission replication config load failed for bucket bucket-a")
-        );
-    }
-
-    #[test]
     fn test_resolve_decommission_entry_cleanup_delete_result_passthrough_ok() {
         assert!(resolve_decommission_entry_cleanup_delete_result(Ok(()), "bucket-a", "obj.txt").is_ok());
     }
@@ -39821,18 +39877,21 @@ mod pools_tests {
 
     #[test]
     fn decommission_source_cleanup_pause_reason_sees_through_stage_wrappers() {
-        let blocked = super::ensure_decommission_deferred_drained(
-            "bucket-a",
-            0,
-            1,
-            Some("source cleanup blocked: decommission cleanup_delete_object failed for bucket-a/obj.txt: erasure write quorum"),
-        )
-        .expect_err("an undrained cleanup deferral pauses");
-        let wrapped = data_movement::data_movement_stage_error_for_test("decommission", "bucket", "bucket-a", "", blocked);
-        assert!(is_decommission_capacity_blocked_error(&wrapped));
-        let reason = super::decommission_pause_reason(&wrapped);
-        assert!(reason.starts_with(super::DECOMMISSION_SOURCE_CLEANUP_BLOCKED), "{reason}");
-        assert!(!reason.contains("free drive threshold"), "{reason}");
+        for busy_first in [true, false] {
+            let cleanup =
+                resolve_decommission_entry_cleanup_delete_result::<()>(Err(Error::ErasureWriteQuorum), "bucket-a", "obj.txt")
+                    .expect_err("cleanup quorum failure should surface");
+            let busy = super::decommission_target_gate_busy_error(2);
+            let errors = if busy_first { [busy, cleanup] } else { [cleanup, busy] };
+            let blocked = super::decommission_replay_summary_for_test(errors)
+                .ensure_drained("bucket-a", 0)
+                .expect_err("an undrained cleanup deferral pauses");
+            let wrapped = data_movement::data_movement_stage_error_for_test("decommission", "bucket", "bucket-a", "", blocked);
+            assert!(is_decommission_capacity_blocked_error(&wrapped));
+            let reason = super::decommission_pause_reason(&wrapped);
+            assert!(reason.starts_with(super::DECOMMISSION_SOURCE_CLEANUP_BLOCKED), "{reason}");
+            assert!(!reason.contains("free drive threshold"), "{reason}");
+        }
     }
 
     #[test]
@@ -39907,10 +39966,8 @@ mod pools_tests {
         let deferred =
             resolve_decommission_entry_cleanup_delete_result::<()>(Err(Error::ErasureWriteQuorum), "bucket-a", "obj.txt")
                 .expect_err("cleanup quorum failure should surface");
-        let mut cause = None;
-        super::record_decommission_deferral_cause(&mut cause, &deferred);
-        let (_, cause) = cause.expect("a cleanup deferral records its cause");
-        let undrained = super::ensure_decommission_deferred_drained("bucket-a", 0, 1, Some(&cause))
+        let undrained = super::decommission_replay_summary_for_test([deferred])
+            .ensure_drained("bucket-a", 0)
             .expect_err("an undrained cleanup deferral must not complete the bucket");
         assert!(is_decommission_capacity_blocked_error(&undrained));
         let reason = super::decommission_pause_reason(&undrained);
@@ -40145,9 +40202,95 @@ mod pools_tests {
         assert!(resolved.versions.is_empty());
     }
 
+    #[tokio::test]
+    async fn decommission_final_sweep_rechecks_unadmitted_bucket_without_writing_authority() {
+        use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE};
+        use crate::config::com::read_config_preserve_empty;
+
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let generation = OffsetDateTime::now_utc();
+        {
+            let mut meta = store.pool_meta.write().await;
+            meta.dont_save = false;
+            meta.pools[0].decommission = Some(PoolDecommissionInfo {
+                start_time: Some(generation),
+                ..Default::default()
+            });
+        }
+        store
+            .save_current_pool_meta_for_test(&[0])
+            .await
+            .expect("persist the active generation");
+
+        let bucket = "unadmitted-legacy-bucket";
+        store.pools[0]
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create only the physical bucket");
+        let err = metadata_sys::verify_data_movement_bucket_configs(&store, bucket)
+            .await
+            .expect_err("only movement admission can initialize a legacy bucket");
+        assert!(matches!(err, Error::PreconditionFailed), "unexpected verification error: {err:?}");
+
+        let rx = CancellationToken::new();
+        let err = store
+            .check_after_decommission(0, &rx, generation)
+            .await
+            .expect_err("an uncommitted bucket must prevent completion");
+        assert!(super::is_retryable_post_decommission_check_error(&err), "{err:?}");
+        for file in [BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE] {
+            let path = format!("{BUCKET_META_PREFIX}/{bucket}/{file}");
+            assert!(
+                matches!(read_config_preserve_empty(store.clone(), &path).await, Err(Error::ConfigNotFound)),
+                "verification must leave {path} absent"
+            );
+        }
+
+        store.pools[0]
+            .delete_bucket(bucket, &Default::default())
+            .await
+            .expect("finish removing the uncommitted bucket");
+        store
+            .check_after_decommission(0, &rx, generation)
+            .await
+            .expect("a fresh enumeration can complete after the bucket disappears");
+    }
+
+    #[test]
+    fn decommission_final_sweep_retries_only_bucket_snapshot_and_listing_races() {
+        use super::{decommission_bucket_check_error, is_retryable_post_decommission_check_error};
+
+        let bucket = "bucket-a";
+        for err in [Error::BucketNotFound(bucket.to_owned()), Error::PreconditionFailed] {
+            let err = decommission_bucket_check_error(bucket, err);
+            assert!(is_retryable_post_decommission_check_error(&err));
+            assert!(!super::is_transient_decommission_infra_error(&err));
+        }
+        for err in [
+            Error::BucketNotFound(bucket.to_owned()),
+            Error::VolumeNotFound,
+            Error::FileNotFound,
+        ] {
+            let err = resolve_decommission_check_after_list_result(bucket, Err(err), None)
+                .expect_err("a missing bucket cannot prove that the sweep completed");
+            assert!(is_retryable_post_decommission_check_error(&err));
+        }
+        for err in [Error::FileCorrupt, Error::DiskNotFound] {
+            assert!(!is_retryable_post_decommission_check_error(&decommission_bucket_check_error(bucket, err)));
+        }
+        assert!(!is_retryable_post_decommission_check_error(&Error::PreconditionFailed));
+        let err = resolve_decommission_check_after_list_result(RUSTFS_META_BUCKET, Err(Error::FileNotFound), None)
+            .expect_err("a missing internal prefix is not a user bucket deletion");
+        assert!(matches!(err, Error::FileNotFound));
+        let err = resolve_decommission_check_after_list_result(bucket, Err(Error::VolumeNotFound), Some(Error::FileCorrupt))
+            .expect_err("a concurrent deletion must preserve the original entry failure");
+        assert!(matches!(err, Error::FileCorrupt));
+    }
+
     #[test]
     fn test_resolve_decommission_check_after_list_result_prefers_entry_error() {
-        let err = resolve_decommission_check_after_list_result(Err(Error::OperationCanceled), Some(Error::SlowDown))
+        let err = resolve_decommission_check_after_list_result("bucket-a", Err(Error::OperationCanceled), Some(Error::SlowDown))
             .expect_err("entry error should win over cancellation");
         assert!(matches!(err, Error::SlowDown));
     }
@@ -40886,7 +41029,7 @@ mod pools_tests {
 
     #[test]
     fn test_resolve_decommission_check_after_list_result_returns_list_result_without_entry_error() {
-        let err = resolve_decommission_check_after_list_result(Err(Error::OperationCanceled), None)
+        let err = resolve_decommission_check_after_list_result("bucket-a", Err(Error::OperationCanceled), None)
             .expect_err("list result should be preserved without entry error");
         assert!(matches!(err, Error::OperationCanceled));
     }

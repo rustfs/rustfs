@@ -2264,7 +2264,7 @@ macro_rules! external_service_stack {
             // Pre-computed in ConnectionContext to avoid per-connection is_enabled() check.
             .option_layer(trusted_proxy_layer)
             .map_request(move |mut request: HttpRequest<_>| {
-                if request.version() == Version::HTTP_3 {
+                if connection_is_tls || request.version() == Version::HTTP_3 {
                     if let Some(info) = request.extensions_mut().get_mut::<ClientInfo>() {
                         if !info.is_from_trusted_proxy {
                             info.forwarded_proto = Some("https".to_owned());
@@ -7250,6 +7250,7 @@ mod tests {
     fn rate_limited_external_stack(
         peer: SocketAddr,
         proxy_layer: Option<rustfs_trusted_proxies::TrustedProxyLayer>,
+        connection_is_tls: bool,
         inner: RateLimitTestCore,
     ) -> RateLimitTestStack {
         use crate::server::rate_limit::RateLimitQuota;
@@ -7269,7 +7270,7 @@ mod tests {
                 None,
                 vec![]
             )),
-            false,
+            connection_is_tls,
             readiness,
             None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
             HttpCompressionConfig::default(),
@@ -7864,7 +7865,7 @@ mod tests {
                         ))
                     }
                 });
-                let mut service = rate_limited_external_stack(peer, None, RateLimitTestCore::new(inner));
+                let mut service = rate_limited_external_stack(peer, None, false, RateLimitTestCore::new(inner));
 
                 for (forwarded, expected) in [
                     ("203.0.113.1", StatusCode::OK),
@@ -7897,6 +7898,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ghsa_h3hj_external_stack_preserves_the_verified_client_scheme() {
+        use crate::server::hybrid::HybridBody;
+        use rustfs_trusted_proxies::{TrustedProxy, TrustedProxyLayer};
+        use tower::ServiceExt;
+
+        let peer: SocketAddr = "192.0.2.100:51000".parse().expect("peer");
+        for (version, tls, trusted, expected) in [
+            (Version::HTTP_11, true, false, Some("https")),
+            (Version::HTTP_2, true, false, Some("https")),
+            (Version::HTTP_3, false, false, Some("https")),
+            (Version::HTTP_11, false, false, None),
+            (Version::HTTP_2, true, true, Some("http")),
+        ] {
+            let proxy = trusted.then(|| TrustedProxyLayer::with_trusted_proxies(vec![TrustedProxy::Single(peer.ip())]));
+            let inner = tower::service_fn(move |request: HttpRequest<s3s::Body>| {
+                let info = request.extensions().get::<ClientInfo>();
+                assert_eq!(info.and_then(|client| client.forwarded_proto.as_deref()), expected);
+                async {
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Response::new(
+                        HybridBody::<s3s::Body, Empty<Bytes>>::Rest {
+                            rest_body: s3s::Body::empty(),
+                        },
+                    ))
+                }
+            });
+            let service = rate_limited_external_stack(peer, proxy, tls, RateLimitTestCore::new(inner));
+            let request = HttpRequest::builder()
+                .uri("/bucket/object")
+                .version(version)
+                .header("x-forwarded-proto", if trusted { "http" } else { "https" })
+                .body(s3s::Body::empty())
+                .expect("request");
+            assert_eq!(service.oneshot(request).await.expect("response").status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
     async fn external_stack_limits_validated_proxy_clients_independently() {
         use crate::server::hybrid::HybridBody;
         use rustfs_trusted_proxies::{
@@ -7924,7 +7962,7 @@ mod tests {
                     ))
                 }
             });
-            let mut service = rate_limited_external_stack(peer, Some(proxy_layer), RateLimitTestCore::new(inner));
+            let mut service = rate_limited_external_stack(peer, Some(proxy_layer), false, RateLimitTestCore::new(inner));
 
             for (client, expected) in [
                 ("203.0.113.1", StatusCode::OK),

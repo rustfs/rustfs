@@ -152,6 +152,35 @@ A missing specific-version DELETE first recovers hidden transactions and then
 reads the current version again. It must not acknowledge an unresolved hidden
 version as an idempotent no-op.
 
+## Inspecting blocked deletes
+
+Use an account with the Heal admin permission. With a CLI that provides `rc admin heal delete-residue`, list the bucket, inspect a candidate by its exact key and reported pool/set, and save the inspection before considering an action. These operations are also available through the signed Admin API under `/rustfs/admin/v4/heal/delete-residue`.
+
+For example, list the first page on a node-specific alias, resume with its cursor, and inspect the exact key on the pool and set returned in the page.
+
+```sh
+rc admin heal delete-residue list NODE --bucket BUCKET --limit 32
+rc admin heal delete-residue list NODE --bucket BUCKET --cursor CURSOR
+rc admin heal delete-residue inspect NODE --bucket BUCKET --object 'prefix/key' --pool 0 --set 0
+```
+
+| Operation | Request | Result |
+| --- | --- | --- |
+| List physical candidates | `GET ?bucket=BUCKET&limit=32` | One page from a configured drive. The default limit is 32, with a range of 1 to 64. Read `source`, `sourceStatus`, `candidates`, and `nextCursor`. |
+| Continue listing | `GET ?bucket=BUCKET&limit=32&cursor=TOKEN` | Send the single-use token back to the same node. Continue even after an empty page if it carries a token. Tokens expire after five minutes of inactivity. Restart the listing after expiry, a bucket recreation, or a drive identity change. |
+| Inspect one key | `GET /inspect?bucket=BUCKET&object=KEY&pool=0&set=0` | The bucket incarnation, configured participants, per-transaction evidence, reason, and a fingerprint only when a fresh discard is eligible. URL-encode query values. |
+| Discard eligible legacy evidence | `POST /discard` with JSON `{"bucket":"BUCKET","object":"KEY","pool":0,"set":0,"expectedFingerprint":"<inspection fingerprint>"}` | Rechecks and conditionally discards eligible evidence in the selected set. The evidence describes the pre-discard inspection. Check the returned number of reclaimed transaction groups. |
+
+On a legacy bucket without a persisted incarnation, either the first list or a direct inspection can initialize that identity under the bucket lifecycle lock. Neither operation changes object data or delete evidence. You can inspect a key without listing first, including during decommissioning or rebalancing. Discard requires a previously persisted identity and defers while the pool is moving or suspended.
+
+Candidates may repeat across drives and pages. The list reports a traversal of a changing bucket, including records that can be recovered normally. A terminal page with `complete=false` or nonzero `incompleteSources` means some sources were unreadable. An unavailable participant, a work limit or a protected bucket cannot produce an executable preview. Read the evidence for each key before deciding whether to preserve it. A key can have surviving data elsewhere in a multi-pool deployment.
+
+Preserve the original volumes or a snapshot first. Discard is suitable only when the application owner confirms that the exact key was intended to be deleted. The bucket must have authoritative never-versioned state and no Object Lock, every participant in the selected set must be inspected, and every copy must pass the existing absence and layout checks. Bring all participants up to the release containing the guarded discard before executing it. Retain the evidence and use an authoritative backup if the data is needed or the intended decision cannot be established.
+
+When one drive holds multiple legacy backups for a key, the drive must validate all of them together before inspection can issue a fingerprint. Overlapping data directories or a peer that cannot perform that check prevent cleanup. The reported `reclaimed` count refers to transaction groups across the selected set, regardless of the number of physical copies.
+
+A PUT, bucket recreation, drive replacement or recovery attempt can invalidate an inspection. Discard rechecks the evidence under lock and rejects a stale fingerprint with HTTP 412. Discard is not atomic across drives. After a lost response or drive failure, inspect again and review the remaining evidence before issuing another action. Discard does not acknowledge a historical commit or remove an application object through S3.
+
 ## Historical heal backups
 
 Classify a retained backup from its original evidence before requesting any
