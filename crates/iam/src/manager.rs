@@ -838,7 +838,7 @@ where
                 user_exists = true;
             } else if is_derived && v.credentials.parent_user == access_key {
                 user_exists = true;
-                if v.credentials.is_temp() {
+                if v.credentials.is_temp() && !v.credentials.is_service_account() {
                     let mut u = v.clone();
                     u.credentials.secret_key = String::new();
                     u.credentials.session_token = String::new();
@@ -1830,7 +1830,7 @@ where
                         service_accounts_to_delete.push(u.access_key.clone());
                     }
 
-                    if u.is_temp() {
+                    if u.is_temp() && !u.is_service_account() {
                         temp_accounts_to_delete.insert(u.access_key.clone());
                     }
                 }
@@ -2106,7 +2106,7 @@ where
             None => return Err(Error::NoSuchUser(access_key.to_string())),
         };
 
-        if u.credentials.is_temp() {
+        if u.credentials.is_temp() && !u.credentials.is_service_account() {
             Ok((true, u.credentials.parent_user))
         } else {
             Ok((false, String::new()))
