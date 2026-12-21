@@ -1027,6 +1027,29 @@ where
         opts: UpdateServiceAccountOpts,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
+        self.update_service_account_inner(name, opts, updated_at, false).await
+    }
+
+    /// Replicated service-account upsert with the source site's write stamp. A peer may apply a
+    /// later edit or disable to an account whose expiration has already elapsed (or replay a
+    /// timestamp-less expired record stamped with the local clock), so replicated writes bypass
+    /// the past-expiration rejection that guards local administrative updates.
+    pub async fn replicate_service_account_at(
+        &self,
+        name: &str,
+        opts: UpdateServiceAccountOpts,
+        updated_at: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        self.update_service_account_inner(name, opts, updated_at, true).await
+    }
+
+    async fn update_service_account_inner(
+        &self,
+        name: &str,
+        opts: UpdateServiceAccountOpts,
+        updated_at: OffsetDateTime,
+        allow_past_expiration: bool,
+    ) -> Result<OffsetDateTime> {
         let _mutation_guard = self.cache.service_account_mutation_lock().lock().await;
         let cache = self.cache.snapshot();
         let Some(ui) = cache.users.get(name).cloned() else {
@@ -1073,7 +1096,7 @@ where
             let unchanged_expiration = cr
                 .expiration
                 .is_some_and(|current| current.unix_timestamp() == expiration.unix_timestamp());
-            if !unchanged_expiration && expiration <= updated_at {
+            if !allow_past_expiration && !unchanged_expiration && expiration <= updated_at {
                 return Err(Error::InvalidArgument);
             }
             cr.expiration = Some(expiration);

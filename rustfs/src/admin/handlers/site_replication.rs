@@ -7303,7 +7303,7 @@ fn apply_iam_service_account_item<'a>(
                         ));
                     }
                     iam_sys
-                        .update_service_account_at(
+                        .replicate_service_account_at(
                             &create.access_key,
                             UpdateServiceAccountOpts {
                                 name: replicated_policy.metadata_for_existing_account(create.name),
@@ -7364,7 +7364,7 @@ fn apply_iam_service_account_item<'a>(
                 update.session_policy.as_str().and_then(|raw| serde_json::from_str(raw).ok())
             };
             iam_sys
-                .update_service_account_at(
+                .replicate_service_account_at(
                     &update.access_key,
                     UpdateServiceAccountOpts {
                         session_policy,
