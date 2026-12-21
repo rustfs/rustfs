@@ -4429,9 +4429,8 @@ fn unavailable_delete_target_info(dobj: &DeletedObjectReplicationInfo, arn: &str
 /// resync. A disabled rule only pauses its target, so that status stays for
 /// as long as the target is defined.
 ///
-/// Targets this attempt reached are never dropped, even if the configuration
-/// read is older than the decision that chose them; a target that had no
-/// client (deleted after the work was queued) can be. Nothing is dropped
+/// Targets this attempt reached are not among them; one that had no client
+/// (deleted after the work was queued) can be. Nothing is dropped
 /// when the configuration or the persisted target definitions cannot be read.
 ///
 /// `fenced_owed` is the owed set a journal replay already holds under its
