@@ -17,7 +17,7 @@ mod instance;
 mod loader;
 mod target_args;
 
-pub use common::format_outbound_http_url_error;
+pub use common::{format_outbound_http_url_error, validate_target_outbound_url};
 
 pub use instance::{
     LegacyTargetInstanceDescriptor, TargetInstanceSourceClass, TargetInstanceSourceHints, TargetPluginInstance,

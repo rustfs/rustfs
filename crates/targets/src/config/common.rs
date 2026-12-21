@@ -24,7 +24,9 @@ use rustfs_config::{
     NATS_TLS_CLIENT_KEY, NATS_TOKEN, NATS_USERNAME, PULSAR_AUTH_TOKEN, PULSAR_PASSWORD, PULSAR_QUEUE_DIR, PULSAR_TLS_CA,
     PULSAR_TOPIC, PULSAR_USERNAME,
 };
-use rustfs_utils::egress::{ENV_OUTBOUND_ALLOW_ORIGINS, OutboundPolicy, OutboundPolicyError};
+use rustfs_utils::egress::{
+    ENV_OUTBOUND_ALLOW_ORIGINS, OutboundPolicy, OutboundPolicyError, target_endpoint_origin, target_url_origin,
+};
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
@@ -216,7 +218,7 @@ pub(super) fn validate_pulsar_broker_config(broker: &str, config: &KVS, default_
         return Err(TargetError::Configuration("Pulsar queue directory must be an absolute path".to_string()));
     }
 
-    Ok(())
+    validate_target_outbound_url(&url, "Pulsar broker URL")
 }
 
 pub(super) fn parse_url(value: &str, field_label: &str) -> Result<Url, TargetError> {
@@ -244,6 +246,91 @@ pub fn format_outbound_http_url_error(field_label: &str, value: &Url, err: &Outb
     } else {
         base
     }
+}
+
+fn allow_target_origin_hint(base: String, origin: Option<String>, validate: impl Fn(&OutboundPolicy) -> bool) -> String {
+    let Some(origin) = origin else {
+        return base;
+    };
+    if OutboundPolicy::from_allowed_origins(&origin).is_ok_and(|allowlisted| validate(&allowlisted)) {
+        format!(
+            "{base}; add {origin} to {ENV_OUTBOUND_ALLOW_ORIGINS} (comma-separated) and restart RustFS to allow this operator-owned endpoint (origin only, no path)"
+        )
+    } else {
+        base
+    }
+}
+
+/// Formats a non-HTTP target outbound-policy rejection with the same exact-origin hint as HTTP targets.
+pub(super) fn format_outbound_target_url_error(field_label: &str, value: &Url, err: &OutboundPolicyError) -> String {
+    let base = format!("{field_label} is not allowed: {err}");
+    let origin = target_url_origin(value);
+    allow_target_origin_hint(base, origin, |allowlisted| allowlisted.validate_target_url(value).is_ok())
+}
+
+pub(super) fn format_outbound_target_endpoint_error(
+    field_label: &str,
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+    err: &OutboundPolicyError,
+) -> String {
+    let base = format!("{field_label} is not allowed: {err}");
+    let origin = target_endpoint_origin(scheme, host, port);
+    allow_target_origin_hint(base, origin, |allowlisted| {
+        allowlisted.validate_target_endpoint(scheme, host, port).is_ok()
+    })
+}
+
+fn validate_target_outbound_url_with_policy(policy: &OutboundPolicy, value: &Url, field_label: &str) -> Result<(), TargetError> {
+    policy
+        .validate_target_url(value)
+        .map_err(|err| TargetError::Configuration(format_outbound_target_url_error(field_label, value, &err)))
+}
+
+/// Validate a non-HTTP target URL against the literal outbound host policy.
+///
+/// Configuration validation, startup target construction, hot reloads, and Admin target
+/// writes all share this check so restricted private-network literals require an exact
+/// origin entry in [`ENV_OUTBOUND_ALLOW_ORIGINS`].
+pub fn validate_target_outbound_url(value: &Url, field_label: &str) -> Result<(), TargetError> {
+    let policy =
+        OutboundPolicy::from_env_cached().map_err(|err| TargetError::Configuration(format!("invalid outbound policy: {err}")))?;
+    validate_target_outbound_url_with_policy(policy, value, field_label)
+}
+
+fn validate_target_outbound_endpoint_with_policy(
+    policy: &OutboundPolicy,
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+    field_label: &str,
+) -> Result<(), TargetError> {
+    policy
+        .validate_target_endpoint(scheme, host, port)
+        .map_err(|err| TargetError::Configuration(format_outbound_target_endpoint_error(field_label, scheme, host, port, &err)))
+}
+
+pub(super) fn validate_target_outbound_endpoint(
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+    field_label: &str,
+) -> Result<(), TargetError> {
+    let policy =
+        OutboundPolicy::from_env_cached().map_err(|err| TargetError::Configuration(format!("invalid outbound policy: {err}")))?;
+    validate_target_outbound_endpoint_with_policy(policy, scheme, host, port, field_label)
+}
+
+/// Parse a target endpoint that may omit its URL scheme (such as `host:port` brokers).
+pub(super) fn parse_target_endpoint_url(value: &str, default_scheme: &str, field_label: &str) -> Result<Url, TargetError> {
+    let trimmed = value.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("{default_scheme}://{trimmed}")
+    };
+    Url::parse(&candidate).map_err(|e| TargetError::Configuration(format!("Invalid {field_label}: {e}")))
 }
 
 #[cfg(test)]
@@ -432,7 +519,7 @@ mod tests {
         let ca_path = std::env::temp_dir().join("ca.pem");
         config.insert(PULSAR_TLS_CA.to_string(), ca_path.to_string_lossy().into_owned());
 
-        let err = validate_pulsar_broker_config("pulsar://127.0.0.1:6650", &config, "")
+        let err = validate_pulsar_broker_config("pulsar://broker.example.com:6650", &config, "")
             .expect_err("a CA bundle should require pulsar+ssl");
 
         assert!(err.to_string().contains("only allowed with pulsar+ssl"));
@@ -448,7 +535,7 @@ mod tests {
         config.insert(PULSAR_TLS_ALLOW_INSECURE.to_string(), "on".to_string());
         config.insert(PULSAR_TLS_HOSTNAME_VERIFICATION.to_string(), "off".to_string());
 
-        validate_pulsar_broker_config("pulsar://127.0.0.1:6650", &config, "")
+        validate_pulsar_broker_config("pulsar://broker.example.com:6650", &config, "")
             .expect("inert TLS toggles must not fail a plaintext broker");
     }
 }

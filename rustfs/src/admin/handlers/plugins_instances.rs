@@ -1518,11 +1518,41 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(unsafe_code)]
     async fn plugin_update_never_sends_preserved_credentials_to_a_changed_destination() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        // The outbound allowlist is cached once per process, so run the allowlisted
+        // loopback destination in an isolated child process.
+        const CHILD_ENV: &str = "RUSTFS_TEST_PLUGIN_REDIS_DESTINATION_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("current test binary"))
+                .args([
+                    "--exact",
+                    "admin::handlers::plugins_instances::tests::plugin_update_never_sends_preserved_credentials_to_a_changed_destination",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("run isolated plugin destination egress test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("destination trap");
         listener.set_nonblocking(true).expect("nonblocking trap");
         let new_url = format!("redis://{}/", listener.local_addr().expect("trap address"));
+        let allowed_origin = format!("redis://{}", listener.local_addr().expect("trap address"));
+        // The child process runs only this test, so this initializes the cached
+        // outbound policy with the exact loopback origin the test authorizes.
+        unsafe {
+            std::env::set_var(rustfs_utils::egress::ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin);
+        }
         let context = super::plugin_instance_domain_context(PluginContractDomain::Notify);
         let spec = context
             .specs

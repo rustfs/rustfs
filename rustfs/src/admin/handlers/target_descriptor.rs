@@ -30,12 +30,12 @@ use rustfs_targets::{
     config::{
         TargetPluginInstanceCompatDescriptor, TargetPluginInstanceRecord, build_amqp_args, build_kafka_args, build_mysql_args,
         build_nats_args, build_postgres_args, build_pulsar_args, build_redis_args, format_outbound_http_url_error,
-        try_normalize_target_plugin_instances, validate_redis_config,
+        try_normalize_target_plugin_instances, validate_redis_config, validate_target_outbound_url,
     },
     manifest::builtin_target_manifest,
-    target::{TargetType, mqtt::MQTTTlsConfig, mysql::MySqlDsn, pulsar::validate_pulsar_broker},
+    target::{TargetType, mqtt::MQTTTlsConfig},
 };
-use rustfs_utils::egress::{OutboundPolicy, validate_outbound_url};
+use rustfs_utils::egress::OutboundPolicy;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -730,17 +730,10 @@ fn collect_endpoint_snapshot(specs: &[AdminTargetSpec], route_prefix: &str, conf
 /// DNS resolver; loopback, private, link-local, unspecified, translation, and
 /// metadata literals are still rejected before any connectivity probe.
 fn validate_non_http_outbound_url(url: &Url, field_label: &str) -> S3Result<()> {
-    validate_outbound_url(url).map_err(|err| s3_error!(InvalidArgument, "{} is not allowed: {}", field_label, err))
-}
-
-fn parse_endpoint_url(endpoint: &str, default_scheme: &str, field_label: &str) -> S3Result<Url> {
-    let trimmed = endpoint.trim();
-    let parsed = if trimmed.contains("://") {
-        Url::parse(trimmed)
-    } else {
-        Url::parse(&format!("{default_scheme}://{trimmed}"))
-    };
-    parsed.map_err(|err| s3_error!(InvalidArgument, "invalid {}: {}", field_label, err))
+    validate_target_outbound_url(url, field_label).map_err(|err| match err {
+        TargetError::Configuration(message) => s3_error!(InvalidArgument, "{}", message),
+        other => s3_error!(InvalidArgument, "{} is not allowed: {}", field_label, other),
+    })
 }
 
 fn validate_webhook_request(kv_map: &HashMap<String, String>) -> BoxFuture<'_, S3Result<()>> {
@@ -863,8 +856,6 @@ fn validate_nats_request_impl<'a>(
         }
         let args = build_nats_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
             .map_err(|e| s3_error!(InvalidArgument, "invalid NATS configuration: {}", e))?;
-        let nats_url = parse_endpoint_url(&args.address, "nats", "NATS address")?;
-        validate_non_http_outbound_url(&nats_url, "NATS address")?;
         check_nats_server_available(&args).await.map_err(|e| match e {
             TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid NATS configuration: {}", e),
             _ => s3_error!(InvalidArgument, "nats connectivity check failed: {}", e),
@@ -899,10 +890,6 @@ fn validate_kafka_request_impl<'a>(
 
         let args = build_kafka_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
             .map_err(|e| s3_error!(InvalidArgument, "invalid Kafka configuration: {}", e))?;
-        for broker in &args.brokers {
-            let broker_url = parse_endpoint_url(broker, "kafka", "Kafka broker address")?;
-            validate_non_http_outbound_url(&broker_url, "Kafka broker address")?;
-        }
         check_kafka_broker_available(&args).await.map_err(|e| match e {
             TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Kafka configuration: {}", e),
             _ => s3_error!(InvalidArgument, "kafka connectivity check failed: {}", e),
@@ -929,7 +916,6 @@ fn validate_amqp_request_impl<'a>(
         }
         let args = build_amqp_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
             .map_err(|e| s3_error!(InvalidArgument, "invalid AMQP configuration: {}", e))?;
-        validate_non_http_outbound_url(&args.url, "AMQP URL")?;
         check_amqp_broker_available(&args).await.map_err(|e| match e {
             TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid AMQP configuration: {}", e),
             _ => s3_error!(InvalidArgument, "amqp connectivity check failed: {}", e),
@@ -956,9 +942,6 @@ fn validate_pulsar_request_impl<'a>(
         }
         let args = build_pulsar_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
             .map_err(|e| s3_error!(InvalidArgument, "invalid Pulsar configuration: {}", e))?;
-        let pulsar_url = validate_pulsar_broker(&args.broker)
-            .map_err(|e| s3_error!(InvalidArgument, "invalid Pulsar configuration: {}", e))?;
-        validate_non_http_outbound_url(&pulsar_url, "Pulsar broker URL")?;
         check_pulsar_broker_available(&args).await.map_err(|e| match e {
             TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Pulsar configuration: {}", e),
             _ => s3_error!(InvalidArgument, "pulsar connectivity check failed: {}", e),
@@ -978,11 +961,6 @@ fn validate_mysql_request<'a>(
 
         let args = build_mysql_args(&to_kvs(kv_map), default_queue_dir, target_type)
             .map_err(|e| s3_error!(InvalidArgument, "invalid MySQL configuration: {}", e))?;
-        let dsn =
-            MySqlDsn::parse(&args.dsn_string).map_err(|e| s3_error!(InvalidArgument, "invalid MySQL configuration: {}", e))?;
-        let mysql_url = Url::parse(&format!("mysql://{}:{}", dsn.host, dsn.port))
-            .map_err(|e| s3_error!(InvalidArgument, "invalid MySQL host: {}", e))?;
-        validate_non_http_outbound_url(&mysql_url, "MySQL host")?;
         check_mysql_server_available(&args).await.map_err(|e| match e {
             TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid MySQL configuration: {}", e),
             _ => s3_error!(InvalidArgument, "mysql connectivity check failed: {}", e),
@@ -1009,9 +987,6 @@ fn validate_postgres_request_impl<'a>(
         }
         let args = build_postgres_args(&to_kvs(kv_map), default_queue_dir, domain.runtime_target_type())
             .map_err(|e| s3_error!(InvalidArgument, "invalid PostgreSQL configuration: {}", e))?;
-        let postgres_url =
-            Url::parse(&args.dsn_string).map_err(|e| s3_error!(InvalidArgument, "invalid PostgreSQL configuration: {}", e))?;
-        validate_non_http_outbound_url(&postgres_url, "PostgreSQL host")?;
         check_postgres_server_available(&args).await.map_err(|e| match e {
             TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid PostgreSQL configuration: {}", e),
             _ => s3_error!(InvalidArgument, "postgres connectivity check failed: {}", e),
@@ -1035,7 +1010,6 @@ fn validate_redis_request<'a>(
 
         let args = build_redis_args(&to_kvs(kv_map), default_queue_dir, default_channel, domain.runtime_target_type())
             .map_err(|e| s3_error!(InvalidArgument, "invalid Redis configuration: {}", e))?;
-        validate_non_http_outbound_url(&args.url, "Redis URL")?;
         check_redis_server_available(&args).await.map_err(|e| match e {
             TargetError::Configuration(_) => s3_error!(InvalidArgument, "invalid Redis configuration: {}", e),
             _ => s3_error!(InvalidArgument, "redis connectivity check failed: {}", e),
@@ -1100,9 +1074,10 @@ mod webhook_request_tests {
 
 #[cfg(test)]
 mod non_http_target_egress_tests {
-    use super::{parse_endpoint_url, validate_mqtt_request, validate_non_http_outbound_url};
+    use super::{validate_mqtt_request, validate_non_http_outbound_url};
     use rustfs_config::{MQTT_BROKER, MQTT_TOPIC};
     use std::collections::HashMap;
+    use url::Url;
 
     #[tokio::test]
     async fn private_mqtt_broker_is_rejected_before_connectivity_check() {
@@ -1135,9 +1110,9 @@ mod non_http_target_egress_tests {
 
     #[test]
     fn host_only_endpoints_parse_with_default_scheme_for_guard() {
-        let url = parse_endpoint_url("127.0.0.1:9092", "kafka", "broker").expect("host:port parses");
+        let url = Url::parse("kafka://127.0.0.1:9092").expect("host:port parses");
         assert!(validate_non_http_outbound_url(&url, "broker").is_err());
-        let public = parse_endpoint_url("broker.example.com:9092", "kafka", "broker").expect("host:port parses");
+        let public = Url::parse("kafka://broker.example.com:9092").expect("host:port parses");
         assert!(validate_non_http_outbound_url(&public, "broker").is_ok());
     }
 }
@@ -1229,7 +1204,7 @@ mod queue_dir_resolution_tests {
 
     fn redis_config() -> KVS {
         let mut config = KVS::new();
-        config.insert(REDIS_URL.to_string(), "redis://127.0.0.1:6379/".to_string());
+        config.insert(REDIS_URL.to_string(), "redis://broker.example.com:6379/".to_string());
         config
     }
 

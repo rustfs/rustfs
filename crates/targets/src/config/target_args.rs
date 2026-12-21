@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use super::common::{
-    parse_jetstream_ack_timeout_secs, parse_jetstream_enable, parse_target_bool, parse_url, queue_dir_or_default,
-    validate_nats_server_config, validate_outbound_http_url, validate_pulsar_broker_config,
+    parse_jetstream_ack_timeout_secs, parse_jetstream_enable, parse_target_bool, parse_target_endpoint_url, parse_url,
+    queue_dir_or_default, validate_nats_server_config, validate_outbound_http_url, validate_pulsar_broker_config,
+    validate_target_outbound_endpoint, validate_target_outbound_url,
 };
 use crate::error::TargetError;
 use crate::target::{
@@ -22,7 +23,7 @@ use crate::target::{
     amqp::AMQPArgs,
     kafka::{KAFKA_SASL_PLAIN, KafkaArgs},
     mqtt::{MQTTArgs, MQTTTlsConfig, validate_mqtt_broker_url},
-    mysql::MySqlArgs,
+    mysql::{MySqlArgs, MySqlDsn},
     nats::{NATSArgs, validate_nats_address},
     postgres::{PostgresArgs, PostgresDsn, parse_postgres_format},
     pulsar::{PulsarArgs, validate_pulsar_broker},
@@ -126,6 +127,7 @@ pub fn build_amqp_args(config: &KVS, default_queue_dir: &str, target_type: Targe
         target_type,
     };
     args.validate()?;
+    validate_target_outbound_url(&args.url, "AMQP URL")?;
     Ok(args)
 }
 
@@ -196,7 +198,7 @@ pub fn build_mqtt_args(config: &KVS, default_queue_dir: &str, target_type: Targe
         .lookup(MQTT_TOPIC)
         .ok_or_else(|| TargetError::Configuration("Missing MQTT topic".to_string()))?;
 
-    Ok(MQTTArgs {
+    let args = MQTTArgs {
         enable: true,
         broker: broker_url,
         topic,
@@ -236,7 +238,9 @@ pub fn build_mqtt_args(config: &KVS, default_queue_dir: &str, target_type: Targe
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_LIMIT),
         target_type,
-    })
+    };
+    validate_target_outbound_url(&args.broker, "broker URL")?;
+    Ok(args)
 }
 
 pub fn validate_mqtt_config(config: &KVS) -> Result<(), TargetError> {
@@ -282,7 +286,7 @@ pub fn validate_mqtt_config(config: &KVS) -> Result<(), TargetError> {
         }
     }
 
-    Ok(())
+    validate_target_outbound_url(&url, "broker URL")
 }
 
 pub fn build_nats_args(config: &KVS, default_queue_dir: &str, target_type: TargetType) -> Result<NATSArgs, TargetError> {
@@ -295,7 +299,7 @@ pub fn build_nats_args(config: &KVS, default_queue_dir: &str, target_type: Targe
         .lookup(NATS_SUBJECT)
         .ok_or_else(|| TargetError::Configuration("Missing NATS subject".to_string()))?;
 
-    Ok(NATSArgs {
+    let args = NATSArgs {
         enable: true,
         address,
         subject,
@@ -318,7 +322,11 @@ pub fn build_nats_args(config: &KVS, default_queue_dir: &str, target_type: Targe
         jetstream_stream_name: config.lookup(NATS_JETSTREAM_STREAM_NAME).filter(|name| !name.is_empty()),
         jetstream_ack_timeout_secs: parse_jetstream_ack_timeout_secs(config)?,
         target_type,
-    })
+    };
+    args.validate()?;
+    let nats_url = parse_target_endpoint_url(&args.address, "nats", "NATS address")?;
+    validate_target_outbound_url(&nats_url, "NATS address")?;
+    Ok(args)
 }
 
 pub fn validate_nats_config(config: &KVS, default_queue_dir: &str) -> Result<(), TargetError> {
@@ -326,20 +334,22 @@ pub fn validate_nats_config(config: &KVS, default_queue_dir: &str) -> Result<(),
         .lookup(NATS_ADDRESS)
         .ok_or_else(|| TargetError::Configuration("Missing NATS address".to_string()))?;
     let server = validate_nats_address(&address)?;
-    validate_nats_server_config(&server, config, default_queue_dir)
+    validate_nats_server_config(&server, config, default_queue_dir)?;
+    let nats_url = parse_target_endpoint_url(&address, "nats", "NATS address")?;
+    validate_target_outbound_url(&nats_url, "NATS address")
 }
 
 pub fn build_pulsar_args(config: &KVS, default_queue_dir: &str, target_type: TargetType) -> Result<PulsarArgs, TargetError> {
     let broker = config
         .lookup(PULSAR_BROKER)
         .ok_or_else(|| TargetError::Configuration("Missing Pulsar broker".to_string()))?;
-    validate_pulsar_broker(&broker)?;
+    let broker_url = validate_pulsar_broker(&broker)?;
 
     let topic = config
         .lookup(PULSAR_TOPIC)
         .ok_or_else(|| TargetError::Configuration("Missing Pulsar topic".to_string()))?;
 
-    Ok(PulsarArgs {
+    let args = PulsarArgs {
         enable: true,
         broker,
         topic,
@@ -355,7 +365,9 @@ pub fn build_pulsar_args(config: &KVS, default_queue_dir: &str, target_type: Tar
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_LIMIT),
         target_type,
-    })
+    };
+    validate_target_outbound_url(&broker_url, "Pulsar broker URL")?;
+    Ok(args)
 }
 
 pub fn validate_pulsar_config(config: &KVS, default_queue_dir: &str) -> Result<(), TargetError> {
@@ -381,7 +393,7 @@ pub fn build_redis_args(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| default_channel.to_string());
 
-    Ok(RedisArgs {
+    let args = RedisArgs {
         enable: true,
         url,
         channel,
@@ -431,7 +443,9 @@ pub fn build_redis_args(
             .lookup(REDIS_PIPELINE_BUFFER_SIZE)
             .and_then(|v| v.parse::<usize>().ok()),
         target_type,
-    })
+    };
+    validate_target_outbound_url(&args.url, "Redis URL")?;
+    Ok(args)
 }
 
 pub fn build_postgres_args(config: &KVS, default_queue_dir: &str, target_type: TargetType) -> Result<PostgresArgs, TargetError> {
@@ -445,7 +459,7 @@ pub fn build_postgres_args(config: &KVS, default_queue_dir: &str, target_type: T
     let schema = PostgresDsn::parse(&dsn_string)?.schema;
     let format = parse_postgres_format(config.lookup(POSTGRES_FORMAT).as_deref())?;
 
-    Ok(PostgresArgs {
+    let args = PostgresArgs {
         enable: true,
         dsn_string,
         schema,
@@ -461,7 +475,11 @@ pub fn build_postgres_args(config: &KVS, default_queue_dir: &str, target_type: T
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_LIMIT),
         target_type,
-    })
+    };
+    args.validate()?;
+    let dsn_url = parse_url(&args.dsn_string, "PostgreSQL host")?;
+    validate_target_outbound_url(&dsn_url, "PostgreSQL host")?;
+    Ok(args)
 }
 
 pub fn validate_redis_config(config: &KVS, default_queue_dir: &str, default_channel: &str) -> Result<(), TargetError> {
@@ -527,6 +545,10 @@ pub fn build_kafka_args(config: &KVS, default_queue_dir: &str, target_type: Targ
         target_type,
     };
     args.validate()?;
+    for broker in &args.brokers {
+        let broker_url = parse_target_endpoint_url(broker, "kafka", "Kafka broker address")?;
+        validate_target_outbound_url(&broker_url, "Kafka broker address")?;
+    }
     Ok(args)
 }
 
@@ -575,6 +597,8 @@ pub fn build_mysql_args(config: &KVS, default_queue_dir: &str, target_type: Targ
     };
 
     args.validate()?;
+    let dsn = MySqlDsn::parse(&args.dsn_string)?;
+    validate_target_outbound_endpoint("mysql", &dsn.host, Some(dsn.port), "MySQL host")?;
     Ok(args)
 }
 
@@ -591,9 +615,10 @@ pub fn validate_mysql_config(config: &KVS, default_queue_dir: &str) -> Result<()
 mod tests {
     use super::{
         build_amqp_args, build_kafka_args, build_mysql_args, build_nats_args, build_postgres_args, build_redis_args,
-        build_webhook_args, validate_amqp_config, validate_kafka_config, validate_mysql_config, validate_postgres_config,
-        validate_redis_config, validate_webhook_config,
+        build_webhook_args, validate_amqp_config, validate_kafka_config, validate_mqtt_config, validate_mysql_config,
+        validate_nats_config, validate_postgres_config, validate_pulsar_config, validate_redis_config, validate_webhook_config,
     };
+    use crate::TargetError;
     use crate::target::{
         TargetType,
         kafka::{KAFKA_SASL_PLAIN, KAFKA_SASL_SCRAM_SHA_512},
@@ -603,12 +628,13 @@ mod tests {
     use rustfs_config::{
         AMQP_EXCHANGE, AMQP_MANDATORY, AMQP_PASSWORD, AMQP_PERSISTENT, AMQP_QUEUE_DIR, AMQP_ROUTING_KEY, AMQP_TLS_CLIENT_CERT,
         AMQP_TLS_CLIENT_KEY, AMQP_URL, AMQP_USERNAME, KAFKA_ACKS, KAFKA_BROKERS, KAFKA_SASL_ENABLE, KAFKA_SASL_MECHANISM,
-        KAFKA_SASL_PASSWORD, KAFKA_SASL_USERNAME, KAFKA_TLS_ENABLE, KAFKA_TOPIC, MYSQL_DSN_STRING, MYSQL_MAX_OPEN_CONNECTIONS,
-        MYSQL_QUEUE_DIR, MYSQL_TABLE, MYSQL_TLS_CA, MYSQL_TLS_CLIENT_CERT, MYSQL_TLS_CLIENT_KEY, NATS_ADDRESS,
-        NATS_JETSTREAM_ACK_TIMEOUT_SECS, NATS_JETSTREAM_ENABLE, NATS_JETSTREAM_STREAM_NAME, NATS_SUBJECT, POSTGRES_DSN_STRING,
-        POSTGRES_FORMAT, POSTGRES_QUEUE_DIR, POSTGRES_TABLE, POSTGRES_TLS_CA, POSTGRES_TLS_CLIENT_CERT, POSTGRES_TLS_CLIENT_KEY,
-        REDIS_CHANNEL, REDIS_CONNECTION_TIMEOUT, REDIS_MAX_RETRY_DELAY, REDIS_MIN_RETRY_DELAY, REDIS_PIPELINE_BUFFER_SIZE,
-        REDIS_RECONNECT_RETRY_ATTEMPTS, REDIS_RESPONSE_TIMEOUT, REDIS_TLS_ALLOW_INSECURE, REDIS_URL, WEBHOOK_ENDPOINT,
+        KAFKA_SASL_PASSWORD, KAFKA_SASL_USERNAME, KAFKA_TLS_ENABLE, KAFKA_TOPIC, MQTT_BROKER, MQTT_TOPIC, MYSQL_DSN_STRING,
+        MYSQL_MAX_OPEN_CONNECTIONS, MYSQL_QUEUE_DIR, MYSQL_TABLE, MYSQL_TLS_CA, MYSQL_TLS_CLIENT_CERT, MYSQL_TLS_CLIENT_KEY,
+        NATS_ADDRESS, NATS_JETSTREAM_ACK_TIMEOUT_SECS, NATS_JETSTREAM_ENABLE, NATS_JETSTREAM_STREAM_NAME, NATS_SUBJECT,
+        POSTGRES_DSN_STRING, POSTGRES_FORMAT, POSTGRES_QUEUE_DIR, POSTGRES_TABLE, POSTGRES_TLS_CA, POSTGRES_TLS_CLIENT_CERT,
+        POSTGRES_TLS_CLIENT_KEY, PULSAR_BROKER, PULSAR_TOPIC, REDIS_CHANNEL, REDIS_CONNECTION_TIMEOUT, REDIS_MAX_RETRY_DELAY,
+        REDIS_MIN_RETRY_DELAY, REDIS_PIPELINE_BUFFER_SIZE, REDIS_RECONNECT_RETRY_ATTEMPTS, REDIS_RESPONSE_TIMEOUT,
+        REDIS_TLS_ALLOW_INSECURE, REDIS_URL, WEBHOOK_ENDPOINT,
     };
     use rustfs_utils::egress::ENV_OUTBOUND_ALLOW_ORIGINS;
 
@@ -618,7 +644,7 @@ mod tests {
 
     fn amqp_base_config() -> KVS {
         let mut config = KVS::new();
-        config.insert(AMQP_URL.to_string(), "amqp://127.0.0.1:5672/%2f".to_string());
+        config.insert(AMQP_URL.to_string(), "amqp://broker.example.com:5672/%2f".to_string());
         config.insert(AMQP_EXCHANGE.to_string(), "rustfs.events".to_string());
         config.insert(AMQP_ROUTING_KEY.to_string(), "objects".to_string());
         config
@@ -632,7 +658,7 @@ mod tests {
 
     fn kafka_base_config() -> KVS {
         let mut config = KVS::new();
-        config.insert(KAFKA_BROKERS.to_string(), "127.0.0.1:9092".to_string());
+        config.insert(KAFKA_BROKERS.to_string(), "broker.example.com:9092".to_string());
         config.insert(KAFKA_TOPIC.to_string(), "events".to_string());
         config
     }
@@ -641,7 +667,7 @@ mod tests {
         let mut config = KVS::new();
         config.insert(
             MYSQL_DSN_STRING.to_string(),
-            "rustfs:password@tcp(127.0.0.1:3306)/rustfs_events".to_string(),
+            "rustfs:password@tcp(mysql.example.com:3306)/rustfs_events".to_string(),
         );
         config.insert(MYSQL_TABLE.to_string(), "rustfs_events".to_string());
         config
@@ -651,7 +677,7 @@ mod tests {
     fn build_amqp_args_accepts_valid_config() {
         let args = build_amqp_args(&amqp_base_config(), "", TargetType::NotifyEvent).expect("valid AMQP args");
 
-        assert_eq!(args.url.as_str(), "amqp://127.0.0.1:5672/%2f");
+        assert_eq!(args.url.as_str(), "amqp://broker.example.com:5672/%2f");
         assert_eq!(args.exchange, "rustfs.events");
         assert_eq!(args.routing_key, "objects");
         assert!(!args.mandatory);
@@ -905,7 +931,7 @@ mod tests {
     fn build_mysql_args_accepts_minimal_config() {
         let args = build_mysql_args(&mysql_base_config(), "", TargetType::NotifyEvent).expect("valid mysql args");
         assert!(args.enable);
-        assert_eq!(args.dsn_string, "rustfs:password@tcp(127.0.0.1:3306)/rustfs_events");
+        assert_eq!(args.dsn_string, "rustfs:password@tcp(mysql.example.com:3306)/rustfs_events");
         assert_eq!(args.table, "rustfs_events");
         assert_eq!(args.format, "access");
         assert_eq!(args.max_open_connections, 2);
@@ -1000,7 +1026,7 @@ mod tests {
 
     fn redis_base_config() -> KVS {
         let mut config = KVS::new();
-        config.insert(REDIS_URL.to_string(), "redis://127.0.0.1:6379/0".to_string());
+        config.insert(REDIS_URL.to_string(), "redis://broker.example.com:6379/0".to_string());
         config.insert(REDIS_CHANNEL.to_string(), "events".to_string());
         config
     }
@@ -1008,7 +1034,7 @@ mod tests {
         let mut config = KVS::new();
         config.insert(
             POSTGRES_DSN_STRING.to_string(),
-            "postgres://postgres:rustfs@localhost:5432/rustfs_events?search_path=public".to_string(),
+            "postgres://postgres:rustfs@db.example.com:5432/rustfs_events?search_path=public".to_string(),
         );
         config.insert(POSTGRES_TABLE.to_string(), "rustfs_events_namespace".to_string());
         config
@@ -1032,7 +1058,7 @@ mod tests {
     #[test]
     fn build_redis_args_uses_default_channel_when_missing() {
         let mut config = KVS::new();
-        config.insert(REDIS_URL.to_string(), "redis://127.0.0.1:6379/0".to_string());
+        config.insert(REDIS_URL.to_string(), "redis://broker.example.com:6379/0".to_string());
 
         let args =
             build_redis_args(&config, "/tmp/queue", "fallback-channel", TargetType::NotifyEvent).expect("valid redis args");
@@ -1043,7 +1069,7 @@ mod tests {
     #[test]
     fn build_redis_args_uses_default_channel_when_empty() {
         let mut config = KVS::new();
-        config.insert(REDIS_URL.to_string(), "redis://127.0.0.1:6379/0".to_string());
+        config.insert(REDIS_URL.to_string(), "redis://broker.example.com:6379/0".to_string());
         config.insert(REDIS_CHANNEL.to_string(), "   ".to_string());
 
         let args =
@@ -1075,7 +1101,7 @@ mod tests {
     #[test]
     fn build_redis_args_parses_tls_allow_insecure_when_present() {
         let mut config = redis_base_config();
-        config.insert(REDIS_URL.to_string(), "rediss://127.0.0.1:6379/0".to_string());
+        config.insert(REDIS_URL.to_string(), "rediss://broker.example.com:6379/0".to_string());
         config.insert(REDIS_TLS_ALLOW_INSECURE.to_string(), "on".to_string());
 
         let args = build_redis_args(&config, "/tmp/queue", "default-channel", TargetType::NotifyEvent).expect("valid redis args");
@@ -1096,7 +1122,7 @@ mod tests {
         let args = build_postgres_args(&config, "", TargetType::NotifyEvent).expect("valid postgres args");
         assert_eq!(
             args.dsn_string,
-            "postgres://postgres:rustfs@localhost:5432/rustfs_events?search_path=public"
+            "postgres://postgres:rustfs@db.example.com:5432/rustfs_events?search_path=public"
         );
         assert_eq!(args.format, PostgresFormat::Namespace);
     }
@@ -1176,9 +1202,35 @@ mod tests {
 
     fn nats_base_config() -> KVS {
         let mut config = KVS::new();
-        config.insert(NATS_ADDRESS.to_string(), "nats://127.0.0.1:4222".to_string());
+        config.insert(NATS_ADDRESS.to_string(), "nats://broker.example.com:4222".to_string());
         config.insert(NATS_SUBJECT.to_string(), "rustfs.events".to_string());
         config
+    }
+
+    fn mqtt_base_config() -> KVS {
+        let mut config = KVS::new();
+        config.insert(MQTT_BROKER.to_string(), "mqtt://broker.example.com:1883".to_string());
+        config.insert(MQTT_TOPIC.to_string(), "events".to_string());
+        config
+    }
+
+    fn pulsar_base_config() -> KVS {
+        let mut config = KVS::new();
+        config.insert(PULSAR_BROKER.to_string(), "pulsar://broker.example.com:6650".to_string());
+        config.insert(PULSAR_TOPIC.to_string(), "events".to_string());
+        config
+    }
+
+    fn assert_target_config_rejected(label: &str, result: Result<(), TargetError>, expected: &str) {
+        let err = match result {
+            Ok(()) => panic!("{label} must reject restricted target literal"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("not allowed") && message.contains(expected),
+            "unexpected {label} rejection: {message}"
+        );
     }
 
     // Absolute on Linux, macOS, and Windows. temp_dir needs no filesystem to exist for a
@@ -1222,7 +1274,7 @@ mod tests {
         assert_eq!(args.jetstream_enable, None);
         assert_eq!(args.jetstream_stream_name, None);
         assert_eq!(args.jetstream_ack_timeout_secs, None);
-        assert_eq!(args.address, "nats://127.0.0.1:4222");
+        assert_eq!(args.address, "nats://broker.example.com:4222");
         assert_eq!(args.subject, "rustfs.events");
         assert_eq!(args.queue_dir, nats_queue_dir());
         args.validate().expect("flag-off config validates");
@@ -1236,5 +1288,103 @@ mod tests {
         let err = build_nats_args(&config, &nats_queue_dir(), TargetType::NotifyEvent)
             .expect_err("non-integer ack timeout should be rejected");
         assert!(err.to_string().contains("whole number of seconds"));
+    }
+
+    #[test]
+    fn non_http_target_validators_reject_alternate_and_embedded_metadata_literals() {
+        let mut config = amqp_base_config();
+        config.insert(AMQP_URL.to_string(), "amqp://2852039166:5672/%2f".to_string());
+        assert_target_config_rejected("amqp", validate_amqp_config(&config, ""), "metadata endpoint");
+
+        let mut config = kafka_base_config();
+        config.insert(KAFKA_BROKERS.to_string(), "2852039166:9092".to_string());
+        assert_target_config_rejected("kafka", validate_kafka_config(&config, ""), "metadata endpoint");
+
+        let mut config = mqtt_base_config();
+        config.insert(MQTT_BROKER.to_string(), "mqtt://[64:ff9b::169.254.169.254]:1883".to_string());
+        assert_target_config_rejected("mqtt", validate_mqtt_config(&config), "metadata endpoint");
+
+        let mut config = mqtt_base_config();
+        config.insert(MQTT_BROKER.to_string(), "mqtt://[2002:a9fe:a9fe::1]:1883".to_string());
+        assert_target_config_rejected("mqtt", validate_mqtt_config(&config), "metadata endpoint");
+
+        let mut config = mqtt_base_config();
+        config.insert(MQTT_BROKER.to_string(), "mqtt://100.100.100.200:1883".to_string());
+        assert_target_config_rejected("mqtt", validate_mqtt_config(&config), "metadata endpoint");
+
+        let mut config = mqtt_base_config();
+        config.insert(MQTT_BROKER.to_string(), "mqtt://168.63.129.16:1883".to_string());
+        assert_target_config_rejected("mqtt", validate_mqtt_config(&config), "metadata endpoint");
+
+        let mut config = mqtt_base_config();
+        config.insert(MQTT_BROKER.to_string(), "mqtt://[::ffff:0:127.0.0.1]:1883".to_string());
+        assert_target_config_rejected("mqtt", validate_mqtt_config(&config), "loopback address");
+
+        let mut config = nats_base_config();
+        config.insert(NATS_ADDRESS.to_string(), "nats://2852039166:4222".to_string());
+        assert_target_config_rejected("nats", validate_nats_config(&config, ""), "metadata endpoint");
+
+        let mut config = pulsar_base_config();
+        config.insert(PULSAR_BROKER.to_string(), "pulsar://2852039166:6650".to_string());
+        assert_target_config_rejected("pulsar", validate_pulsar_config(&config, ""), "metadata endpoint");
+
+        let mut config = redis_base_config();
+        config.insert(REDIS_URL.to_string(), "redis://2130706433:6379/0".to_string());
+        assert_target_config_rejected("redis", validate_redis_config(&config, "", "events"), "loopback address");
+
+        let mut config = postgres_base_config();
+        config.insert(
+            POSTGRES_DSN_STRING.to_string(),
+            "postgres://postgres:rustfs@127.1:5432/rustfs_events?search_path=public".to_string(),
+        );
+        assert_target_config_rejected("postgres", validate_postgres_config(&config, ""), "loopback address");
+
+        let mut config = mysql_base_config();
+        config.insert(
+            MYSQL_DSN_STRING.to_string(),
+            "rustfs:password@tcp(2852039166:3306)/rustfs_events".to_string(),
+        );
+        assert_target_config_rejected("mysql", validate_mysql_config(&config, ""), "metadata endpoint");
+    }
+
+    #[test]
+    fn private_non_http_targets_offer_exact_origin_allowlist_hint() {
+        let mut config = mqtt_base_config();
+        config.insert(MQTT_BROKER.to_string(), "mqtt://192.168.1.20:1883".to_string());
+        let err = validate_mqtt_config(&config).expect_err("private broker requires an exact origin allowance");
+        let message = err.to_string();
+        assert!(message.contains("private address"), "unexpected message: {message}");
+        assert!(
+            message.contains(&format!("add mqtt://192.168.1.20:1883 to {ENV_OUTBOUND_ALLOW_ORIGINS}")),
+            "missing allowlist hint: {message}"
+        );
+
+        let mut config = mysql_base_config();
+        config.insert(
+            MYSQL_DSN_STRING.to_string(),
+            "rustfs:password@tcp(192.168.1.20:3306)/rustfs_events".to_string(),
+        );
+        let err = validate_mysql_config(&config, "").expect_err("private MySQL target requires an exact origin allowance");
+        let message = err.to_string();
+        assert!(message.contains("private address"), "unexpected message: {message}");
+        assert!(
+            message.contains(&format!("add mysql://192.168.1.20:3306 to {ENV_OUTBOUND_ALLOW_ORIGINS}")),
+            "missing allowlist hint: {message}"
+        );
+        assert!(!message.contains("password"), "hint must not expose credentials: {message}");
+    }
+
+    #[test]
+    fn mysql_target_rejects_dsn_host_with_url_delimiters() {
+        for dsn in [
+            "rustfs:password@tcp(evil.example/path:3306)/rustfs_events",
+            "rustfs:password@tcp(evil.example#fragment:3306)/rustfs_events",
+            "rustfs:password@tcp(evil.example\\path:3306)/rustfs_events",
+        ] {
+            let mut config = mysql_base_config();
+            config.insert(MYSQL_DSN_STRING.to_string(), dsn.to_string());
+            let err = validate_mysql_config(&config, "").expect_err("invalid MySQL host must be rejected");
+            assert!(err.to_string().contains("invalid characters"), "unexpected error for {dsn}: {err}");
+        }
     }
 }
