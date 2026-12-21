@@ -5025,7 +5025,12 @@ async fn await_walk_stall_progress<T>(
     }
 }
 
-async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option<Duration>) -> Result<Vec<String>> {
+async fn read_dir_entries_with_walk_stall(
+    path: &Path,
+    count: i32,
+    stall: Option<Duration>,
+    progress: Option<&tokio::sync::watch::Sender<()>>,
+) -> Result<Vec<String>> {
     if stall.is_none() {
         let path = path.to_path_buf();
         let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
@@ -5072,6 +5077,13 @@ async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option
         let (next_entries, next_names, reached_eof) = read_dir_entry_batch_with_walk_stall(entries, result_limit, stall).await?;
         entries = next_entries;
         remaining -= next_names.len() as i32;
+        // Report completed I/O batches, never timer-based heartbeats. A watch
+        // coalesces updates without accumulating messages for a slow consumer.
+        if !next_names.is_empty()
+            && let Some(progress) = progress
+        {
+            progress.send_replace(());
+        }
         names.extend(next_names);
         if (count > 0 && remaining == 0) || reached_eof {
             break;
@@ -15309,7 +15321,7 @@ impl LocalDisk {
                 } else if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
                     read_identifier_tree_entries(&dir_path_abs, leaf, stall).await
                 } else {
-                    read_dir_entries_with_walk_stall(&dir_path_abs, -1, stall).await
+                    read_dir_entries_with_walk_stall(&dir_path_abs, -1, stall, opts.local_walk_progress.as_ref()).await
                 };
                 let read_dir_result = match read_dir_result {
                     Err(err) if err == Error::FileNotFound && !skip_access_checks(&opts.bucket) => {
@@ -20003,7 +20015,7 @@ impl DiskAPI for LocalDisk {
         let volume_dir = self.io_get_bucket_path(volume)?;
         let dir_path_abs = self.io_get_object_path(volume, dir_path.trim_start_matches(SLASH_SEPARATOR))?;
 
-        let entries = match read_dir_entries_with_walk_stall(&dir_path_abs, count, None).await {
+        let entries = match read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await {
             Ok(entries) => entries,
             Err(err)
                 if err == DiskError::FileNotFound
