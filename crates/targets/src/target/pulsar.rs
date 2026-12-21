@@ -248,6 +248,9 @@ where
     store: Option<Box<dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync>>,
     connected: AtomicBool,
     delivery_counters: Arc<TargetDeliveryCounters>,
+    /// Lets unit tests emulate an already-cached producer without a live Pulsar broker.
+    #[cfg(test)]
+    producer_cached_for_test: Arc<AtomicBool>,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -266,6 +269,8 @@ where
             store: self.store.as_ref().map(|s| s.boxed_clone()),
             connected: AtomicBool::new(self.connected.load(Ordering::SeqCst)),
             delivery_counters: Arc::clone(&self.delivery_counters),
+            #[cfg(test)]
+            producer_cached_for_test: Arc::clone(&self.producer_cached_for_test),
             _phantom: std::marker::PhantomData,
         })
     }
@@ -293,6 +298,8 @@ where
             store: queue_store,
             connected: AtomicBool::new(false),
             delivery_counters: Arc::new(TargetDeliveryCounters::default()),
+            #[cfg(test)]
+            producer_cached_for_test: Arc::new(AtomicBool::new(false)),
             _phantom: std::marker::PhantomData,
         })
     }
@@ -306,10 +313,13 @@ where
         self.tls_state.lock().reset();
     }
 
-    async fn clear_cached_producer(&self) {
+    async fn clear_cached_producer(&self) -> bool {
         match tokio::time::timeout(PULSAR_FAILED_DELIVERY_CLEANUP_TIMEOUT, self.producer.lock()).await {
             Ok(mut producer) => {
                 producer.take();
+                #[cfg(test)]
+                self.producer_cached_for_test.store(false, Ordering::SeqCst);
+                true
             }
             Err(_) => {
                 warn!(
@@ -317,8 +327,17 @@ where
                     reason = "producer_cleanup_lock_timeout",
                     "Timed out clearing the cached Pulsar producer"
                 );
+                false
             }
         }
+    }
+
+    async fn has_cached_producer(&self) -> bool {
+        #[cfg(test)]
+        if self.producer_cached_for_test.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.producer.lock().await.is_some()
     }
 
     async fn clear_failed_delivery_state(&self) {
@@ -327,28 +346,40 @@ where
         self.connected.store(false, Ordering::SeqCst);
     }
 
+    async fn refresh_inline_tls(&self) -> Result<(), TargetError> {
+        if self.tls_adapter.is_some() {
+            return Ok(());
+        }
+        let next_fingerprint = build_target_tls_fingerprint(&self.args.tls_ca, "", "").await?;
+        let tls_changed = {
+            let tls_state_guard = self.tls_state.lock();
+            tls_state_guard.needs_update(&next_fingerprint)
+        };
+        if tls_changed && self.clear_cached_producer().await {
+            // The producer is bound to the old client, so clear it with the client
+            // before rebuilding on the next send. When clearing the producer times
+            // out, leave the fingerprint stale so the next call retries the rotation
+            // instead of declaring the old producer rotated.
+            self.clear_cached_client_connection();
+            self.tls_state.lock().refresh(next_fingerprint);
+        }
+        Ok(())
+    }
+
     async fn get_or_connect_client(&self) -> Result<Pulsar<TokioExecutor>, TargetError> {
-        // When a TLS reload adapter is attached, it drives client rebuilds
-        // in the background. The inline per-send fingerprint check is skipped.
+        // When a TLS reload adapter is attached, it installs rotated clients in
+        // apply_tls_material before publishing the new material. Serve the cached
+        // client and only seed from published material when none is cached yet, so
+        // a concurrent checkout cannot overwrite a rotated client with the previous
+        // generation while apply_tls_material clears the producer.
         if let Some(adapter) = &self.tls_adapter {
-            let material = adapter.current_material();
-            {
-                let mut guard = self.client.lock();
-                *guard = Some((*material).clone());
+            let mut guard = self.client.lock();
+            if let Some(client) = guard.as_ref() {
+                return Ok(client.clone());
             }
-        } else {
-            let next_fingerprint = build_target_tls_fingerprint(&self.args.tls_ca, "", "").await?;
-            let tls_changed = {
-                let tls_state_guard = self.tls_state.lock();
-                tls_state_guard.needs_update(&next_fingerprint)
-            };
-            if tls_changed {
-                // The producer is bound to the old client, so clear it with the client
-                // before rebuilding on the next send.
-                self.clear_cached_producer().await;
-                self.clear_cached_client_connection();
-                self.tls_state.lock().refresh(next_fingerprint);
-            }
+            let client = (*adapter.current_material()).clone();
+            *guard = Some(client.clone());
+            return Ok(client);
         }
 
         if let Some(client) = self.client.lock().clone() {
@@ -363,7 +394,11 @@ where
     }
 
     async fn init_producer(&self) -> Result<(), TargetError> {
-        if self.producer.lock().await.is_some() {
+        // Inline TLS rotation must run before the cached-producer check: a cached
+        // producer is bound to the old client, so returning early would ignore the
+        // rotated CA indefinitely.
+        self.refresh_inline_tls().await?;
+        if self.has_cached_producer().await {
             return Ok(());
         }
 
@@ -446,16 +481,17 @@ where
         material: Arc<Self::Material>,
         _mode: ReloadApplyMode,
     ) -> Result<(), TargetError> {
-        // Pulsar client is Clone, so we clone from the Arc and store it.
+        // Producer is bound to the old client; clear it before installing the
+        // rotated client so a concurrent send cannot build a producer on the new
+        // client while the old producer is still cached.
+        let mut producer = self.producer.lock().await;
         {
             let mut guard = self.client.lock();
             *guard = Some((*material).clone());
         }
-        // Producer is bound to the old client; clear it so next send rebuilds.
-        {
-            let mut producer = self.producer.lock().await;
-            *producer = None;
-        }
+        *producer = None;
+        #[cfg(test)]
+        self.producer_cached_for_test.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -626,6 +662,95 @@ mod tests {
         assert!(
             matches!(&classified, TargetError::Request(detail) if detail.contains("bad credentials")),
             "broker authentication rejection stays a permanent request error, got {classified:?}"
+        );
+    }
+
+    fn tls_args_with_ca(ca_path: &Path) -> PulsarArgs {
+        PulsarArgs {
+            broker: "pulsar+ssl://127.0.0.1:1".to_string(),
+            tls_ca: ca_path.to_string_lossy().into_owned(),
+            ..base_args()
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_producer_is_cleared_before_inline_ca_rotation_rebuild() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, b"original-ca").expect("write original CA");
+        let target =
+            PulsarTarget::<String>::new("pulsar:tls-test".to_string(), tls_args_with_ca(&ca_path)).expect("target should build");
+        let original_fingerprint = build_target_tls_fingerprint(&target.args.tls_ca, "", "")
+            .await
+            .expect("fingerprint builds");
+        target.tls_state.lock().refresh(original_fingerprint);
+        target.producer_cached_for_test.store(true, Ordering::SeqCst);
+
+        // Replace the CA with bytes that parse as a changed fingerprint but fail connect_pulsar
+        // before any network I/O, so the test exercises the rotation path without a broker.
+        std::fs::write(&ca_path, b"rotated-invalid-ca").expect("write rotated CA");
+        let rotated_fingerprint = build_target_tls_fingerprint(&target.args.tls_ca, "", "")
+            .await
+            .expect("rotated fingerprint builds");
+        let result = tokio::time::timeout(Duration::from_secs(2), target.init_producer())
+            .await
+            .expect("init_producer fails promptly on the invalid rotated CA");
+
+        assert!(result.is_err(), "the cached producer was cleared and the reconnect attempted");
+        assert!(
+            !target.producer_cached_for_test.load(Ordering::SeqCst),
+            "the already-cached producer is cleared when the inline CA rotates"
+        );
+        assert!(
+            !target.tls_state.lock().needs_update(&rotated_fingerprint),
+            "the rotation advances the fingerprint only after the producer was cleared"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inline_tls_rotation_keeps_fingerprint_stale_when_producer_clear_times_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, b"original-ca").expect("write original CA");
+        let target = Arc::new(
+            PulsarTarget::<String>::new("pulsar:tls-timeout-test".to_string(), tls_args_with_ca(&ca_path))
+                .expect("target should build"),
+        );
+        let original_fingerprint = build_target_tls_fingerprint(&target.args.tls_ca, "", "")
+            .await
+            .expect("fingerprint builds");
+        target.tls_state.lock().refresh(original_fingerprint);
+        target.producer_cached_for_test.store(true, Ordering::SeqCst);
+        std::fs::write(&ca_path, b"rotated-ca").expect("write rotated CA");
+        let rotated_fingerprint = build_target_tls_fingerprint(&target.args.tls_ca, "", "")
+            .await
+            .expect("rotated fingerprint builds");
+
+        let producer_guard = target.producer.lock().await;
+        let refresh_target = Arc::clone(&target);
+        let refresh = tokio::spawn(async move { refresh_target.refresh_inline_tls().await });
+        refresh
+            .await
+            .expect("refresh task joins")
+            .expect("refresh returns after the cleanup timeout");
+        assert!(
+            target.tls_state.lock().needs_update(&rotated_fingerprint),
+            "a timed-out producer clear must not mark the rotated CA as applied"
+        );
+        assert!(
+            target.producer_cached_for_test.load(Ordering::SeqCst),
+            "the cached producer is still pending"
+        );
+        drop(producer_guard);
+
+        target.refresh_inline_tls().await.expect("the retry clears the producer");
+        assert!(
+            !target.producer_cached_for_test.load(Ordering::SeqCst),
+            "the retry clears the cached producer"
+        );
+        assert!(
+            !target.tls_state.lock().needs_update(&rotated_fingerprint),
+            "the fingerprint advances only after the producer is cleared"
         );
     }
 
