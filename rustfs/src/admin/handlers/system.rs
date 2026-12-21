@@ -964,7 +964,7 @@ pub struct DiagnosticProbeCapability {
 }
 
 impl DiagnosticProbeCapabilities {
-    fn current() -> Self {
+    fn current(inspect_archive: &super::inspect_archive::InspectArchiveCapability) -> Self {
         let unsupported = |reason, route| DiagnosticProbeCapability {
             status: CapabilityStatus::unsupported().with_reason(reason),
             mode: "unsupported",
@@ -985,12 +985,11 @@ impl DiagnosticProbeCapabilities {
                 max_concurrency: None,
             },
             inspect_archive: DiagnosticProbeCapability {
-                status: CapabilityStatus::supported()
-                    .with_reason("streams a bounded encrypted drive-metadata archive; v3 inspect-data returns object bytes"),
+                status: inspect_archive.state.clone(),
                 mode: "encrypted_drive_metadata_archive",
-                route: Some("/rustfs/admin/v4/inspect/archive"),
-                max_bytes: Some(super::inspect_archive::INSPECT_ARCHIVE_MAX_BYTES as u64),
-                max_duration_secs: Some(super::inspect_archive::INSPECT_ARCHIVE_MAX_DURATION.as_secs()),
+                route: Some(inspect_archive.route),
+                max_bytes: Some(inspect_archive.max_bytes as u64),
+                max_duration_secs: Some(inspect_archive.max_duration_secs),
                 max_concurrency: None,
             },
             observed_drive_metrics: DiagnosticProbeCapability {
@@ -1084,13 +1083,14 @@ pub(crate) fn build_runtime_capabilities_response()
             cluster_snapshot_discovery.summary.as_ref(),
         );
 
+        let inspect_archive = super::inspect_archive::InspectArchiveCapability::current(local_drive_count);
         Ok(RuntimeCapabilitiesResponse {
             summary,
             advertised: advertised_admin_capabilities(),
             replication: ReplicationCapabilities::current(),
             manual_transition_jobs: ManualTransitionJobCapabilities::current(),
-            diagnostic_probes: DiagnosticProbeCapabilities::current(),
-            inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
+            diagnostic_probes: DiagnosticProbeCapabilities::current(&inspect_archive),
+            inspect_archive,
             storage_classes: StorageClassCapabilities::current(),
             site_replication_repair: SiteReplicationRepairCapabilities::current(),
             cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
@@ -1396,6 +1396,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn diagnostic_probes_inspect_archive_follows_the_computed_capability() {
+        for (local_drive_count, expected) in [(0, CapabilityState::Disabled), (1, CapabilityState::Supported)] {
+            let capability = super::super::inspect_archive::InspectArchiveCapability::current(local_drive_count);
+            let probes = super::DiagnosticProbeCapabilities::current(&capability);
+            assert_eq!(probes.inspect_archive.status, capability.state);
+            assert_eq!(probes.inspect_archive.status.state, expected);
+            assert_eq!(probes.inspect_archive.route, Some(capability.route));
+            assert_eq!(probes.inspect_archive.max_bytes, Some(capability.max_bytes as u64));
+            assert_eq!(probes.inspect_archive.max_duration_secs, Some(capability.max_duration_secs));
+        }
+    }
+
     /// Wire-contract pin (rustfs/backlog#1900): the rc client keys its
     /// command gates on these exact capability names, and parses each
     /// entry as `{name, status: {state, reason?}}`. Renaming or dropping
@@ -1562,7 +1575,11 @@ mod tests {
             response.diagnostic_probes.client_devnull.max_concurrency,
             Some(super::super::diagnostics::CLIENT_DEVNULL_MAX_CONCURRENCY)
         );
-        assert_eq!(response.diagnostic_probes.inspect_archive.status.state, CapabilityState::Supported);
+        assert_eq!(
+            response.diagnostic_probes.inspect_archive.status, response.inspect_archive.state,
+            "the diagnostic probe state and reason must match the top-level inspect_archive capability"
+        );
+        assert_eq!(response.inspect_archive.state.state, CapabilityState::Disabled);
         assert_eq!(response.diagnostic_probes.inspect_archive.mode, "encrypted_drive_metadata_archive");
         assert_eq!(response.diagnostic_probes.inspect_archive.route, Some("/rustfs/admin/v4/inspect/archive"));
         assert_eq!(
@@ -1689,7 +1706,11 @@ mod tests {
             super::super::diagnostics::CLIENT_DEVNULL_MAX_CONCURRENCY
         );
         assert_eq!(value["diagnostic_probes"]["site_replication_netperf"]["status"]["state"], "unsupported");
-        assert_eq!(value["diagnostic_probes"]["inspect_archive"]["status"]["state"], "supported");
+        assert_eq!(
+            value["diagnostic_probes"]["inspect_archive"]["status"], value["inspect_archive"]["state"],
+            "the serialized diagnostic probe status matches the top-level inspect_archive state and reason"
+        );
+        assert_eq!(value["diagnostic_probes"]["inspect_archive"]["status"]["state"], "disabled");
         assert_eq!(value["diagnostic_probes"]["inspect_archive"]["mode"], "encrypted_drive_metadata_archive");
         assert_eq!(value["diagnostic_probes"]["inspect_archive"]["route"], "/rustfs/admin/v4/inspect/archive");
         assert_eq!(
