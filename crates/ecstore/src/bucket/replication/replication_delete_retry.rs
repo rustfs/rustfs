@@ -293,6 +293,17 @@ fn target_pending(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
     }
 }
 
+/// Whether the source marker records no status for `arn`, a target it was
+/// committed as PENDING for: another writeback gave the target up since.
+fn lost_status(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
+    delete_replication_creates_marker(&delete.delete_object)
+        && delete
+            .delete_object
+            .replication_state
+            .as_ref()
+            .is_some_and(|state| !state.targets.contains_key(arn))
+}
+
 /// The targets a pending delete is still owed to under this metadata; see
 /// [`ReplicationTargetConfigBridge::owed_target_arns`].
 fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
@@ -473,13 +484,23 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
     let Some(source) = current_source(record, &history)? else {
         return Ok(true);
     };
-    let delete = reconstruct(record, source);
+    let mut delete = reconstruct(record, source);
     let configured = configured_target_arns(&metadata);
     let mut targets = BTreeMap::new();
     let mut conflicted = false;
     for (arn, target) in &record.targets {
         if !target_pending(&delete, arn) {
-            continue;
+            // A target whose rule was removed and restored while the record
+            // waited for another one has lost its status. The heal leaves every
+            // target of the record to this replay, so it is still pending here.
+            // Unless the target itself was replaced: then the record does not
+            // cover it, and the heal delivers once the record retires.
+            if !lost_status(&delete, arn)
+                || !configured.contains(arn)
+                || stored_target(&metadata, arn).is_none_or(|current| target.fingerprint != current.fingerprint)
+            {
+                continue;
+            }
         }
         if !configured.contains(arn) {
             if is_version_delete_replication(&delete.delete_object) {
@@ -500,6 +521,8 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
             Ok(true)
         };
     }
+    // The targets on the source do not name one that has lost its status.
+    delete.heal_target_arns = targets.keys().cloned().collect();
     let previous_version = {
         history
             .iter()

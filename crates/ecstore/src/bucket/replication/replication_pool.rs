@@ -864,19 +864,8 @@ pub(super) fn replay_mrf_reconstructed_delete<'a, S: ReplicationStorage>(
     retry_entries: &'a mut Vec<MrfReplicateEntry>,
 ) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
     Box::pin(async move {
-        // The delete worker settles a version delete for a target that has been
-        // given up. A delete marker has no such step: replaying it there would
-        // write that target's failure back onto the marker on every pass.
-        let owed = if entry.version_id.is_none() && entry.delete_marker {
-            owed_replication_arns(&entry.bucket).await
-        } else {
-            None
-        };
-        let limited = mrf_entry_for_owed_targets(entry, owed.as_ref());
-        if limited.target_arns.is_empty() && !entry.target_arns.is_empty() {
-            return Some(ReplicationQueueAdmission::Queued);
-        }
-        let entry = limited.as_ref();
+        // The delete worker decides under the replication lock which of the
+        // recorded targets are still owed the delete.
         let versioned = ReplicationVersioningStore::prefix_enabled(&entry.bucket, &entry.object).await;
         let oi = ObjectInfo {
             bucket: entry.bucket.clone(),
