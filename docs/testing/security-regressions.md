@@ -33,6 +33,7 @@ Every fixed RustFS GitHub Security Advisory maps to at least one named regressio
 | GHSA-8vh3-357r-gmrr | The add-canned-policy endpoint reserves built-in policy names | this fix | `ghsa_8vh3_add_canned_policy_reserves_builtin_names` (`rustfs/src/admin/handlers/policies.rs`) checks unchanged built-in documents and creation and replacement of custom policies | unit |
 | GHSA-c2r5-r25m-h37c | Reject IAM ARNs that are not resolved to local identities on PutBucketPolicy | this fix | `ghsa_c2r5_distinguishes_iam_arns_from_local_and_service_principals` (`crates/policy/src/policy/principal.rs`) and the GHSA-c2r5 block of `block_public_policy_rejects_anonymous_matching_principals` (`rustfs/src/app/bucket_usecase/policy.rs`), including preservation of the prior policy | unit |
 | GHSA-whc2-72vq-hgmw | Object Lambda must sign the source URL only for the configured S3 origin | this fix | `ghsa_whc2_object_lambda_signs_only_the_configured_s3_origin`, `ghsa_whc2_object_lambda_requires_a_valid_s3_origin` (`rustfs/src/admin/router.rs`), and `test_console_object_lambda_preserves_representation_and_filters_headers` (`crates/e2e_test/src/object_lambda_test.rs`) | unit, e2e (`e2e-nightly`) |
+| GHSA-485h-632w-vqmc | The single-hop Nginx example replaces client forwarding headers with the observed address, scheme and host | this fix | `test_ghsa_485h_nginx_sets_forwarded_identity` (`scripts/ci/test_reverse_proxy_docs.py`) | Python CI tests |
 
 ## Closed advisory dispositions
 
