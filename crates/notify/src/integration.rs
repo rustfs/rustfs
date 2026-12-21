@@ -52,10 +52,10 @@ pub struct LiveEventBatch {
     pub next_sequence: u64,
     pub truncated: bool,
     /// Set when the consumer's cursor is older than the oldest event still
-    /// retained in the ring buffer: events between the cursor and the oldest
-    /// retained sequence were evicted and can never be delivered. Consumers
-    /// must treat a `gap` as lost events (e.g. trigger a full re-sync/alert)
-    /// instead of assuming the returned batch is contiguous with their cursor.
+    /// retained in the ring buffer, or when the cursor is ahead of the current
+    /// history head after a restart/reset. Consumers must treat a `gap` as lost
+    /// events (e.g. trigger a full re-sync/alert) instead of assuming the batch
+    /// is contiguous with their cursor.
     pub gap: bool,
 }
 

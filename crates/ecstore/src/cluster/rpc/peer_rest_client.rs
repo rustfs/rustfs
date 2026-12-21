@@ -742,6 +742,7 @@ pub struct PeerLiveEventsBatch {
     pub events: Vec<u8>,
     pub next_sequence: u64,
     pub truncated: bool,
+    pub gap: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1768,6 +1769,7 @@ impl PeerRestClient {
                         events: response.events.to_vec(),
                         next_sequence: response.next_sequence,
                         truncated: response.truncated,
+                        gap: response.gap,
                     })
                 }
                 .await,

@@ -36,20 +36,27 @@ impl LiveEventHistory {
 
     pub fn snapshot_since(&self, after_sequence: u64, limit: usize) -> LiveEventBatch {
         let mut events = Vec::new();
-        let mut next_sequence = after_sequence;
+        // A cursor ahead of the current head cannot belong to this history: the
+        // producer restarted (or this is a cursor from a previous incarnation).
+        // Reset the effective cursor to the beginning, replay the new history, and
+        // report a gap so the consumer resynchronizes instead of waiting forever.
+        let reset = after_sequence > self.next_sequence;
+        let effective_after = if reset { 0 } else { after_sequence };
+        let mut next_sequence = effective_after;
         let mut truncated = false;
 
-        // A gap means the consumer's cursor points before the oldest event we
+        // A gap also means the consumer's cursor points before the oldest event we
         // still retain: the events in between were evicted from the ring buffer
         // and can never be delivered. Report it so the consumer knows it lost
         // events instead of silently resuming from the oldest available one.
-        let gap = match self.events.front() {
-            Some((oldest, _)) => after_sequence.saturating_add(1) < *oldest,
-            None => false,
-        };
+        let gap = reset
+            || match self.events.front() {
+                Some((oldest, _)) => effective_after.saturating_add(1) < *oldest,
+                None => false,
+            };
 
         for (sequence, event) in self.events.iter() {
-            if *sequence <= after_sequence {
+            if *sequence <= effective_after {
                 continue;
             }
             if events.len() >= limit {
@@ -158,6 +165,29 @@ mod tests {
         assert!(!batch.gap);
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.events[0].s3.object.key, "one");
+    }
+
+    #[test]
+    fn snapshot_reports_gap_and_replays_current_history_when_cursor_is_ahead() {
+        let mut history = LiveEventHistory::default();
+        history.record(Arc::new(Event::new_test_event("bucket", "one", EventName::ObjectCreatedPut)));
+        history.record(Arc::new(Event::new_test_event("bucket", "two", EventName::ObjectCreatedPut)));
+
+        let batch = history.snapshot_since(500, 16);
+
+        assert!(batch.gap, "a cursor ahead of the current head indicates a reset");
+        assert_eq!(batch.next_sequence, 2);
+        assert!(!batch.truncated);
+        assert_eq!(batch.events.len(), 2, "events from the new history must be replayed");
+
+        let mut empty = LiveEventHistory::default();
+        empty.record(Arc::new(Event::new_test_event("bucket", "one", EventName::ObjectCreatedPut)));
+        let after_restart = LiveEventHistory::default();
+        let reset = after_restart.snapshot_since(500, 16);
+        assert!(reset.gap, "a cursor ahead of an empty restarted history reports a gap");
+        assert_eq!(reset.next_sequence, 0, "the cursor resets to the new history head");
+        assert!(reset.events.is_empty());
+        assert!(!empty.snapshot_since(1, 16).gap, "a caught-up cursor does not report a gap");
     }
 
     #[test]

@@ -2205,6 +2205,8 @@ pub struct GetLiveEventsResponse {
     pub truncated: bool,
     #[prost(string, optional, tag = "5")]
     pub error_info: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "6")]
+    pub gap: bool,
 }
 /// Typed control-plane error discriminants carried alongside the legacy
 /// error_info string on control-plane responses. Rolling-upgrade compat:

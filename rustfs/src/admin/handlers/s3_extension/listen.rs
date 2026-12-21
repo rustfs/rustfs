@@ -210,6 +210,16 @@ fn event_matches_listen_notification(event: &NotificationEvent, filter: &ListenN
     true
 }
 
+fn serialize_listen_notification_gap(skipped: Option<u64>) -> Bytes {
+    let mut value = serde_json::json!({"Records": [], "gap": true});
+    if let Some(skipped) = skipped {
+        value["skipped"] = serde_json::Value::from(skipped);
+    }
+    let mut payload = serde_json::to_vec(&value).expect("gap document serializes");
+    payload.push(b'\n');
+    Bytes::from(payload)
+}
+
 fn serialize_listen_notification_event(event: &NotificationEvent) -> S3Result<Bytes> {
     #[derive(serde::Serialize)]
     struct ListenNotificationEnvelope<'a> {
@@ -440,7 +450,25 @@ fn fan_in_remote_live_events<'a>(
                     }
                 };
 
-                peer.next_sequence = batch.next_sequence.max(peer.next_sequence);
+                let previous_sequence = peer.next_sequence;
+                let sequence_reset = batch.next_sequence < previous_sequence;
+                if batch.gap || sequence_reset {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                        source = "remote_peer",
+                        peer = %peer.client.host,
+                        previous_sequence,
+                        next_sequence = batch.next_sequence,
+                        result = "peer_history_gap",
+                        "admin router state"
+                    );
+                    if !authorization.send(tx, serialize_listen_notification_gap(None)).await {
+                        return false;
+                    }
+                }
+                peer.next_sequence = batch.next_sequence;
 
                 if !batch.events.is_empty() {
                     match deserialize_peer_live_events(&batch.events) {
@@ -560,6 +588,9 @@ fn build_listen_notification_response(
                                     skipped,
                                     "admin router state"
                                 );
+                                if !authorization.send(&tx, serialize_listen_notification_gap(Some(skipped))).await {
+                                    break;
+                                }
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }

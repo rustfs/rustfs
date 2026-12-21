@@ -35,6 +35,7 @@ impl NodeService {
                     next_sequence: request.after_sequence,
                     truncated: false,
                     error_info: None,
+                    gap: false,
                 }));
             };
 
@@ -50,6 +51,7 @@ impl NodeService {
                         next_sequence: request.after_sequence,
                         truncated: false,
                         error_info: Some(format!("failed to serialize live events: {err}")),
+                        gap: false,
                     }));
                 }
             };
@@ -60,6 +62,7 @@ impl NodeService {
                 next_sequence: batch.next_sequence,
                 truncated: batch.truncated,
                 error_info: None,
+                gap: batch.gap,
             }))
         })
     }

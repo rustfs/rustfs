@@ -132,6 +132,19 @@ fn event_matches_listen_notification_decodes_object_key_before_filtering() {
 }
 
 #[test]
+fn serialize_listen_notification_gap_marks_gap_and_skipped_count() {
+    let payload = serialize_listen_notification_gap(Some(7));
+    let value: serde_json::Value = serde_json::from_slice(&payload).expect("gap document JSON");
+    assert_eq!(value["gap"], true);
+    assert_eq!(value["skipped"], 7);
+    assert_eq!(value["Records"], serde_json::json!([]));
+
+    let reset: serde_json::Value = serde_json::from_slice(&serialize_listen_notification_gap(None)).expect("reset gap JSON");
+    assert_eq!(reset["gap"], true);
+    assert!(reset.get("skipped").is_none());
+}
+
+#[test]
 fn serialize_listen_notification_event_wraps_records_payload() {
     let event = NotificationEvent::new_test_event("demo-bucket", "logs/app.json", EventName::ObjectCreatedPut);
 
