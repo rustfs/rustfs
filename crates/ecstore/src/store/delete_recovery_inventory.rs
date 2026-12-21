@@ -164,6 +164,24 @@ async fn source_disk(set: &SetDisks, drive: usize) -> Result<Option<DiskStore>> 
         .ok_or(StorageError::ErasureReadQuorum)
 }
 
+fn normalize_candidate(bucket: &str, candidate: &mut DeleteTransactionId) -> Result<()> {
+    // A directory marker is appended to a nonempty component. A whole component
+    // named __XLDIR__ is literal, and a directory name may itself end in the suffix.
+    if let Some(prefix) = candidate.object.strip_suffix(GLOBAL_DIR_SUFFIX)
+        && !prefix.is_empty()
+        && !prefix.ends_with('/')
+    {
+        candidate.object.replace_range(prefix.len().., "/");
+    }
+    if candidate.transaction.is_nil()
+        || candidate.object.len() > 1024
+        || check_bucket_and_object_names(bucket, &candidate.object).is_err()
+    {
+        return Err(StorageError::FileCorrupt);
+    }
+    Ok(())
+}
+
 async fn observe_source(
     set: &SetDisks,
     session: &mut InventorySession,
@@ -205,17 +223,7 @@ async fn observe_source(
         return Err(StorageError::FileCorrupt);
     }
     for candidate in &mut transactions {
-        // A literal suffix can precede the final on-disk directory marker.
-        // Remove exactly one so re-encoding the listed key selects the same physical path.
-        if let Some(prefix) = candidate.object.strip_suffix(GLOBAL_DIR_SUFFIX) {
-            candidate.object = format!("{prefix}/");
-        }
-        if candidate.transaction.is_nil()
-            || candidate.object.len() > 1024
-            || check_bucket_and_object_names(&session.bucket, &candidate.object).is_err()
-        {
-            return Err(StorageError::FileCorrupt);
-        }
+        normalize_candidate(&session.bucket, candidate)?;
     }
     if !source_disk(set, session.source.drive)
         .await?
@@ -511,6 +519,58 @@ mod tests {
         assert_eq!(page.candidates.len(), 1);
         assert_eq!(page.candidates[0].object, key);
         assert_eq!(encode_dir_object(&page.candidates[0].object), physical);
+    }
+
+    #[tokio::test]
+    async fn delete_residue_inventory_preserves_literal_marker_segments_across_pages() {
+        let bucket = "residue-marker-segments";
+        let (_dirs, store) = fixture(bucket).await;
+        let disks = store.pools[0].disk_set[0].disk_inventory().await;
+        let mut expected = HashMap::new();
+        for (drive, key) in [(0, "__XLDIR__"), (0, "dir/__XLDIR__"), (1, "later-drive")] {
+            let transaction = Uuid::new_v4();
+            seed_residue(disks[drive].as_ref().expect("fixture drive"), bucket, key, transaction);
+            expected.insert(transaction, (drive, key));
+        }
+
+        let mut cursor = None;
+        for _ in 0..(disks.len() + expected.len()) {
+            let page = store
+                .list_delete_residue_candidates(bucket, cursor, 1)
+                .await
+                .expect("list literal marker segments");
+            assert!(page.candidates.len() <= 1);
+            for candidate in page.candidates {
+                let listed = (page.source.drive, candidate.object.as_str());
+                assert_eq!(expected.remove(&candidate.transaction), Some(listed));
+                let inspection = store
+                    .inspect_delete_residue(bucket, &candidate.object, page.source.pool, page.source.set)
+                    .await
+                    .expect("inspect the exact listed key");
+                assert_eq!(inspection.object, candidate.object);
+                assert_eq!(inspection.transactions.len(), 1);
+                assert_eq!(inspection.transactions[0].id, candidate.transaction.to_string());
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                assert!(page.complete);
+                break;
+            }
+        }
+        assert!(cursor.is_none(), "inventory must terminate");
+        assert!(expected.is_empty(), "all transactions must remain reachable");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn delete_residue_inventory_rejects_absolute_candidate_keys(tail in ".{0,64}") {
+            let mut candidate = DeleteTransactionId {
+                object: format!("/{tail}"),
+                transaction: Uuid::from_u128(1),
+            };
+            let result = normalize_candidate("bucket", &mut candidate);
+            proptest::prop_assert!(matches!(result, Err(StorageError::FileCorrupt)));
+        }
     }
 
     #[tokio::test]
