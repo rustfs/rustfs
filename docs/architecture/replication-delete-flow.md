@@ -92,7 +92,7 @@ For each record, `replay_one` takes, in this order: the replication lock, the bu
 
 - a target the heartbeat marked offline is recorded as `FAILED` without a network call (`target_is_offline`);
 - a target whose recorded status is already `COMPLETED` is skipped;
-- for a delete marker, the worker first issues a version-addressed `HEAD` on the target. A marker with that version already there counts as completed, a regular object there fails closed, and an ambiguous answer is `FAILED`.
+- for a delete marker, the worker first issues a version-addressed `HEAD` on the target. A marker with that version already there counts as completed, a regular object there fails closed, and an ambiguous answer is `FAILED`. A target that assigns its own version ids is asked for the id it assigned when the marker was sent there before (`assigned_marker_version`); without a recorded id there is nothing to ask for.
 
 `build_remove_object_headers` sets the headers that make the request a replica delete: the replication request flag, the `REPLICA` status, the source version id, the source modification time, and whether a delete marker is being created. `resolve_delete_api_version_id` drops the `versionId` query for marker creation.
 

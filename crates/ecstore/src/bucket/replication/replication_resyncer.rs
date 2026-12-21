@@ -3490,17 +3490,15 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                         continue;
                     }
                     // The marker lost the status of a target that is owed again.
-                    // It is the same marker, so one that was delivered before
-                    // still is: the task saw it completed, or the source knows
-                    // the version id that the target gave it.
+                    // It is the same marker, so one that this task saw
+                    // completed still is.
                     if !recorded
                         && let Some(current) = current_dobj.as_mut()
-                        && (previous_state.target_delete_marker_version_ids.contains_key(*arn)
-                            || dobj
-                                .delete_object
-                                .replication_state
-                                .as_ref()
-                                .is_some_and(|queued| queued.targets.get(*arn) == Some(&ReplicationStatusType::Completed)))
+                        && dobj
+                            .delete_object
+                            .replication_state
+                            .as_ref()
+                            .is_some_and(|queued| queued.targets.get(*arn) == Some(&ReplicationStatusType::Completed))
                     {
                         current
                             .delete_object
@@ -5090,6 +5088,28 @@ fn replicate_delete_to_target(
     replicate_delete_to_target_inner(dobj, tgt_client, purge_source, None)
 }
 
+/// The version id under which `arn` stored this delete marker when it was sent
+/// there before, if the source does not address that target by its own id.
+///
+/// The id only says where to look. The target may have been emptied or replaced
+/// since, so the caller asks it before it relies on the marker. A null marker
+/// has no identity of its own: the recorded id may belong to an earlier one.
+fn assigned_marker_version(
+    delete: &ReplicationDeletedObject,
+    arn: &str,
+    capability: VersionIdentityCapability,
+) -> Option<String> {
+    let state = delete.replication_state.as_ref()?;
+    if capability == VersionIdentityCapability::Adopts
+        || !delete_replication_creates_marker(delete)
+        || delete.delete_marker_version_id.is_none_or(|version| version.is_nil())
+        || state.target_delete_marker_version_ids_corrupt
+    {
+        return None;
+    }
+    state.target_delete_marker_version_ids.get(arn).cloned()
+}
+
 fn replicate_delete_to_target_inner<'a>(
     dobj: &'a DeletedObjectReplicationInfo,
     tgt_client: Arc<TargetClient>,
@@ -5275,10 +5295,12 @@ fn replicate_delete_to_target_inner<'a>(
     }
 
     // A target that mints its own version ids never holds the source marker
-    // id, so a version-addressed pre-check cannot succeed there; the marker
-    // is created by the versionless DELETE below.
+    // id, so a version-addressed pre-check cannot succeed there unless an
+    // earlier delivery recorded the id it assigned; without one the marker is
+    // created by the versionless DELETE below.
     let version_addressable = !tgt_client.version_identity_capability().version_addressing_unreliable();
-    if version_addressable
+    let assigned_marker = assigned_marker_version(&dobj.delete_object, &tgt_client.arn, tgt_client.version_identity_capability());
+    if (version_addressable || assigned_marker.is_some())
         && !is_version_purge
         && dobj.delete_object.delete_marker
         && dobj.delete_object.delete_marker_version_id.is_some()
@@ -5287,10 +5309,12 @@ fn replicate_delete_to_target_inner<'a>(
             tgt_client.as_ref(),
             &tgt_client.bucket,
             &dobj.delete_object.object_name,
-            version_id.clone(),
+            assigned_marker.clone().or_else(|| version_id.clone()),
         )
         .await
         {
+            // An id from another target is as good as absent on this one.
+            Err(e) if assigned_marker.is_some() && rejects_source_version_id(e.as_ref()) => {}
             // The verdict is not known yet (e.g. no PUT since restart) and the
             // target rejected the source id: learn it as the PUT path does.
             Err(e) if rejects_source_version_id(e.as_ref()) => {
@@ -11053,22 +11077,25 @@ mod tests {
         refusing: Arc<std::sync::atomic::AtomicBool>,
         /// While set, a DELETE is counted but not answered.
         holding: Arc<std::sync::atomic::AtomicBool>,
+        /// Whether it holds a marker under the version id `assigned`.
+        stores: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl MarkerTarget {
         fn new(bucket: &str) -> Self {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-            let (deletes, refusing, holding) = (
-                Arc::new(AtomicUsize::new(0)),
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicBool::new(false)),
-            );
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let [refusing, holding, stores] = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
             let (endpoint, server) = spawn_scripted_target_server(usize::MAX, {
-                let (deletes, refusing, holding) = (deletes.clone(), refusing.clone(), holding.clone());
+                let (deletes, refusing, holding, stores) = (deletes.clone(), refusing.clone(), holding.clone(), stores.clone());
                 move |line| {
                     if !line.starts_with("DELETE ") {
-                        return empty_response("404 Not Found");
+                        return if line.contains("versionId=assigned") && stores.load(Ordering::SeqCst) {
+                            "HTTP/1.1 405 Method Not Allowed\r\nx-amz-delete-marker: true\r\nx-amz-version-id: assigned\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                        } else {
+                            empty_response("404 Not Found")
+                        };
                     }
                     deletes.fetch_add(1, Ordering::SeqCst);
                     while holding.load(Ordering::SeqCst) {
@@ -11077,6 +11104,7 @@ mod tests {
                     if refusing.load(Ordering::SeqCst) {
                         empty_response("403 Forbidden")
                     } else {
+                        stores.store(true, Ordering::SeqCst);
                         "HTTP/1.1 204 No Content\r\nx-amz-delete-marker: true\r\nx-amz-version-id: assigned\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
                     }
                 }
@@ -11090,6 +11118,7 @@ mod tests {
                 deletes,
                 refusing,
                 holding,
+                stores,
             }
         }
 
@@ -11421,9 +11450,10 @@ mod tests {
     }
 
     /// The rule of a target goes while the marker is being sent and comes back
-    /// later. The marker kept the version id that the target assigned, which
-    /// proves the delivery: a target that assigns its own ids would add another
-    /// marker for a second request.
+    /// later. The marker kept the version id that the target assigned, and the
+    /// target is asked for it first: one that assigns its own ids would add
+    /// another marker for a second request. The id alone proves nothing, since
+    /// the target may have been emptied or replaced in the meantime.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_marker_with_a_known_target_version_is_not_sent_again() {
@@ -11433,37 +11463,74 @@ mod tests {
         let mut lab = MarkerLab::new().await;
         for path in MARKER_PATHS {
             for later in [Some(false), None] {
-                let case = format!("{path:?}, rule after sending: {later:?}");
-                lab.set_rule(Some(true)).await;
-                let stored = lab.statuses(Completed, None);
-                let queued = lab.statuses(Completed, Some(Pending));
-                let work = lab.queue(path, stored, queued).await;
-                lab.old.holding.store(true, Ordering::SeqCst);
-                let attempt = lab.start(&work);
-                while lab.deletes().1 == 0 {
-                    tokio::time::sleep(TokioDuration::from_millis(5)).await;
-                }
-                lab.set_rule(later).await;
-                lab.old.holding.store(false, Ordering::SeqCst);
-                assert_eq!(attempt.await.expect("marker attempt"), DeleteReplicationAttempt::Completed, "{case}");
-                assert_eq!(lab.source(&work).await.targets, lab.statuses(Completed, None), "{case}");
+                for emptied in [false, true] {
+                    let case = format!("{path:?}, rule after sending: {later:?}, target emptied: {emptied}");
+                    lab.set_rule(Some(true)).await;
+                    let stored = lab.statuses(Completed, None);
+                    let queued = lab.statuses(Completed, Some(Pending));
+                    let work = lab.queue(path, stored, queued).await;
+                    lab.old.holding.store(true, Ordering::SeqCst);
+                    let attempt = lab.start(&work);
+                    while lab.deletes().1 == 0 {
+                        tokio::time::sleep(TokioDuration::from_millis(5)).await;
+                    }
+                    lab.set_rule(later).await;
+                    lab.old.holding.store(false, Ordering::SeqCst);
+                    assert_eq!(attempt.await.expect("marker attempt"), DeleteReplicationAttempt::Completed, "{case}");
+                    assert_eq!(lab.source(&work).await.targets, lab.statuses(Completed, None), "{case}");
 
-                lab.set_rule(Some(true)).await;
-                assert_eq!(lab.run(&work).await, DeleteReplicationAttempt::Completed, "{case}");
-                assert_eq!(lab.deletes(), (0, 1), "{case}");
-                let source = lab.source(&work).await;
-                assert_eq!(source.targets, lab.statuses(Completed, Some(Completed)), "{case}");
-                assert_eq!(
-                    source
-                        .target_delete_marker_version_ids
-                        .get(&lab.old.client.arn)
-                        .map(String::as_str),
-                    Some("assigned"),
-                    "{case}"
-                );
+                    lab.old.stores.store(!emptied, Ordering::SeqCst);
+                    lab.set_rule(Some(true)).await;
+                    lab.old
+                        .client
+                        .record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+                    assert_eq!(lab.run(&work).await, DeleteReplicationAttempt::Completed, "{case}");
+                    assert_eq!(lab.deletes(), (0, 1 + usize::from(emptied)), "{case}");
+                    let source = lab.source(&work).await;
+                    assert_eq!(source.targets, lab.statuses(Completed, Some(Completed)), "{case}");
+                    assert_eq!(
+                        source
+                            .target_delete_marker_version_ids
+                            .get(&lab.old.client.arn)
+                            .map(String::as_str),
+                        Some("assigned"),
+                        "{case}"
+                    );
+                }
             }
         }
         lab.stop();
+    }
+
+    /// Where to look for a marker that was sent before.
+    #[test]
+    fn a_recorded_target_version_locates_only_the_same_marker() {
+        use VersionIdentityCapability::{Adopts, MintsOwn};
+
+        let marker = |version: Option<Uuid>, corrupt: bool| ReplicationDeletedObject {
+            delete_marker: true,
+            delete_marker_version_id: version,
+            replication_state: Some(ReplicationState {
+                target_delete_marker_version_ids: HashMap::from([("arn:a".to_owned(), "assigned".to_owned())]),
+                target_delete_marker_version_ids_corrupt: corrupt,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let version = Some(Uuid::from_u128(1));
+        let mut purge = marker(None, false);
+        purge.version_id = version;
+        for (case, delete, arn, capability, found) in [
+            ("sent before", marker(version, false), "arn:a", MintsOwn, true),
+            ("another target", marker(version, false), "arn:b", MintsOwn, false),
+            ("addressed by the source id", marker(version, false), "arn:a", Adopts, false),
+            ("a null marker", marker(Some(Uuid::nil()), false), "arn:a", MintsOwn, false),
+            ("inconsistent ids", marker(version, true), "arn:a", MintsOwn, false),
+            ("a purge", purge, "arn:a", MintsOwn, false),
+        ] {
+            let expected = found.then(|| "assigned".to_owned());
+            assert_eq!(assigned_marker_version(&delete, arn, capability), expected, "{case}");
+        }
     }
 
     /// A marker that is removed from the source is purged from the targets it
@@ -11503,6 +11570,8 @@ mod tests {
             tokio::time::timeout(DELETE_MARKER_PURGE_WATCH_INTERVAL * 5, purged)
                 .await
                 .expect("the marker must be purged from the targets that were sent it");
+            // The other target would follow in the same pass.
+            tokio::time::sleep(TokioDuration::from_millis(300)).await;
             assert_eq!(lab.deletes(), (2, usize::from(owed) * 2), "watched, owed {owed}");
 
             let replay = MarkerWork {

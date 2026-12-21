@@ -92,7 +92,7 @@ sequenceDiagram
 
 - 被心跳标为离线的目标直接记为 `FAILED`，不发网络请求（`target_is_offline`）；
 - 已记录为 `COMPLETED` 的目标跳过；
-- 对删除标记，先对目标做一次带版本号的 `HEAD`。目标上已有该版本的标记算完成，是普通对象则按失败处理不覆盖，结果含糊则记 `FAILED`。
+- 对删除标记，先对目标做一次带版本号的 `HEAD`。目标上已有该版本的标记算完成，是普通对象则按失败处理不覆盖，结果含糊则记 `FAILED`。自己分配版本号的目标，则查询它上次收到该标记时分配的版本号（`assigned_marker_version`）；没有记录就无从查询。
 
 `build_remove_object_headers` 设置使请求成为副本删除的头：复制请求标志、`REPLICA` 状态、源版本号、源修改时间、是否在创建删除标记。`resolve_delete_api_version_id` 在创建标记时去掉 `versionId` 查询参数。
 
