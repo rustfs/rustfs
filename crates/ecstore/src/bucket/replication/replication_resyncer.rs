@@ -3616,12 +3616,21 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             let is_version_purge = is_version_delete_replication(&dobj.delete_object);
             // Version purge statuses are left to the delete worker, which
             // abandons a purge for a removed target on its own evidence.
-            let gone_targets = if is_version_purge {
+            let mut gone_targets = if is_version_purge {
                 HashSet::new()
             } else {
                 let fenced_owed = scoped.as_ref().map(|replay| replay.fence.configured());
                 deleted_target_arns(&bucket, &previous_state, &rinfos, fenced_owed).await
             };
+            // Another attempt may have given a target up while this one was
+            // queued. Having reached it must not put it back on the marker.
+            if current_dobj.is_some()
+                && let Some(queued) = dobj.delete_object.replication_state.as_ref()
+                && queued.targets.keys().any(|arn| !previous_state.targets.contains_key(arn))
+                && let Some(owed) = owed_replication_arns(&bucket).await
+            {
+                gone_targets.extend(lost_target_arns(&queued.targets, &previous_state, Some(&owed)));
+            }
             let dropped_results = drop_deleted_target_results(&mut rinfos, &gone_targets);
             let expected_targets = expected_targets - dropped_results;
             // Every target this attempt was for is gone: nothing more is owed.
@@ -10850,6 +10859,100 @@ mod tests {
         stop_scripted_target_server(&endpoint);
         let seen = server.join().expect("target requests");
         assert!(seen.is_empty(), "a completed target must not be sent the marker again: {seen:?}");
+    }
+
+    /// A marker task queued for two targets reaches one that another attempt
+    /// has given up since. Its result is recorded only if that target's rule
+    /// came back in between.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_marker_attempt_does_not_restore_a_target_given_up_since() {
+        use super::super::replication_storage_boundary::ObjectOperations;
+        use ReplicationStatusType::{Completed, Pending};
+
+        let bucket = format!("marker-lost-{}", Uuid::new_v4());
+        let kept = "arn:rustfs:replication::kept:dst";
+        let (_dirs, store) = install_owed_targets(&bucket, &[kept]).await;
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            empty_response(if line.starts_with("HEAD ") {
+                "404 Not Found"
+            } else {
+                "204 No Content"
+            })
+        });
+        let mut lost = test_target_client(endpoint.clone());
+        Arc::get_mut(&mut lost).expect("unique test client").source_bucket = bucket.clone();
+        let mut settled = test_target_client(endpoint.clone());
+        let client = Arc::get_mut(&mut settled).expect("unique test client");
+        client.source_bucket = bucket.clone();
+        client.arn = kept.to_owned();
+        for owed_again in [false, true] {
+            let object = format!("marker-{owed_again}");
+            let mut owed = vec![kept];
+            if owed_again {
+                owed.push(&lost.arn);
+            }
+            set_owed_targets(&store, &bucket, &owed).await;
+            let marker = store
+                .delete_object(
+                    &bucket,
+                    &object,
+                    ObjectOptions {
+                        versioned: true,
+                        delete_replication: Some(ReplicationState {
+                            replication_status_internal: Some(format!("{kept}=COMPLETED;")),
+                            targets: HashMap::from([(kept.to_owned(), Completed)]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create source marker");
+            let version = marker.version_id.expect("marker version");
+            let both = [kept.to_owned(), lost.arn.clone()];
+            let task = DeletedObjectReplicationInfo {
+                bucket: bucket.clone(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: object.clone(),
+                    delete_marker: true,
+                    delete_marker_version_id: Some(version),
+                    delete_marker_mtime: marker.mod_time,
+                    replication_state: Some(ReplicationState {
+                        replicate_decision_str: replicate_decision_for_admitted_targets(&both).to_string(),
+                        replication_status_internal: Some(format!("{kept}=PENDING;{}=PENDING;", lost.arn)),
+                        targets: both.map(|arn| (arn, Pending)).into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                op_type: ReplicationType::Heal,
+                ..Default::default()
+            };
+            // Both, since looking up a target without a client reloads the
+            // bucket's targets and drops the test clients.
+            for client in [&settled, &lost] {
+                register_test_target(client).await;
+            }
+            assert_eq!(
+                replicate_delete_attempt(&task, store.clone(), false).await,
+                DeleteReplicationAttempt::Completed
+            );
+            let source = read_source_delete_marker(&*store, &bucket, &object, version)
+                .await
+                .expect("source marker");
+            assert_eq!(
+                source.replication_state().targets,
+                owed.iter().map(|arn| ((*arn).to_owned(), Completed)).collect(),
+                "owed again: {owed_again}"
+            );
+        }
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("target requests");
+        assert!(
+            seen.iter().any(|line| line.starts_with("DELETE ")),
+            "the task must have reached the target: {seen:?}"
+        );
     }
 
     /// The marker can be removed, or replaced by an object, while an attempt
