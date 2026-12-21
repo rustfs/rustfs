@@ -9318,6 +9318,7 @@ mod tests {
         assert_eq!(persisted.targets_map["arn:same"].resync_status, ResyncStatusType::ResyncCompleted);
     }
 
+    use super::super::replication_storage_boundary::ReplicationObjectStore;
     use super::super::replication_target_boundary::{
         BucketTarget, BucketTargets, TargetCapabilities, replication_put_object_options,
     };
@@ -12274,7 +12275,7 @@ mod tests {
     /// per ARN, which makes exactly those the owed targets. The returned
     /// guards keep the backing disks. Installing metadata republishes the
     /// bucket's targets, so test clients must be registered afterwards.
-    async fn install_owed_targets(bucket: &str, arns: &[&str]) -> (Vec<tempfile::TempDir>, Arc<crate::store::ECStore>) {
+    async fn install_owed_targets(bucket: &str, arns: &[&str]) -> (Vec<tempfile::TempDir>, Arc<ReplicationObjectStore>) {
         use super::super::replication_metadata_boundary::{
             bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in,
             test_support::isolated_store_over_temp_disks,
@@ -12322,7 +12323,7 @@ mod tests {
     async fn install_owed_targets_for(
         fixture: &MixedSyncAsyncFixture,
         arns: &[&str],
-    ) -> (Vec<tempfile::TempDir>, Arc<crate::store::ECStore>) {
+    ) -> (Vec<tempfile::TempDir>, Arc<ReplicationObjectStore>) {
         let mut clients = Vec::new();
         for arn in [&fixture.sync_arn, &fixture.async_arn] {
             clients.push(
