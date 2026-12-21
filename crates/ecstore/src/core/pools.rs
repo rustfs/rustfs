@@ -4717,11 +4717,19 @@ fn pool_decommission_movement_snapshot(
 }
 
 pub(crate) fn pool_meta_movement_snapshot_changed(before: &PoolMeta, after: &PoolMeta) -> bool {
-    before.pools.len() != after.pools.len()
-        || before.pools.iter().zip(after.pools.iter()).any(|(before, after)| {
+    let min_len = before.pools.len().min(after.pools.len());
+    let shared_changed = before.pools[..min_len]
+        .iter()
+        .zip(&after.pools[..min_len])
+        .any(|(before, after)| {
             pool_decommission_movement_snapshot(before.decommission.as_ref())
                 != pool_decommission_movement_snapshot(after.decommission.as_ref())
-        })
+        });
+    let extra_has_movement = before.pools[min_len..]
+        .iter()
+        .chain(&after.pools[min_len..])
+        .any(|pool| pool_decommission_movement_snapshot(pool.decommission.as_ref()) != Default::default());
+    shared_changed || extra_has_movement
 }
 
 #[derive(PartialEq, Eq)]
@@ -17403,7 +17411,10 @@ impl ECStore {
         let active_workers = self.decommission_worker_activity().await;
 
         let mut pool_meta = self.pool_meta.write().await;
-        if merge_pool_status_refresh(&mut pool_meta, persisted, &active_workers) {
+        let movement_before = pool_meta.clone();
+        if merge_pool_status_refresh(&mut pool_meta, persisted, &active_workers)
+            && pool_meta_movement_snapshot_changed(&movement_before, &pool_meta)
+        {
             self.ctx.advance_data_movement_operation_epoch();
         }
     }
@@ -25600,6 +25611,59 @@ mod tests {
             store.ctx.data_movement_operation_epoch() > epoch,
             "a published refresh advances the epoch"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn non_movement_pool_status_refresh_does_not_advance_scanner_movement_generation() {
+        let (_temp_dirs, store, _other_store) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        crate::services::rebalance::promote_test_pool_meta_to_v2(&store).await;
+        let in_memory = store.pool_meta.read().await.clone();
+        let mut persisted = in_memory.clone();
+        persisted.pools[1].last_update = in_memory.pools[1].last_update + Duration::minutes(1);
+        persisted
+            .save(store.pools.clone())
+            .await
+            .expect("pool metadata without decommission should persist");
+
+        // Simulate a node learning about an expanded pool (1 -> 2 pools) and a newer
+        // non-movement timestamp during status refresh without any decommission state.
+        store.pool_meta.write().await.pools.truncate(1);
+        let epoch_before = store.ctx.data_movement_operation_epoch();
+        let generation_before = store.scanner_data_movement_generation();
+        store
+            .pool_status_meta_snapshot()
+            .await
+            .expect("non-movement pool status refresh should succeed");
+
+        assert_eq!(store.pool_meta.read().await.pools.len(), 2);
+        assert_eq!(
+            store.ctx.data_movement_operation_epoch(),
+            epoch_before,
+            "a pure capacity expansion or timestamp-only pool status refresh must not advance data movement epoch"
+        );
+        assert_eq!(
+            store.scanner_data_movement_generation(),
+            generation_before,
+            "a pure capacity expansion refresh must not fabricate a scanner data-movement generation"
+        );
+
+        let mut expanded = persisted.clone();
+        expanded.pools.push(PoolStatus {
+            id: 2,
+            cmd_line: "http://expanded-pool-2:9000/data/rustfs{1...4}".to_string(),
+            last_update: persisted.pools[1].last_update,
+            decommission: None,
+        });
+        assert!(!pool_meta_movement_snapshot_changed(&in_memory, &expanded));
+
+        let mut with_decommission = expanded.clone();
+        with_decommission.pools[2].last_update += Duration::minutes(1);
+        with_decommission.pools[2].decommission = Some(PoolDecommissionInfo {
+            items_decommissioned: 1,
+            ..Default::default()
+        });
+        assert!(pool_meta_movement_snapshot_changed(&in_memory, &with_decommission));
     }
 
     /// A two-pool store whose pool 0 can start decommissioning onto pool 1.
