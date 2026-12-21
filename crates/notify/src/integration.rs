@@ -133,6 +133,13 @@ impl NotificationMetrics {
         self.failed_events.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a permanent replay failure whose entry remains queued for a later retry. The
+    /// event stays counted as processing until it is delivered or dropped, so a later recovery
+    /// must not decrement another in-flight event's processing slot.
+    pub fn record_retained_failure(&self) {
+        self.failed_events.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn increment_skipped(&self) {
         self.skipped_events.fetch_add(1, Ordering::Relaxed);
     }
@@ -579,6 +586,25 @@ mod tests {
         metrics.increment_failed();
         assert_eq!(metrics.processing_count(), 0, "an in-flight event is decremented exactly once");
         assert_eq!(metrics.failed_count(), 2);
+
+        // A live-retained permanent failure keeps its processing slot; when it recovers and
+        // delivers, only its own slot is released, leaving another in-flight event counted.
+        metrics.increment_processing();
+        metrics.increment_processing();
+        metrics.record_retained_failure();
+        assert_eq!(
+            metrics.processing_count(),
+            2,
+            "retaining the failed entry must not release its processing slot"
+        );
+        assert_eq!(metrics.failed_count(), 3);
+        metrics.increment_processed();
+        assert_eq!(
+            metrics.processing_count(),
+            1,
+            "recovery releases only the recovered entry's processing slot"
+        );
+        assert_eq!(metrics.processed_count(), 2);
     }
 
     #[tokio::test]
