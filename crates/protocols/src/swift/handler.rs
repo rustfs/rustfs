@@ -570,6 +570,10 @@ async fn handle_authenticated_request(
                         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
                 }
                 Method::HEAD => {
+                    // HEAD exposes the same container metadata as GET, so enforce
+                    // the same read ACL before returning counts, ACLs, or metadata.
+                    check_container_acl(&account, &container, &credentials, false, &headers).await?;
+
                     // Container metadata
                     let metadata = container::get_container_metadata(&account, &container, &credentials).await?;
 
