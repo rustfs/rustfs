@@ -719,7 +719,11 @@ where
             };
             if tls_changed {
                 let new_pool = build_pool(&self.args)?;
-                *self.pool.lock() = new_pool;
+                let old_pool = {
+                    let mut guard = self.pool.lock();
+                    std::mem::replace(&mut *guard, new_pool)
+                };
+                old_pool.close();
                 self.tls_state.lock().refresh(next_fingerprint);
             }
         }
@@ -797,7 +801,13 @@ where
         material: Arc<Self::Material>,
         _mode: ReloadApplyMode,
     ) -> Result<(), TargetError> {
-        *self.pool.lock() = (*material).clone();
+        // Swap under the lock, then close the retired pool outside it so its
+        // connections are released instead of lingering across rotations.
+        let old_pool = {
+            let mut guard = self.pool.lock();
+            std::mem::replace(&mut *guard, (*material).clone())
+        };
+        old_pool.close();
         Ok(())
     }
 
@@ -925,6 +935,26 @@ where
 mod tests {
     use super::*;
     use crate::target::REDACTED_SECRET;
+
+    #[tokio::test]
+    async fn apply_tls_material_closes_the_replaced_pool() {
+        let target = PostgresTarget::<String>::new("postgres:reload-test".to_string(), base_args()).expect("target builds");
+        let old_pool = build_pool(&base_args()).expect("old pool builds");
+        let new_pool = build_pool(&base_args()).expect("new pool builds");
+        *target.pool.lock() = old_pool.clone();
+
+        <PostgresTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(new_pool),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("apply succeeds");
+
+        assert!(old_pool.is_closed(), "the retired pool is closed on rotation");
+        assert!(!target.pool.lock().is_closed(), "the installed pool stays open");
+    }
 
     fn base_args() -> PostgresArgs {
         PostgresArgs {

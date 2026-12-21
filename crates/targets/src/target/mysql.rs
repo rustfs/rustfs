@@ -1162,8 +1162,17 @@ where
         material: Arc<Self::Material>,
         _mode: ReloadApplyMode,
     ) -> Result<(), TargetError> {
-        let mut guard = self.pool.lock().await;
-        *guard = Some((*material).clone());
+        // Swap under the lock, then disconnect the retired pool outside it so its
+        // connections are closed gracefully instead of leaked across rotations.
+        let old_pool = {
+            let mut guard = self.pool.lock().await;
+            guard.replace((*material).clone())
+        };
+        if let Some(old_pool) = old_pool
+            && let Err(err) = old_pool.disconnect().await
+        {
+            warn!(target_id = %self.id, error = %err, "Failed to disconnect stale MySQL pool during TLS reload");
+        }
         Ok(())
     }
 
@@ -1336,6 +1345,53 @@ mod tests {
         assert!(sql.contains("event_time DATETIME(6) NOT NULL"));
         assert!(sql.contains("event_data JSON NOT NULL"));
         assert!(sql.contains("PRIMARY KEY (event_id)"));
+    }
+
+    #[tokio::test]
+    async fn apply_tls_material_disconnects_the_replaced_pool() {
+        let target = MySqlTarget::<String>::new(
+            "mysql:reload-test".to_string(),
+            MySqlArgs {
+                enable: false,
+                dsn_string: String::new(),
+                table: "events".to_string(),
+                format: "access".to_string(),
+                tls_ca: String::new(),
+                tls_client_cert: String::new(),
+                tls_client_key: String::new(),
+                queue_dir: String::new(),
+                queue_limit: 0,
+                max_open_connections: 0,
+                target_type: TargetType::NotifyEvent,
+            },
+        )
+        .expect("disabled target builds");
+        let old_pool = Pool::new(Opts::default());
+        let new_pool = Pool::new(Opts::default());
+        *target.pool.lock().await = Some(old_pool.clone());
+
+        <MySqlTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(new_pool.clone()),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("apply succeeds");
+
+        let err = tokio::time::timeout(Duration::from_secs(1), old_pool.get_conn())
+            .await
+            .expect("a disconnected pool rejects checkouts promptly")
+            .expect_err("the retired pool no longer hands out connections");
+        assert!(
+            format!("{err:?}").contains("PoolDisconnected"),
+            "the retired pool was disconnected, got {err:?}"
+        );
+        let stored = target.pool.lock().await.clone().expect("the new pool is cached");
+        assert!(
+            Arc::ptr_eq(&stored.metrics(), &new_pool.metrics()),
+            "the rotated material becomes the cached pool"
+        );
     }
 
     #[test]
