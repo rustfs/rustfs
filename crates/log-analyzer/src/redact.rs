@@ -81,6 +81,7 @@ const SENSITIVE_FIELDS: &[&str] = &[
     "volume",
     "volumes",
     "url",
+    "uri",
     "node",
     "user",
     "username",
@@ -98,49 +99,17 @@ static IPV6: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex")
 });
 
-/// URL-valued fields consume query `&`, `#`, and `=` characters as part of one
-/// value so presigned URLs are hashed whole rather than leaking query params.
-static URL_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r##"(?i)\b(?P<key>url|endpoint|resource|uri)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<structured>\[(?:[^\[\]\\\r\n]|\\.|\[(?:[^\[\]\\\r\n]|\\.)*\])*\]|\{(?:[^{}\\\r\n]|\\.|\{(?:[^{}\\\r\n]|\\.)*\})*\})|(?P<quoted>\\"(?:\\.|[^"\\\r\n])*\\"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(?P<unquoted>[^\s,;)\]}"':=\[\{]+(?:[:=]+[^\s,;)\]}"':=\[\{]+)*)(?P<delim>[\s,;)\]}"']|$))"##,
-    )
-    .expect("static regex")
-});
+const URL_KEYS: &str = r"url|endpoint|resource|uri";
+const FIELD_KEYS: &str = r"bucket|object|key|prefix|access[_-]?key|host|remote[_-]?addr|remotehost|endpoint|peer|ip|path|file[_-]?path|disk|drive|volume|volumes|url|uri|node|user|username|resource";
+const CREDENTIAL_KEYS: &str = r"authorization|x[_-]?amz[_-]?(?:security[_-]?token|credential|signature)|x[_-]?api[_-]?key|api[_-]?key|(?:access|refresh|id|auth|session|security)[_-]?token|token|secret[_-]?key|password|client[_-]?secret";
 
-/// The same identifiers when they are embedded in message text rather than
-/// structured fields: `access_key=AK123`, `bucket: media, object: a/b.bin`,
-/// `path="/rustfs/data"`. The value ends at whitespace, `&`, `#`, or a
-/// list/close delimiter unless quoted. Keep the alternation in sync with
-/// [`SENSITIVE_FIELDS`].
-static FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r##"(?i)\b(?P<key>bucket|object|key|prefix|access[_-]?key|host|remote_addr|remotehost|endpoint|peer|ip|path|file_path|disk|drive|volume|volumes|url|node|user|username|resource)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<structured>\[(?:[^\[\]\\\r\n]|\\.|\[(?:[^\[\]\\\r\n]|\\.)*\])*\]|\{(?:[^{}\\\r\n]|\\.|\{(?:[^{}\\\r\n]|\\.)*\})*\})|(?P<quoted>\\"(?:\\.|[^"\\\r\n])*\\"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(?P<unquoted>[^\s,;)\]}"'&#:=\[\{]+(?::+[^\s,;)\]}"'&#:=\[\{]+)*)(?P<delim>[\s,;)\]}"'&#]|$))"##,
-    )
-    .expect("static regex")
-});
+fn key_regex(keys: &str) -> Regex {
+    Regex::new(&format!(r#"(?i)\b(?P<key>{keys})(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)"#)).expect("static key regex")
+}
 
-/// Credential-bearing fields, including optional auth schemes, escaped or
-/// quoted JSON keys/values, structured array/object values, and query-string
-/// delimiters. Only the credential value is hashed; the scheme and delimiters
-/// remain readable.
-static CREDENTIAL_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r##"(?i)\b(?P<key>authorization|x[_-]?amz[_-]?(?:security[_-]?token|credential|signature)|x[_-]?api[_-]?key|api[_-]?key|(?:access|refresh|id|auth|session|security)[_-]?token|token|secret[_-]?key|password|client[_-]?secret)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<scheme>(?:bearer|basic|token|aws4-[a-z0-9-]+|aws)[ \t]+|aws4-[a-z0-9-]+%20))?(?:(?P<structured>\[(?:[^\[\]\\\r\n]|\\.|\[(?:[^\[\]\\\r\n]|\\.)*\])*\]|\{(?:[^{}\\\r\n]|\\.|\{(?:[^{}\\\r\n]|\\.)*\})*\})|(?P<quoted>\\"(?:\\.|[^"\\\r\n])*\\"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\\'(?:\\.|[^'\\\r\n])*\\')|(?P<unquoted>[^\s,;)\]}"'&#:=\[\{]+(?::+[^\s,;)\]}"'&#:=\[\{]+)*(?:=+)?)(?P<delim>[\s,;)\]}"'&#]|$))"##,
-    )
-    .expect("static regex")
-});
-
-/// S3 SigV4/SigV2 `Authorization` headers carry credentials after the scheme;
-/// hash only the known S3 auth parameter list so trailing unrelated log fields
-/// (`err=... status=403`) survive and newlines are never crossed. Supports
-/// AWS4-HMAC/ECDSA variants, payload variants, URL-encoded values, quoted
-/// parameter values, and SigV2 `AWS <credential>`.
-static S3_AUTH_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r##"(?i)\b(?P<key>authorization)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<v4>aws4-[a-z0-9-]+)(?P<sp>[ \t]+)(?P<params>(?:(?:credential|signedheaders|signature)=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,"']+))(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:(?:credential|signedheaders|signature)=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,"']+)))*)|(?P<v4enc>aws4-[a-z0-9-]+)(?P<enc>%20)(?P<encparams>[^\s,;"']+)|(?P<v2>aws)(?P<v2sp>[ \t]+)(?P<v2params>[^\s,;"']+))"##,
-    )
-    .expect("static regex")
-});
+static URL_KEY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| key_regex(URL_KEYS));
+static FIELD_KEY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| key_regex(FIELD_KEYS));
+static CREDENTIAL_KEY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| key_regex(CREDENTIAL_KEYS));
 
 /// Standalone `Bearer <token>` values outside a recognized credential field.
 /// Quoted tokens are always redacted. Unquoted tokens stay on the same line
@@ -148,7 +117,7 @@ static S3_AUTH_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
 /// such as `invalid bearer token` and `missing bearer authentication` stays intact.
 static BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r##"(?i)\b(?P<scheme>bearer)(?P<space>[ \t]+)(?:(?P<quoted>"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(?P<unquoted>[A-Za-z0-9._~+/=:-]+))"##,
+        r##"(?i)\b(?P<scheme>bearer)(?P<space>[ \t]+)(?:(?P<quoted>"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\\"(?:[^"\\\r\n]|\\\\|\\[^"\r\n])*\\"|\\'(?:[^'\\\r\n]|\\\\|\\[^'\r\n])*\\')|(?P<unquoted>[A-Za-z0-9._~+/=:%-]+))"##,
     )
     .expect("static regex")
 });
@@ -192,7 +161,7 @@ fn looks_like_bearer_token(token: &str) -> bool {
     let has_digit = token.bytes().any(|byte| byte.is_ascii_digit());
     let has_symbol = token
         .bytes()
-        .any(|byte| matches!(byte, b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b'.' | b':'));
+        .any(|byte| matches!(byte, b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b'.' | b':' | b'%'));
     let upper_count = token.bytes().filter(|byte| byte.is_ascii_uppercase()).count();
     let lower_count = token.bytes().filter(|byte| byte.is_ascii_lowercase()).count();
     has_digit || has_symbol || (upper_count >= 2 && lower_count >= 2)
@@ -212,76 +181,549 @@ pub(crate) fn hash_value(value: &str) -> String {
     out
 }
 
-fn replace_field_value(caps: &regex::Captures<'_>) -> String {
-    let raw = caps
-        .name("structured")
-        .or_else(|| caps.name("quoted"))
-        .or_else(|| caps.name("unquoted"))
-        .map_or("", |matched| matched.as_str());
-    let value = strip_redaction_quotes(raw);
-    if is_hashed_value(value) {
-        return caps[0].to_string();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteStyle {
+    Double,
+    Single,
+    EscapedDouble,
+    EscapedSingle,
+}
+
+impl QuoteStyle {
+    fn opening(self) -> &'static str {
+        match self {
+            Self::Double => "\"",
+            Self::Single => "'",
+            Self::EscapedDouble => "\\\"",
+            Self::EscapedSingle => "\\'",
+        }
     }
-    let key = caps.name("key").map_or("", |matched| matched.as_str());
-    let keyquote = caps.name("keyquote").map_or("", |matched| matched.as_str());
-    let sep = caps.name("sep").map_or("", |matched| matched.as_str());
-    let delim = caps.name("delim").map_or("", |matched| matched.as_str());
-    format!("{key}{keyquote}{sep}{}{delim}", hash_value(value))
+
+    fn quote_char(self) -> char {
+        match self {
+            Self::Double | Self::EscapedDouble => '"',
+            Self::Single | Self::EscapedSingle => '\'',
+        }
+    }
+
+    fn is_escaped(self) -> bool {
+        matches!(self, Self::EscapedDouble | Self::EscapedSingle)
+    }
+}
+
+fn quote_style_at(input: &str) -> Option<QuoteStyle> {
+    [
+        QuoteStyle::EscapedDouble,
+        QuoteStyle::EscapedSingle,
+        QuoteStyle::Double,
+        QuoteStyle::Single,
+    ]
+    .into_iter()
+    .find(|&style| input.starts_with(style.opening()))
+}
+
+/// Scans a quoted token at the start of `input` and returns its byte length
+/// including both delimiters. Escaped-quote delimiters (`\"...\"`) stop at the
+/// first closing escaped quote instead of letting a backslash escape consume
+/// it and swallow subsequent fields.
+fn scan_quoted(input: &str, style: QuoteStyle) -> Option<usize> {
+    let opening = style.opening();
+    if !input.starts_with(opening) {
+        return None;
+    }
+    let mut idx = opening.len();
+    while idx < input.len() {
+        let ch = input[idx..].chars().next()?;
+        let ch_len = ch.len_utf8();
+        if style.is_escaped() {
+            if ch == '\\' {
+                let next_idx = idx + 1;
+                let next_ch = input.get(next_idx..)?.chars().next()?;
+                let next_len = next_ch.len_utf8();
+                if next_ch == '\\' {
+                    idx = next_idx + next_len;
+                    continue;
+                }
+                if next_ch == style.quote_char() {
+                    return Some(next_idx + next_len);
+                }
+                idx = next_idx + next_len;
+                continue;
+            }
+            idx += ch_len;
+            continue;
+        }
+        if ch == '\\' {
+            let next_idx = idx + 1;
+            let next_ch = input.get(next_idx..)?.chars().next()?;
+            idx = next_idx + next_ch.len_utf8();
+            continue;
+        }
+        if ch == style.quote_char() {
+            return Some(idx + ch_len);
+        }
+        idx += ch_len;
+    }
+    None
+}
+
+fn leading_quoted(input: &str) -> Option<(usize, &str)> {
+    let style = quote_style_at(input)?;
+    let len = scan_quoted(input, style)?;
+    let raw = &input[..len];
+    Some((len, strip_redaction_quotes(raw)))
+}
+
+fn scan_structured(input: &str) -> Option<usize> {
+    let first = input.chars().next()?;
+    if first != '[' && first != '{' {
+        return None;
+    }
+    let mut closing = Vec::new();
+    let mut idx = 0;
+    while idx < input.len() {
+        if let Some(style) = quote_style_at(&input[idx..])
+            && let Some(len) = scan_quoted(&input[idx..], style)
+        {
+            idx += len;
+            continue;
+        }
+        let ch = input[idx..].chars().next()?;
+        let len = ch.len_utf8();
+        match ch {
+            '[' => {
+                closing.push(']');
+                idx += len;
+            }
+            '{' => {
+                closing.push('}');
+                idx += len;
+            }
+            ']' | '}' => {
+                if closing.last() != Some(&ch) {
+                    return None;
+                }
+                closing.pop();
+                idx += len;
+                if closing.is_empty() {
+                    return Some(idx);
+                }
+            }
+            '\\' => {
+                let next_idx = idx + 1;
+                let next_ch = input.get(next_idx..)?.chars().next()?;
+                idx = next_idx + next_ch.len_utf8();
+            }
+            _ => idx += len,
+        }
+    }
+    None
+}
+
+/// An unquoted field/credential value ends at whitespace or a list/query
+/// delimiter, but keeps balanced brackets, interior/trailing `:` and `=`, and
+/// backslash sequences such as `\u0026` inside the value.
+fn scan_plain_unquoted(input: &str) -> usize {
+    let mut idx = 0;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    while idx < input.len() {
+        let ch = match input[idx..].chars().next() {
+            Some(ch) => ch,
+            None => break,
+        };
+        let len = ch.len_utf8();
+        if ch == '\\' {
+            let next = input[idx + 1..].chars().next();
+            if matches!(next, Some('"') | Some('\'')) {
+                break;
+            }
+            idx += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            break;
+        }
+        if bracket_depth == 0 && brace_depth == 0 {
+            if matches!(ch, ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '&' | '#') {
+                break;
+            }
+            match ch {
+                '[' => bracket_depth = 1,
+                '{' => brace_depth = 1,
+                _ => {}
+            }
+            idx += len;
+            continue;
+        }
+        match ch {
+            '[' if brace_depth == 0 => bracket_depth += 1,
+            ']' if brace_depth == 0 && bracket_depth > 0 => bracket_depth -= 1,
+            '{' if bracket_depth == 0 => brace_depth += 1,
+            '}' if bracket_depth == 0 && brace_depth > 0 => brace_depth -= 1,
+            ',' | ';' if bracket_depth == 0 && brace_depth == 0 => break,
+            _ => {}
+        }
+        idx += len;
+    }
+    idx
+}
+
+/// URL values consume query delimiters (`&`, `#`, `=`, `;`, `,`, `[`, `]`,
+/// `)`), including escaped `\u0026` separators, and stop at whitespace or a
+/// surrounding quote/brace delimiter.
+fn scan_url_unquoted(input: &str) -> usize {
+    let mut idx = 0;
+    while idx < input.len() {
+        let ch = match input[idx..].chars().next() {
+            Some(ch) => ch,
+            None => break,
+        };
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '}' | '<' | '>') {
+            break;
+        }
+        if ch == '\\' {
+            if input[idx..].starts_with("\\\"") || input[idx..].starts_with("\\'") {
+                break;
+            }
+            idx += 1;
+            continue;
+        }
+        idx += ch.len_utf8();
+    }
+    idx
+}
+
+fn starts_with_key_assignment(input: &str) -> bool {
+    if let Some((len, inner)) = leading_quoted(input) {
+        let rest = input[len..].trim_start_matches([' ', '\t']);
+        return (rest.starts_with(':') || rest.starts_with('=')) && is_sensitive_field(inner);
+    }
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || matches!(bytes[idx], b'_' | b'-')) {
+        idx += 1;
+    }
+    if idx == 0 {
+        return false;
+    }
+    let key = &input[..idx];
+    let rest = input[idx..].trim_start_matches([' ', '\t']);
+    (rest.starts_with(':') || rest.starts_with('=')) && is_sensitive_field(key)
+}
+
+fn scheme_at_start<'a>(input: &'a str, schemes: &[&str]) -> Option<(&'a str, &'a str)> {
+    for scheme in schemes {
+        if let Some(head) = input.get(..scheme.len())
+            && head.eq_ignore_ascii_case(scheme)
+        {
+            let rest = &input[scheme.len()..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                return Some((head, &rest[..spaces]));
+            }
+        }
+    }
+    None
+}
+
+fn parse_auth_param(input: &str) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || matches!(bytes[idx], b'_' | b'-')) {
+        idx += 1;
+    }
+    if idx == 0 || bytes.get(idx) != Some(&b'=') {
+        return None;
+    }
+    let name_end = idx;
+    idx += 1;
+    if idx < bytes.len()
+        && let Some(style) = quote_style_at(&input[idx..])
+    {
+        let len = scan_quoted(&input[idx..], style)?;
+        return Some((name_end, idx + len));
+    }
+    while idx < input.len() {
+        let ch = input[idx..].chars().next()?;
+        if ch.is_whitespace() || matches!(ch, ',' | '}' | '&' | '"' | '\'') {
+            break;
+        }
+        idx += ch.len_utf8();
+    }
+    if idx == name_end + 1 {
+        return None;
+    }
+    Some((name_end, idx))
+}
+
+fn is_known_auth_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "credential" | "signedheaders" | "signature" | "date" | "expires" | "algorithm" | "service" | "region"
+    ) || name.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+}
+
+fn scan_auth_params(input: &str) -> usize {
+    let mut params_end = 0;
+    let mut cursor = 0;
+    loop {
+        let rest = &input[cursor..];
+        let Some((_name_end, token_end)) = parse_auth_param(rest) else {
+            break;
+        };
+        params_end = cursor + token_end;
+        cursor += token_end;
+        let after = &input[cursor..];
+        let space_len = after.len() - after.trim_start_matches([' ', '\t']).len();
+        let after_space = &after[space_len..];
+        if after_space.starts_with(',') {
+            let mut next = space_len + 1;
+            while let Some(ch) = input[cursor + next..].chars().next() {
+                if ch == ' ' || ch == '\t' {
+                    next += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if parse_auth_param(&input[cursor + next..]).is_some() {
+                cursor += next;
+                continue;
+            }
+            break;
+        }
+        if space_len > 0
+            && let Some((next_name_end, _)) = parse_auth_param(after_space)
+            && is_known_auth_param(&after_space[..next_name_end])
+        {
+            cursor += space_len;
+            continue;
+        }
+        break;
+    }
+    params_end
+}
+
+fn hashed_token_len(input: &str) -> Option<usize> {
+    let rest = input.strip_prefix("h:")?;
+    if rest.len() < 16 || !rest.as_bytes()[..16].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    if rest[16..].chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(18)
+}
+
+fn redact_s3_authorization(input: &str) -> Option<(usize, String)> {
+    let bytes = input.as_bytes();
+    if input
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"aws4-"))
+    {
+        let mut scheme_end = 5;
+        while scheme_end < bytes.len() && (bytes[scheme_end].is_ascii_alphanumeric() || bytes[scheme_end] == b'-') {
+            scheme_end += 1;
+        }
+        let scheme = &input[..scheme_end];
+        let rest = &input[scheme_end..];
+        if let Some(encoded_rest) = rest.strip_prefix("%20") {
+            let mut params_end = 0;
+            while params_end < encoded_rest.len() {
+                let ch = encoded_rest[params_end..].chars().next()?;
+                if ch.is_whitespace() || matches!(ch, '}' | '&') {
+                    break;
+                }
+                params_end += ch.len_utf8();
+            }
+            if params_end == 0 {
+                return None;
+            }
+            let params = &encoded_rest[..params_end];
+            let consumed = scheme_end + 3 + params_end;
+            if is_hashed_value(params) {
+                return Some((consumed, input[..consumed].to_owned()));
+            }
+            return Some((consumed, format!("{scheme}%20{}", hash_value(params))));
+        }
+        if rest.starts_with(' ') || rest.starts_with('\t') {
+            let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            let params_start = scheme_end + spaces;
+            let params_input = &input[params_start..];
+            let params_end = scan_auth_params(params_input);
+            if params_end > 0 {
+                let params = &params_input[..params_end];
+                return Some((
+                    params_start + params_end,
+                    format!("{scheme}{}{}", &input[scheme_end..params_start], hash_value(params)),
+                ));
+            }
+            if let Some(hash_len) = hashed_token_len(params_input) {
+                let consumed = params_start + hash_len;
+                return Some((consumed, input[..consumed].to_owned()));
+            }
+            return None;
+        }
+        return None;
+    }
+    if input
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"aws"))
+    {
+        let rest = &input[3..];
+        if rest.starts_with(' ') || rest.starts_with('\t') {
+            let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            let token_start = 3 + spaces;
+            let mut token_end = token_start;
+            while token_end < input.len() {
+                let ch = input[token_end..].chars().next()?;
+                if ch.is_whitespace() || matches!(ch, ',' | ';' | '}' | '&' | '"' | '\'') {
+                    break;
+                }
+                token_end += ch.len_utf8();
+            }
+            if token_end == token_start {
+                return None;
+            }
+            let token = &input[token_start..token_end];
+            if is_hashed_value(token) {
+                return Some((token_end, input[..token_end].to_owned()));
+            }
+            return Some((token_end, format!("{}{}{}", &input[..3], &input[3..token_start], hash_value(token))));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    Url,
+    Field,
+    Credential,
+}
+
+fn render_plain_value(kind: ValueKind, input: &str) -> Option<(usize, String)> {
+    if let Some(len) = hashed_token_len(input) {
+        return Some((len, input[..len].to_owned()));
+    }
+    let consumed = if kind == ValueKind::Url {
+        scan_url_unquoted(input)
+    } else {
+        scan_plain_unquoted(input)
+    };
+    if consumed == 0 {
+        return None;
+    }
+    let raw = &input[..consumed];
+    if is_hashed_value(raw) {
+        return Some((consumed, raw.to_owned()));
+    }
+    Some((consumed, hash_value(raw)))
+}
+
+fn render_value(kind: ValueKind, input: &str) -> Option<(usize, String)> {
+    if let Some((len, inner)) = leading_quoted(input) {
+        let raw = &input[..len];
+        if is_hashed_value(inner) {
+            return Some((len, raw.to_owned()));
+        }
+        return Some((len, hash_value(inner)));
+    }
+    if input.starts_with('[') || input.starts_with('{') {
+        let len = scan_structured(input)?;
+        let raw = &input[..len];
+        if is_hashed_value(raw) {
+            return Some((len, raw.to_owned()));
+        }
+        return Some((len, hash_value(raw)));
+    }
+    if let Some(after_some) = input.strip_prefix("Some(") {
+        let trimmed = after_some.trim_start();
+        if let Some((quoted_len, inner)) = leading_quoted(trimmed) {
+            let after_quote = trimmed[quoted_len..].trim_start();
+            if let Some(after_close) = after_quote.strip_prefix(')') {
+                let consumed = input.len() - after_close.len();
+                if is_hashed_value(inner) {
+                    return Some((consumed, input[..consumed].to_owned()));
+                }
+                return Some((consumed, format!("Some({})", hash_value(inner))));
+            }
+        }
+        if let Some(close) = trimmed.find(')') {
+            let inner = &trimmed[..close];
+            if is_hashed_value(inner) {
+                let consumed = input.len() - trimmed[close + 1..].len();
+                return Some((consumed, input[..consumed].to_owned()));
+            }
+        }
+    }
+    if kind == ValueKind::Credential {
+        if let Some((consumed, rendered)) = redact_s3_authorization(input) {
+            return Some((consumed, rendered));
+        }
+        if let Some((scheme, spaces)) = scheme_at_start(input, &["bearer", "basic", "token"]) {
+            let after_scheme = scheme.len() + spaces.len();
+            if let Some((consumed, rendered)) = render_plain_value(kind, &input[after_scheme..]) {
+                return Some((after_scheme + consumed, format!("{scheme}{spaces}{rendered}")));
+            }
+            if let Some((len, inner)) = leading_quoted(&input[after_scheme..]) {
+                let raw = &input[after_scheme..after_scheme + len];
+                let rendered = if is_hashed_value(inner) {
+                    raw.to_owned()
+                } else {
+                    hash_value(inner)
+                };
+                return Some((after_scheme + len, format!("{scheme}{spaces}{rendered}")));
+            }
+            return Some((after_scheme, input[..after_scheme].to_owned()));
+        }
+    }
+    render_plain_value(kind, input)
+}
+
+fn redact_key_fields(text: &str, key_re: &Regex, kind: ValueKind) -> String {
+    let mut out = String::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(caps) = key_re.captures(&text[cursor..]) else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let Some(matched) = caps.get(0) else {
+            break;
+        };
+        let start = cursor + matched.start();
+        let end = cursor + matched.end();
+        out.push_str(&text[cursor..start]);
+        let rest = &text[end..];
+        if rest.is_empty() || rest.starts_with(['\n', '\r']) || starts_with_key_assignment(rest) {
+            out.push_str(matched.as_str());
+            cursor = end;
+            continue;
+        }
+        if let Some((consumed, rendered)) = render_value(kind, rest) {
+            out.push_str(matched.as_str());
+            out.push_str(&rendered);
+            cursor = end + consumed;
+        } else {
+            out.push_str(matched.as_str());
+            cursor = end;
+        }
+    }
+    out
 }
 
 pub(crate) fn redact_text(text: &str) -> String {
-    // S3 SigV4/SigV2 Authorization headers carry credentials after the scheme;
-    // redact only the known auth parameter list before the generic passes.
-    let text = S3_AUTH_FIELD_IN_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
-        let (scheme, between, params) = if let Some(v4) = caps.name("v4") {
-            (
-                v4.as_str(),
-                caps.name("sp").map_or("", |matched| matched.as_str()),
-                caps.name("params").map_or("", |matched| matched.as_str()),
-            )
-        } else if let Some(v4enc) = caps.name("v4enc") {
-            (
-                v4enc.as_str(),
-                caps.name("enc").map_or("", |matched| matched.as_str()),
-                caps.name("encparams").map_or("", |matched| matched.as_str()),
-            )
-        } else {
-            (
-                caps.name("v2").map_or("", |matched| matched.as_str()),
-                caps.name("v2sp").map_or("", |matched| matched.as_str()),
-                caps.name("v2params").map_or("", |matched| matched.as_str()),
-            )
-        };
-        if is_hashed_value(params) {
-            return caps[0].to_string();
-        }
-        let key = caps.name("key").map_or("", |matched| matched.as_str());
-        let keyquote = caps.name("keyquote").map_or("", |matched| matched.as_str());
-        let sep = caps.name("sep").map_or("", |matched| matched.as_str());
-        format!("{key}{keyquote}{sep}{scheme}{between}{}", hash_value(params))
-    });
-    // URL-valued fields must keep &, #, and = inside one value so presigned
-    // query parameters cannot leak past the first delimiter.
-    let text = URL_FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| replace_field_value(caps));
+    // URL-valued fields first: they consume `&`, `#`, `;`, `,`, `=`, and
+    // bracketed IPv6 forms so presigned URLs and query strings hash whole.
+    let text = redact_key_fields(text, &URL_KEY_IN_TEXT, ValueKind::Url);
     // Credential-shaped fields next so `authorization: Bearer <token>` keeps
-    // its scheme and hashes the whole token exactly once.
-    let text = CREDENTIAL_FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let raw = caps
-            .name("structured")
-            .or_else(|| caps.name("quoted"))
-            .or_else(|| caps.name("unquoted"))
-            .map_or("", |matched| matched.as_str());
-        let value = strip_redaction_quotes(raw);
-        if value.is_empty() || is_hashed_value(value) {
-            return caps[0].to_string();
-        }
-        let key = caps.name("key").map_or("", |matched| matched.as_str());
-        let keyquote = caps.name("keyquote").map_or("", |matched| matched.as_str());
-        let sep = caps.name("sep").map_or("", |matched| matched.as_str());
-        let scheme = caps.name("scheme").map_or("", |matched| matched.as_str());
-        let delim = caps.name("delim").map_or("", |matched| matched.as_str());
-        format!("{key}{keyquote}{sep}{scheme}{}{delim}", hash_value(value))
-    });
+    // its scheme and hashes the whole token exactly once. S3 Authorization
+    // headers hash their auth parameter list while preserving trailing fields.
+    let text = redact_key_fields(&text, &CREDENTIAL_KEY_IN_TEXT, ValueKind::Credential);
     let text = BEARER_TOKEN.replace_all(&text, |caps: &regex::Captures<'_>| {
         let scheme = caps.name("scheme").map_or("", |matched| matched.as_str());
         let space = caps.name("space").map_or("", |matched| matched.as_str());
@@ -306,7 +748,7 @@ pub(crate) fn redact_text(text: &str) -> String {
     let text = JWT.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]));
     // Field-shaped identifiers (so `endpoint=1.2.3.4:9000` hashes the whole
     // value exactly like the structured field would), then bare IPs.
-    let text = FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| replace_field_value(caps));
+    let text = redact_key_fields(&text, &FIELD_KEY_IN_TEXT, ValueKind::Field);
     let text = IPV4.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]));
     IPV6.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]))
         .into_owned()
@@ -856,5 +1298,127 @@ mod tests {
             assert!(!oauth.contains(secret), "oauth leaked {secret}: {oauth}");
         }
         assert_eq!(redact_text(&oauth), oauth);
+    }
+
+    #[test]
+    fn review_regressions_cover_escaped_quotes_unquoted_urls_and_s3_auth() {
+        // Escaped JSON quotes must not greedily consume the following field.
+        let escaped = redact_text(r#"\"password\":\"hunter2\",\"status\":\"403\""#);
+        assert!(!escaped.contains("hunter2"), "got {escaped}");
+        assert!(escaped.contains(&hash_value("hunter2")), "got {escaped}");
+        assert!(escaped.contains(r#"\"status\":\"403\""#), "following field was swallowed: {escaped}");
+        assert_eq!(redact_text(&escaped), escaped);
+        let single_escaped = redact_text(r#"\'password\':\'hunter2\'"#);
+        assert!(!single_escaped.contains("hunter2"), "got {single_escaped}");
+        assert!(single_escaped.contains(&hash_value("hunter2")), "got {single_escaped}");
+        assert_eq!(redact_text(&single_escaped), single_escaped);
+
+        // Unquoted values keep trailing `:`, interior `=`, bracketed chunks, and escaped `\u0026` queries.
+        let colon = redact_text("access_key=AKIAIOSFODNN7EXAMPLE: signature mismatch");
+        assert!(!colon.contains("AKIAIOSFODNN7EXAMPLE"), "got {colon}");
+        assert_eq!(redact_text(&colon), colon);
+        for (input, secret, expected_value) in [
+            ("password=my=secret123", "secret123", "my=secret123"),
+            ("password=abc[123]", "abc[123]", "abc[123]"),
+        ] {
+            let out = redact_text(input);
+            assert!(!out.contains(secret), "leaked {secret}: {out}");
+            assert!(out.contains(&hash_value(expected_value)), "got {out}");
+            assert_eq!(redact_text(&out), out);
+        }
+        let escaped_amp = "url=https://bucket.example/obj?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE\\u0026X-Amz-Signature=deadbeef";
+        let out = redact_text(escaped_amp);
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "got {out}");
+        assert!(!out.contains("deadbeef"), "got {out}");
+        assert_eq!(redact_text(&out), out);
+
+        let bearer_colon = redact_text("Authorization: Bearer super-secret: expired");
+        assert!(!bearer_colon.contains("super-secret"), "got {bearer_colon}");
+        assert!(bearer_colon.contains("Bearer h:"), "scheme was lost: {bearer_colon}");
+        assert_eq!(redact_text(&bearer_colon), bearer_colon);
+        let bearer_eq = redact_text("Authorization: Bearer v1=secret");
+        assert!(!bearer_eq.contains("v1=secret"), "got {bearer_eq}");
+        assert!(bearer_eq.contains("Bearer h:"), "scheme was lost: {bearer_eq}");
+        assert_eq!(redact_text(&bearer_eq), bearer_eq);
+        let bearer_quoted_colon = redact_text(r#"authorization: Bearer "foo": bar"#);
+        assert_eq!(redact_text(&bearer_quoted_colon), bearer_quoted_colon, "non-idempotent");
+
+        // URL values include Base64 padding, semicolons, commas, parens, IPv6 brackets, and `uri` fields.
+        let url = "https://bucket.example/obj?X-Amz-Signature=abc==&X-Amz-SignedHeaders=host;x-amz-date";
+        let out = redact_text(&format!("url={url} status=403"));
+        assert!(!out.contains("abc=="), "got {out}");
+        assert!(!out.contains("x-amz-date"), "got {out}");
+        assert!(out.contains("status=403"), "trailing field lost: {out}");
+        assert_eq!(redact_text(&out), out);
+        let complex_url = "https://[2001:db8::1]:9000/a,b)";
+        let out = redact_text(&format!("url={complex_url}"));
+        assert!(out.contains(&hash_value(complex_url)), "url was truncated: {out}");
+        assert!(is_sensitive_field("uri"));
+        let out = redact_text(r#"{"uri":"https://bucket.example/object"}"#);
+        assert!(!out.contains("bucket.example"), "got {out}");
+        assert!(!out.contains("object"), "got {out}");
+
+        // S3 auth parameter lists include encoded semicolons/commas, escaped quotes, and non-whitelisted params,
+        // while preserving trailing log fields and closing braces/query delimiters.
+        for input in [
+            "Authorization: AWS4-HMAC-SHA256%20Credential=AKIAIOSFODNN7EXAMPLE,SignedHeaders=host;x-amz-date%2CSignature=deadbeefcafe err=retry status=403",
+            r#"Authorization: AWS4-HMAC-SHA256 Credential=\"AKIAIOSFODNN7EXAMPLE\", Signature=\"deadbeefcafe\" err=retry status=403"#,
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE, Date=20261221T101500Z, Extra=1",
+        ] {
+            let out = redact_text(input);
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "leaked credential: {out}");
+            assert!(!out.contains("deadbeefcafe"), "leaked signature: {out}");
+            assert!(!out.contains("20261221T101500Z"), "leaked Date param: {out}");
+            assert!(!out.contains("Extra=1"), "leaked Extra param: {out}");
+            assert_eq!(redact_text(&out), out, "idempotence for {input}");
+        }
+        let braced = redact_text("{authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE, Signature=deadbeefcafe}");
+        assert!(!braced.contains("AKIAIOSFODNN7EXAMPLE"), "got {braced}");
+        assert!(braced.ends_with('}'), "closing brace swallowed: {braced}");
+        assert_eq!(redact_text(&braced), braced);
+        let queried =
+            redact_text("authorization=AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE, Signature=deadbeefcafe&status=403");
+        assert!(!queried.contains("AKIAIOSFODNN7EXAMPLE"), "got {queried}");
+        assert!(queried.ends_with("&status=403"), "status param swallowed: {queried}");
+        assert_eq!(redact_text(&queried), queried);
+        let queried_encoded =
+            redact_text("authorization=AWS4-HMAC-SHA256%20Credential=AKIAIOSFODNN7EXAMPLE%2CSignature%3Ddeadbeefcafe&status=403");
+        assert!(!queried_encoded.contains("AKIAIOSFODNN7EXAMPLE"), "got {queried_encoded}");
+        assert!(queried_encoded.ends_with("&status=403"), "status param swallowed: {queried_encoded}");
+        assert_eq!(redact_text(&queried_encoded), queried_encoded);
+
+        // Empty values do not bridge into the next key or scheme; Debug Some wrappers and structured strings work.
+        let bridged = redact_text(r#"token= "password": "hunter2""#);
+        assert!(!bridged.contains("hunter2"), "got {bridged}");
+        assert!(bridged.contains(&hash_value("hunter2")), "got {bridged}");
+        assert_eq!(redact_text(&bridged), bridged);
+        let bridged = redact_text("endpoint= authorization=Basic dXNlcjpwYXNz");
+        assert!(!bridged.contains("dXNlcjpwYXNz"), "got {bridged}");
+        assert!(bridged.contains(&hash_value("dXNlcjpwYXNz")), "got {bridged}");
+        assert_eq!(redact_text(&bridged), bridged);
+        let debug = redact_text(r#"access_key: Some("AKIAIOSFODNN7EXAMPLE")"#);
+        assert!(!debug.contains("AKIAIOSFODNN7EXAMPLE"), "got {debug}");
+        assert!(debug.contains("Some(h:"), "wrapper lost: {debug}");
+        assert_eq!(redact_text(&debug), debug);
+        let structured = redact_text(r#"{"password": ["a]b", "secret2"]}"#);
+        assert!(!structured.contains("a]b"), "got {structured}");
+        assert!(!structured.contains("secret2"), "got {structured}");
+        assert_eq!(redact_text(&structured), structured);
+        let bearer_escaped = redact_text(r#"standalone Bearer \"super-secret-token\""#);
+        assert!(!bearer_escaped.contains("super-secret-token"), "got {bearer_escaped}");
+        assert!(bearer_escaped.contains(&hash_value("super-secret-token")), "got {bearer_escaped}");
+        assert_eq!(redact_text(&bearer_escaped), bearer_escaped);
+        let bearer_percent = redact_text("Bearer abc%20secret");
+        assert!(!bearer_percent.contains("abc%20secret"), "got {bearer_percent}");
+        assert_eq!(redact_text(&bearer_percent), bearer_percent);
+
+        let quoted_url = redact_text(r#"url="https://bucket.example/obj?x=1"&status=403"#);
+        assert!(!quoted_url.contains("bucket.example"), "got {quoted_url}");
+        assert!(quoted_url.ends_with("&status=403"), "trailing query lost: {quoted_url}");
+        assert_eq!(redact_text(&quoted_url), quoted_url);
+        assert_eq!(redact_text("authorization: Bearer "), "authorization: Bearer ");
+        let unicode = redact_text("authorization: ééééé");
+        assert!(!unicode.contains('é'), "got {unicode}");
+        assert!(unicode.contains(&hash_value("ééééé")), "got {unicode}");
     }
 }
