@@ -156,6 +156,8 @@ scripts/run_internode_msgpack_peer_canary.sh \
   --execute
 ```
 
+The runner initializes the empty volumes with four baseline nodes before the three measurement phases. An older peer may lack the [durable format write RPC](pool-metadata-recovery.md), so a mixed cluster cannot always initialize empty volumes. The runner checks the baseline images and waits for all four nodes to return success from `/health/ready` before replacing each node in turn. The mixed phase starts after nodes 1–3 have upgraded, the all-new phase after node 4 upgrades, and the rollback phase after node 2 returns to the baseline.
+
 The runner requires Docker Compose, AWS CLI, curl, Warp through `run_object_batch_bench.sh`, Python, the four-node local cluster compose file, prebuilt candidate/baseline images, and an already reachable Prometheus/OTLP pipeline. It never builds, pulls, or starts observability images implicitly. Execution rejects reused Compose resources or a non-empty evidence directory and performs a Prometheus vector preflight before starting the cluster. The workload summary must contain only successful zero-error rows with parseable request rates; the rollback phase must read byte-identical object data written before the version replacement.
 
 ## Stage 2 — Remove the proto JSON fields
