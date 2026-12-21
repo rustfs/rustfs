@@ -1346,6 +1346,27 @@ where
         })
     }
 
+    /// Replicated service-account upsert with the source site's write stamp. Replicated writes
+    /// bypass the local past-expiration rejection so a late edit or disable converges on a peer.
+    pub fn replicate_service_account_at<'a>(
+        &'a self,
+        name: &'a str,
+        opts: UpdateServiceAccountOpts,
+        updated_at: OffsetDateTime,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            if name == SITE_REPLICATOR_SERVICE_ACCOUNT && !opts.allow_site_replicator_account {
+                return Err(IamError::IAMActionNotAllowed);
+            }
+
+            let updated_at = self.store.replicate_service_account_at(name, opts, updated_at).await?;
+
+            self.notify_for_service_account(name).await;
+
+            Ok(updated_at)
+        })
+    }
+
     pub fn list_service_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
         Box::pin(async move { self.store.list_service_accounts(access_key).await })
     }
