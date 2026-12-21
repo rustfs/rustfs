@@ -80,11 +80,20 @@ struct DarwinPage {
 
 impl Reader {
     pub(super) fn open(path: &Path, resume: Option<&DirectoryAnchor>) -> io::Result<Self> {
-        let fd = File::from(rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let fd = rustix::fs::open(path, flags, Mode::empty());
+        // A UUID child can exceed Darwin's PATH_MAX while its object's xl.meta still fits.
+        #[cfg(target_os = "macos")]
+        let fd = match fd {
+            Err(error @ rustix::io::Errno::NAMETOOLONG) => {
+                let parent = path.parent().ok_or(error)?;
+                let name = path.file_name().ok_or(error)?;
+                let parent = rustix::fs::open(parent, flags, Mode::empty())?;
+                rustix::fs::openat(parent, name, flags, Mode::empty())
+            }
+            result => result,
+        };
+        let fd = File::from(fd?);
         let meta = fd.metadata()?;
         let identity = identity(&meta);
         let cookie = resume.map_or(0, |anchor| anchor.cookie);
@@ -174,7 +183,22 @@ impl Reader {
             _ => return None,
         };
         if cached.is_none() {
-            let ty = std::fs::symlink_metadata(self.parent.join(name)).ok()?.file_type();
+            let ty = match std::fs::symlink_metadata(self.parent.join(name)) {
+                Ok(meta) => meta.file_type(),
+                #[cfg(target_os = "macos")]
+                Err(error)
+                    if kind == NativeType::RegularFile
+                        && error.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()) =>
+                {
+                    let meta = rustix::fs::statat(&self.page.position, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()?;
+                    if NativeType::from_raw_mode(meta.st_mode) != NativeType::RegularFile {
+                        return None;
+                    }
+                    // Reuse a host FileType only after verifying the actual entry without following links.
+                    super::cached_os_file_type(false).ok()?
+                }
+                Err(_) => return None,
+            };
             if (ty.is_file() && kind == NativeType::RegularFile) || (ty.is_symlink() && kind == NativeType::Symlink) {
                 *cached = Some(ty);
             }

@@ -211,6 +211,100 @@ fn charged_ops(root: &std::path::Path) -> u64 {
     status.charged_ops
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[serial]
+async fn long_inline_rollback_directory_keeps_scanner_coverage() {
+    check_long_rollback(false).await;
+    check_long_rollback(true).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn check_long_rollback(indexed: bool) {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use std::io::Write as _;
+
+    let (mut scanner, root) = build_test_scanner().await;
+    let _guard = TestGuard::new(60, 100, &mut scanner, root.clone());
+    scanner.old_cache.info.name = "bucket".into();
+    scanner.new_cache.info.name = "bucket".into();
+    if indexed {
+        enable_checkpoint(&mut scanner);
+    }
+    scanner.is_erasure_mode = true;
+    bind_budget(&mut scanner, &root, 1_000_000);
+
+    // The object metadata fits, but its temporary UUID subdirectory exceeds PATH_MAX.
+    // LocalDisk resolves /var to /private/var on macOS. Size the key against its actual I/O root.
+    let bucket = tokio::fs::canonicalize(&root)
+        .await
+        .expect("resolve disk root")
+        .join("bucket");
+    let available = 1008 - bucket.as_os_str().len() - 1;
+    let mut key = format!("{}/", "a".repeat(95)).repeat((available - 1) / 96);
+    key.push_str(&"z".repeat(available - key.len()));
+    let metadata = metadata_for_object_version("bucket", &key, None);
+    write_test_object_metadata_bytes(&root, "bucket", &key, &metadata).await;
+    let parent = std::fs::File::open(bucket.join(&key)).expect("open object");
+    let name = Uuid::new_v4().to_string();
+    mkdirat(&parent, name.as_str(), Mode::RWXU).expect("make rollback directory");
+    let rollback = openat(&parent, name.as_str(), OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).expect("open rollback");
+    let mut backup = std::fs::File::from(
+        openat(
+            &rollback,
+            "xl.meta.bkp",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .expect("create backup"),
+    );
+    backup.write_all(&metadata).expect("write backup");
+    drop(backup);
+
+    scanner
+        .scan_folder(
+            CancellationToken::new(),
+            CachedFolder {
+                name: "bucket".into(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            &mut DataUsageEntry::default(),
+        )
+        .await
+        .expect("scan bucket");
+    assert!(
+        !scanner.coverage_gap,
+        "backup next to valid metadata must not interrupt the namespace scan"
+    );
+    let total = scanner.new_cache.size_recursive("bucket").expect("retain bucket accounting");
+    assert_eq!((total.objects, total.size, total.failed_objects), (1, 1, 0));
+    let directory = bucket.join(&key).join(&name);
+    assert_eq!(bucket.join(&key).join("xl.meta").as_os_str().len(), 1016);
+    assert!(directory.as_os_str().len() >= 1024);
+    let path = directory.to_str().expect("test path");
+    let mut reader = native_io::ReadDir::open(path, indexed)
+        .await
+        .expect("list rollback directory");
+    let entry = reader.next_entry().await.expect("read backup").expect("backup entry");
+    assert_eq!(entry.file_name(), "xl.meta.bkp");
+    assert!(entry.file_type().await.expect("classify backup").is_file());
+    if indexed {
+        let anchor = entry.anchor().expect("indexed entry");
+        let mut resumed = native_io::ReadDir::open_at(path, anchor).await.expect("resume after backup");
+        assert!(resumed.next_entry().await.expect("finish resumed listing").is_none());
+    }
+
+    let link = Uuid::new_v4().to_string();
+    rustix::fs::symlinkat(name.as_str(), &parent, link.as_str()).expect("link test directory");
+    let linked = bucket.join(&key).join(link);
+    assert!(
+        native_io::ReadDir::open(linked.to_str().expect("link path"), indexed)
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn erasure_object_metadata_preserves_child_object_namespaces() {

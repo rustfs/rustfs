@@ -77,12 +77,12 @@ impl EntryFileType {
     pub(super) fn to_os_file_type(self) -> io::Result<FileType> {
         match self {
             Self::Os(file_type) => Ok(file_type),
-            Self::Virtual { is_dir } => cached_virtual_os_file_type(is_dir),
+            Self::Virtual { is_dir } => cached_os_file_type(is_dir),
         }
     }
 }
 
-fn cached_virtual_os_file_type(is_dir: bool) -> io::Result<FileType> {
+fn cached_os_file_type(is_dir: bool) -> io::Result<FileType> {
     static CACHED_DIR_TYPE: OnceLock<FileType> = OnceLock::new();
     static CACHED_FILE_TYPE: OnceLock<FileType> = OnceLock::new();
 
@@ -248,7 +248,14 @@ impl PhysicalReader {
         if anchor.is_some() {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        std::fs::read_dir(path).map(Self::Standard)
+        let reader = std::fs::read_dir(path);
+        #[cfg(target_os = "macos")]
+        if let Err(error) = &reader
+            && error.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
+        {
+            return positioned::Reader::open(path, None).map(Box::new).map(Self::Positioned);
+        }
+        reader.map(Self::Standard)
     }
 
     fn next(&mut self) -> Option<io::Result<DirEntry>> {
