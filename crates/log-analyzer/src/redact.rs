@@ -304,7 +304,7 @@ fn is_auth_param_terminator(name: &str) -> bool {
 }
 
 fn line_end(input: &str) -> usize {
-    input.find(|ch: char| ch == '\r' || ch == '\n').unwrap_or(input.len())
+    input.find(['\r', '\n']).unwrap_or(input.len())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -734,11 +734,7 @@ fn parse_auth_param(input: &str) -> Option<(usize, usize)> {
 fn scan_auth_params(input: &str) -> usize {
     let mut params_end = 0;
     let mut cursor = 0;
-    loop {
-        let rest = match input.get(cursor..) {
-            Some(rest) => rest,
-            None => break,
-        };
+    while let Some(rest) = input.get(cursor..) {
         let Some((name_end, token_end)) = parse_auth_param(rest) else {
             break;
         };
@@ -1089,9 +1085,7 @@ fn render_some_value(kind: ValueKind, input: &str, after_some: &str) -> Option<(
         }
         base = Some(inner_trim);
     }
-    let Some(base) = base else {
-        return None;
-    };
+    let base = base?;
     if preserve_hash && !fuse_needs_redaction {
         return Some((consumed, input[..consumed].to_owned()));
     }
@@ -1147,11 +1141,7 @@ fn render_digest_params(input: &str) -> Option<(usize, String)> {
     let mut cursor = 0;
     let mut params_end = 0;
     let mut first = true;
-    loop {
-        let rest = match input.get(cursor..) {
-            Some(rest) => rest,
-            None => break,
-        };
+    while let Some(rest) = input.get(cursor..) {
         let Some((name_end, token_end)) = parse_auth_param(rest) else {
             break;
         };
