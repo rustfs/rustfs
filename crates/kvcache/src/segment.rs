@@ -141,12 +141,27 @@ impl SegmentFile {
     /// `value_crc`. Returns a block-aligned buffer whose first `value_len`
     /// bytes are the value.
     pub fn read_value(&self, offset: u64, value_len: u64, value_crc: u32) -> KvResult<AlignedBuf> {
+        if !offset.is_multiple_of(BLOCK) {
+            return Err(KvError::Corrupt("entry offset alignment".into()));
+        }
+        let value_offset = offset
+            .checked_add(BLOCK)
+            .ok_or_else(|| KvError::Corrupt("entry offset overflow".into()))?;
         let len = usize::try_from(value_len).map_err(|_| KvError::Corrupt("value length".into()))?;
-        let mut buf = AlignedBuf::zeroed(len);
+        let aligned_value_bytes = if len == 0 {
+            0
+        } else {
+            checked_round_up(len).ok_or_else(|| KvError::Corrupt("value length overflow".into()))? as u64
+        };
+        let end_offset = value_offset
+            .checked_add(aligned_value_bytes)
+            .ok_or_else(|| KvError::Corrupt("entry end offset overflow".into()))?;
+        let file_len = self.file.metadata()?.len();
+        if end_offset > file_len {
+            return Err(KvError::Corrupt("entry exceeds segment length".into()));
+        }
+        let mut buf = AlignedBuf::try_zeroed(len).ok_or_else(|| KvError::Corrupt("value buffer allocation".into()))?;
         if len > 0 {
-            let value_offset = offset
-                .checked_add(BLOCK)
-                .ok_or_else(|| KvError::Corrupt("entry offset overflow".into()))?;
             read_exact_at(&self.file, &mut buf, value_offset)?;
         }
         if crc32c(&buf[..len]) != value_crc {
@@ -365,19 +380,22 @@ pub fn scan_segment(path: &Path, id: SegmentId, direct_io: bool) -> KvResult<Sca
     let mut block = AlignedBuf::zeroed(BLOCK_SIZE);
     read_exact_at(&file, &mut block, limit)?;
     if let Some(trailer) = decode_trailer(&block)
+        && trailer.footer_offset.is_multiple_of(BLOCK)
+        && let Ok(footer_len_usize) = usize::try_from(trailer.footer_len)
+        && let Some(footer_aligned_len) = checked_round_up(footer_len_usize.max(1))
         && trailer
             .footer_offset
-            .checked_add(trailer.footer_len)
+            .checked_add(footer_aligned_len as u64)
             .is_some_and(|end| end <= limit)
-        && let Ok(footer_len_usize) = usize::try_from(trailer.footer_len)
+        && let Some(mut footer) = AlignedBuf::try_zeroed(footer_aligned_len)
     {
-        let mut footer = AlignedBuf::zeroed(footer_blocks(footer_len_usize));
         read_exact_at(&file, &mut footer, trailer.footer_offset)?;
         let entries = decode_footer(&footer[..footer_len_usize])?;
         let entries_in_bounds = entries.iter().all(|(entry_offset, meta)| {
-            entry_offset
-                .checked_add(entry_footprint(meta.value_len))
-                .is_some_and(|end| end <= trailer.footer_offset)
+            entry_offset.is_multiple_of(BLOCK)
+                && entry_offset
+                    .checked_add(entry_footprint(meta.value_len))
+                    .is_some_and(|end| end <= trailer.footer_offset)
         });
         if entries.len() == trailer.entry_count as usize && entries_in_bounds {
             return Ok(ScannedSegment {
@@ -408,7 +426,9 @@ pub fn scan_segment(path: &Path, id: SegmentId, direct_io: bool) -> KvResult<Sca
         let Ok(value_len_usize) = usize::try_from(meta.value_len) else {
             break;
         };
-        let mut value = AlignedBuf::zeroed(value_len_usize);
+        let Some(mut value) = AlignedBuf::try_zeroed(value_len_usize) else {
+            break;
+        };
         if value_len_usize > 0 {
             let Some(value_offset) = offset.checked_add(BLOCK) else {
                 break;
@@ -602,6 +622,14 @@ mod tests {
 
         let reader = SegmentFile::open(writer.path(), 9, false).expect("open reader");
         assert!(matches!(reader.read_value(u64::MAX, 16, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(reader.read_value(!(BLOCK - 1), 16, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(reader.read_value(1, 16, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(reader.read_value(0, u64::MAX, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(
+            reader.read_value(0, (usize::MAX - BLOCK_SIZE + 1) as u64, 0),
+            Err(KvError::Corrupt(_))
+        ));
+        assert!(matches!(reader.read_value(0, seg_len, 0), Err(KvError::Corrupt(_))));
     }
 
     #[cfg(target_os = "linux")]

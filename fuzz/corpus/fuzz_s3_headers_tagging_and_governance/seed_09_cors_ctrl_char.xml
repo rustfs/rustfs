@@ -1,0 +1,1 @@
+<CORSConfiguration><CORSRule><AllowedOrigin>https://console.rustfs.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>

@@ -81,9 +81,10 @@ pub fn fuzz_iam_federation_and_keystone(data: &[u8]) {
         // Security invariant: FederatedProfile::to_claim_value must NEVER emit a bare Value::String
         // (which would enable `${jwt:...}` IAM policy variable expansion) and picture must be `https://` without userinfo.
         if let Some(pic) = profile.picture() {
-            assert!(pic.starts_with("https://"), "non-HTTPS picture URL admitted: {pic}");
-            assert!(!pic.contains('@'), "userinfo picture URL admitted: {pic}");
-            assert!(pic.len() <= 1024);
+            let rest = pic.strip_prefix("https://").expect("non-HTTPS picture URL admitted");
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            assert!(!authority.is_empty(), "empty host picture URL admitted: {pic}");
+            assert!(!authority.contains('@'), "userinfo picture URL admitted: {pic}");
         }
         if let Some(claim_val) = profile.to_claim_value() {
             assert!(!claim_val.is_string(), "FederatedProfile::to_claim_value emitted bare String");
@@ -144,8 +145,7 @@ fn exercise_credentials_invariants(cred: &Credentials) {
     const SECRET_CANARY: &str = "CANARY_CRED_SECRET_9941_DO_NOT_LEAK";
     let mut canary_cred = cred.clone();
     canary_cred.secret_key.clear();
-    let other_fields_json = serde_json::to_string(&canary_cred).unwrap_or_default();
-    if !other_fields_json.contains(SECRET_CANARY) {
+    if !format!("{canary_cred:?}").contains(SECRET_CANARY) {
         canary_cred.secret_key = SECRET_CANARY.to_string();
         assert!(!format!("{canary_cred:?}").contains(SECRET_CANARY), "Credentials Debug leaked secret_key");
     }

@@ -7139,7 +7139,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway"
 version = "0.77.2"
-source = "git+https://github.com/rustfs/gateway.git?rev=33133b301756d7c4cd2969ad918a73bcf6434a5e#33133b301756d7c4cd2969ad918a73bcf6434a5e"
+source = "git+https://github.com/rustfs/gateway.git?rev=8d62ba7d4c38ec4b1a08c3c935c35966a35e1bbf#8d62ba7d4c38ec4b1a08c3c935c35966a35e1bbf"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -7209,7 +7209,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-macros"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=33133b301756d7c4cd2969ad918a73bcf6434a5e#33133b301756d7c4cd2969ad918a73bcf6434a5e"
+source = "git+https://github.com/rustfs/gateway.git?rev=8d62ba7d4c38ec4b1a08c3c935c35966a35e1bbf#8d62ba7d4c38ec4b1a08c3c935c35966a35e1bbf"
 dependencies = [
  "proc-macro2",
  "quote",

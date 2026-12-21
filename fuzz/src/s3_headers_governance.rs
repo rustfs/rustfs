@@ -162,14 +162,17 @@ fn exercise_tagging_and_bucket_xml(raw: &[u8], text: &str) {
         assert_eq!(redecoded_qs, tags, "valid tag set failed x-amz-tagging query round-trip");
     }
 
-    // BucketConfigXml deserialize -> serialize -> deserialize idempotence.
+    // BucketConfigXml deserialize -> serialize -> deserialize -> serialize -> deserialize idempotence
+    // (first serialize normalizes legacy XML-1.0 raw control characters to U+FFFD, so second round-trip is exact).
     macro_rules! check_xml_roundtrip {
         ($ty:ty) => {
-            if let Ok(cfg) = ecstore_bucket::utils::deserialize::<$ty>(raw)
-                && let Ok(xml_out) = ecstore_bucket::utils::serialize(&cfg)
+            if let Ok(cfg1) = ecstore_bucket::utils::deserialize::<$ty>(raw)
+                && let Ok(xml1) = ecstore_bucket::utils::serialize(&cfg1)
             {
-                let cfg2 = ecstore_bucket::utils::deserialize::<$ty>(&xml_out).expect("serialized BucketConfigXml must re-parse");
-                assert_eq!(cfg2, cfg);
+                let cfg2 = ecstore_bucket::utils::deserialize::<$ty>(&xml1).expect("serialized BucketConfigXml must re-parse");
+                let xml2 = ecstore_bucket::utils::serialize(&cfg2).expect("canonical BucketConfigXml must re-serialize");
+                let cfg3 = ecstore_bucket::utils::deserialize::<$ty>(&xml2).expect("re-serialized BucketConfigXml must re-parse");
+                assert_eq!(cfg3, cfg2);
             }
         };
     }
