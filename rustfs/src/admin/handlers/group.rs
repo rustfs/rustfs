@@ -1009,4 +1009,112 @@ mod tests {
 
         assert!(!production.contains("check_key_valid(get_session_token"));
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn update_group_members_rejects_service_account_member_with_method_not_allowed() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface};
+        use rustfs_iam::store::{Store as _, object::ObjectStore};
+        use rustfs_iam::sys::NewServiceAccountOpts;
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use std::sync::Arc;
+
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        struct TestKms;
+        impl KmsInterface for TestKms {
+            fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                Arc::new(rustfs_kms::KmsServiceManager::new())
+            }
+        }
+
+        const SERVICE_ACCOUNT_KEY: &str = "group-svc-account";
+        let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
+        let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(Arc::clone(&iam))), Arc::new(TestKms)));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "group-sa-root".to_owned(),
+            secret_key: "group-sa-root-secret".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        for key in ["svc-parent-user", "regular-member"] {
+            iam.create_user(
+                key,
+                &AddOrUpdateUserReq {
+                    secret_key: "group-user-secret".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create group test user");
+        }
+        iam.new_service_account(
+            "svc-parent-user",
+            None,
+            NewServiceAccountOpts {
+                access_key: SERVICE_ACCOUNT_KEY.to_owned(),
+                secret_key: "group-svc-account-secret".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create service account member fixture");
+        iam.add_users_to_group("service-account-guardrail", vec!["regular-member".to_owned()])
+            .await
+            .expect("seed group with a regular member");
+
+        let expected_members = vec!["regular-member".to_owned()];
+        for is_remove in [false, true] {
+            let request = TestRequest::new(Method::PUT, Uri::from_static("/rustfs/admin/v3/update-group-members"))
+                .credentials("group-sa-root", "group-sa-root-secret", None)
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "group": "service-account-guardrail",
+                        "members": [SERVICE_ACCOUNT_KEY],
+                        "groupStatus": "enabled",
+                        "isRemove": is_remove
+                    }))
+                    .expect("serialize group update payload"),
+                )
+                .build();
+            let result = crate::runtime_sources::with_test_global_app_context(Arc::clone(&context), async {
+                UpdateGroupMembers {}.call(request, Params::new()).await
+            })
+            .await;
+            let error = result.expect_err("a service-account member must be rejected");
+            assert_eq!(error.code(), &S3ErrorCode::MethodNotAllowed, "is_remove={is_remove}");
+            assert_eq!(error.status_code(), Some(StatusCode::METHOD_NOT_ALLOWED), "is_remove={is_remove}");
+            assert_eq!(
+                error.message(),
+                Some("can't add service account group-svc-account"),
+                "is_remove={is_remove}"
+            );
+            let members = iam
+                .get_group_description("service-account-guardrail")
+                .await
+                .expect("read group members after rejected update")
+                .members;
+            assert_eq!(
+                members, expected_members,
+                "rejected update must leave membership unchanged (is_remove={is_remove})"
+            );
+        }
+    }
 }

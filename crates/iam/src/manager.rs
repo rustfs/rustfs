@@ -3791,6 +3791,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sts_delete_preserves_service_account_cache_entry_while_removing_temp_entry() {
+        let cache = build_test_iam_cache(DelayedTempUserVisibilityStore::new(0));
+        let now = OffsetDateTime::now_utc();
+        let service_account_key = "SVCPRESERVED001";
+        let service_account = UserIdentity::new(Credentials {
+            access_key: service_account_key.to_string(),
+            secret_key: "service-account-secret".to_string(),
+            session_token: "service-account-session-token".to_string(),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            claims: Some(HashMap::from([
+                ("parent".to_string(), Value::String("parent-user".to_string())),
+                (iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.to_string())),
+            ])),
+            ..Default::default()
+        });
+        assert!(
+            service_account.credentials.is_temp() && service_account.credentials.is_service_account(),
+            "the fixture must be both temp-shaped and a service account to exercise the eviction guard"
+        );
+        cache.cache.add_or_update_user(service_account_key, &service_account, now);
+
+        let temp_key = "STSPURGED0001";
+        let temp_identity = UserIdentity::new(Credentials {
+            access_key: temp_key.to_string(),
+            secret_key: "temporary-account-secret".to_string(),
+            session_token: "temporary-account-session-token".to_string(),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            ..Default::default()
+        });
+        assert!(
+            temp_identity.credentials.is_temp() && !temp_identity.credentials.is_service_account(),
+            "the temporary account fixture must not look like a service account"
+        );
+        cache.cache.add_or_update_user(temp_key, &temp_identity, now);
+        cache.cache.add_or_update_sts_account(temp_key, &temp_identity, now);
+
+        cache
+            .delete_user(service_account_key, UserType::Sts)
+            .await
+            .expect("STS eviction must tolerate a key that names a cached service account");
+        cache
+            .delete_user(temp_key, UserType::Sts)
+            .await
+            .expect("STS eviction must remove a genuine temporary account");
+
+        let snapshot = cache.cache.snapshot();
+        let preserved = snapshot
+            .users
+            .get(service_account_key)
+            .expect("UserType::Sts deletion must preserve the cached service-account identity");
+        assert_eq!(preserved.credentials.secret_key, service_account.credentials.secret_key);
+        assert!(preserved.credentials.is_service_account());
+        assert!(
+            !snapshot.sts_accounts.contains_key(service_account_key),
+            "the service account must never be moved into STS accounts"
+        );
+        assert!(
+            !snapshot.users.contains_key(temp_key),
+            "a genuine temporary account must still be removed from the user cache"
+        );
+        assert!(
+            !snapshot.sts_accounts.contains_key(temp_key),
+            "a genuine temporary account must still be removed from the STS cache"
+        );
+    }
+
+    #[tokio::test]
     async fn test_init_keeps_error_state_when_initial_load_fails() {
         let (sender, receiver) = mpsc::channel::<i64>(1);
         let sys = Arc::new(IamCache {
