@@ -12581,6 +12581,84 @@ mod tests {
         fixture.stop();
     }
 
+    /// Two results of one write waiting in the journal: whichever is written
+    /// first drops the target given up since, which must not supersede the
+    /// other. Its result for the targets still owed was lost.
+    async fn assert_pending_results_survive(given_up: impl Fn(&MixedSyncAsyncFixture) -> String) {
+        use ReplicationStatusType::{Completed, Pending};
+
+        const EXTRA: &str = "arn:rustfs:replication:us-east-1:target:given-up";
+        let fixture = mixed_sync_async_fixture().await;
+        let (sync_arn, async_arn) = (fixture.sync_arn.as_str(), fixture.async_arn.as_str());
+        let given_up = given_up(&fixture);
+        let owed: Vec<&str> = [sync_arn, async_arn].into_iter().filter(|arn| *arn != given_up).collect();
+        let _installed = install_owed_targets_for(&fixture, &owed).await;
+
+        // The write was admitted for a third target as well.
+        let mut source = fixture.source.clone();
+        source.replication_status_internal = Some(format!("{sync_arn}=PENDING;{async_arn}=PENDING;{EXTRA}=PENDING;"));
+        let entry = |pending: &PendingReplicationStatusWriteback| {
+            let mut pending = pending.clone();
+            pending.replication_generation = source.replication_generation_snapshot();
+            pending.expected_target_statuses.insert(EXTRA.to_owned(), Pending);
+            pending.target_statuses.insert(EXTRA.to_owned(), Pending);
+            pending
+                .replication_status_internal
+                .get_or_insert_default()
+                .push_str(&format!("{EXTRA}=PENDING;"));
+            let mut entry = fixture.ri_async.to_mrf_entry();
+            entry.pending_replication_status_writeback = Some(pending);
+            entry
+        };
+        let (sync, asynchronous) = (entry(&fixture.pending_sync), entry(&fixture.pending_async));
+
+        for (order, entries) in [
+            ("sync first", [&sync, &asynchronous]),
+            ("async first", [&asynchronous, &sync]),
+        ] {
+            let storage = stateful_replay_storage(source.clone());
+            for entry in entries {
+                let mut retained = Vec::new();
+                let admission = super::super::replication_pool::replay_mrf_object_entry(entry, &storage, &mut retained).await;
+                assert_eq!(admission, Some(ReplicationQueueAdmission::Queued), "{order}");
+                assert!(retained.is_empty(), "{order}");
+            }
+            let written = storage.current_info.lock().expect("info lock").clone();
+            assert_eq!(
+                written.replication_state().targets,
+                owed.iter().map(|arn| ((*arn).to_owned(), Completed)).collect(),
+                "{order}"
+            );
+            // The ledger and stamps of the targets still owed.
+            for pending in [&fixture.pending_sync, &fixture.pending_async] {
+                let mut owed_only = pending.clone();
+                owed_only.target_version_ledger.retain(|(arn, _)| *arn != given_up);
+                owed_only.resync_stamps.retain(|(arn, _)| *arn != given_up);
+                owed_only.expired_retention_rejections.retain(|(arn, _)| *arn != given_up);
+                assert_pending_writeback_metadata(&written, &owed_only);
+            }
+        }
+        fixture.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn pending_results_survive_a_third_target_given_up() {
+        assert_pending_results_survive(|_| "arn:rustfs:replication:us-east-1:target:given-up".to_owned()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn pending_results_survive_a_given_up_sync_target() {
+        assert_pending_results_survive(|fixture| fixture.sync_arn.clone()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn pending_results_survive_a_given_up_async_target() {
+        assert_pending_results_survive(|fixture| fixture.async_arn.clone()).await;
+    }
+
     /// The other way round: a synchronous target given up while the
     /// asynchronous one is still owed. Neither the result an attempt carries
     /// nor one that waits in the journal may put it back on the source.
