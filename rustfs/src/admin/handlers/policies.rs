@@ -195,6 +195,13 @@ impl Operation for AddCannedPolicy {
             return Err(s3_error!(InvalidArgument, "policy name contains spaces"));
         }
 
+        if rustfs_policy::policy::default::DEFAULT_POLICIES
+            .iter()
+            .any(|(reserved, _)| query.name == *reserved)
+        {
+            return Err(s3_error!(AccessDenied, "Cannot replace a built-in policy"));
+        }
+
         let mut input = req.take_body();
         let policy_bytes = match input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await {
             Ok(b) => b,
@@ -1057,6 +1064,55 @@ mod tests {
     use super::*;
     use http::Uri;
     use rustfs_madmin::UserInfo;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_8vh3_add_canned_policy_reserves_builtin_names() {
+        use crate::admin::operation::test_support::TestRequest;
+        let context = crate::app::gating_test_env::shared_gating_ambient().await;
+        if context.action_credentials().get().is_none() {
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "policy-test-root".to_owned(),
+                secret_key: "policy-test-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+        }
+        let root = context.action_credentials().get().expect("owner credentials");
+        let iam = context.iam().handle();
+        let put = |name: &str, effect: &str| {
+            let document = serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":effect,"Action":"s3:GetObject","Resource":"arn:aws:s3:::example/*"}]
+            });
+            TestRequest::new(Method::PUT, format!("/rustfs/admin/v3/add-canned-policy?name={name}"))
+                .credentials(&root.access_key, &root.secret_key, None)
+                .body(serde_json::to_vec(&document).expect("policy JSON"))
+                .build()
+        };
+        for (name, _) in rustfs_policy::policy::default::DEFAULT_POLICIES.iter() {
+            let before = iam.get_policy_doc(name).await.expect("built-in policy");
+            let err = AddCannedPolicy {}
+                .call(put(name, "Deny"), Params::new())
+                .await
+                .expect_err("reserved name");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            let after = iam.get_policy_doc(name).await.expect("unchanged policy");
+            assert_eq!(
+                serde_json::to_value(&before).expect("before"),
+                serde_json::to_value(&after).expect("after")
+            );
+        }
+        let custom = format!("custom-{}", uuid::Uuid::new_v4());
+        for effect in ["Allow", "Deny"] {
+            AddCannedPolicy {}
+                .call(put(&custom, effect), Params::new())
+                .await
+                .expect("custom policy write");
+            let stored = iam.get_policy_doc(&custom).await.expect("custom policy");
+            assert_eq!(stored.policy.to_export_value().expect("export")["Statement"][0]["Effect"], effect);
+        }
+    }
 
     fn credential_less_request(method: Method, uri: &'static str) -> AdminRequest {
         crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
