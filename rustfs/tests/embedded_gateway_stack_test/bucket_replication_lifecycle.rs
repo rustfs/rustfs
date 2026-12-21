@@ -701,6 +701,14 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         "<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
     );
+    const UNREADABLE_DATE: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Date>tomorrow</Date></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const DATE_WITH_SUFFIX: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Date>2031-01-01T00:00:00Z<![CDATA[.5]]></Date></Expiration></Rule></LifecycleConfiguration>"
+    );
     const EXPLICIT_ALL: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>current</ID><Status>Enabled</Status><Filter/>",
         "<Expiration><Days>7</Days></Expiration></Rule><Rule><ID>legacy</ID><Status>Disabled</Status><Prefix/>",
@@ -724,7 +732,7 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
             assert_eq!(answer(result), refused("MalformedXML", 400));
             assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
         }
-        for document in [FRACTIONAL_DAYS, SIZE_WITH_UNIT, SPLIT_DAYS] {
+        for document in [FRACTIONAL_DAYS, SIZE_WITH_UNIT, SPLIT_DAYS, UNREADABLE_DATE, DATE_WITH_SUFFIX] {
             let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
             assert_eq!(answer(result), refused("InvalidArgument", 400));
             assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
