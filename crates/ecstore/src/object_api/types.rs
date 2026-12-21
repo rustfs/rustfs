@@ -384,6 +384,62 @@ impl HourlyExpiryTarget {
     }
 }
 
+/// The object generation and Swift `X-Delete-At` value observed before an
+/// expiration deletion. Compared under the object write lock so same-ETag
+/// overwrites and metadata updates cannot delete a renewed object.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftExpirationTarget {
+    version_id: Option<Uuid>,
+    data_dir: Option<Uuid>,
+    mod_time: Option<OffsetDateTime>,
+    etag: Option<String>,
+    expires_at: u64,
+}
+
+impl SwiftExpirationTarget {
+    pub fn new(
+        version_id: Option<Uuid>,
+        data_dir: Option<Uuid>,
+        mod_time: Option<OffsetDateTime>,
+        etag: Option<String>,
+        expires_at: u64,
+    ) -> Self {
+        Self {
+            version_id: version_id.filter(|id| !id.is_nil()),
+            data_dir,
+            mod_time,
+            etag,
+            expires_at,
+        }
+    }
+
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    pub fn version_id(&self) -> Option<Uuid> {
+        self.version_id
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    pub(crate) fn matches(&self, current: &ObjectInfo) -> bool {
+        !current.delete_marker
+            && current.version_id.filter(|id| !id.is_nil()) == self.version_id
+            && current.data_dir == self.data_dir
+            && current.mod_time == self.mod_time
+            && current.etag == self.etag
+            && current
+                .user_defined
+                .get("x-delete-at")
+                .and_then(|value| value.parse::<u64>().ok())
+                == Some(self.expires_at)
+    }
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleDeleteAllRequest {
@@ -1358,6 +1414,10 @@ pub struct ObjectOptions {
     /// Object and matching attributes observed when current-version expiry was scheduled.
     #[doc(hidden)]
     pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
+    /// Swift expiration generation and `x-delete-at` observed before deletion.
+    /// Rechecked under the object write lock; never serialized or logged.
+    #[doc(hidden)]
+    pub swift_expiration_target: Option<Arc<SwiftExpirationTarget>>,
     #[doc(hidden)]
     pub lifecycle_delete_all_journal: Option<Arc<parking_lot::Mutex<LifecycleDeleteAllJournalState>>>,
     /// Whole-operation authorization created only by consuming a validated
@@ -1674,6 +1734,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("delete_prefix_object", &self.delete_prefix_object)
             .field("version_id", &self.version_id.is_some())
             .field("lifecycle_delete_all", &self.lifecycle_delete_all.is_some())
+            .field("swift_expiration_target", &self.swift_expiration_target.is_some())
             .field("lifecycle_delete_all_journal", &self.lifecycle_delete_all_journal.is_some())
             .field("tier_delete_dispatch_authorization", &self.tier_delete_dispatch_authorization.is_some())
             .field("expected_current_version_id", &self.expected_current_version_id.is_some())
@@ -3115,6 +3176,52 @@ mod tests {
         assert!(expected.matches(&current));
         current.version_id = Some(Uuid::new_v4());
         assert!(!expected.matches(&current));
+    }
+
+    #[test]
+    fn swift_expiration_target_requires_observed_generation_and_delete_at() {
+        let mod_time = OffsetDateTime::now_utc();
+        let data_dir = Uuid::new_v4();
+        let mut current = ObjectInfo {
+            mod_time: Some(mod_time),
+            data_dir: Some(data_dir),
+            version_id: Some(Uuid::nil()),
+            etag: Some("\"etag\"".to_string()),
+            user_defined: Arc::new(HashMap::from([("x-delete-at".to_string(), "100".to_string())])),
+            ..Default::default()
+        };
+        let expected =
+            SwiftExpirationTarget::new(current.version_id, current.data_dir, current.mod_time, current.etag.clone(), 100);
+        assert!(expected.matches(&current));
+        current.version_id = None;
+        assert!(expected.matches(&current), "nil and absent version IDs are equivalent");
+
+        let mut extended = current.clone();
+        extended.user_defined = Arc::new(HashMap::from([("x-delete-at".to_string(), "200".to_string())]));
+        assert!(!expected.matches(&extended), "renewed x-delete-at must invalidate the deletion");
+
+        let mut same_etag_new_generation = current.clone();
+        same_etag_new_generation.data_dir = Some(Uuid::new_v4());
+        assert!(
+            !expected.matches(&same_etag_new_generation),
+            "same-ETag overwrite must invalidate the deletion"
+        );
+
+        let mut remodified = current.clone();
+        remodified.mod_time = Some(mod_time + time::Duration::seconds(1));
+        assert!(!expected.matches(&remodified));
+
+        let mut reversioned = current.clone();
+        reversioned.version_id = Some(Uuid::new_v4());
+        assert!(!expected.matches(&reversioned));
+
+        let mut reetagged = current.clone();
+        reetagged.etag = Some("\"other\"".to_string());
+        assert!(!expected.matches(&reetagged));
+
+        let mut deleted = current;
+        deleted.delete_marker = true;
+        assert!(!expected.matches(&deleted));
     }
 
     #[test]

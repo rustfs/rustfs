@@ -1299,7 +1299,7 @@ pub async fn copy_object(
     credentials: &Credentials,
     headers: &HeaderMap,
 ) -> SwiftResult<String> {
-    copy_object_with_quota(
+    copy_object_internal(
         src_account,
         src_container,
         src_object,
@@ -1308,12 +1308,16 @@ pub async fn copy_object(
         dst_object,
         credentials,
         headers,
+        false,
     )
     .await
 }
 
+/// Copy a version without carrying its expiration metadata into the
+/// destination. Used for version-archive writes and restores so stale
+/// `x-delete-at` values never expire version history or a restored live object.
 #[allow(clippy::too_many_arguments)]
-async fn copy_object_with_quota(
+pub(super) async fn copy_object_without_expiration(
     src_account: &str,
     src_container: &str,
     src_object: &str,
@@ -1322,6 +1326,32 @@ async fn copy_object_with_quota(
     dst_object: &str,
     credentials: &Credentials,
     headers: &HeaderMap,
+) -> SwiftResult<String> {
+    copy_object_internal(
+        src_account,
+        src_container,
+        src_object,
+        dst_account,
+        dst_container,
+        dst_object,
+        credentials,
+        headers,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_object_internal(
+    src_account: &str,
+    src_container: &str,
+    src_object: &str,
+    dst_account: &str,
+    dst_container: &str,
+    dst_object: &str,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+    strip_expiration: bool,
 ) -> SwiftResult<String> {
     // 1. Validate source account access and get project_id
     let src_project_id = validate_account_access(src_account, credentials)?;
@@ -1420,6 +1450,9 @@ async fn copy_object_with_quota(
     };
     if let Some(ct) = content_type {
         new_metadata.insert("content-type".to_string(), ct);
+    }
+    if strip_expiration {
+        new_metadata.retain(|key, _| !key.eq_ignore_ascii_case(SWIFT_DELETE_AT_METADATA));
     }
     sse::strip_source_encryption_metadata(&mut new_metadata);
     validate_metadata(&new_metadata)?;
