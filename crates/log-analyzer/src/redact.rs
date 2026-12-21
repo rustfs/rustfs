@@ -80,33 +80,58 @@ static IPV6: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The same identifiers when they are embedded in message text rather than
 /// structured fields: `access_key=AK123`, `bucket: media, object: a/b.bin`,
-/// `path="/rustfs/data"`. The value ends at whitespace or a list/close
-/// delimiter unless quoted. Keep the alternation in sync with
+/// `path="/rustfs/data"`. The value ends at whitespace, `&`, `#`, or a
+/// list/close delimiter unless quoted. Keep the alternation in sync with
 /// [`SENSITIVE_FIELDS`].
 static FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(bucket|object|key|prefix|access[_-]?key|host|remote_addr|remotehost|endpoint|peer|ip|path|file_path|disk|drive|volume|volumes|url|node|user|username|resource)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;)\]}"']+)"#,
+        r#"(?i)\b(bucket|object|key|prefix|access[_-]?key|host|remote_addr|remotehost|endpoint|peer|ip|path|file_path|disk|drive|volume|volumes|url|node|user|username|resource)("?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;)\]}"'&#]+)"#,
     )
     .expect("static regex")
 });
 
 /// Credential-bearing fields, including an optional auth scheme such as
-/// `authorization: Bearer <token>`, hash only the credential value so the
-/// scheme remains readable while the secret never reaches the report.
+/// `authorization: Bearer <token>`, quoted JSON keys, and query-string
+/// delimiters, hash only the credential value so the scheme remains readable
+/// while the secret never reaches the report.
 static CREDENTIAL_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(authorization|token|session[_-]?token|secret[_-]?key|password|client[_-]?secret)(\s*[:=]\s*)(?:(bearer|basic|token)\s+)?("[^"]*"|'[^']*'|[^\s,;)\]}"']+)"#,
+        r#"(?i)\b(authorization|token|session[_-]?token|secret[_-]?key|password|client[_-]?secret)("?)(\s*[:=]\s*)(?:(bearer|basic|token)\s+)?("[^"]*"|'[^']*'|[^\s,;)\]}"'&#]+)"#,
     )
     .expect("static regex")
 });
 
+/// S3 SigV4/SigV2 `Authorization` headers carry credentials after the scheme;
+/// hash the whole header value (for headers present on a log line) so
+/// `Credential=` / `Signature=` never survive.
+static S3_AUTH_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(authorization)("?)(\s*[:=]\s*)(aws4-hmac-sha256|aws)(\s+)([^\r\n"]+)"#).expect("static regex")
+});
+
 /// Standalone `Bearer <token>` values outside a recognized credential field.
+/// Quoted tokens are always redacted; unquoted tokens need at least eight
+/// characters so ordinary prose such as `invalid bearer token` stays intact.
 static BEARER_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=:-]+)").expect("static regex"));
+    LazyLock::new(|| Regex::new(r#"(?i)\b(bearer)(\s+)("[^"]*"|'[^']*'|[A-Za-z0-9._~+/=:-]{8,})"#).expect("static regex"));
 
 /// Standalone JWT values (`header.payload[.signature]`).
 static JWT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*").expect("static regex"));
+
+/// Whether a value is already one of our `h:<16 hex>` hashes, optionally
+/// followed by punctuation that surrounded the original token.
+fn is_hashed_value(value: &str) -> bool {
+    let value = value.trim_matches(['"', '\'']);
+    let Some(rest) = value.strip_prefix("h:") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 16 {
+        return false;
+    }
+    let (hex, tail) = bytes.split_at(16);
+    hex.iter().all(|byte| byte.is_ascii_hexdigit()) && tail.iter().all(|byte| byte.is_ascii_punctuation())
+}
 
 /// `h:` + first 16 hex chars (64 bits) of sha256 — long enough that
 /// collisions across a report's identifiers stay negligible.
@@ -123,33 +148,53 @@ pub(crate) fn hash_value(value: &str) -> String {
 }
 
 pub(crate) fn redact_text(text: &str) -> String {
-    // Credential-shaped fields first so `authorization: Bearer <token>` keeps
+    // S3 SigV4/SigV2 Authorization headers carry credentials after the scheme;
+    // redact the whole header value before the generic credential pass.
+    let text = S3_AUTH_FIELD_IN_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
+        let value = caps[6].trim_matches(['"', '\'']).trim();
+        if is_hashed_value(value) {
+            return caps[0].to_string();
+        }
+        format!("{}{}{}{}{}{}", &caps[1], &caps[2], &caps[3], &caps[4], &caps[5], hash_value(value))
+    });
+    // Credential-shaped fields next so `authorization: Bearer <token>` keeps
     // its scheme and hashes the whole token exactly once.
-    let text = CREDENTIAL_FIELD_IN_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
-        let value = caps[4].trim_matches(['"', '\'']);
+    let text = CREDENTIAL_FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| {
+        let value = caps[5].trim_matches(['"', '\'']);
+        let key = &caps[1];
+        let quoted = caps[5].starts_with(['"', '\'']);
+        if key.eq_ignore_ascii_case("authorization")
+            && !quoted
+            && (value.eq_ignore_ascii_case("aws") || value.to_ascii_uppercase().starts_with("AWS4-"))
+        {
+            // Already handled by S3_AUTH_FIELD_IN_TEXT; leave its scheme token.
+            return caps[0].to_string();
+        }
+        if is_hashed_value(value) {
+            return caps[0].to_string();
+        }
         let scheme = caps
-            .get(3)
+            .get(4)
             .map(|matched| format!("{} ", matched.as_str()))
             .unwrap_or_default();
-        format!("{}{}{}{}", &caps[1], &caps[2], scheme, hash_value(value))
+        format!("{}{}{}{}{}", &caps[1], &caps[2], &caps[3], scheme, hash_value(value))
     });
     let text = BEARER_TOKEN.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let token = &caps[3];
-        let already_hashed = token
-            .strip_prefix("h:")
-            .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        if already_hashed {
-            caps[0].to_string()
-        } else {
-            format!("{}{}{}", &caps[1], &caps[2], hash_value(token))
+        let token = caps[3].trim_matches(['"', '\'']);
+        if is_hashed_value(token) {
+            return caps[0].to_string();
         }
+        format!("{}{}{}", &caps[1], &caps[2], hash_value(token))
     });
     let text = JWT.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]));
     // Field-shaped identifiers (so `endpoint=1.2.3.4:9000` hashes the whole
     // value exactly like the structured field would), then bare IPs.
     let text = FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let value = caps[3].trim_matches(['"', '\'']);
-        format!("{}{}{}", &caps[1], &caps[2], hash_value(value))
+        let value = caps[4].trim_matches(['"', '\'']);
+        if is_hashed_value(value) {
+            return caps[0].to_string();
+        }
+        format!("{}{}{}{}", &caps[1], &caps[2], &caps[3], hash_value(value))
     });
     let text = IPV4.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]));
     IPV6.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]))
@@ -172,26 +217,48 @@ pub(crate) fn redact_provenance(provenance: &str) -> String {
 pub(crate) fn redact_event(event: &mut LogEvent) {
     event.message = redact_text(&event.message);
     for (name, value) in event.fields.iter_mut() {
-        let rendered = match &*value {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        if is_sensitive_field(name) {
-            *value = serde_json::Value::String(hash_value(&rendered));
-        } else {
-            let redacted = redact_text(&rendered);
-            // Only rewrite (and re-type to string) when something changed, so
-            // untouched structural fields keep their original JSON type.
-            if redacted != rendered {
-                *value = serde_json::Value::String(redacted);
-            }
-        }
+        let sensitive = is_sensitive_field(name);
+        redact_json_value(value, sensitive);
     }
     event.source.file = std::sync::Arc::from(redact_provenance(&event.source.file).as_str());
 }
 
+fn redact_json_value(value: &mut serde_json::Value, sensitive: bool) {
+    if sensitive {
+        let rendered = match &*value {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        *value = serde_json::Value::String(hash_value(&rendered));
+        return;
+    }
+    match value {
+        serde_json::Value::String(s) => {
+            let redacted = redact_text(s);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, false);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (name, child) in map.iter_mut() {
+                let sensitive = is_sensitive_field(name);
+                redact_json_value(child, sensitive);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn is_sensitive_field(name: &str) -> bool {
-    SENSITIVE_FIELDS.iter().any(|f| f.eq_ignore_ascii_case(name))
+    let normalized = name.replace('-', "_");
+    SENSITIVE_FIELDS
+        .iter()
+        .any(|field| field.eq_ignore_ascii_case(name) || field.eq_ignore_ascii_case(&normalized))
 }
 
 /// Hashes a single value if `field` is sensitive, otherwise scrubs identifiers
@@ -330,9 +397,12 @@ mod tests {
             "authorization",
             "token",
             "session_token",
+            "session-token",
             "secret_key",
+            "secret-key",
             "password",
             "client_secret",
+            "client-secret",
         ] {
             assert!(is_sensitive_field(field), "{field} must be treated as sensitive");
             assert!(is_sensitive_field(&field.to_ascii_uppercase()), "{field} must match case-insensitively");
@@ -345,18 +415,74 @@ mod tests {
         let out = redact_text("Authorization: Basic dXNlcjpwYXNz");
         assert!(!out.contains("dXNlcjpwYXNz"), "got {out}");
 
-        let out = redact_text("token=top-secret-value&password=hunter2");
+        let out = redact_text("token=top-secret-value&password=hunter2#frag");
         assert!(!out.contains("top-secret-value"), "got {out}");
         assert!(!out.contains("hunter2"), "got {out}");
+        assert!(out.contains(&format!("token={}", hash_value("top-secret-value"))), "got {out}");
+        assert!(out.contains(&format!("password={}", hash_value("hunter2"))), "got {out}");
+        assert!(out.ends_with("#frag"), "query delimiters must survive: {out}");
 
-        let out = redact_text("calling with Bearer abc123");
-        assert!(!out.contains("abc123"), "got {out}");
-        assert!(out.contains(&hash_value("abc123")), "got {out}");
+        let out = redact_text("calling with Bearer abc12345");
+        assert!(!out.contains("abc12345"), "got {out}");
+        assert!(out.contains(&hash_value("abc12345")), "got {out}");
+
+        let out = redact_text(r#"standalone Bearer "super-secret-token""#);
+        assert!(!out.contains("super-secret-token"), "got {out}");
+        assert!(out.contains(&hash_value("super-secret-token")), "got {out}");
+
+        assert_eq!(redact_text("invalid bearer token"), "invalid bearer token");
+        assert_eq!(redact_text("missing Bearer header"), "missing Bearer header");
 
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature-value";
         let out = redact_text(&format!("credential {jwt} presented"));
         assert!(!out.contains(jwt), "got {out}");
         assert!(out.contains(&hash_value(jwt)), "got {out}");
+    }
+
+    #[test]
+    fn quoted_json_credentials_and_s3_authorization_are_redacted() {
+        let bundle = r#"{"password": "hunter2", "authorization": "Basic dXNlcjpwYXNz", "note": "Bearer super-secret-token"}"#;
+        let out = redact_text(bundle);
+        assert!(!out.contains("hunter2"), "got {out}");
+        assert!(!out.contains("dXNlcjpwYXNz"), "got {out}");
+        assert!(!out.contains("super-secret-token"), "got {out}");
+        assert!(out.contains(&hash_value("hunter2")), "got {out}");
+        assert!(out.contains(&hash_value("Basic dXNlcjpwYXNz")), "got {out}");
+        assert!(out.contains("\"password\""), "quoted key must survive: {out}");
+        assert!(out.contains("\"authorization\""), "quoted key must survive: {out}");
+
+        let sigv4 = redact_text(
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE, SignedHeaders=host;x-amz-date, Signature=deadbeefcafe",
+        );
+        assert!(!sigv4.contains("AKIAIOSFODNN7EXAMPLE"), "got {sigv4}");
+        assert!(!sigv4.contains("deadbeefcafe"), "got {sigv4}");
+        assert!(sigv4.starts_with("Authorization: AWS4-HMAC-SHA256 h:"), "got {sigv4}");
+
+        let sigv2 = redact_text("Authorization: AWS AKIAIOSFODNN7EXAMPLE:sigvalue");
+        assert!(!sigv2.contains("AKIAIOSFODNN7EXAMPLE"), "got {sigv2}");
+        assert!(!sigv2.contains("sigvalue"), "got {sigv2}");
+        assert!(sigv2.starts_with("Authorization: AWS h:"), "got {sigv2}");
+
+        let json_auth =
+            redact_text(r#"{"authorization":"AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE, Signature=deadbeef"}"#);
+        assert!(!json_auth.contains("AKIAIOSFODNN7EXAMPLE"), "got {json_auth}");
+        assert!(!json_auth.contains("deadbeef"), "got {json_auth}");
+    }
+
+    #[test]
+    fn credential_hashing_is_hyphen_aware_and_idempotent() {
+        for name in ["secret-key", "session-token", "client-secret", "access-key"] {
+            assert!(is_sensitive_field(name), "{name} must be treated as sensitive");
+        }
+
+        let out = redact_text("secret-key=foo");
+        let once = hash_value("foo");
+        assert_eq!(out, format!("secret-key={once}"), "got {out}");
+        assert!(!out.contains(&hash_value(&once)), "hash must not be re-hashed: {out}");
+        assert_eq!(redact_text(&out), out, "redaction must be idempotent");
+
+        let out = redact_text("authorization: Bearer \"secret\".");
+        assert_eq!(out, format!("authorization: Bearer {}.", hash_value("secret")));
     }
 
     #[test]
@@ -382,6 +508,7 @@ mod tests {
             ("secret_key", "key-secret"),
             ("password", "pass-secret"),
             ("client_secret", "client-secret"),
+            ("secret-key", "hyphen-secret"),
         ] {
             ev.fields.insert(name.into(), serde_json::Value::String(value.into()));
         }
@@ -392,10 +519,61 @@ mod tests {
             ("secret_key", "key-secret"),
             ("password", "pass-secret"),
             ("client_secret", "client-secret"),
+            ("secret-key", "hyphen-secret"),
         ] {
             let rendered = ev.fields[name].as_str().expect("hashed string");
             assert!(!rendered.contains(value), "{name} leaked {value}: {rendered}");
             assert!(rendered.starts_with("h:"), "{name} was not hashed: {rendered}");
+        }
+    }
+
+    #[test]
+    fn redact_event_recursively_redacts_nested_json() {
+        use crate::model::{EventKind, SourceRef};
+        use std::sync::Arc;
+        let mut ev = LogEvent {
+            timestamp: None,
+            level: None,
+            target: Some("rustfs::auth".to_string()),
+            message: "request failed".to_string(),
+            fields: serde_json::Map::new(),
+            source: SourceRef {
+                file: Arc::from("rustfs.log"),
+                line: 1,
+            },
+            node: None,
+            kind: EventKind::Json,
+        };
+        ev.fields.insert(
+            "span".into(),
+            serde_json::json!({
+                "password": "nested-secret",
+                "authorization": "Bearer nested-token",
+                "nested": {"token": "deep-secret", "keep": "visible"},
+                "items": [{"client_secret": "array-secret"}, "Bearer standalone-secret-token", 7]
+            }),
+        );
+        redact_event(&mut ev);
+        let span = ev.fields["span"].as_object().expect("nested object must remain an object");
+        assert_eq!(span["password"], serde_json::Value::String(hash_value("nested-secret")));
+        assert_eq!(span["authorization"], serde_json::Value::String(hash_value("Bearer nested-token")));
+        let nested = span["nested"].as_object().expect("deep object must remain an object");
+        assert_eq!(nested["token"], serde_json::Value::String(hash_value("deep-secret")));
+        assert_eq!(nested["keep"], serde_json::Value::String("visible".into()));
+        let items = span["items"].as_array().expect("array must remain an array");
+        assert_eq!(items[0]["client_secret"], serde_json::Value::String(hash_value("array-secret")));
+        let redacted = items[1].as_str().expect("string item must remain a string");
+        assert!(!redacted.contains("standalone-secret-token"), "got {redacted}");
+        assert_eq!(items[2], serde_json::json!(7));
+        let rendered = serde_json::to_string(&ev.fields).expect("serialize redacted fields");
+        for secret in [
+            "nested-secret",
+            "nested-token",
+            "deep-secret",
+            "array-secret",
+            "standalone-secret-token",
+        ] {
+            assert!(!rendered.contains(secret), "nested redaction leaked {secret}: {rendered}");
         }
     }
 }
