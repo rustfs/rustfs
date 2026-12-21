@@ -490,52 +490,73 @@ pub(crate) fn quote_table_name(table: &str) -> Result<String, TargetError> {
 
 /// Extracts `event_time` from a serialized event JSON body.
 ///
-/// Reads `Records[0].eventTime` from the JSON payload, parses it as an
-/// RFC 3339 timestamp, and returns it formatted as a MySQL DATETIME(6)
-/// string (`YYYY-MM-DD HH:MM:SS.ffffff`).
+/// Reads `Records[0].eventTime` from notification-style payloads (RFC 3339),
+/// or `Records[0].time` from audit entries (epoch milliseconds), and returns
+/// it formatted as a MySQL DATETIME(6) string (`YYYY-MM-DD HH:MM:SS.ffffff`).
 ///
-/// Returns an error if the field is missing, not a string, or cannot
-/// be parsed; never falls back to the current time.
+/// Returns an error if the field is missing or cannot be parsed; never falls
+/// back to the current time.
 pub(crate) fn extract_event_time(body: &[u8]) -> Result<String, TargetError> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| TargetError::Serialization(format!("Failed to parse event_data JSON: {e}")))?;
 
-    let event_time = value
+    let record = value
         .get("Records")
         .and_then(|r| r.get(0))
-        .and_then(|r| r.get("eventTime"))
-        .and_then(|v| v.as_str())
         .ok_or_else(|| TargetError::Serialization("event_data is missing Records[0].eventTime".to_string()))?;
 
-    let pieces = jiff::fmt::temporal::Pieces::parse(event_time)
-        .map_err(|e| TargetError::Serialization(format!("Failed to parse eventTime '{}': {}", event_time, e)))?;
-    let time = pieces
-        .time()
-        .ok_or_else(|| TargetError::Serialization(format!("Failed to parse eventTime '{}': missing RFC3339 time", event_time)))?;
-    if pieces.offset().is_none() {
-        return Err(TargetError::Serialization(format!(
-            "Failed to parse eventTime '{}': missing RFC3339 offset",
-            event_time
-        )));
-    }
-    if pieces.time_zone_annotation().is_some() {
-        return Err(TargetError::Serialization(format!(
-            "Failed to parse eventTime '{}': RFC3339 timestamp must not include a time zone annotation",
-            event_time
-        )));
-    }
-    let date = pieces.date();
+    if let Some(event_time) = record.get("eventTime").and_then(|v| v.as_str()) {
+        let pieces = jiff::fmt::temporal::Pieces::parse(event_time)
+            .map_err(|e| TargetError::Serialization(format!("Failed to parse eventTime '{}': {}", event_time, e)))?;
+        let time = pieces.time().ok_or_else(|| {
+            TargetError::Serialization(format!("Failed to parse eventTime '{}': missing RFC3339 time", event_time))
+        })?;
+        if pieces.offset().is_none() {
+            return Err(TargetError::Serialization(format!(
+                "Failed to parse eventTime '{}': missing RFC3339 offset",
+                event_time
+            )));
+        }
+        if pieces.time_zone_annotation().is_some() {
+            return Err(TargetError::Serialization(format!(
+                "Failed to parse eventTime '{}': RFC3339 timestamp must not include a time zone annotation",
+                event_time
+            )));
+        }
+        let date = pieces.date();
 
-    Ok(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-        date.year(),
-        date.month(),
-        date.day(),
-        time.hour(),
-        time.minute(),
-        time.second(),
-        time.subsec_nanosecond() / 1_000
-    ))
+        return Ok(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+            date.year(),
+            date.month(),
+            date.day(),
+            time.hour(),
+            time.minute(),
+            time.second(),
+            time.subsec_nanosecond() / 1_000
+        ));
+    }
+
+    // Audit entries serialize their timestamp as `time` in epoch milliseconds.
+    if let Some(epoch_millis) = record.get("time").and_then(|v| v.as_i64()) {
+        let timestamp = jiff::Timestamp::from_millisecond(epoch_millis)
+            .map_err(|e| TargetError::Serialization(format!("Failed to parse Records[0].time '{}': {}", epoch_millis, e)))?;
+        let zoned = timestamp.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        let date = zoned.date();
+        let time = zoned.time();
+        return Ok(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+            date.year(),
+            date.month(),
+            date.day(),
+            time.hour(),
+            time.minute(),
+            time.second(),
+            time.subsec_nanosecond() / 1_000
+        ));
+    }
+
+    Err(TargetError::Serialization("event_data is missing Records[0].eventTime".to_string()))
 }
 
 /// Validates the required `event_time`/`event_data` columns and reports whether
@@ -1416,6 +1437,13 @@ mod tests {
         let body = br#"{"EventName":"s3:ObjectCreated:Put","Records":[{"eventTime":"2026-05-03T10:00:00.123456789+08:00"}]}"#;
         let result = extract_event_time(body).expect("valid event_time");
         assert_eq!(result, "2026-05-03 10:00:00.123456");
+    }
+
+    #[test]
+    fn extract_event_time_reads_audit_epoch_milliseconds() {
+        let body = br#"{"EventName":"s3:ObjectCreated:Put","Key":"bucket/obj.txt","Records":[{"time":1711423698870,"event":"s3:ObjectCreated:Put"}]}"#;
+        let result = extract_event_time(body).expect("audit entry timestamp should be accepted");
+        assert_eq!(result, "2024-03-26 03:28:18.870000");
     }
 
     #[test]
