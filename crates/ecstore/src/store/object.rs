@@ -2177,7 +2177,9 @@ fn writer_pool_lookup_opts(opts: &ObjectOptions, no_lock: bool) -> ObjectOptions
 }
 
 fn requires_rebalance_delete_admission(opts: &ObjectOptions) -> bool {
-    !opts.data_movement && !opts.replication_request && delete_only_releases_capacity(opts)
+    // A replica can also purge an explicit marker version with the marker
+    // header set. Only a source-header creation is exempt from admission.
+    !opts.data_movement && !opts.replica_delete_marker_create && delete_only_releases_capacity(opts)
 }
 
 fn delete_pool_lookup_opts(opts: &ObjectOptions, no_lock: bool) -> ObjectOptions {
@@ -7293,12 +7295,14 @@ impl ECStore {
 
         for &idx in indices {
             if matches!(routes[idx], BatchDeleteRoute::Marker(_)) && selected[idx].is_none() {
+                // The marker destination can start rebalancing after routing.
+                // No pool accepted this write, so a miss would falsely acknowledge it.
                 del_objects[idx] = DeletedObject {
                     object_name: objects[idx].object_name.clone(),
                     version_id: objects[idx].version_id,
                     ..Default::default()
                 };
-                del_errs[idx] = Some(StorageError::ObjectNotFound(bucket.to_owned(), objects[idx].object_name.clone()));
+                del_errs[idx] = Some(StorageError::SlowDown);
             }
         }
 
@@ -13878,6 +13882,64 @@ mod tests {
             .await
             .expect("target survives both failures");
         assert_eq!(after.data_dir, before.data_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_delete_returns_slow_down_when_marker_owner_starts_rebalancing_after_routing() {
+        let bucket = "rebalance-marker-routing";
+        let (_dirs, store) = multipool_version_test_store(bucket).await;
+        let opts = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let keys = ["source.bin", "control.bin"];
+        let mut objects = Vec::new();
+        for (pool, key) in store.pools.iter().zip(keys) {
+            pool.put_object(bucket, key, &mut PutObjReader::from_vec(b"payload".to_vec()), &opts)
+                .await
+                .expect("seed one version on each marker owner");
+            objects.push(ObjectToDelete {
+                object_name: key.to_owned(),
+                ..Default::default()
+            });
+        }
+
+        // Marker routing precedes capacity admission. Hold pool.bin until the batch
+        // owns the save gate for reading and is waiting on this namespace writer.
+        let lock = store.pools[0]
+            .new_ns_lock(RUSTFS_META_BUCKET, crate::core::pools::POOL_META_NAME)
+            .await
+            .expect("pool metadata namespace");
+        let writer = lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("block marker dispatch");
+        let mut delete = Box::pin(store.handle_delete_objects_with_journal_and_accounting(bucket, objects, opts, None));
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            std::future::poll_fn(|cx| {
+                assert!(delete.as_mut().poll(cx).is_pending(), "markers must wait for capacity admission");
+                if store.pool_meta_save_gate.try_write().is_err() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("batch must reach capacity admission");
+        rebalance_source_pool_zero(&store).await;
+        drop(writer);
+
+        let (deleted, errors, accounting) = delete.await;
+        assert_eq!(errors, vec![Some(StorageError::SlowDown), None]);
+        assert_eq!(deleted[0].object_name, keys[0]);
+        assert!(!deleted[0].delete_marker && accounting[0].is_none());
+        assert!(deleted[1].delete_marker && deleted[1].delete_marker_version_id.is_some());
+        let original = pool_object_versions(&store.pools[0], bucket, keys[0]).await;
+        assert_eq!(original.len(), 1);
+        assert!(!original[0].delete_marker);
+        assert!(pool_object_versions(&store.pools[1], bucket, keys[0]).await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

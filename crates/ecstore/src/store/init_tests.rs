@@ -7293,13 +7293,16 @@ async fn delete_objects_fences_only_affected_keys_during_active_rebalance() {
     let bucket = format!("batch-delete-rebalance-{}", Uuid::new_v4());
     seed_active_rebalance_delete(&store, &bucket).await;
 
+    assert_active_rebalance_batch_delete(&store, &bucket, ObjectOptions::default()).await;
+}
+
+async fn assert_active_rebalance_batch_delete(store: &Arc<crate::store::ECStore>, bucket: &str, opts: ObjectOptions) {
     let keys = ["source-only", "target-only", "overwritten", "missing"];
     let objects = keys.map(|key| ObjectToDelete {
         object_name: key.to_string(),
         ..Default::default()
     });
-    let opts = ObjectOptions::default();
-    let (deleted, errs) = store.delete_objects(&bucket, objects.to_vec(), opts.clone()).await;
+    let (deleted, errs) = store.delete_objects(bucket, objects.to_vec(), opts.clone()).await;
     assert!(
         matches!(errs.as_slice(), [Some(StorageError::SlowDown), None, Some(StorageError::SlowDown), None]),
         "only keys still on the source should require retry: {errs:?}"
@@ -7309,19 +7312,20 @@ async fn delete_objects_fences_only_affected_keys_during_active_rebalance() {
         assert_eq!(result.object_name, key);
         assert_eq!(result.found, key == "target-only", "unexpected deletion for {key}");
     }
-    assert_pool_object_absent(&store.pools[1], &bucket, "target-only").await;
-    assert_pool_object_present(&store.pools[0], &bucket, "overwritten").await;
-    assert_eq!(read_store_body(&store, &bucket, "source-only", None, &opts).await, b"v1");
-    assert_eq!(read_store_body(&store, &bucket, "overwritten", None, &opts).await, b"v2");
+    assert_pool_object_absent(&store.pools[1], bucket, "target-only").await;
+    assert_pool_object_present(&store.pools[0], bucket, "overwritten").await;
+    let read = ObjectOptions::default();
+    assert_eq!(read_store_body(store, bucket, "source-only", None, &read).await, b"v1");
+    assert_eq!(read_store_body(store, bucket, "overwritten", None, &read).await, b"v2");
 
-    complete_test_rebalance(&store).await;
-    let (retried, errors) = store.delete_objects(&bucket, objects.into(), opts).await;
+    complete_test_rebalance(store).await;
+    let (retried, errors) = store.delete_objects(bucket, objects.into(), opts).await;
     assert!(matches!(errors.as_slice(), [None, None, None, None]), "batch retry failed: {errors:?}");
     assert!(retried[0].found && retried[2].found);
     assert!(!retried[1].found && !retried[3].found);
     for pool in &store.pools {
         for key in keys {
-            assert_pool_object_absent(pool, &bucket, key).await;
+            assert_pool_object_absent(pool, bucket, key).await;
         }
     }
 }
@@ -7359,6 +7363,137 @@ async fn delete_object_preserves_overwrite_during_active_rebalance() {
         .expect("retry after rebalance");
     for pool in &store.pools {
         assert_pool_object_absent(pool, &bucket, "overwritten").await;
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn replicated_physical_deletes_fence_source_copies_during_active_rebalance() {
+    let temp_dir = tempfile::tempdir().expect("create replica delete rebalance store dir");
+    let (_ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "replica-delete-rebalance", &[4, 4])).await;
+    let _shutdown_guard = shutdown.drop_guard();
+    let bucket = format!("replica-delete-rebalance-{}", Uuid::new_v4());
+    seed_active_rebalance_delete(&store, &bucket).await;
+
+    let mut opts = ObjectOptions {
+        replication_request: true,
+        ..Default::default()
+    };
+    opts.set_replica_status(ReplicationStatusType::Replica);
+    let err = store
+        .delete_object(&bucket, "overwritten", opts.clone())
+        .await
+        .expect_err("replication must not remove v2 while v1 is on the source");
+    assert_eq!(err, StorageError::SlowDown);
+    let read = ObjectOptions::default();
+    assert_eq!(read_store_body(&store, &bucket, "overwritten", None, &read).await, b"v2");
+
+    // The authorized recursive plan addresses unversioned objects by the null ID.
+    let force = ObjectOptions {
+        delete_prefix: true,
+        recursive_delete_targets: Some(vec![("overwritten".to_owned(), Uuid::nil())].into()),
+        delete_replication_config_snapshot: Some(Arc::default()),
+        ..opts.clone()
+    };
+    let err = store
+        .delete_object(&bucket, "overwritten", force)
+        .await
+        .expect_err("replicated force delete must fence its planned null version");
+    assert_eq!(err, StorageError::SlowDown);
+    assert_eq!(read_store_body(&store, &bucket, "overwritten", None, &read).await, b"v2");
+
+    assert_active_rebalance_batch_delete(&store, &bucket, opts).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn replicated_version_purges_distinguish_marker_creation_during_active_rebalance() {
+    let temp_dir = tempfile::tempdir().expect("create replica purge rebalance store dir");
+    let (_ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "replica-purge-rebalance", &[4, 4])).await;
+    let _shutdown_guard = shutdown.drop_guard();
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = format!("replica-purge-rebalance-{}", Uuid::new_v4());
+    store
+        .make_bucket(
+            &bucket,
+            &MakeBucketOptions {
+                versioning_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create versioned replica bucket");
+
+    let key = "replica";
+    let version = store.pools[0]
+        .put_object(
+            &bucket,
+            key,
+            &mut PutObjReader::from_vec(b"history".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(OffsetDateTime::now_utc() - time::Duration::SECOND),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed the source data version")
+        .version_id
+        .expect("versioned PUT must return a version ID");
+    let marker = Uuid::new_v4();
+    let mut creation = ObjectOptions {
+        versioned: true,
+        version_id: Some(marker.to_string()),
+        replication_request: true,
+        delete_marker: true,
+        replica_delete_marker_create: true,
+        mod_time: Some(OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    creation.set_replica_status(ReplicationStatusType::Replica);
+    store.pools[0]
+        .delete_object(&bucket, key, creation.clone())
+        .await
+        .expect("seed the replicated marker on the source");
+    *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+
+    // An explicit version query can carry the same marker header as a creation.
+    for (id, delete_marker) in [(version, false), (marker, false), (marker, true)] {
+        let purge = ObjectOptions {
+            version_id: Some(id.to_string()),
+            delete_marker,
+            replica_delete_marker_create: false,
+            ..creation.clone()
+        };
+        let err = store
+            .delete_object(&bucket, key, purge.clone())
+            .await
+            .expect_err("replicated version purge must wait for the source");
+        assert_eq!(err, StorageError::SlowDown, "version {id}, marker header {delete_marker}");
+        let retained = store.pools[0]
+            .get_object_info(&bucket, key, &purge)
+            .await
+            .expect("the requested version must remain on the source");
+        assert_eq!(retained.version_id, Some(id));
+        assert_eq!(retained.delete_marker, id == marker);
+    }
+    assert_pool_object_absent(&store.pools[1], &bucket, key).await;
+
+    let redelivered = store
+        .delete_object(&bucket, key, creation.clone())
+        .await
+        .expect("redelivering a header-addressed marker creation is not a purge");
+    assert!(redelivered.delete_marker);
+    assert_eq!(redelivered.version_id, Some(marker));
+    for pool in &store.pools {
+        let replica = pool
+            .get_object_info(&bucket, key, &creation)
+            .await
+            .expect("redelivery must publish the marker on the target and leave the source intact");
+        assert!(replica.delete_marker);
+        assert_eq!(replica.version_id, Some(marker));
     }
 }
 
