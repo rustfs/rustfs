@@ -18,7 +18,8 @@ use crate::admin::runtime_sources::ServerContextSlot;
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::contract::bucket::BucketOperations as _;
 use http::Method;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn validate_listen_notification_query_accepts_valid_values() {
@@ -142,6 +143,368 @@ fn serialize_listen_notification_gap_marks_gap_and_skipped_count() {
     let reset: serde_json::Value = serde_json::from_slice(&serialize_listen_notification_gap(None)).expect("reset gap JSON");
     assert_eq!(reset["gap"], true);
     assert!(reset.get("skipped").is_none());
+}
+
+const TEST_INCARNATION_A: &str = "incarnation-a";
+const TEST_INCARNATION_B: &str = "incarnation-b";
+
+fn test_listen_filter() -> ListenNotificationFilter {
+    ListenNotificationFilter {
+        bucket: None,
+        event_mask: 0,
+        prefix: None,
+        suffix: None,
+    }
+}
+
+fn encoded_events(keys: &[&str]) -> Vec<u8> {
+    let events: Vec<NotificationEvent> = keys
+        .iter()
+        .map(|key| NotificationEvent::new_test_event("demo-bucket", key, EventName::ObjectCreatedPut))
+        .collect();
+    serde_json::to_vec(&events).expect("test events should serialize")
+}
+
+fn remote_batch(
+    events: Vec<u8>,
+    next_sequence: u64,
+    truncated: bool,
+    gap: bool,
+    incarnation_id: &str,
+    supports_reset_replay: bool,
+) -> RemoteLiveEventBatch {
+    RemoteLiveEventBatch {
+        events,
+        next_sequence,
+        truncated,
+        gap,
+        incarnation_id: incarnation_id.to_string(),
+        supports_reset_replay,
+    }
+}
+
+fn head_batch(next_sequence: u64, incarnation_id: &str) -> RemoteLiveEventBatch {
+    remote_batch(Vec::new(), next_sequence, false, false, incarnation_id, true)
+}
+
+fn legacy_batch(events: Vec<u8>, next_sequence: u64, truncated: bool) -> RemoteLiveEventBatch {
+    remote_batch(events, next_sequence, truncated, false, "", false)
+}
+
+type ScriptedRequestLog = Arc<Mutex<Vec<PeerLiveEventsQuery>>>;
+type ScriptedResponses = Arc<Mutex<VecDeque<Result<RemoteLiveEventBatch, String>>>>;
+
+struct ScriptedPeer {
+    label: &'static str,
+    requests: ScriptedRequestLog,
+    responses: ScriptedResponses,
+}
+
+impl ScriptedPeer {
+    fn new(label: &'static str, responses: Vec<RemoteLiveEventBatch>) -> Self {
+        Self {
+            label,
+            requests: Arc::new(Mutex::new(Vec::new())),
+            responses: Arc::new(Mutex::new(responses.into_iter().map(Ok).collect())),
+        }
+    }
+
+    fn request_log(&self) -> ScriptedRequestLog {
+        Arc::clone(&self.requests)
+    }
+}
+
+impl RemoteLiveEventSource for ScriptedPeer {
+    fn peer_label(&self) -> String {
+        self.label.to_string()
+    }
+
+    fn fetch_live_events<'a>(&'a self, query: PeerLiveEventsQuery) -> BoxFuture<'a, Result<RemoteLiveEventBatch, String>> {
+        self.requests.lock().expect("scripted peer requests lock").push(query);
+        let response = self
+            .responses
+            .lock()
+            .expect("scripted peer responses lock")
+            .pop_front()
+            .unwrap_or_else(|| Err("scripted peer ran out of responses".to_string()));
+        Box::pin(async move { response })
+    }
+}
+
+#[derive(Default)]
+struct RecordingListenSink {
+    sent: Vec<Bytes>,
+}
+
+impl ListenNotificationSink for RecordingListenSink {
+    fn sink_allowed(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    fn sink_send<'a>(&'a mut self, _tx: &'a mpsc::Sender<Result<Bytes, StdError>>, bytes: Bytes) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.sent.push(bytes);
+            true
+        })
+    }
+}
+
+fn sent_payloads(sent: &[Bytes]) -> Vec<serde_json::Value> {
+    sent.iter()
+        .map(|payload| serde_json::from_slice(payload).expect("sent listen payload should be JSON"))
+        .collect()
+}
+
+fn gap_payload_count(payloads: &[serde_json::Value]) -> usize {
+    payloads
+        .iter()
+        .filter(|payload| payload.get("gap") == Some(&serde_json::Value::Bool(true)))
+        .count()
+}
+
+fn delivered_event_keys(payloads: &[serde_json::Value]) -> Vec<String> {
+    payloads
+        .iter()
+        .filter_map(|payload| {
+            let record = payload.get("Records")?.as_array()?.first()?;
+            Some(record.pointer("/s3/object/key")?.as_str()?.to_string())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn fresh_stream_primes_new_peer_at_head_without_pre_subscription_replay_or_gap() {
+    let peer = ScriptedPeer::new(
+        "peer-a",
+        vec![
+            head_batch(5000, TEST_INCARNATION_A),
+            remote_batch(Vec::new(), 5000, false, false, TEST_INCARNATION_A, true),
+        ],
+    );
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    {
+        let queries = requests.lock().expect("scripted peer requests lock");
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].head_only, "first request must prime the cursor at the head");
+        assert_eq!(queries[0].after_sequence, 0);
+        assert!(queries[0].supports_reset_replay);
+        assert_eq!(queries[0].incarnation_id, "");
+        assert!(!queries[1].head_only);
+        assert_eq!(queries[1].after_sequence, 5000, "polling starts at the primed head");
+        assert!(queries[1].supports_reset_replay);
+        assert_eq!(queries[1].incarnation_id, TEST_INCARNATION_A);
+    }
+    assert!(
+        sink.sent.is_empty(),
+        "a fresh stream must not emit a gap or retained pre-subscription events"
+    );
+    assert!(peers[0].state.primed);
+    assert_eq!(peers[0].state.next_sequence, 5000);
+    assert_eq!(peers[0].state.incarnation_id.as_deref(), Some(TEST_INCARNATION_A));
+}
+
+#[tokio::test]
+async fn fresh_stream_drains_pre_change_peer_history_without_replay_or_gap() {
+    let peer = ScriptedPeer::new(
+        "legacy-peer",
+        vec![
+            legacy_batch(encoded_events(&["old-1"]), 500, true),
+            legacy_batch(encoded_events(&["old-2"]), 1024, false),
+            legacy_batch(Vec::new(), 1024, false),
+        ],
+    );
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    {
+        let queries = requests.lock().expect("scripted peer requests lock");
+        assert_eq!(queries.len(), 3);
+        assert!(queries[0].head_only);
+        assert_eq!(queries[0].after_sequence, 0);
+        assert_eq!(queries[0].limit, LISTEN_NOTIFICATION_PEER_PRIME_LIMIT);
+        assert!(queries[1].head_only, "legacy priming pages until the head");
+        assert_eq!(queries[1].after_sequence, 500);
+        assert!(!queries[2].head_only);
+        assert_eq!(queries[2].after_sequence, 1024);
+        assert_eq!(queries[2].incarnation_id, "");
+    }
+    assert!(
+        sink.sent.is_empty(),
+        "legacy priming must discard retained history without emitting events or a gap"
+    );
+    assert!(peers[0].state.primed);
+    assert_eq!(peers[0].state.next_sequence, 1024);
+    assert!(peers[0].state.incarnation_id.is_none());
+}
+
+#[tokio::test]
+async fn remote_incarnation_change_replays_new_history_even_when_new_head_passes_old_cursor() {
+    let first_page = encoded_events(&["new-1", "new-2"]);
+    let second_page = encoded_events(&["new-3", "new-4", "new-5", "new-6", "new-7", "new-8", "new-9", "new-10"]);
+    let peer = ScriptedPeer::new(
+        "peer-a",
+        vec![
+            head_batch(5, TEST_INCARNATION_A),
+            remote_batch(first_page, 2, true, true, TEST_INCARNATION_B, true),
+            remote_batch(second_page, 10, false, false, TEST_INCARNATION_B, true),
+        ],
+    );
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    {
+        let queries = requests.lock().expect("scripted peer requests lock");
+        assert_eq!(queries.len(), 3);
+        assert!(queries[0].head_only);
+        assert!(!queries[1].head_only);
+        assert_eq!(queries[1].after_sequence, 5);
+        assert_eq!(queries[1].incarnation_id, TEST_INCARNATION_A);
+        assert!(!queries[2].head_only);
+        assert_eq!(queries[2].after_sequence, 2, "reset replay continues from the new head page");
+        assert_eq!(queries[2].incarnation_id, TEST_INCARNATION_B);
+    }
+    let payloads = sent_payloads(&sink.sent);
+    assert_eq!(gap_payload_count(&payloads), 1, "restart emits one gap");
+    let keys = delivered_event_keys(&payloads);
+    let expected = (1..=10).map(|index| format!("new-{index}")).collect::<Vec<_>>();
+    assert_eq!(keys, expected, "new history events replay once even though new head 10 >= old cursor 5");
+    assert_eq!(peers[0].state.next_sequence, 10);
+    assert_eq!(peers[0].state.incarnation_id.as_deref(), Some(TEST_INCARNATION_B));
+}
+
+#[tokio::test]
+async fn remote_incarnation_change_without_gap_replays_from_zero_instead_of_skipping_prefix() {
+    let skipped_page = encoded_events(&["new-6", "new-7"]);
+    let replayed = encoded_events(&["new-1", "new-2", "new-3", "new-4", "new-5", "new-6", "new-7"]);
+    let peer = ScriptedPeer::new(
+        "peer-a",
+        vec![
+            head_batch(5, TEST_INCARNATION_A),
+            remote_batch(skipped_page, 7, false, false, TEST_INCARNATION_B, true),
+            remote_batch(replayed, 7, false, false, TEST_INCARNATION_B, true),
+        ],
+    );
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    {
+        let queries = requests.lock().expect("scripted peer requests lock");
+        assert_eq!(queries.len(), 3);
+        assert_eq!(queries[1].after_sequence, 5);
+        assert_eq!(queries[1].incarnation_id, TEST_INCARNATION_A);
+        assert_eq!(queries[2].after_sequence, 0, "unsafe partial page is discarded and replayed from zero");
+        assert_eq!(queries[2].incarnation_id, TEST_INCARNATION_B);
+    }
+    let payloads = sent_payloads(&sink.sent);
+    assert_eq!(gap_payload_count(&payloads), 1);
+    let keys = delivered_event_keys(&payloads);
+    let expected = (1..=7).map(|index| format!("new-{index}")).collect::<Vec<_>>();
+    assert_eq!(keys, expected, "partial page is not delivered twice");
+    assert_eq!(peers[0].state.next_sequence, 7);
+    assert_eq!(peers[0].state.incarnation_id.as_deref(), Some(TEST_INCARNATION_B));
+}
+
+#[tokio::test]
+async fn pre_change_peer_responses_ignore_gap_and_keep_cursor_monotonic() {
+    let peer = ScriptedPeer::new(
+        "legacy-peer",
+        vec![
+            legacy_batch(Vec::new(), 500, false),
+            remote_batch(Vec::new(), 400, false, true, "", false),
+        ],
+    );
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    let queries = requests.lock().expect("scripted peer requests lock");
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[1].after_sequence, 500);
+    assert_eq!(queries[1].incarnation_id, "");
+    drop(queries);
+    assert!(sink.sent.is_empty(), "legacy responses must not emit reset gaps");
+    assert_eq!(peers[0].state.next_sequence, 500, "legacy cursor never moves backwards");
+    assert!(peers[0].state.incarnation_id.is_none());
+}
+
+#[tokio::test]
+async fn legacy_peer_upgraded_mid_stream_replays_new_history_after_one_gap() {
+    let replayed = encoded_events(&["new-1", "new-2", "new-3", "new-4", "new-5", "new-6"]);
+    let peer = ScriptedPeer::new(
+        "peer-a",
+        vec![
+            legacy_batch(Vec::new(), 5, false),
+            remote_batch(encoded_events(&["new-6"]), 6, false, false, TEST_INCARNATION_B, true),
+            remote_batch(replayed, 6, false, false, TEST_INCARNATION_B, true),
+        ],
+    );
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    {
+        let queries = requests.lock().expect("scripted peer requests lock");
+        assert_eq!(queries.len(), 3);
+        assert_eq!(queries[1].after_sequence, 5);
+        assert_eq!(queries[1].incarnation_id, "");
+        assert_eq!(queries[2].after_sequence, 0);
+        assert_eq!(queries[2].incarnation_id, TEST_INCARNATION_B);
+    }
+    let payloads = sent_payloads(&sink.sent);
+    assert_eq!(gap_payload_count(&payloads), 1);
+    let keys = delivered_event_keys(&payloads);
+    let expected = (1..=6).map(|index| format!("new-{index}")).collect::<Vec<_>>();
+    assert_eq!(keys, expected);
+    assert_eq!(peers[0].state.next_sequence, 6);
+    assert_eq!(peers[0].state.incarnation_id.as_deref(), Some(TEST_INCARNATION_B));
 }
 
 #[test]

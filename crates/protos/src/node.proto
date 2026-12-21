@@ -1399,6 +1399,19 @@ message TierMutationControlResponse {
 message GetLiveEventsRequest {
   uint64 after_sequence = 1;
   uint32 limit = 2;
+  // Caller capability: true only for listeners that can consume a reset replay
+  // (a response whose next_sequence moves back to the start of a new history
+  // with gap = true). Pre-change listeners omit this field and keep monotonic
+  // max cursors, so responders must not reset their cursor for them.
+  bool supports_reset_replay = 3;
+  // Per-process incarnation last reported by the responder for this caller's
+  // cursor. A non-empty mismatch restarts from the current history even when
+  // after_sequence does not exceed the new head. Empty means unknown.
+  string incarnation_id = 4;
+  // Return only the current head (next_sequence) and incarnation_id with an
+  // empty event payload so a fresh stream can start at its subscription point
+  // instead of replaying retained pre-subscription history.
+  bool head_only = 5;
 }
 
 message GetLiveEventsResponse {
@@ -1408,6 +1421,13 @@ message GetLiveEventsResponse {
   bool truncated = 4;
   optional string error_info = 5;
   bool gap = 6;
+  // Per-process incarnation of the responder's live-event history. Empty from
+  // responders that predate this field.
+  string incarnation_id = 7;
+  // Responder capability: true when the responder implements reset replay,
+  // incarnation tracking, and head_only. Callers must ignore reset/gap cursor
+  // semantics for responders that leave this false.
+  bool supports_reset_replay = 8;
 }
 
 /* -------------------------------------------------------------------- */
