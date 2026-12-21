@@ -854,7 +854,7 @@ fn read_import_member(file: &mut impl std::io::Read, member_limit: u64, remainin
     let read_bytes = file
         .take(allowed.saturating_add(1))
         .read_to_end(&mut content)
-        .map_err(|e| s3_error!(InternalError, "failed to read archive entry content: {e}"))?;
+        .map_err(|e| s3_error!(InvalidRequest, "failed to read archive entry content: {e}"))?;
     let read = u64::try_from(read_bytes).map_err(|_| {
         s3_error!(
             EntityTooLarge,
@@ -882,7 +882,7 @@ fn read_import_member(file: &mut impl std::io::Read, member_limit: u64, remainin
 
 fn read_bucket_metadata_import_archive(body: &[u8], member_limit: u64, archive_budget: u64) -> S3Result<Vec<(String, Vec<u8>)>> {
     let mut zip_reader =
-        ZipArchive::new(Cursor::new(body)).map_err(|e| s3_error!(InternalError, "failed to read import archive: {e}"))?;
+        ZipArchive::new(Cursor::new(body)).map_err(|e| s3_error!(InvalidRequest, "failed to read import archive: {e}"))?;
 
     // Reject diagnostic or incomplete archives before decompressing any entry,
     // even when the marker is malformed or follows ordinary config entries, and
@@ -892,7 +892,7 @@ fn read_bucket_metadata_import_archive(body: &[u8], member_limit: u64, archive_b
         let (is_dir, file_path) = zip_reader
             .by_index_raw(i)
             .and_then(|file| Ok((file.is_dir(), file.name()?.into_owned())))
-            .map_err(|e| s3_error!(InternalError, "failed to read archive entry: {e}"))?;
+            .map_err(|e| s3_error!(InvalidRequest, "failed to read archive entry: {e}"))?;
 
         if is_non_restorable_export_marker(&file_path) {
             return Err(s3_error!(
@@ -913,7 +913,7 @@ fn read_bucket_metadata_import_archive(body: &[u8], member_limit: u64, archive_b
     for (i, file_path) in recognized_entries {
         let mut file = zip_reader
             .by_index(i)
-            .map_err(|e| s3_error!(InternalError, "failed to read archive entry: {e}"))?;
+            .map_err(|e| s3_error!(InvalidRequest, "failed to read archive entry: {e}"))?;
         let content = read_import_member(&mut file, member_limit, &mut remaining_budget)?;
         file_contents.push((file_path, content));
     }
@@ -1299,6 +1299,17 @@ mod import_expansion_tests {
                 "marker {marker:?} must be rejected with InvalidRequest before decompressing earlier entries"
             );
         }
+    }
+
+    #[test]
+    fn corrupt_bucket_metadata_import_archive_is_invalid_request() {
+        let err = read_bucket_metadata_import_archive(b"not a zip archive", 512, 4096)
+            .expect_err("a corrupt bucket metadata archive must be rejected");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
+        assert!(
+            err.message()
+                .is_some_and(|message| message.contains("failed to read import archive"))
+        );
     }
 
     #[test]
@@ -2245,6 +2256,7 @@ mod backup_zip_compatibility_tests {
             )
             .await
             .expect_err("a corrupt compatibility archive must be rejected");
+        assert_eq!(*corrupt_error.code(), rustfs_s3_types::S3ErrorCode::InvalidRequest);
         assert!(
             corrupt_error
                 .message()
