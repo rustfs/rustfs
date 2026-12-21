@@ -17,8 +17,6 @@
 
 #[cfg(target_os = "linux")]
 use super::has_rename_data_test_failpoints;
-#[cfg(target_os = "macos")]
-use super::macos_rollback::sync_backup_dir;
 #[cfg(all(test, windows))]
 use super::run_destination_commit_directory_preparation;
 #[cfg(any(not(windows), test))]
@@ -34,8 +32,6 @@ use super::{
 #[cfg(test)]
 use super::{run_inline_before_file_sync_admission, run_owned_file_before_open, run_rename_data_after_first_publication};
 use crate::crash_inject::{self, CrashPoint};
-#[cfg(not(target_os = "macos"))]
-use crate::disk::os::fsync_dir_with_namespace_file_sync_limit as sync_backup_dir;
 use crate::disk::{
     QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RenameDataResp, STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, SnapshotLeaseToken,
     error::{DiskError, Result},
@@ -112,12 +108,16 @@ impl StagedRollbackBackup {
 
 impl RenameCommitContext<'_> {
     fn rollback_metadata_std(&self, rollback_data_dir: Option<Uuid>) -> std::io::Result<()> {
-        rollback_metadata_std(self.destination_metadata, rollback_data_dir)
+        rollback_metadata_std(self.destination_metadata, rollback_data_dir, self.publication_root.path())
     }
 
     fn rollback_non_inline_std(&self, rollback_data_dir: Option<Uuid>) -> std::io::Result<()> {
         self.rollback_metadata_std(rollback_data_dir)?;
         if let Some((_, new_data_path)) = self.data_paths {
+            #[cfg(target_os = "macos")]
+            if new_data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                return super::macos_rollback::remove_dir_all_if_exists(new_data_path, self.publication_root);
+            }
             remove_dir_all_if_exists(new_data_path)?;
         }
         Ok(())
@@ -128,7 +128,7 @@ impl RenameCommitContext<'_> {
         rollback_data_dir: Option<Uuid>,
         local_backup: Option<&StagedRollbackBackup>,
     ) -> std::io::Result<()> {
-        rollback_inline_metadata_std(self.destination_metadata, rollback_data_dir, local_backup)
+        rollback_inline_metadata_std(self.destination_metadata, rollback_data_dir, local_backup, self.publication_root.path())
     }
 
     async fn restore_published_data_source(&self) -> Result<()> {
@@ -141,6 +141,36 @@ impl RenameCommitContext<'_> {
         if fs::symlink_metadata(src_data_path).await.is_ok() {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        let result = if dst_data_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            super::macos_rollback::restore_data_dir_to_source(
+                dst_data_path,
+                src_data_path,
+                src_volume_dir,
+                publication_root,
+                mutation_lease,
+            )
+            .await
+        } else {
+            match os::rename_all_with_lease(dst_data_path, src_data_path, src_volume_dir, publication_root, mutation_lease).await
+            {
+                Ok(()) => Ok(()),
+                Err(DiskError::FileNotFound) => {
+                    let source_exists = fs::symlink_metadata(src_data_path).await.is_ok();
+                    let destination_missing = matches!(
+                        fs::symlink_metadata(dst_data_path).await,
+                        Err(err) if err.kind() == ErrorKind::NotFound
+                    );
+                    if source_exists && destination_missing {
+                        Ok(())
+                    } else {
+                        Err(DiskError::FileNotFound)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
         let result =
             match os::rename_all_with_lease(dst_data_path, src_data_path, src_volume_dir, publication_root, mutation_lease).await
             {
@@ -232,7 +262,9 @@ pub(super) fn create_local_inline_rollback_backup(
     Ok(backup_path)
 }
 
-fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<Uuid>) -> std::io::Result<()> {
+fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<Uuid>, base: &Path) -> std::io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = base;
     if let Some(old_data_dir) = rollback_data_dir {
         let Some(dst_parent) = destination_metadata.parent() else {
             return Err(std::io::Error::new(ErrorKind::InvalidInput, "missing object metadata parent"));
@@ -241,7 +273,7 @@ fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<
         let backup_path = rollback_parent.join(STORAGE_FORMAT_FILE_BACKUP);
         #[cfg(target_os = "macos")]
         if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
-            return super::macos_rollback::restore(&rollback_parent);
+            return super::macos_rollback::restore(&rollback_parent, base);
         }
         std::fs::rename(&backup_path, destination_metadata)?;
         let _ = remove_file_if_exists(&backup_path);
@@ -265,6 +297,7 @@ fn rollback_inline_metadata_std(
     destination_metadata: &Path,
     rollback_data_dir: Option<Uuid>,
     local_backup: Option<&StagedRollbackBackup>,
+    base: &Path,
 ) -> std::io::Result<()> {
     #[cfg(all(test, not(windows)))]
     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Rollback, destination_metadata);
@@ -274,7 +307,7 @@ fn rollback_inline_metadata_std(
         std::fs::rename(backup.path(), destination_metadata)?;
         Ok(())
     } else {
-        rollback_metadata_std(destination_metadata, rollback_data_dir)
+        rollback_metadata_std(destination_metadata, rollback_data_dir, base)
     }
 }
 
@@ -294,7 +327,7 @@ pub(super) fn fsync_inline_commit_std(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_DST_DIR_FSYNC,
                 fsync_started,
             );
-            rollback_inline_metadata_std(dst, rollback_data_dir, local_backup)?;
+            rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, dst_volume_dir)?;
             if let Some(new_data_path) = new_data_dir {
                 remove_dir_all_if_exists(new_data_path)?;
             }
@@ -321,7 +354,7 @@ pub(super) fn fsync_inline_commit_std(
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_ANCESTOR_DIR_FSYNC,
                     fsync_started,
                 );
-                rollback_inline_metadata_std(dst, rollback_data_dir, local_backup)?;
+                rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, dst_volume_dir)?;
                 if let Some(new_data_path) = new_data_dir {
                     remove_dir_all_if_exists(new_data_path)?;
                 }
@@ -1374,16 +1407,25 @@ impl LocalDisk {
 
                 if should_fail_after_metadata_commit(&dst_path_str) {
                     if no_inline {
-                        rollback_inline_metadata_std(&dst_file_path_owned, rollback_data_dir, staged_rollback_path.as_ref())?;
+                        rollback_inline_metadata_std(
+                            &dst_file_path_owned,
+                            rollback_data_dir,
+                            staged_rollback_path.as_ref(),
+                            publication_root_owned.path(),
+                        )?;
                         if let Some((_, new_data_path)) = has_data_dir_path_owned.as_ref() {
                             remove_dir_all_if_exists(new_data_path)?;
                         }
                         return Ok(FusedCommitAttempt::CommitErr(DiskError::Unexpected));
                     }
-                    let err =
-                        rollback_inline_metadata_std(&dst_file_path_owned, rollback_data_dir, staged_rollback_path.as_ref())
-                            .err()
-                            .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
+                    let err = rollback_inline_metadata_std(
+                        &dst_file_path_owned,
+                        rollback_data_dir,
+                        staged_rollback_path.as_ref(),
+                        publication_root_owned.path(),
+                    )
+                    .err()
+                    .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
                     return Ok(FusedCommitAttempt::CommitErr(DiskError::from(err)));
                 }
 
@@ -1411,8 +1453,12 @@ impl LocalDisk {
                                 write_local_inline_rollback_backup_from_bytes(&src_file_path_owned, &old_file.bytes, true)
                                     .and_then(|backup_path| {
                                         let backup = StagedRollbackBackup(backup_path);
-                                        let res =
-                                            rollback_inline_metadata_std(&dst_file_path_owned, rollback_data_dir, Some(&backup));
+                                        let res = rollback_inline_metadata_std(
+                                            &dst_file_path_owned,
+                                            rollback_data_dir,
+                                            Some(&backup),
+                                            publication_root_owned.path(),
+                                        );
                                         let _ = remove_file_if_exists(backup.path());
                                         res
                                     })
@@ -2150,49 +2196,90 @@ impl LocalDisk {
             let recovery_backup = rollback_data_dir.zip(has_dst_buf.as_ref());
             if let Some((old_data_dir, dst_buf)) = recovery_backup {
                 let backup_parent = dst_file_parent.join(old_data_dir.to_string());
-                #[cfg(not(windows))]
-                if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
-                    commit.restore_published_data_source().await?;
-                    return Err(err);
-                }
-                let backup_path_guard = match commit
-                    .directory_guard
-                    .create_destination_directory_for_path_access(&backup_parent)
-                {
-                    Ok(guard) => guard,
-                    Err(err) => {
-                        commit.restore_published_data_source().await?;
-                        return Err(DiskError::from(to_file_error(err)));
-                    }
-                };
                 let backup_path = backup_parent.join(STORAGE_FORMAT_FILE_BACKUP);
-                if let Err(err) = check_path_length(backup_path.to_string_lossy().as_ref()) {
-                    #[cfg(windows)]
-                    drop(backup_path_guard);
-                    commit.restore_published_data_source().await?;
-                    return Err(err);
-                }
                 let backup_bytes = dst_buf.clone();
-                // Keep the volume, commit-tree, and exact destination-path
-                // guards in this task until the backup write and durability
-                // sync finish. A detached spawn_blocking writer could survive
-                // cancellation and later truncate a newer transaction's
-                // deterministic rollback backup.
                 let lease = commit.mutation_lease.clone();
                 let sync = backup_sync != SyncMode::None;
-                let write_result = os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
-                    #[cfg(test)]
-                    run_owned_file_before_open(&backup_path);
-                    backup_path_guard.write_file_for_path_access(
+                let sync_parent = backup_sync == SyncMode::FileAndDir;
+                #[cfg(target_os = "macos")]
+                let write_result = if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    super::macos_rollback::write_backup(
+                        &backup_parent,
                         &backup_path,
-                        backup_bytes.as_ref(),
+                        backup_bytes,
                         sync,
-                        backup_sync == SyncMode::FileAndDir,
+                        sync_parent,
+                        commit.publication_root,
+                        lease,
+                        sync_parent.then(|| self.file_sync_permits.clone()),
                     )
-                })
-                .await
-                .map_err(to_file_error)
-                .map_err(DiskError::from);
+                    .await
+                    .map_err(super::macos_rollback::map_io_error)
+                } else {
+                    if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    let backup_path_guard = match commit
+                        .directory_guard
+                        .create_destination_directory_for_path_access(&backup_parent)
+                    {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            commit.restore_published_data_source().await?;
+                            return Err(DiskError::from(to_file_error(err)));
+                        }
+                    };
+                    if let Err(err) = check_path_length(backup_path.to_string_lossy().as_ref()) {
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                        #[cfg(test)]
+                        run_owned_file_before_open(&backup_path);
+                        backup_path_guard.write_file_for_path_access(&backup_path, backup_bytes.as_ref(), sync, sync_parent)
+                    })
+                    .await
+                    .map_err(to_file_error)
+                    .map_err(DiskError::from)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let write_result = {
+                    #[cfg(not(windows))]
+                    if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    let backup_path_guard = match commit
+                        .directory_guard
+                        .create_destination_directory_for_path_access(&backup_parent)
+                    {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            commit.restore_published_data_source().await?;
+                            return Err(DiskError::from(to_file_error(err)));
+                        }
+                    };
+                    if let Err(err) = check_path_length(backup_path.to_string_lossy().as_ref()) {
+                        #[cfg(windows)]
+                        drop(backup_path_guard);
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    // Keep the volume, commit-tree, and exact destination-path
+                    // guards in this task until the backup write and durability
+                    // sync finish. A detached spawn_blocking writer could survive
+                    // cancellation and later truncate a newer transaction's
+                    // deterministic rollback backup.
+                    os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                        #[cfg(test)]
+                        run_owned_file_before_open(&backup_path);
+                        backup_path_guard.write_file_for_path_access(&backup_path, backup_bytes.as_ref(), sync, sync_parent)
+                    })
+                    .await
+                    .map_err(to_file_error)
+                    .map_err(DiskError::from)
+                };
                 if let Err(err) = write_result {
                     info!(
                         target: "rustfs_ecstore::disk::local",
@@ -2245,9 +2332,25 @@ impl LocalDisk {
                     {
                         let backup_parent = dst_file_parent.join(old_data_dir.to_string());
                         let backup_path = backup_parent.join(STORAGE_FORMAT_FILE_BACKUP);
-                        let _ = remove_file_if_exists(&backup_path);
-                        if has_old_data_dir.is_none() {
-                            let _ = std::fs::remove_dir(&backup_parent);
+                        #[cfg(target_os = "macos")]
+                        if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                            let _ = super::macos_rollback::discard_backup(
+                                &backup_parent,
+                                has_old_data_dir.is_none(),
+                                commit.publication_root,
+                            );
+                        } else {
+                            let _ = remove_file_if_exists(&backup_path);
+                            if has_old_data_dir.is_none() {
+                                let _ = std::fs::remove_dir(&backup_parent);
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = remove_file_if_exists(&backup_path);
+                            if has_old_data_dir.is_none() {
+                                let _ = std::fs::remove_dir(&backup_parent);
+                            }
                         }
                     }
                 }
@@ -2638,9 +2741,14 @@ impl LocalDisk {
                     }
 
                     if should_fail_after_metadata_commit(&dst_object) {
-                        let err = rollback_inline_metadata_std(&dst, None, staged_rollback_path.as_ref())
-                            .err()
-                            .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
+                        let err = rollback_inline_metadata_std(
+                            &dst,
+                            None,
+                            staged_rollback_path.as_ref(),
+                            publication_root_for_commit.path(),
+                        )
+                        .err()
+                        .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
                         return Ok(InlinePreparationOutcome::CommitErr(DiskError::from(err)));
                     }
 
@@ -2857,11 +2965,26 @@ impl LocalDisk {
                 {
                     let _backup_dir = os::StageTimer::new(native_timing, "pool_meta_native_backup_dir_sync");
                     let fsync_started = rustfs_io_metrics::put_stage_timer();
-                    if let Err(err) = sync_backup_dir(backup_parent, commit.mutation_lease.clone(), admission).await {
+                    #[cfg(target_os = "macos")]
+                    let backup_dir_sync = super::macos_rollback::sync_backup_dir(
+                        backup_parent,
+                        commit.publication_root,
+                        commit.mutation_lease.clone(),
+                        admission,
+                    )
+                    .await;
+                    #[cfg(not(target_os = "macos"))]
+                    let backup_dir_sync =
+                        os::fsync_dir_with_namespace_file_sync_limit(backup_parent, commit.mutation_lease.clone(), admission)
+                            .await;
+                    if let Err(err) = backup_dir_sync {
                         rustfs_io_metrics::record_put_object_stage_duration_from(
                             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_BACKUP_DIR_FSYNC,
                             fsync_started,
                         );
+                        #[cfg(target_os = "macos")]
+                        return Err(super::macos_rollback::map_io_error(err));
+                        #[cfg(not(target_os = "macos"))]
                         return Err(DiskError::from(to_file_error(err)));
                     }
                     rustfs_io_metrics::record_put_object_stage_duration_from(

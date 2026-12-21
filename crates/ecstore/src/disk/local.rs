@@ -1651,7 +1651,7 @@ async fn write_delete_rollback_files(
     let io_root = publication_root.io_path();
     #[cfg(not(target_os = "linux"))]
     let io_root = publication_root.path();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let publication_root = publication_root.clone();
     let staging_root = io_root.join(RUSTFS_META_TMP_BUCKET);
     let io_root = io_root.to_path_buf();
@@ -1660,13 +1660,32 @@ async fn write_delete_rollback_files(
     let inspect_object = inspect_object.map(str::to_owned);
     let recovery_scope = delete_recovery::recovery_operation_scope();
     os::run_blocking_namespace_operation_with_sync(first_lease, sync, move || {
+        #[cfg(target_os = "macos")]
+        let use_relative_backup_fd = backup_dir.as_os_str().len() > os::MACOS_PATH_LIMIT
+            || removed_entries
+                .iter()
+                .any(|(_, path, _)| path.as_os_str().len() > os::MACOS_PATH_LIMIT)
+            || entries
+                .iter()
+                .any(|(_, path, _, _)| path.as_os_str().len() > os::MACOS_PATH_LIMIT);
         #[cfg(target_os = "linux")]
         let backup_fd = match publication_root.open_directory(&backup_dir) {
             Ok(dir) => Some(dir),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let (mut macos_object_fd, mut backup_fd) = if use_relative_backup_fd {
+            match macos_rollback::open_parent(&backup_dir, publication_root.path()) {
+                Ok((object_fd, rollback_fd)) => (Some(object_fd), Some(rollback_fd)),
+                Err(err) if err.kind() == ErrorKind::NotFound => (None, None),
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Err(DiskError::InvalidPath.into()),
+                Err(err) => return Err(err),
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let backup_fd: Option<std::fs::File> = None;
         #[cfg(target_os = "linux")]
         let mut receipt_missing = false;
@@ -1675,7 +1694,7 @@ async fn write_delete_rollback_files(
             .map(|(name, path, _)| (*name, path))
             .chain(entries.iter().map(|(name, path, _, _)| (*name, path)))
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(fd) = &backup_fd {
                 use rustix::fs::{AtFlags, FileType, statat};
                 match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -1683,15 +1702,32 @@ async fn write_delete_rollback_files(
                         return Err(DiskError::InvalidPath.into());
                     }
                     Ok(_) => {}
-                    Err(rustix::io::Errno::NOENT) => receipt_missing |= name == DELETE_QUORUM_COMMITTED_FILE,
+                    Err(rustix::io::Errno::NOENT) => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            receipt_missing |= name == DELETE_QUORUM_COMMITTED_FILE;
+                        }
+                    }
                     Err(err) => return Err(err.into()),
                 }
                 continue;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            if use_relative_backup_fd {
+                reject_local_disk_symlink_components(&io_root, &object_dir_buf).map_err(std::io::Error::from)?;
+                continue;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let _ = name;
             reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
         }
+        #[cfg(target_os = "macos")]
+        let backup_dir_existed = if use_relative_backup_fd {
+            backup_fd.is_some()
+        } else {
+            backup_dir.is_dir()
+        };
+        #[cfg(not(target_os = "macos"))]
         let backup_dir_existed = backup_fd.is_some() || backup_dir.is_dir();
         #[cfg(target_os = "linux")]
         let published = if receipt_missing
@@ -1715,6 +1751,10 @@ async fn write_delete_rollback_files(
             for (name, path, _) in &removed_entries {
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
+                #[cfg(target_os = "macos")]
+                if use_relative_backup_fd && backup_fd.is_none() {
+                    continue;
+                }
                 match delete_recovery::unlink_child_file(backup_fd.as_ref(), name, path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -1722,6 +1762,29 @@ async fn write_delete_rollback_files(
                 }
             }
             if backup_fd.is_none() {
+                #[cfg(target_os = "macos")]
+                if use_relative_backup_fd {
+                    os::mkdir_all_below_existing_base_std(&object_dir_buf, &io_root, &publication_root).map_err(|err| {
+                        if err.raw_os_error() == Some(libc::ELOOP) {
+                            DiskError::InvalidPath.into()
+                        } else {
+                            err
+                        }
+                    })?;
+                    let (object_fd, rollback_fd, _) =
+                        macos_rollback::create_and_open_parent(&backup_dir, publication_root.path()).map_err(|err| {
+                            if err.raw_os_error() == Some(libc::ELOOP) {
+                                DiskError::InvalidPath.into()
+                            } else {
+                                err
+                            }
+                        })?;
+                    macos_object_fd = Some(object_fd);
+                    backup_fd = Some(rollback_fd);
+                } else {
+                    std::fs::create_dir_all(&backup_dir)?;
+                }
+                #[cfg(not(target_os = "macos"))]
                 std::fs::create_dir_all(&backup_dir)?;
             }
             std::fs::create_dir_all(&staging_root)?;
@@ -1761,6 +1824,9 @@ async fn write_delete_rollback_files(
         if sync {
             os::fsync_directory_handle_std(&backup_dir, backup_fd.as_ref())?;
             if !backup_dir_existed && let Some(parent) = backup_dir.parent() {
+                #[cfg(target_os = "macos")]
+                os::fsync_directory_handle_std(parent, macos_object_fd.as_ref())?;
+                #[cfg(not(target_os = "macos"))]
                 os::fsync_dir_std(parent)?;
             }
         }
@@ -1820,6 +1886,7 @@ async fn restore_metadata_backup_with_namespace_owner(
         os::record_native_publication(xl_path);
         let lease = os::acquire_namespace_mutation_lease_with_owner(xl_path, namespace_owner).await;
         let target = xl_path.to_path_buf();
+        let root = publication_root.clone();
         return os::run_blocking_namespace_operation(lease, move || {
             dir_listing_cache::with_namespace_change([backup_path.as_path(), target.as_path()], || {
                 #[cfg(any(test, feature = "test-util"))]
@@ -1828,12 +1895,11 @@ async fn restore_metadata_backup_with_namespace_owner(
                     run(Stage::Rename, &backup_path);
                     run(Stage::Rename, &target);
                 }
-                macos_rollback::restore(&rollback_path)
+                macos_rollback::restore(&rollback_path, root.path())
             })
         })
         .await
-        .map_err(to_file_error)
-        .map_err(DiskError::from);
+        .map_err(macos_rollback::map_io_error);
     }
     os::rename_all_with_owner(&backup_path, xl_path, object_dir, publication_root, namespace_owner.clone()).await?;
     // A synthetic inline rollback dir held only the backup the rename above
@@ -11992,13 +12058,14 @@ impl LocalDisk {
                 // The object metadata lease above excludes PUT and every other
                 // metadata mutation through the restore, including detached IO.
                 let backup_dir = file_path.join(dir.to_string());
-                let backup_path = backup_dir.join(STORAGE_FORMAT_FILE_BACKUP);
                 if let Some(expected) = &opts.expected_overwrite {
                     let live = self.read_all_data(volume, &volume_dir, &xl_path).await?;
-                    let backup = self.read_all_data(volume, &volume_dir, &backup_path).await?;
+                    let backup = self
+                        .read_rollback_file(volume, &volume_dir, &backup_dir, STORAGE_FORMAT_FILE_BACKUP)
+                        .await?;
                     let proof = super::OverwriteRollbackProof::from_metadata(&live, &backup);
                     let receipt = self
-                        .read_all_data(volume, &volume_dir, &backup_dir.join(super::OVERWRITE_ABORT_RECEIPT))
+                        .read_rollback_file(volume, &volume_dir, &backup_dir, super::OVERWRITE_ABORT_RECEIPT)
                         .await?;
                     if expected != &proof || receipt.as_slice() != proof.receipt() {
                         return Err(DiskError::DiskOngoingReq);
@@ -12048,7 +12115,9 @@ impl LocalDisk {
                     }
                     if opts.original_overwrite == Some(super::OriginalOverwriteUndo::RecordAbort)
                         && version_count <= 1
-                        && let Ok(backup) = self.read_all_data(volume, &volume_dir, &backup_path).await
+                        && let Ok(backup) = self
+                            .read_rollback_file(volume, &volume_dir, &backup_dir, STORAGE_FORMAT_FILE_BACKUP)
+                            .await
                     {
                         let proof = super::OverwriteRollbackProof::from_metadata(&live, &backup);
                         // The incumbent coordinator owns the original undo. A missing
@@ -12082,8 +12151,13 @@ impl LocalDisk {
                 }
                 self.undo_write(volume, file_path.as_path(), &fi, &opts, namespace_owner.clone())
                     .await?;
-                let _ =
-                    os::remove_file_with_owner(backup_dir.join(super::OVERWRITE_ABORT_RECEIPT), namespace_owner.clone()).await;
+                let receipt_path = backup_dir.join(super::OVERWRITE_ABORT_RECEIPT);
+                #[cfg(target_os = "macos")]
+                if receipt_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    let _ = macos_rollback::cleanup_abort_receipt(&backup_dir, &self.publication_root, namespace_owner).await;
+                    return Ok(());
+                }
+                let _ = os::remove_file_with_owner(receipt_path, namespace_owner.clone()).await;
                 let _ = os::remove_dir_with_owner(&backup_dir, namespace_owner).await;
                 return Ok(());
             }
@@ -12527,6 +12601,28 @@ impl LocalDisk {
             && let Some(new_data_dir) = fi.data_dir
         {
             let new_data_path = path_join(&[file_path, Path::new(new_data_dir.to_string().as_str())]);
+            #[cfg(target_os = "macos")]
+            if new_data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT && !crate::bucket::utils::is_meta_bucketname(volume) {
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&new_data_path, namespace_owner).await;
+                let object_dir = file_path.to_path_buf();
+                let root = self.publication_root.clone();
+                let sync = effective_durability(volume).syncs_recovery_protocol_state();
+                let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                    macos_rollback::remove_user_data_dir_std(&object_dir, &new_data_path, &root, sync)
+                })
+                .await
+                .map_err(|err| match err.kind() {
+                    ErrorKind::InvalidData => DiskError::ConditionalDeleteConflict,
+                    _ => macos_rollback::map_io_error(err),
+                });
+                if let Err(err) = res
+                    && err != DiskError::FileNotFound
+                    && err != DiskError::VolumeNotFound
+                {
+                    return Err(err);
+                }
+                return Ok(());
+            }
             check_path_length(new_data_path.to_string_lossy().as_ref())?;
             if let Err(err) = self.remove_user_data_dir(volume, &new_data_path, None, namespace_owner).await
                 && err != DiskError::FileNotFound
@@ -13358,6 +13454,8 @@ impl LocalDisk {
             {
                 let target_path = delete_path.clone();
                 let root_base = base_path.to_path_buf();
+                #[cfg(target_os = "macos")]
+                let publication_root = self.publication_root.clone();
                 let prune_op = move |is_cancelled: &dyn Fn() -> bool, check_cancel: bool| -> Result<()> {
                     if check_cancel && is_cancelled() {
                         return Err(DiskError::Io(std::io::Error::other("blocking namespace operation cancelled")));
@@ -13367,46 +13465,56 @@ impl LocalDisk {
                     let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([target_path.as_path()]);
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &target_path);
-                    #[cfg(target_os = "macos")]
-                    if target_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
-                        return macos_rollback::reclaim(&target_path);
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let start_as_dir = target_path.is_dir();
-                    #[cfg(target_os = "linux")]
-                    let start_as_dir = false;
-                    let mut current = if start_as_dir {
-                        Some(target_path.as_path())
-                    } else {
-                        match std::fs::remove_file(&target_path) {
-                            Ok(()) => target_path.parent(),
-                            Err(err) if err.kind() == ErrorKind::NotFound => target_path.parent(),
-                            Err(err)
-                                if err.kind() == ErrorKind::IsADirectory
-                                    || (cfg!(not(target_os = "linux"))
-                                        && err.kind() == ErrorKind::PermissionDenied
-                                        && target_path.is_dir()) =>
-                            {
-                                Some(target_path.as_path())
+                    let remove_target = || -> Result<(Option<&Path>, Option<&Path>)> {
+                        #[cfg(not(target_os = "linux"))]
+                        let start_as_dir = target_path.is_dir();
+                        #[cfg(target_os = "linux")]
+                        let start_as_dir = false;
+                        let current = if start_as_dir {
+                            Some(target_path.as_path())
+                        } else {
+                            match std::fs::remove_file(&target_path) {
+                                Ok(()) => target_path.parent(),
+                                Err(err) if err.kind() == ErrorKind::NotFound => target_path.parent(),
+                                Err(err)
+                                    if err.kind() == ErrorKind::IsADirectory
+                                        || (cfg!(not(target_os = "linux"))
+                                            && err.kind() == ErrorKind::PermissionDenied
+                                            && target_path.is_dir()) =>
+                                {
+                                    Some(target_path.as_path())
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        event = EVENT_DISK_LOCAL_DELETE_FAILED,
+                                        component = LOG_COMPONENT_ECSTORE,
+                                        subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                        path = ?target_path,
+                                        operation = "remove_file",
+                                        error = ?err,
+                                        "Disk local delete failed"
+                                    );
+                                    return Err(Error::other(FileAccessDeniedWithContext {
+                                        path: target_path.clone(),
+                                        source: err,
+                                    }));
+                                }
                             }
-                            Err(err) => {
-                                warn!(
-                                    event = EVENT_DISK_LOCAL_DELETE_FAILED,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                                    path = ?target_path,
-                                    operation = "remove_file",
-                                    error = ?err,
-                                    "Disk local delete failed"
-                                );
-                                return Err(Error::other(FileAccessDeniedWithContext {
-                                    path: target_path.clone(),
-                                    source: err,
-                                }));
-                            }
-                        }
+                        };
+                        Ok((current, current))
                     };
-                    let first_dir = current;
+                    #[cfg(target_os = "macos")]
+                    let (mut current, first_dir) = if target_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                        let rollback_dir = target_path.parent();
+                        if !macos_rollback::reclaim(&target_path, &publication_root)? {
+                            return Ok(());
+                        }
+                        (rollback_dir.and_then(Path::parent), rollback_dir)
+                    } else {
+                        remove_target()?
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let (mut current, first_dir) = remove_target()?;
                     while let Some(dir_path) = current.filter(|parent| *parent != root_base && parent.starts_with(&root_base)) {
                         if Some(dir_path) != first_dir && std::fs::symlink_metadata(dir_path.join(STORAGE_FORMAT_FILE)).is_ok() {
                             return Ok(());
@@ -13777,6 +13885,47 @@ impl LocalDisk {
         // TODO(backlog): add configurable timeout for read_all_data operations
         let (data, _) = self.read_all_data_with_dmtime(volume, volume_dir, file_path, None).await?;
         Ok(data)
+    }
+
+    async fn read_rollback_file(
+        &self,
+        volume: &str,
+        volume_dir: &Path,
+        backup_dir: &Path,
+        name: &'static str,
+    ) -> Result<Vec<u8>> {
+        let path = backup_dir.join(name);
+        #[cfg(target_os = "macos")]
+        if path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            let backup_dir = backup_dir.to_path_buf();
+            #[cfg(any(test, feature = "test-util"))]
+            let hook_path = path.clone();
+            let raw = self
+                .run_metadata_job(None, move |root, _| {
+                    let opened = macos_rollback::open_readonly_child(&backup_dir, name, root);
+                    #[cfg(any(test, feature = "test-util"))]
+                    if opened.is_ok() {
+                        os::prepared_publication_test_hooks::run(
+                            os::prepared_publication_test_hooks::Stage::MetadataReadAfterOpen,
+                            &hook_path,
+                        );
+                    }
+                    let result = match opened {
+                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(ReadAllError::Disk(DiskError::InvalidPath)),
+                        opened => read_all_data_std(opened),
+                    };
+                    #[cfg(any(test, feature = "test-util"))]
+                    os::prepared_publication_test_hooks::run(
+                        os::prepared_publication_test_hooks::Stage::MetadataReadAfterRead,
+                        &hook_path,
+                    );
+                    result
+                })
+                .await?;
+            let (bytes, _) = self.resolve_read_all_result(volume, volume_dir, raw).await?;
+            return Ok(bytes);
+        }
+        self.read_all_data(volume, volume_dir, &path).await
     }
 
     fn part_path_resolver(&self) -> impl Fn(&str, &str) -> Result<PathBuf> + Send + use<> {
@@ -16584,6 +16733,58 @@ async fn read_file_all(path: impl AsRef<Path>, root: &os::PublicationRoot) -> Re
     .map_err(DiskError::from)?
 }
 
+#[cfg(target_os = "macos")]
+async fn read_file_all_macos_rollback(
+    backup_dir: &Path,
+    file_name: &'static str,
+    full_path: &Path,
+    root: &os::PublicationRoot,
+) -> Result<(Bytes, Metadata)> {
+    let backup_dir = backup_dir.to_path_buf();
+    let path = full_path.to_path_buf();
+    let root = root.clone();
+    let memory = current_resource_unit().and_then(|resources| resources.memory_budget());
+    spawn_blocking_with_disk_io_permit(None, move || {
+        let result = (|| {
+            #[cfg(test)]
+            run_owned_file_before_open(&path);
+            #[cfg(any(test, feature = "test-util"))]
+            os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::NativeReadOpen, &path);
+            let file = macos_rollback::open_readonly_child(&backup_dir, file_name, &root)?;
+            let metadata = file.metadata()?;
+            if metadata.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+            }
+            let mut file = std::io::Read::take(file, metadata.len());
+            if let Some(memory) = memory {
+                let hint = usize::try_from(metadata.len()).map_err(|_| std::io::Error::from(ErrorKind::OutOfMemory))?;
+                let data = super::io_admission::memory::BackgroundBuffer::new(Some(memory)).read_to_end(&mut file, hint)?;
+                return Ok((data, metadata));
+            }
+            let size = usize::try_from(metadata.len()).map_err(std::io::Error::other)?;
+            let mut data = Vec::with_capacity(size.saturating_add(1));
+            std::io::Read::read_to_end(&mut file, &mut data)?;
+            Ok::<_, std::io::Error>((Bytes::from(data), metadata))
+        })();
+        #[cfg(test)]
+        if result.is_ok() {
+            let hook = OWNED_FILE_AFTER_READ.lock().expect("whole-file result hook").remove(&path);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        result
+            .inspect_err(|err| {
+                if !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock) {
+                    log_startup_disk_io_error("read_file_all", &path, err);
+                }
+            })
+            .map_err(macos_rollback::map_io_error)
+    })
+    .await
+    .map_err(DiskError::from)?
+}
+
 fn skip_access_checks(p: impl AsRef<str>) -> bool {
     let vols = [
         RUSTFS_META_TMP_DELETED_BUCKET,
@@ -18114,6 +18315,23 @@ impl DiskAPI for LocalDisk {
 
         if volume == RUSTFS_META_BUCKET && pool_meta_native::is_placement_claim(&self.root, volume, path) {
             return placement_claim::read(self, volume, path).await;
+        }
+        #[cfg(target_os = "macos")]
+        if !crate::bucket::utils::is_meta_bucketname(volume)
+            && self.io_root().as_os_str().len() + volume.len() + path.len() + 2 > os::MACOS_PATH_LIMIT
+            && let Some((object, rollback, file_name)) = macos_rollback::split_rollback_file(path)
+        {
+            let object_path = self.io_get_object_path(volume, object)?;
+            check_path_length(object_path.to_string_lossy().as_ref())?;
+            let backup_dir = object_path.join(rollback);
+            let full = backup_dir.join(file_name);
+            if full.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                let (data, _) = read_file_all_macos_rollback(&backup_dir, file_name, &full, &self.publication_root).await?;
+                return Ok(data);
+            }
+            self.check_valid_path(&full)?;
+            let (data, _) = read_file_all(&full, &self.publication_root).await?;
+            return Ok(data);
         }
         let p = self.io_get_object_open_path(volume, path)?;
 
@@ -20128,9 +20346,36 @@ impl DiskAPI for LocalDisk {
         }
 
         let volume_dir = self.io_get_bucket_path(volume)?;
-        let dir_path_abs = self.io_get_object_path(volume, dir_path.trim_start_matches(SLASH_SEPARATOR))?;
+        let dir_path_trimmed = dir_path.trim_start_matches(SLASH_SEPARATOR);
+        #[cfg(target_os = "macos")]
+        let entries_result = if !crate::bucket::utils::is_meta_bucketname(volume)
+            && self.io_root().as_os_str().len() + volume.len() + dir_path_trimmed.len() + 2 > os::MACOS_PATH_LIMIT
+            && let Some((object, rollback)) = macos_rollback::split_rollback_dir(dir_path_trimmed)
+        {
+            let object_path = self.io_get_object_path(volume, object)?;
+            check_path_length(object_path.to_string_lossy().as_ref())?;
+            let dir_path_abs = object_path.join(rollback);
+            if dir_path_abs.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                let root = self.publication_root.clone();
+                let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+                spawn_blocking_with_disk_io_permit(io_permit, move || macos_rollback::list_dir(&dir_path_abs, &root, count))
+                    .await
+                    .map_err(DiskError::from)?
+            } else {
+                self.check_valid_path(&dir_path_abs)?;
+                read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await
+            }
+        } else {
+            let dir_path_abs = self.io_get_object_path(volume, dir_path_trimmed)?;
+            read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await
+        };
+        #[cfg(not(target_os = "macos"))]
+        let entries_result = {
+            let dir_path_abs = self.io_get_object_path(volume, dir_path_trimmed)?;
+            read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await
+        };
 
-        let entries = match read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await {
+        let entries = match entries_result {
             Ok(entries) => entries,
             Err(err)
                 if err == DiskError::FileNotFound

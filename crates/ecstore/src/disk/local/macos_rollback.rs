@@ -15,18 +15,29 @@
 //! Keep the rollback suffix relative when the object fits on macOS but the
 //! absolute backup name exceeds the local path limit.
 use super::os;
-use super::{DiskError, Result, STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, is_benign_object_rmdir_error, open_dir_fd};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat, unlinkat};
+#[cfg(test)]
+use super::run_owned_file_before_open;
+use super::{
+    DELETE_DATA_DIR_MARKER_PREFIX, DELETE_MARKER_ROLLBACK_FILE, DiskError, READ_DIR_BATCH_SIZE, Result, SLASH_SEPARATOR,
+    STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, delete_recovery_part_file, dir_listing_cache, is_benign_object_rmdir_error,
+    is_delete_transaction_marker, to_file_error,
+};
+use crate::disk::OVERWRITE_ABORT_RECEIPT;
+use bytes::Bytes;
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat};
+use rustix::io::Errno;
+use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::{AsFd, OwnedFd};
+#[cfg(any(test, feature = "test-util"))]
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-/// Only the internal, fixed-width suffix can be resolved separately. The
-/// caller still validates the complete object path and each ancestor.
-pub(super) fn split_backup(path: &str) -> Option<(&str, &str)> {
-    let parent = path.strip_suffix(STORAGE_FORMAT_FILE_BACKUP)?.strip_suffix('/')?;
+fn split_canonical_rollback_dir(parent: &str) -> Option<(&str, &str)> {
     let (object, id) = parent.rsplit_once('/')?;
     let uuid = Uuid::parse_str(id).ok()?;
     if object.split('/').any(|part| matches!(part, "" | "." | ".."))
@@ -38,17 +49,140 @@ pub(super) fn split_backup(path: &str) -> Option<(&str, &str)> {
     Some((object, id))
 }
 
-fn open_parent(path: &Path) -> io::Result<(File, File)> {
-    let object = path.parent().ok_or(ErrorKind::InvalidInput)?;
-    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
-    let object = open_dir_fd(object)?;
+/// Only the internal, fixed-width suffix can be resolved separately. The
+/// caller still validates the complete object path and each ancestor.
+pub(super) fn split_backup(path: &str) -> Option<(&str, &str)> {
+    let parent = path.strip_suffix(STORAGE_FORMAT_FILE_BACKUP)?.strip_suffix('/')?;
+    split_canonical_rollback_dir(parent)
+}
+
+pub(super) fn split_rollback_dir(path: &str) -> Option<(&str, &str)> {
+    let parent = path.strip_suffix('/').unwrap_or(path);
+    split_canonical_rollback_dir(parent)
+}
+
+pub(super) fn split_rollback_file(path: &str) -> Option<(&str, &str, &'static str)> {
+    for name in [STORAGE_FORMAT_FILE_BACKUP, OVERWRITE_ABORT_RECEIPT] {
+        if let Some(parent) = path.strip_suffix(name).and_then(|p| p.strip_suffix('/'))
+            && let Some((object, id)) = split_canonical_rollback_dir(parent)
+        {
+            return Some((object, id, name));
+        }
+    }
+    None
+}
+
+pub(super) fn map_io_error(err: io::Error) -> DiskError {
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return DiskError::InvalidPath;
+    }
+    DiskError::from(to_file_error(err))
+}
+
+fn open_dir_component(parent: &impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let rollback = openat(&object, name, flags, Mode::empty())?;
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        // On macOS/XNU, O_DIRECTORY | O_NOFOLLOW on a symlink returns ENOTDIR
+        // rather than ELOOP. Distinguish symlinks so callers map them to InvalidPath.
+        Err(Errno::NOTDIR) => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                Err(io::Error::from_raw_os_error(libc::ELOOP))
+            }
+            Err(Errno::NOENT) => Err(io::Error::from(Errno::NOENT)),
+            _ => Err(io::Error::from(Errno::NOTDIR)),
+        },
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn open_dir_below(base: &Path, dir: &Path) -> io::Result<File> {
+    let relative = os::existing_base_directory_suffix(dir, base)?;
+    let root_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut current = rustix::fs::open(base, root_flags, Mode::empty()).map_err(io::Error::from)?;
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                current = open_dir_component(&current, name)?;
+            }
+            Component::CurDir => {}
+            _ => return Err(io::Error::new(ErrorKind::InvalidInput, "invalid relative disk path")),
+        }
+    }
+    Ok(current.into())
+}
+
+pub(super) fn open_parent(parent: &Path, base: &Path) -> io::Result<(File, File)> {
+    let object = parent.parent().ok_or(ErrorKind::InvalidInput)?;
+    let name = parent.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let object = open_dir_below(base, object)?;
+    let rollback = open_dir_component(&object, name)?;
     Ok((object, rollback.into()))
+}
+
+pub(super) fn create_and_open_parent(parent: &Path, base: &Path) -> io::Result<(File, File, bool)> {
+    let object = parent.parent().ok_or(ErrorKind::InvalidInput)?;
+    let name = parent.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let object = open_dir_below(base, object)?;
+    let created = match mkdirat(&object, name, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(err) => return Err(err.into()),
+    };
+    let rollback = open_dir_component(&object, name)?;
+    Ok((object, rollback.into(), created))
+}
+
+pub(super) fn open_readonly_child(parent: &Path, child: &str, publication_root: &os::PublicationRoot) -> io::Result<File> {
+    let (_object, rollback) = open_parent(parent, publication_root.path())?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(openat(&rollback, child, flags, Mode::empty()).map_err(io::Error::from)?);
+    let meta = file.metadata()?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+pub(super) fn list_dir(parent: &Path, publication_root: &os::PublicationRoot, count: i32) -> Result<Vec<String>> {
+    let (_object, rollback) = open_parent(parent, publication_root.path()).map_err(map_io_error)?;
+    let cap = if count > 0 {
+        (count as usize).min(READ_DIR_BATCH_SIZE)
+    } else {
+        16
+    };
+    let mut names = Vec::with_capacity(cap);
+    let mut entries = Dir::new(rollback.try_clone().map_err(map_io_error)?).map_err(|err| map_io_error(err.into()))?;
+    for entry in &mut entries {
+        if count > 0 && names.len() >= count as usize {
+            break;
+        }
+        let entry = entry.map_err(|err| map_io_error(err.into()))?;
+        let raw_name = entry.file_name();
+        if matches!(raw_name.to_bytes(), b"" | b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => match statat(&rollback, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(map_io_error(err.into())),
+            },
+            kind => kind,
+        };
+        let name = raw_name.to_string_lossy().into_owned();
+        if kind == FileType::RegularFile {
+            names.push(name);
+        } else if kind == FileType::Directory {
+            names.push(format!("{name}{SLASH_SEPARATOR}"));
+        }
+    }
+    Ok(names)
 }
 
 pub(super) async fn sync_backup_dir(
     parent: &Path,
+    publication_root: &os::PublicationRoot,
     lease: Arc<os::NamespaceMutationLease>,
     admission: &os::FileSyncAdmission,
 ) -> io::Result<()> {
@@ -56,11 +190,135 @@ pub(super) async fn sync_backup_dir(
         return os::fsync_dir_with_namespace_file_sync_limit(parent, lease, admission).await;
     }
     let parent = parent.to_path_buf();
+    let root = publication_root.clone();
     os::run_blocking_namespace_file_sync_operation(lease, admission, move || {
         #[cfg(test)]
         os::fsync_dir_recorder::record_limited(&parent);
-        let (_object, rollback) = open_parent(&parent)?;
+        let (_object, rollback) = open_parent(&parent, root.path())?;
         os::fsync_directory_handle_std(&parent, Some(&rollback))
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_backup(
+    backup_parent: &Path,
+    backup_path: &Path,
+    data: Bytes,
+    sync_file: bool,
+    sync_parent: bool,
+    publication_root: &os::PublicationRoot,
+    lease: Arc<os::NamespaceMutationLease>,
+    file_sync_permits: Option<Arc<Semaphore>>,
+) -> io::Result<()> {
+    os::record_native_publication(backup_path);
+    let parent = backup_parent.to_path_buf();
+    let path = backup_path.to_path_buf();
+    let root = publication_root.clone();
+    let run = move |limited_dir_sync: bool| -> io::Result<()> {
+        let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([path.as_path()]);
+        let name = parent.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let (object, rollback, created_dir) = create_and_open_parent(&parent, root.path())?;
+        #[cfg(test)]
+        run_owned_file_before_open(&path);
+        match unlinkat(&rollback, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(err) => {
+                drop(rollback);
+                if created_dir {
+                    let _ = unlinkat(&object, name, AtFlags::REMOVEDIR);
+                }
+                return Err(err.into());
+            }
+        }
+        let write_res = (|| -> io::Result<()> {
+            let mut file = File::from(
+                openat(
+                    &rollback,
+                    STORAGE_FORMAT_FILE_BACKUP,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o666),
+                )
+                .map_err(io::Error::from)?,
+            );
+            file.write_all(&data)?;
+            if sync_file {
+                file.sync_data()?;
+            }
+            drop(file);
+            if sync_parent {
+                #[cfg(test)]
+                if limited_dir_sync {
+                    os::fsync_dir_recorder::record_limited(&parent);
+                }
+                #[cfg(not(test))]
+                let _ = limited_dir_sync;
+                os::fsync_directory_handle_std(&parent, Some(&rollback))?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = unlinkat(&rollback, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty());
+            drop(rollback);
+            if created_dir {
+                let _ = unlinkat(&object, name, AtFlags::REMOVEDIR);
+            }
+            return Err(err);
+        }
+        Ok(())
+    };
+    if sync_parent && let Some(permits) = file_sync_permits {
+        let admission = os::acquire_file_sync_admission(permits).await?;
+        os::run_blocking_namespace_file_sync_operation(lease, &admission, move || run(true)).await
+    } else {
+        os::run_blocking_namespace_operation_with_sync(lease, sync_file, move || run(false)).await
+    }
+}
+
+pub(super) fn discard_backup(parent: &Path, remove_empty_dir: bool, publication_root: &os::PublicationRoot) -> io::Result<()> {
+    let backup_path = parent.join(STORAGE_FORMAT_FILE_BACKUP);
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([backup_path.as_path()]);
+    let (object, rollback) = match open_parent(parent, publication_root.path()) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if matches!(regular_backup(&rollback), Ok(true)) {
+        let _ = unlinkat(&rollback, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty());
+    }
+    drop(rollback);
+    if remove_empty_dir && let Some(name) = parent.file_name() {
+        let _ = unlinkat(&object, name, AtFlags::REMOVEDIR);
+    }
+    Ok(())
+}
+
+pub(super) async fn cleanup_abort_receipt(
+    parent: &Path,
+    publication_root: &os::PublicationRoot,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+) -> io::Result<()> {
+    let receipt_path = parent.join(OVERWRITE_ABORT_RECEIPT);
+    let parent = parent.to_path_buf();
+    let root = publication_root.clone();
+    let lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, namespace_owner).await;
+    os::run_blocking_namespace_operation(lease, move || {
+        let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([receipt_path.as_path()]);
+        #[cfg(any(test, feature = "test-util"))]
+        os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &receipt_path);
+        let (object, rollback) = match open_parent(&parent, root.path()) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let _ = unlinkat(&rollback, OVERWRITE_ABORT_RECEIPT, AtFlags::empty());
+        drop(rollback);
+        #[cfg(any(test, feature = "test-util"))]
+        os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &parent);
+        if let Some(name) = parent.file_name() {
+            let _ = unlinkat(&object, name, AtFlags::REMOVEDIR);
+        }
+        Ok(())
     })
     .await
 }
@@ -70,39 +328,263 @@ fn regular_backup(dir: &File) -> io::Result<bool> {
     Ok(FileType::from_raw_mode(stat.st_mode).is_file())
 }
 
-pub(super) fn restore(parent: &Path) -> io::Result<()> {
-    let (object, rollback) = open_parent(parent)?;
+pub(super) fn restore(parent: &Path, base: &Path) -> io::Result<()> {
+    let (object, rollback) = open_parent(parent, base)?;
     if !regular_backup(&rollback)? {
         return Err(ErrorKind::InvalidData.into());
     }
     renameat(&rollback, STORAGE_FORMAT_FILE_BACKUP, &object, STORAGE_FORMAT_FILE)?;
+    let _ = unlinkat(&rollback, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty());
+    drop(rollback);
     if let Some(name) = parent.file_name() {
         let _ = unlinkat(&object, name, AtFlags::REMOVEDIR);
     }
     Ok(())
 }
 
-pub(super) fn reclaim(path: &Path) -> Result<()> {
+/// Remove the rollback backup file and try removing its rollback directory.
+/// Returns `Ok(true)` when the rollback directory is gone (removed or already
+/// absent) so the caller can continue pruning empty object/ancestor directories,
+/// or `Ok(false)` when the rollback directory still holds live part files.
+pub(super) fn reclaim(path: &Path, publication_root: &os::PublicationRoot) -> Result<bool> {
     let parent = path.parent().ok_or(DiskError::InvalidPath)?;
     let name = parent.file_name().ok_or(DiskError::InvalidPath)?;
-    let (object, rollback) = match open_parent(parent) {
+    let (object, rollback) = match open_parent(parent, publication_root.path()) {
         Ok(pair) => pair,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(map_io_error(e)),
     };
     match regular_backup(&rollback) {
         Ok(true) => match unlinkat(&rollback, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty()) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-            Err(e) => return Err(io::Error::from(e).into()),
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(map_io_error(e.into())),
         },
         Ok(false) => return Err(DiskError::InvalidPath),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(map_io_error(e)),
     }
+    drop(rollback);
+    #[cfg(any(test, feature = "test-util"))]
+    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, parent);
     // An old non-inline data directory can still contain live parts.
     match unlinkat(&object, name, AtFlags::REMOVEDIR).map_err(io::Error::from) {
-        Ok(()) => Ok(()),
-        Err(e) if is_benign_object_rmdir_error(&e) => Ok(()),
-        Err(e) => Err(e.into()),
+        Ok(()) => Ok(true),
+        Err(e) if os::is_dir_not_empty_error(&e) => Ok(false),
+        Err(e) if is_benign_object_rmdir_error(&e) => Ok(true),
+        Err(e) => Err(map_io_error(e)),
     }
+}
+
+pub(super) fn remove_user_data_dir_std(
+    object_dir: &Path,
+    data_dir_path: &Path,
+    publication_root: &os::PublicationRoot,
+    sync: bool,
+) -> io::Result<()> {
+    let protected = || io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
+    let dir_name = data_dir_path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let object_fd = match open_dir_below(publication_root.path(), object_dir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_fd = match openat(&object_fd, dir_name, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::NOTDIR | Errno::LOOP) => return Err(protected()),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut parts = Vec::new();
+    let mut rollback = Vec::new();
+    let mut committed = Vec::new();
+    let mut shared = false;
+    let mut entries = Dir::new(dir_fd.try_clone()?).map_err(io::Error::from)?;
+    for entry in &mut entries {
+        let entry = entry.map_err(io::Error::from)?;
+        let raw_name = entry.file_name();
+        if matches!(raw_name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => match statat(&dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            },
+            kind => kind,
+        };
+        let name_str = raw_name.to_str().ok();
+        if kind == FileType::Directory || (kind == FileType::RegularFile && name_str == Some(STORAGE_FORMAT_FILE)) {
+            shared = true;
+            continue;
+        }
+        let owned_name = CString::from(raw_name);
+        if kind == FileType::RegularFile && matches!(name_str, Some(STORAGE_FORMAT_FILE_BACKUP | DELETE_MARKER_ROLLBACK_FILE)) {
+            rollback.push(owned_name);
+            continue;
+        }
+        if kind == FileType::RegularFile
+            && name_str.is_some_and(|name| is_delete_transaction_marker(name, DELETE_DATA_DIR_MARKER_PREFIX))
+        {
+            committed.push(owned_name);
+            continue;
+        }
+        if kind != FileType::RegularFile || !name_str.is_some_and(delete_recovery_part_file) {
+            return Err(protected());
+        }
+        parts.push(owned_name);
+    }
+    drop(entries);
+    if !shared {
+        parts.extend(rollback);
+        parts.extend(committed);
+    }
+    for part in parts {
+        #[cfg(any(test, feature = "test-util"))]
+        os::prepared_publication_test_hooks::run(
+            os::prepared_publication_test_hooks::Stage::Remove,
+            &data_dir_path.join(OsStr::from_bytes(part.as_bytes())),
+        );
+        match unlinkat(&dir_fd, part.as_c_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if sync {
+        os::fsync_directory_handle_std(data_dir_path, Some(&dir_fd))?;
+    }
+    drop(dir_fd);
+    match unlinkat(&object_fd, dir_name, AtFlags::REMOVEDIR).map_err(io::Error::from) {
+        Ok(()) => {
+            if sync {
+                os::fsync_directory_handle_std(object_dir, Some(&object_fd))?;
+            }
+            Ok(())
+        }
+        Err(err) if is_benign_object_rmdir_error(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_dir_contents_at(dir_fd: &File) -> io::Result<()> {
+    let mut entries = Dir::new(dir_fd.try_clone()?).map_err(io::Error::from)?;
+    let mut children = Vec::new();
+    for entry in &mut entries {
+        let entry = entry.map_err(io::Error::from)?;
+        let raw_name = entry.file_name();
+        if matches!(raw_name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => match statat(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            },
+            kind => kind,
+        };
+        children.push((CString::from(raw_name), kind));
+    }
+    drop(entries);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for (name, kind) in children {
+        if kind == FileType::Directory {
+            match openat(dir_fd, name.as_c_str(), flags, Mode::empty()) {
+                Ok(child_fd) => {
+                    let child = File::from(child_fd);
+                    remove_dir_contents_at(&child)?;
+                    drop(child);
+                    match unlinkat(dir_fd, name.as_c_str(), AtFlags::REMOVEDIR) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            match unlinkat(dir_fd, name.as_c_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn remove_dir_all_if_exists(path: &Path, publication_root: &os::PublicationRoot) -> io::Result<()> {
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let parent_fd = match open_dir_below(publication_root.path(), parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(&parent_fd, name, flags, Mode::empty()) {
+        Ok(dir_fd) => {
+            let dir = File::from(dir_fd);
+            remove_dir_contents_at(&dir)?;
+            drop(dir);
+            match unlinkat(&parent_fd, name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(Errno::NOENT) => Ok(()),
+        Err(Errno::NOTDIR | Errno::LOOP) => match unlinkat(&parent_fd, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(err) => Err(err.into()),
+        },
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) async fn restore_data_dir_to_source(
+    dst_data_path: &Path,
+    src_data_path: &Path,
+    src_volume_dir: &Path,
+    publication_root: &os::PublicationRoot,
+    lease: Arc<os::NamespaceMutationLease>,
+) -> Result<()> {
+    let dst = dst_data_path.to_path_buf();
+    let src = src_data_path.to_path_buf();
+    let src_base = src_volume_dir.to_path_buf();
+    let root = publication_root.clone();
+    os::run_blocking_namespace_operation(lease, move || {
+        let dst_parent = dst.parent().ok_or(ErrorKind::InvalidInput)?;
+        let dst_name = dst.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let src_parent = src.parent().ok_or(ErrorKind::InvalidInput)?;
+        let src_name = src.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let dst_parent_fd = match open_dir_below(root.path(), dst_parent) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&src).is_ok() {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        let src_guards = os::mkdir_all_below_existing_base_std(src_parent, &src_base, &root)?;
+        let src_parent_fd = src_guards
+            .last()
+            .ok_or_else(|| io::Error::other("missing source parent guard"))?;
+        dir_listing_cache::with_namespace_change([dst.as_path(), src.as_path()], || {
+            match renameat(&dst_parent_fd, dst_name, src_parent_fd, src_name) {
+                Ok(()) => Ok(()),
+                Err(Errno::NOENT)
+                    if std::fs::symlink_metadata(&src).is_ok()
+                        && matches!(statat(&dst_parent_fd, dst_name, AtFlags::SYMLINK_NOFOLLOW), Err(Errno::NOENT)) =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+            }
+        })
+    })
+    .await
+    .map_err(map_io_error)
 }

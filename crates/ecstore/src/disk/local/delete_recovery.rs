@@ -721,11 +721,145 @@ fn regular_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
         .transpose()
 }
 
+#[cfg(target_os = "macos")]
+fn regular_file_exists_at(dir: &std::fs::File, name: &str) -> Result<bool> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode).is_file()
+                && u64::try_from(stat.st_size).is_ok_and(|len| len <= MAX_METADATA) =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(DiskError::FileCorrupt),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(err) => Err(to_file_error(err.into()).into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn regular_bytes_at(dir: &std::fs::File, name: &str, max_len: Option<u64>) -> Result<Option<Vec<u8>>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use std::io::Read as _;
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode).is_file()
+                && max_len.is_none_or(|limit| u64::try_from(stat.st_size).is_ok_and(|len| len <= limit)) =>
+        {
+            let file = match openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::LOOP) => return Err(DiskError::FileCorrupt),
+                Err(err) => return Err(to_file_error(err.into()).into()),
+            };
+            let meta = file.metadata().map_err(|err| DiskError::from(to_file_error(err)))?;
+            if !meta.is_file() || max_len.is_some_and(|limit| meta.len() > limit) {
+                return Err(DiskError::FileCorrupt);
+            }
+            let mut buf = Vec::new();
+            if let Some(limit) = max_len {
+                file.take(limit.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|err| DiskError::from(to_file_error(err)))?;
+                if (buf.len() as u64) > limit {
+                    return Err(DiskError::FileCorrupt);
+                }
+            } else {
+                let mut file = file;
+                file.read_to_end(&mut buf)
+                    .map_err(|err| DiskError::from(to_file_error(err)))?;
+            }
+            Ok(Some(buf))
+        }
+        Ok(_) => Err(DiskError::FileCorrupt),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(err) => Err(to_file_error(err.into()).into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn live_write_backup_at(root: &Path, transaction: Uuid) -> Result<bool> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let root_fd = match open_dir_fd(root) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => return Err(DiskError::FileCorrupt),
+        Err(err) => return Err(to_file_error(err).into()),
+    };
+    let tx_name = transaction.to_string();
+    let rollback_fd = match openat(
+        &root_fd,
+        tx_name.as_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Some(std::fs::File::from(fd)),
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => return Err(DiskError::FileCorrupt),
+        Err(err) => return Err(to_file_error(err.into()).into()),
+    };
+    if let Some(rollback) = rollback_fd.as_ref() {
+        for name in [
+            PREPARED,
+            TARGET,
+            FINISHED,
+            DELETE_MARKER_ROLLBACK_FILE,
+            DELETE_QUORUM_COMMITTED_FILE,
+        ] {
+            if regular_file_exists_at(rollback, name)? {
+                return Ok(false);
+            }
+        }
+    }
+    for prefix in [
+        DELETE_DATA_DIR_MARKER_PREFIX,
+        RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+        RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+    ] {
+        let name = format!("{prefix}{transaction}");
+        if regular_file_exists_at(&root_fd, &name)? {
+            return Ok(false);
+        }
+        if let Some(rollback) = rollback_fd.as_ref()
+            && regular_file_exists_at(rollback, &name)?
+        {
+            return Ok(false);
+        }
+    }
+    let Some(rollback_fd) = rollback_fd else {
+        return Ok(false);
+    };
+    let Some(current) = regular_bytes_at(&root_fd, STORAGE_FORMAT_FILE, None)? else {
+        return Ok(false);
+    };
+    let Some(backup) = regular_bytes_at(&rollback_fd, STORAGE_FORMAT_FILE_BACKUP, None)? else {
+        return Ok(false);
+    };
+    if regular_bytes_at(&rollback_fd, crate::disk::OVERWRITE_ABORT_RECEIPT, Some(MAX_METADATA))?.is_some_and(|receipt| {
+        receipt.as_slice() == crate::disk::OverwriteRollbackProof::from_metadata(&current, &backup).receipt()
+    }) {
+        return Ok(true);
+    }
+    match (|| live_write_backup_matches(&FileMeta::load(&current)?, &FileMeta::load(&backup)?, transaction))() {
+        Err(DiskError::FileCorrupt) => Ok(false),
+        result => result,
+    }
+}
+
 /// A write/heal backup is not a delete transaction when the live metadata
 /// still owns its directory and retains every backed-up generation. Any delete
 /// evidence wins; uncertain backups remain discoverable and fail closed.
-fn live_write_backup(root: &Path, transaction: Uuid) -> Result<bool> {
+pub(super) fn live_write_backup(root: &Path, transaction: Uuid) -> Result<bool> {
     let rollback = root.join(transaction.to_string());
+    #[cfg(target_os = "macos")]
+    if rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+        return live_write_backup_at(root, transaction);
+    }
     for name in [
         PREPARED,
         TARGET,

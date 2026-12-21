@@ -1460,7 +1460,9 @@ async fn inline_overwrite_does_not_report_rollback_dir_for_cleanup() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn inline_overwrite_with_long_rollback_path() {
+    let _mode = durability_mode_override::set(DurabilityMode::Strict);
     let dir = tempfile::tempdir().expect("temporary disk");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
@@ -1544,6 +1546,7 @@ async fn inline_overwrite_with_long_rollback_path() {
 #[test]
 fn long_rollback_keeps_nonempty_data_dir_and_requires_canonical_backup_name() {
     let dir = tempfile::tempdir().expect("temporary object");
+    let root = os::PublicationRoot::new(dir.path()).expect("publication root");
     let id = Uuid::new_v4();
     let data = dir.path().join(id.to_string());
     std::fs::create_dir(&data).expect("create data directory");
@@ -1551,13 +1554,757 @@ fn long_rollback_keeps_nonempty_data_dir_and_requires_canonical_backup_name() {
     let part = data.join("part.1");
     std::fs::write(&part, b"shard").expect("write part");
     std::fs::write(&backup, b"metadata").expect("write backup");
-    macos_rollback::reclaim(&backup).expect("remove backup");
+    assert!(
+        !macos_rollback::reclaim(&backup, &root).expect("remove backup"),
+        "non-empty data directory must stop ancestor pruning"
+    );
     assert!(!backup.exists());
     assert_eq!(std::fs::read(&part).expect("read part"), b"shard");
     for invalid in [id.simple().to_string(), Uuid::nil().to_string(), "x".repeat(36)] {
         assert!(macos_rollback::split_backup(&format!("key/{invalid}/{STORAGE_FORMAT_FILE_BACKUP}")).is_none());
     }
     assert!(macos_rollback::split_backup(&format!("key/{id}/part.1")).is_none());
+}
+
+#[cfg(target_os = "macos")]
+fn long_rollback_key_for_backup_len(base: &Path, prefix: &str, target_backup_bytes: usize) -> String {
+    let template = base.join(Uuid::nil().to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+    let segment = format!("{}/", "é".repeat(48));
+    let key_size = target_backup_bytes - template.as_os_str().len() - 1;
+    let mut key = format!("{prefix}/");
+    let remaining = key_size - key.len();
+    key.push_str(&segment.repeat((remaining - 1) / segment.len()));
+    key.push_str(&"k".repeat(key_size - key.len()));
+    assert_eq!(
+        base.join(&key)
+            .join(Uuid::nil().to_string())
+            .join(STORAGE_FORMAT_FILE_BACKUP)
+            .as_os_str()
+            .len(),
+        target_backup_bytes
+    );
+    key
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_undo_write_with_data_dir_record_abort_and_expected_overwrite() {
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-undo";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let key = long_rollback_key_for_backup_len(&base, "undo", libc::PATH_MAX as usize + 24);
+    let object = base.join(&key);
+    let metadata = object.join(STORAGE_FORMAT_FILE);
+    let version = Uuid::nil();
+
+    let first = test_file_info(&key, version, Some(Uuid::new_v4()), Some(Bytes::from_static(b"v1-inline")));
+    disk.rename_data(RUSTFS_META_TMP_BUCKET, "first", first, bucket, &key)
+        .await
+        .expect("initial inline write");
+    let original = fs::read(&metadata).await.expect("read initial metadata");
+
+    // Real set-level inline PUT assigns fi.data_dir = Some(new_uuid) even though
+    // no <object>/<new_uuid> directory is created on disk.
+    let second_data_dir = Uuid::new_v4();
+    let second = test_file_info(&key, version, Some(second_data_dir), Some(Bytes::from_static(b"v2-inline")));
+    let committed = disk
+        .rename_data(RUSTFS_META_TMP_BUCKET, "second", second.clone(), bucket, &key)
+        .await
+        .expect("second inline overwrite");
+    let rollback = committed.rollback_data_dir.expect("rollback ID");
+    assert!(
+        object.join(second_data_dir.to_string()).as_os_str().len() > libc::PATH_MAX as usize,
+        "new_data_path should exceed PATH_MAX"
+    );
+
+    disk.undo_write_with_namespace_owner(
+        bucket,
+        &key,
+        second,
+        DeleteOptions {
+            undo_write: true,
+            old_data_dir: Some(rollback),
+            original_overwrite: Some(crate::disk::OriginalOverwriteUndo::CheckGeneration),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect("CheckGeneration undo with absent >PATH_MAX data_dir must succeed");
+    assert_eq!(fs::read(&metadata).await.expect("read after CheckGeneration undo"), original);
+    let entries = std::fs::read_dir(&object).expect("list object");
+    assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+
+    // RecordAbort writes xl.meta.overwrite-aborted inside >PATH_MAX rollback dir;
+    // interrupting right after receipt lets expected_overwrite replay and clean up.
+    let third_data_dir = Uuid::new_v4();
+    let third = test_file_info(&key, version, Some(third_data_dir), Some(Bytes::from_static(b"v3-inline")));
+    let committed = disk
+        .rename_data(RUSTFS_META_TMP_BUCKET, "third", third.clone(), bucket, &key)
+        .await
+        .expect("third inline overwrite");
+    let rollback = committed.rollback_data_dir.expect("rollback ID");
+    let live = fs::read(&metadata).await.expect("read overwritten metadata");
+    assert_ne!(live, original);
+
+    let object_path = disk.get_object_path(bucket, &key).expect("object path");
+    INTERRUPT_OVERWRITE_UNDO_AFTER_RECEIPT
+        .lock()
+        .expect("overwrite undo hook")
+        .insert(object_path.clone());
+    let err = disk
+        .undo_write_with_namespace_owner(
+            bucket,
+            &key,
+            third.clone(),
+            DeleteOptions {
+                undo_write: true,
+                old_data_dir: Some(rollback),
+                original_overwrite: Some(crate::disk::OriginalOverwriteUndo::RecordAbort),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("interrupted after writing overwrite-aborted receipt");
+    assert_eq!(err, DiskError::DiskOngoingReq);
+    assert!(
+        !INTERRUPT_OVERWRITE_UNDO_AFTER_RECEIPT
+            .lock()
+            .expect("overwrite undo hook")
+            .remove(&object_path),
+        "hook must have fired after writing receipt"
+    );
+    assert!(
+        delete_recovery::live_write_backup(&object, rollback).expect("live_write_backup on >PATH_MAX rollback"),
+        "overwrite-aborted receipt must identify the live write backup on >PATH_MAX path"
+    );
+
+    // Exercise the read-repair discovery path (set_disk/metadata.rs) via list_dir + read_all
+    // on the >PATH_MAX rollback directory, xl.meta.bkp, and xl.meta.overwrite-aborted.
+    let sub_path = format!("{key}/{rollback}");
+    let mut sub_entries = disk
+        .list_dir("", bucket, &sub_path, -1)
+        .await
+        .expect("list_dir on >PATH_MAX rollback dir must succeed");
+    sub_entries.sort();
+    assert_eq!(sub_entries, vec![STORAGE_FORMAT_FILE_BACKUP, crate::disk::OVERWRITE_ABORT_RECEIPT]);
+    let bkp_bytes = disk
+        .read_all(bucket, &format!("{sub_path}/{STORAGE_FORMAT_FILE_BACKUP}"))
+        .await
+        .expect("read_all on >PATH_MAX xl.meta.bkp must succeed");
+    assert_eq!(bkp_bytes.as_ref(), original.as_slice());
+    let receipt_bytes = disk
+        .read_all(bucket, &format!("{sub_path}/{}", crate::disk::OVERWRITE_ABORT_RECEIPT))
+        .await
+        .expect("read_all on >PATH_MAX xl.meta.overwrite-aborted must succeed");
+    let proof = crate::disk::OverwriteRollbackProof::from_metadata(&live, &bkp_bytes);
+    assert_eq!(receipt_bytes.as_ref(), proof.receipt());
+    assert!(
+        disk.read_all(bucket, &format!("{sub_path}/part.1")).await.is_err(),
+        "non-rollback files must not bypass MACOS_PATH_LIMIT in read_all"
+    );
+
+    disk.undo_write_with_namespace_owner(
+        bucket,
+        &key,
+        third,
+        DeleteOptions {
+            undo_write: true,
+            old_data_dir: Some(rollback),
+            expected_overwrite: Some(proof),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect("expected_overwrite replay on >PATH_MAX path must succeed");
+    assert_eq!(fs::read(&metadata).await.expect("read after expected_overwrite undo"), original);
+    let entries = std::fs::read_dir(&object).expect("list object after expected_overwrite cleanup");
+    assert_eq!(
+        entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(),
+        [STORAGE_FORMAT_FILE],
+        "expected_overwrite undo must remove xl.meta.overwrite-aborted and empty rollback dir"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn long_rollback_non_inline_and_inline_to_non_inline_overwrite() {
+    let _mode = durability_mode_override::set(DurabilityMode::Strict);
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-non-inline";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let tmp_base = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+
+    let stage_non_inline = |tmp_key: &str, data_dir: Uuid, payload: &[u8]| {
+        let dir_path = tmp_base.join(tmp_key).join(data_dir.to_string());
+        std::fs::create_dir_all(&dir_path).expect("stage tmp data dir");
+        std::fs::write(dir_path.join("part.1"), payload).expect("stage part.1");
+    };
+
+    // Case 1: valid macOS non-inline object where <object>/<uuid>/part.1 == MACOS_PATH_LIMIT (1016)
+    // and <object>/<old_uuid>/xl.meta.bkp == 1021 (> MACOS_PATH_LIMIT).
+    {
+        // backup_len = object_len + 1 + 36 + 1 + 11 = object_len + 49;
+        // part_len = object_len + 1 + 36 + 1 + 6 = object_len + 44 == MACOS_PATH_LIMIT => backup_len == MACOS_PATH_LIMIT + 5.
+        let key = long_rollback_key_for_backup_len(&base, "ni", os::MACOS_PATH_LIMIT + 5);
+        let object = base.join(&key);
+        let metadata = object.join(STORAGE_FORMAT_FILE);
+        let version = Uuid::new_v4();
+        let old_dd = Uuid::new_v4();
+        stage_non_inline("ni-1", old_dd, b"old-part");
+        let first = test_file_info(&key, version, Some(old_dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "ni-1", first, bucket, &key)
+            .await
+            .expect("initial non-inline write");
+        let original = fs::read(&metadata).await.expect("read original non-inline metadata");
+        assert_eq!(object.join(old_dd.to_string()).join("part.1").as_os_str().len(), os::MACOS_PATH_LIMIT);
+
+        // Post-commit rollback must restore xl.meta, remove new data dir, and keep old part.1.
+        let fail_dd = Uuid::new_v4();
+        stage_non_inline("ni-fail-post", fail_dd, b"fail-part");
+        set_rename_data_fail_after_metadata_commit(&key);
+        let fail_fi = test_file_info(&key, version, Some(fail_dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "ni-fail-post", fail_fi, bucket, &key)
+            .await
+            .expect_err("injected post-commit failure");
+        assert_eq!(fs::read(&metadata).await.expect("restored metadata"), original);
+        assert!(!object.join(fail_dd.to_string()).exists());
+        assert_eq!(
+            fs::read(object.join(old_dd.to_string()).join("part.1"))
+                .await
+                .expect("old part preserved"),
+            b"old-part"
+        );
+
+        // Commit-rename failure must discard backup and restore staged data dir back to tmp.
+        let fail_rename_dd = Uuid::new_v4();
+        stage_non_inline("ni-fail-rename", fail_rename_dd, b"staged-part");
+        let _fail_rename = os::multipart_source_syscall_failures::fail_once(
+            os::multipart_source_syscall_failures::Stage::Rename,
+            &metadata,
+            ErrorKind::Other,
+        );
+        let fail_rename_fi = test_file_info(&key, version, Some(fail_rename_dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "ni-fail-rename", fail_rename_fi, bucket, &key)
+            .await
+            .expect_err("injected commit rename failure");
+        assert!(_fail_rename.was_triggered(), "commit rename failure must trigger");
+        assert_eq!(fs::read(&metadata).await.expect("metadata unchanged"), original);
+        assert!(
+            tmp_base
+                .join("ni-fail-rename")
+                .join(fail_rename_dd.to_string())
+                .join("part.1")
+                .is_file(),
+            "staged data source must be restored on commit rename error"
+        );
+        assert!(!object.join(old_dd.to_string()).join(STORAGE_FORMAT_FILE_BACKUP).exists());
+
+        // Successful non-inline overwrite, undo_write, retry, and backup reclaim.
+        let new_dd = Uuid::new_v4();
+        stage_non_inline("ni-2", new_dd, b"new-part");
+        let second = test_file_info(&key, version, Some(new_dd), None);
+        let resp = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "ni-2", second.clone(), bucket, &key)
+            .await
+            .expect("non-inline overwrite with >MACOS_PATH_LIMIT backup");
+        assert_eq!(resp.rollback_data_dir, Some(old_dd));
+        let backup_dir = object.join(old_dd.to_string());
+        assert!(os::fsync_dir_recorder::was_limited(&backup_dir));
+        assert!(os::fsync_dir_recorder::was_fsynced(&backup_dir));
+
+        disk.undo_write_with_namespace_owner(
+            bucket,
+            &key,
+            second,
+            DeleteOptions {
+                undo_write: true,
+                old_data_dir: Some(old_dd),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("undo non-inline overwrite");
+        assert_eq!(fs::read(&metadata).await.expect("restored metadata"), original);
+        assert!(!object.join(new_dd.to_string()).exists());
+        assert_eq!(
+            fs::read(object.join(old_dd.to_string()).join("part.1"))
+                .await
+                .expect("old part intact after undo"),
+            b"old-part"
+        );
+
+        let final_dd = Uuid::new_v4();
+        stage_non_inline("ni-3", final_dd, b"final-part");
+        let third = test_file_info(&key, version, Some(final_dd), None);
+        let resp = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "ni-3", third, bucket, &key)
+            .await
+            .expect("final non-inline overwrite");
+        assert_eq!(resp.rollback_data_dir, Some(old_dd));
+        let backup = format!("{key}/{old_dd}/{STORAGE_FORMAT_FILE_BACKUP}");
+        disk.delete(bucket, &backup, DeleteOptions::default())
+            .await
+            .expect("reclaim non-inline backup");
+        assert!(!object.join(old_dd.to_string()).join(STORAGE_FORMAT_FILE_BACKUP).exists());
+        assert_eq!(
+            fs::read(object.join(old_dd.to_string()).join("part.1"))
+                .await
+                .expect("old part preserved on reclaim"),
+            b"old-part"
+        );
+    }
+
+    // Case 2: valid inline object overwritten by non-inline at >PATH_MAX backup & data_dir paths.
+    {
+        let key = long_rollback_key_for_backup_len(&base, "in2ni", libc::PATH_MAX as usize + 24);
+        let object = base.join(&key);
+        let metadata = object.join(STORAGE_FORMAT_FILE);
+        let version = Uuid::new_v4();
+        let initial = test_file_info(&key, version, None, Some(Bytes::from_static(b"inline-v1")));
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "in-1", initial, bucket, &key)
+            .await
+            .expect("initial inline write");
+        let original = fs::read(&metadata).await.expect("read initial inline metadata");
+        let old_meta = FileMeta::load(&original).expect("parse initial metadata");
+        let expected_rollback = inline_metadata_rollback_dir(version, &old_meta);
+        let backup_dir = object.join(expected_rollback.to_string());
+
+        // Backup dir fsync failure cleans up synthetic rollback dir and restores >PATH_MAX staged data dir.
+        let fsync_fail_dd = Uuid::new_v4();
+        stage_non_inline("in-fsync-fail", fsync_fail_dd, b"unsynced");
+        os::fsync_dir_recorder::set_failure(&backup_dir, ErrorKind::Other);
+        let unsynced = test_file_info(&key, version, Some(fsync_fail_dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "in-fsync-fail", unsynced, bucket, &key)
+            .await
+            .expect_err("backup dir fsync failure must abort overwrite");
+        assert!(os::fsync_dir_recorder::take_failure(&backup_dir).is_none());
+        assert_eq!(fs::read(&metadata).await.expect("inline metadata unchanged"), original);
+        assert!(
+            tmp_base
+                .join("in-fsync-fail")
+                .join(fsync_fail_dd.to_string())
+                .join("part.1")
+                .is_file(),
+            "staged data dir must be restored from >PATH_MAX destination on backup sync failure"
+        );
+        let entries = std::fs::read_dir(&object).expect("list object after backup sync failure");
+        assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+
+        // Commit-rename failure cleans up synthetic rollback dir and restores >PATH_MAX staged data dir.
+        let rename_fail_dd = Uuid::new_v4();
+        stage_non_inline("in-rename-fail", rename_fail_dd, b"rename-fail");
+        let _fail_rename = os::multipart_source_syscall_failures::fail_once(
+            os::multipart_source_syscall_failures::Stage::Rename,
+            &metadata,
+            ErrorKind::Other,
+        );
+        let rename_fail_fi = test_file_info(&key, version, Some(rename_fail_dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "in-rename-fail", rename_fail_fi, bucket, &key)
+            .await
+            .expect_err("injected commit rename failure on >PATH_MAX inline -> non-inline");
+        assert!(_fail_rename.was_triggered(), "commit rename failure must trigger");
+        assert_eq!(fs::read(&metadata).await.expect("inline metadata unchanged"), original);
+        assert!(
+            tmp_base
+                .join("in-rename-fail")
+                .join(rename_fail_dd.to_string())
+                .join("part.1")
+                .is_file(),
+            "staged data dir must be restored from >PATH_MAX destination on commit rename failure"
+        );
+        let entries = std::fs::read_dir(&object).expect("list object after commit rename failure");
+        assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+
+        // Post-commit rollback removes >PATH_MAX new data dir and synthetic rollback dir.
+        let post_fail_dd = Uuid::new_v4();
+        stage_non_inline("in-post-fail", post_fail_dd, b"rolled-back");
+        set_rename_data_fail_after_metadata_commit(&key);
+        let post_fail = test_file_info(&key, version, Some(post_fail_dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "in-post-fail", post_fail, bucket, &key)
+            .await
+            .expect_err("injected post-commit failure");
+        assert_eq!(fs::read(&metadata).await.expect("restored inline metadata"), original);
+        let entries = std::fs::read_dir(&object).expect("list object after post-commit rollback");
+        assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+
+        // Successful inline -> non-inline overwrite, undo_write with existing >PATH_MAX data dir, retry, and reclaim.
+        let overwrite_dd = Uuid::new_v4();
+        stage_non_inline("in-to-ni-1", overwrite_dd, b"payload-1");
+        let overwrite_fi = test_file_info(&key, version, Some(overwrite_dd), None);
+        let resp = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "in-to-ni-1", overwrite_fi.clone(), bucket, &key)
+            .await
+            .expect("inline -> non-inline overwrite at >PATH_MAX");
+        assert_eq!(resp.rollback_data_dir, Some(expected_rollback));
+
+        disk.undo_write_with_namespace_owner(
+            bucket,
+            &key,
+            overwrite_fi,
+            DeleteOptions {
+                undo_write: true,
+                old_data_dir: Some(expected_rollback),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("undo inline -> non-inline overwrite removing existing >PATH_MAX data dir");
+        assert_eq!(fs::read(&metadata).await.expect("restored inline metadata"), original);
+        let entries = std::fs::read_dir(&object).expect("list object after undo");
+        assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+
+        let final_dd = Uuid::new_v4();
+        stage_non_inline("in-to-ni-2", final_dd, b"payload-2");
+        let final_fi = test_file_info(&key, version, Some(final_dd), None);
+        let resp = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "in-to-ni-2", final_fi, bucket, &key)
+            .await
+            .expect("retry inline -> non-inline overwrite");
+        assert_eq!(resp.rollback_data_dir, Some(expected_rollback));
+        let backup = format!("{key}/{expected_rollback}/{STORAGE_FORMAT_FILE_BACKUP}");
+        disk.delete(bucket, &backup, DeleteOptions::default())
+            .await
+            .expect("reclaim synthetic rollback backup");
+        let mut names = std::fs::read_dir(&object)
+            .expect("list object after reclaim")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected_names = vec![STORAGE_FORMAT_FILE.to_string(), final_dd.to_string()];
+        expected_names.sort();
+        assert_eq!(names, expected_names);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_reclaim_prunes_empty_ancestors_rejects_symlink_and_cleans_hardlink_restore() {
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-reclaim";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+
+    // 1. Reclaim after DeleteObject (xl.meta gone) prunes <object> and empty parent prefixes up to bucket.
+    let key = long_rollback_key_for_backup_len(&base, "reclaim-prune", libc::PATH_MAX as usize + 24);
+    let object = base.join(&key);
+    let metadata = object.join(STORAGE_FORMAT_FILE);
+    let version = Uuid::new_v4();
+    let info = |data| test_file_info(&key, version, None, Some(Bytes::from_static(data)));
+    disk.rename_data(RUSTFS_META_TMP_BUCKET, "prune-1", info(b"old"), bucket, &key)
+        .await
+        .expect("initial write");
+    let second = info(b"new");
+    let committed = disk
+        .rename_data(RUSTFS_META_TMP_BUCKET, "prune-2", second.clone(), bucket, &key)
+        .await
+        .expect("overwrite");
+    let rollback = committed.rollback_data_dir.expect("rollback ID");
+    disk.delete_version(bucket, &key, second, false, DeleteOptions::default())
+        .await
+        .expect("delete object metadata before backup reclaim");
+    assert!(!metadata.exists(), "xl.meta must be gone after delete_version");
+    assert!(object.exists(), "<object> remains while rollback dir is still present");
+
+    let backup = format!("{key}/{rollback}/{STORAGE_FORMAT_FILE_BACKUP}");
+    disk.delete(bucket, &backup, DeleteOptions::default())
+        .await
+        .expect("reclaim backup after DeleteObject");
+    assert!(!object.exists(), "<object> must be pruned once rollback dir is removed");
+    let first_prefix = key.split('/').next().expect("key has prefix segments");
+    assert!(
+        !base.join(first_prefix).exists(),
+        "empty parent prefix directories must be pruned up to bucket"
+    );
+    assert!(base.exists(), "bucket root must remain intact");
+
+    // 2. Symlink <rollback> dir returns DiskError::InvalidPath on reclaim without touching external target.
+    let symlink_key = long_rollback_key_for_backup_len(&base, "reclaim-symlink", libc::PATH_MAX as usize + 20);
+    let symlink_object = base.join(&symlink_key);
+    fs::create_dir_all(&symlink_object).await.expect("create object dir");
+    let outside = tempfile::tempdir().expect("external target");
+    let outside_backup = outside.path().join(STORAGE_FORMAT_FILE_BACKUP);
+    fs::write(&outside_backup, b"external").await.expect("write external file");
+    let rollback_id = Uuid::new_v4();
+    {
+        use rustix::fs::{Mode, OFlags, open, symlinkat};
+        let obj_fd = open(
+            &symlink_object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        symlinkat(outside.path(), &obj_fd, rollback_id.to_string()).expect("create symlink rollback dir");
+    }
+    let symlink_backup = format!("{symlink_key}/{rollback_id}/{STORAGE_FORMAT_FILE_BACKUP}");
+    let err = disk
+        .delete(bucket, &symlink_backup, DeleteOptions::default())
+        .await
+        .expect_err("reclaim must reject symlink rollback dir");
+    assert_eq!(err, DiskError::InvalidPath);
+    assert_eq!(
+        disk.list_dir("", bucket, &format!("{symlink_key}/{rollback_id}"), -1)
+            .await
+            .expect_err("list_dir must reject symlink rollback dir"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(
+        disk.read_all(bucket, &symlink_backup)
+            .await
+            .expect_err("read_all must reject symlink rollback dir"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(fs::read(&outside_backup).await.expect("external file untouched"), b"external");
+
+    // 2b. Symlinked xl.meta.bkp inside a real >PATH_MAX rollback dir is rejected with InvalidPath
+    // on both reclaim and read_all without touching the external target.
+    let symlink_file_id = Uuid::new_v4();
+    {
+        use rustix::fs::{Mode, OFlags, mkdirat, open, openat, symlinkat};
+        let obj_fd = open(
+            &symlink_object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        let name = symlink_file_id.to_string();
+        mkdirat(&obj_fd, name.as_str(), Mode::RWXU).expect("mkdir rollback for symlink file");
+        let rb_fd = openat(
+            &obj_fd,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open rollback for symlink file");
+        symlinkat(&outside_backup, &rb_fd, STORAGE_FORMAT_FILE_BACKUP).expect("create symlink xl.meta.bkp");
+    }
+    let symlink_file_backup = format!("{symlink_key}/{symlink_file_id}/{STORAGE_FORMAT_FILE_BACKUP}");
+    assert_eq!(
+        disk.delete(bucket, &symlink_file_backup, DeleteOptions::default())
+            .await
+            .expect_err("reclaim must reject symlink xl.meta.bkp"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(
+        disk.read_all(bucket, &symlink_file_backup)
+            .await
+            .expect_err("read_all must reject symlink xl.meta.bkp"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(fs::read(&outside_backup).await.expect("external file untouched"), b"external");
+
+    // 2c. Permission error on >PATH_MAX rollback dir maps via to_file_error to FileAccessDenied
+    // instead of leaking raw DiskError::Io(EACCES).
+    let perm_id = Uuid::new_v4();
+    if rustix::process::geteuid().as_raw() != 0 {
+        let perm_key = long_rollback_key_for_backup_len(&base, "reclaim-perm", libc::PATH_MAX as usize + 22);
+        let perm_object = base.join(&perm_key);
+        fs::create_dir_all(&perm_object).await.expect("create perm object dir");
+        let perm_rollback_fd = {
+            use rustix::fs::{Mode, OFlags, fchmod, mkdirat, open, openat};
+            use std::io::Write as _;
+            let obj_fd = open(
+                &perm_object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open perm object dir");
+            let name = perm_id.to_string();
+            mkdirat(&obj_fd, name.as_str(), Mode::RWXU).expect("mkdir perm rollback");
+            let rb_fd = openat(
+                &obj_fd,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open perm rollback");
+            let mut f = std::fs::File::from(
+                openat(
+                    &rb_fd,
+                    STORAGE_FORMAT_FILE_BACKUP,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create perm backup"),
+            );
+            f.write_all(b"meta").expect("write perm backup");
+            drop(f);
+            fchmod(&rb_fd, Mode::RUSR | Mode::XUSR).expect("chmod 0500 rollback dir");
+            rb_fd
+        };
+        let perm_backup = format!("{perm_key}/{perm_id}/{STORAGE_FORMAT_FILE_BACKUP}");
+        let perm_err = disk.delete(bucket, &perm_backup, DeleteOptions::default()).await;
+        rustix::fs::fchmod(&perm_rollback_fd, rustix::fs::Mode::RWXU).expect("restore rollback dir mode");
+        drop(perm_rollback_fd);
+        assert_eq!(
+            perm_err.expect_err("reclaim on read-only rollback dir must fail"),
+            DiskError::FileAccessDenied
+        );
+    }
+    assert!(macos_rollback::split_rollback_dir(&format!("key/{perm_id}")).is_some());
+    assert!(macos_rollback::split_rollback_dir(&format!("key/{perm_id}/")).is_some());
+    assert!(macos_rollback::split_rollback_dir(&format!("key/{perm_id}//")).is_none());
+    assert!(macos_rollback::split_rollback_file(&format!("key/{perm_id}/{STORAGE_FORMAT_FILE_BACKUP}")).is_some());
+    assert!(macos_rollback::split_rollback_file(&format!("key/{perm_id}/{}", crate::disk::OVERWRITE_ABORT_RECEIPT)).is_some());
+    assert!(macos_rollback::split_rollback_file(&format!("key/{perm_id}//{}", STORAGE_FORMAT_FILE_BACKUP)).is_none());
+    assert!(macos_rollback::split_rollback_file(&format!("key/{perm_id}/part.1")).is_none());
+
+    // 3. Hardlinked xl.meta / xl.meta.bkp restore cleans up xl.meta.bkp and <rollback> dir.
+    let hardlink_key = long_rollback_key_for_backup_len(&base, "reclaim-hardlink", libc::PATH_MAX as usize + 18);
+    let hardlink_object = base.join(&hardlink_key);
+    let hardlink_meta = hardlink_object.join(STORAGE_FORMAT_FILE);
+    fs::create_dir_all(&hardlink_object)
+        .await
+        .expect("create hardlink object dir");
+    fs::write(&hardlink_meta, b"same-inode-meta").await.expect("write xl.meta");
+    let hardlink_rollback = Uuid::new_v4();
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, linkat, mkdirat, open, openat};
+        let obj_fd = open(
+            &hardlink_object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open hardlink object dir");
+        let name = hardlink_rollback.to_string();
+        mkdirat(&obj_fd, name.as_str(), Mode::RWXU | Mode::RWXG | Mode::RWXO).expect("mkdir rollback");
+        let rb_fd = openat(
+            &obj_fd,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open rollback");
+        linkat(&obj_fd, STORAGE_FORMAT_FILE, &rb_fd, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty())
+            .expect("hardlink xl.meta to xl.meta.bkp");
+    }
+    restore_metadata_backup(&hardlink_object, &hardlink_meta, hardlink_rollback, &disk.publication_root)
+        .await
+        .expect("restore hardlinked backup");
+    assert_eq!(fs::read(&hardlink_meta).await.expect("xl.meta preserved"), b"same-inode-meta");
+    let entries = std::fs::read_dir(&hardlink_object).expect("list hardlink object dir");
+    assert_eq!(
+        entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(),
+        [STORAGE_FORMAT_FILE],
+        "hardlinked restore must unlink xl.meta.bkp and remove empty rollback dir"
+    );
+
+    // 4. FIFO at >PATH_MAX backup path must fail promptly without hanging on
+    // read_all, read_rollback_file (via expected_overwrite), and live_write_backup.
+    {
+        use rustix::fs::{Mode, OFlags, mkdirat, open};
+        let fifo_key = long_rollback_key_for_backup_len(&base, "reclaim-fifo", libc::PATH_MAX as usize + 16);
+        let fifo_object = base.join(&fifo_key);
+        let fifo_meta = fifo_object.join(STORAGE_FORMAT_FILE);
+        fs::create_dir_all(&fifo_object).await.expect("create fifo object dir");
+        fs::write(&fifo_meta, b"live-meta").await.expect("write live xl.meta");
+        let fifo_id = Uuid::new_v4();
+        let obj_fd = open(
+            &fifo_object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open fifo object dir");
+        mkdirat(&obj_fd, fifo_id.to_string(), Mode::RWXU).expect("create fifo rollback dir");
+        drop(obj_fd);
+        let fifo_rel_in_object = format!("{fifo_id}/{STORAGE_FORMAT_FILE_BACKUP}");
+        assert!(fifo_object.join(&fifo_rel_in_object).as_os_str().len() > libc::PATH_MAX as usize);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .current_dir(&fifo_object)
+                .arg(&fifo_rel_in_object)
+                .status()
+                .expect("run mkfifo for rollback backup fixture")
+                .success(),
+            "mkfifo must succeed"
+        );
+
+        let fifo_backup_rel = format!("{fifo_key}/{fifo_id}/{STORAGE_FORMAT_FILE_BACKUP}");
+        let read_err = tokio::time::timeout(Duration::from_secs(2), disk.read_all(bucket, &fifo_backup_rel))
+            .await
+            .expect("read_all on FIFO backup must not hang")
+            .expect_err("read_all on FIFO backup must fail");
+        assert_eq!(read_err, DiskError::FileCorrupt);
+
+        let dummy_proof = crate::disk::OverwriteRollbackProof::from_metadata(b"live-meta", b"backup");
+        let undo_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            disk.undo_write_with_namespace_owner(
+                bucket,
+                &fifo_key,
+                test_file_info(&fifo_key, Uuid::nil(), None, Some(Bytes::from_static(b"x"))),
+                DeleteOptions {
+                    undo_write: true,
+                    old_data_dir: Some(fifo_id),
+                    expected_overwrite: Some(dummy_proof),
+                    ..Default::default()
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("read_rollback_file on FIFO backup must not hang")
+        .expect_err("read_rollback_file on FIFO backup must fail");
+        assert_eq!(undo_err, DiskError::FileCorrupt);
+
+        let fifo_object_clone = fifo_object.clone();
+        let live_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || delete_recovery::live_write_backup(&fifo_object_clone, fifo_id)),
+        )
+        .await
+        .expect("live_write_backup on FIFO backup must not hang")
+        .expect("spawn_blocking join")
+        .expect_err("live_write_backup on FIFO backup must reject non-regular file");
+        assert_eq!(live_err, DiskError::FileCorrupt);
+    }
+
+    // 5. Overlong object key (object_path.len() > MACOS_PATH_LIMIT) must still be rejected
+    // with FileNameTooLong in both read_all and list_dir instead of bypassing path limits.
+    {
+        let overlong_len = os::MACOS_PATH_LIMIT + 1 - base.as_os_str().len() - 1;
+        let segment = format!("{}/", "é".repeat(48));
+        let mut overlong_key = String::from("overlong/");
+        let remaining = overlong_len - overlong_key.len();
+        overlong_key.push_str(&segment.repeat((remaining - 1) / segment.len()));
+        overlong_key.push_str(&"k".repeat(overlong_len - overlong_key.len()));
+        assert_eq!(base.join(&overlong_key).as_os_str().len(), os::MACOS_PATH_LIMIT + 1);
+        let id = Uuid::new_v4();
+        assert_eq!(
+            disk.read_all(bucket, &format!("{overlong_key}/{id}/{STORAGE_FORMAT_FILE_BACKUP}"))
+                .await
+                .expect_err("read_all must reject overlong object key backup"),
+            DiskError::FileNameTooLong
+        );
+        assert_eq!(
+            disk.read_all(bucket, &format!("{overlong_key}/{id}/{}", crate::disk::OVERWRITE_ABORT_RECEIPT))
+                .await
+                .expect_err("read_all must reject overlong object key receipt"),
+            DiskError::FileNameTooLong
+        );
+        assert_eq!(
+            disk.list_dir("", bucket, &format!("{overlong_key}/{id}"), -1)
+                .await
+                .expect_err("list_dir must reject overlong object key rollback dir"),
+            DiskError::FileNameTooLong
+        );
+    }
 }
 
 #[test]
