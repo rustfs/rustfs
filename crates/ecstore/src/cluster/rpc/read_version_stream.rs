@@ -51,6 +51,8 @@ static GLOBAL: Semaphore = Semaphore::const_new(256);
 // Limit queued callers without reserving any additional response slots.
 static ADMISSION_WAITERS: Semaphore = Semaphore::const_new(256);
 const IDLE: Duration = Duration::from_secs(60);
+// The request body may close just before the server's final HTTP/2 trailers.
+const TRAILER_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Default)]
 pub(super) struct PeerReads {
@@ -67,7 +69,20 @@ struct Session {
     expires: Instant,
 }
 
-fn check_handshake(frame: Option<ReadVersionStreamResponse>, epoch: Option<Uuid>) -> Result<()> {
+fn is_tls_retirement(status: &Status) -> bool {
+    status.code() == Code::Aborted && status.message() == rustfs_protos::READ_STREAM_TLS_RETIRED
+}
+
+fn handshake_error(status: Status, epoch: Option<Uuid>) -> DiskError {
+    if epoch.is_some() && is_tls_retirement(&status) {
+        DiskError::DiskOngoingReq
+    } else {
+        status.into()
+    }
+}
+
+fn check_handshake(frame: std::result::Result<Option<ReadVersionStreamResponse>, Status>, epoch: Option<Uuid>) -> Result<()> {
+    let frame = frame.map_err(|status| handshake_error(status, epoch))?;
     if let (
         Some(_),
         Some(ReadVersionStreamResponse {
@@ -110,10 +125,10 @@ impl Session {
             .ok_or_else(|| Status::unavailable("read stream not connected"))?;
         let sender = match response {
             Err(status) if status.code() == Code::Unimplemented => None,
-            Err(status) => return Err(status.into()),
+            Err(status) => return Err(handshake_error(status, epoch)),
             Ok(response) => {
                 let mut inbound = response.into_inner();
-                check_handshake(inbound.message().await?, epoch)?;
+                check_handshake(inbound.message().await, epoch)?;
                 let (tx, rx) = mpsc::channel(WINDOW);
                 spawn_background_monitor(tracing::Span::none(), drive(rx, wire, inbound));
                 Some(tx)
@@ -300,8 +315,14 @@ async fn drive(
     let mut pending = HashMap::<u64, Pending>::with_capacity(WINDOW);
     let mut sequence = 0_u64;
     let mut accepting = true;
+    let mut unsent = None;
     let error = loop {
+        let timer = match &unsent {
+            Some((_, deadline)) => tokio::time::sleep_until(*deadline),
+            None => tokio::time::sleep(IDLE),
+        };
         tokio::select! {
+            biased;
             response = inbound.next() => {
                 let frame = match response {
                     Some(Ok(frame)) => frame,
@@ -342,30 +363,36 @@ async fn drive(
                 call.frame.timeout_ms = u32::try_from(remaining.min(READ_STREAM_LIFETIME).as_millis()).unwrap_or(u32::MAX).max(1);
                 metrics::histogram!("rustfs_read_version_stream_queue_seconds").record(call.queued.elapsed().as_secs_f64());
                 if wire.try_send(call.frame).is_err() {
-                    break Status::unavailable("read stream sender closed");
+                    // Keep the waiter alive but outside the response ID map:
+                    // no response can legitimately name this unsent request.
+                    calls.close();
+                    accepting = false;
+                    unsent = Some((call.pending, Instant::now() + TRAILER_GRACE));
+                    continue;
                 }
                 event("request");
                 pending.insert(id, call.pending);
                 metrics::histogram!("rustfs_read_version_stream_inflight").record(pending.len() as f64);
             }
-            () = tokio::time::sleep(IDLE) => break Status::unavailable("read stream idle"),
+            () = timer => break Status::unavailable(if unsent.is_some() { "read stream sender closed" } else { "read stream idle" }),
         }
-        if !accepting && pending.is_empty() {
+        if !accepting && pending.is_empty() && unsent.is_none() {
             return;
         }
     };
     calls.close();
     // A graceful generation drain is not a drive fault. No request with
     // an uncertain dispatch state may be replayed on the unary path.
-    let completion = if error.code() == Code::Aborted && error.message() == rustfs_protos::READ_STREAM_TLS_RETIRED {
+    let completion = if is_tls_retirement(&error) {
         Ok(Outcome::Busy(true))
     } else {
         Err(error)
     };
-    for item in pending.into_values() {
+    for item in pending.into_values().chain(unsent.map(|(item, _)| item)) {
         let _ = item.tx.send(completion.clone());
     }
-    while let Ok(call) = calls.try_recv() {
+    // Reservations obtained just before close can still enqueue a call.
+    while let Some(call) = calls.recv().await {
         let _ = call.pending.tx.send(completion.clone());
     }
 }
@@ -455,6 +482,77 @@ mod tests {
         })
         .await
         .expect("bounded drain");
+    }
+
+    #[tokio::test]
+    async fn read_version_stream_wire_close_preserves_retirement_under_load() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (reads, mut calls, _) = saturated_peer();
+            // Start with the same empty session that a successful handshake publishes.
+            while calls.try_recv().is_ok() {}
+            let (wire, mut sent) = mpsc::channel(WINDOW);
+            let (incoming, replies) = mpsc::channel(WINDOW);
+            let mut driver = std::pin::pin!(drive(calls, wire, ReceiverStream::new(replies)));
+            let read = || reads.read(PEER, ReadStreamMode::Auto, ReadVersionRequest::default(), Instant::now() + IDLE);
+            let mut first = std::pin::pin!(read());
+            let mut second = std::pin::pin!(read());
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            assert!(futures::poll!(&mut driver).is_pending());
+            assert_eq!(sent.try_recv().expect("first dispatched").request_id, 1);
+            assert_eq!(sent.try_recv().expect("second dispatched").request_id, 2);
+            drop(sent);
+            let mut dequeued = std::pin::pin!(read());
+            let mut queued = std::pin::pin!(read());
+            assert!(futures::poll!(&mut dequeued).is_pending());
+            assert!(futures::poll!(&mut queued).is_pending());
+            assert!(futures::poll!(&mut driver).is_pending(), "wait for the retirement trailer");
+            incoming.send(Ok(response(2))).await.expect("last valid response");
+            incoming
+                .send(Err(Status::aborted(rustfs_protos::READ_STREAM_TLS_RETIRED)))
+                .await
+                .expect("retire");
+            driver.await;
+            assert_eq!(
+                second.await.expect("completed").expect("no fallback").file_info_bin.as_ref(),
+                &2u64.to_be_bytes()
+            );
+            for result in [first.await, dequeued.await, queued.await] {
+                assert!(matches!(result, Err(DiskError::DiskOngoingReq)), "{result:?}");
+            }
+        })
+        .await
+        .expect("bounded retirement");
+    }
+
+    #[tokio::test]
+    async fn read_version_stream_ready_trailer_wins_over_closed_wire() {
+        let (tx, rx) = mpsc::channel(WINDOW);
+        let (wire, sent) = mpsc::channel(WINDOW);
+        drop(sent);
+        let (read, waiter) = call();
+        tx.try_send(read).expect("queue");
+        let trailer = Status::unauthenticated("expired");
+        drive(rx, wire, tokio_stream::iter([Err(trailer)])).await;
+        assert_eq!(
+            waiter.await.expect("queued result").expect_err("auth rejection").code(),
+            Code::Unauthenticated
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_version_stream_wire_close_without_trailer_has_a_fixed_deadline() {
+        let (tx, rx) = mpsc::channel(WINDOW);
+        let (wire, sent) = mpsc::channel(WINDOW);
+        drop(sent);
+        let (read, waiter) = call();
+        tx.try_send(read).expect("queue");
+        let start = Instant::now();
+        tokio::time::timeout(TRAILER_GRACE * 2, drive(rx, wire, futures::stream::pending()))
+            .await
+            .expect("bounded trailer wait");
+        assert!(start.elapsed() >= TRAILER_GRACE);
+        assert_eq!(waiter.await.expect("retained waiter").expect_err("timeout").code(), Code::Unavailable);
     }
 
     #[tokio::test]
@@ -624,6 +722,26 @@ mod tests {
     }
 
     #[test]
+    fn read_version_stream_retirement_before_ready_requires_exact_status_and_epoch() {
+        let retired = || Status::aborted(rustfs_protos::READ_STREAM_TLS_RETIRED);
+        let epoch = Some(Uuid::new_v4());
+        let busy = check_handshake(Err(retired()), epoch).expect_err("retired before ready");
+        assert!(matches!(busy, DiskError::DiskOngoingReq));
+        assert!(
+            fallback(ReadStreamMode::Auto, "session_busy", busy)
+                .expect("safe fallback")
+                .is_none()
+        );
+        assert!(matches!(check_handshake(Err(retired()), None), Err(DiskError::Io(_))));
+        for status in [
+            Status::aborted("other"),
+            Status::unauthenticated(rustfs_protos::READ_STREAM_TLS_RETIRED),
+        ] {
+            assert!(matches!(check_handshake(Err(status), epoch), Err(DiskError::Io(_))));
+        }
+    }
+
+    #[test]
     fn read_version_stream_capacity_is_only_retryable_before_dispatch() {
         let frame = |request_id| {
             Some(ReadVersionStreamResponse {
@@ -632,7 +750,7 @@ mod tests {
             })
         };
         let epoch = Some(Uuid::new_v4());
-        let busy = check_handshake(frame(0), epoch).expect_err("capacity");
+        let busy = check_handshake(Ok(frame(0)), epoch).expect_err("capacity");
         assert!(matches!(busy, DiskError::DiskOngoingReq));
         assert!(
             fallback(ReadStreamMode::Auto, "session_busy", busy)
@@ -643,8 +761,8 @@ mod tests {
             fallback(ReadStreamMode::On, "session_busy", DiskError::DiskOngoingReq),
             Err(DiskError::DiskOngoingReq)
         ));
-        assert!(matches!(check_handshake(frame(1), epoch), Err(DiskError::Io(_))));
-        assert!(matches!(check_handshake(frame(0), None), Err(DiskError::Io(_))));
+        assert!(matches!(check_handshake(Ok(frame(1)), epoch), Err(DiskError::Io(_))));
+        assert!(matches!(check_handshake(Ok(frame(0)), None), Err(DiskError::Io(_))));
     }
 
     #[test]
