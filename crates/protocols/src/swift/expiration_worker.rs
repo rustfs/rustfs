@@ -1343,11 +1343,10 @@ impl ExpirationWorker {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let start_time = SystemTime::now();
-        let now = start_time
+        let start_time = tokio::time::Instant::now();
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("operation should succeed")
-            .as_secs();
+            .map_or(0, |duration| duration.as_secs());
 
         debug!(
             event = EVENT_SWIFT_EXPIRATION_ITERATION_SUMMARY,
@@ -1524,15 +1523,14 @@ impl ExpirationWorker {
             }
         }
 
-        // Update metrics
-        let duration = SystemTime::now()
-            .duration_since(start_time)
-            .expect("operation should succeed");
+        // Update metrics using a monotonic clock so a wall-clock step cannot
+        // panic the shared expiration worker.
+        let duration = start_time.elapsed();
         let mut m = metrics.write().await;
         m.objects_scanned += scanned_count;
         m.objects_deleted += deleted_count;
         m.scan_iterations += 1;
-        m.last_scan_duration_ms = duration.as_millis() as u64;
+        m.last_scan_duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         m.queue_size = priority_queue.read().await.len();
 
         info!(
@@ -1818,8 +1816,7 @@ mod tests {
     fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("system time should be after unix epoch")
-            .as_secs()
+            .map_or(0, |duration| duration.as_secs())
     }
 
     fn metadata_with_delete_at(delete_at: u64) -> ExpiringObjectSnapshot {

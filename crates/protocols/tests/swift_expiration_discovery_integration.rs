@@ -337,6 +337,43 @@ fn archived_versions_do_not_inherit_live_expiration() {
             .await
             .expect("enable versioning for archived expiration test");
 
+        // Restoring a pre-existing archived version that still carries an
+        // expired x-delete-at must not re-enqueue expiration on the live copy.
+        let restore_object = "restore-expiring.txt";
+        let restore_archive_name = versioning::generate_version_name(live_container, restore_object);
+        let restore_archive_key = object::ObjectKeyMapper::swift_to_s3_key(&restore_archive_name)
+            .expect("archive version name should map to an S3 key");
+        let expired_delete_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            .saturating_sub(60);
+        let restore_opts = ObjectOptions {
+            user_defined: HashMap::from([("x-delete-at".to_string(), expired_delete_at.to_string())]),
+            ..Default::default()
+        };
+        let mut restore_reader = PutObjReader::from_vec(b"archived-before-fix".to_vec());
+        env.ecstore
+            .put_object(&archive_bucket, &restore_archive_key, &mut restore_reader, &restore_opts)
+            .await
+            .expect("seed archived version carrying x-delete-at");
+        assert!(
+            versioning::restore_previous_version(&account, live_container, restore_object, archive_container, &creds)
+                .await
+                .expect("restore archived version"),
+            "archived version should be restored"
+        );
+        let restored_info = object::head_object(&account, live_container, restore_object, &creds)
+            .await
+            .expect("restored live object should exist");
+        assert!(
+            restored_info
+                .user_defined
+                .keys()
+                .all(|key| !key.eq_ignore_ascii_case("x-delete-at")),
+            "restored live object must not inherit the archived x-delete-at metadata"
+        );
+
         let first_worker = start_global_expiration_worker(CancellationToken::new()).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
 

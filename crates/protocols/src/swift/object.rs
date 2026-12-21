@@ -1313,8 +1313,9 @@ pub async fn copy_object(
     .await
 }
 
-/// Copy an archived version without inheriting the live object's expiration.
-/// Archived versions are version history and must not remain expiration-tracked.
+/// Copy a version without carrying its expiration metadata into the
+/// destination. Used for version-archive writes and restores so stale
+/// `x-delete-at` values never expire version history or a restored live object.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn copy_object_without_expiration(
     src_account: &str,

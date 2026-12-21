@@ -2200,7 +2200,7 @@ pub async fn get_tagging_config(bucket: &str) -> Result<(Tagging, OffsetDateTime
 /// bucket as untagged.
 pub async fn get_authoritative_tagging_config(bucket: &str) -> Result<Option<Tagging>> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
-    let bucket_meta_sys = bucket_meta_sys_lock.read().await;
+    let bucket_meta_sys = bucket_meta_sys_lock.read().await.clone();
 
     bucket_meta_sys.get_authoritative_tagging_config(bucket).await
 }
@@ -4259,13 +4259,25 @@ impl BucketMetadataSys {
     }
 
     pub async fn get_authoritative_tagging_config(&self, bucket: &str) -> Result<Option<Tagging>> {
-        let bm = match self.get_metadata_authority(bucket).await? {
+        // Read disk authority under a namespace read lock rather than trusting
+        // a peer's possibly stale metadata_map cache: peer tagging updates are
+        // notified asynchronously, and treating a stale cached absence as truth
+        // lets expiration discovery scan a newly enabled archive container.
+        let bm = match self
+            .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+            .await?
+        {
             BucketMetadataAuthority::Authoritative(bm) => bm,
             BucketMetadataAuthority::Fabricated => return Err(Error::other("bucket tagging metadata is not authoritative")),
             BucketMetadataAuthority::MissingBucket => return Err(Error::ConfigNotFound),
         };
+        let tagging_config = match bm.tagging_config.as_ref() {
+            Some(config) => Some(config.clone()),
+            None if !bm.tagging_config_xml.is_empty() => super::utils::deserialize::<Tagging>(&bm.tagging_config_xml).ok(),
+            None => None,
+        };
 
-        match ConfigState::of(&bm.tagging_config_xml, &bm.tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)? {
+        match ConfigState::of(&bm.tagging_config_xml, &tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)? {
             Some(config) => Ok(Some(config.clone())),
             None => Ok(None),
         }
@@ -7452,7 +7464,7 @@ mod tests {
         use crate::bucket::metadata::BUCKET_TAGGING_CONFIG;
 
         let (dirs, ecstore) = isolated_store_over_temp_disks().await;
-        let sys = BucketMetadataSys::new(ecstore);
+        let sys = BucketMetadataSys::new(ecstore.clone());
 
         let lazy_bucket = "authoritative-tagging-lazy";
         let raw = br#"<Tagging><TagSet><Tag><Key>swift-versions-location</Key><Value>archive</Value></Tag></TagSet></Tagging>"#;
@@ -7465,6 +7477,26 @@ mod tests {
             .expect("tagging must be present");
         assert!(
             tagging
+                .tag_set
+                .iter()
+                .any(|tag| { tag.key.as_deref() == Some("swift-versions-location") && tag.value.as_deref() == Some("archive") })
+        );
+
+        // A peer whose in-memory metadata_map is stale must read the current
+        // disk tagging rather than trusting the cached absence.
+        let stale_peer = BucketMetadataSys::new(ecstore.clone());
+        stale_peer
+            .metadata_map
+            .write()
+            .await
+            .insert(lazy_bucket.to_string(), Arc::new(BucketMetadata::new(lazy_bucket)));
+        let peer_tagging = stale_peer
+            .get_authoritative_tagging_config(lazy_bucket)
+            .await
+            .expect("authoritative read must consult disk despite stale cache")
+            .expect("disk tagging must not be hidden by a stale cached absence");
+        assert!(
+            peer_tagging
                 .tag_set
                 .iter()
                 .any(|tag| { tag.key.as_deref() == Some("swift-versions-location") && tag.value.as_deref() == Some("archive") })
