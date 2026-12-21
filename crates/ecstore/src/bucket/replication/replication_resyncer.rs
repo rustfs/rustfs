@@ -3737,8 +3737,9 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                     let keeps_result = match owed.as_ref() {
                         // The last status of the marker is never dropped.
                         Some(owed) => owed.contains(&target.arn) || (recorded && !others),
-                        // A manual resync names its target itself.
-                        None => recorded || resync_marker.is_some(),
+                        // A marker without any status has not lost one, and a
+                        // manual resync names its target itself.
+                        None => recorded || previous_state.targets.is_empty() || resync_marker.is_some(),
                     };
                     if keeps_result {
                         continue;
@@ -11466,6 +11467,40 @@ mod tests {
                 }
             }
         }
+        lab.stop();
+    }
+
+    /// A marker from before its rule has no status at all. The result of its
+    /// first target is recorded, with the version id that the target assigned,
+    /// even if the configuration cannot be read by then: nothing else would
+    /// keep the marker from being sent again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_marker_without_a_status_records_its_first_target() {
+        use ReplicationStatusType::Completed;
+        use std::sync::atomic::Ordering;
+
+        let mut lab = MarkerLab::new().await;
+        lab.set_rule(Some(true)).await;
+        let mut work = lab.queue(MarkerPath::Heal, HashMap::new(), HashMap::new()).await;
+        work.task.heal_target_arns = vec![lab.old.client.arn.clone()];
+        lab.old.holding.store(true, Ordering::SeqCst);
+        let attempt = lab.start(&work);
+        while lab.deletes().1 == 0 {
+            tokio::time::sleep(TokioDuration::from_millis(5)).await;
+        }
+        lab.set_rule(None).await;
+        lab.old.holding.store(false, Ordering::SeqCst);
+        assert_eq!(attempt.await.expect("marker attempt"), DeleteReplicationAttempt::Completed);
+        let source = lab.source(&work).await;
+        assert_eq!(source.targets, HashMap::from([(lab.old.client.arn.clone(), Completed)]));
+        assert_eq!(
+            source
+                .target_delete_marker_version_ids
+                .get(&lab.old.client.arn)
+                .map(String::as_str),
+            Some("assigned")
+        );
         lab.stop();
     }
 
