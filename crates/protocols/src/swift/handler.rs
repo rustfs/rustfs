@@ -748,8 +748,15 @@ async fn handle_authenticated_request(
                     if let Some(manifest_value) = headers.get("x-object-manifest")
                         && let Ok(manifest_str) = manifest_value.to_str()
                     {
-                        return dlo::handle_dlo_register(&account, &container, &object, manifest_str, &Some(credentials.clone()))
-                            .await;
+                        return dlo::handle_dlo_register(
+                            &account,
+                            &container,
+                            &object,
+                            manifest_str,
+                            &headers,
+                            &Some(credentials.clone()),
+                        )
+                        .await;
                     }
 
                     let object_size = object::validate_put_request(&container, &headers)?;
@@ -1014,7 +1021,7 @@ async fn handle_authenticated_request(
                     if let Some(query) = parts.uri.query()
                         && query.contains("multipart-manifest=delete")
                     {
-                        return slo::handle_slo_delete(&account, &container, &object, &creds_opt).await;
+                        return slo::handle_slo_delete(&account, &container, &object, &headers, &creds_opt).await;
                     }
 
                     // Check if versioning is enabled

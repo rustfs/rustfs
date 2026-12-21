@@ -38,7 +38,9 @@ use rustfs_protocols::swift::bulk::{
     ArchiveFormat, BulkDeleteResponse, BulkExtractLimits, BulkExtractResponse, handle_bulk_delete, handle_bulk_extract,
     handle_bulk_extract_with_limits,
 };
-use rustfs_protocols::swift::container::{ContainerMapper, get_container_metadata, list_objects, update_container_metadata};
+use rustfs_protocols::swift::container::{
+    ContainerMapper, get_container_metadata, list_objects, set_container_acl, update_container_metadata,
+};
 use rustfs_protocols::swift::dlo::handle_dlo_register;
 use rustfs_protocols::swift::formpost::{generate_signature, handle_formpost};
 use rustfs_protocols::swift::handler::{SwiftRequestBody, SwiftService};
@@ -80,6 +82,16 @@ fn keystone_user_credentials(project_id: &str, user_id: &str) -> Credentials {
         claims: Some(claims),
         ..Default::default()
     }
+}
+
+fn keystone_admin_credentials(project_id: &str) -> Credentials {
+    let mut credentials = keystone_user_credentials(project_id, "project-admin");
+    credentials
+        .claims
+        .as_mut()
+        .expect("Keystone claims")
+        .insert("keystone_roles".to_string(), json!(["admin"]));
+    credentials
 }
 
 type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
@@ -226,6 +238,8 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             "acl-readonly",
             "acl-writable",
             "acl-user-scoped",
+            "ghsa-owned",
+            "ghsa-protected",
         ];
         let mut buckets = Vec::with_capacity(containers.len());
         for c in containers {
@@ -246,6 +260,11 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
         Box::pin(scenario_copy_object_destination_quota(&account, &creds)).await;
         Box::pin(ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id, &account, &creds)).await;
         Box::pin(ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id, &account, &creds)).await;
+        Box::pin(ghsa_5vv7_swift_user_metadata_is_inert(&account, &creds)).await;
+        Box::pin(ghsa_5vv7_r7jv_3rx3_swift_slo_dlo_enforce_segment_container_acls(
+            project_id, &account, &creds,
+        ))
+        .await;
     }));
     runtime.block_on(handle).expect("hardening integration task panicked");
 }
@@ -639,14 +658,28 @@ async fn scenario_dlo_register_quota(account: &str, creds: &Credentials) {
         .await
         .expect("set quota-dlo metadata");
 
-    let resp = handle_dlo_register(account, "quota-dlo", "dlo-1", "quota-copy-src/seg", &Some(creds.clone()))
-        .await
-        .expect("first DLO registration fits count=1");
+    let resp = handle_dlo_register(
+        account,
+        "quota-dlo",
+        "dlo-1",
+        "quota-copy-src/seg",
+        &HeaderMap::new(),
+        &Some(creds.clone()),
+    )
+    .await
+    .expect("first DLO registration fits count=1");
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    let err = handle_dlo_register(account, "quota-dlo", "dlo-2", "quota-copy-src/seg", &Some(creds.clone()))
-        .await
-        .expect_err("second DLO registration must exceed count=1 quota");
+    let err = handle_dlo_register(
+        account,
+        "quota-dlo",
+        "dlo-2",
+        "quota-copy-src/seg",
+        &HeaderMap::new(),
+        &Some(creds.clone()),
+    )
+    .await
+    .expect_err("second DLO registration must exceed count=1 quota");
     assert!(matches!(err, SwiftError::RequestEntityTooLarge(_)));
 }
 
@@ -867,7 +900,7 @@ async fn scenario_copy_object_destination_quota(account: &str, creds: &Credentia
 
     // Credential-less DLO registration and put_object_with_metadata must fail closed
     // with 401 Unauthorized rather than bypassing container quotas.
-    let err = handle_dlo_register(account, "quota-dlo", "unauth-dlo", "quota-copy-src/seg", &None)
+    let err = handle_dlo_register(account, "quota-dlo", "unauth-dlo", "quota-copy-src/seg", &HeaderMap::new(), &None)
         .await
         .expect_err("credential-less DLO registration must be rejected");
     assert!(matches!(err, SwiftError::Unauthorized(_)));
@@ -883,6 +916,364 @@ async fn scenario_copy_object_destination_quota(account: &str, creds: &Credentia
     .await
     .expect_err("credential-less put_object_with_metadata must be rejected");
     assert!(matches!(err, SwiftError::Unauthorized(_)));
+}
+
+/// GHSA-5vv7-r7jv-3rx3: metadata on ordinary objects must not enable large object handling.
+async fn ghsa_5vv7_swift_user_metadata_is_inert(account: &str, creds: &Credentials) {
+    let container = "ghsa-owned";
+    let source = format!("/v1/{account}/{container}/ordinary");
+    let destination = format!("/{container}/ordinary-copy");
+    let payload = b"ordinary data";
+    for (method, prefix, key, expected) in [
+        (Method::PUT, "parts/put", "ordinary", StatusCode::CREATED),
+        (Method::POST, "parts/post", "ordinary", StatusCode::NO_CONTENT),
+        (
+            Method::from_bytes(b"COPY").expect("COPY method"),
+            "parts/copy",
+            "ordinary-copy",
+            StatusCode::CREATED,
+        ),
+    ] {
+        let mut headers = vec![
+            ("x-object-meta-x-object-manifest", prefix),
+            ("x-object-meta-x-swift-slo", "true"),
+        ];
+        let len = payload.len().to_string();
+        let mut body = Vec::new();
+        if method == Method::PUT {
+            headers.push(("content-length", len.as_str()));
+            body.extend_from_slice(payload);
+        } else if method.as_str() == "COPY" {
+            headers.push(("destination", destination.as_str()));
+        }
+        let (status, _) = send_swift_http(method, &source, &headers, body, Some(creds.clone())).await;
+        assert_eq!(status, expected, "write ordinary metadata for {prefix}");
+        let info = head_object(account, container, key, creds)
+            .await
+            .expect("read stored metadata");
+        for (name, value) in [("x-object-manifest", prefix), ("x-swift-slo", "true")] {
+            assert!(!info.user_defined.contains_key(name), "{prefix} stored a bare control field");
+            assert_eq!(info.user_defined.get(&format!("x-amz-meta-{name}")).map(String::as_str), Some(value));
+        }
+        let uri = format!("/v1/{account}/{container}/{key}");
+        let (status, bytes) = send_swift_http(Method::GET, &uri, &[], Vec::new(), Some(creds.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, payload, "{prefix} must leave the ordinary body readable");
+    }
+
+    let (status, _) = send_swift_http(
+        Method::DELETE,
+        &format!("{source}?multipart-manifest=delete"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "ordinary objects are not SLO markers");
+    head_object(account, container, "ordinary", creds)
+        .await
+        .expect("ordinary object must survive");
+}
+
+/// GHSA-5vv7-r7jv-3rx3: SLO and DLO segment access must enforce the segment
+/// container's own ACL, not only the manifest container's ACL.
+async fn ghsa_5vv7_r7jv_3rx3_swift_slo_dlo_enforce_segment_container_acls(project_id: &str, account: &str, creds: &Credentials) {
+    let owned = "ghsa-owned";
+    let protected = "ghsa-protected";
+    let deny_acl = "AUTH_a_different_project";
+
+    // Seed an SLO segment, a same-container control segment, and DLO segments before
+    // restricting the protected container's ACLs.
+    let secret = b"top-secret-segment".to_vec();
+    let secret_etag = put_object(
+        account,
+        protected,
+        "slo-secret",
+        creds,
+        Cursor::new(secret.clone()),
+        &headers_with_len(secret.len()),
+    )
+    .await
+    .expect("seed protected SLO segment");
+    let control = b"public-control-segment".to_vec();
+    let control_etag = put_object(
+        account,
+        owned,
+        "slo-control",
+        creds,
+        Cursor::new(control.clone()),
+        &headers_with_len(control.len()),
+    )
+    .await
+    .expect("seed same-container SLO control segment");
+    let dlo_one = b"dlo-secret-1".to_vec();
+    let dlo_two = b"dlo-secret-2".to_vec();
+    put_object(
+        account,
+        protected,
+        "dlo/001",
+        creds,
+        Cursor::new(dlo_one.clone()),
+        &headers_with_len(dlo_one.len()),
+    )
+    .await
+    .expect("seed protected DLO segment 1");
+    put_object(
+        account,
+        protected,
+        "dlo/002",
+        creds,
+        Cursor::new(dlo_two.clone()),
+        &headers_with_len(dlo_two.len()),
+    )
+    .await
+    .expect("seed protected DLO segment 2");
+
+    let manifest = serde_json::to_vec(&json!({
+        "segments": [{
+            "path": format!("/{protected}/slo-secret"),
+            "size_bytes": secret.len(),
+            "etag": secret_etag.trim_matches('"')
+        }]
+    }))
+    .expect("serialize protected SLO manifest");
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/{owned}/slo-manifest?multipart-manifest=put"),
+        &[("content-length", &manifest.len().to_string())],
+        manifest,
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "precondition: SLO manifest creation with open ACLs");
+
+    let control_manifest = serde_json::to_vec(&json!({
+        "segments": [{
+            "path": format!("/{owned}/slo-control"),
+            "size_bytes": control.len(),
+            "etag": control_etag.trim_matches('"')
+        }]
+    }))
+    .expect("serialize control SLO manifest");
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/{owned}/slo-control-manifest?multipart-manifest=put"),
+        &[("content-length", &control_manifest.len().to_string())],
+        control_manifest,
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "precondition: same-container control manifest");
+
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/{owned}/dlo-manifest"),
+        &[("x-object-manifest", &format!("{protected}/dlo/")), ("content-length", "0")],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "precondition: DLO registration with open ACL");
+
+    // Deny all access to the protected container for this project. The manifest
+    // container stays writable/readable with its default empty ACL.
+    let (status, _) = send_swift_http(
+        Method::POST,
+        &format!("/v1/{account}/{protected}"),
+        &[("x-container-read", deny_acl), ("x-container-write", deny_acl)],
+        Vec::new(),
+        Some(keystone_admin_credentials(project_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "restrict protected container ACLs");
+
+    // Negative controls: direct reads/deletes on the protected container are denied.
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _) = send_swift_http(
+            method,
+            &format!("/v1/{account}/{protected}/slo-secret"),
+            &[],
+            Vec::new(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "direct protected-container access must stay denied");
+    }
+
+    // SLO GET and DELETE reach segments in another container and must apply that
+    // container's read/write ACL.
+    let (status, _) = send_swift_http(
+        Method::GET,
+        &format!("/v1/{account}/{owned}/slo-manifest"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "SLO GET must not bypass segment-container read ACL");
+
+    let (status, _) = send_swift_http(
+        Method::DELETE,
+        &format!("/v1/{account}/{owned}/slo-manifest?multipart-manifest=delete"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "SLO DELETE must not bypass segment-container write ACL");
+    assert!(
+        head_object(account, protected, "slo-secret", creds).await.is_ok(),
+        "denied SLO segment delete must leave the protected segment intact"
+    );
+
+    // A new manifest referencing the restricted container must be rejected before
+    // its segments are probed for size/ETag.
+    let probe_manifest = serde_json::to_vec(&json!({
+        "segments": [{
+            "path": format!("/{protected}/slo-secret"),
+            "size_bytes": secret.len(),
+            "etag": "00000000000000000000000000000000"
+        }]
+    }))
+    .expect("serialize probe manifest");
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/{owned}/slo-probe?multipart-manifest=put"),
+        &[("content-length", &probe_manifest.len().to_string())],
+        probe_manifest,
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "SLO manifest PUT must authorize segment containers before HEAD validation"
+    );
+    assert!(
+        head_object(account, owned, "slo-probe.slo-manifest", creds).await.is_err(),
+        "rejected SLO manifest PUT must not store the manifest"
+    );
+
+    // DLO GET must apply the referenced segment container's read ACL.
+    let (status, _) = send_swift_http(
+        Method::GET,
+        &format!("/v1/{account}/{owned}/dlo-manifest"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "DLO GET must not bypass segment-container read ACL");
+
+    // DLO registration is rejected up front once the segment container denies read.
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/{owned}/dlo-denied"),
+        &[("x-object-manifest", &format!("{protected}/dlo/")), ("content-length", "0")],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "DLO registration must require segment-container read ACL");
+    assert!(
+        head_object(account, owned, "dlo-denied", creds).await.is_err(),
+        "rejected DLO registration must not store a marker object"
+    );
+
+    let copy_dlo = async || {
+        send_swift_http(
+            Method::from_bytes(b"COPY").expect("COPY method"),
+            &format!("/v1/{account}/{owned}/dlo-manifest"),
+            &[("destination", &format!("/{owned}/dlo-copy"))],
+            Vec::new(),
+            Some(creds.clone()),
+        )
+        .await
+        .0
+    };
+    assert_eq!(copy_dlo().await, StatusCode::FORBIDDEN, "COPY must authorize the propagated DLO pointer");
+    assert!(matches!(
+        head_object(account, owned, "dlo-copy", creds).await,
+        Err(SwiftError::NotFound(_))
+    ));
+
+    // The same-container control remains readable.
+    let (status, body) = send_swift_http(
+        Method::GET,
+        &format!("/v1/{account}/{owned}/slo-control-manifest"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-container SLO GET must remain allowed");
+    assert_eq!(body, control, "same-container SLO GET must return the control segment");
+
+    // Grant only read access. A DELETE that mistakenly checks the read ACL would now succeed.
+    set_container_acl(account, protected, Some(account), Some(deny_acl), creds)
+        .await
+        .expect("grant segment read only");
+    assert_eq!(copy_dlo().await, StatusCode::CREATED);
+    let request = async |method: Method, key: &str| {
+        send_swift_http(method, &format!("/v1/{account}/{owned}/{key}"), &[], Vec::new(), Some(creds.clone())).await
+    };
+    let (status, body) = request(Method::GET, "dlo-copy").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, [dlo_one, dlo_two].concat());
+
+    let mixed = serde_json::to_vec(&json!({
+        "segments": [
+            {"path": format!("/{owned}/slo-control"), "size_bytes": control.len(), "etag": control_etag.trim_matches('"')},
+            {"path": format!("/{protected}/slo-secret"), "size_bytes": secret.len(), "etag": secret_etag.trim_matches('"')}
+        ]
+    }))
+    .expect("serialize mixed SLO manifest");
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/{owned}/slo-mixed?multipart-manifest=put"),
+        &[("content-length", &mixed.len().to_string())],
+        mixed,
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "segment read access permits registration");
+
+    for (key, expected) in [
+        ("slo-manifest", secret.clone()),
+        ("slo-mixed", [control.as_slice(), secret.as_slice()].concat()),
+    ] {
+        let (status, body) = request(Method::GET, key).await;
+        assert_eq!(status, StatusCode::OK, "{key} must allow segment reads");
+        assert_eq!(body, expected);
+        let (status, _) = request(Method::DELETE, &format!("{key}?multipart-manifest=delete")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key} requires write access to every segment");
+        // Reassemble the entire object to verify that no segment or manifest was deleted,
+        // including the writable first segment before the denied second segment.
+        let (status, body) = request(Method::GET, key).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected, "denied delete changed {key}");
+    }
+
+    let delete_control = "slo-control-manifest?multipart-manifest=delete";
+    set_container_acl(account, owned, Some(deny_acl), Some(account), creds)
+        .await
+        .expect("grant manifest write only");
+    let (status, _) = request(Method::DELETE, delete_control).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "manifest reads require a separate grant");
+    set_container_acl(account, owned, Some(account), Some(account), creds)
+        .await
+        .expect("restore manifest read access");
+    let (status, body) = request(Method::GET, "slo-control-manifest").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, control);
+    let (status, _) = request(Method::DELETE, delete_control).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "authorized SLO delete must succeed");
+    for key in ["slo-control", "slo-control-manifest", "slo-control-manifest.slo-manifest"] {
+        assert!(
+            matches!(head_object(account, owned, key, creds).await, Err(SwiftError::NotFound(_))),
+            "{key} must be deleted"
+        );
+    }
 }
 
 /// GHSA-j5h3-x9gm-6wg3 regression: Swift `?bulk-delete` (`DELETE` and `POST`) must
