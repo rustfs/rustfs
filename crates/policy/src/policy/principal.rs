@@ -141,6 +141,16 @@ impl Principal {
         self.is_match("*") || self.is_match("")
     }
 
+    /// Whether an AWS principal names an IAM ARN rather than a local account.
+    pub fn has_iam_arn(&self) -> bool {
+        self.aws.iter().any(|entry| {
+            entry
+                .strip_prefix("arn:")
+                .and_then(|arn| arn.split_once(':'))
+                .is_some_and(|(_, rest)| rest.starts_with("iam:"))
+        })
+    }
+
     /// Whether an AWS entry is empty or uses a wildcard in a name or ARN.
     pub fn has_non_exact_aws_principal(&self) -> bool {
         self.aws.iter().any(|entry| entry.is_empty() || entry.contains(['*', '?']))
@@ -175,6 +185,19 @@ mod test {
     fn test_principal_parsing(json: &str, should_succeed: bool) {
         let result = serde_json::from_str::<Principal>(json);
         assert_eq!(result.is_ok(), should_succeed, "input: {json}, result: {result:?}");
+    }
+
+    #[test]
+    fn ghsa_c2r5_distinguishes_iam_arns_from_local_and_service_principals() {
+        for (json, expected) in [
+            (r#"{"AWS":"arn:aws:iam::123456789012:user/alice"}"#, true),
+            (r#"{"AWS":["alice","arn:aws-cn:iam::*:root"]}"#, true),
+            (r#"{"AWS":["*","alice","alice:iam:team"]}"#, false),
+            (r#"{"Service":"logging.s3.amazonaws.com"}"#, false),
+        ] {
+            let principal: Principal = serde_json::from_str(json).expect("principal");
+            assert_eq!(principal.has_iam_arn(), expected, "{json}");
+        }
     }
 
     #[test]
