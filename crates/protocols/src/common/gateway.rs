@@ -829,7 +829,11 @@ mod tests {
             let identity = UserIdentity::new(rustfs_credentials::Credentials {
                 access_key: "session-key".to_string(),
                 secret_key: "session-secret".to_string(),
-                session_token: temporary.then(|| "session-token".to_string()).unwrap_or_default(),
+                session_token: if temporary {
+                    "session-token".to_string()
+                } else {
+                    String::new()
+                },
                 expiration: temporary.then_some(now + time::Duration::hours(1)),
                 parent_user: parent_user.to_string(),
                 claims: Some(claims),

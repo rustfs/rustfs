@@ -223,6 +223,14 @@ impl VariableResolver {
     }
 
     fn resolve_multi_factor_auth_present(&self) -> String {
+        if let Some(value) = self
+            .context
+            .conditions
+            .get("MultiFactorAuthPresent")
+            .and_then(|values| values.first())
+        {
+            return value.clone();
+        }
         self.context
             .claims
             .as_ref()
@@ -608,10 +616,20 @@ mod tests {
         claims.insert("exp".to_string(), Value::Number(4_102_444_800u64.into()));
         claims.insert(MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true));
         let resolver = VariableResolver::new(VariableContext {
-            claims: Some(claims),
+            claims: Some(claims.clone()),
             ..Default::default()
         });
         assert_eq!(resolver.resolve("aws:MultiFactorAuthPresent").await, Some("true".to_string()));
+
+        let mut context = VariableContext {
+            claims: Some(claims),
+            ..Default::default()
+        };
+        context
+            .conditions
+            .insert("MultiFactorAuthPresent".to_string(), vec!["false".to_string()]);
+        let resolver = VariableResolver::new(context);
+        assert_eq!(resolver.resolve("aws:MultiFactorAuthPresent").await, Some("false".to_string()));
     }
 
     #[tokio::test]
