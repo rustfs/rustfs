@@ -5281,8 +5281,13 @@ enum ReplicationStatePersistOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplicationAttemptDisposition {
     Persisted,
+    /// A target needs another attempt. The state that the attempt reports is
+    /// what the version records under the lock.
     PersistedTargetNeedsRetry,
     Superseded,
+    /// The task is repeated as a whole: the attempt could not tell what the
+    /// version records, or it holds a result that nothing else holds. The state
+    /// that it reports is then no evidence of what the version records.
     Retry,
     LockBusy,
 }
@@ -5863,9 +5868,18 @@ pub(crate) fn persist_pending_replication_status_writeback<'a, S: ReplicationSto
 struct SupersedingSource {
     /// Its state, or the one the task was queued with if it cannot be read.
     state: ReplicationState,
-    /// The targets it records in the generation of the rejected writeback.
-    /// `None` when another mutation superseded the attempt as a whole.
-    recorded: Option<HashMap<String, ReplicationStatusType>>,
+    recorded: SupersedingRecord,
+}
+
+/// What the source that rejected a writeback records.
+enum SupersedingRecord {
+    /// The statuses of the targets in the generation of the rejected writeback.
+    Generation(HashMap<String, ReplicationStatusType>),
+    /// Another mutation superseded the attempt as a whole, or the version is
+    /// gone.
+    Replaced,
+    /// The source could not be read, so nothing is known about it.
+    Unknown,
 }
 
 impl SupersedingSource {
@@ -5874,9 +5888,11 @@ impl SupersedingSource {
         results: impl IntoIterator<Item = (&'a String, &'a ReplicationStatusType)>,
         owed: Option<&HashSet<String>>,
     ) -> bool {
-        self.recorded
-            .as_ref()
-            .is_some_and(|recorded| has_unsettled_result(results, recorded, owed))
+        match &self.recorded {
+            SupersedingRecord::Generation(recorded) => has_unsettled_result(results, recorded, owed),
+            SupersedingRecord::Replaced => false,
+            SupersedingRecord::Unknown => true,
+        }
     }
 }
 
@@ -5894,15 +5910,17 @@ fn superseding_source<'a, S: ReplicationStorage>(
         let source = match storage.get_object_info(bucket, object, &read_opts).await {
             Ok(current) => {
                 let state = current.replication_state();
-                let recorded = current
-                    .is_replication_generation(&roi.replication_generation, expected_targets)
-                    .then(|| state.targets.clone());
+                let recorded = if current.is_replication_generation(&roi.replication_generation, expected_targets) {
+                    SupersedingRecord::Generation(state.targets.clone())
+                } else {
+                    SupersedingRecord::Replaced
+                };
                 SupersedingSource { state, recorded }
             }
             Err(error) => {
                 // The rejection stands. Whether every result is settled cannot
-                // be told, and a repeated attempt is checked against the source
-                // again.
+                // be told, so the task is repeated, and checked against the
+                // source again.
                 debug!(
                     event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
@@ -5916,7 +5934,11 @@ fn superseding_source<'a, S: ReplicationStorage>(
                 let gone = is_err_object_not_found(&error) || is_err_version_not_found(&error);
                 SupersedingSource {
                     state: roi.replication_state.clone().unwrap_or_default(),
-                    recorded: (!gone).then(HashMap::new),
+                    recorded: if gone {
+                        SupersedingRecord::Replaced
+                    } else {
+                        SupersedingRecord::Unknown
+                    },
                 }
             }
         };
@@ -6505,12 +6527,13 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                     // only target by target.
                     suppress_terminal_publication = true;
                     let source = superseding_source(roi, storage.as_ref(), expected_target_statuses.keys()).await;
-                    disposition = match source.recorded.as_ref() {
-                        Some(recorded) => match results.disposition(recorded, owed.as_ref()) {
+                    disposition = match &source.recorded {
+                        SupersedingRecord::Generation(recorded) => match results.disposition(recorded, owed.as_ref()) {
                             ReplicationAttemptDisposition::Persisted => ReplicationAttemptDisposition::Superseded,
                             unfinished => unfinished,
                         },
-                        None => ReplicationAttemptDisposition::Superseded,
+                        SupersedingRecord::Replaced => ReplicationAttemptDisposition::Superseded,
+                        SupersedingRecord::Unknown => ReplicationAttemptDisposition::Retry,
                     };
                     merged_state = source.state;
                 }
@@ -11551,6 +11574,10 @@ mod tests {
         reads: std::collections::VecDeque<bool>,
         /// Whether results cannot be written back.
         writebacks: bool,
+        /// Whether every read fails once results have been written back or
+        /// rejected.
+        reads_after_writeback: bool,
+        written_back: bool,
     }
 
     impl ReplayTestStorage {
@@ -11621,8 +11648,11 @@ mod tests {
         type DeletedObject = DeletedObject;
 
         async fn get_object_info(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<Self::ObjectInfo> {
-            if self.faults.lock().expect("faults lock").reads.pop_front() == Some(true) {
-                return Err(Error::ErasureReadQuorum);
+            {
+                let mut faults = self.faults.lock().expect("faults lock");
+                if faults.reads.pop_front() == Some(true) || (faults.reads_after_writeback && faults.written_back) {
+                    return Err(Error::ErasureReadQuorum);
+                }
             }
             if let Some(next) = self.info_queue.lock().expect("info queue lock").pop_front() {
                 return Ok(next);
@@ -11676,13 +11706,16 @@ mod tests {
             _object: &str,
             opts: &Self::ObjectOptions,
         ) -> Result<Self::ObjectInfo> {
-            if self.faults.lock().expect("faults lock").writebacks
-                && opts
-                    .replication_status_writeback
-                    .as_ref()
-                    .is_some_and(|condition| condition.expected_state.is_some())
+            let results = opts
+                .replication_status_writeback
+                .as_ref()
+                .is_some_and(|condition| condition.expected_state.is_some());
             {
-                return Err(Error::ErasureWriteQuorum);
+                let mut faults = self.faults.lock().expect("faults lock");
+                faults.written_back |= results;
+                if faults.writebacks && results {
+                    return Err(Error::ErasureWriteQuorum);
+                }
             }
             let mut eval_metadata = opts.eval_metadata.clone();
             *self.last_put_eval.lock().expect("eval lock") = opts.eval_metadata.clone();
@@ -13284,6 +13317,7 @@ mod tests {
                     _ => Default::default(),
                 },
                 writebacks: case.fault == ResultFault::Write,
+                ..Default::default()
             };
             let kept = match case.path {
                 ResultPath::Live => {
@@ -13555,8 +13589,7 @@ mod tests {
     }
 
     /// A result that is neither written nor held by a pending one is not in the
-    /// state that the attempt reports: a caller without a queue journals the
-    /// work by what is missing there.
+    /// state that the attempt reports, and the task is repeated as a whole.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn an_attempt_does_not_report_a_result_that_nothing_holds() {
@@ -13579,6 +13612,66 @@ mod tests {
         assert_eq!((disposition, pending.is_some()), (ReplicationAttemptDisposition::Retry, false));
         assert_eq!(state.targets, source.replication_state().targets);
         assert!(!state.targets.values().any(|status| *status == Pending));
+        lab.stop();
+    }
+
+    /// A synchronous attempt and a manual resync have no queue behind them.
+    /// The version has lost their target since they were queued, and their
+    /// result cannot be recorded while the configuration cannot be read. When
+    /// the attempt then cannot tell what the version records, because its
+    /// writeback fails or the source cannot be read after a rejection, the work
+    /// is journaled: the state that the task was queued with still names the
+    /// target, but it is no evidence that the version does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn an_attempt_that_cannot_tell_what_the_version_records_is_journaled() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+
+        let lab = ResultLab::new().await;
+        let target = &lab.fixture.async_arn;
+        let mut lost = Vec::new();
+        for (origin, name) in [
+            (ReplicationAttemptOrigin::Live, "synchronous"),
+            (ReplicationAttemptOrigin::ManualResync, "resync"),
+        ] {
+            // (fault, the status of the target when the task was queued, what
+            // the target answers, what the source records for `KEPT` by now)
+            for (fault, queued, answer, kept) in [
+                // The result waits in a pending writeback.
+                ("writeback fails", Pending, Answer::Stores, Completed),
+                ("writeback fails", Pending, Answer::Refuses, Completed),
+                // The attempt has no result to hold back for the target.
+                ("writeback fails", Pending, Answer::Unreachable, Completed),
+                // A newer status of `KEPT` leaves nothing of the result to
+                // record, and the source cannot be read to tell why.
+                ("rejected, source unreadable", Pending, Answer::Refuses, Failed),
+            ] {
+                lab.set(None, answer).await;
+                let task = super::super::replication_pool::replicate_object_info_from_object_info(
+                    lab.source(&[None, Some(queued.clone())]),
+                    replicate_decision_for_admitted_targets(std::slice::from_ref(target)),
+                    lab.fixture.op_type,
+                    None,
+                )
+                .await;
+                let mut source = lab.source(&[None, None]);
+                source.replication_status_internal = Some(format!("{KEPT}={};", kept.as_str()));
+                let storage = stateful_replay_storage(source);
+                {
+                    let mut faults = storage.faults.lock().expect("faults lock");
+                    faults.writebacks = fault == "writeback fails";
+                    faults.reads_after_writeback = !faults.writebacks;
+                }
+                let (state, disposition, pending) = replicate_object_with_outcome(&task, storage.clone(), origin).await;
+                assert_eq!(recorded_statuses(&storage).get(target), None, "{name}, {fault}, {queued:?}, {answer:?}");
+                let entry =
+                    super::super::replication_pool::unrecorded_targets_entry(&task, &state, disposition, pending.as_ref());
+                if pending.is_none() && entry.is_none_or(|entry| !entry.target_arns.contains(target)) {
+                    lost.push(format!("{name}, {fault}, {queued:?}, {answer:?}: {disposition:?}"));
+                }
+            }
+        }
+        assert_eq!(lost, Vec::<String>::new());
         lab.stop();
     }
 
