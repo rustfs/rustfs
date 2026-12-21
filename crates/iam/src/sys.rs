@@ -1375,7 +1375,7 @@ where
                 return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
             }
 
-            let (user, claims) = self.get_account_with_claims_allow_missing_exp(access_key).await?;
+            let (user, claims) = self.get_account_with_claims_allow_expired(access_key).await?;
             if !user.credentials.is_service_account()
                 || !claims.get(SITE_REPLICATOR_CLAIM).and_then(Value::as_bool).unwrap_or(false)
             {
@@ -1387,7 +1387,7 @@ where
     }
 
     async fn get_service_account_internal(&self, access_key: &str) -> Result<(UserIdentity, Option<Policy>)> {
-        let (sa, claims) = match self.get_account_with_claims_allow_missing_exp(access_key).await {
+        let (sa, claims) = match self.get_account_with_claims_allow_expired(access_key).await {
             Ok(res) => res,
             Err(err) => {
                 if is_err_no_such_account(&err) {
@@ -1425,15 +1425,16 @@ where
         Ok((acc, m))
     }
 
-    async fn get_account_with_claims_allow_missing_exp(
-        &self,
-        access_key: &str,
-    ) -> Result<(UserIdentity, HashMap<String, Value>)> {
+    /// Read stored service-account claims for administrative inspection and
+    /// repair. Expired tokens are accepted after signature verification so an
+    /// expired account remains readable and renewable; request authentication
+    /// must use the strict claim paths instead.
+    async fn get_account_with_claims_allow_expired(&self, access_key: &str) -> Result<(UserIdentity, HashMap<String, Value>)> {
         let Some(acc) = self.store.get_user(access_key).await else {
             return Err(IamError::NoSuchAccount(access_key.to_string()));
         };
 
-        let m = crate::manager::extract_jwt_claims_allow_missing_exp(&acc)?;
+        let m = crate::manager::extract_jwt_claims_allow_expired(&acc)?;
 
         Ok((acc, m))
     }
@@ -1499,7 +1500,7 @@ where
                 return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
             }
 
-            crate::manager::extract_jwt_claims_allow_missing_exp(&u)
+            crate::manager::extract_jwt_claims_allow_expired(&u)
         })
     }
 
@@ -3709,9 +3710,9 @@ pub fn get_claims_from_token_with_secret_allow_missing_exp(token: &str, secret: 
     extract_session_policy_claim(claims)
 }
 
-/// Decode a signed service-account token for administrative repair, including
-/// tokens whose `exp` claim has elapsed. Signature verification is preserved;
-/// never use this helper to authenticate a request.
+/// Decode a signed service-account token for administrative inspection and
+/// repair, including tokens whose `exp` claim has elapsed. Signature
+/// verification is preserved; never use this helper to authenticate a request.
 pub fn get_claims_from_token_with_secret_allow_expired(token: &str, secret: &str) -> Result<HashMap<String, Value>> {
     let claims = extract_claims_allow_expired::<HashMap<String, Value>>(token, secret)
         .map_err(|e| Error::other(format!("extract claims err {e}")))?
@@ -5726,7 +5727,7 @@ mod tests {
 
         fn hydrate_service_account(mut identity: UserIdentity) -> Result<Option<UserIdentity>> {
             if identity.credentials.claims.is_none() && !identity.credentials.session_token.is_empty() {
-                identity.credentials.claims = Some(crate::manager::extract_jwt_claims_allow_missing_exp(&identity)?);
+                identity.credentials.claims = Some(crate::manager::extract_jwt_claims_allow_expired(&identity)?);
             }
             Ok(identity.credentials.is_service_account().then_some(identity))
         }
@@ -7910,6 +7911,33 @@ mod tests {
             get_claims_from_token_with_secret(&cred.session_token, &cred.secret_key).is_err(),
             "fixture service account token must be expired"
         );
+        let (looked_up, valid) = iam_sys
+            .check_key(&cred.access_key)
+            .await
+            .expect("expired service account lookup should not fail");
+        assert!(looked_up.is_some());
+        assert!(!valid, "expired service account must fail authentication validation");
+        let (readable, _) = iam_sys
+            .get_service_account(&cred.access_key)
+            .await
+            .expect("expired service account should remain readable");
+        assert_eq!(readable.expiration, Some(expired_at));
+        assert_eq!(
+            iam_sys
+                .get_claims_for_svc_acc(&cred.access_key)
+                .await
+                .expect("expired service account claims should remain readable")
+                .get("parent")
+                .and_then(|parent| parent.as_str()),
+            Some("svc-parent-user")
+        );
+        assert!(
+            iam_sys
+                .get_service_account_revision(&cred.access_key)
+                .await
+                .expect("expired service account revision should remain readable")
+                .is_some()
+        );
 
         iam_sys
             .update_service_account(
@@ -7933,6 +7961,12 @@ mod tests {
             .expect("repaired service account should exist");
         assert_eq!(repaired.credentials.description.as_deref(), Some("repaired metadata"));
         assert_eq!(repaired.credentials.expiration, Some(expired_at));
+        let (repaired_lookup, repaired_valid) = iam_sys
+            .check_key(&cred.access_key)
+            .await
+            .expect("repaired expired service account lookup should not fail");
+        assert!(repaired_lookup.is_some());
+        assert!(!repaired_valid, "metadata repair without renewal must not authenticate");
 
         let renewed_expiration = OffsetDateTime::now_utc() + time::Duration::hours(2);
         iam_sys
@@ -7957,6 +7991,12 @@ mod tests {
             .expect("renewed service account should exist");
         assert_eq!(renewed.credentials.expiration, Some(renewed_expiration));
         assert_eq!(renewed.credentials.description.as_deref(), Some("renewed metadata"));
+        let (renewed_lookup, renewed_valid) = iam_sys
+            .check_key(&cred.access_key)
+            .await
+            .expect("renewed service account lookup should succeed");
+        assert!(renewed_lookup.is_some());
+        assert!(renewed_valid, "renewed service account must pass authentication validation");
 
         let claims = get_claims_from_token_with_secret(&renewed.credentials.session_token, &renewed.credentials.secret_key)
             .expect("renewed service account JWT should decode strictly");
@@ -8152,7 +8192,7 @@ mod tests {
             .expect("site replication repair may rebind the parent");
 
         let (identity, claims) = iam_sys
-            .get_account_with_claims_allow_missing_exp(&cred.access_key)
+            .get_account_with_claims_allow_expired(&cred.access_key)
             .await
             .expect("rebound account should still be readable");
         assert_eq!(identity.credentials.parent_user, "current-parent-user");
