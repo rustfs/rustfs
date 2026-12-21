@@ -348,16 +348,77 @@ struct Staging {
     chunk_bytes: usize,
 }
 
-/// One registered staging chunk, exclusively owned until dropped.
+/// Disjoint windows share one physical pool permit. Allocate the reference
+/// count only when the first window is split off.
+struct ChunkWindow {
+    offset: usize,
+    capacity: usize,
+    shared: Option<Arc<()>>,
+}
+
+impl ChunkWindow {
+    fn new(offset: usize, capacity: usize) -> Self {
+        Self {
+            offset,
+            capacity,
+            shared: None,
+        }
+    }
+
+    fn split_off(&mut self, at: usize) -> Option<Self> {
+        if at == 0 || at >= self.capacity {
+            return None;
+        }
+        let tail = Self {
+            offset: self.offset + at,
+            capacity: self.capacity - at,
+            shared: Some(Arc::clone(self.shared.get_or_insert_with(|| Arc::new(())))),
+        };
+        self.capacity = at;
+        Some(tail)
+    }
+
+    fn release(&mut self) -> bool {
+        // Exactly one concurrent drop wins for the physical chunk.
+        self.shared.take().is_none_or(|shared| Arc::into_inner(shared).is_some())
+    }
+}
+
+/// An exclusively owned window of registered staging memory.
 pub struct StagingChunk {
     server: Arc<NixlServer>,
     index: usize,
+    window: ChunkWindow,
     len: usize,
 }
 
 impl StagingChunk {
+    fn new(server: &Arc<NixlServer>, index: usize) -> Self {
+        let capacity = server.staging.chunk_bytes;
+        Self {
+            server: Arc::clone(server),
+            index,
+            window: ChunkWindow::new(index * capacity, capacity),
+            len: 0,
+        }
+    }
+
+    /// Give a second writer the unused suffix while retaining the staged
+    /// prefix. Each descriptor and mutable slice stays within its own window.
+    pub fn split_off(&mut self, at: usize) -> Option<Self> {
+        if at < self.len {
+            return None;
+        }
+        Some(Self {
+            server: Arc::clone(&self.server),
+            index: self.index,
+            window: self.window.split_off(at)?,
+            len: 0,
+        })
+    }
+
     pub fn capacity(&self) -> usize {
-        self.server.staging.chunk_bytes
+        self.window.capacity
     }
 
     pub fn len(&self) -> usize {
@@ -369,10 +430,10 @@ impl StagingChunk {
     }
 
     pub fn append(&mut self, data: &[u8]) -> Result<(), NixlError> {
-        if self.len + data.len() > self.server.staging.chunk_bytes {
+        if data.len() > self.capacity() - self.len {
             return Err(NixlError::Token("staging append exceeds chunk".to_owned()));
         }
-        let offset = self.index * self.server.staging.chunk_bytes + self.len;
+        let offset = self.window.offset + self.len;
         self.server.staging.buffer.write(offset, data)?;
         self.len += data.len();
         Ok(())
@@ -383,22 +444,22 @@ impl StagingChunk {
     }
 
     pub fn is_full(&self) -> bool {
-        self.len >= self.server.staging.chunk_bytes
+        self.len >= self.capacity()
     }
 
     pub fn staged(&self) -> Result<&[u8], NixlError> {
-        let offset = self.index * self.server.staging.chunk_bytes;
+        let offset = self.window.offset;
         self.server.staging.buffer.slice(offset, self.len)
     }
 
     pub fn spare_mut(&mut self) -> Result<&mut [u8], NixlError> {
-        let offset = self.index * self.server.staging.chunk_bytes + self.len;
-        let len = self.server.staging.chunk_bytes - self.len;
+        let offset = self.window.offset + self.len;
+        let len = self.capacity() - self.len;
         self.server.staging.buffer.slice_mut(offset, len)
     }
 
     pub fn advance(&mut self, n: usize) -> Result<(), NixlError> {
-        if self.len + n > self.server.staging.chunk_bytes {
+        if n > self.capacity() - self.len {
             return Err(NixlError::Token("staging advance exceeds chunk".to_owned()));
         }
         self.len += n;
@@ -406,7 +467,7 @@ impl StagingChunk {
     }
 
     fn local_addr(&self) -> usize {
-        self.server.staging.buffer.addr() + self.index * self.server.staging.chunk_bytes
+        self.server.staging.buffer.addr() + self.window.offset
     }
 
     /// Address of the chunk in registered memory, for a peer's transfer descriptor.
@@ -425,6 +486,9 @@ impl AsRef<[u8]> for StagingChunk {
 
 impl Drop for StagingChunk {
     fn drop(&mut self) {
+        if !self.window.release() {
+            return;
+        }
         self.server.staging.free.lock().push_back(self.index);
         self.server.staging.permits.add_permits(1);
     }
@@ -666,22 +730,14 @@ impl NixlServer {
             .map_err(|_| NixlError::PoolExhausted)?;
         permit.forget();
         let index = self.staging.free.lock().pop_front().ok_or(NixlError::PoolExhausted)?;
-        Ok(StagingChunk {
-            server: Arc::clone(self),
-            index,
-            len: 0,
-        })
+        Ok(StagingChunk::new(self, index))
     }
 
     pub fn try_reserve(self: &Arc<Self>) -> Option<StagingChunk> {
         let permit = self.staging.permits.try_acquire().ok()?;
         permit.forget();
         let index = self.staging.free.lock().pop_front()?;
-        Some(StagingChunk {
-            server: Arc::clone(self),
-            index,
-            len: 0,
-        })
+        Some(StagingChunk::new(self, index))
     }
 
     pub fn available_chunks(&self) -> usize {
@@ -1065,6 +1121,23 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_windows_are_disjoint_and_return_one_permit() {
+        let mut first = ChunkWindow::new(128, 64);
+        assert!(first.split_off(0).is_none());
+        assert!(first.split_off(64).is_none());
+        assert!(first.split_off(65).is_none());
+        let mut second = first.split_off(17).expect("second window");
+        let mut third = second.split_off(23).expect("third window");
+        assert_eq!((first.offset, first.capacity), (128, 17));
+        assert_eq!((second.offset, second.capacity), (145, 23));
+        assert_eq!((third.offset, third.capacity), (168, 24));
+        assert!(!second.release());
+        assert!(!first.release());
+        assert!(third.release());
+        assert!(ChunkWindow::new(0, 64).release());
+    }
 
     #[test]
     fn token_parses_memory_device_address_and_length() {
