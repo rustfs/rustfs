@@ -14,7 +14,10 @@
 
 use crate::error::{Error, Result, is_err_config_not_found};
 use crate::is_iam_first_cluster_node_local;
-use crate::sys::{get_claims_from_token_with_secret, get_claims_from_token_with_secret_allow_missing_exp};
+use crate::sys::{
+    get_claims_from_token_with_secret, get_claims_from_token_with_secret_allow_expired,
+    get_claims_from_token_with_secret_allow_missing_exp,
+};
 use crate::{
     cache::{Cache, CacheEntity, LockedCache},
     error::{Error as IamError, is_err_no_such_group, is_err_no_such_policy, is_err_no_such_user},
@@ -1062,22 +1065,28 @@ where
             cr.description = opts.description;
         }
 
-        let token_without_expiration = cr.expiration.is_none();
-
-        if opts.expiration.is_some() {
-            // TODO: check expiration
-            cr.expiration = opts.expiration;
+        if let Some(expiration) = opts.expiration {
+            // An update may extend an account that already expired, but it
+            // must not install a new expiration that is already in the past.
+            // Compare against the write's logical timestamp so replicated
+            // historical edits remain valid at their source time.
+            let unchanged_expiration = cr
+                .expiration
+                .is_some_and(|current| current.unix_timestamp() == expiration.unix_timestamp());
+            if !unchanged_expiration && expiration <= updated_at {
+                return Err(Error::InvalidArgument);
+            }
+            cr.expiration = Some(expiration);
         }
 
         if let Some(status) = opts.status {
             cr.status = account_status_flag(&status).to_owned();
         }
 
-        let mut m: HashMap<String, Value> = if token_without_expiration {
-            get_claims_from_token_with_secret_allow_missing_exp(&cr.session_token, &current_secret_key)?
-        } else {
-            get_claims_from_token_with_secret(&cr.session_token, &current_secret_key)?
-        };
+        // Administrative updates must still repair expired accounts, whose
+        // signed token carries a past `exp`. Signature verification remains.
+        let mut m: HashMap<String, Value> =
+            get_claims_from_token_with_secret_allow_expired(&cr.session_token, &current_secret_key)?;
         m.remove(SESSION_POLICY_NAME_EXTRACTED);
 
         let nosp = if let Some(policy) = &opts.session_policy {
@@ -2086,6 +2095,8 @@ where
         if !u.credentials.session_token.is_empty() {
             u.credentials.claims = Some(if u.credentials.expiration.is_none() {
                 extract_jwt_claims_allow_missing_exp(&u)?
+            } else if u.credentials.is_expired() {
+                extract_jwt_claims_allow_expired(&u)?
             } else {
                 extract_jwt_claims(&u)?
             });
@@ -2782,6 +2793,23 @@ pub fn extract_jwt_claims_allow_missing_exp(u: &UserIdentity) -> Result<HashMap<
 
     for key in keys {
         if let Ok(claims) = get_claims_from_token_with_secret_allow_missing_exp(&u.credentials.session_token, key) {
+            return Ok(claims);
+        }
+    }
+    Err(Error::other("unable to extract claims"))
+}
+
+/// Extract claims for an already-expired internally held identity so metadata
+/// repair can cache it without accepting the token for authentication.
+pub fn extract_jwt_claims_allow_expired(u: &UserIdentity) -> Result<HashMap<String, Value>> {
+    let Some(sys_key) = get_token_signing_key() else {
+        return Err(Error::other("global active sk not init"));
+    };
+
+    let keys = vec![&sys_key, &u.credentials.secret_key];
+
+    for key in keys {
+        if let Ok(claims) = get_claims_from_token_with_secret_allow_expired(&u.credentials.session_token, key) {
             return Ok(claims);
         }
     }

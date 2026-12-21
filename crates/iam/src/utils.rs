@@ -41,9 +41,26 @@ pub fn extract_claims_allow_missing_exp<T: DeserializeOwned + Clone>(
     jsonwebtoken::decode::<T>(token, &key, &validation)
 }
 
+/// Decode a signed token for administrative repair of an expired credential.
+///
+/// Signature verification still applies; only the `exp` requirement and expiry
+/// check are disabled so an expired service account can still be inspected and
+/// re-signed. Never use this helper to authenticate a request.
+pub fn extract_claims_allow_expired<T: DeserializeOwned + Clone>(
+    token: &str,
+    secret: &str,
+) -> std::result::Result<jsonwebtoken::TokenData<T>, jsonwebtoken::errors::Error> {
+    let mut validation = jsonwebtoken::Validation::new(Algorithm::HS512);
+    validation.required_spec_claims = HashSet::new();
+    validation.validate_exp = false;
+
+    let key = DecodingKey::from_secret(secret.as_bytes())?;
+    jsonwebtoken::decode::<T>(token, &key, &validation)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{extract_claims, generate_jwt};
+    use super::{extract_claims, extract_claims_allow_expired, extract_claims_allow_missing_exp, generate_jwt};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
@@ -211,5 +228,33 @@ mod tests {
         let decoded = extract_claims::<Claims>(&token, secret).unwrap();
 
         assert_eq!(decoded.claims, special_claims);
+    }
+
+    #[test]
+    fn test_extract_claims_allow_expired_requires_valid_signature() {
+        let expired_claims = Claims {
+            sub: "expired-service-account".to_string(),
+            company: "example".to_string(),
+            exp: 1, // Long past
+        };
+        let secret = "expired_token_secret";
+        let token = generate_jwt(&expired_claims, secret).unwrap();
+
+        assert!(
+            extract_claims::<Claims>(&token, secret).is_err(),
+            "strict decoding must still reject expired tokens"
+        );
+        assert!(
+            extract_claims_allow_missing_exp::<Claims>(&token, secret).is_err(),
+            "allowing a missing exp must not accept an expired exp"
+        );
+
+        let decoded = extract_claims_allow_expired::<Claims>(&token, secret)
+            .expect("administrative decoding should accept a correctly signed expired token");
+        assert_eq!(decoded.claims, expired_claims);
+        assert!(
+            extract_claims_allow_expired::<Claims>(&token, "wrong_secret").is_err(),
+            "allowing expired tokens must not bypass signature verification"
+        );
     }
 }

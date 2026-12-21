@@ -24,7 +24,7 @@ use crate::store::GroupInfo;
 use crate::store::MappedPolicy;
 use crate::store::Store;
 use crate::store::UserType;
-use crate::utils::{extract_claims, extract_claims_allow_missing_exp};
+use crate::utils::{extract_claims, extract_claims_allow_expired, extract_claims_allow_missing_exp};
 use crate::{
     notify_iam_delete_policy, notify_iam_delete_user, notify_iam_load_group, notify_iam_load_policy,
     notify_iam_load_policy_mapping, notify_iam_load_service_account, notify_iam_load_user,
@@ -3681,38 +3681,42 @@ pub struct UpdateServiceAccountOpts {
     pub allow_site_replicator_account: bool,
 }
 
-pub fn get_claims_from_token_with_secret(token: &str, secret: &str) -> Result<HashMap<String, Value>> {
-    let mut ms =
-        extract_claims::<HashMap<String, Value>>(token, secret).map_err(|e| Error::other(format!("extract claims err {e}")))?;
-
-    if let Some(session_policy) = ms.claims.get(SESSION_POLICY_NAME) {
+fn extract_session_policy_claim(mut claims: HashMap<String, Value>) -> Result<HashMap<String, Value>> {
+    if let Some(session_policy) = claims.get(SESSION_POLICY_NAME) {
         let policy_str = session_policy.as_str().unwrap_or_default();
         let policy = base64_simd::URL_SAFE_NO_PAD
             .decode_to_vec(policy_str.as_bytes())
             .map_err(|e| Error::other(format!("base64 decode err {e}")))?;
-        ms.claims.insert(
+        claims.insert(
             SESSION_POLICY_NAME_EXTRACTED.to_string(),
             Value::String(String::from_utf8(policy).map_err(|e| Error::other(format!("utf8 decode err {e}")))?),
         );
     }
-    Ok(ms.claims)
+    Ok(claims)
+}
+
+pub fn get_claims_from_token_with_secret(token: &str, secret: &str) -> Result<HashMap<String, Value>> {
+    let claims = extract_claims::<HashMap<String, Value>>(token, secret)
+        .map_err(|e| Error::other(format!("extract claims err {e}")))?
+        .claims;
+    extract_session_policy_claim(claims)
 }
 
 pub fn get_claims_from_token_with_secret_allow_missing_exp(token: &str, secret: &str) -> Result<HashMap<String, Value>> {
-    let mut ms = extract_claims_allow_missing_exp::<HashMap<String, Value>>(token, secret)
-        .map_err(|e| Error::other(format!("extract claims err {e}")))?;
+    let claims = extract_claims_allow_missing_exp::<HashMap<String, Value>>(token, secret)
+        .map_err(|e| Error::other(format!("extract claims err {e}")))?
+        .claims;
+    extract_session_policy_claim(claims)
+}
 
-    if let Some(session_policy) = ms.claims.get(SESSION_POLICY_NAME) {
-        let policy_str = session_policy.as_str().unwrap_or_default();
-        let policy = base64_simd::URL_SAFE_NO_PAD
-            .decode_to_vec(policy_str.as_bytes())
-            .map_err(|e| Error::other(format!("base64 decode err {e}")))?;
-        ms.claims.insert(
-            SESSION_POLICY_NAME_EXTRACTED.to_string(),
-            Value::String(String::from_utf8(policy).map_err(|e| Error::other(format!("utf8 decode err {e}")))?),
-        );
-    }
-    Ok(ms.claims)
+/// Decode a signed service-account token for administrative repair, including
+/// tokens whose `exp` claim has elapsed. Signature verification is preserved;
+/// never use this helper to authenticate a request.
+pub fn get_claims_from_token_with_secret_allow_expired(token: &str, secret: &str) -> Result<HashMap<String, Value>> {
+    let claims = extract_claims_allow_expired::<HashMap<String, Value>>(token, secret)
+        .map_err(|e| Error::other(format!("extract claims err {e}")))?
+        .claims;
+    extract_session_policy_claim(claims)
 }
 
 #[cfg(test)]
@@ -7871,6 +7875,168 @@ mod tests {
             get_claims_from_token_with_secret(&updated_user.credentials.session_token, &updated_user.credentials.secret_key)
                 .expect("updated service account JWT should decode after adding expiration");
         assert_eq!(claims.get("exp").and_then(|v| v.as_i64()), Some(updated_expiration.unix_timestamp()));
+    }
+
+    #[tokio::test]
+    async fn test_update_expired_service_account_repairs_metadata_and_renews_expiration() {
+        ensure_test_global_credentials();
+
+        let store = StsTestMockStore::new(false);
+        let cache_manager = IamCache::new(store.clone()).await.unwrap();
+        let iam_sys = IamSys::new(cache_manager);
+
+        let (mut cred, _) = iam_sys
+            .new_service_account("svc-parent-user", None, NewServiceAccountOpts::default())
+            .await
+            .expect("service account fixture should be created");
+        let expired_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let mut claims = get_claims_from_token_with_secret_allow_missing_exp(&cred.session_token, &cred.secret_key)
+            .expect("fresh fixture service account token should decode");
+        claims.insert("exp".to_string(), Value::Number(serde_json::Number::from(expired_at.unix_timestamp())));
+        cred.expiration = Some(expired_at);
+        cred.session_token =
+            rustfs_policy::auth::jwt_sign(&claims, &cred.secret_key).expect("expired fixture service account token should sign");
+        cred.claims = Some(claims);
+        let expired_identity = UserIdentity::new(cred.clone());
+        store
+            .save_user_identity(&cred.access_key, UserType::Svc, expired_identity.clone(), None)
+            .await
+            .expect("expired service account fixture should persist");
+        iam_sys
+            .store
+            .cache
+            .add_or_update_user(&cred.access_key, &expired_identity, OffsetDateTime::now_utc());
+        assert!(
+            get_claims_from_token_with_secret(&cred.session_token, &cred.secret_key).is_err(),
+            "fixture service account token must be expired"
+        );
+
+        iam_sys
+            .update_service_account(
+                &cred.access_key,
+                UpdateServiceAccountOpts {
+                    session_policy: None,
+                    secret_key: None,
+                    name: None,
+                    description: Some("repaired metadata".to_string()),
+                    expiration: Some(expired_at),
+                    status: None,
+                    parent_user: None,
+                    allow_site_replicator_account: false,
+                },
+            )
+            .await
+            .expect("expired service account should accept metadata repair without changing its expired expiration");
+        let repaired = iam_sys
+            .get_user(&cred.access_key)
+            .await
+            .expect("repaired service account should exist");
+        assert_eq!(repaired.credentials.description.as_deref(), Some("repaired metadata"));
+        assert_eq!(repaired.credentials.expiration, Some(expired_at));
+
+        let renewed_expiration = OffsetDateTime::now_utc() + time::Duration::hours(2);
+        iam_sys
+            .update_service_account(
+                &cred.access_key,
+                UpdateServiceAccountOpts {
+                    session_policy: None,
+                    secret_key: None,
+                    name: None,
+                    description: Some("renewed metadata".to_string()),
+                    expiration: Some(renewed_expiration),
+                    status: None,
+                    parent_user: None,
+                    allow_site_replicator_account: false,
+                },
+            )
+            .await
+            .expect("expired service account expiration should be renewable");
+        let renewed = iam_sys
+            .get_user(&cred.access_key)
+            .await
+            .expect("renewed service account should exist");
+        assert_eq!(renewed.credentials.expiration, Some(renewed_expiration));
+        assert_eq!(renewed.credentials.description.as_deref(), Some("renewed metadata"));
+
+        let claims = get_claims_from_token_with_secret(&renewed.credentials.session_token, &renewed.credentials.secret_key)
+            .expect("renewed service account JWT should decode strictly");
+        assert_eq!(
+            claims.get("exp").and_then(|v| v.as_i64()),
+            Some(renewed_expiration.unix_timestamp()),
+            "renewing an expired service account must rewrite the JWT exp claim"
+        );
+        assert_eq!(claims.get("parent").and_then(|v| v.as_str()), Some("svc-parent-user"));
+    }
+
+    #[tokio::test]
+    async fn test_update_service_account_rejects_non_future_expiration() {
+        ensure_test_global_credentials();
+
+        let store = StsTestMockStore::new(false);
+        let cache_manager = IamCache::new(store).await.unwrap();
+        let iam_sys = IamSys::new(cache_manager);
+
+        let (cred, _) = iam_sys
+            .new_service_account("svc-parent-user", None, NewServiceAccountOpts::default())
+            .await
+            .expect("service account fixture should be created");
+        let before = iam_sys
+            .get_user(&cred.access_key)
+            .await
+            .expect("service account fixture should exist");
+        let update_time = OffsetDateTime::now_utc();
+
+        for expiration in [update_time - time::Duration::seconds(1), update_time] {
+            let err = iam_sys
+                .update_service_account_at(
+                    &cred.access_key,
+                    UpdateServiceAccountOpts {
+                        session_policy: None,
+                        secret_key: None,
+                        name: None,
+                        description: Some("must not persist".to_string()),
+                        expiration: Some(expiration),
+                        status: None,
+                        parent_user: None,
+                        allow_site_replicator_account: false,
+                    },
+                    update_time,
+                )
+                .await
+                .expect_err("an update must reject an expiration that is not in the future");
+            assert_eq!(err, Error::InvalidArgument);
+            let after = iam_sys
+                .get_user(&cred.access_key)
+                .await
+                .expect("service account fixture should still exist");
+            assert_eq!(after.credentials.expiration, None);
+            assert_eq!(after.credentials.description, before.credentials.description);
+            assert_eq!(after.credentials.session_token, before.credentials.session_token);
+        }
+
+        let future_expiration = update_time + time::Duration::hours(1);
+        iam_sys
+            .update_service_account_at(
+                &cred.access_key,
+                UpdateServiceAccountOpts {
+                    session_policy: None,
+                    secret_key: None,
+                    name: None,
+                    description: None,
+                    expiration: Some(future_expiration),
+                    status: None,
+                    parent_user: None,
+                    allow_site_replicator_account: false,
+                },
+                update_time,
+            )
+            .await
+            .expect("an expiration after the update timestamp should be accepted");
+        let updated = iam_sys
+            .get_user(&cred.access_key)
+            .await
+            .expect("updated service account should exist");
+        assert_eq!(updated.credentials.expiration, Some(future_expiration));
     }
 
     #[tokio::test]

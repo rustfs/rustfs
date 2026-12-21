@@ -249,7 +249,7 @@ fn map_service_account_lookup_error(err: rustfs_iam::error::Error, action: &str)
         error = ?err,
         "admin service account state"
     );
-    if is_err_no_such_service_account(&err) {
+    if is_err_no_such_service_account(&err) || matches!(err, rustfs_iam::error::Error::InvalidArgument) {
         iam_error_to_s3_error(err)
     } else {
         s3_error!(InternalError, "{action}")
