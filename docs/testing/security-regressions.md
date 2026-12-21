@@ -37,6 +37,7 @@ Every fixed RustFS GitHub Security Advisory maps to at least one named regressio
 | GHSA-6r37-qvqf-w7c3 | Bucket metadata import must preserve Object Lock and require full versioning, regardless of archive order | this fix | `ghsa_6r37_import_preserves_lock_and_requires_full_versioning` (`rustfs/src/admin/handlers/bucket_meta.rs`) rejects invalid lock and versioning updates before persistence and restores a valid pair over broken legacy settings | unit |
 | GHSA-grp4-cc26-r43m | Administrative MFA reset honors the caller's own MFA capability when targeting its durable identity | this fix | `reenroll_requires_step_up_and_enforces_lockout` (`rustfs/src/admin/handlers/mfa.rs`) verifies that a service account cannot clear its parent’s factor and an administrator can still reset another user | unit |
 | GHSA-8279-3fg8-5gqr | Group status changes require the permission for the requested state | this fix | `group_members_handler_enforces_add_and_remove_permissions` (`rustfs/src/admin/handlers/group.rs`) covers enable-only, disable-only and unprivileged callers, including the persisted group status | unit |
+| GHSA-h3hj-f6vg-3qx8 | Native TLS is visible to IAM on HTTP/1.1 and HTTP/2 while preserving a trusted proxy's explicit scheme | this fix | `ghsa_h3hj_external_stack_preserves_the_verified_client_scheme` (`rustfs/src/server/http.rs`) and `simple_proxy_uses_only_the_rightmost_observed_peer` (`crates/trusted-proxies/tests/proxy_layer.rs`) | unit and crate test |
 
 ## Closed advisory dispositions
 
