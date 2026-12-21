@@ -649,6 +649,8 @@ where
 /// Number of keys accumulated before the worker flushes a replay batch.
 const REPLAY_BATCH_SIZE: usize = 16;
 const REPLAY_STORAGE_RETRY_DELAY: Duration = Duration::from_secs(2);
+const REPLAY_PERMANENT_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+const REPLAY_PERMANENT_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 const REPLAY_SCAN_INTERVAL: Duration = Duration::from_millis(100);
 const EVENT_TARGET_REPLAY_QUEUE_ENTRY_RETAINED: &str = "target_replay_queue_entry_retained";
 const LOG_COMPONENT_TARGETS: &str = "targets";
@@ -658,6 +660,18 @@ struct DeferredEntry {
     retry_at: Instant,
     listed: bool,
     reported: bool,
+    storage_deferred: bool,
+    permanent_failures: u32,
+    permanent_reported: bool,
+}
+
+/// Exponential backoff before retrying an entry whose delivery failed permanently:
+/// `2s, 4s, 8s, 16s, 32s, 60s, 60s, ...`.
+fn permanent_replay_backoff_term(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    REPLAY_PERMANENT_RETRY_BASE_DELAY
+        .saturating_mul(1u32 << shift)
+        .min(REPLAY_PERMANENT_RETRY_MAX_DELAY)
 }
 
 fn defer_replay_entry(
@@ -670,6 +684,7 @@ fn defer_replay_entry(
     let report = if let Some(entry) = deferred.get_mut(key) {
         entry.retry_at = retry_at;
         entry.listed = true;
+        entry.storage_deferred = true;
         let report = !entry.reported;
         entry.reported |= reason.is_some();
         report
@@ -680,6 +695,9 @@ fn defer_replay_entry(
                 retry_at,
                 listed: true,
                 reported: reason.is_some(),
+                storage_deferred: true,
+                permanent_failures: 0,
+                permanent_reported: false,
             },
         );
         true
@@ -696,6 +714,42 @@ fn defer_replay_entry(
             "Queue entry retry deferred after storage error"
         );
     }
+}
+
+/// Defers an entry whose delivery failed permanently and backs off each subsequent retry.
+/// Returns true only for the first failure reported for the entry, so a permanent failure is
+/// counted and logged once instead of on every scan.
+fn defer_permanent_replay_entry(
+    deferred: &mut HashMap<Key, DeferredEntry>,
+    key: &Key,
+    target_id: impl FnOnce() -> TargetID,
+) -> bool {
+    let entry = deferred.entry(key.clone()).or_insert_with(|| DeferredEntry {
+        retry_at: Instant::now(),
+        listed: true,
+        reported: false,
+        storage_deferred: false,
+        permanent_failures: 0,
+        permanent_reported: false,
+    });
+    entry.storage_deferred = false;
+    entry.permanent_failures = entry.permanent_failures.saturating_add(1);
+    entry.retry_at = Instant::now() + permanent_replay_backoff_term(entry.permanent_failures);
+    entry.listed = true;
+    let first_report = !entry.permanent_reported;
+    entry.permanent_reported = true;
+    if first_report {
+        tracing::error!(
+            event = EVENT_TARGET_REPLAY_QUEUE_ENTRY_RETAINED,
+            component = LOG_COMPONENT_TARGETS,
+            subsystem = LOG_SUBSYSTEM_REPLAY,
+            result = "permanent_failure_deferred",
+            target_id = %target_id(),
+            replay_key = %key,
+            "Queue entry retained and deferred after permanent delivery failure"
+        );
+    }
+    first_report
 }
 
 /// Sleeps for `dur` unless a cancel signal arrives first. Returns `true` if
@@ -930,12 +984,32 @@ where
             drop(permit);
 
             // Delivery errors from a reachable store end the storage incident,
-            // even if the target still needs to retry the send.
-            if !matches!(
+            // even if the target still needs to retry the send. Keep a permanent
+            // failure's deferral state so its backoff survives the recheck.
+            let keep_deferred = matches!(
                 &result,
                 Ok(QueueReplay::Missing | QueueReplay::ReadError(QueueReadError::Retained(_))) | Err(TargetError::Storage(_))
-            ) {
-                deferred.remove(key);
+            );
+            let will_defer_permanent = matches!(
+                &result,
+                Err(err)
+                    if !matches!(
+                        err,
+                        TargetError::NotConnected
+                            | TargetError::Timeout(_)
+                            | TargetError::RetryableWebhookStatus(_)
+                            | TargetError::JetStreamPublish { .. }
+                            | TargetError::Storage(_)
+                            | TargetError::Dropped(_)
+                    )
+            );
+            let mut ended_storage_incident = false;
+            if !keep_deferred && let Some(entry) = deferred.remove(key) {
+                if entry.storage_deferred {
+                    ended_storage_incident = true;
+                } else if will_defer_permanent {
+                    deferred.insert(key.clone(), entry);
+                }
             }
 
             match result {
@@ -1035,12 +1109,19 @@ where
                         break;
                     }
                     other => {
-                        hook(ReplayEvent::PermanentFailure {
-                            error: other,
-                            key: key.clone(),
-                            target: target.clone(),
-                        })
-                        .await;
+                        // A delivery error that ends a storage incident is handled on the next
+                        // scan, where the permanent failure is deferred with exponential backoff.
+                        // Otherwise retain the entry on the live queue with backoff so the worker
+                        // does not resend it on every scan.
+                        let report = ended_storage_incident || defer_permanent_replay_entry(deferred, key, || target.id());
+                        if report {
+                            hook(ReplayEvent::PermanentFailure {
+                                error: other,
+                                key: key.clone(),
+                                target: target.clone(),
+                            })
+                            .await;
+                        }
                         break;
                     }
                 },
@@ -1509,6 +1590,7 @@ mod tests {
             // The failed-events handle the terminal move writes to. Defaults to the store itself and is
             // overridden with a rejecting handle to model an unwritable failed store.
             failed_handle: Arc<dyn FailedEventStore>,
+            terminal_failure_enabled: bool,
         }
 
         impl ProgrammedTarget {
@@ -1534,7 +1616,13 @@ mod tests {
                     send_gate,
                     store,
                     failed_handle,
+                    terminal_failure_enabled: true,
                 }
+            }
+
+            fn without_terminal_failure(mut self) -> Self {
+                self.terminal_failure_enabled = false;
+                self
             }
         }
 
@@ -1635,7 +1723,8 @@ mod tests {
                 error: &TargetError,
                 retry_count: u32,
             ) -> bool {
-                move_terminal_entry_for_test(store, self.failed_handle.as_ref(), key, error, retry_count)
+                self.terminal_failure_enabled
+                    && move_terminal_entry_for_test(store, self.failed_handle.as_ref(), key, error, retry_count)
             }
             fn clone_dyn(&self) -> Box<dyn Target<E> + Send + Sync> {
                 Box::new(self.clone())
@@ -2093,6 +2182,73 @@ mod tests {
             assert_eq!(tally.dropped.load(Ordering::SeqCst), 1, "a dropped entry is reported, not silent");
             assert_eq!(store.failed_len(), 0, "a dropped invalid entry writes no failed entry");
 
+            let _ = store.delete();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn permanent_delivery_failure_is_deferred_with_backoff_instead_of_hot_looping() {
+            let dir = temp_dir("permanent-backoff");
+            let store = QueueStore::<QueuedPayload>::new_with_compression(&dir, 64, ".test", false);
+            store.open().unwrap();
+            let key = seed_entry(&store, "permanent-id");
+            let target = Arc::new(
+                ProgrammedTarget::new(
+                    Some(TargetError::Request("webhook rejected permanent request".to_string())),
+                    store.clone(),
+                )
+                .without_terminal_failure(),
+            );
+            let tally = Arc::new(ReplayTally::default());
+            let shared: Arc<dyn Target<String> + Send + Sync> = target.clone();
+            let (cancel_tx, cancel_rx) = mpsc::channel(1);
+            let hook = {
+                let tally = tally.clone();
+                Arc::new(move |event: ReplayEvent<String>| {
+                    let tally = tally.clone();
+                    Box::pin(async move {
+                        match event {
+                            ReplayEvent::Delivered { .. } => tally.delivered.fetch_add(1, Ordering::SeqCst),
+                            ReplayEvent::RetryableError { .. } => tally.retryable.fetch_add(1, Ordering::SeqCst),
+                            ReplayEvent::Dropped { .. } => tally.dropped.fetch_add(1, Ordering::SeqCst),
+                            ReplayEvent::PermanentFailure { .. } => tally.permanent_failure.fetch_add(1, Ordering::SeqCst),
+                            ReplayEvent::RetryExhausted { .. } => tally.retry_exhausted.fetch_add(1, Ordering::SeqCst),
+                            ReplayEvent::UnreadableEntry { .. } => tally.unreadable.fetch_add(1, Ordering::SeqCst),
+                        };
+                    }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                }) as super::super::ReplayHook<String>
+            };
+            let semaphore = Some(Arc::new(Semaphore::new(1)));
+            let mut worker_store = store.clone();
+            let worker = tokio::spawn(async move {
+                stream_replay_worker(
+                    &mut worker_store,
+                    shared,
+                    cancel_rx,
+                    hook,
+                    semaphore,
+                    Duration::from_millis(10),
+                    Duration::from_millis(10),
+                )
+                .await;
+            });
+
+            // Five virtual seconds previously covered ~50 rescans at the 100 ms scan interval.
+            // Backoff allows the initial attempt and the first 2-second retry only.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let sends = target.send_calls.load(Ordering::SeqCst);
+            assert!(sends >= 2, "the deferred entry must be retried after its backoff, got {sends} sends");
+            assert!(sends <= 3, "permanent failures must not hot-loop every scan, got {sends} sends");
+            assert_eq!(
+                tally.permanent_failure.load(Ordering::SeqCst),
+                1,
+                "the final-failure hook fires once per entry"
+            );
+            assert_eq!(store.len(), 1, "the entry remains live for a later retry or operator recovery");
+            assert_eq!(store.failed_len(), 0, "a target without a failed-events store leaves the entry live");
+
+            let _ = cancel_tx.send(()).await;
+            let _ = worker.await;
+            assert_eq!(store.list(), [key]);
             let _ = store.delete();
         }
 
