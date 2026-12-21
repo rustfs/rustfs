@@ -4494,6 +4494,83 @@ mod tests {
         job.store.put_object(&job.bucket, key, &mut data, opts).await.map(drop)
     }
 
+    /// GHSA-jgc7-6p8w-c944: both recount paths must include objects sharing a version directory.
+    #[tokio::test]
+    #[serial]
+    async fn ghsa_jgc7_quota_recounts_include_keys_inside_a_parent_data_dir() {
+        let seed = 2 * 1024 * 1024;
+        let (directories, job) = reconciliation_fixture_with_usage(10 * 1024 * 1024, seed, 0).await;
+        initialize_quota_ledger_for_test(Arc::clone(&job.store), &job.bucket)
+            .await
+            .expect("initial quota reconciliation");
+        let parent = directories[0].path().join(&job.bucket).join("seed");
+        let raw = tokio::fs::read(parent.join(crate::disk::STORAGE_FORMAT_FILE))
+            .await
+            .expect("parent metadata");
+        let data_dir = rustfs_filemeta::FileMeta::load(&raw)
+            .expect("decode parent")
+            .get_data_dirs()
+            .expect("version directories")
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("non-inline parent");
+        assert!(parent.join(data_dir.to_string()).join("part.1").is_file());
+        let exact = format!("seed/{data_dir}");
+        let nested = format!("{exact}/prefix/key");
+        let opts = ObjectOptions::default();
+        put_test_object(&job, &exact, 23, &opts).await.expect("write UUID child");
+        let seed_bytes = u64::try_from(seed).expect("seed size");
+        assert_eq!(
+            exact_bucket_usage(&job.store, &job.bucket, None)
+                .await
+                .expect("single key recount"),
+            seed_bytes + 23,
+            "the UUID itself must count before it has children"
+        );
+        put_test_object(&job, &nested, 17, &opts).await.expect("write nested child");
+
+        let page = Arc::clone(&job.store)
+            .list_objects_v2(&job.bucket, "seed/", None, Some("/".to_owned()), 100, false, None, false)
+            .await
+            .expect("prefix listing with delimiter");
+        assert_eq!(page.objects.iter().map(|obj| obj.name.as_str()).collect::<Vec<_>>(), [exact.as_str()]);
+        assert_eq!(page.prefixes, [format!("{exact}/")]);
+
+        let mut expected = [0_u64; SHARDED_LEDGER_COUNT as usize];
+        for (name, size) in [("seed", seed_bytes), (&exact, 23), (&nested, 17)] {
+            expected[usize::from(shard_index(name))] += size;
+        }
+        let mut actual = [0_u64; SHARDED_LEDGER_COUNT as usize];
+        let total = exact_bucket_usage(&job.store, &job.bucket, Some(&mut actual))
+            .await
+            .expect("authoritative recount");
+        assert_eq!(total, expected.iter().sum::<u64>());
+        assert_eq!(actual, expected, "authoritative shard accounting");
+        assert_eq!(exact_shard_usages(&job.store, &job.bucket).await.expect("version listing"), expected);
+
+        // Rebuild the disk registry and the listing cache from the same media.
+        use crate::storage_api_contracts::object::ObjectIO;
+        use tokio::io::AsyncReadExt;
+        let bucket = job.bucket.clone();
+        job.store.ctx.background_cancel_token().expect("background token").cancel();
+        drop(job);
+        let reopened = metadata_sys::test_support::open_store_over_temp_disks(&directories).await;
+        metadata_sys::init_bucket_metadata_sys(Arc::clone(&reopened), Vec::new()).await;
+        assert_eq!(exact_shard_usages(&reopened, &bucket).await.expect("cold recount"), expected);
+        for (name, size) in [("seed", seed), (exact.as_str(), 23), (nested.as_str(), 17)] {
+            let mut reader = reopened
+                .get_object_reader(&bucket, name, None, Default::default(), &opts)
+                .await
+                .expect("reopen object");
+            let mut data = Vec::new();
+            reader.stream.read_to_end(&mut data).await.expect("read the entire object");
+            assert_eq!(data.len(), size);
+            assert!(data.iter().all(|byte| *byte == 1));
+        }
+        reopened.ctx.background_cancel_token().expect("background token").cancel();
+    }
+
     async fn delete_test_object(job: &ReconcileJob, key: &str) {
         job.store
             .delete_object(&job.bucket, key, ObjectOptions::default())

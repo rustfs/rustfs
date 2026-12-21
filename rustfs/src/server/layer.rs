@@ -99,10 +99,15 @@ pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
     let mut redacted_token = false;
     let mut serializer = form_urlencoded::Serializer::new(String::new());
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        let oidc_secret = is_oidc_sensitive_query_path(path)
+            && ["code", "state", "logout_token"]
+                .iter()
+                .any(|sensitive| key.eq_ignore_ascii_case(sensitive));
         if ["X-Amz-Signature", "X-Amz-Security-Token", "Signature"]
             .iter()
             .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
             || (key == "token" && is_object_zip_download_path(path))
+            || oidc_secret
         {
             redacted_token = true;
             serializer.append_pair(&key, REDACTED_QUERY_VALUE);
@@ -137,6 +142,12 @@ fn is_object_zip_download_path(path: &str) -> bool {
     (path.starts_with(ADMIN_PREFIX) || path.starts_with(MINIO_ADMIN_PREFIX))
         && path.contains(OBJECT_ZIP_DOWNLOADS_PATH)
         && path.ends_with(".zip")
+}
+
+fn is_oidc_sensitive_query_path(path: &str) -> bool {
+    path.strip_prefix(ADMIN_PREFIX)
+        .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
+        .is_some_and(|path| path.starts_with("/v3/oidc/callback/") || path == "/v3/oidc/logout")
 }
 
 /// Tower middleware layer that creates a canonical [`RequestContext`] from HTTP headers
@@ -4067,6 +4078,37 @@ pub(in crate::server) mod tests {
         let uri = context.redacted_uri();
         assert_eq!(uri, "/minio/admin/v3/object-zip-downloads/download-id.zip?token=redacted&part=1");
         assert!(!uri.contains("secret-token"));
+    }
+
+    #[test]
+    fn request_log_context_redacts_oidc_callback_and_logout_query_secrets() {
+        for (uri, expected) in [
+            (
+                "/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/minio/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/minio/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
+                "/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+        ] {
+            let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
+            let context = RequestLogContext::from_request(&request);
+            let redacted = context.redacted_uri();
+            assert_eq!(redacted, expected);
+            assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"));
+        }
+    }
+
+    #[test]
+    fn redact_sensitive_uri_query_preserves_oidc_named_params_outside_oidc_paths() {
+        let uri: http::Uri = "/rustfs/admin/v3/users?code=not-oidc&state=visible".parse().expect("uri");
+
+        assert_eq!(redact_sensitive_uri_query(&uri), "/rustfs/admin/v3/users?code=not-oidc&state=visible");
     }
 
     #[test]

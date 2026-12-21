@@ -54,7 +54,10 @@ use super::container::ContainerMapper;
 use super::expiration_worker::{track_object_expiration, untrack_object_expiration};
 use super::quota::QuotaReservationGuard;
 use super::sse;
-use super::storage_api::object::{BucketOperations, BucketOptions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _};
+use super::storage_api::error::{SwiftStorageError, is_swift_bucket_not_found, is_swift_object_not_found};
+use super::storage_api::object::{
+    BucketOperations, BucketOptions, HTTPPreconditions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _,
+};
 use super::{
     SwiftError, SwiftResult, SwiftWriteCommitGuard, SwiftWriteCompletion, SwiftWritePlan, acquire_swift_self_copy_lock,
     prepare_swift_get_object_reader, record_swift_bucket_object_delete_memory, record_swift_bucket_object_write_memory,
@@ -187,9 +190,27 @@ fn is_reserved_swift_user_metadata_key(key: &str) -> bool {
     // sub-prefixes: outbound replication forwards bare stored `x-rustfs-*` /
     // `x-minio-*` keys verbatim as request headers, and storage paths inspect
     // bare vendor keys in `user_defined`.
-    rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-amz-")
+    if rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-amz-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-rustfs-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-minio-")
+        // Swift reads bare control keys from the same map as user metadata.
+        || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-swift-")
+        || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-slo-")
+    {
+        return true;
+    }
+    // Swift control metadata is read from bare keys in `user_defined`. Escaping
+    // them under the user-metadata prefix prevents X-Object-Meta-* headers from
+    // materializing expiration, symlink, manifest, or SLO state.
+    [
+        SWIFT_DELETE_AT_METADATA,
+        "x-delete-after",
+        "x-object-symlink-target",
+        "x-object-manifest",
+        "x-static-large-object",
+    ]
+    .iter()
+    .any(|reserved| key.eq_ignore_ascii_case(reserved))
 }
 
 fn stored_swift_user_metadata_key(key: &str) -> String {
@@ -411,6 +432,53 @@ fn sanitize_storage_error<E: std::fmt::Display>(operation: &str, error: E) -> Sw
     SwiftError::InternalServerError(format!("{} operation failed", operation))
 }
 
+/// Return an ETag that can safely fence a conditional overwrite.
+///
+/// Empty values disable `HTTPPreconditions::if_match_value()`, and `*` matches
+/// any current destination, so neither can fence the overwrite discount.
+fn valid_overwrite_etag(etag: Option<&str>) -> Option<String> {
+    let trimmed = etag?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unquoted = trimmed.trim_matches('"').trim();
+    if unquoted.is_empty() || unquoted == "*" {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn map_put_object_error(
+    error: SwiftStorageError,
+    size_exceeded: bool,
+    stream_limit: u64,
+    overwrite_fence_active: bool,
+) -> SwiftError {
+    if size_exceeded {
+        return SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit));
+    }
+    if matches!(&error, SwiftStorageError::PreconditionFailed)
+        || (overwrite_fence_active
+            && matches!(&error, SwiftStorageError::ObjectNotFound(..) | SwiftStorageError::VersionNotFound(..)))
+    {
+        return SwiftError::PreconditionFailed("Destination object changed during overwrite".to_string());
+    }
+    sanitize_storage_error("Object upload", error)
+}
+
+/// Classify a destination lookup for server-side copy. Only genuine object
+/// absence removes the overwrite discount; transient storage failures must
+/// propagate instead of being treated as a missing destination (which would
+/// turn them into bogus quota rejections).
+fn map_copy_destination_lookup(lookup: Result<SwiftObjectInfo, SwiftStorageError>) -> SwiftResult<Option<(u64, Option<String>)>> {
+    match lookup {
+        Ok(info) if !info.delete_marker => Ok(Some((logical_object_size_u64(&info), valid_overwrite_etag(info.etag.as_deref())))),
+        Ok(_) => Ok(None),
+        Err(err) if is_swift_object_not_found(&err) => Ok(None),
+        Err(err) => Err(sanitize_storage_error("Destination object lookup", err)),
+    }
+}
+
 /// Upload an object to Swift storage (PUT)
 ///
 /// Maps Swift container/object to S3 bucket/key and stores the object.
@@ -438,11 +506,12 @@ pub async fn put_object<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    put_object_internal(account, container, object, credentials, reader, headers, MAX_OBJECT_SIZE_U64, None).await
+    put_object_internal(account, container, object, credentials, reader, headers, MAX_OBJECT_SIZE_U64, None, None).await
 }
 
 /// Upload an object using a caller-held [`QuotaReservationGuard`] (used when the
 /// handler reserves quota before versioning archival to avoid double-reserving).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn put_object_with_reservation<R>(
     account: &str,
     container: &str,
@@ -451,6 +520,7 @@ pub(super) async fn put_object_with_reservation<R>(
     reader: R,
     headers: &HeaderMap,
     reservation: QuotaReservationGuard,
+    prepared_sse: Option<sse::PreparedSwiftWriteEncryption>,
 ) -> SwiftResult<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
@@ -464,8 +534,78 @@ where
         headers,
         MAX_OBJECT_SIZE_U64,
         Some(reservation),
+        Some(prepared_sse),
     )
     .await
+}
+
+/// Validate the object identity and apply bucket default SSE before a
+/// versioned PUT archives the current object. Callers pass the result to
+/// `put_object_with_reservation` so rejected requests (411/403) cannot
+/// repeatedly copy the live object into the version archive.
+pub(crate) async fn prepare_write_encryption_for_put(
+    account: &str,
+    container: &str,
+    object: &str,
+    credentials: &Credentials,
+    declared_size: Option<u64>,
+) -> SwiftResult<Option<sse::PreparedSwiftWriteEncryption>> {
+    let project_id = validate_account_access(account, credentials)?;
+    ObjectKeyMapper::validate_object_name(object)?;
+    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
+    let mapper = ContainerMapper::default();
+    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
+    sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await
+}
+
+fn extract_put_metadata(container: &str, headers: &HeaderMap) -> SwiftResult<(HashMap<String, String>, Option<u64>)> {
+    // Extract Swift metadata from X-Object-Meta-* headers
+    let mut user_metadata = swift_user_metadata(headers).unwrap_or_default();
+
+    if let Some(content_type) = headers.get("content-type")
+        && let Ok(ct_str) = content_type.to_str()
+    {
+        user_metadata.insert("content-type".to_string(), ct_str.to_string());
+    }
+
+    let delete_at = super::expiration::extract_expiration(headers)?;
+    if let Some(delete_at) = delete_at {
+        super::expiration::validate_expiration(delete_at)?;
+        user_metadata.insert(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string());
+    }
+
+    if let Some(symlink_target) = super::symlink::extract_symlink_target(headers)? {
+        let target_value = symlink_target.to_header_value(container);
+        user_metadata.insert("x-object-symlink-target".to_string(), target_value.clone());
+        debug!(
+            event = EVENT_SWIFT_OBJECT_STORAGE_STATE,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_SWIFT_OBJECT,
+            state = "symlink_target_recorded",
+            target = %target_value,
+            "swift object storage state changed"
+        );
+    }
+
+    validate_metadata(&user_metadata)?;
+    Ok((user_metadata, delete_at))
+}
+
+/// Validate the request-level fields accepted by object PUT before version
+/// archiving or quota reservation so rejected requests cannot amplify archive
+/// copies. Returns the validated declared Content-Length, if present.
+pub(crate) fn validate_put_request(container: &str, headers: &HeaderMap) -> SwiftResult<Option<u64>> {
+    let _ = extract_put_metadata(container, headers)?;
+    let declared_size = parse_content_length(headers)?;
+    if let Some(size) = declared_size
+        && size > MAX_OBJECT_SIZE_U64
+    {
+        return Err(SwiftError::RequestEntityTooLarge(format!(
+            "Object size {} bytes exceeds maximum of {} bytes",
+            size, MAX_OBJECT_SIZE_U64
+        )));
+    }
+    Ok(declared_size)
 }
 
 /// Upload an object enforcing a custom maximum object size limit (also used by tests).
@@ -482,7 +622,7 @@ pub async fn put_object_with_max_size<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    put_object_internal(account, container, object, credentials, reader, headers, max_object_size, None).await
+    put_object_internal(account, container, object, credentials, reader, headers, max_object_size, None, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,6 +635,7 @@ async fn put_object_internal<R>(
     headers: &HeaderMap,
     max_object_size: u64,
     existing_reservation: Option<QuotaReservationGuard>,
+    prepared_sse: Option<Option<sse::PreparedSwiftWriteEncryption>>,
 ) -> SwiftResult<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
@@ -512,42 +653,10 @@ where
     let mapper = ContainerMapper::default();
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
-    // 5. Extract Swift metadata from X-Object-Meta-* headers
-    let mut user_metadata = swift_user_metadata(headers).unwrap_or_default();
+    // 5. Extract and validate Swift metadata, expiration, and symlink headers.
+    let (mut user_metadata, delete_at) = extract_put_metadata(container, headers)?;
 
-    // 6. Extract Content-Type if provided
-    if let Some(content_type) = headers.get("content-type")
-        && let Ok(ct_str) = content_type.to_str()
-    {
-        user_metadata.insert("content-type".to_string(), ct_str.to_string());
-    }
-
-    // 7. Extract and validate expiration headers (X-Delete-At / X-Delete-After)
-    let delete_at = super::expiration::extract_expiration(headers)?;
-    if let Some(delete_at) = delete_at {
-        super::expiration::validate_expiration(delete_at)?;
-        user_metadata.insert(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string());
-    }
-
-    // 8. Extract symlink target if creating a symlink
-    if let Some(symlink_target) = super::symlink::extract_symlink_target(headers)? {
-        // Store the fully qualified target (container/object)
-        let target_value = symlink_target.to_header_value(container);
-        user_metadata.insert("x-object-symlink-target".to_string(), target_value.clone());
-        debug!(
-            event = EVENT_SWIFT_OBJECT_STORAGE_STATE,
-            component = LOG_COMPONENT_PROTOCOLS,
-            subsystem = LOG_SUBSYSTEM_SWIFT_OBJECT,
-            state = "symlink_target_recorded",
-            target = %target_value,
-            "swift object storage state changed"
-        );
-    }
-
-    // 9. Validate metadata limits
-    validate_metadata(&user_metadata)?;
-
-    // 10. Strictly parse Content-Length (None if omitted; invalid/negative rejected)
+    // 6. Strictly parse Content-Length (None if omitted; invalid/negative rejected)
     let declared_size = parse_content_length(headers)?;
     let effective_max = max_object_size.min(MAX_OBJECT_SIZE_U64);
 
@@ -596,8 +705,12 @@ where
         .map(|info| logical_object_size_u64(&info));
 
     // 15. Resolve and apply bucket default server-side encryption (SSE-S3 / SSE-KMS)
+    let prepared_sse = match prepared_sse {
+        Some(prepared_sse) => prepared_sse,
+        None => sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await?,
+    };
     let mut write_plan = SwiftWritePlan::new();
-    if let Some(prepared_sse) = sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await? {
+    if let Some(prepared_sse) = prepared_sse {
         write_plan = write_plan.with_encryption(prepared_sse.write_encryption);
         user_metadata.extend(prepared_sse.metadata);
     }
@@ -632,6 +745,8 @@ where
         .map_err(|e| {
             if size_exceeded.load(Ordering::Acquire) {
                 SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit))
+            } else if matches!(&e, SwiftStorageError::PreconditionFailed) {
+                SwiftError::PreconditionFailed("Destination object changed during overwrite".to_string())
             } else {
                 sanitize_storage_error("Object upload", e)
             }
@@ -694,6 +809,7 @@ where
         known_size,
         existing_reservation,
         None,
+        None,
     )
     .await
 }
@@ -710,6 +826,7 @@ async fn put_object_with_metadata_and_options<R>(
     metadata: &HashMap<String, String>,
     known_size: Option<u64>,
     existing_reservation: Option<QuotaReservationGuard>,
+    overwrite_etag: Option<String>,
     self_copy_guard: Option<&SwiftWriteCommitGuard>,
 ) -> SwiftResult<String>
 where
@@ -760,7 +877,7 @@ where
     // already verified it and holds a self-copy lock that could share a lock key with `bucket`).
     if self_copy_guard.is_none() {
         store.get_bucket_info(&bucket, &BucketOptions::default()).await.map_err(|e| {
-            if e.to_string().contains("does not exist") {
+            if is_swift_bucket_not_found(&e) {
                 SwiftError::NotFound(format!("Container '{}' not found", container))
             } else {
                 sanitize_storage_error("Container verification", e)
@@ -799,6 +916,13 @@ where
         no_lock: self_copy_guard.is_some(),
         ..Default::default()
     };
+    let overwrite_fence_active = overwrite_etag.is_some();
+    if let Some(expected_etag) = overwrite_etag {
+        opts.http_preconditions = Some(HTTPPreconditions {
+            if_match: Some(expected_etag),
+            ..Default::default()
+        });
+    }
     if let Some(guard) = self_copy_guard {
         opts.add_write_commit_guard(guard);
         opts.write_completion = SwiftWriteCompletion::TailDrained;
@@ -823,13 +947,7 @@ where
     let obj_info = store
         .put_object(&bucket, &s3_key, &mut put_reader, &opts)
         .await
-        .map_err(|e| {
-            if size_exceeded.load(Ordering::Acquire) {
-                SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit))
-            } else {
-                sanitize_storage_error("Object upload", e)
-            }
-        })?;
+        .map_err(|e| map_put_object_error(e, size_exceeded.load(Ordering::Acquire), stream_limit, overwrite_fence_active))?;
 
     let committed_size = logical_object_size_u64(&obj_info);
     quota_guard
@@ -1120,9 +1238,13 @@ pub async fn update_object_metadata(
     // 10. Validate metadata limits
     validate_metadata(&new_metadata)?;
 
-    // 11. Prepare options for metadata update
-    // Swift POST replaces all custom metadata, not merges
+    // ECStore applies metadata-only changes from eval_metadata under the object lock.
+    // Only escaped user keys belong in that map. Bare names may be storage control fields.
+    let escaped = new_metadata
+        .extract_if(|key, _| key.starts_with(USER_METADATA_PREFIX))
+        .collect::<HashMap<_, _>>();
     let update_opts = SwiftObjectOptions {
+        eval_metadata: (!escaped.is_empty()).then_some(escaped),
         user_defined: new_metadata,
         mod_time: existing_info.mod_time,
         version_id: existing_info.version_id.map(|v| v.to_string()),
@@ -1181,6 +1303,60 @@ pub async fn copy_object(
     credentials: &Credentials,
     headers: &HeaderMap,
 ) -> SwiftResult<String> {
+    copy_object_internal(
+        src_account,
+        src_container,
+        src_object,
+        dst_account,
+        dst_container,
+        dst_object,
+        credentials,
+        headers,
+        false,
+    )
+    .await
+}
+
+/// Copy a version without carrying its expiration metadata into the
+/// destination. Used for version-archive writes and restores so stale
+/// `x-delete-at` values never expire version history or a restored live object.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn copy_object_without_expiration(
+    src_account: &str,
+    src_container: &str,
+    src_object: &str,
+    dst_account: &str,
+    dst_container: &str,
+    dst_object: &str,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+) -> SwiftResult<String> {
+    copy_object_internal(
+        src_account,
+        src_container,
+        src_object,
+        dst_account,
+        dst_container,
+        dst_object,
+        credentials,
+        headers,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_object_internal(
+    src_account: &str,
+    src_container: &str,
+    src_object: &str,
+    dst_account: &str,
+    dst_container: &str,
+    dst_object: &str,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+    strip_expiration: bool,
+) -> SwiftResult<String> {
     // 1. Validate source account access and get project_id
     let src_project_id = validate_account_access(src_account, credentials)?;
 
@@ -1209,8 +1385,7 @@ pub async fn copy_object(
     // same-object copies whose key matches the bucket name cannot collide on lock keys.
     let bucket_opts = BucketOptions::default();
     let _dst_bucket_info = store.get_bucket_info(&dst_bucket, &bucket_opts).await.map_err(|e| {
-        let err_str = e.to_string();
-        if err_str.contains("does not exist") || err_str.contains("not found") {
+        if is_swift_bucket_not_found(&e) {
             SwiftError::NotFound(format!("Destination container '{}' not found", dst_container))
         } else {
             sanitize_storage_error("Destination container verification", e)
@@ -1240,8 +1415,7 @@ pub async fn copy_object(
     let prepared = prepare_swift_get_object_reader(&store, &src_bucket, &src_s3_key, None, HeaderMap::new(), &src_opts)
         .await
         .map_err(|e| {
-            let err_str = e.to_string();
-            if err_str.contains("does not exist") || err_str.contains("not found") {
+            if is_swift_bucket_not_found(&e) || is_swift_object_not_found(&e) {
                 SwiftError::NotFound(format!("Source object '{}' not found in container '{}'", src_object, src_container))
             } else {
                 sanitize_storage_error("Source object read", e)
@@ -1281,14 +1455,47 @@ pub async fn copy_object(
     if let Some(ct) = content_type {
         new_metadata.insert("content-type".to_string(), ct);
     }
+    if strip_expiration {
+        new_metadata.retain(|key, _| !key.eq_ignore_ascii_case(SWIFT_DELETE_AT_METADATA));
+    }
     sse::strip_source_encryption_metadata(&mut new_metadata);
     validate_metadata(&new_metadata)?;
 
-    // 13. Atomically reserve destination container quota (self-copy overwrites in place
-    // with zero net size/count delta while still failing if already over quota).
-    let (reserve_bytes, reserve_objects) = if is_self_copy { (0, 0) } else { (src_plaintext_size, 1) };
+    // A copied DLO resolves its segment container in the destination account.
+    if let Some(manifest) = new_metadata.get("x-object-manifest") {
+        super::dlo::authorize_dlo_manifest(dst_account, manifest, credentials, headers).await?;
+    }
+
+    // 13. Atomically reserve destination container quota. Overwriting an
+    // existing destination does not add an object and only needs the positive
+    // byte delta, so quota admission matches the post-write usage overlay.
+    let (existing_destination_size, existing_destination_etag) = if is_self_copy {
+        (Some(src_plaintext_size), valid_overwrite_etag(locked_info.etag.as_deref()))
+    } else {
+        let lookup_opts = SwiftObjectOptions::default();
+        match map_copy_destination_lookup(store.get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts).await)? {
+            Some((size, etag)) => (Some(size), etag),
+            None => (None, None),
+        }
+    };
+    let (reserve_bytes, reserve_objects) = match existing_destination_size {
+        Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
+        None => (src_plaintext_size, 1),
+    };
     let quota_guard =
         super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials).await?;
+    // Fence the overwrite discount under an active quota with the destination
+    // ETag observed above. Without it a concurrent DELETE + PUT between lookup
+    // and commit could let the copy bypass both quota-count and quota-bytes.
+    let overwrite_etag = if quota_guard.is_active() && existing_destination_size.is_some() {
+        Some(existing_destination_etag.ok_or_else(|| {
+            SwiftError::InternalServerError(
+                "Destination object is missing a valid ETag required to fence quota overwrite".to_string(),
+            )
+        })?)
+    } else {
+        None
+    };
 
     // 14. Open the authorized source stream and write through the unified write path
     // so plaintext, SSE decrypt, destination default SSE re-encryption, size bounds,
@@ -1308,6 +1515,7 @@ pub async fn copy_object(
         &new_metadata,
         Some(src_plaintext_size),
         Some(quota_guard),
+        overwrite_etag,
         self_copy_guard.as_ref(),
     ))
     .await
@@ -1590,12 +1798,223 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn copy_destination_lookup_propagates_non_not_found_errors() {
+        let missing = map_copy_destination_lookup(Err(SwiftStorageError::FileNotFound))
+            .expect("not-found lookup is classified as no existing destination");
+        assert!(missing.is_none());
+
+        let failed = map_copy_destination_lookup(Err(SwiftStorageError::other(std::io::Error::other(
+            "injected transient lookup failure",
+        ))));
+        assert!(
+            matches!(failed, Err(SwiftError::InternalServerError(_))),
+            "transient destination lookup errors must propagate instead of becoming quota rejections"
+        );
+    }
+
+    #[test]
+    fn copy_destination_lookup_rejects_unusable_overwrite_etags() {
+        for etag in ["", "   ", "*", "\"*\"", " \"*\" ", "\"\""] {
+            let info = SwiftObjectInfo {
+                etag: Some(etag.to_string()),
+                ..Default::default()
+            };
+            let (_, mapped) = map_copy_destination_lookup(Ok(info))
+                .expect("existing destination lookup should succeed")
+                .expect("non-delete-marker destination should be returned");
+            assert!(mapped.is_none(), "ETag {etag:?} must not be accepted as an overwrite fence");
+        }
+
+        let valid = SwiftObjectInfo {
+            etag: Some("\"abc123\"".to_string()),
+            ..Default::default()
+        };
+        let (_, mapped) = map_copy_destination_lookup(Ok(valid))
+            .expect("existing destination lookup should succeed")
+            .expect("non-delete-marker destination should be returned");
+        assert_eq!(mapped.as_deref(), Some("\"abc123\""));
+    }
+
+    #[test]
+    fn put_object_overwrite_fence_maps_missing_destination_to_precondition_failed() {
+        for error in [
+            SwiftStorageError::PreconditionFailed,
+            SwiftStorageError::ObjectNotFound("bucket".to_string(), "object".to_string()),
+            SwiftStorageError::VersionNotFound("bucket".to_string(), "object".to_string(), "version".to_string()),
+        ] {
+            assert!(
+                matches!(map_put_object_error(error, false, 1024, true), SwiftError::PreconditionFailed(_)),
+                "overwrite fence mismatch or disappearance must map to PreconditionFailed"
+            );
+        }
+
+        let sanitized = map_put_object_error(
+            SwiftStorageError::ObjectNotFound("secret-bucket".to_string(), "object".to_string()),
+            false,
+            1024,
+            false,
+        );
+        assert!(matches!(sanitized, SwiftError::InternalServerError(_)));
+        assert!(!sanitized.to_string().contains("secret-bucket"));
+
+        let transient = map_put_object_error(
+            SwiftStorageError::other(std::io::Error::other("injected transient failure")),
+            false,
+            1024,
+            true,
+        );
+        assert!(matches!(transient, SwiftError::InternalServerError(_)));
+
+        let oversized = map_put_object_error(SwiftStorageError::PreconditionFailed, true, 10, true);
+        assert!(matches!(oversized, SwiftError::RequestEntityTooLarge(_)));
+    }
+
+    #[test]
+    fn overwrite_fence_rejects_stale_etag_and_deleted_destination() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(16 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("build overwrite fence runtime");
+        let handle = runtime.spawn(Box::pin(async {
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .prefix("swift_overwrite_fence")
+                .disk_count(1)
+                .build()
+                .await;
+            let project_id = "swiftfenceproj";
+            let account = format!("AUTH_{project_id}");
+            let mapper = ContainerMapper::default();
+            let bucket = mapper.swift_to_s3_bucket("fence-container", project_id);
+            env.make_bucket(&bucket, false).await;
+
+            let mut claims = HashMap::new();
+            claims.insert("keystone_project_id".to_string(), serde_json::json!(project_id));
+            claims.insert("keystone_roles".to_string(), serde_json::json!(["member"]));
+            let creds = Credentials {
+                access_key: format!("keystone:{project_id}"),
+                claims: Some(claims),
+                ..Default::default()
+            };
+            let metadata = HashMap::new();
+
+            let first_etag = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"first".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("seed destination object");
+            assert!(!first_etag.is_empty(), "seed destination must have an ETag");
+
+            let stale = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"second".to_vec()),
+                &metadata,
+                Some(6),
+                None,
+                Some("00000000000000000000000000000000".to_string()),
+                None,
+            )
+            .await
+            .expect_err("stale overwrite fence must fail");
+            assert!(
+                matches!(stale, SwiftError::PreconditionFailed(_)),
+                "stale ETag mismatch must map to PreconditionFailed, got {stale:?}"
+            );
+
+            delete_object(&account, "fence-container", "dst.bin", &creds)
+                .await
+                .expect("delete destination object");
+            let deleted = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"third".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                Some(first_etag),
+                None,
+            )
+            .await
+            .expect_err("destination deleted after lookup must fail the overwrite fence");
+            assert!(
+                matches!(deleted, SwiftError::PreconditionFailed(_)),
+                "deleted destination must map to PreconditionFailed, got {deleted:?}"
+            );
+
+            let seed_etag = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"third".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("reseed destination object");
+            let fenced_etag = put_object_with_metadata_and_options(
+                &account,
+                "fence-container",
+                "dst.bin",
+                &Some(creds.clone()),
+                std::io::Cursor::new(b"four!".to_vec()),
+                &metadata,
+                Some(5),
+                None,
+                Some(seed_etag),
+                None,
+            )
+            .await
+            .expect("matching ETag fence must allow overwrite");
+            assert!(!fenced_etag.is_empty(), "fenced overwrite must return an ETag");
+        }));
+        runtime.block_on(handle).expect("overwrite fence task panicked");
+    }
+
+    #[test]
     fn test_validate_object_name_valid() {
         assert!(ObjectKeyMapper::validate_object_name("myfile.txt").is_ok());
         assert!(ObjectKeyMapper::validate_object_name("path/to/file.jpg").is_ok());
         assert!(ObjectKeyMapper::validate_object_name("file with spaces.pdf").is_ok());
         assert!(ObjectKeyMapper::validate_object_name("special-chars_@#$.txt").is_ok());
         assert!(ObjectKeyMapper::validate_object_name("unicode-文件.txt").is_ok());
+    }
+
+    /// GHSA-5vv7-r7jv-3rx3: user metadata must never set a Swift control field.
+    #[test]
+    fn ghsa_5vv7_swift_control_keys_round_trip_as_user_metadata() {
+        for key in [
+            "X-Object-Manifest",
+            "x-swift-slo",
+            "x-swift-custom",
+            "X-Slo-Size",
+            "x-slo-etag",
+            "x-object-symlink-target",
+            "x-delete-at",
+        ] {
+            let stored = stored_swift_user_metadata_key(key);
+            assert_eq!(stored, format!("x-amz-meta-{key}"));
+            assert_eq!(swift_response_user_metadata_key(&stored), Some(key));
+        }
+        assert_eq!(stored_swift_user_metadata_key("description"), "description");
     }
 
     #[test]
@@ -1615,6 +2034,13 @@ mod tests {
             "zstd".parse().expect("valid metadata value"),
         );
         headers.insert("x-object-meta-description", "safe".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-delete-at", "1".parse().expect("valid metadata value"));
+        headers.insert(
+            "x-object-meta-x-object-symlink-target",
+            "other/object".parse().expect("valid metadata value"),
+        );
+        headers.insert("x-object-meta-x-object-manifest", "other/prefix".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-swift-slo", "true".parse().expect("valid metadata value"));
         let metadata = swift_user_metadata(&headers).expect("custom metadata should be detected");
 
         assert_eq!(metadata.get("x-amz-meta-x-rustfs-internal-actual-size").map(String::as_str), Some("1"));
@@ -1635,11 +2061,22 @@ mod tests {
             Some("zstd")
         );
         assert_eq!(metadata.get("description").map(String::as_str), Some("safe"));
+        assert_eq!(metadata.get("x-amz-meta-x-delete-at").map(String::as_str), Some("1"));
+        assert_eq!(
+            metadata.get("x-amz-meta-x-object-symlink-target").map(String::as_str),
+            Some("other/object")
+        );
+        assert_eq!(metadata.get("x-amz-meta-x-object-manifest").map(String::as_str), Some("other/prefix"));
+        assert_eq!(metadata.get("x-amz-meta-x-swift-slo").map(String::as_str), Some("true"));
         for bare in [
             "x-rustfs-internal-actual-size",
             "x-rustfs-replication-ssec-crc",
             "x-rustfs-replication-ssec-original-size",
             "x-rustfs-replication-compression",
+            "x-delete-at",
+            "x-object-symlink-target",
+            "x-object-manifest",
+            "x-swift-slo",
         ] {
             assert!(!metadata.contains_key(bare), "{bare} must not be stored bare");
         }
@@ -1679,6 +2116,16 @@ mod tests {
         );
         assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-amz-checksum"), Some("x-amz-checksum"));
         assert_eq!(swift_response_user_metadata_key("x-amz-meta-description"), Some("x-amz-meta-description"));
+        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-delete-at"), Some("x-delete-at"));
+        assert_eq!(
+            swift_response_user_metadata_key("x-amz-meta-x-object-symlink-target"),
+            Some("x-object-symlink-target")
+        );
+        assert_eq!(
+            swift_response_user_metadata_key("x-amz-meta-x-object-manifest"),
+            Some("x-object-manifest")
+        );
+        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-swift-slo"), Some("x-swift-slo"));
         assert_eq!(swift_response_user_metadata_key("description"), Some("description"));
         assert_eq!(swift_response_user_metadata_key("x-rustfs-internal-actual-size"), None);
         assert_eq!(swift_response_user_metadata_key("x-minio-internal-actual-size"), None);

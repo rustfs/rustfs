@@ -198,7 +198,7 @@ pub mod bucket {
             BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX, BUCKET_TABLE_CONFIG, BUCKET_TABLE_RESERVED_PREFIX, BUCKET_TAGGING_CONFIG,
             BUCKET_TARGETS_FILE, BUCKET_VECTOR_STORAGE_PREFIX, BUCKET_VERSIONING_CONFIG, BUCKET_WEBSITE_CONFIG, BucketMetadata,
             ConfigState, OBJECT_LOCK_CONFIG, UnreadableBucketConfig, is_unreadable_config_error, is_vector_pagination_session,
-            load_bucket_metadata, table_catalog_path_hash, unreadable_config_refusal,
+            load_bucket_metadata, load_vector_bucket_metadata_for_recovery, table_catalog_path_hash, unreadable_config_refusal,
         };
         pub use crate::bucket::metadata::{
             BUCKET_DURABILITY_CONFIG, BUCKET_ENGINE_CONFIG, BUCKET_ETAG_CONFIG, BUCKET_ON_DEMAND_MIGRATION_CONFIG,
@@ -240,10 +240,10 @@ pub mod bucket {
             acquire_bucket_metadata_transaction_lock_for_incarnation, acquire_scanner_bucket_incarnation_fence,
             acquire_scanner_bucket_incarnation_read_fence, capture_bucket_metadata_incarnation, delete, delete_if_incarnation,
             delete_if_incarnation_at, delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config,
-            get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config, get_config_from_disk, get_cors_config,
-            get_durability_config, get_etag_config, get_expiration_lifecycle_configs, get_global_bucket_metadata_sys,
-            get_hourly_lifecycle_config, get_lifecycle_config, get_logging_config, get_notification_config,
-            get_object_lock_config, get_object_lock_config_state, get_on_demand_migration_config,
+            get_authoritative_tagging_config, get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config,
+            get_config_from_disk, get_cors_config, get_durability_config, get_etag_config, get_expiration_lifecycle_configs,
+            get_global_bucket_metadata_sys, get_hourly_lifecycle_config, get_lifecycle_config, get_logging_config,
+            get_notification_config, get_object_lock_config, get_object_lock_config_state, get_on_demand_migration_config,
             get_on_demand_migration_config_in, get_public_access_block_config, get_quota_config, get_replication_config,
             get_request_payment_config, get_s3_tagging_config, get_sse_config, get_tagging_config, get_versioning_config,
             get_website_config, init_bucket_metadata_sys, list_bucket_targets, read_hourly_lifecycle_config,
@@ -671,9 +671,9 @@ pub mod object {
         RangedDecompressReader, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition,
         ResolvedEcBlockSize, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, ScannerPublicationCommitScope,
         ScannerPublicationCommitStartError, ScannerPublicationCommitState, ShardIntegrityWriteMode, StreamConsumer,
-        WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len, is_supported_ec_block_size,
-        lookup_get_object_body_cache_hook, parse_ec_block_size_hint, register_get_object_body_cache_hook,
-        register_object_mutation_hook, resolve_ec_block_size_hint, take_ec_block_size_hint,
+        SwiftExpirationTarget, WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len,
+        is_supported_ec_block_size, lookup_get_object_body_cache_hook, parse_ec_block_size_hint,
+        register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint, take_ec_block_size_hint,
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
     pub use crate::store::{
@@ -824,6 +824,9 @@ pub mod storage {
     pub use crate::core::pools::{HealLifecycleExpiryContext, POOL_META_NAME};
     pub use crate::disk::local::express::permit::DirectoryPublication;
     pub use crate::store::HealWalkVersion;
+    pub use crate::store::delete_recovery_inventory::{
+        DeleteResidueInventoryPage, DeleteResidueSource, DeleteResidueSourceStatus,
+    };
     #[cfg(feature = "internode-transport")]
     pub use crate::store::external_rpc_disk;
     pub use crate::store::{

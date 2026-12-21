@@ -39,6 +39,10 @@ Counts ignore blank lines and comments; compute them from the files. The lifecyc
 
 "Supported" for the SSE row means RustFS encrypts and decrypts its own objects. MinIO SSE objects (SSE-S3, SSE-KMS, SSE-C) are not readable in default builds; see [minio-file-format-compat.md Part C](minio-file-format-compat.md#part-c--server-side-encryption-sse) for the `m-compatible` migration build.
 
+### Bucket policy principals
+
+Use the local access key in `Principal.AWS`. RustFS matches that key and also checks the parent of a derived credential for explicit denies. `PutBucketPolicy` returns `MalformedPolicy` for IAM ARNs because RustFS has no mapping from an AWS account to a local identity. Review policies stored before upgrading and replace any IAM ARNs with the intended local keys. Existing policies are not rewritten.
+
 ### Bucket policy CORS action names
 
 RustFS accepts any ASCII letter case for `s3:GetBucketCors`, `s3:PutBucketCors` and `s3:DeleteBucketCors` in IAM policies, bucket policies and Console permission checks. These three spellings are the storage and replication format that RustFS 1.1.0 can read. The conversion applies to individual names and arrays in `Action` and `NotAction`.

@@ -2379,13 +2379,27 @@ impl LocalDiskWrapper {
         .await
     }
 
-    async fn discover_raw_delete_transactions_page(
+    pub(super) async fn probe_delete_residue_disk(&self, expected: Option<Uuid>) -> Result<Uuid> {
+        self.track_disk_health_with_op_and_timeout_action(
+            "probe_delete_residue_disk",
+            || self.disk.delete_residue_disk_id(expected),
+            get_max_timeout_duration(),
+            TimeoutHealthAction::IgnoreFailure,
+        )
+        .await
+    }
+
+    pub(super) async fn discover_raw_delete_transactions_page(
         &self,
         volume: &str,
         cursor: Option<super::DeleteRecoveryCursor>,
         limit: u32,
+        expected: Option<Uuid>,
     ) -> Result<super::DeleteRecoveryPage> {
         self.check_scanner_handle()?;
+        if expected.is_some() {
+            self.probe_delete_residue_disk(expected).await?;
+        }
         let reservation = self.disk.reserve_public_delete_discovery(volume, cursor, limit)?;
         let cancel = current_disk_io_context().map_or_else(CancellationToken::new, |context| context.cancellation.child_token());
         let _cancel_on_drop = cancel.clone().drop_guard();
@@ -2458,6 +2472,11 @@ impl LocalDiskWrapper {
             )),
         )
         .await??;
+        // Keep the reservation alive across the last await. Cancellation or an
+        // identity change must leave an undelivered continuation replayable.
+        if expected.is_some() {
+            self.probe_delete_residue_disk(expected).await?;
+        }
         page.finish()
     }
 
@@ -3827,7 +3846,7 @@ impl DiskAPI for LocalDiskWrapper {
         limit: u32,
     ) -> Result<crate::disk::DeleteRecoveryPage> {
         if object.is_none() {
-            return self.discover_raw_delete_transactions_page(volume, cursor, limit).await;
+            return self.discover_raw_delete_transactions_page(volume, cursor, limit, None).await;
         }
         self.track_disk_health_with_op(
             "discover_delete_transactions",
@@ -5148,6 +5167,47 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn delete_residue_cursor_replays_page_after_failed_identity_recheck() {
+        let (root, wrapper, id) = formatted_identity_probe_wrapper().await;
+        wrapper.make_volume("bucket").await.expect("create bucket");
+        for object in ["key-a", "key-b"] {
+            let tx_dir = root.path().join("bucket").join(object).join(Uuid::new_v4().to_string());
+            tokio::fs::create_dir_all(&tx_dir).await.expect("transaction directory");
+            tokio::fs::write(tx_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), b"legacy backup")
+                .await
+                .expect("backup");
+        }
+        let first = wrapper
+            .discover_raw_delete_transactions_page("bucket", None, 1, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(first.transactions.len(), 1);
+        let cursor = first.next.expect("a second page");
+        let path = root.path().join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE);
+        let original = tokio::fs::read(&path).await.unwrap();
+        let replacement_path = path.clone();
+        let disk = Arc::clone(&wrapper.disk);
+        wrapper.disk.install_format_probe_hook(true, move || {
+            disk.install_format_probe_hook(true, move || {
+                let mut other = FormatV3::new(1, 1);
+                other.erasure.this = other.erasure.sets[0][0];
+                std::fs::write(replacement_path, other.to_json().unwrap()).unwrap();
+            });
+        });
+        let rejected = wrapper
+            .discover_raw_delete_transactions_page("bucket", Some(cursor.clone()), 1, Some(id))
+            .await;
+        assert!(matches!(rejected, Err(DiskError::OutdatedXLMeta)));
+        tokio::fs::write(&path, original).await.unwrap();
+        let replay = wrapper
+            .discover_raw_delete_transactions_page("bucket", Some(cursor), 1, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(replay.transactions.len(), 1);
+        assert_ne!(replay.transactions[0].object, first.transactions[0].object);
     }
 
     #[tokio::test]

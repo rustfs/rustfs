@@ -31,6 +31,7 @@ use crate::storage::rpc::node_service::heal::{
 #[cfg(test)]
 use crate::storage::rpc::node_service::mrf::MrfLegacyResponsibilityAction;
 use crate::storage::rpc::node_service::mrf::{MrfLegacyResponsibilityActionRequest, validate_mrf_legacy_responsibility_action};
+mod delete_residue;
 mod mrf_management;
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -211,6 +212,7 @@ fn heal_control_response_id(heal_path: &str, client_token: &str) -> String {
 }
 
 pub fn register_heal_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
+    delete_residue::register(r)?;
     mrf_management::register(r)?;
     // Some APIs are only available in EC mode
     // if is_dist_erasure().await || is_erasure().await {
@@ -1681,7 +1683,7 @@ impl Operation for HealHandler {
                 .map_err(|_| s3_error!(InvalidRequest, "replacement retry request too large or unreadable"))?;
             return retry_replacement(&body).await;
         }
-        let client_address = req.remote_addr().map(|addr| addr.to_string()).unwrap_or_default();
+        let client_address = req.policy_source_addr().map(|addr| addr.to_string()).unwrap_or_default();
         let app_context = app_context_from_envelope(req.envelope());
         let mut input = req.take_body();
         let bytes = match input.store_all_limited(MAX_HEAL_REQUEST_SIZE).await {
@@ -2473,18 +2475,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replacement_recovery_diagnostics_require_authentication() {
+    async fn replacement_recovery_and_delete_residue_require_authentication() {
         let mut router = super::S3Router::new(false);
         super::register_heal_route(&mut router).expect("register production Heal routes");
         for prefix in ["/rustfs/admin", "/minio/admin"] {
             let path = format!("{prefix}/v4/heal/replacement-recovery");
             let retry = format!("{prefix}/v3/heal/?retryReplacement=true");
-            for (method, path) in [(http::Method::GET, path), (http::Method::POST, retry)] {
+            for (method, path) in [
+                (http::Method::GET, path),
+                (http::Method::POST, retry),
+                (http::Method::GET, format!("{prefix}/v4/heal/delete-residue")),
+                (http::Method::GET, format!("{prefix}/v4/heal/delete-residue/inspect")),
+                (http::Method::POST, format!("{prefix}/v4/heal/delete-residue/discard")),
+            ] {
                 let request = TestRequest::new(method, path).build();
                 assert!(router.contains_compatible_route(request.method().clone(), request.uri().path()));
                 let err = router
                     .admit(request.method(), request.uri(), request.headers(), false)
-                    .expect_err("replacement recovery routes must require a signature");
+                    .expect_err("recovery routes must require a signature");
                 assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
                 let err = dispatch(&router, request.into_envelope(), rustfs_s3_types::Body::empty())
                     .await

@@ -1261,7 +1261,9 @@ impl DiskAPI for DstSimDisk {
                     self.save_delete_tx_record(volume, transaction, &rec).await?;
                 }
             }
-            DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+            DeleteRecoveryAction::DiscardLegacyOnDisk { .. }
+            | DeleteRecoveryAction::DiscardLegacyGroupOnDisk { .. }
+            | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
             | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
             | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. }
             | DeleteRecoveryAction::FinishReplacedMarker { .. }

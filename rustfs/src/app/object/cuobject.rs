@@ -64,7 +64,7 @@ use std::io;
 use std::net::IpAddr;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -84,6 +84,10 @@ static SERVICE: OnceLock<Arc<CuObjectService>> = OnceLock::new();
 
 pub(crate) struct CuObjectService {
     servers: Vec<Arc<CuObjectServer>>,
+    /// Caps total staging chunks held across concurrent S3-over-RDMA requests
+    /// when `RUSTFS_INTERNODE_DATA_TRANSPORT=nixl` shares the same pool, so
+    /// outbound and inbound internode NIXL shard transfers always retain chunks.
+    s3_chunk_permits: Option<Arc<tokio::sync::Semaphore>>,
     inflight_writes: usize,
     /// Staging chunks read ahead from the client per RDMA PUT body.
     put_read_ahead: usize,
@@ -104,10 +108,133 @@ pub(crate) struct CuObjectService {
 }
 
 impl CuObjectService {
-    fn pick(&self) -> &Arc<CuObjectServer> {
+    fn pick_pool(&self) -> S3ChunkPool {
         let index = self.next.fetch_add(1, Ordering::Relaxed) % self.servers.len();
-        &self.servers[index]
+        S3ChunkPool {
+            server: Arc::clone(&self.servers[index]),
+            permits: self.s3_chunk_permits.clone(),
+        }
     }
+}
+
+/// External S3-over-RDMA staging pool view over a [`CuObjectServer`], optionally
+/// bounded by a node-wide semaphore so S3 requests cannot starve internode NIXL.
+/// Any acquired budget permit is attached directly to [`StagingChunk`] so its
+/// lifetime matches the physical DMA slot even across timeouts or cancellation.
+#[derive(Clone)]
+struct S3ChunkPool {
+    server: Arc<CuObjectServer>,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl S3ChunkPool {
+    fn server(&self) -> &Arc<CuObjectServer> {
+        &self.server
+    }
+
+    fn chunk_bytes(&self) -> usize {
+        self.server.chunk_bytes()
+    }
+
+    fn available_chunks(&self) -> usize {
+        let server_avail = self.server.available_chunks();
+        match &self.permits {
+            Some(permits) => server_avail.min(permits.available_permits()),
+            None => server_avail,
+        }
+    }
+
+    fn try_reserve(&self) -> Option<StagingChunk> {
+        let permit = match &self.permits {
+            Some(permits) => Some(Arc::clone(permits).try_acquire_owned().ok()?),
+            None => None,
+        };
+        let chunk = self.server.try_reserve()?;
+        Some(match permit {
+            Some(permit) => chunk.with_guard(Arc::new(permit)),
+            None => chunk,
+        })
+    }
+
+    async fn reserve(&self, timeout: Duration) -> Result<StagingChunk, CuObjectError> {
+        if timeout.is_zero() {
+            return self.try_reserve().ok_or(CuObjectError::PoolExhausted);
+        }
+        let started = Instant::now();
+        let permit = match &self.permits {
+            Some(permits) => Some(
+                tokio::time::timeout(timeout, Arc::clone(permits).acquire_owned())
+                    .await
+                    .map_err(|_| CuObjectError::PoolExhausted)?
+                    .map_err(|_| CuObjectError::PoolExhausted)?,
+            ),
+            None => None,
+        };
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let chunk = self.server.reserve(remaining).await?;
+        Ok(match permit {
+            Some(permit) => chunk.with_guard(Arc::new(permit)),
+            None => chunk,
+        })
+    }
+
+    async fn write_to_client_owned(
+        &self,
+        object: &str,
+        token: &RdmaToken,
+        remote_offset: u64,
+        chunk: StagingChunk,
+    ) -> Result<(u64, StagingChunk), CuObjectError> {
+        self.server.write_to_client_owned(object, token, remote_offset, chunk).await
+    }
+
+    async fn read_from_client_owned(
+        &self,
+        object: &str,
+        token: &RdmaToken,
+        remote_offset: u64,
+        len: usize,
+        chunk: StagingChunk,
+    ) -> Result<StagingChunk, CuObjectError> {
+        self.server
+            .read_from_client_owned(object, token, remote_offset, len, chunk)
+            .await
+    }
+}
+
+/// Partitions a node's staging pool (`pool_bytes / chunk_bytes`) across the
+/// three concurrent layers that can share one [`CuObjectServer`]:
+/// 1. External S3-over-RDMA (`s3_budget`, holds chunks across EC shard I/O),
+/// 2. Outbound internode NIXL (`internode_outbound_budget`, waits on peer responder),
+/// 3. Inbound internode NIXL responder (`total - s3_budget - internode_outbound_budget >= 1`).
+fn partition_staging_pool_budgets(
+    chunk_bytes: usize,
+    pool_bytes: usize,
+    s3_enabled: bool,
+    internode_enabled: bool,
+) -> io::Result<(Option<usize>, usize)> {
+    if !internode_enabled {
+        return Ok((None, 0));
+    }
+    let total_chunks = pool_bytes / chunk_bytes.max(1);
+    let min_chunks = if s3_enabled { 3 } else { 2 };
+    if total_chunks < min_chunks {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "staging pool holds {total_chunks} chunk(s), but internode NIXL{} requires at least {min_chunks} chunks to preserve responder headroom",
+                if s3_enabled { " with S3-over-RDMA" } else { "" }
+            ),
+        ));
+    }
+    let responder_reserve = (total_chunks / 8).clamp(1, 4);
+    if !s3_enabled {
+        return Ok((None, total_chunks - responder_reserve));
+    }
+    let remaining = total_chunks - responder_reserve;
+    let internode_outbound = (remaining / 3).max(1);
+    let s3_budget = remaining - internode_outbound;
+    Ok((Some(s3_budget), internode_outbound))
 }
 
 fn local_endpoint_hosts() -> Vec<String> {
@@ -122,6 +249,126 @@ fn local_endpoint_hosts() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(not(feature = "nixl"))]
+fn is_active_mlx5_hca(infiniband_root: &std::path::Path, hca: &str) -> bool {
+    let hca_dir = infiniband_root.join(hca);
+    let is_mlx5 = hca.starts_with("mlx5_")
+        || std::fs::read_link(hca_dir.join("device").join("driver"))
+            .ok()
+            .and_then(|target| target.file_name().map(|name| name == "mlx5_core"))
+            .unwrap_or(false);
+    if !is_mlx5 {
+        return false;
+    }
+    let Ok(ports) = std::fs::read_dir(hca_dir.join("ports")) else {
+        return false;
+    };
+    ports.flatten().any(|port| {
+        std::fs::read_to_string(port.path().join("state"))
+            .map(|state| state.contains("ACTIVE"))
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(feature = "nixl"))]
+fn interface_backed_by_cuobject_rdma(
+    iface: &str,
+    active_hcas: &std::collections::BTreeSet<String>,
+    direct_netdevs: &std::collections::BTreeSet<String>,
+    net_root: &std::path::Path,
+) -> bool {
+    if active_hcas.is_empty() {
+        return false;
+    }
+    let mut queue = VecDeque::from([(iface.to_owned(), 0usize)]);
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some((cur, depth)) = queue.pop_front() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if direct_netdevs.contains(&cur) {
+            return true;
+        }
+        let cur_dir = net_root.join(&cur);
+        if let Ok(entries) = std::fs::read_dir(cur_dir.join("device").join("infiniband"))
+            && entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .any(|hca| active_hcas.contains(&hca))
+        {
+            return true;
+        }
+        if depth >= 4 {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&cur_dir) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string()
+                    && let Some(lower) = name.strip_prefix("lower_")
+                    && !lower.is_empty()
+                {
+                    queue.push_back((lower.to_owned(), depth + 1));
+                }
+            }
+        }
+        if let Ok(parent) = std::fs::read_to_string(cur_dir.join("parent")) {
+            let parent = parent.trim();
+            if !parent.is_empty() {
+                queue.push_back((parent.to_owned(), depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// Filters auto-discovered local endpoint addresses to interfaces backed by an
+/// active `mlx5` InfiniBand/RoCE device (required by `CUOBJ_PROTO_RDMA_DC_V1`),
+/// so non-RDMA or non-DC cluster nodes skip `cuObject` and serve plain HTTP.
+#[cfg(not(feature = "nixl"))]
+fn filter_cuobject_rdma_addrs(
+    candidates: &std::collections::BTreeSet<IpAddr>,
+    iface_ips: &[(String, IpAddr)],
+    infiniband_root: &std::path::Path,
+    net_root: &std::path::Path,
+) -> Vec<IpAddr> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut active_hcas = std::collections::BTreeSet::new();
+    let mut direct_netdevs = std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(infiniband_root) {
+        for entry in entries.flatten() {
+            let Ok(hca) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_active_mlx5_hca(infiniband_root, &hca) {
+                continue;
+            }
+            if let Ok(nets) = std::fs::read_dir(entry.path().join("device").join("net")) {
+                for net in nets.flatten() {
+                    if let Ok(ifname) = net.file_name().into_string() {
+                        direct_netdevs.insert(ifname);
+                    }
+                }
+            }
+            active_hcas.insert(hca);
+        }
+    }
+    if active_hcas.is_empty() {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .copied()
+        .filter(|ip| {
+            iface_ips
+                .iter()
+                .filter(|(_, addr)| addr == ip)
+                .any(|(iface, _)| interface_backed_by_cuobject_rdma(iface, &active_hcas, &direct_netdevs, net_root))
+        })
+        .collect()
 }
 
 #[cfg(not(feature = "nixl"))]
@@ -141,6 +388,7 @@ async fn resolve_addrs() -> io::Result<Vec<IpAddr>> {
                 })?;
                 ips.insert(ip);
             }
+            Ok(ips.into_iter().collect())
         }
         None => {
             for host in local_endpoint_hosts() {
@@ -157,9 +405,18 @@ async fn resolve_addrs() -> io::Result<Vec<IpAddr>> {
                     }
                 }
             }
+            if ips.is_empty() {
+                return Ok(Vec::new());
+            }
+            let iface_ips = rustfs_utils::must_get_local_interface_ips()?;
+            Ok(filter_cuobject_rdma_addrs(
+                &ips,
+                &iface_ips,
+                std::path::Path::new("/sys/class/infiniband"),
+                std::path::Path::new("/sys/class/net"),
+            ))
         }
     }
-    Ok(ips.into_iter().collect())
 }
 
 /// Whether the S3-over-RDMA object surface of this build is switched on.
@@ -290,6 +547,16 @@ async fn build_servers() -> io::Result<(Vec<Arc<CuObjectServer>>, u16, usize, us
     Ok((vec![server], 0, chunk_bytes, pool_bytes))
 }
 
+#[cfg(feature = "nixl")]
+pub(crate) fn s3_rdma_service_running() -> bool {
+    SERVICE.get().is_some()
+}
+
+#[cfg(feature = "nixl")]
+pub(crate) fn s3_rdma_chunk_permits() -> Option<Arc<tokio::sync::Semaphore>> {
+    SERVICE.get().and_then(|service| service.s3_chunk_permits.clone())
+}
+
 /// Starts the RDMA transport servers of this node when the S3 transport
 /// (`RUSTFS_CUOBJECT_ENABLE` or `RUSTFS_NIXL_ENABLE`) or internode NIXL
 /// (`RUSTFS_INTERNODE_DATA_TRANSPORT=nixl`) is enabled.
@@ -321,13 +588,19 @@ pub(crate) async fn init_cuobject_service() -> io::Result<()> {
         );
         return Ok(());
     }
+    let (s3_chunk_budget, internode_outbound_budget) =
+        partition_staging_pool_budgets(chunk_bytes, pool_bytes, s3_enabled, internode_enabled)?;
     let shard_arena = if s3_enabled {
         install_cuobject_shard_arena(&servers).await?
     } else {
         None
     };
     #[cfg(feature = "nixl")]
-    install_nixl_recv_pool(&servers)?;
+    if internode_enabled {
+        install_nixl_recv_pool(&servers, internode_outbound_budget)?;
+    }
+    #[cfg(not(feature = "nixl"))]
+    let _ = internode_outbound_budget;
     let (major, minor) = transport::library_version();
     info!(
         event = EVENT_CUOBJECT_SERVICE_STATE,
@@ -340,6 +613,8 @@ pub(crate) async fn init_cuobject_service() -> io::Result<()> {
         port,
         chunk_bytes,
         pool_bytes,
+        s3_chunk_budget = ?s3_chunk_budget,
+        internode_outbound_budget,
         inflight_writes,
         put_read_ahead,
         get_fanout,
@@ -356,6 +631,7 @@ pub(crate) async fn init_cuobject_service() -> io::Result<()> {
     if s3_enabled {
         let _ = SERVICE.set(Arc::new(CuObjectService {
             servers,
+            s3_chunk_permits: s3_chunk_budget.map(|budget| Arc::new(tokio::sync::Semaphore::new(budget))),
             inflight_writes,
             put_read_ahead,
             get_fanout,
@@ -463,37 +739,74 @@ async fn checked_nixl_devices(candidates: Vec<String>, max_link_drops: u64, flap
     Ok(check.kept)
 }
 
-/// Receive buffers for internode NIXL reads: staging chunks of this node's agent.
+/// Spare outbound permits kept free before pinning full-sized zero-copy chunks
+/// inside idle `NixlChunkReader` state across parallel EC shard open barriers.
+#[cfg(feature = "nixl")]
+const NIXL_RECV_ZERO_COPY_HEADROOM: usize = 4;
+
+/// Receive buffers for internode NIXL reads/writes: staging chunks of this node's
+/// agent, bounded so outbound initiators always leave responder headroom for
+/// inbound `read_file_nixl` / `write_file_nixl` handlers on tight pools.
 #[cfg(feature = "nixl")]
 struct NixlRecvPoolAdapter {
     server: Arc<CuObjectServer>,
+    outbound_permits: Arc<tokio::sync::Semaphore>,
     metadata_base64: String,
     metadata_sha256_hex: String,
 }
 
 #[cfg(feature = "nixl")]
-struct NixlRecvChunk(StagingChunk);
+struct NixlRecvChunk {
+    chunk: StagingChunk,
+    zero_copy: bool,
+}
 
 #[cfg(feature = "nixl")]
 impl crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer for NixlRecvChunk {
     fn descriptor(&self) -> String {
-        self.descriptor_for(self.0.capacity())
+        self.descriptor_for(self.chunk.capacity())
     }
 
     fn descriptor_for(&self, len: usize) -> String {
-        format!("dram:0:{:#x}:{}", self.0.addr(), len.min(self.0.capacity()))
+        format!("dram:0:{:#x}:{}", self.chunk.addr(), len.min(self.chunk.capacity()))
+    }
+
+    fn split_off(&mut self, at: usize) -> Option<Box<dyn crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer>> {
+        Some(Box::new(Self {
+            chunk: self.chunk.split_off(at)?,
+            zero_copy: self.zero_copy,
+        }))
     }
 
     fn spare_mut(&mut self) -> &mut [u8] {
         // A reserved chunk starts empty, so its spare area is the whole chunk.
-        self.0.spare_mut().unwrap_or(&mut [])
+        self.chunk.spare_mut().unwrap_or(&mut [])
     }
 
-    fn into_bytes(self: Box<Self>, len: usize) -> io::Result<bytes::Bytes> {
-        let mut chunk = self.0;
-        chunk.clear();
-        chunk.advance(len).map_err(io::Error::other)?;
-        Ok(bytes::Bytes::from_owner(chunk))
+    fn has_zero_copy_headroom(&self) -> bool {
+        self.zero_copy
+    }
+
+    fn into_bytes(mut self: Box<Self>, len: usize) -> io::Result<bytes::Bytes> {
+        self.chunk.clear();
+        self.chunk.advance(len).map_err(io::Error::other)?;
+        if self.zero_copy {
+            // Healthy pool headroom captured at reservation time: hand the
+            // registered chunk straight to the decoder with zero heap copy.
+            return Ok(bytes::Bytes::from_owner(self.chunk));
+        }
+        // Tight pool fallback (`!has_zero_copy_headroom()` already capped the
+        // chunk RPC to <= 1 MiB): copy out so the 16 MiB registered chunk and
+        // its attached outbound permit return immediately across EC barriers.
+        let staged = self.chunk.staged().map_err(io::Error::other)?;
+        Ok(bytes::Bytes::copy_from_slice(staged))
+    }
+}
+
+#[cfg(feature = "nixl")]
+impl NixlRecvPoolAdapter {
+    fn has_headroom(server: &CuObjectServer, permits: &tokio::sync::Semaphore) -> bool {
+        permits.available_permits() > NIXL_RECV_ZERO_COPY_HEADROOM && server.available_chunks() > NIXL_RECV_ZERO_COPY_HEADROOM
     }
 }
 
@@ -520,17 +833,41 @@ impl crate::app::storage_api::object_usecase::rdma::NixlRecvPool for NixlRecvPoo
     ) -> futures::future::BoxFuture<'static, io::Result<Box<dyn crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer>>>
     {
         let server = Arc::clone(&self.server);
+        let permits = Arc::clone(&self.outbound_permits);
         Box::pin(async move {
-            let chunk = server.reserve(STAGING_RESERVE_TIMEOUT).await.map_err(io::Error::other)?;
-            Ok(Box::new(NixlRecvChunk(chunk)) as Box<dyn crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer>)
+            let started = Instant::now();
+            let permit = tokio::time::timeout(STAGING_RESERVE_TIMEOUT, Arc::clone(&permits).acquire_owned())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "nixl outbound staging budget timed out"))?
+                .map_err(io::Error::other)?;
+            let remaining = STAGING_RESERVE_TIMEOUT.saturating_sub(started.elapsed());
+            let chunk = server
+                .reserve(remaining)
+                .await
+                .map_err(io::Error::other)?
+                .with_guard(Arc::new(permit));
+            let zero_copy = Self::has_headroom(&server, &permits);
+            Ok(Box::new(NixlRecvChunk { chunk, zero_copy })
+                as Box<dyn crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer>)
         })
+    }
+
+    fn try_reserve(&self) -> Option<Box<dyn crate::app::storage_api::object_usecase::rdma::NixlRecvBuffer>> {
+        let permit = Arc::clone(&self.outbound_permits).try_acquire_owned().ok()?;
+        let chunk = self.server.try_reserve()?.with_guard(Arc::new(permit));
+        let zero_copy = Self::has_headroom(&self.server, &self.outbound_permits);
+        Some(Box::new(NixlRecvChunk { chunk, zero_copy }))
+    }
+
+    fn low_headroom(&self) -> bool {
+        !Self::has_headroom(&self.server, &self.outbound_permits)
     }
 }
 
-/// Lets internode reads use this node's agent and staging pool
+/// Lets internode reads/writes use this node's agent and staging pool
 /// (`RUSTFS_INTERNODE_DATA_TRANSPORT=nixl`).
 #[cfg(feature = "nixl")]
-fn install_nixl_recv_pool(servers: &[Arc<CuObjectServer>]) -> io::Result<()> {
+fn install_nixl_recv_pool(servers: &[Arc<CuObjectServer>], outbound_budget: usize) -> io::Result<()> {
     let Some(server) = servers.first() else {
         return Ok(());
     };
@@ -539,6 +876,7 @@ fn install_nixl_recv_pool(servers: &[Arc<CuObjectServer>]) -> io::Result<()> {
         .map_err(|error| io::Error::other(format!("nixl agent metadata: {error}")))?;
     let adapter = NixlRecvPoolAdapter {
         server: Arc::clone(server),
+        outbound_permits: Arc::new(tokio::sync::Semaphore::new(outbound_budget.max(1))),
         metadata_base64: base64_simd::STANDARD.encode_to_string(&metadata),
         metadata_sha256_hex: crate::storage::rpc::nixl_read::sha256_hex(&metadata),
     };
@@ -609,7 +947,7 @@ fn transfer_error(context: &str, error: CuObjectError) -> S3Error {
 /// chunks are filled and written concurrently, writes complete in issue order,
 /// and the first failure aborts the GET.
 struct WritePipeline {
-    server: Arc<CuObjectServer>,
+    pool: S3ChunkPool,
     object: String,
     token: RdmaToken,
     free: Vec<StagingChunk>,
@@ -619,23 +957,22 @@ struct WritePipeline {
 }
 
 impl WritePipeline {
-    async fn new(server: Arc<CuObjectServer>, object: String, token: RdmaToken, inflight: usize) -> S3Result<Self> {
+    async fn new(pool: S3ChunkPool, object: String, token: RdmaToken, inflight: usize) -> S3Result<Self> {
         // The first chunk must be reserved; extra chunks are best effort so a
         // busy pool degrades to a shallower pipeline instead of failing the GET.
         let mut free = vec![
-            server
-                .reserve(STAGING_RESERVE_TIMEOUT)
+            pool.reserve(STAGING_RESERVE_TIMEOUT)
                 .await
                 .map_err(|error| transfer_error("staging", error))?,
         ];
         while free.len() < inflight {
-            match server.reserve(Duration::ZERO).await {
+            match pool.reserve(Duration::ZERO).await {
                 Ok(chunk) => free.push(chunk),
                 Err(_) => break,
             }
         }
         Ok(Self {
-            server,
+            pool,
             object,
             token,
             free,
@@ -662,13 +999,13 @@ impl WritePipeline {
         let len = chunk.len() as u64;
         let offset = self.issued;
         self.issued += len;
-        let server = Arc::clone(&self.server);
+        let pool = self.pool.clone();
         let object = self.object.clone();
         let token = self.token.clone();
         // The blocking write owns the chunk until the DMA completes, so neither a
         // cancelled task nor an aborted pipeline can return the slot early.
         self.writes.push_back(tokio::spawn(
-            async move { server.write_to_client_owned(&object, &token, offset, chunk).await },
+            async move { pool.write_to_client_owned(&object, &token, offset, chunk).await },
         ));
     }
 
@@ -687,9 +1024,27 @@ impl WritePipeline {
     }
 
     /// Waits for every outstanding write; returns the bytes moved.
+    /// On failure, drains all remaining writes before returning the first error
+    /// so no DMA remains in flight when an HTTP error response reaches the client.
     async fn finish(mut self) -> S3Result<u64> {
+        let mut first_error: Option<S3Error> = None;
         while !self.writes.is_empty() {
-            self.reap_oldest().await?;
+            match self.reap_oldest().await {
+                Ok(()) => {
+                    if first_error.is_some() {
+                        self.free.clear();
+                    }
+                }
+                Err(error) => {
+                    self.free.clear();
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(self.moved)
     }
@@ -699,6 +1054,7 @@ impl WritePipeline {
     /// draining here is what keeps a staging slot from being reused while the
     /// NIC still reads it; results are ignored because the GET already failed.
     async fn abort(&mut self) {
+        self.free.clear();
         for handle in self.writes.drain(..) {
             let _ = handle.await;
         }
@@ -778,10 +1134,14 @@ pub(crate) async fn serve_get_over_rdma(
             ),
         ));
     }
-    let server = Arc::clone(service.pick());
+    if expected == 0 {
+        rustfs_io_metrics::record_get_object_stage_duration(super::GET_OBJECT_STAGE_PATH_S3_HANDLER, "rdma_transfer", 0.0);
+        return Ok(0);
+    }
+    let pool = service.pick_pool();
     let started = Instant::now();
     let object = format!("{bucket}/{key}");
-    let mut pipeline = WritePipeline::new(server, object, token.clone(), service.inflight_writes).await?;
+    let mut pipeline = WritePipeline::new(pool, object, token.clone(), service.inflight_writes).await?;
     let moved = match fill_pipeline(&mut pipeline, stream, buffered_body, expected).await {
         Ok(()) => pipeline.finish().await?,
         Err(error) => {
@@ -806,7 +1166,7 @@ pub(crate) async fn serve_get_over_rdma(
 type StagedRead = JoinHandle<Result<StagingChunk, CuObjectError>>;
 
 struct PutReads {
-    server: Arc<CuObjectServer>,
+    pool: S3ChunkPool,
     object: String,
     token: RdmaToken,
     next_offset: u64,
@@ -817,13 +1177,13 @@ struct PutReads {
 impl PutReads {
     fn enqueue(&mut self, chunk: StagingChunk) {
         let offset = self.next_offset;
-        let len = (self.token.buffer_len - offset).min(self.server.chunk_bytes() as u64) as usize;
+        let len = (self.token.buffer_len - offset).min(self.pool.chunk_bytes() as u64) as usize;
         self.next_offset += len as u64;
-        let server = Arc::clone(&self.server);
+        let pool = self.pool.clone();
         let object = self.object.clone();
         let token = self.token.clone();
         self.pending.push_back(tokio::spawn(async move {
-            server.read_from_client_owned(&object, &token, offset, len, chunk).await
+            pool.read_from_client_owned(&object, &token, offset, len, chunk).await
         }));
     }
 
@@ -831,14 +1191,14 @@ impl PutReads {
     // hold staging memory ahead of an earlier range that still needs a slot.
     fn prefetch(&mut self) {
         while self.pending.len() < self.read_ahead && self.next_offset < self.token.buffer_len {
-            let Some(chunk) = self.server.try_reserve() else { break };
+            let Some(chunk) = self.pool.try_reserve() else { break };
             self.enqueue(chunk);
         }
     }
 
     async fn next(&mut self) -> io::Result<Option<StagingChunk>> {
         if self.pending.is_empty() && self.next_offset < self.token.buffer_len {
-            let chunk = self.server.reserve(STAGING_RESERVE_TIMEOUT).await.map_err(io::Error::other)?;
+            let chunk = self.pool.reserve(STAGING_RESERVE_TIMEOUT).await.map_err(io::Error::other)?;
             self.enqueue(chunk);
         }
         self.prefetch();
@@ -862,12 +1222,12 @@ pub(crate) fn rdma_put_body(bucket: &str, key: &str, token: &RdmaToken) -> S3Res
     let service = SERVICE
         .get()
         .ok_or_else(|| S3Error::with_message(S3ErrorCode::NotImplemented, "rdma put is not enabled"))?;
-    let server = Arc::clone(service.pick());
+    let pool = service.pick_pool();
     let read_ahead = service.put_read_ahead;
     let total = token.buffer_len;
     let length = usize::try_from(total).map_err(|_| S3Error::with_message(S3ErrorCode::EntityTooLarge, "rdma put too large"))?;
     let reads = PutReads {
-        server,
+        pool,
         object: format!("{bucket}/{key}"),
         token: token.clone(),
         next_offset: 0,
@@ -885,17 +1245,31 @@ pub(crate) fn rdma_put_body(bucket: &str, key: &str, token: &RdmaToken) -> S3Res
 /// client token, the GET's staging chunks (free list), and the segments that
 /// were opened, so the handler can finish or abort all of them.
 struct SinkShared {
-    server: Arc<CuObjectServer>,
+    pool: S3ChunkPool,
     object: String,
     token: RdmaToken,
     inflight_writes: usize,
     free: std::sync::Mutex<Vec<StagingChunk>>,
-    /// Segments waiting for a chunk; woken one at a time as chunks return.
+    /// Segments waiting for a chunk; woken as chunks return or the sink aborts.
     waiters: std::sync::Mutex<Vec<std::task::Waker>>,
     segments: std::sync::Mutex<Vec<Arc<std::sync::Mutex<SegmentState>>>>,
+    /// Set once the GET aborts or any segment RDMA write fails; prevents any
+    /// further one-sided RDMA submissions into client memory.
+    aborted: AtomicBool,
+    terminal_error: std::sync::Mutex<Option<String>>,
+    terminal_s3_error: std::sync::Mutex<Option<S3Error>>,
     /// The shard arena registered with this sink's server, if any: data shards
     /// read into it are RDMA-written in place instead of through staging.
     arena: Option<Arc<RegisteredArena>>,
+}
+
+/// Wakes any parked sibling segments when a spawned DMA write task exits.
+struct WakeOnDrop(Arc<SinkShared>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.wake_waiters();
+    }
 }
 
 impl SinkShared {
@@ -905,6 +1279,61 @@ impl SinkShared {
 
     fn lock_segments(&self) -> std::sync::MutexGuard<'_, Vec<Arc<std::sync::Mutex<SegmentState>>>> {
         self.segments.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    fn fail(&self, message: impl Into<String>) {
+        let mut slot = self.terminal_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(message.into());
+        }
+        drop(slot);
+        let drained = {
+            let mut free = self.lock_free();
+            self.aborted.store(true, Ordering::Release);
+            std::mem::take(&mut *free)
+        };
+        drop(drained);
+        self.wake_waiters();
+    }
+
+    fn fail_write(&self, error: CuObjectError) -> CuObjectError {
+        let message = format!("rdma get write: {error}");
+        let s3_err = if matches!(error, CuObjectError::TokenTooSmall { .. }) {
+            S3Error::with_message(S3ErrorCode::InvalidRange, error.to_string())
+        } else {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("rdma write failed: {error}"))
+        };
+        let mut s3_slot = self.terminal_s3_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if s3_slot.is_none() {
+            *s3_slot = Some(s3_err);
+        }
+        drop(s3_slot);
+        self.fail(message);
+        error
+    }
+
+    fn take_terminal_s3_error(&self) -> Option<S3Error> {
+        self.terminal_s3_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn check_healthy(&self) -> io::Result<()> {
+        if !self.is_aborted() {
+            return Ok(());
+        }
+        let msg = self
+            .terminal_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| "rdma get sink aborted".to_owned());
+        Err(io::Error::other(msg))
     }
 
     /// Opens a segment whose first byte lands at `remote_offset` in the client buffer.
@@ -949,21 +1378,54 @@ impl SinkShared {
 
     /// Reserves up to `count` more chunks from the pool without waiting.
     fn top_up(&self, count: usize) {
-        let mut free = self.lock_free();
+        if count == 0 || self.is_aborted() {
+            return;
+        }
+        let mut reserved = Vec::with_capacity(count);
         for _ in 0..count {
-            match self.server.try_reserve() {
-                Some(chunk) => free.push(chunk),
+            if self.is_aborted() {
+                return;
+            }
+            match self.pool.try_reserve() {
+                Some(chunk) => reserved.push(chunk),
                 None => break,
             }
         }
+        if reserved.is_empty() {
+            return;
+        }
+        let mut free = self.lock_free();
+        if self.is_aborted() {
+            drop(free);
+            drop(reserved);
+            return;
+        }
+        free.extend(reserved);
     }
 
-    /// Returns a chunk to the GET's free list and wakes one waiting segment.
-    fn release(&self, mut chunk: StagingChunk) {
+    /// Returns a chunk to `free` while checking `aborted` under the free-list
+    /// lock so a late return after `fail()` drops straight back to the pool.
+    fn return_chunk(&self, mut chunk: StagingChunk) {
+        let mut free = self.lock_free();
+        if self.is_aborted() {
+            drop(free);
+            drop(chunk);
+            return;
+        }
         chunk.clear();
-        self.lock_free().push(chunk);
-        let waker = self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop();
-        if let Some(waker) = waker {
+        free.push(chunk);
+    }
+
+    /// Returns a chunk to the GET's free list (or drops it immediately back to
+    /// the global pool once aborted) and wakes waiting segments.
+    fn release(&self, chunk: StagingChunk) {
+        self.return_chunk(chunk);
+        self.wake_waiters();
+    }
+
+    fn wake_waiters(&self) {
+        let waiters = std::mem::take(&mut *self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        for waker in waiters {
             waker.wake();
         }
     }
@@ -976,18 +1438,17 @@ impl SinkShared {
     }
 }
 
-/// An in-flight RDMA write of a segment: bytes moved and, for a staged write,
-/// the chunk to return to the GET's free list.
-type SegmentWrite = JoinHandle<Result<(u64, Option<StagingChunk>), CuObjectError>>;
+/// An in-flight RDMA write of a segment returning the confirmed byte count.
+type SegmentWrite = JoinHandle<Result<u64, CuObjectError>>;
 
 /// One segment of the body: the erasure decoder writes decoded bytes straight
 /// into cuObject staging chunks (no duplex pipe, no consumer copy), full chunks
 /// are RDMA-written on their own tasks at the segment's running offset.
 struct SegmentState {
     current: Option<StagingChunk>,
-    /// In-flight RDMA writes in submission order; a staging write returns its
-    /// chunk, a zero-copy shard write returns none (the shard buffer went back
-    /// to the arena when the write task dropped it).
+    /// In-flight RDMA writes in submission order; staged writes return their
+    /// chunk directly to `SinkShared` on task completion so sibling segments
+    /// never wait for this segment's `JoinHandle` to be polled.
     writes: VecDeque<SegmentWrite>,
     /// Client-buffer offset of the next byte this segment stages.
     issued: u64,
@@ -1006,7 +1467,14 @@ impl SegmentState {
         if self.pending.is_empty() {
             return;
         }
+        if shared.is_aborted() {
+            self.pending.clear();
+            self.pending_ranges.clear();
+            return;
+        }
         let Some(arena) = shared.arena.as_ref() else {
+            self.pending.clear();
+            self.pending_ranges.clear();
             return;
         };
         let shards = std::mem::take(&mut self.pending);
@@ -1014,19 +1482,24 @@ impl SegmentState {
         let len: usize = ranges.iter().map(|(_, len)| *len).sum();
         let remote_offset = self.issued;
         self.issued += len as u64;
-        let server = Arc::clone(&shared.server);
+        let server = Arc::clone(shared.pool.server());
         let object = shared.object.clone();
         let token = shared.token.clone();
         let source = transport::ArenaRanges {
             arena: Arc::clone(arena),
             ranges,
         };
+        let shared_for_task = Arc::clone(shared);
         self.writes.push_back(tokio::spawn(async move {
+            let _wake = WakeOnDrop(Arc::clone(&shared_for_task));
             let started = std::time::Instant::now();
-            let result = server
+            let result = match server
                 .write_to_client_sg_owned(&object, &token, remote_offset, source, shards)
                 .await
-                .map(|(moved, _shards)| (moved, None));
+            {
+                Ok((moved, _shards)) => Ok(moved),
+                Err(error) => Err(shared_for_task.fail_write(error)),
+            };
             record_emit_write_latency(len, started.elapsed(), "write_zero_copy");
             result
         }));
@@ -1036,29 +1509,34 @@ impl SegmentState {
         let Some(chunk) = self.current.take() else {
             return;
         };
-        if chunk.is_empty() {
-            shared.lock_free().push(chunk);
+        if chunk.is_empty() || shared.is_aborted() {
+            shared.release(chunk);
             return;
         }
         let len = chunk.len() as u64;
         let offset = self.issued;
         self.issued += len;
-        let server = Arc::clone(&shared.server);
+        let pool = shared.pool.clone();
         let object = shared.object.clone();
         let token = shared.token.clone();
+        let shared_for_task = Arc::clone(shared);
         self.writes.push_back(tokio::spawn(async move {
+            let _wake = WakeOnDrop(Arc::clone(&shared_for_task));
             let started = std::time::Instant::now();
-            let result = server
-                .write_to_client_owned(&object, &token, offset, chunk)
-                .await
-                .map(|(moved, chunk)| (moved, Some(chunk)));
+            let result = match pool.write_to_client_owned(&object, &token, offset, chunk).await {
+                Ok((moved, chunk)) => {
+                    shared_for_task.return_chunk(chunk);
+                    Ok(moved)
+                }
+                Err(error) => Err(shared_for_task.fail_write(error)),
+            };
             record_emit_write_latency(len as usize, started.elapsed(), "write_staging");
             result
         }));
     }
 
-    /// Polls the oldest write; on completion its chunk returns to the GET's free list.
-    fn poll_reap_oldest(&mut self, shared: &SinkShared, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Polls the oldest write and records its confirmed byte count.
+    fn poll_reap_oldest(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Some(handle) = self.writes.front_mut() else {
             return Poll::Ready(Ok(()));
         };
@@ -1066,16 +1544,39 @@ impl SegmentState {
             Poll::Pending => Poll::Pending,
             Poll::Ready(joined) => {
                 self.writes.pop_front();
-                let (written, chunk) = joined
+                let written = joined
                     .map_err(|error| io::Error::other(format!("rdma get write task: {error}")))?
                     .map_err(|error| io::Error::other(format!("rdma get write: {error}")))?;
                 self.moved += written;
-                if let Some(chunk) = chunk {
-                    shared.release(chunk);
-                }
                 Poll::Ready(Ok(()))
             }
         }
+    }
+
+    fn drain_ready_writes(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        while !self.writes.is_empty() {
+            match self.poll_reap_oldest(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Pending => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_backpressure(&mut self, shared: &SinkShared, max_inflight: usize, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.drain_ready_writes(cx)?;
+        shared.check_healthy()?;
+        if self.writes.len() < max_inflight.max(1) {
+            return Poll::Ready(Ok(()));
+        }
+        shared.park(cx);
+        shared.check_healthy()?;
+        self.drain_ready_writes(cx)?;
+        if self.writes.len() < max_inflight.max(1) {
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
     }
 }
 
@@ -1118,6 +1619,8 @@ pub(crate) struct StagingSinkHandle {
     _fanout_permits: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Counts this GET as active for the fair share until the handle is dropped.
     _active: ActiveGetGuard,
+    /// Set once `finish` or `abort` has drained all segments cleanly.
+    completed: bool,
 }
 
 /// Decrements the node's active cuObject GET count on drop.
@@ -1135,32 +1638,48 @@ fn lock_segment(state: &std::sync::Mutex<SegmentState>) -> std::sync::MutexGuard
 
 impl AsyncWrite for StagingSink {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if let Err(error) = self.shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let shared = Arc::clone(&self.shared);
         let mut state = lock_segment(&self.state);
+        if let Err(error) = shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
         // Shards taken before these bytes go out first so the order is kept.
         state.submit_pending(&shared);
         if state.current.is_none() {
-            let mut chunk = shared.lock_free().pop();
+            if let Err(error) = state.drain_ready_writes(cx) {
+                return Poll::Ready(Err(error));
+            }
+            if let Err(error) = shared.check_healthy() {
+                return Poll::Ready(Err(error));
+            }
+            let max_inflight = shared.inflight_writes.max(1);
+            let mut chunk = if state.writes.len() < max_inflight {
+                shared.lock_free().pop().or_else(|| shared.pool.try_reserve())
+            } else {
+                None
+            };
             if chunk.is_none() {
-                // Nothing free for this GET: reap this segment's oldest write, or
-                // grow from the pool when nothing is in flight. If the pool is
-                // exhausted too, park until another segment returns a chunk.
-                match state.poll_reap_oldest(&shared, cx) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => return Poll::Pending,
+                shared.park(cx);
+                // Re-check terminal health, own in-flight writes (registering
+                // `cx.waker()` on `writes.front_mut()`), and free pool chunks
+                // after parking so no completion or failure can lose our wakeup.
+                if let Err(error) = shared.check_healthy() {
+                    return Poll::Ready(Err(error));
                 }
-                chunk = shared.lock_free().pop().or_else(|| shared.server.try_reserve());
+                if let Err(error) = state.drain_ready_writes(cx) {
+                    return Poll::Ready(Err(error));
+                }
+                if state.writes.len() < max_inflight {
+                    chunk = shared.lock_free().pop().or_else(|| shared.pool.try_reserve());
+                }
                 if chunk.is_none() {
-                    shared.park(cx);
-                    // A chunk may have come back between the pop and the park.
-                    chunk = shared.lock_free().pop();
-                    if chunk.is_none() {
-                        return Poll::Pending;
-                    }
+                    return Poll::Pending;
                 }
             }
             state.current = chunk;
@@ -1181,7 +1700,32 @@ impl AsyncWrite for StagingSink {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(error) = self.shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
+        let shared = Arc::clone(&self.shared);
+        let mut state = lock_segment(&self.state);
+        if let Err(error) = shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
+        state.submit_pending(&shared);
+        state.submit_current(&shared);
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for StagingSink {
+    fn drop(&mut self) {
+        // Never submit one-sided RDMA writes from `Drop`: successful producers
+        // flush explicitly through `poll_shutdown`, whereas an errored or
+        // cancelled producer drops its writer and must only return unsubmitted
+        // local buffers without touching client memory.
+        let mut state = lock_segment(&self.state);
+        state.pending.clear();
+        state.pending_ranges.clear();
+        if let Some(chunk) = state.current.take() {
+            self.shared.release(chunk);
+        }
     }
 }
 
@@ -1205,6 +1749,9 @@ impl ShardEmitter for StagingShardEmitter {
         shard: &mut Option<ShardBuf>,
         range: Range<usize>,
     ) -> Poll<io::Result<bool>> {
+        if let Err(error) = self.shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
         let Some(block) = shard.as_ref().and_then(ShardBuf::arena_block) else {
             return Poll::Ready(Ok(false));
         };
@@ -1219,16 +1766,16 @@ impl ShardEmitter for StagingShardEmitter {
         let local_offset = block.offset() + range.start;
         let shared = Arc::clone(&self.shared);
         let mut state = lock_segment(&self.state);
+        if let Err(error) = shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
         if state.pending.len() >= transport::MAX_SG_RANGES {
             // The batch is full: submit it (with backpressure) before taking more.
-            while state.writes.len() >= MAX_INFLIGHT_SHARD_WRITES {
-                match state.poll_reap_oldest(&shared, cx) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => return Poll::Pending,
-                }
+            match state.poll_backpressure(&shared, MAX_INFLIGHT_SHARD_WRITES, cx) {
+                Poll::Ready(Ok(())) => state.submit_pending(&shared),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
             }
-            state.submit_pending(&shared);
         }
         // Bytes staged so far go out first so the stream order is kept.
         state.submit_current(&shared);
@@ -1239,20 +1786,25 @@ impl ShardEmitter for StagingShardEmitter {
     }
 
     fn poll_flush_shards(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(error) = self.shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
         let shared = Arc::clone(&self.shared);
         let mut state = lock_segment(&self.state);
+        if let Err(error) = shared.check_healthy() {
+            return Poll::Ready(Err(error));
+        }
         if state.pending.is_empty() {
             return Poll::Ready(Ok(()));
         }
-        while state.writes.len() >= MAX_INFLIGHT_SHARD_WRITES {
-            match state.poll_reap_oldest(&shared, cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
+        match state.poll_backpressure(&shared, MAX_INFLIGHT_SHARD_WRITES, cx) {
+            Poll::Ready(Ok(())) => {
+                state.submit_pending(&shared);
+                Poll::Ready(Ok(()))
             }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
         }
-        state.submit_pending(&shared);
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -1265,28 +1817,30 @@ impl StagingSinkHandle {
         let service = SERVICE
             .get()
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::NotImplemented, "rdma get is not enabled"))?;
-        let server = Arc::clone(service.pick());
-        let server_for_arena = Arc::clone(&server);
+        let pool = service.pick_pool();
+        let server_for_arena = Arc::clone(pool.server());
         let mut free = vec![
-            server
-                .reserve(STAGING_RESERVE_TIMEOUT)
+            pool.reserve(STAGING_RESERVE_TIMEOUT)
                 .await
                 .map_err(|error| transfer_error("staging", error))?,
         ];
         while free.len() < service.inflight_writes {
-            match server.reserve(Duration::ZERO).await {
+            match pool.reserve(Duration::ZERO).await {
                 Ok(chunk) => free.push(chunk),
                 Err(_) => break,
             }
         }
         let shared = Arc::new(SinkShared {
-            server,
+            pool,
             object: format!("{bucket}/{key}"),
             token: token.clone(),
             inflight_writes: service.inflight_writes,
             free: std::sync::Mutex::new(free),
             waiters: std::sync::Mutex::new(Vec::new()),
             segments: std::sync::Mutex::new(Vec::new()),
+            aborted: AtomicBool::new(false),
+            terminal_error: std::sync::Mutex::new(None),
+            terminal_s3_error: std::sync::Mutex::new(None),
             arena: service
                 .shard_arena
                 .as_ref()
@@ -1304,7 +1858,7 @@ impl StagingSinkHandle {
         let active = ActiveGetGuard(Arc::clone(&service.active_gets));
         let streams = active.0.fetch_add(1, Ordering::Relaxed) + 1;
         let fair_share = (service.get_fanout_budget / streams).clamp(1, service.get_fanout);
-        let affordable_segments = 1 + shared.server.available_chunks() / shared.inflight_writes.max(1);
+        let affordable_segments = 1 + shared.pool.available_chunks() / shared.inflight_writes.max(1);
         let mut max_segments = fair_share.min(affordable_segments);
         let mut fanout_permits = None;
         if max_segments >= 2 {
@@ -1341,6 +1895,7 @@ impl StagingSinkHandle {
             shared,
             _fanout_permits: fanout_permits,
             _active: active,
+            completed: false,
         })
     }
 
@@ -1360,38 +1915,91 @@ impl StagingSinkHandle {
 
     /// After the producer finished: writes every segment's last partial chunk
     /// and waits for every write; returns the bytes moved into the client buffer.
-    pub(crate) async fn finish(self) -> S3Result<u64> {
+    pub(crate) async fn finish(mut self) -> S3Result<u64> {
         let segments = self.segments();
         let mut moved = 0;
         for state in &segments {
-            let mut state = lock_segment(state);
-            state.submit_pending(&self.shared);
-            state.submit_current(&self.shared);
-            moved += state.moved;
+            moved += lock_segment(state).moved;
         }
+        let mut first_error: Option<S3Error> = None;
         for state in &segments {
             loop {
                 let handle = lock_segment(state).writes.pop_front();
                 let Some(handle) = handle else { break };
-                let (written, _chunk) = handle
-                    .await
-                    .map_err(|error| S3Error::with_message(S3ErrorCode::InternalError, format!("rdma get write task: {error}")))?
-                    .map_err(|error| transfer_error("write", error))?;
-                moved += written;
+                match handle.await {
+                    Ok(Ok(written)) => moved += written,
+                    Ok(Err(error)) => {
+                        let error = self.shared.fail_write(error);
+                        if first_error.is_none() {
+                            first_error = Some(transfer_error("write", error));
+                        }
+                    }
+                    Err(error) => {
+                        self.shared.fail(format!("rdma get write task: {error}"));
+                        if first_error.is_none() {
+                            first_error =
+                                Some(S3Error::with_message(S3ErrorCode::InternalError, format!("rdma get write task: {error}")));
+                        }
+                    }
+                }
             }
         }
+        let drained = std::mem::take(&mut *self.shared.lock_free());
+        drop(drained);
+        self.completed = true;
+        if let Some(error) = first_error.or_else(|| self.shared.take_terminal_s3_error()) {
+            return Err(error);
+        }
+        self.shared
+            .check_healthy()
+            .map_err(|error| S3Error::with_message(S3ErrorCode::InternalError, error.to_string()))?;
         Ok(moved)
     }
 
-    /// After a failed GET: waits for the in-flight writes so their chunks are
-    /// only released once the DMAs are over.
-    pub(crate) async fn abort(self) {
-        for state in self.segments() {
-            loop {
-                let handle = lock_segment(&state).writes.pop_front();
-                let Some(handle) = handle else { break };
+    /// After a failed GET: blocks any further RDMA submissions, discards
+    /// unsubmitted local buffers, and waits for all already-spawned writes so
+    /// no DMA remains in flight when an error response reaches the client.
+    pub(crate) async fn abort(mut self) {
+        self.shared.fail("rdma get aborted");
+        loop {
+            let segments = self.segments();
+            let mut pending_handles = Vec::new();
+            for state in &segments {
+                let mut state = lock_segment(state);
+                state.pending.clear();
+                state.pending_ranges.clear();
+                if let Some(chunk) = state.current.take() {
+                    self.shared.release(chunk);
+                }
+                pending_handles.extend(state.writes.drain(..));
+            }
+            if pending_handles.is_empty() {
+                break;
+            }
+            for handle in pending_handles {
                 let _ = handle.await;
             }
+        }
+        self.completed = true;
+    }
+}
+
+impl Drop for StagingSinkHandle {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.shared.fail("rdma get handle dropped");
+        let segments = self.segments();
+        for state in &segments {
+            let chunk = {
+                let mut state = lock_segment(state);
+                state.pending.clear();
+                state.pending_ranges.clear();
+                state.writes.clear();
+                state.current.take()
+            };
+            drop(chunk);
         }
     }
 }
@@ -1413,8 +2021,9 @@ pub(crate) async fn finish_get_through_sink(
                 // The pipe's write end was dropped unused, so nothing arrives here.
             }
             Err(error) => {
+                let s3_err = handle.shared.take_terminal_s3_error();
                 handle.abort().await;
-                return Err(transfer_error("read", CuObjectError::Source(error)));
+                return Err(s3_err.unwrap_or_else(|| transfer_error("read", CuObjectError::Source(error))));
             }
         }
     }
@@ -1453,6 +2062,71 @@ mod tests {
         assert_eq!(other.code(), &S3ErrorCode::InternalError);
     }
 
+    #[cfg(not(feature = "nixl"))]
+    #[test]
+    fn auto_discovered_cuobject_addrs_keep_only_active_mlx5_interfaces() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "rustfs-cuobject-sysfs-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let ib_root = base.join("infiniband");
+        let net_root = base.join("net");
+        std::fs::create_dir_all(&ib_root).unwrap();
+        std::fs::create_dir_all(&net_root).unwrap();
+
+        // Plain Ethernet eth0 (no RDMA) + Aliyun erdma_0 on eth1 (non-mlx5)
+        std::fs::create_dir_all(net_root.join("eth0")).unwrap();
+        std::fs::create_dir_all(ib_root.join("erdma_0/ports/1")).unwrap();
+        std::fs::write(ib_root.join("erdma_0/ports/1/state"), "4: ACTIVE\n").unwrap();
+        std::fs::create_dir_all(ib_root.join("erdma_0/device/net/eth1")).unwrap();
+        std::fs::create_dir_all(net_root.join("eth1")).unwrap();
+
+        // Active mlx5_0 on enp134s0f0, plus VLAN bond0.100 -> bond0 -> enp134s0f0, plus IPoIB ib0.8001 -> ib0
+        std::fs::create_dir_all(ib_root.join("mlx5_0/ports/1")).unwrap();
+        std::fs::write(ib_root.join("mlx5_0/ports/1/state"), "4: ACTIVE\n").unwrap();
+        std::fs::create_dir_all(ib_root.join("mlx5_0/device/net/enp134s0f0")).unwrap();
+        std::fs::create_dir_all(ib_root.join("mlx5_0/device/net/ib0")).unwrap();
+        std::fs::create_dir_all(net_root.join("enp134s0f0")).unwrap();
+        std::fs::create_dir_all(net_root.join("bond0/lower_enp134s0f0")).unwrap();
+        std::fs::create_dir_all(net_root.join("bond0.100/lower_bond0")).unwrap();
+        std::fs::create_dir_all(net_root.join("ib0")).unwrap();
+        std::fs::create_dir_all(net_root.join("ib0.8001")).unwrap();
+        std::fs::write(net_root.join("ib0.8001/parent"), "ib0\n").unwrap();
+
+        // Down mlx5_1 on enp99s0
+        std::fs::create_dir_all(ib_root.join("mlx5_1/ports/1")).unwrap();
+        std::fs::write(ib_root.join("mlx5_1/ports/1/state"), "1: DOWN\n").unwrap();
+        std::fs::create_dir_all(ib_root.join("mlx5_1/device/net/enp99s0")).unwrap();
+        std::fs::create_dir_all(net_root.join("enp99s0")).unwrap();
+
+        let ip_eth0: IpAddr = "10.0.0.10".parse().unwrap();
+        let ip_erdma: IpAddr = "10.0.0.11".parse().unwrap();
+        let ip_roce: IpAddr = "10.0.1.10".parse().unwrap();
+        let ip_vlan: IpAddr = "10.0.2.10".parse().unwrap();
+        let ip_ipoib: IpAddr = "10.0.3.10".parse().unwrap();
+        let ip_down: IpAddr = "10.0.4.10".parse().unwrap();
+
+        let candidates = BTreeSet::from([ip_eth0, ip_erdma, ip_roce, ip_vlan, ip_ipoib, ip_down]);
+        let iface_ips = vec![
+            ("eth0".to_owned(), ip_eth0),
+            ("eth1".to_owned(), ip_erdma),
+            ("enp134s0f0".to_owned(), ip_roce),
+            ("bond0.100".to_owned(), ip_vlan),
+            ("ib0.8001".to_owned(), ip_ipoib),
+            ("enp99s0".to_owned(), ip_down),
+        ];
+
+        let kept = filter_cuobject_rdma_addrs(&candidates, &iface_ips, &ib_root, &net_root);
+        assert_eq!(kept, vec![ip_roce, ip_vlan, ip_ipoib]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(feature = "nixl")]
     #[test]
     fn internode_nixl_switch_recognizes_trimmed_nixl_backend() {
@@ -1465,5 +2139,110 @@ mod tests {
         temp_env::with_var_unset(rustfs_config::ENV_RUSTFS_INTERNODE_DATA_TRANSPORT, || {
             assert!(!internode_nixl_enabled());
         });
+    }
+
+    #[test]
+    fn staging_pool_budget_partition_preserves_three_layer_headroom() {
+        let mb16 = 16 * 1024 * 1024;
+        assert_eq!(partition_staging_pool_budgets(mb16, 64 * mb16, true, false).unwrap(), (None, 0));
+        assert!(partition_staging_pool_budgets(mb16, mb16, false, true).is_err());
+        assert!(partition_staging_pool_budgets(mb16, 2 * mb16, true, true).is_err());
+        assert_eq!(partition_staging_pool_budgets(mb16, 2 * mb16, false, true).unwrap(), (None, 1));
+        assert_eq!(partition_staging_pool_budgets(mb16, 3 * mb16, false, true).unwrap(), (None, 2));
+        assert_eq!(partition_staging_pool_budgets(mb16, 64 * mb16, false, true).unwrap(), (None, 60));
+
+        for total in [3usize, 4, 8, 16, 32, 64] {
+            let (s3, outbound) = partition_staging_pool_budgets(mb16, total * mb16, true, true).unwrap();
+            let s3 = s3.expect("s3 budget must be capped when internode nixl shares the pool");
+            assert!(s3 >= 1, "total={total}");
+            assert!(outbound >= 1, "total={total}");
+            let responder = total - s3 - outbound;
+            assert!(responder >= 1, "total={total} s3={s3} outbound={outbound}");
+        }
+    }
+
+    #[cfg(feature = "nixl")]
+    #[tokio::test]
+    async fn dropping_staging_sink_handle_aborts_writers_and_reclaims_all_pool_chunks() {
+        use tokio::io::AsyncWriteExt;
+
+        let cfg = rustfs_nixl::NixlConfig {
+            agent_name: format!("sink-drop-test-{}", std::process::id()),
+            chunk_bytes: 4096,
+            pool_bytes: 3 * 4096,
+            ..rustfs_nixl::NixlConfig::default()
+        };
+        let server = match CuObjectServer::new(&cfg) {
+            Ok(server) => server,
+            Err(error) if std::env::var_os("RUSTFS_REQUIRE_NATIVE_NIXL_TESTS").is_none() => {
+                eprintln!("skipping native NIXL sink-drop test without runtime plugin: {error}");
+                return;
+            }
+            Err(error) => panic!("native NIXL server required: {error}"),
+        };
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let pool = S3ChunkPool {
+            server: Arc::clone(&server),
+            permits: Some(Arc::clone(&permits)),
+        };
+        let initial = pool.try_reserve().expect("reserve initial chunk");
+        let token = RdmaToken::from_headers("peer-client", None, "dram:0:0x100000:16384").expect("token");
+        let shared = Arc::new(SinkShared {
+            pool: pool.clone(),
+            object: "bucket/key".to_owned(),
+            token,
+            inflight_writes: 2,
+            free: std::sync::Mutex::new(vec![initial]),
+            waiters: std::sync::Mutex::new(Vec::new()),
+            segments: std::sync::Mutex::new(Vec::new()),
+            aborted: AtomicBool::new(false),
+            terminal_error: std::sync::Mutex::new(None),
+            terminal_s3_error: std::sync::Mutex::new(None),
+            arena: None,
+        });
+        let active_gets = Arc::new(AtomicUsize::new(1));
+        let writer = shared.open_segment_writer(0);
+        let handle = StagingSinkHandle {
+            sink: crate::app::storage_api::object_usecase::StorageGetObjectSink::new(writer),
+            shared: Arc::clone(&shared),
+            _fanout_permits: None,
+            _active: ActiveGetGuard(Arc::clone(&active_gets)),
+            completed: false,
+        };
+
+        let mut taken = handle.sink().take().expect("take writer");
+        taken
+            .write_all(&[0x5a; 1024])
+            .await
+            .expect("stage partial chunk before client disconnect");
+        let late_chunk = pool.try_reserve().expect("reserve second chunk");
+        assert_eq!(permits.available_permits(), 0);
+        assert_eq!(server.available_chunks(), 1);
+
+        // Simulate client disconnect / timeout dropping the GET future while the
+        // detached producer still owns `taken`.
+        drop(handle);
+
+        assert!(shared.is_aborted(), "dropping handle must abort shared sink state");
+        assert_eq!(active_gets.load(Ordering::Relaxed), 0);
+        assert_eq!(permits.available_permits(), 1, "staged partial chunk must be reclaimed on handle drop");
+        assert_eq!(server.available_chunks(), 2);
+
+        assert!(
+            taken.write_all(b"blocked").await.is_err(),
+            "post-drop write on detached producer must fail before submitting RDMA writes"
+        );
+        assert!(
+            taken.shutdown().await.is_err(),
+            "post-drop shutdown on detached producer must fail before submitting RDMA writes"
+        );
+
+        // Late chunk return and concurrent `top_up` after `drop(handle)` must not
+        // strand chunks in `shared.free`.
+        shared.return_chunk(late_chunk);
+        shared.top_up(2);
+        assert!(shared.lock_free().is_empty(), "aborted free list must stay empty");
+        assert_eq!(permits.available_permits(), 2);
+        assert_eq!(server.available_chunks(), 3);
     }
 }

@@ -333,9 +333,17 @@ pub struct StagingChunk {
     server: Arc<CuObjectServer>,
     index: usize,
     len: usize,
+    _guard: Option<Arc<dyn Send + Sync>>,
 }
 
 impl StagingChunk {
+    /// Attaches an external budget permit whose lifetime must match this
+    /// physical staging slot (including across blocked or timed-out DMAs).
+    pub fn with_guard(mut self, guard: Arc<dyn Send + Sync>) -> Self {
+        self._guard = Some(guard);
+        self
+    }
+
     pub fn capacity(&self) -> usize {
         self.server.staging.chunk_bytes
     }
@@ -475,6 +483,7 @@ impl CuObjectServer {
             server: Arc::clone(self),
             index,
             len: 0,
+            _guard: None,
         })
     }
 
@@ -487,6 +496,7 @@ impl CuObjectServer {
             server: Arc::clone(self),
             index,
             len: 0,
+            _guard: None,
         })
     }
 

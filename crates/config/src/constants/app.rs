@@ -242,6 +242,11 @@ pub const DEFAULT_CONSOLE_PREFIX: &str = "/rustfs/console";
 /// Example: `RUSTFS_BROWSER_REDIRECT_URL=https://console.example.com`.
 pub const ENV_RUSTFS_BROWSER_REDIRECT_URL: &str = "RUSTFS_BROWSER_REDIRECT_URL";
 
+/// S3 origin used to sign the Object Lambda webhook's input URL.
+///
+/// Example: `RUSTFS_OBJECT_LAMBDA_SOURCE_ORIGIN=https://s3.example.com`.
+pub const ENV_OBJECT_LAMBDA_SOURCE_ORIGIN: &str = "RUSTFS_OBJECT_LAMBDA_SOURCE_ORIGIN";
+
 /// Environment variable for server tls path.
 pub const ENV_RUSTFS_TLS_PATH: &str = "RUSTFS_TLS_PATH";
 

@@ -186,7 +186,7 @@ impl AccountAuditContext {
         let request_context = envelope.request_context().cloned();
 
         Self {
-            remote_host: envelope.remote_addr().map(|addr| addr.ip().to_string()),
+            remote_host: envelope.policy_source_addr().map(|addr| addr.ip().to_string()),
             request_id: request_context.as_ref().map(|ctx| ctx.request_id.clone()),
             user_agent: (!user_agent.is_empty()).then_some(user_agent),
             req_path: Some(envelope.uri().path().to_string()),
@@ -363,6 +363,20 @@ mod tests {
         assert_eq!(from_envelope.req_path.as_deref(), Some("/rustfs/admin/v3/account/password"));
         assert_eq!(from_envelope.request_id.as_deref(), Some(request_context.request_id.as_str()));
         assert!(from_envelope.request_context.is_some());
+    }
+
+    #[test]
+    fn from_envelope_prefers_verified_proxy_client_ip() {
+        let proxy: std::net::SocketAddr = "10.0.0.5:5000".parse().expect("proxy address");
+        let client: std::net::SocketAddr = "203.0.113.7:7890".parse().expect("client address");
+        let req = TestRequest::new(http::Method::POST, "/rustfs/admin/v3/account/password")
+            .extension(Some(RemoteAddr(proxy)))
+            .extension(rustfs_trusted_proxies::ClientInfo::direct(client))
+            .build();
+
+        let from_envelope = AccountAuditContext::from_envelope(req.envelope());
+
+        assert_eq!(from_envelope.remote_host.as_deref(), Some("203.0.113.7"));
     }
 
     #[test]

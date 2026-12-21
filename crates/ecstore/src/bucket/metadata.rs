@@ -938,20 +938,86 @@ impl BucketMetadata {
         .map_err(Error::other)
     }
 
-    pub(crate) fn validate_managed_bucket_delete_identity(&self, expected: &BucketHandle) -> Result<()> {
-        if self.bucket_kind()? != BucketKind::Vector {
+    pub(crate) fn is_uncommitted_creation_intent(&self) -> bool {
+        self.bucket_creation_commit_record_present && !self.bucket_creation_committed
+    }
+
+    pub(crate) fn validate_managed_creation_intent(&self, expected: &BucketHandle) -> Result<()> {
+        if !self.bucket_creation_commit_record_present
+            || self.bucket_incarnation_id.is_nil()
+            || self.bucket_incarnation_id != expected.incarnation().as_uuid()
+            || !self.is_uncommitted_vector_creation_intent()?
+        {
             return Err(Error::PreconditionFailed);
         }
         let binding = self
             .identity_record()?
             .and_then(|record| record.binding)
+            .ok_or(Error::PreconditionFailed)?;
+        if binding.account_namespace_id != expected.account_namespace_id().as_str()
+            || binding.region != expected.region()
+            || binding.public_name != expected.public_name().as_str()
+            || binding.storage_bucket_id != expected.storage_bucket_id().as_str()
+            || binding.bucket_incarnation_id != expected.incarnation().as_uuid()
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_managed_bucket_delete_identity(&self, expected: &BucketHandle) -> Result<()> {
+        self.validate_managed_bucket_delete_identity_for_recovery(expected, false)
+    }
+
+    pub(crate) fn validate_managed_bucket_delete_identity_for_recovery(
+        &self,
+        expected: &BucketHandle,
+        allow_missing_sidecar: bool,
+    ) -> Result<()> {
+        if self.bucket_kind()? != BucketKind::Vector {
+            return Err(Error::PreconditionFailed);
+        }
+        if (!self.bucket_incarnation_sidecar && !allow_missing_sidecar) || self.bucket_incarnation_id.is_nil() {
+            return Err(identity_config_error("bucket incarnation has not been persisted"));
+        }
+        if !self.bucket_creation_commit_record_present || !self.bucket_creation_committed {
+            return Err(identity_config_error("managed bucket creation is incomplete"));
+        }
+        self.validate_managed_configuration()?;
+        let binding = self
+            .identity_record()?
+            .and_then(|record| record.binding)
             .ok_or_else(|| identity_config_error("vector bucket binding is missing"))?;
         let account = AccountNamespaceId::try_new(binding.account_namespace_id).map_err(Error::other)?;
-        let current = self.bucket_handle(&account, &binding.region)?;
+        let current = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            account,
+            binding.region,
+            BucketPublicName::try_new(binding.public_name).map_err(Error::other)?,
+            StorageBucketId::try_new(binding.storage_bucket_id).map_err(Error::other)?,
+            BucketIncarnation::try_new(self.bucket_incarnation_id).map_err(Error::other)?,
+        )
+        .map_err(Error::other)?;
         if current != *expected {
             return Err(Error::PreconditionFailed);
         }
         Ok(())
+    }
+
+    /// Returns `true` when this metadata encodes a `BucketKind::Vector` identity
+    /// bound to `(account, region)`.
+    ///
+    /// # Errors
+    /// Fails closed when the persisted bucket kind / identity JSON is corrupt.
+    pub fn matches_vector_deployment(&self, account: &AccountNamespaceId, region: &str) -> Result<bool> {
+        if self.bucket_kind()? != BucketKind::Vector {
+            return Ok(false);
+        }
+        let binding = self
+            .identity_record()?
+            .and_then(|record| record.binding)
+            .ok_or_else(|| identity_config_error("vector bucket binding is missing"))?;
+        Ok(binding.account_namespace_id == account.as_str() && binding.region == region)
     }
 
     /// Compare the complete current binding with a previously resolved identity.
@@ -2133,6 +2199,32 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
     bucket: &str,
     parse: bool,
 ) -> Result<(BucketMetadata, bool)> {
+    load_bucket_metadata_inner(api, bucket, parse, SidecarPolicy::Strict).await
+}
+
+enum SidecarPolicy {
+    Strict,
+    VectorRecovery,
+}
+
+/// Read a persisted Vector bucket for directory recovery without populating the cache.
+/// An interrupted creation or retired generation may lack its sidecar. Such records
+/// can only guide cleanup and must never authorize a foreground operation.
+///
+/// # Errors
+/// Returns storage and validation errors, including a missing sidecar for a live
+/// generation. Absent metadata returns `Ok(None)`.
+pub async fn load_vector_bucket_metadata_for_recovery(api: Arc<ECStore>, bucket: &str) -> Result<Option<BucketMetadata>> {
+    let (metadata, persisted) = load_bucket_metadata_inner(api, bucket, true, SidecarPolicy::VectorRecovery).await?;
+    Ok(persisted.then_some(metadata))
+}
+
+async fn load_bucket_metadata_inner(
+    api: Arc<ECStore>,
+    bucket: &str,
+    parse: bool,
+    sidecar_policy: SidecarPolicy,
+) -> Result<(BucketMetadata, bool)> {
     let (metadata_res, incarnation_res) = tokio::join!(
         read_bucket_metadata(api.clone(), bucket).boxed(),
         load_bucket_incarnation(api.clone(), bucket).boxed(),
@@ -2162,9 +2254,17 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
             bm.bucket_incarnation_id = incarnation;
             bm.bucket_incarnation_sidecar = true;
         } else if !bm.bucket_incarnation_id.is_nil() {
-            return Err(Error::other(format!(
-                "bucket incarnation sidecar is missing for new-format metadata: {bucket}"
-            )));
+            let allow_missing_sidecar = matches!(sidecar_policy, SidecarPolicy::VectorRecovery)
+                && is_canonical_vector_storage_bucket_id(bucket)
+                && bm.bucket_kind()? == BucketKind::Vector
+                && (bm.is_uncommitted_creation_intent()
+                    || crate::bucket::retirement::is_retired(api, bucket, bm.bucket_incarnation_id).await?);
+            if !allow_missing_sidecar {
+                return Err(Error::other(format!(
+                    "bucket incarnation sidecar is missing for new-format metadata: {bucket}"
+                )));
+            }
+            bm.bucket_incarnation_sidecar = false;
         }
     }
     // A sidecar without `.metadata.bin` is the window between the two legacy

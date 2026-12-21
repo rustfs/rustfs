@@ -22,7 +22,8 @@ use rustfs_ecstore::api::bucket::metadata::{
     BUCKET_TABLE_CATALOG_META_PREFIX as ECSTORE_BUCKET_TABLE_CATALOG_META_PREFIX,
     BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX as ECSTORE_BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX,
     BUCKET_TABLE_CONFIG as ECSTORE_BUCKET_TABLE_CONFIG, BUCKET_TABLE_RESERVED_PREFIX as ECSTORE_BUCKET_TABLE_RESERVED_PREFIX,
-    BucketMetadata as EcstoreBucketMetadata, table_catalog_path_hash as ecstore_table_catalog_path_hash,
+    BUCKET_VECTOR_STORAGE_PREFIX as ECSTORE_BUCKET_VECTOR_STORAGE_PREFIX, BucketMetadata as EcstoreBucketMetadata,
+    table_catalog_path_hash as ecstore_table_catalog_path_hash,
 };
 use rustfs_ecstore::api::bucket::metadata_sys::get as ecstore_get_bucket_metadata;
 use rustfs_ecstore::api::bucket::utils::check_valid_bucket_name_strict as ecstore_check_valid_bucket_name_strict;
@@ -112,7 +113,8 @@ pub(crate) mod table {
     pub(crate) mod managed {
         pub(crate) use super::super::BucketIncarnationFenceGuard;
         pub(crate) use super::super::storage_contracts::bucket::{
-            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ManagedTableId, StorageBucketId,
+            AccountNamespaceId, BucketHandle, BucketIdentityError, BucketIncarnation, BucketKind, BucketPublicName,
+            ManagedTableId, StorageBucketId,
         };
     }
 
@@ -149,6 +151,7 @@ pub(crate) mod table {
     pub(crate) const BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX: &str = ECSTORE_BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX;
     pub(crate) const BUCKET_TABLE_CONFIG: &str = ECSTORE_BUCKET_TABLE_CONFIG;
     pub(crate) const BUCKET_TABLE_RESERVED_PREFIX: &str = ECSTORE_BUCKET_TABLE_RESERVED_PREFIX;
+    pub(crate) const BUCKET_VECTOR_STORAGE_PREFIX: &str = ECSTORE_BUCKET_VECTOR_STORAGE_PREFIX;
     pub(crate) const RUSTFS_META_BUCKET: &str = ECSTORE_RUSTFS_META_BUCKET;
 
     pub(crate) type Error = EcstoreError;

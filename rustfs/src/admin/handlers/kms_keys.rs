@@ -685,6 +685,29 @@ mod tests {
     }
 
     #[test]
+    fn delete_query_rejects_malformed_pending_window() {
+        for query in [
+            "keyId=key-a&pending_window_in_days=7d",
+            "keyId=key-a&pending_window_in_days=",
+            "keyId=key-a&pending_window_in_days=-1",
+            "keyId=key-a&pending_window_in_days=7.0",
+            "keyId=key-a&pending_window_in_days=999999999999999999999",
+        ] {
+            let Err(refused) = delete_query(query) else {
+                panic!("{query} must be refused");
+            };
+            assert!(!refused.success, "{query} must not report success");
+            assert_eq!(refused.key_id, "key-a");
+            assert!(refused.deletion_date.is_none(), "{query} must not report a deletion date");
+            assert!(
+                refused.message.contains("pending_window_in_days"),
+                "{query} must name the malformed parameter: {}",
+                refused.message
+            );
+        }
+    }
+
+    #[test]
     fn delete_query_without_a_key_id_is_refused() {
         let uri: Uri = "/rustfs/admin/v3/kms/keys/delete".parse().expect("uri should parse");
         let refused = delete_request_from_query(&uri).expect_err("a delete without a key must be refused");
@@ -1877,9 +1900,18 @@ fn delete_request_from_query(uri: &hyper::Uri) -> Result<DeleteKmsKeyRequest, Bo
         return Err(refuse(key_id, IMMEDIATE_DELETION_QUERY_RETIRED));
     }
 
+    let pending_window_in_days = match query_params.get("pending_window_in_days") {
+        Some(value) => Some(
+            value
+                .parse::<u32>()
+                .map_err(|_| refuse(key_id, "invalid pending_window_in_days: expected a non-negative integer"))?,
+        ),
+        None => None,
+    };
+
     Ok(DeleteKmsKeyRequest {
         key_id: key_id.clone(),
-        pending_window_in_days: query_params.get("pending_window_in_days").and_then(|s| s.parse::<u32>().ok()),
+        pending_window_in_days,
         force_immediate: None,
         confirm_key_id: None,
     })

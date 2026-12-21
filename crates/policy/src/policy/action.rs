@@ -63,20 +63,10 @@ impl ActionSet {
 
     /// `deny` lets a blanket `s3:*` cover force-delete actions so an explicit
     /// Deny still wins. Allow matching stays name-only for those actions.
+    /// `s3:GetObjectVersion` does not match a current-object `s3:GetObject`
+    /// request (GHSA-cfg2-xgc3-f74c).
     pub fn is_match_for_effect(&self, action: &Action, deny: bool) -> bool {
-        for act in self.0.iter() {
-            if act.is_match_for_effect(action, deny) {
-                return true;
-            }
-
-            if matches!(act, Action::S3Action(S3Action::GetObjectVersionAction))
-                && matches!(action, Action::S3Action(S3Action::GetObjectAction))
-            {
-                return true;
-            }
-        }
-
-        false
+        self.0.iter().any(|act| act.is_match_for_effect(action, deny))
     }
 
     /// Whether a statement with this `Action` list and `not_actions` as its
@@ -1203,6 +1193,34 @@ mod tests {
             let round_trip: ActionSet = serde_json::from_str(&json).expect("deserialize action set");
             assert_eq!(round_trip, actionset);
         }
+    }
+
+    #[test]
+    fn ghsa_cfg2_get_object_version_does_not_match_get_object() {
+        let get_object = Action::S3Action(S3Action::GetObjectAction);
+        let get_object_version = Action::S3Action(S3Action::GetObjectVersionAction);
+        let version_only = ActionSet(vec![get_object_version]);
+
+        assert!(
+            !version_only.is_match_for_effect(&get_object, false),
+            "s3:GetObjectVersion must not authorize a current-object read"
+        );
+        assert!(
+            !version_only.is_match_for_effect(&get_object, true),
+            "s3:GetObjectVersion must not deny a current-object read"
+        );
+        assert!(
+            version_only.is_match_for_effect(&get_object_version, false),
+            "s3:GetObjectVersion must still authorize an explicit version read"
+        );
+        assert!(
+            version_only.is_match_for_effect(&get_object_version, true),
+            "s3:GetObjectVersion must still deny an explicit version read"
+        );
+
+        let both = ActionSet(vec![get_object_version, get_object]);
+        assert!(both.is_match_for_effect(&get_object, false));
+        assert!(both.is_match_for_effect(&get_object_version, false));
     }
 
     #[test]

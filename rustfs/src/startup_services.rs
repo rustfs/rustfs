@@ -57,12 +57,16 @@ pub(crate) struct StartupServiceRuntime {
     pub(crate) local_trace_capture: Option<LocalTraceCaptureRuntime>,
     pub(crate) iam_bootstrap: IamBootstrapDisposition,
     pub(crate) enable_scanner: bool,
+    #[cfg(feature = "swift")]
+    pub(crate) swift_expiration_worker: rustfs_protocols::swift::expiration_worker::GlobalExpirationWorkerHandle,
 }
 
 pub(crate) struct EmbeddedStartupServiceRuntime {
     pub(crate) vector_maintenance: crate::table_catalog::CatalogBackgroundTask,
     pub(crate) table_rename_recovery: crate::table_catalog::CatalogBackgroundTask,
     pub(crate) iam_bootstrap: IamBootstrapDisposition,
+    #[cfg(feature = "swift")]
+    pub(crate) swift_expiration_worker: rustfs_protocols::swift::expiration_worker::GlobalExpirationWorkerHandle,
 }
 
 pub(crate) async fn init_embedded_startup_runtime_services(
@@ -80,6 +84,9 @@ pub(crate) async fn init_embedded_startup_runtime_services(
             .await
             .map_err(|err| std::io::Error::other(format!("IAM bootstrap setup: {err}")))?;
         init_embedded_notification_runtime(endpoint_pools, buckets).await;
+        #[cfg(feature = "swift")]
+        let swift_expiration_worker =
+            rustfs_protocols::swift::expiration_worker::start_global_expiration_worker(ctx.clone()).await;
 
         crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(EmbeddedStartupServiceRuntime {
@@ -90,6 +97,8 @@ pub(crate) async fn init_embedded_startup_runtime_services(
             ),
             iam_bootstrap,
             table_rename_recovery: crate::table_catalog::spawn_table_rename_recovery(server_ctx, &ctx),
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
         })
     }
     .boxed()
@@ -148,6 +157,9 @@ pub(crate) async fn init_startup_runtime_services(
         use crate::table_catalog::IcebergPeriodicMaintenanceRuntimeExt as _;
         let table_maintenance = maintenance_config
             .map(|config| crate::table_catalog::PeriodicMaintenanceRuntime::spawn(config, server_ctx.clone(), &ctx));
+        #[cfg(feature = "swift")]
+        let swift_expiration_worker =
+            rustfs_protocols::swift::expiration_worker::start_global_expiration_worker(ctx.clone()).await;
 
         crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(StartupServiceRuntime {
@@ -165,6 +177,8 @@ pub(crate) async fn init_startup_runtime_services(
             local_trace_capture,
             iam_bootstrap,
             enable_scanner,
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
         })
     }
     .boxed()

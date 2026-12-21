@@ -2011,6 +2011,30 @@ async fn test_sse_encryption_fails_closed_without_local_sse_master_key() {
 }
 
 #[tokio::test]
+async fn test_sse_encryption_fails_closed_with_zero_local_sse_master_key() {
+    let _guard = lock_sse_test_state().await;
+    reset_sse_dek_provider();
+    let zero_key = BASE64_STANDARD.encode_to_string([0u8; 32]);
+    async_with_vars(
+        [
+            ("__RUSTFS_SSE_SIMPLE_CMK", None::<&str>),
+            ("RUSTFS_SSE_S3_MASTER_KEY", Some(zero_key.as_str())),
+        ],
+        async {
+            let config_error = TestSseDekProvider::validate_config().expect_err("all-zero local SSE master key");
+            assert_eq!(config_error.code, S3ErrorCode::InvalidRequest);
+            assert!(
+                config_error.message.contains("all-zero"),
+                "the rejection must name the all-zero key: {}",
+                config_error.message
+            );
+        },
+    )
+    .await;
+    reset_sse_dek_provider();
+}
+
+#[tokio::test]
 async fn test_sse_encryption_fails_closed_with_invalid_local_sse_master_key() {
     let _guard = lock_sse_test_state().await;
     reset_sse_dek_provider();

@@ -34,6 +34,7 @@ pub mod multipart_index;
 pub mod multipart_source;
 pub mod os;
 mod usage_watch;
+pub(crate) mod version_placement;
 
 pub(crate) use io_admission::memory as background_memory;
 pub(crate) use io_admission::remote as remote_io_admission;
@@ -481,6 +482,116 @@ impl Disk {
             Self::Remote(disk) => disk.is_bucket_directory_empty(volume).await,
             #[cfg(feature = "dst")]
             Self::Sim(disk) => disk.is_bucket_directory_empty(volume).await,
+        }
+    }
+
+    /// Identify the physical participant that supports identity-bound legacy discard.
+    pub async fn probe_delete_residue_disk(&self, volume: &str) -> Result<Uuid> {
+        match self {
+            Self::Local(disk) => disk.probe_delete_residue_disk(None).await,
+            Self::Remote(disk) => disk.probe_delete_residue_disk(volume).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
+        }
+    }
+
+    /// Check the whole group without mutation. Settlement repeats this on the owning disk.
+    pub async fn probe_delete_residue_group_disk(
+        &self,
+        volume: &str,
+        request: BoundedDeleteRecoverySettlement,
+    ) -> Result<(Uuid, u32)> {
+        let disk_id = request.residue_group_disk_id().ok_or(DiskError::InvalidPath)?;
+        match self {
+            Self::Local(disk) => {
+                disk.track_disk_health_with_op(
+                    "probe_delete_residue_group",
+                    || async {
+                        disk.get_disk()
+                            .probe_legacy_discard_group(volume, request)
+                            .await
+                            .map(|visited| (disk_id, visited))
+                    },
+                    disk_store::get_max_timeout_duration(),
+                )
+                .await
+            }
+            Self::Remote(disk) => disk.probe_delete_residue_group_disk(volume, request).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
+        }
+    }
+
+    /// Enumerate one page on the same physical participant verified before and after traversal.
+    pub async fn list_delete_residue_on_disk(
+        &self,
+        volume: &str,
+        expected: Uuid,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        if expected.is_nil()
+            || cursor.as_ref().is_some_and(|cursor| cursor.token.is_nil())
+            || !(1..=MAX_DELETE_RESIDUE_PAGE_SIZE).contains(&limit)
+        {
+            return Err(Error::InvalidPath);
+        }
+        match self {
+            Self::Local(disk) => {
+                disk.discover_raw_delete_transactions_page(volume, cursor, limit, Some(expected))
+                    .await
+            }
+            Self::Remote(disk) => disk.list_delete_residue_on_disk(volume, expected, cursor, limit).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
+        }
+    }
+
+    /// Bound the physical disk identity to the same owner that performs a single
+    /// bounded discovery or inspection. An old peer cannot substitute an unbound reply.
+    pub async fn read_delete_residue_on_disk(
+        &self,
+        volume: &str,
+        object: &str,
+        disk_id: Uuid,
+        transaction: Option<Uuid>,
+        max_entries: u32,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        let maximum = if transaction.is_some() {
+            DELETE_RECOVERY_MAX_INSPECTION_ENTRIES
+        } else {
+            DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES
+        };
+        if object.is_empty()
+            || object.starts_with('/')
+            || disk_id.is_nil()
+            || transaction.is_some_and(|id| id.is_nil())
+            || !(1..=maximum).contains(&max_entries)
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        match self {
+            Self::Local(disk) => {
+                disk.probe_delete_residue_disk(Some(disk_id)).await?;
+                let reply = match transaction {
+                    Some(id) => disk
+                        .inspect_delete_transaction_bounded(volume, object, id, max_entries)
+                        .await
+                        .map(DeleteRecoveryRpcReply::InspectedBounded),
+                    None => disk
+                        .discover_delete_transactions_bounded(volume, object, max_entries)
+                        .await
+                        .map(DeleteRecoveryRpcReply::DiscoveredBounded),
+                }?;
+                disk.probe_delete_residue_disk(Some(disk_id)).await?;
+                Ok(reply)
+            }
+            Self::Remote(disk) => {
+                disk.read_delete_residue_on_disk(volume, object, disk_id, transaction, max_entries)
+                    .await
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
         }
     }
 
@@ -3120,6 +3231,11 @@ pub struct WalkDirOptions {
     /// Include private directory-progress records for an internal recursive walk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub report_directory_progress: bool,
+
+    /// Local-only scan progress; never sent to peers or exposed as list entries.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub local_walk_progress: Option<tokio::sync::watch::Sender<()>>,
 }
 
 pub(crate) fn is_identifier_tree_component(value: &str) -> bool {
@@ -3905,6 +4021,34 @@ pub enum DeleteRecoveryAction {
         successor: Uuid,
         markers: Vec<FileInfo>,
     },
+    /// An operator may discard only explicit-delete evidence on this physical disk.
+    DiscardLegacyOnDisk {
+        disk_id: Uuid,
+    },
+    /// All remaining copies on the same disk, in strictly increasing transaction order.
+    /// Only bounded settlement supports this action. Older peers must reject the variant.
+    DiscardLegacyGroupOnDisk {
+        disk_id: Uuid,
+        siblings: Vec<(Uuid, DeleteRecoveryDigest)>,
+    },
+}
+
+impl DeleteRecoveryAction {
+    pub fn valid_residue_target(&self, transaction: Uuid, bounded: bool) -> bool {
+        match self {
+            Self::DiscardLegacyOnDisk { disk_id } => !disk_id.is_nil(),
+            Self::DiscardLegacyGroupOnDisk { disk_id, siblings } => {
+                bounded
+                    && !disk_id.is_nil()
+                    && !transaction.is_nil()
+                    && (1..256).contains(&siblings.len())
+                    && std::iter::once(transaction)
+                        .chain(siblings.iter().map(|(id, _)| *id))
+                        .is_sorted_by(|a, b| a < b)
+            }
+            _ => true,
+        }
+    }
 }
 
 /// A complete inventory or a work-limit refusal. No public discovery cursor is allocated.
@@ -3923,6 +4067,7 @@ pub struct BoundedDeleteRecoveryDiscovery {
 /// folder prefix with this many UUID-named children per drive. The request
 /// budget (`DeleteRecoveryWorkBudget`) still bounds the total across keys.
 pub const DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES: u32 = 262_144;
+pub const MAX_DELETE_RESIDUE_PAGE_SIZE: u32 = 64;
 pub const DELETE_RECOVERY_MAX_INSPECTION_ENTRIES: u32 = 65536;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3933,6 +4078,19 @@ pub struct BoundedDeleteRecoverySettlement {
     pub expected_fingerprint: DeleteRecoveryDigest,
     pub action: DeleteRecoveryAction,
     pub max_entries: u32,
+}
+
+impl BoundedDeleteRecoverySettlement {
+    pub fn residue_group_disk_id(&self) -> Option<Uuid> {
+        let DeleteRecoveryAction::DiscardLegacyGroupOnDisk { disk_id, .. } = &self.action else {
+            return None;
+        };
+        (!self.object.is_empty()
+            && !self.object.starts_with('/')
+            && (1..=DELETE_RECOVERY_MAX_INSPECTION_ENTRIES).contains(&self.max_entries)
+            && self.action.valid_residue_target(self.transaction, true))
+        .then_some(*disk_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4045,6 +4203,19 @@ pub enum DeleteRecoveryRpcOperation {
     ProbeEmptyBoundedBatch {
         objects: Vec<(String, u32)>,
     },
+    ReadResidueOnDisk {
+        object: String,
+        disk_id: Uuid,
+        transaction: Option<Uuid>,
+        max_entries: u32,
+    },
+    ProbeLegacyDiscard,
+    ListResidueOnDisk {
+        disk_id: Uuid,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    },
+    ProbeLegacyDiscardGroup(BoundedDeleteRecoverySettlement),
 }
 
 impl DeleteRecoveryRpcOperation {
@@ -4142,6 +4313,17 @@ pub enum DeleteRecoveryRpcReply {
     },
     /// The requested key, charged entries and proof of complete, empty discovery.
     ProbedEmptyBoundedBatch(Vec<(String, u32, bool)>),
+    LegacyDiscardDisk {
+        disk_id: Uuid,
+    },
+    ListedResidueOnDisk {
+        disk_id: Uuid,
+        page: DeleteRecoveryPage,
+    },
+    LegacyDiscardGroupDisk {
+        disk_id: Uuid,
+        visited: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4802,6 +4984,7 @@ mod tests {
             stall_timeout_ms: Some(20_000),
             identifier_tree_leaf: None,
             report_directory_progress: false,
+            local_walk_progress: None,
         };
 
         assert_eq!(opts.bucket, "test-bucket");
@@ -4845,9 +5028,16 @@ mod tests {
         assert!(!decoded.report_directory_progress);
 
         options.report_directory_progress = true;
+        let (progress, _receiver) = tokio::sync::watch::channel(());
+        options.local_walk_progress = Some(progress);
         let wire = serde_json::to_value(&options).expect("opt-in walk options should serialize");
+        assert!(
+            wire.get("local_walk_progress").is_none(),
+            "local progress must not change the peer protocol"
+        );
         let decoded: WalkDirOptions = serde_json::from_value(wire).expect("opt-in walk options should deserialize");
         assert!(decoded.report_directory_progress);
+        assert!(decoded.local_walk_progress.is_none());
     }
 
     #[test]

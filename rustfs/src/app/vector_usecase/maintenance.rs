@@ -13,7 +13,9 @@ mod recovery;
 mod runtime;
 mod source;
 
-pub(crate) use runtime::spawn;
+#[cfg(test)]
+pub(super) use runtime::run_directory_pass;
+pub(crate) use runtime::{ensure_directory_initialized, spawn};
 #[cfg(test)]
 pub(crate) use runtime::{execution_context, run_text_build_batch};
 

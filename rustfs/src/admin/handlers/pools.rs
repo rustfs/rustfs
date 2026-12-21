@@ -76,7 +76,7 @@ fn admin_request_id(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn admin_remote_addr(req: &AdminRequest) -> Option<String> {
-    req.remote_addr().map(|addr| addr.to_string())
+    req.policy_source_addr().map(|addr| addr.to_string())
 }
 
 fn log_pool_request_rejected_with_context(operation: &str, reason: &str, request_id: &str, actor: &str, remote_addr: &str) {
@@ -1520,12 +1520,13 @@ mod pools_handler_tests {
         AdminPoolStatus, Body, CancelDecommission, CheckPoolConfig, ClearDecommission, EnterPoolMaintenance, ExitPoolMaintenance,
         HeaderMap, ListPools, MaintenanceStatusPool, Method, Operation, POOL_ACTIVATION_FLEET_PROOF_REQUIRED, Params,
         PoolAuditContext, PreflightPoolReload, ReloadPools, S3ErrorCode, StartDecommission, StatusDecommission, StatusPool, Uri,
-        contextualize_admin_pool_api_error, decommission_admin_not_initialized_error_with_audit, decommission_peer_target,
-        decommission_start_api_error, decommission_start_rebalance_refresh_error, has_duplicate_indices,
-        parse_mutation_pool_query, parse_pool_idx_by_id, parse_status_pool_query, pool_admin_missing_credentials_error,
-        pool_admin_missing_credentials_error_with_request, pool_admin_pool_index_error_with_audit,
-        pool_admin_pool_not_found_error_with_audit, pool_admin_pool_parse_error_with_audit, pool_admin_query_parse_error,
-        pool_admin_query_parse_error_with_audit, validate_pool_mutation_leader, validate_start_decommission_guards,
+        admin_remote_addr, contextualize_admin_pool_api_error, decommission_admin_not_initialized_error_with_audit,
+        decommission_peer_target, decommission_start_api_error, decommission_start_rebalance_refresh_error,
+        has_duplicate_indices, parse_mutation_pool_query, parse_pool_idx_by_id, parse_status_pool_query,
+        pool_admin_missing_credentials_error, pool_admin_missing_credentials_error_with_request,
+        pool_admin_pool_index_error_with_audit, pool_admin_pool_not_found_error_with_audit,
+        pool_admin_pool_parse_error_with_audit, pool_admin_query_parse_error, pool_admin_query_parse_error_with_audit,
+        validate_pool_mutation_leader, validate_start_decommission_guards,
     };
     use crate::admin::operation::AdminRequest;
     use crate::admin::storage_api::runtime::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
@@ -1880,6 +1881,21 @@ mod pools_handler_tests {
 
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
         assert_eq!(err.message(), Some("Failed to load pool status: invalid query parameters"));
+    }
+
+    #[test]
+    fn test_admin_remote_addr_prefers_verified_proxy_client_ip() {
+        let proxy: std::net::SocketAddr = "10.0.0.5:9000".parse().expect("proxy address");
+        let client: std::net::SocketAddr = "203.0.113.7:7890".parse().expect("client address");
+        let req = crate::admin::operation::test_support::TestRequest::new(
+            hyper::Method::GET,
+            http::Uri::from_static("/rustfs/admin/v3/pools"),
+        )
+        .extension(Some(crate::server::RemoteAddr(proxy)))
+        .extension(rustfs_trusted_proxies::ClientInfo::direct(client))
+        .build();
+
+        assert_eq!(admin_remote_addr(&req).as_deref(), Some("203.0.113.7:9000"));
     }
 
     #[test]

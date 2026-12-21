@@ -2275,7 +2275,9 @@ pub(crate) fn get_bucket_metadata<'a>(bucket: &'a str) -> BoxFuture<'a, Result<A
 pub(crate) mod managed {
     pub(crate) use super::BucketMetadata;
     pub(crate) use super::ecstore_bucket::metadata::{BUCKET_TAGGING_CONFIG, ConfigState};
-    pub(crate) use super::ecstore_bucket::metadata::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
+    pub(crate) use super::ecstore_bucket::metadata::{
+        BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session, load_vector_bucket_metadata_for_recovery,
+    };
     pub(crate) use super::storage_contracts::DeleteAccounting;
     use super::storage_contracts::MakeBucketOptions;
     pub(crate) use super::storage_contracts::bucket::{
@@ -2314,6 +2316,37 @@ pub(crate) mod managed {
         store.validate_bucket_incarnation_fence(guard, bucket)
     }
 
+    pub(crate) fn make_reserved_vector_bucket<'a>(
+        store: &'a ECStore,
+        identity: &'a BucketHandle,
+        encryption_config_xml: &'a [u8],
+        tagging_config_xml: &'a [u8],
+        precheck: super::BoxFuture<'a, Result<()>>,
+    ) -> super::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            store
+                .make_managed_bucket_with_precheck(
+                    identity,
+                    encryption_config_xml,
+                    tagging_config_xml,
+                    &MakeBucketOptions::default(),
+                    precheck,
+                )
+                .await
+        })
+    }
+
+    pub(crate) fn recover_managed_bucket_cleanup<'a>(
+        store: &'a ECStore,
+        identity: &'a BucketHandle,
+        abort_creation: bool,
+        authorize: super::BoxFuture<'a, Result<bool>>,
+        finalize: super::BoxFuture<'a, Result<()>>,
+    ) -> super::BoxFuture<'a, Result<bool>> {
+        store.recover_managed_bucket_cleanup(identity, abort_creation, authorize, finalize)
+    }
+
+    #[cfg(test)]
     pub(crate) fn make_managed_bucket<'a>(
         store: &'a ECStore,
         identity: &'a BucketHandle,
@@ -2346,11 +2379,12 @@ pub(crate) mod managed {
         })
     }
 
-    pub(crate) fn delete_managed_bucket_with_precheck_and_preparation<'a, P, PFut, F, Fut, E>(
+    pub(crate) fn delete_managed_bucket_with_precheck_preparation_and_finalize<'a, P, PFut, F, Fut, Fin, FinFut, E>(
         store: &'a Arc<ECStore>,
         identity: &'a BucketHandle,
         precheck: P,
         prepare: F,
+        finalize: Fin,
     ) -> super::BoxFuture<'a, core::result::Result<(), ManagedBucketPrecheckError<E, StorageError>>>
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
@@ -2358,10 +2392,12 @@ pub(crate) mod managed {
         E: Send + 'a,
         F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send + 'a,
         Fut: std::future::Future<Output = Result<()>> + Send + 'a,
+        Fin: FnOnce() -> FinFut + Send + 'a,
+        FinFut: std::future::Future<Output = Result<()>> + Send + 'a,
     {
         Box::pin(async move {
             store
-                .delete_managed_bucket_with_precheck_and_preparation(identity, precheck, prepare)
+                .delete_managed_bucket_with_precheck_preparation_and_finalize(identity, precheck, prepare, finalize)
                 .await
         })
     }

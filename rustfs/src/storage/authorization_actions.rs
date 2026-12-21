@@ -32,11 +32,9 @@ pub(crate) fn delete_object_authorize_action(version_id: Option<&str>) -> Action
 /// authorize against `s3:GetObjectVersion`; a current-object read authorizes
 /// against `s3:GetObject`. Reading a historical version while only holding
 /// `s3:GetObject` is an information-disclosure bypass, so the two must not be
-/// conflated at the authorization boundary.
-///
-/// Note: `ActionSet::is_match` still maps a `s3:GetObjectVersion` grant onto a
-/// `s3:GetObject` request. It only broadens a Version grant toward current
-/// reads, never the reverse.
+/// conflated at the authorization boundary. A `s3:GetObjectVersion` grant or
+/// Deny applies only to explicit version reads, not to current-object reads
+/// (GHSA-cfg2-xgc3-f74c).
 pub(crate) fn versioned_read_action(version_id: Option<&str>) -> Action {
     if version_id.is_some() {
         Action::S3Action(S3Action::GetObjectVersionAction)

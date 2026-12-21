@@ -932,7 +932,7 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
-        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::Placement)
+        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::Placement, &[])
             .await
     }
 
@@ -956,7 +956,7 @@ impl ECStore {
         lookup.skip_decommissioned = false;
         lookup.skip_rebalancing = false;
         let current = self
-            .internal_get_pool_info_existing_with_opts(bucket, object, &lookup, ExistingPoolLookup::CheckpointMatch)
+            .internal_get_pool_info_existing_with_opts(bucket, object, &lookup, ExistingPoolLookup::CheckpointMatch, &[])
             .await
             .and_then(|result| lookup.precondition_check(&result.0.object_info).map(|()| result));
         if let Some(pre) = &opts.http_preconditions
@@ -1074,7 +1074,20 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
-        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::DeleteMarker)
+        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::DeleteMarker, &[])
+            .await
+    }
+
+    pub(super) async fn get_pool_info_for_exact_delete(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        sources: &[usize],
+    ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
+        // Source admission performs its own strict absence read under the same
+        // write lock. Do not repeat it as a weaker foreground metadata lookup.
+        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::Placement, sources)
             .await
     }
 
@@ -1084,26 +1097,27 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
         policy: ExistingPoolLookup,
+        excluded: &[usize],
     ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
         let require_all_pool_reads = policy != ExistingPoolLookup::Placement;
         let mut futures = Vec::new();
-        for pool in self.pools.iter() {
+        for (index, pool) in self.pools.iter().enumerate() {
+            if excluded.contains(&index) {
+                continue;
+            }
             let mut pool_opts = opts.clone();
             if !pool_opts.metadata_chg {
                 pool_opts.version_id = None;
             }
 
-            futures.push(async move { pool.get_object_info(bucket, object, &pool_opts).await });
+            futures.push(async move { (index, pool.get_object_info(bucket, object, &pool_opts).await) });
         }
 
         let results = join_all(futures).await;
 
         let mut ress = Vec::new();
 
-        // join_all preserves the input order
-        for (i, res) in results.into_iter().enumerate() {
-            let index = i;
-
+        for (index, res) in results {
             match res {
                 Ok(r) => {
                     ress.push(PoolObjInfo {

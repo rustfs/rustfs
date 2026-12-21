@@ -409,6 +409,13 @@ impl DefaultBucketUsecase {
                         return Err(s3_error!(MalformedPolicy));
                     }
 
+                    if cfg.statements.iter().any(|statement| statement.principal.has_iam_arn()) {
+                        return Err(s3_error!(
+                            MalformedPolicy,
+                            "Use a local access key instead of an IAM ARN in Principal.AWS"
+                        ));
+                    }
+
                     let mut replication_policy = serde_json::from_str(policy)
                         .map(serde_json::Value::Object)
                         .map_err(|_| s3_error!(MalformedPolicy))?;
@@ -707,6 +714,35 @@ mod tests {
                 .execute_put_bucket_policy(authorized_put_envelope().await, &bucket_name, &named_policy)
                 .await
                 .expect("named principal policy should be accepted");
+
+            // GHSA-c2r5-r25m-h37c: an unsupported identity must not replace a working policy.
+            let previous = metadata_sys::get_bucket_policy_raw(&bucket_name)
+                .await
+                .expect("stored policy")
+                .0;
+            for principal in [
+                r#"{"AWS":"arn:aws:iam::123456789012:user/alice"}"#,
+                r#"{"AWS":["alice","arn:aws:iam::123456789012:root"]}"#,
+                r#"{"AWS":"arn:aws:iam::*:user/alice"}"#,
+            ] {
+                for effect in ["Allow", "Deny"] {
+                    let policy = format!(
+                        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"{effect}","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{bucket_name}/*"}}]}}"#
+                    );
+                    let error = usecase
+                        .execute_put_bucket_policy(authorized_put_envelope().await, &bucket_name, &policy)
+                        .await
+                        .expect_err("IAM ARNs do not identify a local access key");
+                    assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::MalformedPolicy);
+                }
+            }
+            assert_eq!(
+                metadata_sys::get_bucket_policy_raw(&bucket_name)
+                    .await
+                    .expect("original policy")
+                    .0,
+                previous
+            );
 
             // A Deny statement with an empty principal is not a public grant.
             let deny_policy = format!(

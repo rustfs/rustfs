@@ -6727,14 +6727,18 @@ mod metadata_cache_tests {
                 .await
                 .expect("test bucket should be created on each disk");
         }
+        // A pending rename on a fast disk can divert the read to repair before cache publication.
         set.put_object(
             bucket,
             object,
             &mut PutObjReader::from_vec(vec![0x5a; 1024 * 1024]),
-            &ObjectOptions::default(),
+            &ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
         )
         .await
-        .expect("test object should be written before enabling the slow-tail fault");
+        .expect("the fixture PUT should drain before enabling the slow-tail fault");
 
         temp_env::async_with_vars(
             [
@@ -6753,12 +6757,18 @@ mod metadata_cache_tests {
                     .get_object_metadata_cache_generation(bucket, object)
                     .expect("metadata cache generation should be active");
                 let reader_set = Arc::clone(&set);
-                let read = tokio::spawn(async move {
+                let mut read = tokio::spawn(async move {
                     reader_set
                         .get_object_fileinfo(bucket, object, &ObjectOptions::default(), true, true)
                         .await
                 });
-                barrier.wait_until_paused().await;
+                tokio::select! {
+                    () = barrier.wait_until_paused() => {}
+                    result = &mut read => match result.expect("early-stop metadata read should not panic") {
+                        Ok(_) => panic!("early-stop read returned without reaching cache publication"),
+                        Err(err) => panic!("early-stop read failed before cache publication: {err}"),
+                    },
+                }
                 set.invalidate_get_object_metadata_cache(bucket, object).await;
                 barrier.release();
 

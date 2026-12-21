@@ -237,9 +237,7 @@ impl Operation for DeleteGroup {
                 "admin group state"
             );
             match e {
-                rustfs_iam::error::Error::GroupNotEmpty => {
-                    s3_error!(InvalidRequest, "group is not empty")
-                }
+                rustfs_iam::error::Error::GroupNotEmpty => group_not_empty_error(),
                 rustfs_iam::error::Error::InvalidArgument => {
                     s3_error!(InvalidArgument, "invalid group request: {e}")
                 }
@@ -288,6 +286,12 @@ impl Operation for DeleteGroup {
     }
 }
 
+fn group_not_empty_error() -> S3Error {
+    let mut error = S3Error::with_message(S3ErrorCode::Custom("GroupNotEmpty".into()), "group is not empty");
+    error.set_status_code(StatusCode::CONFLICT);
+    error
+}
+
 fn decode_delete_group_name<'a>(params: &'a Params<'_, '_>) -> S3Result<std::borrow::Cow<'a, str>> {
     let group_raw = params
         .get("group")
@@ -332,8 +336,6 @@ impl Operation for SetGroupStatus {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::EnableGroupAdminAction)]).await?;
-
         let query = {
             if let Some(query) = req.uri().query() {
                 let input: GroupQuery =
@@ -348,47 +350,35 @@ impl Operation for SetGroupStatus {
             return Err(s3_error!(InvalidArgument, "group is required"));
         }
 
+        let status = query
+            .status
+            .as_deref()
+            .ok_or_else(|| s3_error!(InvalidArgument, "status is required"))?;
+        let (enabled, action) = match status {
+            "enabled" => (true, AdminAction::EnableGroupAdminAction),
+            "disabled" => (false, AdminAction::DisableGroupAdminAction),
+            _ => return Err(s3_error!(InvalidArgument, "invalid status")),
+        };
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
-        let updated_at = if let Some(status) = query.status.as_deref() {
-            match status {
-                "enabled" => iam_store.set_group_status(&query.group, true).await.map_err(|e| {
-                    warn!(
-                        event = EVENT_ADMIN_GROUP_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_GROUP,
-                        action = "set_group_status",
-                        group = %query.group,
-                        status = "enabled",
-                        result = "update_failed",
-                        error = ?e,
-                        "admin group state"
-                    );
-                    iam_error_to_s3_error(e)
-                })?,
-                "disabled" => iam_store.set_group_status(&query.group, false).await.map_err(|e| {
-                    warn!(
-                        event = EVENT_ADMIN_GROUP_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_GROUP,
-                        action = "set_group_status",
-                        group = %query.group,
-                        status = "disabled",
-                        result = "update_failed",
-                        error = ?e,
-                        "admin group state"
-                    );
-                    iam_error_to_s3_error(e)
-                })?,
-                _ => {
-                    return Err(s3_error!(InvalidArgument, "invalid status"));
-                }
-            }
-        } else {
-            return Err(s3_error!(InvalidArgument, "status is required"));
-        };
+        let updated_at = iam_store.set_group_status(&query.group, enabled).await.map_err(|e| {
+            warn!(
+                event = EVENT_ADMIN_GROUP_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_GROUP,
+                result = "update_failed",
+                action = "set_group_status",
+                group = %query.group,
+                status,
+                error = %e,
+                "admin group state"
+            );
+            iam_error_to_s3_error(e)
+        })?;
         let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
         let revocation = if let Ok(desc) = iam_store.get_group_description(&query.group).await {
             crate::app::express_usecase::revoke_express_principal_cluster_wide(
@@ -406,10 +396,10 @@ impl Operation for SetGroupStatus {
                 update_req: GroupAddRemove {
                     group: query.group.clone(),
                     members: vec![],
-                    status: if matches!(query.status.as_deref(), Some("disabled")) {
-                        GroupStatus::Disabled
-                    } else {
+                    status: if enabled {
                         GroupStatus::Enabled
+                    } else {
+                        GroupStatus::Disabled
                     },
                     is_remove: false,
                 },
@@ -668,6 +658,109 @@ mod tests {
         assert_eq!(err.message(), Some("authentication required"));
     }
 
+    #[test]
+    fn delete_group_not_empty_is_conflict() {
+        let error = super::group_not_empty_error();
+        assert_eq!(error.code(), &S3ErrorCode::Custom("GroupNotEmpty".into()));
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(error.message(), Some("group is not empty"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_group_reports_conflict_when_not_empty() {
+        use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface};
+        use rustfs_iam::store::{Store as _, UserType, object::ObjectStore};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use std::sync::Arc;
+
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        struct TestKms;
+        impl KmsInterface for TestKms {
+            fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                Arc::new(rustfs_kms::KmsServiceManager::new())
+            }
+        }
+
+        let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
+        for key in ["delete-member", "group-deleter"] {
+            iam.create_user(
+                key,
+                &AddOrUpdateUserReq {
+                    secret_key: "delete-user-secret".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create delete-group test user");
+        }
+        let document = serde_json::json!({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["admin:RemoveUserFromGroup"]}
+        ]});
+        iam.set_policy(
+            "group-deleter",
+            Policy::parse_config(&serde_json::to_vec(&document).expect("policy JSON")).expect("parse policy"),
+        )
+        .await
+        .expect("store delegated policy");
+        iam.policy_db_set("group-deleter", UserType::Reg, false, "group-deleter")
+            .await
+            .expect("attach delegated policy");
+        iam.add_users_to_group("delete-guardrail", vec!["delete-member".to_owned()])
+            .await
+            .expect("seed non-empty group");
+        let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(Arc::clone(&iam))), Arc::new(TestKms)));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "delete-group-root".to_owned(),
+            secret_key: "delete-root-secret".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        let request = crate::admin::operation::test_support::TestRequest::new(
+            Method::DELETE,
+            Uri::from_static("/rustfs/admin/v3/group/delete-guardrail"),
+        )
+        .credentials("group-deleter", "delete-user-secret", None)
+        .build();
+        let mut router = Router::new();
+        router
+            .insert("/rustfs/admin/v3/group/{group}", ())
+            .expect("delete group route should insert");
+        let matched = router
+            .at("/rustfs/admin/v3/group/delete-guardrail")
+            .expect("delete group route should match");
+        let error = crate::runtime_sources::with_test_global_app_context(Arc::clone(&context), async {
+            DeleteGroup {}.call(request, matched.params).await
+        })
+        .await
+        .expect_err("deleting a non-empty group must fail");
+        assert_eq!(error.code(), &S3ErrorCode::Custom("GroupNotEmpty".into()));
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(error.message(), Some("group is not empty"));
+        assert!(
+            iam.get_group_description("delete-guardrail").await.is_ok(),
+            "the rejected deletion must keep the group"
+        );
+    }
+
     fn with_delete_group_params<T>(path: &str, f: impl FnOnce(&Params<'_, '_>) -> T) -> T {
         let mut router = Router::new();
         router
@@ -777,7 +870,13 @@ mod tests {
             .await
             .expect("seed IAM format");
         let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
-        for key in ["group-adder", "group-remover", "group-member"] {
+        for key in [
+            "group-adder",
+            "group-remover",
+            "group-member",
+            "group-enabler",
+            "group-disabler",
+        ] {
             iam.create_user(
                 key,
                 &AddOrUpdateUserReq {
@@ -792,6 +891,8 @@ mod tests {
         for (key, allow, deny) in [
             ("group-adder", "admin:AddUserToGroup", "admin:RemoveUserFromGroup"),
             ("group-remover", "admin:RemoveUserFromGroup", "admin:AddUserToGroup"),
+            ("group-enabler", "admin:EnableGroup", "admin:DisableGroup"),
+            ("group-disabler", "admin:DisableGroup", "admin:EnableGroup"),
         ] {
             let document = serde_json::json!({"Version": "2012-10-17", "Statement": [
                 {"Effect": "Allow", "Action": [allow]}, {"Effect": "Deny", "Action": [deny]}
@@ -817,6 +918,31 @@ mod tests {
             ..Default::default()
         }));
         publish_test_app_context(context);
+
+        // GHSA-8279-3fg8-5gqr: status changes must authorize the selected direction before mutation.
+        for (key, status, allowed) in [
+            ("group-enabler", "disabled", false),
+            ("group-member", "disabled", false),
+            ("group-disabler", "disabled", true),
+            ("group-disabler", "enabled", false),
+            ("group-member", "enabled", false),
+            ("group-enabler", "enabled", true),
+        ] {
+            let before = iam.get_group_description("guardrail").await.expect("read group").status;
+            let uri = format!("/rustfs/admin/v3/set-group-status?group=guardrail&status={status}");
+            let req = crate::admin::operation::test_support::TestRequest::new(Method::PUT, uri.as_str())
+                .credentials(key, "group-user-secret", None)
+                .build();
+            let result = SetGroupStatus {}.call(req, Params::new()).await;
+            let after = iam.get_group_description("guardrail").await.expect("read group").status;
+            if allowed {
+                result.expect("matching status permission");
+                assert_eq!(after, status);
+            } else {
+                assert_eq!(result.expect_err("wrong status permission").code(), &S3ErrorCode::AccessDenied);
+                assert_eq!(after, before);
+            }
+        }
 
         for (key, remove, allowed) in [
             ("group-adder", true, false),
@@ -892,7 +1018,6 @@ mod tests {
             ("ListGroups", "ListGroupsAdminAction"),
             ("GetGroup", "GetGroupAdminAction"),
             ("DeleteGroup", "RemoveUserFromGroupAdminAction"),
-            ("SetGroupStatus", "EnableGroupAdminAction"),
         ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert_eq!(
@@ -911,6 +1036,11 @@ mod tests {
             );
         }
 
+        let status = source_block(production, "impl Operation for SetGroupStatus");
+        assert_eq!(status.matches("authorize_admin_envelope(").count(), 1);
+        assert_eq!(status.matches("Action::AdminAction(").count(), 1);
+        assert!(status.contains("AdminAction::EnableGroupAdminAction"));
+        assert!(status.contains("AdminAction::DisableGroupAdminAction"));
         assert!(!production.contains("check_key_valid(get_session_token"));
     }
 }
