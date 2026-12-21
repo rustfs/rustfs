@@ -984,10 +984,15 @@ impl DiagnosticProbeCapabilities {
                 max_duration_secs: None,
                 max_concurrency: None,
             },
-            inspect_archive: unsupported(
-                "a bounded encrypted diagnostic archive is not implemented; v3 inspect-data returns object bytes",
-                None,
-            ),
+            inspect_archive: DiagnosticProbeCapability {
+                status: CapabilityStatus::supported()
+                    .with_reason("streams a bounded encrypted drive-metadata archive; v3 inspect-data returns object bytes"),
+                mode: "encrypted_drive_metadata_archive",
+                route: Some("/rustfs/admin/v4/inspect/archive"),
+                max_bytes: Some(super::inspect_archive::INSPECT_ARCHIVE_MAX_BYTES as u64),
+                max_duration_secs: Some(super::inspect_archive::INSPECT_ARCHIVE_MAX_DURATION.as_secs()),
+                max_concurrency: None,
+            },
             observed_drive_metrics: DiagnosticProbeCapability {
                 status: CapabilityStatus::supported()
                     .with_reason("reports observed StorageInfo throughput and latency, not an active benchmark"),
@@ -1557,6 +1562,23 @@ mod tests {
             response.diagnostic_probes.client_devnull.max_concurrency,
             Some(super::super::diagnostics::CLIENT_DEVNULL_MAX_CONCURRENCY)
         );
+        assert_eq!(response.diagnostic_probes.inspect_archive.status.state, CapabilityState::Supported);
+        assert_eq!(response.diagnostic_probes.inspect_archive.mode, "encrypted_drive_metadata_archive");
+        assert_eq!(response.diagnostic_probes.inspect_archive.route, Some("/rustfs/admin/v4/inspect/archive"));
+        assert_eq!(
+            response.diagnostic_probes.inspect_archive.max_bytes,
+            Some(super::super::inspect_archive::INSPECT_ARCHIVE_MAX_BYTES as u64)
+        );
+        assert_eq!(
+            response.diagnostic_probes.inspect_archive.max_duration_secs,
+            Some(super::super::inspect_archive::INSPECT_ARCHIVE_MAX_DURATION.as_secs())
+        );
+        assert_eq!(response.inspect_archive.route, "/rustfs/admin/v4/inspect/archive");
+        assert_eq!(response.inspect_archive.encryption, "RSA-OAEP-SHA256+AES-256-GCM-CHUNKED");
+        assert_eq!(
+            response.inspect_archive.max_bytes,
+            super::super::inspect_archive::INSPECT_ARCHIVE_MAX_BYTES
+        );
         assert_eq!(response.diagnostic_probes.inter_node_netperf.status.state, CapabilityState::Supported);
         assert_eq!(response.diagnostic_probes.inter_node_netperf.mode, "active_inter_node_probe");
         assert_eq!(
@@ -1572,7 +1594,6 @@ mod tests {
             Some(super::super::diagnostics::NETWORK_PROBE_MAX_CONCURRENCY)
         );
         for probe in [
-            &response.diagnostic_probes.inspect_archive,
             &response.diagnostic_probes.object_speedtest,
             &response.diagnostic_probes.site_speedtest,
             &response.diagnostic_probes.site_replication_netperf,
@@ -1668,6 +1689,23 @@ mod tests {
             super::super::diagnostics::CLIENT_DEVNULL_MAX_CONCURRENCY
         );
         assert_eq!(value["diagnostic_probes"]["site_replication_netperf"]["status"]["state"], "unsupported");
+        assert_eq!(value["diagnostic_probes"]["inspect_archive"]["status"]["state"], "supported");
+        assert_eq!(value["diagnostic_probes"]["inspect_archive"]["mode"], "encrypted_drive_metadata_archive");
+        assert_eq!(value["diagnostic_probes"]["inspect_archive"]["route"], "/rustfs/admin/v4/inspect/archive");
+        assert_eq!(
+            value["diagnostic_probes"]["inspect_archive"]["max_bytes"],
+            super::super::inspect_archive::INSPECT_ARCHIVE_MAX_BYTES as u64
+        );
+        assert_eq!(
+            value["diagnostic_probes"]["inspect_archive"]["max_duration_secs"],
+            super::super::inspect_archive::INSPECT_ARCHIVE_MAX_DURATION.as_secs()
+        );
+        assert_eq!(value["inspect_archive"]["route"], "/rustfs/admin/v4/inspect/archive");
+        assert_eq!(value["inspect_archive"]["encryption"], "RSA-OAEP-SHA256+AES-256-GCM-CHUNKED");
+        assert_eq!(
+            value["inspect_archive"]["max_bytes"],
+            super::super::inspect_archive::INSPECT_ARCHIVE_MAX_BYTES as u64
+        );
         assert_eq!(value["storage_classes"]["contract_version"], 1);
         assert_eq!(
             value["storage_classes"]["supported_write_classes"],
