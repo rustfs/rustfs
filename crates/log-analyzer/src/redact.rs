@@ -43,6 +43,26 @@ const SENSITIVE_FIELDS: &[&str] = &[
     "token",
     "session_token",
     "sessionToken",
+    "access_token",
+    "accessToken",
+    "refresh_token",
+    "refreshToken",
+    "id_token",
+    "idToken",
+    "auth_token",
+    "authToken",
+    "security_token",
+    "securityToken",
+    "x_amz_security_token",
+    "xAmzSecurityToken",
+    "x_amz_credential",
+    "xAmzCredential",
+    "x_amz_signature",
+    "xAmzSignature",
+    "api_key",
+    "apiKey",
+    "x_api_key",
+    "xApiKey",
     "secret_key",
     "secretKey",
     "password",
@@ -78,6 +98,15 @@ static IPV6: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex")
 });
 
+/// URL-valued fields consume query `&`, `#`, and `=` characters as part of one
+/// value so presigned URLs are hashed whole rather than leaking query params.
+static URL_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r##"(?i)\b(?P<key>url|endpoint|resource|uri)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<structured>\[(?:[^\[\]\\\r\n]|\\.|\[(?:[^\[\]\\\r\n]|\\.)*\])*\]|\{(?:[^{}\\\r\n]|\\.|\{(?:[^{}\\\r\n]|\\.)*\})*\})|(?P<quoted>\\"(?:\\.|[^"\\\r\n])*\\"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(?P<unquoted>[^\s,;)\]}"':=\[\{]+(?:[:=]+[^\s,;)\]}"':=\[\{]+)*)(?P<delim>[\s,;)\]}"']|$))"##,
+    )
+    .expect("static regex")
+});
+
 /// The same identifiers when they are embedded in message text rather than
 /// structured fields: `access_key=AK123`, `bucket: media, object: a/b.bin`,
 /// `path="/rustfs/data"`. The value ends at whitespace, `&`, `#`, or a
@@ -85,34 +114,44 @@ static IPV6: LazyLock<Regex> = LazyLock::new(|| {
 /// [`SENSITIVE_FIELDS`].
 static FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(bucket|object|key|prefix|access[_-]?key|host|remote_addr|remotehost|endpoint|peer|ip|path|file_path|disk|drive|volume|volumes|url|node|user|username|resource)("?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;)\]}"'&#]+)"#,
+        r##"(?i)\b(?P<key>bucket|object|key|prefix|access[_-]?key|host|remote_addr|remotehost|endpoint|peer|ip|path|file_path|disk|drive|volume|volumes|url|node|user|username|resource)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<structured>\[(?:[^\[\]\\\r\n]|\\.|\[(?:[^\[\]\\\r\n]|\\.)*\])*\]|\{(?:[^{}\\\r\n]|\\.|\{(?:[^{}\\\r\n]|\\.)*\})*\})|(?P<quoted>\\"(?:\\.|[^"\\\r\n])*\\"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(?P<unquoted>[^\s,;)\]}"'&#:=\[\{]+(?::+[^\s,;)\]}"'&#:=\[\{]+)*)(?P<delim>[\s,;)\]}"'&#]|$))"##,
     )
     .expect("static regex")
 });
 
-/// Credential-bearing fields, including an optional auth scheme such as
-/// `authorization: Bearer <token>`, quoted JSON keys, and query-string
-/// delimiters, hash only the credential value so the scheme remains readable
-/// while the secret never reaches the report.
+/// Credential-bearing fields, including optional auth schemes, escaped or
+/// quoted JSON keys/values, structured array/object values, and query-string
+/// delimiters. Only the credential value is hashed; the scheme and delimiters
+/// remain readable.
 static CREDENTIAL_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(authorization|token|session[_-]?token|secret[_-]?key|password|client[_-]?secret)("?)(\s*[:=]\s*)(?:(bearer|basic|token)\s+)?("[^"]*"|'[^']*'|[^\s,;)\]}"'&#]+)"#,
+        r##"(?i)\b(?P<key>authorization|x[_-]?amz[_-]?(?:security[_-]?token|credential|signature)|x[_-]?api[_-]?key|api[_-]?key|(?:access|refresh|id|auth|session|security)[_-]?token|token|secret[_-]?key|password|client[_-]?secret)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<scheme>(?:bearer|basic|token|aws4-[a-z0-9-]+|aws)[ \t]+|aws4-[a-z0-9-]+%20))?(?:(?P<structured>\[(?:[^\[\]\\\r\n]|\\.|\[(?:[^\[\]\\\r\n]|\\.)*\])*\]|\{(?:[^{}\\\r\n]|\\.|\{(?:[^{}\\\r\n]|\\.)*\})*\})|(?P<quoted>\\"(?:\\.|[^"\\\r\n])*\\"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\\'(?:\\.|[^'\\\r\n])*\\')|(?P<unquoted>[^\s,;)\]}"'&#:=\[\{]+(?::+[^\s,;)\]}"'&#:=\[\{]+)*(?:=+)?)(?P<delim>[\s,;)\]}"'&#]|$))"##,
     )
     .expect("static regex")
 });
 
 /// S3 SigV4/SigV2 `Authorization` headers carry credentials after the scheme;
-/// hash the whole header value (for headers present on a log line) so
-/// `Credential=` / `Signature=` never survive.
+/// hash only the known S3 auth parameter list so trailing unrelated log fields
+/// (`err=... status=403`) survive and newlines are never crossed. Supports
+/// AWS4-HMAC/ECDSA variants, payload variants, URL-encoded values, quoted
+/// parameter values, and SigV2 `AWS <credential>`.
 static S3_AUTH_FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(authorization)("?)(\s*[:=]\s*)(aws4-hmac-sha256|aws)(\s+)([^\r\n"]+)"#).expect("static regex")
+    Regex::new(
+        r##"(?i)\b(?P<key>authorization)(?P<keyquote>\\["']|["'])?(?P<sep>[ \t]*[:=][ \t]*)(?:(?P<v4>aws4-[a-z0-9-]+)(?P<sp>[ \t]+)(?P<params>(?:(?:credential|signedheaders|signature)=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,"']+))(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:(?:credential|signedheaders|signature)=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,"']+)))*)|(?P<v4enc>aws4-[a-z0-9-]+)(?P<enc>%20)(?P<encparams>[^\s,;"']+)|(?P<v2>aws)(?P<v2sp>[ \t]+)(?P<v2params>[^\s,;"']+))"##,
+    )
+    .expect("static regex")
 });
 
 /// Standalone `Bearer <token>` values outside a recognized credential field.
-/// Quoted tokens are always redacted; unquoted tokens need at least eight
-/// characters so ordinary prose such as `invalid bearer token` stays intact.
-static BEARER_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\b(bearer)(\s+)("[^"]*"|'[^']*'|[A-Za-z0-9._~+/=:-]{8,})"#).expect("static regex"));
+/// Quoted tokens are always redacted. Unquoted tokens stay on the same line
+/// and must look token-like (digit, symbol, or mixed case), so ordinary prose
+/// such as `invalid bearer token` and `missing bearer authentication` stays intact.
+static BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r##"(?i)\b(?P<scheme>bearer)(?P<space>[ \t]+)(?:(?P<quoted>"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|(?P<unquoted>[A-Za-z0-9._~+/=:-]+))"##,
+    )
+    .expect("static regex")
+});
 
 /// Standalone JWT values (`header.payload[.signature]`).
 static JWT: LazyLock<Regex> =
@@ -133,6 +172,32 @@ fn is_hashed_value(value: &str) -> bool {
     hex.iter().all(|byte| byte.is_ascii_hexdigit()) && tail.iter().all(|byte| byte.is_ascii_punctuation())
 }
 
+/// Strip matching outer quotes, including JSON-escaped quotes (`\"...\"`),
+/// from a captured value before hashing its inner content.
+fn strip_redaction_quotes(value: &str) -> &str {
+    for (open, close) in [("\\\"", "\\\""), ("\\'", "\\'"), ("\"", "\""), ("'", "'")] {
+        if let Some(inner) = value.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)) {
+            return inner;
+        }
+    }
+    value
+}
+
+/// Unquoted standalone bearer values must look token-like rather than like an
+/// English word following the word "bearer" in prose.
+fn looks_like_bearer_token(token: &str) -> bool {
+    if token.len() < 8 {
+        return false;
+    }
+    let has_digit = token.bytes().any(|byte| byte.is_ascii_digit());
+    let has_symbol = token
+        .bytes()
+        .any(|byte| matches!(byte, b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b'.' | b':'));
+    let upper_count = token.bytes().filter(|byte| byte.is_ascii_uppercase()).count();
+    let lower_count = token.bytes().filter(|byte| byte.is_ascii_lowercase()).count();
+    has_digit || has_symbol || (upper_count >= 2 && lower_count >= 2)
+}
+
 /// `h:` + first 16 hex chars (64 bits) of sha256 — long enough that
 /// collisions across a report's identifiers stay negligible.
 pub(crate) fn hash_value(value: &str) -> String {
@@ -147,55 +212,101 @@ pub(crate) fn hash_value(value: &str) -> String {
     out
 }
 
+fn replace_field_value(caps: &regex::Captures<'_>) -> String {
+    let raw = caps
+        .name("structured")
+        .or_else(|| caps.name("quoted"))
+        .or_else(|| caps.name("unquoted"))
+        .map_or("", |matched| matched.as_str());
+    let value = strip_redaction_quotes(raw);
+    if is_hashed_value(value) {
+        return caps[0].to_string();
+    }
+    let key = caps.name("key").map_or("", |matched| matched.as_str());
+    let keyquote = caps.name("keyquote").map_or("", |matched| matched.as_str());
+    let sep = caps.name("sep").map_or("", |matched| matched.as_str());
+    let delim = caps.name("delim").map_or("", |matched| matched.as_str());
+    format!("{key}{keyquote}{sep}{}{delim}", hash_value(value))
+}
+
 pub(crate) fn redact_text(text: &str) -> String {
     // S3 SigV4/SigV2 Authorization headers carry credentials after the scheme;
-    // redact the whole header value before the generic credential pass.
+    // redact only the known auth parameter list before the generic passes.
     let text = S3_AUTH_FIELD_IN_TEXT.replace_all(text, |caps: &regex::Captures<'_>| {
-        let value = caps[6].trim_matches(['"', '\'']).trim();
-        if is_hashed_value(value) {
+        let (scheme, between, params) = if let Some(v4) = caps.name("v4") {
+            (
+                v4.as_str(),
+                caps.name("sp").map_or("", |matched| matched.as_str()),
+                caps.name("params").map_or("", |matched| matched.as_str()),
+            )
+        } else if let Some(v4enc) = caps.name("v4enc") {
+            (
+                v4enc.as_str(),
+                caps.name("enc").map_or("", |matched| matched.as_str()),
+                caps.name("encparams").map_or("", |matched| matched.as_str()),
+            )
+        } else {
+            (
+                caps.name("v2").map_or("", |matched| matched.as_str()),
+                caps.name("v2sp").map_or("", |matched| matched.as_str()),
+                caps.name("v2params").map_or("", |matched| matched.as_str()),
+            )
+        };
+        if is_hashed_value(params) {
             return caps[0].to_string();
         }
-        format!("{}{}{}{}{}{}", &caps[1], &caps[2], &caps[3], &caps[4], &caps[5], hash_value(value))
+        let key = caps.name("key").map_or("", |matched| matched.as_str());
+        let keyquote = caps.name("keyquote").map_or("", |matched| matched.as_str());
+        let sep = caps.name("sep").map_or("", |matched| matched.as_str());
+        format!("{key}{keyquote}{sep}{scheme}{between}{}", hash_value(params))
     });
+    // URL-valued fields must keep &, #, and = inside one value so presigned
+    // query parameters cannot leak past the first delimiter.
+    let text = URL_FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| replace_field_value(caps));
     // Credential-shaped fields next so `authorization: Bearer <token>` keeps
     // its scheme and hashes the whole token exactly once.
     let text = CREDENTIAL_FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let value = caps[5].trim_matches(['"', '\'']);
-        let key = &caps[1];
-        let quoted = caps[5].starts_with(['"', '\'']);
-        if key.eq_ignore_ascii_case("authorization")
-            && !quoted
-            && (value.eq_ignore_ascii_case("aws") || value.to_ascii_uppercase().starts_with("AWS4-"))
-        {
-            // Already handled by S3_AUTH_FIELD_IN_TEXT; leave its scheme token.
+        let raw = caps
+            .name("structured")
+            .or_else(|| caps.name("quoted"))
+            .or_else(|| caps.name("unquoted"))
+            .map_or("", |matched| matched.as_str());
+        let value = strip_redaction_quotes(raw);
+        if value.is_empty() || is_hashed_value(value) {
             return caps[0].to_string();
         }
-        if is_hashed_value(value) {
-            return caps[0].to_string();
-        }
-        let scheme = caps
-            .get(4)
-            .map(|matched| format!("{} ", matched.as_str()))
-            .unwrap_or_default();
-        format!("{}{}{}{}{}", &caps[1], &caps[2], &caps[3], scheme, hash_value(value))
+        let key = caps.name("key").map_or("", |matched| matched.as_str());
+        let keyquote = caps.name("keyquote").map_or("", |matched| matched.as_str());
+        let sep = caps.name("sep").map_or("", |matched| matched.as_str());
+        let scheme = caps.name("scheme").map_or("", |matched| matched.as_str());
+        let delim = caps.name("delim").map_or("", |matched| matched.as_str());
+        format!("{key}{keyquote}{sep}{scheme}{}{delim}", hash_value(value))
     });
     let text = BEARER_TOKEN.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let token = caps[3].trim_matches(['"', '\'']);
-        if is_hashed_value(token) {
+        let scheme = caps.name("scheme").map_or("", |matched| matched.as_str());
+        let space = caps.name("space").map_or("", |matched| matched.as_str());
+        if let Some(quoted) = caps.name("quoted") {
+            let token = strip_redaction_quotes(quoted.as_str());
+            if token.is_empty() || is_hashed_value(token) {
+                return caps[0].to_string();
+            }
+            return format!("{scheme}{space}{}", hash_value(token));
+        }
+        let raw = caps.name("unquoted").map_or("", |matched| matched.as_str());
+        if is_hashed_value(raw) {
             return caps[0].to_string();
         }
-        format!("{}{}{}", &caps[1], &caps[2], hash_value(token))
+        let core = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+        let tail = &raw[core.len()..];
+        if !looks_like_bearer_token(core) {
+            return caps[0].to_string();
+        }
+        format!("{scheme}{space}{}{tail}", hash_value(core))
     });
     let text = JWT.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]));
     // Field-shaped identifiers (so `endpoint=1.2.3.4:9000` hashes the whole
     // value exactly like the structured field would), then bare IPs.
-    let text = FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let value = caps[4].trim_matches(['"', '\'']);
-        if is_hashed_value(value) {
-            return caps[0].to_string();
-        }
-        format!("{}{}{}{}", &caps[1], &caps[2], &caps[3], hash_value(value))
-    });
+    let text = FIELD_IN_TEXT.replace_all(&text, |caps: &regex::Captures<'_>| replace_field_value(caps));
     let text = IPV4.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]));
     IPV6.replace_all(&text, |caps: &regex::Captures<'_>| hash_value(&caps[0]))
         .into_owned()
@@ -575,5 +686,175 @@ mod tests {
         ] {
             assert!(!rendered.contains(secret), "nested redaction leaked {secret}: {rendered}");
         }
+    }
+
+    #[test]
+    fn presigned_url_fields_are_hashed_whole() {
+        let url = "https://bucket.example/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261221%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=deadbeefcafe#frag";
+        for prefix in ["url", "endpoint", "resource"] {
+            let out = redact_text(&format!("{prefix}={url} status=403"));
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "{prefix} leaked credential: {out}");
+            assert!(!out.contains("deadbeefcafe"), "{prefix} leaked signature: {out}");
+            assert!(!out.contains("X-Amz-Credential"), "{prefix} leaked query param: {out}");
+            assert!(!out.contains("frag"), "{prefix} leaked fragment: {out}");
+            assert!(out.contains("status=403"), "{prefix} consumed trailing log field: {out}");
+            assert_eq!(redact_text(&out), out, "{prefix} redaction must be idempotent");
+        }
+    }
+
+    #[test]
+    fn s3_authorization_variants_redact_only_auth_params() {
+        for (input, expected_prefix) in [
+            (
+                r#"Authorization: AWS4-ECDSA-P256-SHA256 Credential="AKIAIOSFODNN7EXAMPLE/20261221/us-east-1/s3/aws4_request", SignedHeaders="host;x-amz-date", Signature="deadbeefcafe" err=retry status=403"#,
+                "Authorization: AWS4-ECDSA-P256-SHA256 h:",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256-PAYLOAD Credential=AKIAIOSFODNN7EXAMPLE/scope, SignedHeaders=host, Signature=deadbeefcafe err=retry",
+                "Authorization: AWS4-HMAC-SHA256-PAYLOAD h:",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256%20Credential=AKIAIOSFODNN7EXAMPLE%2Fscope%2CSignature%3Ddeadbeefcafe err=retry status=403",
+                "Authorization: AWS4-HMAC-SHA256%20h:",
+            ),
+            (
+                "Authorization: AWS AKIAIOSFODNN7EXAMPLE:sigvalue err=retry status=403",
+                "Authorization: AWS h:",
+            ),
+        ] {
+            let out = redact_text(input);
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "leaked credential: {out}");
+            assert!(!out.contains("deadbeefcafe"), "leaked signature: {out}");
+            assert!(!out.contains("sigvalue"), "leaked sigv2 token: {out}");
+            assert!(out.starts_with(expected_prefix), "unexpected scheme output: {out}");
+            assert!(out.contains("err=retry"), "trailing log fields were swallowed: {out}");
+            assert_eq!(redact_text(&out), out, "S3 redaction must be idempotent");
+        }
+
+        let multiline = "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE\nstatus=403";
+        let out = redact_text(multiline);
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "leaked credential: {out}");
+        assert!(out.contains("\nstatus=403"), "auth redaction crossed newline: {out}");
+    }
+
+    #[test]
+    fn bearer_prose_stays_intact_and_requires_token_shape() {
+        for prose in [
+            "missing bearer authentication",
+            "invalid bearer credentials",
+            "bearer validation failed",
+            "bearer expired.",
+            "missing Bearer header",
+        ] {
+            assert_eq!(redact_text(prose), prose, "prose was corrupted: {prose}");
+        }
+        assert_eq!(redact_text("bearer\nabc12345"), "bearer\nabc12345");
+
+        for token in ["abc12345", "AbCdEfGh", "super-secret-token", "opaque_token"] {
+            let out = redact_text(&format!("calling with Bearer {token}"));
+            assert!(!out.contains(token), "token leaked: {out}");
+            assert!(out.contains(&hash_value(token)), "token not hashed: {out}");
+        }
+        let quoted = redact_text(r#"standalone Bearer "super-secret-token""#);
+        assert!(quoted.contains(&hash_value("super-secret-token")), "got {quoted}");
+        assert!(!quoted.contains("super-secret-token"), "got {quoted}");
+    }
+
+    #[test]
+    fn escaped_quotes_single_quotes_and_structured_values_are_redacted() {
+        let json_escaped = redact_text(r#"{"password": "pa\"ssword123"}"#);
+        assert!(!json_escaped.contains("ssword123"), "got {json_escaped}");
+        assert!(json_escaped.contains(&hash_value("pa\\\"ssword123")), "got {json_escaped}");
+        assert_eq!(redact_text(&json_escaped), json_escaped);
+
+        let escaped_map = redact_text(r#"\"password\":\"hunter2\""#);
+        assert!(!escaped_map.contains("hunter2"), "got {escaped_map}");
+        assert!(escaped_map.contains(&hash_value("hunter2")), "got {escaped_map}");
+        assert_eq!(redact_text(&escaped_map), escaped_map);
+
+        let single_map = redact_text("{'password': 'hunter2'}");
+        assert!(!single_map.contains("hunter2"), "got {single_map}");
+        assert!(single_map.contains(&hash_value("hunter2")), "got {single_map}");
+        assert_eq!(redact_text(&single_map), single_map);
+
+        let array_value = redact_text(r#"{"authorization": ["Bearer tok1", "Bearer tok2"]}"#);
+        for secret in ["tok1", "tok2", "Bearer"] {
+            assert!(!array_value.contains(secret), "array value leaked {secret}: {array_value}");
+        }
+        assert_eq!(redact_text(&array_value), array_value);
+    }
+
+    #[test]
+    fn empty_field_values_do_not_consume_the_next_key() {
+        let out = redact_text("password:\nsecret_key: \"secret\"");
+        assert!(!out.contains("\"secret\""), "got {out}");
+        assert!(out.contains(&format!("password:\nsecret_key: {}", hash_value("secret"))), "got {out}");
+        assert_eq!(redact_text(&out), out);
+
+        let out = redact_text("token= authorization: Basic dXNlcjpwYXNz");
+        assert!(!out.contains("dXNlcjpwYXNz"), "got {out}");
+        assert!(
+            out.contains(&format!("token= authorization: Basic {}", hash_value("dXNlcjpwYXNz"))),
+            "got {out}"
+        );
+        assert_eq!(redact_text(&out), out);
+
+        let out = redact_text("password: token=secret");
+        assert!(!out.contains("secret"), "got {out}");
+        assert!(out.contains(&format!("token={}", hash_value("secret"))), "got {out}");
+        assert_eq!(redact_text(&out), out);
+    }
+
+    #[test]
+    fn s3_oauth_and_api_credential_keys_are_redacted() {
+        for field in [
+            "x_amz_security_token",
+            "x-amz-security-token",
+            "xAmzSecurityToken",
+            "x_amz_credential",
+            "x-amz-credential",
+            "xAmzCredential",
+            "x_amz_signature",
+            "x-amz-signature",
+            "xAmzSignature",
+            "access_token",
+            "accessToken",
+            "refresh_token",
+            "refreshToken",
+            "id_token",
+            "idToken",
+            "auth_token",
+            "authToken",
+            "api_key",
+            "apiKey",
+            "x_api_key",
+            "x-api-key",
+            "xApiKey",
+        ] {
+            assert!(is_sensitive_field(field), "{field} must be treated as sensitive");
+        }
+
+        let query =
+            "X-Amz-Security-Token=session-secret&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2Fscope&X-Amz-Signature=deadbeefcafe";
+        let out = redact_text(query);
+        for secret in ["session-secret", "AKIAIOSFODNN7EXAMPLE", "deadbeefcafe"] {
+            assert!(!out.contains(secret), "query leaked {secret}: {out}");
+        }
+        assert_eq!(redact_text(&out), out);
+
+        let headers = redact_text(r#"{"headers": {"x-amz-security-token": "session-secret", "x-api-key": "api-secret"}}"#);
+        assert!(!headers.contains("session-secret"), "got {headers}");
+        assert!(!headers.contains("api-secret"), "got {headers}");
+        assert!(headers.contains(&hash_value("session-secret")), "got {headers}");
+        assert!(headers.contains(&hash_value("api-secret")), "got {headers}");
+        assert_eq!(redact_text(&headers), headers);
+
+        let oauth = redact_text(
+            r#"{"access_token":"access-secret","refresh_token":"refresh-secret","id_token":"id-secret","auth_token":"auth-secret"}"#,
+        );
+        for secret in ["access-secret", "refresh-secret", "id-secret", "auth-secret"] {
+            assert!(!oauth.contains(secret), "oauth leaked {secret}: {oauth}");
+        }
+        assert_eq!(redact_text(&oauth), oauth);
     }
 }
