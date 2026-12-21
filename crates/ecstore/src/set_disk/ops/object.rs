@@ -713,10 +713,11 @@ fn replication_writeback_statuses(eval_metadata: &HashMap<String, String>) -> Op
 ///
 /// Every target is decided on its own (see
 /// [`merge_replication_target_statuses`]), so what is stored can differ from
-/// what the attempt asked for. A newer status or stamp of a target supersedes
-/// what this attempt has for that target, its stamps included, and nothing
-/// else. What it learned about the replica of a target that gets no status
-/// for another reason stays true and is stored.
+/// what the attempt asked for. A newer status of a target supersedes what this
+/// attempt has for that target, its stamps included, and nothing else. So does
+/// a newer stamp, except that the status of a target the version does not
+/// record yet is still recorded. What the attempt learned about the replica of
+/// a target that gets no status for another reason stays true and is stored.
 pub(crate) fn replication_writeback_metadata<'a>(
     object_info: &ObjectInfo,
     condition: &ReplicationStatusWritebackCondition,
