@@ -116,12 +116,10 @@ impl ReadVersionService for Service {
         if self.shutdown.is_cancelled() {
             return Err(Status::unavailable("server draining"));
         }
-        if self.rotation.is_cancelled() {
-            return Err(Status::unavailable("TLS generation retired"));
-        }
         // Reserve ID zero for pre-dispatch outcomes. A generic gRPC
         // ResourceExhausted may also be an authentication rejection.
-        let Ok(session) = SESSIONS.try_acquire() else {
+        // A call racing GOAWAY has not dispatched any disk work.
+        let Some(session) = SESSIONS.try_acquire().ok().filter(|_| !self.rotation.is_cancelled()) else {
             return Ok(Response::new(Box::pin(stream::once(async { Ok(reply(0, Outcome::Busy(true))) }))));
         };
         let shutdown = self.shutdown.clone();
@@ -144,14 +142,25 @@ impl ReadVersionService for Service {
             })
             .try_buffer_unordered(PARALLEL_READS);
         let ready = stream::once(async { Ok(reply(0, Outcome::ReadyVersion(READ_STREAM_VERSION))) });
-        let output = ready.chain(reads).take_until(async move {
-            let _session = session;
-            tokio::select! {
-                () = shutdown.cancelled() => {},
-                () = rotation.cancelled() => {},
-                () = tokio::time::sleep(READ_STREAM_LIFETIME) => {},
-            }
-        });
+        let retired = rotation.clone();
+        let output = ready
+            .chain(reads)
+            .take_until(async move {
+                let _session = session;
+                tokio::select! {
+                    () = shutdown.cancelled() => {},
+                    () = rotation.cancelled() => {},
+                    () = tokio::time::sleep(READ_STREAM_LIFETIME) => {},
+                }
+            })
+            .chain(
+                stream::once(async move {
+                    retired
+                        .is_cancelled()
+                        .then(|| Err(Status::aborted(rustfs_protos::READ_STREAM_TLS_RETIRED)))
+                })
+                .filter_map(futures::future::ready),
+            );
         Ok(Response::new(Box::pin(output)))
     }
 }

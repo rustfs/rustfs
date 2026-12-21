@@ -355,11 +355,18 @@ async fn drive(
         }
     };
     calls.close();
+    // A graceful generation drain is not a drive fault. No request with
+    // an uncertain dispatch state may be replayed on the unary path.
+    let completion = if error.code() == Code::Aborted && error.message() == rustfs_protos::READ_STREAM_TLS_RETIRED {
+        Ok(Outcome::Busy(true))
+    } else {
+        Err(error)
+    };
     for item in pending.into_values() {
-        let _ = item.tx.send(Err(error.clone()));
+        let _ = item.tx.send(completion.clone());
     }
     while let Ok(call) = calls.try_recv() {
-        let _ = call.pending.tx.send(Err(error.clone()));
+        let _ = call.pending.tx.send(completion.clone());
     }
 }
 
@@ -426,6 +433,28 @@ mod tests {
         })
         .await
         .expect("reads finish independently");
+    }
+
+    #[tokio::test]
+    async fn read_version_stream_retired_generation_is_not_a_drive_failure() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (tx, rx) = mpsc::channel(WINDOW);
+            let (wire, mut sent) = mpsc::channel(WINDOW);
+            let (incoming, replies) = mpsc::channel(WINDOW);
+            let driver = tokio::spawn(drive(rx, wire, ReceiverStream::new(replies)));
+            let (read, waiter) = call();
+            tx.send(read).await.expect("dispatch");
+            sent.recv().await.expect("sent");
+            incoming
+                .send(Err(Status::aborted(rustfs_protos::READ_STREAM_TLS_RETIRED)))
+                .await
+                .expect("retire");
+            assert_eq!(waiter.await.expect("result").expect("controlled drain"), Outcome::Busy(true));
+            driver.await.expect("driver");
+            assert!(tx.is_closed());
+        })
+        .await
+        .expect("bounded drain");
     }
 
     #[tokio::test]

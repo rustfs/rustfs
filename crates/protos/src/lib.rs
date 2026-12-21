@@ -282,6 +282,7 @@ pub const READ_STREAM_REQUEST_LIMIT: usize = 16 * 1024;
 pub const READ_STREAM_RESPONSE_LIMIT: usize = 256 * 1024;
 pub const READ_STREAM_VERSION: u32 = 1;
 pub const READ_STREAM_PATH: &str = "/node_service.ReadVersionService/ReadVersionStream";
+pub const READ_STREAM_TLS_RETIRED: &str = "read stream TLS generation retired";
 
 impl proto_gen::node_service::ReadVersionStreamRequest {
     /// Account for the largest ID and timeout before queue admission.

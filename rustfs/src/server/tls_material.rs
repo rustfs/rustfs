@@ -760,7 +760,7 @@ impl TlsAcceptorHolder {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn swap(&self, new_holder: &TlsAcceptorHolder) {
+    pub(super) fn swap(&self, new_holder: &TlsAcceptorHolder) {
         let new_acceptor = new_holder.get();
         let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
         if !Arc::ptr_eq(&guard.0, &new_acceptor) {
