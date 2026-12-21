@@ -296,6 +296,9 @@ fn bench_rpc_file_info_encoding(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("json", json_bytes), |b| {
             b.iter(|| black_box(serde_json::to_string(black_box(&file_info)).expect("encode JSON")))
         });
+        group.bench_function(BenchmarkId::new("fast_json", json_bytes), |b| {
+            b.iter(|| black_box(black_box(&file_info).to_json_string_fast().expect("encode fast JSON")))
+        });
         group.bench_function(BenchmarkId::new("msgpack", msgpack_bytes), |b| {
             b.iter(|| black_box(encode_file_info_msgpack(black_box(&file_info))))
         });
