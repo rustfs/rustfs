@@ -2176,9 +2176,21 @@ fn writer_pool_lookup_opts(opts: &ObjectOptions, no_lock: bool) -> ObjectOptions
     lookup_opts
 }
 
+fn requires_rebalance_delete_admission(opts: &ObjectOptions) -> bool {
+    // A replica can also purge an explicit marker version with the marker
+    // header set. Only a source-header creation is exempt from admission.
+    !opts.data_movement && !opts.replica_delete_marker_create && delete_only_releases_capacity(opts)
+}
+
 fn delete_pool_lookup_opts(opts: &ObjectOptions, no_lock: bool) -> ObjectOptions {
     let mut lookup_opts = writer_pool_lookup_opts(opts, no_lock);
     lookup_opts.skip_decommissioned = opts.data_movement;
+    // Exact deletes use one admitted source set for lookup and dispatch.
+    if requires_rebalance_delete_admission(opts) {
+        lookup_opts.skip_rebalancing = false;
+        lookup_opts.metadata_cache_safe = false;
+        lookup_opts.suppress_read_repair = true;
+    }
     lookup_opts
 }
 
@@ -3481,7 +3493,6 @@ impl ECStore {
             ));
         }
         let backend_target = remote_tuple_publication_target(source).map_err(Error::other)?;
-        let include_fixed_domain = include_fixed_domain && backend_target.is_some();
         Ok(RemoteTuplePublicationFence {
             store: Arc::clone(self),
             bucket: bucket.to_string(),
@@ -3825,9 +3836,9 @@ impl ECStore {
     ) -> Result<ObjectLockDiagGuard> {
         let diag_enabled = is_object_lock_diag_enabled();
         let mut ns_lock = self.handle_new_ns_lock(bucket, object).await?;
-        // Multi-pool PUT takes the fixed domain before extending to the physical sets.
-        // Order it at the same voter as a single-key DeleteObjects window.
-        if op == "put_object_commit" && !self.single_pool() {
+        // Multi-pool publishers take the fixed domain before extending to
+        // physical sets. Use the same first voter as a DeleteObjects window.
+        if matches!(op, "put_object_commit" | "data_movement_publication") && !self.single_pool() {
             ns_lock.order_object_writes();
         }
         let acquire_start = Instant::now();
@@ -4714,10 +4725,9 @@ impl ECStore {
             DecommissionMutationFenceTestPhase::Migration,
         );
 
-        // Decommission publishers take the fixed store domain first to match
-        // tier-delete recovery. Rebalance publishers do not need that global
-        // serialization, but both paths take source/target domains in stable
-        // pool order and revalidate the source before target publication.
+        // Rebalance shares the fixed store domain with single and batch
+        // deletes. Acquire it before the physical domains in pool order;
+        // partially overlapping domains must extend the same-key grants.
         if include_fixed_domain {
             let guard = self
                 .acquire_object_write_lock("data_movement_publication", bucket, object)
@@ -4751,10 +4761,17 @@ impl ECStore {
             }
             let ns_lock = set.new_ns_lock(bucket, object).await?;
             let acquire_start = Instant::now();
-            let guard = ns_lock
-                .get_write_lock(get_lock_acquire_timeout())
-                .await
-                .map_err(|err| Self::map_namespace_lock_error(bucket, object, "write", err))?;
+            let guard = if include_fixed_domain && !self.single_pool() {
+                let held: Vec<_> = guards
+                    .iter()
+                    .filter_map(ObjectLockDiagGuard::target_write_guard)
+                    .cloned()
+                    .collect();
+                ns_lock.get_write_lock_extending(get_lock_acquire_timeout(), &held).await
+            } else {
+                ns_lock.get_write_lock(get_lock_acquire_timeout()).await
+            }
+            .map_err(|err| Self::map_namespace_lock_error(bucket, object, "write", err))?;
             let owner = diag_enabled.then(|| ns_lock.owner().to_string());
             log_object_lock_acquire_if_slow(
                 "data_movement_publication",
@@ -5344,38 +5361,53 @@ impl ECStore {
             let expected_data_bytes = usize::try_from(data.size()).ok();
             let mut transition_opts = opts.clone();
             let object_name: &str = object.as_ref();
-            let result = self
-                .run_decommission_capacity_admitted_mutation_with_capacity_lease(
+            // Rebalance has no capacity reservation. Let SetDisks acquire
+            // the ordinary pool.bin read fence after its publication locks,
+            // in the same order as deletes. Decommission keeps its own
+            // reservation, read anchor and capacity-lease protocol.
+            let admit_at_commit = capacity_owner.is_none()
+                && publication_fence
+                    .as_ref()
+                    .is_some_and(|fence| fence.include_fixed_domain && fence.fixed_read_anchor.is_none());
+            if admit_at_commit {
+                opts.decommission_capacity_admission = Some(Arc::clone(self));
+            }
+            let publish = |capacity_lease| async move {
+                if let Some(capacity_lease) = capacity_lease {
+                    opts.add_namespace_lock_lost_signal(capacity_lease);
+                }
+                let result = match publication_fence {
+                    Some(publication_fence) => {
+                        self.pools[idx]
+                            .put_object_with_old_current_size_for_data_movement(
+                                bucket,
+                                object_name,
+                                data,
+                                &opts,
+                                publication_fence,
+                            )
+                            .await
+                    }
+                    None => {
+                        self.pools[idx]
+                            .put_object_with_old_current_size(bucket, object_name, data, &opts)
+                            .await
+                    }
+                };
+                result.map(|(object_info, _)| object_info)
+            };
+            let result = if admit_at_commit {
+                publish(None).await
+            } else {
+                self.run_decommission_capacity_admitted_mutation_with_capacity_lease(
                     idx,
                     capacity_owner,
                     expected_data_bytes,
-                    |capacity_lease| async move {
-                        if let Some(capacity_lease) = capacity_lease {
-                            opts.add_namespace_lock_lost_signal(capacity_lease);
-                        }
-                        let result = match publication_fence {
-                            Some(publication_fence) => {
-                                self.pools[idx]
-                                    .put_object_with_old_current_size_for_data_movement(
-                                        bucket,
-                                        object_name,
-                                        data,
-                                        &opts,
-                                        publication_fence,
-                                    )
-                                    .await
-                            }
-                            None => {
-                                self.pools[idx]
-                                    .put_object_with_old_current_size(bucket, object_name, data, &opts)
-                                    .await
-                            }
-                        };
-                        result.map(|(object_info, _)| object_info)
-                    },
+                    publish,
                 )
                 .await
-                .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object_name, err));
+            }
+            .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object_name, err));
             transition_opts.no_lock = request_opts.no_lock;
             let result = enqueue_transition_after_write(self, result, LcEventSrc::S3PutObject, &transition_opts).await;
             if result.is_ok() {
@@ -6270,61 +6302,90 @@ impl ECStore {
         .await
     }
 
-    /// Read-only Object Lock admission check against a single pool that writer
-    /// lookup or batch deletion would otherwise skip (for example, an active
-    /// rebalance source pool). WORM immutability (`PrefixAccessDenied`) must take
-    /// precedence over rebalance/suspension `SlowDown` or skipped-pool `NotFound`.
-    async fn check_pool_object_lock_for_delete(
+    /// Take one local routing snapshot under the object write locks. Never
+    /// retain the rebalance metadata lock across disk I/O or capacity fences.
+    async fn unchecked_delete_sources(&self, checked: &[usize]) -> Vec<usize> {
+        let meta = self.rebalance_meta.read().await;
+        let Some(meta) = meta.as_ref().filter(|meta| meta.stopped_at.is_none()) else {
+            return Vec::new();
+        };
+        (0..self.pools.len())
+            .filter(|&idx| {
+                Self::pool_rebalance_status(Some(meta), idx).0 == crate::services::rebalance::RebalStatus::Started
+                    && !checked.contains(&idx)
+            })
+            .collect()
+    }
+
+    /// A skipped pool must prove absence of the exact mutation target. A
+    /// normal foreground read can project a dangling generation as missing,
+    /// so use the same absence quorum as cross-site replication fallback.
+    async fn check_skipped_delete_pool(
         &self,
         pool: &Sets,
         bucket: &str,
         object: &str,
         opts: &ObjectOptions,
-        state: &crate::bucket::metadata_sys::ObjectLockConfigState,
-        no_lock: bool,
-    ) -> Result<()> {
+        state: Option<&crate::bucket::metadata_sys::ObjectLockConfigState>,
+    ) -> Result<bool> {
         let bypass_governance = opts
             .object_lock_delete
             .as_ref()
             .is_some_and(|delete_opts| delete_opts.bypass_governance);
-        let mut lookup_opts = version_aware_lookup_opts(opts, no_lock);
+        let mut lookup_opts = version_aware_lookup_opts(opts, opts.no_lock);
         lookup_opts.metadata_cache_safe = false;
+        lookup_opts.suppress_read_repair = true;
         lookup_opts.http_preconditions = None;
         lookup_opts.skip_decommissioned = false;
         lookup_opts.skip_rebalancing = false;
 
-        let check_null_slot = match pool.get_object_info(bucket, object, &lookup_opts).await {
-            Ok(obj_info) => {
-                opts.precondition_check(&obj_info)?;
-                if check_object_lock_for_deletion_with_state(state, &obj_info, bypass_governance)?.is_some() {
-                    return Err(StorageError::PrefixAccessDenied(bucket.to_owned(), object.to_owned()));
-                }
-                opts.version_id.is_none() && obj_info.version_id.is_some_and(|version| !version.is_nil())
-            }
-            Err(StorageError::MethodNotAllowed) => opts.version_id.is_none(),
-            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => opts.version_id.is_none(),
-            Err(err) if is_err_read_quorum(&err) => return Err(StorageError::ErasureWriteQuorum),
-            Err(err) => return Err(err),
+        let set = pool.get_disks_by_key(object);
+        let budget = opts
+            .bulk_delete_io_budget
+            .as_ref()
+            .map(|budget| budget.for_set(pool.pool_idx, set.set_index));
+        let _permit = match &budget {
+            Some(io) => Some(io.source_reads.acquire().await.map_err(|_| StorageError::SlowDown)?),
+            None => None,
         };
-
-        if check_null_slot {
-            let mut null_opts = lookup_opts;
-            null_opts.version_id = Some(Uuid::nil().to_string());
-            null_opts.metadata_chg = true;
-            match pool.get_object_info(bucket, object, &null_opts).await {
+        let mut present = false;
+        loop {
+            let result = if opts.no_lock {
+                set.get_object_info_for_replication_proxy(bucket, object, &lookup_opts).await
+            } else {
+                // WORM-only checks on a suspended pool can precede the
+                // deferred undo-delete lock. Retain the pool read lock there.
+                pool.get_object_info(bucket, object, &lookup_opts).await
+            };
+            match result {
                 Ok(existing) => {
+                    present = true;
+                    let Some(state) = state else { break };
+                    if lookup_opts.version_id == opts.version_id {
+                        opts.precondition_check(&existing)?;
+                    }
                     if check_object_lock_for_deletion_with_state(state, &existing, bypass_governance)?.is_some() {
                         return Err(StorageError::PrefixAccessDenied(bucket.to_owned(), object.to_owned()));
                     }
+                    if existing.version_id.is_none_or(|version| version.is_nil()) {
+                        break;
+                    }
                 }
-                Err(StorageError::MethodNotAllowed) => {}
+                Err(StorageError::MethodNotAllowed) => present = true,
                 Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
-                Err(err) if is_err_read_quorum(&err) => return Err(StorageError::ErasureWriteQuorum),
+                Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(_, _)) => {
+                    return Err(StorageError::ErasureWriteQuorum);
+                }
                 Err(err) => return Err(err),
             }
+            if state.is_none() || lookup_opts.version_id.is_some() {
+                break;
+            }
+            // A marker or a UUID head can hide a protected null version.
+            lookup_opts.version_id = Some(Uuid::nil().to_string());
+            lookup_opts.metadata_chg = true;
         }
-
-        Ok(())
+        Ok(present)
     }
 
     fn handle_delete_object_with_journal_inner_boxed<'a>(
@@ -6437,7 +6498,7 @@ impl ECStore {
             return Ok(ObjectInfo::default());
         }
 
-        let _object_lock_guard = if opts.expected_current_version_id.is_none() {
+        let mut _object_lock_guard = if opts.expected_current_version_id.is_none() {
             self.acquire_object_write_lock_if_needed("delete_object", bucket, object, &mut opts)
                 .await?
         } else {
@@ -6703,18 +6764,50 @@ impl ECStore {
             }
         }
 
-        if !creates_latest_marker && let Some(lock_state) = store_delete_object_lock_state(bucket, &opts) {
+        let exact_delete = requires_rebalance_delete_admission(&opts);
+        if !creates_latest_marker && let Some(state) = store_delete_object_lock_state(bucket, &opts) {
             for pool in &self.pools {
-                if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
-                    self.check_pool_object_lock_for_delete(pool, bucket, object, &opts, lock_state, opts.no_lock)
+                if self.is_suspended(pool.pool_idx).await || (!exact_delete && self.is_pool_rebalancing(pool.pool_idx).await) {
+                    self.check_skipped_delete_pool(pool, bucket, object, &opts, Some(state))
                         .await?;
                 }
             }
         }
 
-        // Determine which pool contains it
+        let mut sources = Vec::new();
         let existing_pool_info = if creates_latest_marker {
             self.get_pool_info_for_delete_marker(bucket, object, &gopts).await
+        } else if exact_delete {
+            // A worker publishes the target before cleaning up the source,
+            // potentially in different physical lock domains. Prove source
+            // absence first, then locate the targets under the store write lock.
+            let mut pending = self.unchecked_delete_sources(&sources).await;
+            loop {
+                if !pending.is_empty() && !opts.no_lock {
+                    // Undo-delete normally defers locking until target dispatch.
+                    // Source admission also needs the fixed namespace lock.
+                    _object_lock_guard = self
+                        .acquire_object_write_lock_if_needed("delete_object", bucket, object, &mut opts)
+                        .await?;
+                }
+                let state = store_delete_object_lock_state(bucket, &opts);
+                let mut blocked = false;
+                for idx in pending {
+                    sources.push(idx);
+                    // Check every source for WORM before reporting SlowDown.
+                    blocked |= self
+                        .check_skipped_delete_pool(&self.pools[idx], bucket, object, &opts, state)
+                        .await?;
+                }
+                if blocked {
+                    return Err(StorageError::SlowDown);
+                }
+                let result = self.get_pool_info_for_exact_delete(bucket, object, &gopts, &sources).await;
+                pending = self.unchecked_delete_sources(&sources).await;
+                if pending.is_empty() {
+                    break result;
+                }
+            }
         } else {
             self.get_pool_info_existing_with_opts(bucket, object, &gopts).await
         };
@@ -6740,6 +6833,11 @@ impl ECStore {
                 return Ok(obj);
             }
             Err(err) => {
+                // A directory miss may still require an all-pool orphan purge.
+                // Acknowledge it only when no rebalance source must be skipped.
+                if !sources.is_empty() && should_purge_orphan_dir_on_missing(&err, object) {
+                    return Err(StorageError::SlowDown);
+                }
                 if (is_err_object_not_found(&err) || is_err_version_not_found(&err))
                     && (opts.version_id.is_some() || (!opts.versioned && !opts.version_suspended))
                     && opts.http_preconditions.is_none()
@@ -6747,7 +6845,10 @@ impl ECStore {
                 {
                     let mut reclaimed = None;
                     for pool in &self.pools {
-                        if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
+                        if sources.contains(&pool.pool_idx) {
+                            continue;
+                        }
+                        if self.is_suspended(pool.pool_idx).await {
                             return Err(StorageError::SlowDown);
                         }
                         let pool_idx = pool.pool_idx;
@@ -6825,7 +6926,10 @@ impl ECStore {
             if creates_latest_marker && pool.pool_idx != pinfo.index {
                 continue;
             }
-            if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
+            if self.is_suspended(pool.pool_idx).await
+                || sources.contains(&pool.pool_idx)
+                || (!exact_delete && self.is_pool_rebalancing(pool.pool_idx).await)
+            {
                 if creates_latest_marker {
                     return Err(StorageError::SlowDown);
                 }
@@ -7065,46 +7169,59 @@ impl ECStore {
             None
         };
 
-        let batch_lock_state = if is_meta_bucketname(bucket) || opts.transition.expire_restored {
-            None
-        } else {
-            opts.object_lock_config_snapshot.as_deref().and_then(|snapshot| {
-                let state = snapshot.state();
-                match state {
-                    crate::bucket::metadata_sys::ObjectLockConfigState::ConfirmedAbsent => None,
-                    crate::bucket::metadata_sys::ObjectLockConfigState::Configured { .. }
-                    | crate::bucket::metadata_sys::ObjectLockConfigState::Fabricated => Some(state),
-                }
-            })
-        };
-        if let Some(lock_state) = batch_lock_state {
-            for pool in self.pools.iter() {
-                if !self.is_pool_rebalancing(pool.pool_idx).await {
-                    continue;
-                }
-                let guarded_generations = pool_generations.get(&pool.pool_idx);
-                for &idx in indices {
-                    if del_errs[idx].is_some() {
-                        continue;
-                    }
-                    let object = &objects[idx];
-                    if guarded_generations.is_some_and(|generations| generations.contains_key(&object.object_name)) {
-                        continue;
-                    }
-                    let decoded_name = decode_dir_object(&object.object_name);
-                    let (versioned, version_suspended) = delete_config_snapshot.versioning_config().delete_state(&decoded_name);
-                    if object.version_id.is_none() && versioned && !version_suspended {
-                        continue;
-                    }
-                    let mut item_opts = (*opts).clone();
-                    item_opts.versioned = versioned;
-                    item_opts.version_suspended = version_suspended;
-                    item_opts.version_id = object.version_id.map(|version| version.to_string());
-                    item_opts.http_preconditions = None;
-                    if let Err(err) = self
-                        .check_pool_object_lock_for_delete(pool, bucket, &object.object_name, &item_opts, lock_state, true)
-                        .await
-                    {
+        // Finish source admission for the entire phase before starting any
+        // pool mutation. Each iteration adds at least one previously unchecked
+        // pool, including sources that started while earlier reads were in flight.
+        let mut sources = Vec::new();
+        loop {
+            let pending = self.unchecked_delete_sources(&sources).await;
+            if pending.is_empty() {
+                break;
+            }
+            for pool_idx in pending {
+                sources.push(pool_idx);
+                let pool = &self.pools[pool_idx];
+                let guarded_generations = pool_generations.get(&pool_idx);
+                let checks = indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        !matches!(routes[idx], BatchDeleteRoute::Inactive)
+                            && matches!(del_errs[idx], None | Some(StorageError::SlowDown))
+                            && !guarded_generations.is_some_and(|generations| generations.contains_key(&objects[idx].object_name))
+                    })
+                    .map(|idx| async move {
+                        let object = &objects[idx];
+                        let decoded_name = decode_dir_object(&object.object_name);
+                        let (versioned, version_suspended) =
+                            delete_config_snapshot.versioning_config().delete_state(&decoded_name);
+                        let mut item_opts = opts.clone();
+                        item_opts.versioned = versioned;
+                        item_opts.version_suspended = version_suspended;
+                        item_opts.version_id = object.version_id.map(|version| version.to_string());
+                        item_opts.http_preconditions = None;
+                        let state = store_delete_object_lock_state(bucket, &item_opts);
+                        let exact_delete = requires_rebalance_delete_admission(&item_opts);
+                        if !exact_delete && state.is_none() {
+                            return (idx, Ok(()));
+                        }
+                        let result = match self
+                            .check_skipped_delete_pool(pool, bucket, &object.object_name, &item_opts, state)
+                            .await
+                        {
+                            Ok(true) if exact_delete => Err(StorageError::SlowDown),
+                            Ok(_) => Ok(()),
+                            Err(err) => Err(err),
+                        };
+                        (idx, result)
+                    });
+                let results = futures::stream::iter(checks)
+                    .buffer_unordered(crate::object_api::BULK_DELETE_SOURCE_READS)
+                    .collect::<Vec<_>>()
+                    .await;
+                for (idx, result) in results {
+                    if let Err(err) = result {
+                        let object = &objects[idx];
                         del_objects[idx] = DeletedObject {
                             object_name: object.object_name.clone(),
                             version_id: object.version_id,
@@ -7118,7 +7235,7 @@ impl ECStore {
 
         let mut futures = Vec::with_capacity(self.pools.len());
         for pool in self.pools.iter() {
-            let rebalancing = self.is_pool_rebalancing(pool.pool_idx).await;
+            let rebalancing = sources.contains(&pool.pool_idx);
             let guarded_generations = pool_generations.get(&pool.pool_idx);
             if rebalancing && guarded_generations.is_none() {
                 continue;
@@ -7131,8 +7248,8 @@ impl ECStore {
                     del_errs[*idx].is_none()
                         && routes[*idx].targets(pool.pool_idx)
                         // A newly rebalancing pool still owes every admitted
-                        // conditional key its guarded mutation. Ordinary keys
-                        // retain the existing rebalance skip behavior.
+                        // conditional key its guarded mutation. Ordinary exact
+                        // deletes have already proven absence on each source.
                         && (!rebalancing || guarded_generations.is_some_and(|generations| generations.contains_key(&object.object_name)))
                 })
                 .map(|(idx, object)| (idx, object.clone()))
@@ -7178,12 +7295,14 @@ impl ECStore {
 
         for &idx in indices {
             if matches!(routes[idx], BatchDeleteRoute::Marker(_)) && selected[idx].is_none() {
+                // The marker destination can start rebalancing after routing.
+                // No pool accepted this write, so a miss would falsely acknowledge it.
                 del_objects[idx] = DeletedObject {
                     object_name: objects[idx].object_name.clone(),
                     version_id: objects[idx].version_id,
                     ..Default::default()
                 };
-                del_errs[idx] = Some(StorageError::ObjectNotFound(bucket.to_owned(), objects[idx].object_name.clone()));
+                del_errs[idx] = Some(StorageError::SlowDown);
             }
         }
 
@@ -7463,10 +7582,7 @@ impl ECStore {
         let mut representatives: Vec<usize> = (0..objects.len()).collect();
         let mut admitted_conditions = vec![false; objects.len()];
         if has_conditions {
-            let mut rebalancing = false;
-            for pool in &self.pools {
-                rebalancing |= self.is_pool_rebalancing(pool.pool_idx).await;
-            }
+            let rebalancing = !self.unchecked_delete_sources(&[]).await.is_empty();
             let mut conditional_names = Vec::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
                 if let Some(condition) = object.delete_condition.as_ref() {
@@ -10779,12 +10895,12 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_delete_lookup_includes_decommission_source_and_skips_rebalance_source() {
+    fn ordinary_delete_lookup_uses_admitted_sources_instead_of_dynamic_rebalance_filters() {
         let lookup_opts = delete_pool_lookup_opts(&ObjectOptions::default(), true);
 
         assert!(lookup_opts.no_lock);
         assert!(!lookup_opts.skip_decommissioned);
-        assert!(lookup_opts.skip_rebalancing);
+        assert!(!lookup_opts.skip_rebalancing);
 
         let explicit_version = delete_pool_lookup_opts(
             &ObjectOptions {
@@ -10795,6 +10911,8 @@ mod tests {
             true,
         );
         assert!(!explicit_version.skip_decommissioned);
+        assert!(!explicit_version.skip_rebalancing);
+        assert!(explicit_version.metadata_chg);
     }
 
     #[test]
@@ -13692,6 +13810,139 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebalance_delete_defers_orphan_directory_purge_until_all_pools_are_writable() {
+        let bucket = "rebalance-orphan-directory";
+        let (dirs, store) = multipool_delete_test_store(bucket, false).await;
+        let orphan = dirs[0].path().join(bucket).join("ghost");
+        tokio::fs::create_dir_all(orphan.join("child"))
+            .await
+            .expect("create the orphan tree on the source");
+        let opts = ObjectOptions {
+            version_id: Some(Uuid::nil().to_string()),
+            ..Default::default()
+        };
+        rebalance_source_pool_zero(&store).await;
+        let missing = store.delete_object(bucket, "missing", ObjectOptions::default()).await;
+        assert!(
+            matches!(missing, Err(ref err) if is_err_object_not_found(err)),
+            "ordinary absence remains idempotent: {missing:?}"
+        );
+        let error = store
+            .delete_object(bucket, "ghost/", opts.clone())
+            .await
+            .expect_err("a skipped orphan purge must be retryable");
+        assert_eq!(error, StorageError::SlowDown);
+        assert!(orphan.is_dir());
+        *store.rebalance_meta.write().await = None;
+        store
+            .delete_object(bucket, "ghost/", opts)
+            .await
+            .expect("retry can now purge every pool");
+        assert!(!orphan.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebalance_delete_requires_source_absence_quorum_before_target_mutation() {
+        let (_dirs, store) = multipool_delete_test_store("rebalance-delete-absence", false).await;
+        // Isolate the source metadata quorum from bucket-config reads.
+        let bucket = RUSTFS_META_BUCKET;
+        let key = "rebalance-absence.bin";
+        let opts = ObjectOptions {
+            delete_replication_config_snapshot: Some(Arc::new(DeleteReplicationConfigSnapshot::default())),
+            ..Default::default()
+        };
+        let before = store.pools[1]
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![1; 4097]), &opts)
+            .await
+            .expect("seed a target-only object");
+        rebalance_source_pool_zero(&store).await;
+        let source = &store.pools[0].disk_set[0];
+        let healthy = source.disks.read().await.clone();
+        source.disks.write().await[1..].fill(None);
+        let single = store.delete_object(bucket, key, opts.clone()).await;
+        let (deleted, errors) = store
+            .delete_objects(
+                bucket,
+                vec![ObjectToDelete {
+                    object_name: key.to_owned(),
+                    ..Default::default()
+                }],
+                opts.clone(),
+            )
+            .await;
+        *source.disks.write().await = healthy;
+        assert_eq!(
+            single.expect_err("one disk cannot establish source absence"),
+            StorageError::ErasureWriteQuorum
+        );
+        assert_eq!(errors, vec![Some(StorageError::ErasureWriteQuorum)]);
+        assert!(!deleted[0].found);
+        let after = store.pools[1]
+            .get_object_info(bucket, key, &opts)
+            .await
+            .expect("target survives both failures");
+        assert_eq!(after.data_dir, before.data_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_delete_returns_slow_down_when_marker_owner_starts_rebalancing_after_routing() {
+        let bucket = "rebalance-marker-routing";
+        let (_dirs, store) = multipool_version_test_store(bucket).await;
+        let opts = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let keys = ["source.bin", "control.bin"];
+        let mut objects = Vec::new();
+        for (pool, key) in store.pools.iter().zip(keys) {
+            pool.put_object(bucket, key, &mut PutObjReader::from_vec(b"payload".to_vec()), &opts)
+                .await
+                .expect("seed one version on each marker owner");
+            objects.push(ObjectToDelete {
+                object_name: key.to_owned(),
+                ..Default::default()
+            });
+        }
+
+        // Marker routing precedes capacity admission. Hold pool.bin until the batch
+        // owns the save gate for reading and is waiting on this namespace writer.
+        let lock = store.pools[0]
+            .new_ns_lock(RUSTFS_META_BUCKET, crate::core::pools::POOL_META_NAME)
+            .await
+            .expect("pool metadata namespace");
+        let writer = lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("block marker dispatch");
+        let mut delete = Box::pin(store.handle_delete_objects_with_journal_and_accounting(bucket, objects, opts, None));
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            std::future::poll_fn(|cx| {
+                assert!(delete.as_mut().poll(cx).is_pending(), "markers must wait for capacity admission");
+                if store.pool_meta_save_gate.try_write().is_err() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("batch must reach capacity admission");
+        rebalance_source_pool_zero(&store).await;
+        drop(writer);
+
+        let (deleted, errors, accounting) = delete.await;
+        assert_eq!(errors, vec![Some(StorageError::SlowDown), None]);
+        assert_eq!(deleted[0].object_name, keys[0]);
+        assert!(!deleted[0].delete_marker && accounting[0].is_none());
+        assert!(deleted[1].delete_marker && deleted[1].delete_marker_version_id.is_some());
+        let original = pool_object_versions(&store.pools[0], bucket, keys[0]).await;
+        assert_eq!(original.len(), 1);
+        assert!(!original[0].delete_marker);
+        assert!(pool_object_versions(&store.pools[1], bucket, keys[0]).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn conditional_batch_delete_freezes_routes_when_rebalance_starts_after_admission() {
         use crate::storage_api_contracts::object::DeleteObjectCondition;
         for versioned in [false, true] {
@@ -13762,11 +14013,12 @@ mod tests {
                 "rebalance must have started in the admission-to-dispatch window"
             );
             assert!(errors[0].is_none(), "the frozen conditional action must commit: {errors:?}");
+            assert_eq!(errors[1], Some(StorageError::SlowDown), "the ordinary key was never admitted");
             *store.rebalance_meta.write().await = None;
             let ordinary_after = store.pools[1]
                 .get_object_info(bucket, ordinary, &ObjectOptions::default())
                 .await
-                .expect("unconditional key must retain the existing rebalance skip behavior");
+                .expect("the rejected ordinary key must remain intact on the source");
             assert_eq!(ordinary_after.data_dir, ordinary_before.data_dir);
             if versioned {
                 let marker = deleted[0].delete_marker_version_id.expect("conditional marker result");
@@ -16610,9 +16862,6 @@ mod tests {
 
     async fn store_with_lock_domains(topology: &str) -> (Vec<tempfile::TempDir>, Arc<ECStore>) {
         let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
-        let (mut dirs, first_set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(&ctx)).await;
-        let (second_dirs, second_set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(&ctx)).await;
-        let mut store = new_prepared_reader_test_store_with_ctx(&[first_set, second_set], Arc::clone(&ctx)).await;
         let clients: Vec<Arc<dyn rustfs_lock::LockClient>> = (0..4)
             .map(|_| {
                 Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::Enabled(
@@ -16621,11 +16870,20 @@ mod tests {
             })
             .collect();
         let domains = match topology {
-            "disjoint" => [vec![clients[0].clone()], vec![clients[1].clone()]],
-            "identical" => [clients[..3].to_vec(), clients[..3].to_vec()],
-            "overlapping" => [clients[..3].to_vec(), clients[1..].to_vec()],
+            "disjoint" => vec![vec![clients[0].clone()], vec![clients[1].clone()]],
+            "identical" => vec![clients[..3].to_vec(), clients[..3].to_vec()],
+            "overlapping" => vec![clients[..3].to_vec(), clients[1..].to_vec()],
+            "rebalance" => vec![vec![clients[0].clone()], vec![clients[1].clone()], vec![clients[2].clone()]],
             _ => panic!("unknown lock topology"),
         };
+        let mut dirs = Vec::new();
+        let mut sets = Vec::with_capacity(domains.len());
+        for _ in &domains {
+            let (set_dirs, set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(&ctx)).await;
+            dirs.extend(set_dirs);
+            sets.push(set);
+        }
+        let mut store = new_prepared_reader_test_store_with_ctx(&sets, Arc::clone(&ctx)).await;
         for (pool, lockers) in store.pools.iter_mut().zip(domains) {
             let mut set = (*pool.disk_set[0]).clone();
             set.lockers = lockers;
@@ -16633,8 +16891,96 @@ mod tests {
         }
         let store = Arc::new(store);
         crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
-        dirs.extend(second_dirs);
         (dirs, store)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebalance_publication_excludes_deletes_in_a_disjoint_fixed_domain() {
+        use crate::services::rebalance::{RebalStatus, RebalanceMeta, RebalanceStats};
+        use crate::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
+
+        let (_dirs, store) = store_with_lock_domains("rebalance").await;
+        let bucket = "rebalance-fixed-domain";
+        let key = "migrating.bin";
+        store
+            .handle_make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create the three-pool bucket");
+        store.pools[1]
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![1; 4097]), &ObjectOptions::default())
+            .await
+            .expect("seed pool one");
+        let reader = store.pools[1]
+            .get_object_reader(
+                bucket,
+                key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    no_lock: true,
+                    raw_data_movement_read: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open the rebalance source");
+        store.ctx.update_erasure_type(SetupType::DistErasure).await;
+        // Only pool two can receive the copy. The fixed delete domain in
+        // pool zero shares no voters with either participating physical set.
+        let mut source = RebalanceStats {
+            participating: true,
+            ..Default::default()
+        };
+        source.info.status = RebalStatus::Started;
+        *store.rebalance_meta.write().await = Some(RebalanceMeta {
+            pool_stats: vec![source.clone(), source, Default::default()],
+            ..Default::default()
+        });
+        let paused = PutObjectCommitBarrier::install(bucket, key, PutObjectCommitPause::AfterNamespace);
+        let mut migration = Box::pin(crate::data_movement::migrate_object(
+            Arc::clone(&store),
+            1,
+            bucket.to_owned(),
+            reader,
+            None,
+            "test_rebalance_fixed_domain",
+        ));
+        tokio::select! {
+            () = paused.wait_until_paused() => {}
+            result = &mut migration => panic!("migration finished before namespace admission: {result:?}"),
+        }
+        let fixed = store
+            .new_ns_lock(bucket, key)
+            .await
+            .expect("create the delete namespace probe");
+        let result = fixed.get_write_lock(Duration::from_millis(100)).await;
+        assert!(
+            matches!(result, Err(rustfs_lock::LockError::Timeout { .. })),
+            "rebalance must exclude both delete routes"
+        );
+        paused.release();
+        tokio::time::timeout(Duration::from_secs(10), migration)
+            .await
+            .expect("finish after releasing the barrier")
+            .expect("publish the copy");
+        store.pools[2]
+            .get_object_info(bucket, key, &ObjectOptions::default())
+            .await
+            .expect("target must be visible before the delete domain is released");
+    }
+
+    #[tokio::test]
+    async fn rebalance_publication_extends_the_fixed_guard_over_shared_pool_voters() {
+        let (_dirs, store) = store_with_lock_domains("overlapping").await;
+        store.ctx.update_erasure_type(SetupType::DistErasure).await;
+        let guards = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.acquire_data_movement_publication_write_locks("rebalance-overlap", "payload", 1, 0, true),
+        )
+        .await
+        .expect("publication must not wait on its own fixed-domain voters")
+        .expect("extend to the overlapping source domain");
+        assert_eq!(guards.len(), 2);
     }
 
     #[tokio::test]
