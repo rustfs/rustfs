@@ -2116,10 +2116,10 @@ where
     fn update_user_with_claims(&self, k: &str, u: UserIdentity) -> Result<()> {
         let mut u = u;
         if !u.credentials.session_token.is_empty() {
-            u.credentials.claims = Some(if u.credentials.expiration.is_none() {
-                extract_jwt_claims_allow_missing_exp(&u)?
-            } else if u.credentials.is_expired() {
+            u.credentials.claims = Some(if u.credentials.is_service_account() || u.credentials.is_expired() {
                 extract_jwt_claims_allow_expired(&u)?
+            } else if u.credentials.expiration.is_none() {
+                extract_jwt_claims_allow_missing_exp(&u)?
             } else {
                 extract_jwt_claims(&u)?
             });
@@ -3550,6 +3550,46 @@ mod tests {
         assert!(
             !snapshot.sts_accounts.contains_key(&cred.access_key),
             "cache must not publish a temp user that was not durably visible"
+        );
+    }
+
+    #[test]
+    fn update_user_with_claims_accepts_expired_service_account_token_without_stored_expiration() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("TESTROOTACCESSKEY".to_string()),
+            Some("TESTROOTSECRET123".to_string()),
+        );
+        let cache = build_test_iam_cache(FailingInitialLoadStore);
+        let access_key = "EXPIREDSERVICE01";
+        let secret_key = "expiredServiceSecret123";
+        let metadata = HashMap::from([
+            ("parent".to_string(), Value::String("parent-user".to_string())),
+            (iam_policy_claim_name_sa().to_string(), Value::String(INHERITED_POLICY_TYPE.to_string())),
+            (
+                "exp".to_string(),
+                Value::Number((OffsetDateTime::now_utc().unix_timestamp() - 3600).into()),
+            ),
+        ]);
+        let credentials = Credentials {
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+            session_token: jwt_sign(&metadata, secret_key).expect("sign expired service account token"),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            expiration: None,
+            claims: Some(metadata),
+            ..Default::default()
+        };
+
+        cache
+            .update_user_with_claims(access_key, UserIdentity::new(credentials))
+            .expect("expired service account token with no stored expiration should cache");
+
+        let snapshot = cache.cache.snapshot();
+        let cached = snapshot.users.get(access_key).expect("cached service account");
+        assert_eq!(
+            cached.credentials.claims.as_ref().and_then(|claims| claims.get("parent")),
+            Some(&json!("parent-user"))
         );
     }
 
