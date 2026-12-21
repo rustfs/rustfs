@@ -27,11 +27,13 @@ With audit enabled (`RUSTFS_AUDIT_ENABLE=true`), a request refused by the author
 
 ## Rate limit
 
-A caller can cause denials at will, so the number of entries is bounded by a process-wide token bucket. Authenticated callers have a per-access-key bucket with the authenticated rate, bounded to the most recent 1024 principals (evicting the oldest entry); anonymous callers share one class bucket. Each bucket's burst equals its per-second rate.
+A caller can cause denials at will, so the number of entries is bounded by process-wide token buckets. Authenticated callers are keyed by durable principal: the credential's `parent_user` when present (STS sessions and service accounts share that user's bucket), otherwise the access key. Up to 1024 principal buckets are retained with least-recently-used eviction, and every denial refreshes the principal's recency; an authenticated caller with no usable principal key falls back to one shared authenticated class bucket. Each bucket's burst equals its per-second rate.
+
+Every authenticated admission also spends a token from a process-wide authenticated cap of `8 × RUSTFS_AUDIT_DENIAL_RATE` entries per second (default `400`), with the same burst, so rotating principals or evicting their buckets cannot multiply the total rate. A new principal only emits while the shared cap has a token and retains its suppressed count only in a free bucket slot, so a burst of fresh keys cannot churn the retained buckets. Anonymous callers share one class bucket, independent of the authenticated path.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `RUSTFS_AUDIT_DENIAL_RATE` | `50` | Entries per second for each authenticated access key. `0` turns denial entries off for them. |
+| `RUSTFS_AUDIT_DENIAL_RATE` | `50` | Entries per second for each authenticated principal; the aggregate authenticated cap is 8 times this value. `0` turns denial entries off for authenticated callers. |
 | `RUSTFS_AUDIT_DENIAL_ANONYMOUS_RATE` | `5` | Entries per second for anonymous callers. `0` turns denial entries off for them. |
 
-Denials dropped by the limit are counted per bucket, and the count is reported in `tags.suppressedDenials` on the next entry from that bucket that is let through. The limit is per process, not per node group. A noisy authenticated account cannot exhaust another principal's budget; evicting an inactive principal after 1024 newer access keys resets that principal's suppressed count.
+Denials dropped by the limit are counted per bucket, and the count is reported in `tags.suppressedDenials` on the next entry from that bucket that is let through. A denial dropped by the aggregate authenticated cap is counted on the denied principal's bucket when it is retained. The limit is per process, not per node group. A noisy authenticated principal spends at most its own rate from the shared cap, so it cannot exhaust another principal's per-principal budget. Evicting an inactive principal after 1024 more recently active principals resets that principal's suppressed count.
