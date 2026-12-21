@@ -6889,6 +6889,15 @@ impl SetDisks {
             } else {
                 (0, 0)
             };
+            // The routing policy may skip normal multi-pool ordering for
+            // replication, but its caller-selected version still needs an owner.
+            if !opts.data_movement && !opts.restore_copyback && opts.version_id.is_some()
+                && let (Some(store), Some(version)) = (store, committed_version_id)
+            {
+                crate::disk::version_placement::reserve(store, self, bucket, object, version, &mut parts_metadatas)
+                    .boxed()
+                    .await?;
+            }
             let quota_reservation = quota_context.reserve(quota_old_size, quota_new_size).await?;
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_QUOTA_RESERVE,
@@ -7586,6 +7595,7 @@ impl SetDisks {
                         .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
+                rustfs_utils::http::remove_str(&mut fi.metadata, crate::disk::version_placement::CLAIM);
                 let lock_held_post_rename_started = rustfs_io_metrics::put_stage_timer();
                 if let (Some(source), Some(free_version_id)) =
                     (put_tier_free_version_source.as_ref(), commit_put_tier_free_version_id)

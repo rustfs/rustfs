@@ -34,6 +34,7 @@ pub mod multipart_index;
 pub mod multipart_source;
 pub mod os;
 mod usage_watch;
+pub(crate) mod version_placement;
 
 pub(crate) use io_admission::memory as background_memory;
 pub(crate) use io_admission::remote as remote_io_admission;

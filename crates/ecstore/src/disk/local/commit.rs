@@ -610,6 +610,9 @@ impl LocalDisk {
             wait_for_heal_commit_test_barrier(&self.root, dst_volume, dst_path).await?;
         }
         let mut fi = fi;
+        let version_owner = crate::disk::version_placement::take_owner(&mut fi).inspect_err(|_| {
+            state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
+        })?;
         let pool_meta_condition = if super::pool_meta_native::is_object(&self.root, dst_volume, dst_path) {
             Some(super::pool_meta_native::PoolMetaNativeCasCondition::take(&mut fi).inspect_err(|_| {
                 state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
@@ -739,13 +742,20 @@ impl LocalDisk {
         #[cfg(unix)]
         let mut receipt_mutation = native_timing
             .then(|| super::pool_meta_native::ReceiptMutationGuard::new(&self.pool_meta_durable_head, metadata_lease.clone()));
+        let placement = crate::disk::version_placement::publication_guard(self, dst_volume, dst_path, &fi, version_owner)
+            .await
+            .inspect_err(|_| state.preflight_rejection = Some(LocalRenamePreflightRejection(())))?;
+        let metadata_owner: Arc<dyn Send + Sync> = match placement {
+            Some(guard) => Arc::new((metadata_lease, guard)),
+            None => metadata_lease,
+        };
         let namespace_wait = os::StageTimer::new(native_timing, "pool_meta_native_namespace_lease_wait");
         let mutation_lease = os::acquire_rename_data_mutation_lease_with_owner(
             &self.root,
             dst_volume,
             &root_destination_object_path,
             staging_prefix.as_deref(),
-            Some(metadata_lease),
+            Some(metadata_owner),
         )
         .await;
         drop(namespace_wait);

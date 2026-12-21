@@ -219,7 +219,8 @@ static NODE_CAPABILITY_SERVER_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4
 // conditional transition-state repair and preserves its destination binding.
 // Normal object operations reuse the periodic topology capability probe.
 // v6 additionally understands sharded quota configuration and ledger writes.
-const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 6;
+// v7 makes named version placement immutable and checks the target before publication.
+const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 7;
 
 fn encode_heal_capability_response(
     topology_member: &str,

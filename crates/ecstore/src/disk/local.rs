@@ -39,6 +39,7 @@ pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
 pub(in crate::disk) mod multipart_source_state;
 mod multipart_staging;
+mod placement_claim;
 pub(crate) mod pool_meta_native;
 mod replacement_lease;
 #[cfg(any(target_os = "linux", test))]
@@ -17993,6 +17994,9 @@ impl DiskAPI for LocalDisk {
             }
         }
 
+        if volume == RUSTFS_META_BUCKET && pool_meta_native::is_placement_claim(&self.root, volume, path) {
+            return placement_claim::read(self, volume, path).await;
+        }
         let p = self.io_get_object_open_path(volume, path)?;
 
         let (data, _) = read_file_all(&p, &self.publication_root).await?;
@@ -18129,6 +18133,9 @@ impl DiskAPI for LocalDisk {
             return Err(DiskError::ConditionalDeleteConflict);
         }
         multipart_staging::reject_reserved_anchor(path)?;
+        if volume == RUSTFS_META_BUCKET && path.starts_with(super::version_placement::PREFIX) {
+            return placement_claim::update(self, volume, path, expected, replacement).await;
+        }
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         let authority = crate::services::notification_sys::current_mrf_lifecycle_publication();
         let cancelled = SCOPED_CONDITIONAL_FILE_UPDATE

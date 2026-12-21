@@ -5080,6 +5080,221 @@ async fn stage_multipart_on_first_pool(
     )
 }
 
+#[cfg(all(feature = "test-util", unix))]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_multipart_preserves_put_version_in_another_pool() {
+    run_large_stack_async_test("ghsa-3qr4-put-first", || cross_pool_version_conflict(false));
+}
+
+#[cfg(all(feature = "test-util", unix))]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_put_preserves_multipart_version_in_another_pool() {
+    run_large_stack_async_test("ghsa-3qr4-multipart-first", || cross_pool_version_conflict(true));
+}
+
+#[cfg(all(feature = "test-util", unix))]
+async fn cross_pool_version_conflict(multipart_first: bool) {
+    let dirs = tempfile::tempdir().expect("store directory");
+    let (ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(dirs.path(), "cross-pool-version-conflict", &[4, 4])).await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = format!("version-conflict-{}", Uuid::new_v4().simple());
+    let key = "object";
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    crate::bucket::metadata_sys::update_in(
+        &ctx,
+        &bucket,
+        BUCKET_VERSIONING_CONFIG,
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await
+    .expect("enable versioning");
+
+    let id = Uuid::new_v4();
+    let opts = ObjectOptions {
+        versioned: true,
+        ..Default::default()
+    };
+    let named = ObjectOptions {
+        version_id: Some(id.to_string()),
+        ..opts.clone()
+    };
+    let multipart_bytes = b"multipart content";
+    let put_bytes = b"PUT content";
+    let (upload, parts) = stage_multipart_on_first_pool(&store, &bucket, key, multipart_bytes, &named).await;
+    let part_etag = parts[0].etag.clone();
+    // Completion must honor the version recorded at initiation.
+    let complete = store.clone().complete_multipart_upload(&bucket, key, &upload, parts, &opts);
+    let put = async {
+        // Exclude the upload's pool from PUT placement only, without running a rebalance worker.
+        *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+        assert_eq!(
+            store
+                .get_pool_idx(&bucket, key, put_bytes.len() as i64)
+                .await
+                .expect("PUT pool"),
+            1
+        );
+        let result = store
+            .put_object(&bucket, key, &mut PutObjReader::from_vec(put_bytes.to_vec()), &named)
+            .await;
+        *store.rebalance_meta.write().await = None;
+        result
+    };
+
+    let (committed, original, rejected_pool) = if multipart_first {
+        let committed = complete.await.expect("commit the multipart version in pool 0");
+        let err = put.await.expect_err("PUT must not replace the version from pool 0");
+        assert_eq!(err, StorageError::PreconditionFailed);
+        (committed, multipart_bytes.as_slice(), 1)
+    } else {
+        let committed = put.await.expect("commit the PUT version in pool 1");
+        let err = complete
+            .await
+            .expect_err("completion must not replace the version from pool 1");
+        assert_eq!(err, StorageError::PreconditionFailed);
+        let remaining = store
+            .list_object_parts(&bucket, key, &upload, None, 100, &opts)
+            .await
+            .expect("the rejected upload is still available");
+        assert_eq!(remaining.parts.len(), 1);
+        assert_eq!(remaining.parts[0].part_num, 1);
+        assert_eq!(remaining.parts[0].etag, part_etag);
+        (committed, put_bytes.as_slice(), 0)
+    };
+    assert_eq!(committed.version_id, Some(id));
+    assert!(!rustfs_utils::http::contains_key_str(
+        &committed.user_defined,
+        crate::disk::version_placement::CLAIM
+    ));
+    assert_pool_object_absent(&store.pools[rejected_pool], &bucket, key).await;
+    assert_eq!(read_store_body(&store, &bucket, key, None, &named).await, original);
+    let versions = store
+        .clone()
+        .inner_list_object_versions(&bucket, key, None, None, None, 100)
+        .await
+        .expect("list the preserved version");
+    assert_eq!(versions.objects.len(), 1);
+    assert_eq!(versions.objects[0].version_id, Some(id));
+    assert_eq!(versions.objects[0].etag, committed.etag);
+    shutdown.cancel();
+}
+
+#[cfg(all(feature = "test-util", unix))]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_placement_survives_restart_and_requires_every_drive() {
+    run_large_stack_async_test("version-placement-restart", || async {
+        use crate::disk::version_placement::reserve;
+        let dirs = tempfile::tempdir().expect("store directory");
+        let layout = "version-placement-restart";
+        let (ctx, store, shutdown) = without_storage_class_env(build_isolated_test_store(dirs.path(), layout, &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("placement-{}", Uuid::new_v4().simple());
+        let key = "reserved";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let version = Uuid::new_v4();
+        let first = store.pools[0].get_disks_by_key(key);
+        let second = store.pools[1].get_disks_by_key(key);
+        // No object has been published. A crash after admission must not let
+        // another set win while the first writer's rename is still in flight.
+        let (a, b) = tokio::join!(
+            reserve(&store, &first, &bucket, key, version, &mut []),
+            reserve(&store, &second, &bucket, key, version, &mut []),
+        );
+        let winner = match (a, b) {
+            (Ok(()), Err(StorageError::PreconditionFailed)) => 0,
+            (Err(StorageError::PreconditionFailed), Ok(())) => 1,
+            other => panic!("expected one durable winner, got {other:?}"),
+        };
+        shutdown.cancel();
+        drop((first, second, store, ctx));
+        let (_, reopened, shutdown) = without_storage_class_env(build_isolated_test_store(dirs.path(), layout, &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(reopened.clone(), Vec::new()).await;
+        let owner = reopened.pools[winner].get_disks_by_key(key);
+        let peer = reopened.pools[1 - winner].get_disks_by_key(key);
+        let guard = force_set_disk_range_offline_for_test(&peer, 0..1).await;
+        let uncertain = reserve(&reopened, &owner, &bucket, key, version, &mut []).await;
+        assert!(
+            matches!(uncertain, Err(StorageError::ErasureWriteQuorum)),
+            "missing media must not be treated as absence: {uncertain:?}"
+        );
+        drop(guard);
+        assert_eq!(
+            reserve(&reopened, &peer, &bucket, key, version, &mut []).await,
+            Err(StorageError::PreconditionFailed)
+        );
+        reserve(&reopened, &owner, &bucket, key, version, &mut [])
+            .await
+            .expect("same set can reconfirm its decision");
+        shutdown.cancel();
+    });
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(storage_class_env)]
+fn ghsa_3qr4_f4w8_2vvj_preserves_both_legacy_copies_without_picking_a_winner() {
+    run_large_stack_async_test("version-placement-legacy", || async {
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "placement-legacy", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("placement-legacy-{}", Uuid::new_v4().simple());
+        let key = "legacy";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let version = Uuid::new_v4();
+        let opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(version.to_string()),
+            ..Default::default()
+        };
+        let payloads = [b"old left".as_slice(), b"old right".as_slice()];
+        let mut before = Vec::new();
+        for (pool, bytes) in store.pools.iter().zip(payloads) {
+            pool.put_object(&bucket, key, &mut PutObjReader::from_vec(bytes.to_vec()), &opts)
+                .await
+                .expect("seed a pre-upgrade inline version");
+            let set = pool.get_disks_by_key(key);
+            for disk in set.disk_inventory().await {
+                let disk = disk.expect("fixture disk");
+                let raw = disk
+                    .read_xl(&bucket, key, true)
+                    .await
+                    .expect("read pre-upgrade inline contents");
+                assert!(!raw.buf.is_empty());
+                before.push((disk, raw.buf));
+            }
+        }
+        for pool in &store.pools {
+            let target = pool.get_disks_by_key(key);
+            assert_eq!(
+                crate::disk::version_placement::reserve(&store, &target, &bucket, key, version, &mut []).await,
+                Err(StorageError::PreconditionFailed)
+            );
+        }
+        for (disk, expected) in before {
+            assert_eq!(disk.read_xl(&bucket, key, true).await.expect("version remains on disk").buf, expected);
+        }
+        shutdown.cancel();
+    });
+}
+
 #[cfg(feature = "test-util")]
 async fn seed_multipart_predecessors(
     store: &crate::store::ECStore,
