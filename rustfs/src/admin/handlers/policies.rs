@@ -649,8 +649,24 @@ fn validate_policy_association_req(req: &PolicyAssociationReq) -> S3Result<()> {
         return Err(s3_error!(InvalidArgument, "no policy names were given"));
     }
 
-    if req.policies.iter().any(|policy| policy.is_empty()) {
-        return Err(s3_error!(InvalidArgument, "an empty policy name was given"));
+    for policy in &req.policies {
+        if policy.is_empty() {
+            return Err(s3_error!(InvalidArgument, "an empty policy name was given"));
+        }
+
+        // Mapped policies are joined with commas, so an association name with a
+        // comma would silently attach or detach several policies.
+        if policy.contains(',') {
+            return Err(s3_error!(InvalidArgument, "policy name contains a comma"));
+        }
+
+        if has_space_be(policy) {
+            return Err(s3_error!(InvalidArgument, "policy name contains spaces"));
+        }
+
+        if policy.chars().any(char::is_control) {
+            return Err(s3_error!(InvalidArgument, "policy name contains control characters"));
+        }
     }
 
     let has_user = !req.user.is_empty();
@@ -1221,6 +1237,81 @@ mod tests {
         .expect_err("request should be invalid");
 
         assert_eq!(*err.code(), rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn policy_association_req_rejects_policy_names_with_separators() {
+        for policy in [
+            "readonly,consoleAdmin",
+            "readonly, consoleAdmin",
+            "readonly consoleAdmin",
+            "readonly\tadmin",
+            "readonly\nadmin",
+            "readonly\0admin",
+        ] {
+            let err = validate_policy_association_req(&PolicyAssociationReq {
+                policies: vec![policy.to_string()],
+                user: "user-a".to_string(),
+                group: String::new(),
+            })
+            .expect_err("a policy association name with separators must be rejected");
+            assert_eq!(*err.code(), rustfs_s3_types::S3ErrorCode::InvalidArgument, "policy name {policy:?}");
+        }
+
+        validate_policy_association_req(&PolicyAssociationReq {
+            policies: vec!["readonly".to_string(), "consoleAdmin".to_string()],
+            user: "user-a".to_string(),
+            group: String::new(),
+        })
+        .expect("separate valid policy names remain accepted");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn policy_association_rejects_comma_separated_policy_names_without_attaching() {
+        use crate::admin::operation::test_support::TestRequest;
+
+        let context = crate::app::gating_test_env::shared_gating_ambient().await;
+        if context.action_credentials().get().is_none() {
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "policy-association-test-root".to_owned(),
+                secret_key: "policy-association-test-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+        }
+        let root = context.action_credentials().get().expect("owner credentials");
+        let iam = context.iam().handle();
+        let user = format!("policy-association-{}", uuid::Uuid::new_v4());
+        iam.create_user(
+            &user,
+            &rustfs_madmin::AddOrUpdateUserReq {
+                secret_key: "policy-association-secret-1234".to_owned(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create policy association test user");
+
+        for operation in ["attach", "detach"] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "policies": ["readonly,consoleAdmin"],
+                "user": user,
+            }))
+            .expect("serialize policy association request");
+            let req = TestRequest::new(Method::POST, format!("/rustfs/admin/v3/idp/builtin/policy/{operation}").as_str())
+                .credentials(&root.access_key, &root.secret_key, None)
+                .body(body)
+                .build();
+            let err = handle_builtin_policy_association(req, operation == "attach")
+                .await
+                .expect_err("comma-separated association names must be rejected");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{operation}");
+        }
+
+        let info = iam.get_user_info(&user).await.expect("policy association test user info");
+        assert_eq!(info.policy_name, None, "rejected association must not attach any policy to the user");
     }
 
     #[test]
