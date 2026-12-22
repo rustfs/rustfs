@@ -294,3 +294,47 @@ pub(crate) async fn record_swift_bucket_object_write_memory(bucket: &str, previo
 pub(crate) async fn record_swift_bucket_object_delete_memory(bucket: &str, deleted_size: u64, removed_current_object: bool) {
     rustfs_ecstore::api::data_usage::record_bucket_object_delete_memory(bucket, deleted_size, removed_current_object).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::finalize_swift_bucket_delete;
+    use rustfs_ecstore::api::object::{ObjectMutationHook, register_object_mutation_hook, unregister_object_mutation_hook};
+    use rustfs_ecstore::api::runtime::register_scanner_maintenance_change_hook;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn finalize_swift_bucket_delete_invokes_cache_and_scanner_hooks() {
+        struct RecordingBucketDeleteHook {
+            deleted_buckets: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectMutationHook for RecordingBucketDeleteHook {
+            async fn after_object_mutation(&self, _bucket: &str, _object: &str) {}
+
+            async fn after_bucket_delete(&self, bucket: &str) {
+                self.deleted_buckets.lock().unwrap().push(bucket.to_string());
+            }
+        }
+
+        let deleted_buckets = Arc::new(Mutex::new(Vec::new()));
+        let scanner_changes = Arc::new(Mutex::new(Vec::new()));
+        register_object_mutation_hook(Arc::new(RecordingBucketDeleteHook {
+            deleted_buckets: Arc::clone(&deleted_buckets),
+        }));
+        let previous_scanner_hook = register_scanner_maintenance_change_hook(Some(Arc::new({
+            let scanner_changes = Arc::clone(&scanner_changes);
+            move |bucket| {
+                scanner_changes.lock().unwrap().push(bucket.to_string());
+            }
+        })));
+
+        finalize_swift_bucket_delete("tenant-container").await;
+
+        unregister_object_mutation_hook();
+        let _ = register_scanner_maintenance_change_hook(previous_scanner_hook);
+
+        assert_eq!(&*deleted_buckets.lock().unwrap(), &["tenant-container".to_string()]);
+        assert_eq!(&*scanner_changes.lock().unwrap(), &["tenant-container".to_string()]);
+    }
+}
