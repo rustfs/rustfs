@@ -1184,7 +1184,7 @@ async fn stalled_admin_refresh_uses_only_a_still_valid_cached_generation() {
         load_admin_data_usage_snapshot_cached(store.clone())
             .await
             .expect("retain the original as-of"),
-        original
+        (original, None)
     );
     admin_data_usage_snapshot_cache()
         .write()
@@ -1426,13 +1426,127 @@ async fn default_admin_usage_on_bootstrap_retains_prior_and_new_certified_bucket
     );
     assert_eq!(admin.objects_total_size, 40 + 70 + 250);
 
-    let quota_loaded = load_data_usage_from_backend_with_baseline(store)
+    // An invalid/unvalidated companion observation claiming a newer cycle for a
+    // certified bucket must NEVER drop the certified row; and when the certified
+    // sidecar advances ahead of `observed` (cycle 3 vs cycle 2), the response
+    // reflects cycle 3 without cycle skew.
+    let mut bad_cold_usage = BucketUsageInfo {
+        bucket_incarnation: Some(incarnations[cold_prior].clone()),
+        objects_count: 99,
+        versions_count: 99,
+        size: 990,
+        ..Default::default()
+    };
+    bad_cold_usage.mark_observed();
+    observed.usage_snapshot_bucket_observations.insert(
+        cold_prior.to_string(),
+        DataUsageBucketObservation {
+            local_walk_started_at: None,
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: bad_cold_usage,
+            // Mismatched scan_plan_digest forces `matches_snapshot` rejection
+            // even though source cycle (99) > certified cycle (1).
+            snapshot_identity: observed.snapshot_identity(),
+            completed_at,
+            sources: sources
+                .iter()
+                .map(|s| DataUsageBucketObservationSource {
+                    pool_index: s.pool_index,
+                    set_index: s.set_index,
+                    bucket_incarnation: incarnations[cold_prior].clone(),
+                    scanner_epoch: 1,
+                    scanner_cycle: 99,
+                    scan_plan_digest: [0xAA; 32],
+                    started_plan: [2; 32],
+                    requested_plan: [3; 32],
+                    completed_at,
+                })
+                .collect(),
+        },
+    );
+    let mut newer_certified = certified_sidecar.clone();
+    newer_certified.scanner_cycle = Some(3);
+    newer_certified.last_update = Some(t0 + Duration::from_secs(30));
+    newer_certified
+        .buckets_usage
+        .get_mut(cold_new)
+        .unwrap()
+        .certify(BucketUsageCertification {
+            epoch: 1,
+            cycle: 3,
+            certified_at: t0 + Duration::from_secs(30),
+        });
+    assert!(newer_certified.is_certified_buckets_snapshot());
+    save_config(store.clone(), &certified_path, serde_json::to_vec(&newer_certified).unwrap())
+        .await
+        .unwrap();
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).unwrap(),
+    )
+    .await
+    .unwrap();
+    invalidate_admin_data_usage_snapshot_cache().await;
+    let skewed_admin = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("bootstrap merge with invalid companion and newer certified cycle");
+    assert_eq!(skewed_admin.scanner_cycle, Some(3), "certified sidecar cycle must not regress");
+    assert_eq!(
+        skewed_admin.buckets_usage[cold_prior].size, 40,
+        "invalid companion observation must never cause certified bucket to vanish"
+    );
+    assert_eq!(
+        skewed_admin.buckets_usage[cold_prior].usage_value_state,
+        Some(BucketUsageValueState::Carried)
+    );
+    assert_eq!(
+        skewed_admin.buckets_usage[cold_new].usage_value_state,
+        Some(BucketUsageValueState::Certified)
+    );
+    assert_eq!(skewed_admin.buckets_usage[hot_mixed].size, 250);
+
+    let quota_loaded = load_data_usage_from_backend_with_baseline(store.clone())
         .await
         .expect("quota baseline load");
     assert!(
         quota_loaded.degraded_baseline.is_empty(),
         "observation_only / partial-set observed snapshot must never backfill degraded quota baseline"
     );
+
+    // Non-bootstrap partial snapshot carrying a certified/carried row must still
+    // receive single-node authoritative memory overlay updates.
+    let mut non_bootstrap_partial = companion_snapshot(cold_prior, uuid::Uuid::parse_str(&incarnations[cold_prior]).unwrap());
+    non_bootstrap_partial.usage_snapshot_bucket_observations.clear();
+    non_bootstrap_partial.usage_snapshot_complete = false;
+    non_bootstrap_partial.usage_snapshot_partial = true;
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&non_bootstrap_partial).unwrap(),
+    )
+    .await
+    .unwrap();
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&DataUsageInfo::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut overlay_row = non_bootstrap_partial.buckets_usage[cold_prior].clone();
+    overlay_row.size = 777;
+    replace_bucket_usage_memory_from_authoritative(cold_prior, overlay_row, t0 + Duration::from_secs(120)).await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+    let overlaid = load_admin_data_usage_with_memory_overlay(store)
+        .await
+        .expect("non-bootstrap partial snapshot with memory overlay");
+    assert_eq!(
+        overlaid.buckets_usage[cold_prior].size, 777,
+        "non-bootstrap partial snapshot carrying certified rows must not suppress single-node memory overlay"
+    );
+
     clear_usage_memory_cache_for_test().await;
     invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
 }

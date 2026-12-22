@@ -3070,10 +3070,11 @@ where
     } else if let Some((notification_system, grants)) = remote_publication_leases.take() {
         let release_result = notification_system.release_scanner_publication_leases(grants).await;
         let lease_release_failed = release_result.is_err();
-        if lease_expired || lease_release_failed {
+        if (lease_expired || lease_release_failed) && !usage_publication_result.committed_within_lease_before_trailing() {
             // A lease that expired or could not be released is never treated
-            // as a successful authoritative publication. The peer may have
-            // admitted movement immediately after the lease ended.
+            // as a successful authoritative publication unless the higher-priority
+            // update already committed while leases were valid before a trailing
+            // best-effort display observation ran.
             usage_persist_outcome = if usage_persist_outcome == DataUsagePersistOutcome::Failed {
                 DataUsagePersistOutcome::Failed
             } else if lease_release_failed {

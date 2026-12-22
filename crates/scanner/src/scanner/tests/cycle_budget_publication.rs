@@ -1118,11 +1118,17 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
         assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
         assert!(mem.objects.lock().await.contains_key(&certified_key));
         assert!(!mem.objects.lock().await.contains_key(&observed_key));
+        let freshness_after_deferred_obs = global_metrics().report().await.usage_freshness;
+        assert_eq!(
+            freshness_after_deferred_obs.last_usage_save_result, "success",
+            "deferred trailing best-effort observation must not overwrite certified save metrics"
+        );
     }
 
     // Case 3: Storage write failure on the best-effort observation preserves
-    // the already-committed certified sidecar and its Saved outcome.
+    // the already-committed certified sidecar, its Saved outcome, and global_metrics().
     {
+        let deferred_before = global_metrics().report().await.usage_freshness.deferred_total;
         let mem = Arc::new(MemoryConfigStore::default());
         mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
         mem.revisions.lock().await.insert(primary_key.clone(), 1);
@@ -1145,6 +1151,12 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
         assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
         assert!(mem.objects.lock().await.contains_key(&certified_key));
         assert!(!mem.objects.lock().await.contains_key(&observed_key));
+        let freshness = global_metrics().report().await.usage_freshness;
+        assert_eq!(
+            freshness.last_usage_save_result, "success",
+            "failed trailing best-effort observation must not overwrite certified save metrics"
+        );
+        assert_eq!(freshness.deferred_total, deferred_before);
     }
 
     // Case 4: Storage write failure on the certified sidecar stops draining and
@@ -1174,10 +1186,9 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
         assert!(!mem.objects.lock().await.contains_key(&observed_key));
     }
 
-    // Case 5: A stalled trailing best-effort observation is cut off inside the
-    // sub-budget before the outer persist / remote-lease deadline expires, so
-    // `wait_for_data_usage_persist_task` returns `Completed(Saved)` instead of
-    // timing out or clobbering the committed certified update.
+    // Case 5a: A stalled trailing best-effort observation before commit scope is cut
+    // off inside the tight sub-budget with lease headroom intact, returning
+    // `Completed(Saved)` with `committed_within_lease_before_trailing == true`.
     {
         let mem = Arc::new(MemoryConfigStore::default());
         mem.objects.lock().await.insert(primary_key.clone(), primary_bytes);
@@ -1187,10 +1198,10 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
             .await
             .insert(observed_key.clone(), std::time::Duration::from_secs(30));
         let (tx, rx) = mpsc::channel(2);
-        tx.send(certified).await.expect("queue certified first");
-        tx.send(observed).await.expect("queue observation second");
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
         drop(tx);
-        let outer_timeout = std::time::Duration::from_millis(600);
+        let outer_timeout = std::time::Duration::from_millis(800);
         let lease_deadline = std::time::Instant::now() + outer_timeout;
         let cert_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let obs_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1218,11 +1229,124 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
             crate::scanner::usage_store::DataUsagePersistTaskResult::Completed(res) => res,
             other => panic!("stalled best-effort observation must not time out certified persist task: {other:?}"),
         };
-        assert!(started.elapsed() < outer_timeout);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(600),
+            "sub-budget must preserve lease headroom instead of draining to outer timeout: {:?}",
+            started.elapsed()
+        );
         assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(res.committed_within_lease_before_trailing());
         assert!(cert_lease_safe.load(std::sync::atomic::Ordering::Acquire));
         assert!(mem.objects.lock().await.contains_key(&certified_key));
         assert!(!mem.objects.lock().await.contains_key(&observed_key));
+    }
+
+    // Case 5b (real ECStore commit scope): Pause the physical rename of the
+    // observed companion inside `ScannerPublicationCommitScope`. The trailing
+    // sub-budget aborts only Item 2 (flipping `obs_lease_safe` to false while
+    // keeping `cert_lease_safe` true, `Saved` outcome, and `global_metrics()`).
+    #[cfg(unix)]
+    {
+        use crate::storage_api::owner::{EcstoreLocalPublicationPause, EcstoreLocalPublicationStage};
+
+        let pub_epoch = store
+            .scanner_durable_data_movement_generation()
+            .await
+            .expect("durable movement generation");
+        let disks = store.pools[0].disk_set[0]
+            .disks
+            .read()
+            .await
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!disks.is_empty(), "real ECStore set must expose local disks");
+        let observed_meta_path = format!("{}/xl.meta", DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str());
+        let mut pauses = disks
+            .iter()
+            .map(|disk| {
+                EcstoreLocalPublicationPause::install(
+                    disk.as_ref(),
+                    RUSTFS_META_BUCKET,
+                    &observed_meta_path,
+                    EcstoreLocalPublicationStage::PreparedRename,
+                )
+                .expect("pause physical rename on every set disk so quorum stays in-flight")
+            })
+            .collect::<Vec<_>>();
+        let next_cycle = certified
+            .scanner_cycle
+            .max(observed.scanner_cycle)
+            .unwrap_or(401)
+            .saturating_add(1);
+        let next_updated_at = certified
+            .last_update
+            .max(observed.last_update)
+            .unwrap_or_else(std::time::SystemTime::now)
+            + std::time::Duration::from_secs(1);
+        let mut next_certified = certified;
+        next_certified.scanner_cycle = Some(next_cycle);
+        next_certified.last_update = Some(next_updated_at);
+        let mut next_observed = observed;
+        next_observed.scanner_cycle = Some(next_cycle);
+        next_observed.last_update = Some(next_updated_at);
+        for state in &mut next_observed.usage_snapshot_set_states {
+            if state.scanner_cycle.is_some() {
+                state.scanner_cycle = Some(next_cycle);
+            }
+        }
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(next_certified).await.expect("queue certified first");
+        tx.send(next_observed).await.expect("queue observation second");
+        drop(tx);
+        let outer_timeout = std::time::Duration::from_millis(1200);
+        let lease_deadline = std::time::Instant::now() + outer_timeout;
+        let cert_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let obs_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ctx_task = ctx.clone();
+        let store_task = store.clone();
+        let cert_safe_task = Arc::clone(&cert_lease_safe);
+        let obs_safe_task = Arc::clone(&obs_lease_safe);
+        let mut task = AbortOnDropHandle::new(tokio::spawn(async move {
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx_task,
+                store_task,
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(pub_epoch), Some(lease_deadline), None)
+                    .with_lease_release_flag(cert_safe_task)
+                    .with_best_effort_lease_release_flag(obs_safe_task),
+                || async { None },
+            )
+            .await
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), pauses[0].entered())
+            .await
+            .expect("trailing observation must reach physical PreparedRename inside commit scope")
+            .expect("pause entered");
+        let waited = crate::scanner::usage_store::wait_for_data_usage_persist_task(&ctx, &mut task, outer_timeout).await;
+        let res = match waited {
+            crate::scanner::usage_store::DataUsagePersistTaskResult::Completed(res) => res,
+            other => panic!("real commit-scope stall on trailing observation must not time out certified persist: {other:?}"),
+        };
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(res.committed_within_lease_before_trailing());
+        assert!(
+            cert_lease_safe.load(std::sync::atomic::Ordering::Acquire),
+            "committed certified update must keep cert_lease_safe == true"
+        );
+        assert!(
+            !obs_lease_safe.load(std::sync::atomic::Ordering::Acquire),
+            "in-flight commit-scope timeout on trailing observation must flip obs_lease_safe == false"
+        );
+        assert_eq!(
+            global_metrics().report().await.usage_freshness.last_usage_save_result,
+            "success",
+            "aborted trailing observation must not clobber certified save metrics"
+        );
+        drop(pauses);
     }
 
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();

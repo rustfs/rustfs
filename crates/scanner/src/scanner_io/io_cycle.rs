@@ -2318,12 +2318,21 @@ where
             .await?;
         if !owner_ctx.is_cancelled()
             && let Some(observed_info) = trailing_observation
-        {
-            super::io_cache::pace_scanner_cache_save_for_foreground(
+            && let Err(err) = super::io_cache::pace_scanner_cache_save_for_foreground(
                 &child_token,
                 publish_observational_snapshot(&updates, observed_info),
             )
-            .await?;
+            .await
+        {
+            debug!(
+                target: "rustfs::scanner",
+                event = super::EVENT_SCANNER_SET_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_IO,
+                state = "trailing_observation_skipped",
+                error = %err,
+                "Skipping best-effort mixed-cycle observational snapshot after certified update was queued"
+            );
         }
         true
     } else if !owner_ctx.is_cancelled()
