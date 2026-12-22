@@ -3569,6 +3569,7 @@ impl DefaultObjectUsecase {
                 Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info()).await?;
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
             let prepared = prepared.with_sink(sink);
+            let range_size = rs.as_ref().and_then(|_| prepared.object_info().get_actual_size().ok());
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3581,7 +3582,7 @@ impl DefaultObjectUsecase {
                 ),
             )
             .await
-            .map_err(map_get_object_reader_error)?;
+            .map_err(|error| with_unsatisfied_range_size(map_get_object_reader_error(error).into(), range_size))?;
             let read_setup = Self::finish_get_object_read(
                 envelope,
                 input,
@@ -4036,6 +4037,7 @@ impl DefaultObjectUsecase {
                 rdma_sink = handle;
                 prepared.with_sink(sink)
             };
+            let range_size = rs.as_ref().and_then(|_| prepared.object_info().get_actual_size().ok());
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -4048,7 +4050,7 @@ impl DefaultObjectUsecase {
                 ),
             )
             .await
-            .map_err(map_get_object_reader_error)?;
+            .map_err(|error| with_unsatisfied_range_size(map_get_object_reader_error(error).into(), range_size))?;
             (io_planning, reader)
         } else {
             let io_planning = Self::acquire_get_object_io_planning(
@@ -4084,6 +4086,7 @@ impl DefaultObjectUsecase {
                 rdma_sink = handle;
                 prepared.with_sink(sink)
             };
+            let range_size = rs.as_ref().and_then(|_| prepared.object_info().get_actual_size().ok());
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -4096,7 +4099,7 @@ impl DefaultObjectUsecase {
                 ),
             )
             .await
-            .map_err(map_get_object_reader_error)?;
+            .map_err(|error| with_unsatisfied_range_size(map_get_object_reader_error(error).into(), range_size))?;
             (io_planning, reader)
         };
         let read_setup = Self::finish_get_object_read(
@@ -4209,7 +4212,7 @@ impl DefaultObjectUsecase {
         let mut content_length = info.get_actual_size().map_err(ApiError::from)?;
         let (resume_range_start, resume_range_end, content_range) = if let Some(rs) = &rs {
             let total_size = content_length;
-            let (start, length) = rs.get_offset_length(total_size).map_err(ApiError::from)?;
+            let (start, length) = read_range_offsets(rs, total_size)?;
             content_length = length;
             let start = start as i64;
             // Inclusive end of the committed body; may precede `start` when a

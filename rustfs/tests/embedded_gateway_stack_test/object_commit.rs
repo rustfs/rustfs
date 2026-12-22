@@ -378,6 +378,10 @@ async fn completes_every_upload(server: rustfs::embedded::RustFSServer, divergen
 /// The rows on which the gateway stack answers differently from the legacy stack, with the
 /// gateway's answer. Every other row is held to the legacy table above.
 const GATEWAY_COMPLETION_DIVERGENCES: &[(&str, &str)] = &[
+    (
+        "checksum of the wrong width",
+        "Some(400) Some(\"InvalidDigest\") Some(\"The checksum value is not valid for the named algorithm\")",
+    ),
     ("NUL key", "Some(400) Some(\"InvalidArgument\") Some(\"the name contains a NUL byte\")"),
     (
         "1025-byte key",
