@@ -379,8 +379,12 @@ where
     id: TargetID,
     args: PulsarArgs,
     /// Lock ordering: the async `producer` lock is always acquired before this
-    /// synchronous `client` cache lock. `tls_state` is only locked after releasing
-    /// both. These handles are shared across clones.
+    /// synchronous `client` cache lock, and the `producer` guard is held across
+    /// both producer clearing and any `client` epoch bump/clear so a concurrent
+    /// `init_producer` cannot install a producer built against a retired epoch
+    /// between the two. `tls_state` is a leaf lock: callers drop the `producer`
+    /// and `client` guards before updating it. These handles are shared across
+    /// clones.
     client: Arc<Mutex<CachedPulsarClient<Pulsar<TokioExecutor>>>>,
     tls_state: Arc<Mutex<TargetTlsState>>,
     /// When set, the coordinator drives TLS reload; inline fingerprint check is skipped.
@@ -458,17 +462,27 @@ where
         self.client.lock().clear();
     }
 
-    fn clear_cached_client(&self) {
-        self.clear_cached_client_connection();
-        self.tls_state.lock().reset();
-    }
-
-    async fn clear_cached_producer(&self) -> bool {
+    /// Clears the cached producer and runs `clear_client` while still holding the
+    /// producer guard. Holding the guard across the client-cache mutation stops a
+    /// concurrent `init_producer` from passing its epoch check and installing a
+    /// producer built against the old or failed client between the two updates.
+    /// The caller must update `tls_state` only after this returns, once both the
+    /// producer and client guards have been dropped.
+    ///
+    /// Returns `false` without running `clear_client` when the producer lock
+    /// cannot be acquired within the cleanup timeout, so a busy producer lock
+    /// cannot advance the epoch or clear the client cache on its own.
+    async fn clear_cached_producer_with<F>(&self, clear_client: F) -> bool
+    where
+        F: FnOnce(&Self),
+    {
         match tokio::time::timeout(PULSAR_FAILED_DELIVERY_CLEANUP_TIMEOUT, self.producer.lock()).await {
             Ok(mut producer) => {
                 producer.take();
                 #[cfg(test)]
                 self.producer_cached_for_test.store(false, Ordering::SeqCst);
+                clear_client(self);
+                drop(producer);
                 true
             }
             Err(_) => {
@@ -491,15 +505,24 @@ where
     }
 
     async fn clear_failed_delivery_state(&self) {
-        self.clear_cached_producer().await;
-        if self.tls_adapter.is_some() {
-            // The coordinator owns the adapter-backed client, and may have
-            // installed a newer generation before publication. Keep that client
-            // cached and only advance the epoch so in-flight producer builds from
-            // the failed state cannot be installed.
-            self.client.lock().bump_epoch();
-        } else {
-            self.clear_cached_client();
+        let adapter_managed = self.tls_adapter.is_some();
+        let cleared = self
+            .clear_cached_producer_with(|target| {
+                if adapter_managed {
+                    // The coordinator owns the adapter-backed client, and may have
+                    // installed a newer generation before publication. Keep that client
+                    // cached and only advance the epoch so in-flight producer builds from
+                    // the failed state cannot be installed.
+                    target.client.lock().bump_epoch();
+                } else {
+                    target.clear_cached_client_connection();
+                }
+            })
+            .await;
+        if cleared && !adapter_managed {
+            // Reset TLS fingerprint state only after the producer and client guards
+            // have been released.
+            self.tls_state.lock().reset();
         }
         self.connected.store(false, Ordering::SeqCst);
     }
@@ -514,14 +537,22 @@ where
             let tls_state_guard = self.tls_state.lock();
             tls_state_guard.needs_update(&next_fingerprint)
         };
-        if tls_changed && self.clear_cached_producer().await {
-            // The producer is bound to the old client, so clear it with the client
-            // before rebuilding on the next send. When clearing the producer times
-            // out, leave the fingerprint stale so the next call retries the rotation
-            // instead of declaring the old producer rotated.
-            self.clear_cached_client_connection();
-            self.tls_state.lock().refresh(next_fingerprint);
+        if !tls_changed {
+            return Ok(());
         }
+        // The producer is bound to the old client, so clear it with the client
+        // before rebuilding on the next send. When clearing the producer times
+        // out, leave the fingerprint stale so the next call retries the rotation
+        // instead of declaring the old producer rotated.
+        if !self
+            .clear_cached_producer_with(|target| target.clear_cached_client_connection())
+            .await
+        {
+            return Ok(());
+        }
+        // The producer and client guards are released by the helper; advance the
+        // fingerprint only after the producer and client cache were cleared together.
+        self.tls_state.lock().refresh(next_fingerprint);
         Ok(())
     }
 
@@ -800,7 +831,9 @@ where
         *producer = None;
         #[cfg(test)]
         self.producer_cached_for_test.store(false, Ordering::SeqCst);
-        self.clear_cached_client();
+        self.clear_cached_client_connection();
+        drop(producer);
+        self.tls_state.lock().reset();
         self.connected.store(false, Ordering::SeqCst);
         // If a TLS reload adapter is attached, reset its error tracking
         // so that a future re-init does not inherit stale failure state.
@@ -1143,6 +1176,7 @@ mod tests {
             .expect("fingerprint builds");
         target.tls_state.lock().refresh(original_fingerprint);
         target.producer_cached_for_test.store(true, Ordering::SeqCst);
+        let epoch_before = target.client.lock().epoch;
 
         // Replace the CA with bytes that parse as a changed fingerprint but fail connect_pulsar
         // before any network I/O, so the test exercises the rotation path without a broker.
@@ -1158,6 +1192,11 @@ mod tests {
         assert!(
             !target.producer_cached_for_test.load(Ordering::SeqCst),
             "the already-cached producer is cleared when the inline CA rotates"
+        );
+        assert_eq!(
+            target.client.lock().epoch,
+            epoch_before + 1,
+            "the inline rotation clears the client connection in the same critical section"
         );
         assert!(
             !target.tls_state.lock().needs_update(&rotated_fingerprint),
@@ -1184,6 +1223,8 @@ mod tests {
             .await
             .expect("rotated fingerprint builds");
 
+        let epoch_before = target.client.lock().epoch;
+        let generation_before = target.client.lock().tls_generation;
         let producer_guard = target.producer.lock().await;
         let refresh_target = Arc::clone(&target);
         let refresh = tokio::spawn(async move { refresh_target.refresh_inline_tls().await });
@@ -1199,12 +1240,27 @@ mod tests {
             target.producer_cached_for_test.load(Ordering::SeqCst),
             "the cached producer is still pending"
         );
+        assert_eq!(
+            target.client.lock().epoch,
+            epoch_before,
+            "a timed-out producer clear must not invalidate the client cache"
+        );
+        assert_eq!(
+            target.client.lock().tls_generation,
+            generation_before,
+            "a timed-out producer clear must not reset the cached TLS generation"
+        );
         drop(producer_guard);
 
         target.refresh_inline_tls().await.expect("the retry clears the producer");
         assert!(
             !target.producer_cached_for_test.load(Ordering::SeqCst),
             "the retry clears the cached producer"
+        );
+        assert_eq!(
+            target.client.lock().epoch,
+            epoch_before + 1,
+            "the retry clears the client connection atomically with the producer"
         );
         assert!(
             !target.tls_state.lock().needs_update(&rotated_fingerprint),
@@ -1216,6 +1272,7 @@ mod tests {
     async fn failed_delivery_cleanup_is_bounded_when_the_producer_lock_is_busy() {
         let target = Arc::new(PulsarTarget::<String>::new("pulsar:test".to_string(), base_args()).expect("target should build"));
         target.connected.store(true, Ordering::SeqCst);
+        let epoch_before = target.client.lock().epoch;
         let producer_guard = target.producer.lock().await;
         let cleanup = {
             let target = Arc::clone(&target);
@@ -1225,7 +1282,46 @@ mod tests {
         cleanup.await.expect("cleanup task should not panic");
 
         assert!(!target.connected.load(Ordering::SeqCst));
+        assert_eq!(
+            target.client.lock().epoch,
+            epoch_before,
+            "a timed-out producer clear must not clear or bump the client cache"
+        );
         drop(producer_guard);
+
+        target.clear_failed_delivery_state().await;
+        assert_eq!(
+            target.client.lock().epoch,
+            epoch_before + 1,
+            "cleanup clears the client cache only after acquiring the producer guard"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn producer_clear_holds_producer_guard_while_mutating_client_cache() {
+        let target = Arc::new(
+            PulsarTarget::<String>::new("pulsar:atomic-clear-test".to_string(), base_args()).expect("target should build"),
+        );
+        let epoch_before = target.client.lock().epoch;
+        let guard_held = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&guard_held);
+        let cleared = target
+            .clear_cached_producer_with(move |target| {
+                probe.store(target.producer.try_lock().is_err(), Ordering::SeqCst);
+                target.client.lock().bump_epoch();
+            })
+            .await;
+
+        assert!(cleared, "the unlocked producer slot clears");
+        assert!(
+            guard_held.load(Ordering::SeqCst),
+            "the producer guard must stay held while the client epoch advances"
+        );
+        assert_eq!(
+            target.client.lock().epoch,
+            epoch_before + 1,
+            "the client cache advances exactly once inside the producer critical section"
+        );
     }
 
     #[test]
