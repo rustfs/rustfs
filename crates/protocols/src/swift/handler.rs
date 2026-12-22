@@ -331,6 +331,34 @@ async fn handle_swift_request(
         };
     }
 
+    // FormPost is authorized by the account TempURL key signature, not by a
+    // Keystone token, so it must be handled before the authentication gate.
+    if let SwiftRoute::Container {
+        ref account,
+        ref container,
+        method: Method::POST,
+    } = route
+        && let Some(content_type) = parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+        && super::formpost::is_formpost_content_type(content_type)
+    {
+        let boundary = super::formpost::parse_boundary(content_type)
+            .ok_or_else(|| SwiftError::BadRequest("Invalid Content-Type for FormPost".to_string()))?;
+        let account = account.clone();
+        let container = container.clone();
+        let credentials = match credentials {
+            Some(credentials) => credentials,
+            None => super::account::account_scoped_credentials(&account)?,
+        };
+        let request_headers = parts.headers.clone();
+        return match handle_formpost_request(&account, &container, &parts.headers, &boundary, body, &credentials).await {
+            Ok(response) => Ok(inject_cors_headers(response, Some(&container), &account, &credentials, &request_headers).await),
+            Err(error) => Err(error),
+        };
+    }
+
     // No TempURL or TempURL validation failed - require normal authentication
     let credentials = credentials.ok_or_else(|| SwiftError::Unauthorized("Authentication required".to_string()))?;
 
@@ -365,6 +393,31 @@ async fn handle_swift_request(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Handle a Swift FormPost container upload. The caller has already resolved
+/// the authenticated identity or the account-scoped identity for a signed
+/// anonymous upload.
+async fn handle_formpost_request(
+    account: &str,
+    container: &str,
+    headers: &http::HeaderMap,
+    boundary: &str,
+    body: SwiftRequestBody,
+    credentials: &Credentials,
+) -> Result<Response<Body>, SwiftError> {
+    let tempurl_key = super::account::get_tempurl_key(account, &None).await?;
+    let Some(tempurl_key) = tempurl_key else {
+        return Err(SwiftError::Unauthorized("TempURL key not configured for FormPost".to_string()));
+    };
+    // Collect the multipart body under the shared streaming cap before parsing
+    // or validating the signature.
+    check_declared_body_limit(headers, super::formpost::MAX_FORMPOST_BODY_SIZE, "FormPost request body")?;
+    let body_bytes = collect_limited_body(body, super::formpost::MAX_FORMPOST_BODY_SIZE, "FormPost request body").await?;
+    let path = format!("/v1/{}/{}", account, container);
+
+    super::formpost::handle_formpost_with_boundary(account, container, &path, boundary, &body_bytes, &tempurl_key, credentials)
+        .await
 }
 
 /// Handle TempURL-authenticated object requests
@@ -458,6 +511,7 @@ async fn handle_authenticated_request(
                     // everything it does not name keeps its stored value. The
                     // TempURL signing key lives here, so a replacing POST would
                     // invalidate every outstanding signature for the account.
+                    require_project_admin(&account, &credentials)?;
                     let update = MetadataUpdate::from_account_headers(&headers);
 
                     super::account::update_account_metadata(&account, &update, &credentials_opt).await?;
@@ -508,7 +562,7 @@ async fn handle_authenticated_request(
                     if let Some(versions_location) = headers.get("x-versions-location")
                         && let Ok(archive_container) = versions_location.to_str()
                     {
-                        // Enable versioning on this container
+                        authorize_container_mutation(&account, &container, &credentials, &headers).await?;
                         container::enable_versioning(&account, &container, archive_container, &credentials).await?;
                     }
 
@@ -570,6 +624,10 @@ async fn handle_authenticated_request(
                         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
                 }
                 Method::HEAD => {
+                    // HEAD exposes the same container metadata as GET, so enforce
+                    // the same read ACL before returning counts, ACLs, or metadata.
+                    check_container_acl(&account, &container, &credentials, false, &headers).await?;
+
                     // Container metadata
                     let metadata = container::get_container_metadata(&account, &container, &credentials).await?;
 
@@ -618,75 +676,36 @@ async fn handle_authenticated_request(
                         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))?)
                 }
                 Method::POST => {
-                    // Check for FormPost (multipart/form-data upload)
-                    if let Some(content_type) = headers.get("content-type")
-                        && let Ok(ct_str) = content_type.to_str()
-                        && ct_str.starts_with("multipart/form-data")
-                    {
-                        // FormPost upload - get TempURL key for signature validation
-                        let tempurl_key = super::account::get_tempurl_key(&account, &Some(credentials.clone())).await?;
+                    // FormPost is routed before the authentication gate so signed
+                    // browser uploads work without a Keystone token.
 
-                        return if let Some(key) = tempurl_key {
-                            // Collect body for multipart parsing under a hard streaming cap
-                            check_declared_body_limit(
-                                &headers,
-                                super::formpost::MAX_FORMPOST_BODY_SIZE,
-                                "FormPost request body",
-                            )?;
-                            let body_bytes =
-                                collect_limited_body(body, super::formpost::MAX_FORMPOST_BODY_SIZE, "FormPost request body")
-                                    .await?;
-
-                            // Build path for signature validation
-                            let path = format!("/v1/{}/{}", account, container);
-
-                            super::formpost::handle_formpost(
-                                &account,
-                                &container,
-                                &path,
-                                ct_str,
-                                Vec::from(body_bytes),
-                                &key,
-                                &credentials,
-                            )
-                            .await
-                        } else {
-                            Err(SwiftError::Unauthorized("TempURL key not configured for FormPost".to_string()))
-                        };
+                    // Authorize the entire POST before changing versioning or tags. A write
+                    // grant permits metadata changes, but cannot alter grants or quotas.
+                    let read_patch = container_acl_patch(&headers, "x-container-read", "x-remove-container-read")?;
+                    let write_patch = container_acl_patch(&headers, "x-container-write", "x-remove-container-write")?;
+                    let changes_acl = !matches!(read_patch, container::ContainerAclPatch::Keep)
+                        || !matches!(write_patch, container::ContainerAclPatch::Keep);
+                    let update = MetadataUpdate::from_container_headers(&headers);
+                    if changes_acl || update.changes_quota() {
+                        require_project_admin(&account, &credentials)?;
+                    } else {
+                        authorize_container_mutation(&account, &container, &credentials, &headers).await?;
                     }
 
-                    // Check for versioning headers first
                     if let Some(versions_location) = headers.get("x-versions-location") {
                         if let Ok(archive_container) = versions_location.to_str() {
-                            // Enable versioning
                             container::enable_versioning(&account, &container, archive_container, &credentials).await?;
                         }
                     } else if headers.contains_key("x-remove-versions-location") {
-                        // Disable versioning
                         container::disable_versioning(&account, &container, &credentials).await?;
                     }
 
-                    // Check for ACL headers. Swift container POST is additive:
-                    // a request carrying only one ACL header must leave the
-                    // other side's stored grant intact, while an empty value or
-                    // explicit X-Remove-Container-* header clears the side it
-                    // names. Apply both sides atomically under the tagging lock.
-                    let read_patch = container_acl_patch(&headers, "x-container-read", "x-remove-container-read")?;
-                    let write_patch = container_acl_patch(&headers, "x-container-write", "x-remove-container-write")?;
-                    if !matches!(read_patch, container::ContainerAclPatch::Keep)
-                        || !matches!(write_patch, container::ContainerAclPatch::Keep)
-                    {
+                    // A one-sided ACL patch keeps the other grant under the same tagging lock.
+                    if changes_acl {
                         container::patch_container_acl(&account, &container, read_patch, write_patch, &credentials).await?;
                     }
 
-                    // Update container metadata. Additive, per Swift: items the
-                    // request does not name keep their stored value, and removal
-                    // is explicit (X-Remove-Container-Meta-*, or an empty value).
-                    // Still called when the request named no item — an ACL-only
-                    // or versioning-only POST — because this is what reports 404
-                    // for a container that does not exist.
-                    let update = MetadataUpdate::from_container_headers(&headers);
-
+                    // Empty updates still check that the container exists.
                     container::update_container_metadata(&account, &container, &credentials, update).await?;
 
                     let trans_id = generate_trans_id();
@@ -700,7 +719,7 @@ async fn handle_authenticated_request(
                         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
                 }
                 Method::DELETE => {
-                    // Delete container
+                    authorize_container_mutation(&account, &container, &credentials, &headers).await?;
                     container::delete_container(&account, &container, &credentials).await?;
 
                     let trans_id = generate_trans_id();
@@ -744,8 +763,15 @@ async fn handle_authenticated_request(
                     if let Some(manifest_value) = headers.get("x-object-manifest")
                         && let Ok(manifest_str) = manifest_value.to_str()
                     {
-                        return dlo::handle_dlo_register(&account, &container, &object, manifest_str, &Some(credentials.clone()))
-                            .await;
+                        return dlo::handle_dlo_register(
+                            &account,
+                            &container,
+                            &object,
+                            manifest_str,
+                            &headers,
+                            &Some(credentials.clone()),
+                        )
+                        .await;
                     }
 
                     let object_size = object::validate_put_request(&container, &headers)?;
@@ -1010,7 +1036,7 @@ async fn handle_authenticated_request(
                     if let Some(query) = parts.uri.query()
                         && query.contains("multipart-manifest=delete")
                     {
-                        return slo::handle_slo_delete(&account, &container, &object, &creds_opt).await;
+                        return slo::handle_slo_delete(&account, &container, &object, &headers, &creds_opt).await;
                     }
 
                     // Check if versioning is enabled
@@ -1546,6 +1572,26 @@ pub(super) fn generate_trans_id() -> String {
         .unwrap_or_else(|_| std::time::Duration::from_secs(0))
         .as_micros();
     format!("tx{:x}", timestamp)
+}
+
+fn require_project_admin(account: &str, credentials: &Credentials) -> Result<(), SwiftError> {
+    super::account::validate_account_access(account, credentials)?;
+    if !super::account::is_admin_user(credentials) {
+        return Err(SwiftError::Forbidden("Project administrator required".to_string()));
+    }
+    Ok(())
+}
+
+async fn authorize_container_mutation(
+    account: &str,
+    container: &str,
+    credentials: &Credentials,
+    headers: &http::HeaderMap,
+) -> Result<(), SwiftError> {
+    if super::account::is_admin_user(credentials) {
+        return super::account::validate_account_access(account, credentials).map(|_| ());
+    }
+    check_container_acl(account, container, credentials, true, headers).await
 }
 
 /// Check container ACL for read or write access

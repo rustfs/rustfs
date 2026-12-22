@@ -32,12 +32,14 @@ use std::future::Future;
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod operator;
 pub(crate) mod scoped;
 mod successor;
 
 const DISCOVERY_PAGE_SIZE: u32 = 128;
 const RAW_DISCOVERY_CONCURRENCY: usize = 4;
 const MAX_DISCOVERED_TRANSACTIONS: usize = 1_000_000;
+const MAX_BOUNDED_TRANSACTIONS: usize = 256;
 /// Inline cleanup attempts after a certified decision. Later attempts start
 /// from a fresh inspection; the recovery hint retains any remaining work.
 const PUBLISHED_CLEANUP_ATTEMPTS: usize = 3;
@@ -777,6 +779,18 @@ fn validate(inspection: &DeleteRecoveryInspection, object: &str, transaction: Uu
     Ok(())
 }
 
+fn explicit_legacy_copy_safe(copy: &DeleteRecoveryInspection) -> bool {
+    copy.current_digest.is_none()
+        && match copy.state {
+            DeleteRecoveryState::Absent => true,
+            DeleteRecoveryState::LegacyAmbiguous => copy.explicit_delete_safe,
+            DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished => {
+                copy.journal.as_ref().is_some_and(|journal| journal.target_digest.is_none())
+            }
+            DeleteRecoveryState::NewPrepared => false,
+        }
+}
+
 async fn inspect(
     disks: &[Option<DiskStore>],
     bucket: &str,
@@ -869,8 +883,17 @@ async fn discover_bounded_with_visited(
 ) -> Result<(Vec<DeleteTransactionId>, u32)> {
     let admitted = budget.admit(crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)?;
     let page = disk.discover_delete_transactions_bounded(bucket, object, admitted).await?;
+    checked_bounded_discovery(page, object, admitted, budget)
+}
+
+fn checked_bounded_discovery(
+    page: crate::disk::BoundedDeleteRecoveryDiscovery,
+    object: &str,
+    admitted: u32,
+    budget: &crate::object_api::DeleteRecoveryWorkBudget,
+) -> Result<(Vec<DeleteTransactionId>, u32)> {
     if page.visited > admitted
-        || page.transactions.len() > 256
+        || page.transactions.len() > MAX_BOUNDED_TRANSACTIONS
         || page
             .transactions
             .iter()
@@ -2352,18 +2375,7 @@ impl SetDisks {
         // A fresh authorized removal may discard safe legacy residue beside
         // certified absence receipts. Every participant must have no live metadata;
         // the receipts remain behind the key-wide barrier until all groups settle.
-        let explicit_legacy_removal = explicit_delete
-            && all_states.values().flatten().all(|copy| {
-                copy.current_digest.is_none()
-                    && match copy.state {
-                        DeleteRecoveryState::Absent => true,
-                        DeleteRecoveryState::LegacyAmbiguous => copy.explicit_delete_safe,
-                        DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished => {
-                            copy.journal.as_ref().is_some_and(|journal| journal.target_digest.is_none())
-                        }
-                        DeleteRecoveryState::NewPrepared => false,
-                    }
-            });
+        let explicit_legacy_removal = explicit_delete && all_states.values().flatten().all(explicit_legacy_copy_safe);
         // This is a fresh authorized delete of an absent unversioned key,
         // rather than evidence about the outcome of a historical transaction.
         let fresh_absence_decision = explicit_delete
@@ -3626,6 +3638,7 @@ impl SetDisks {
             || opts.delete_replication.is_some()
             || opts.lifecycle_expiry_policy.is_some()
             || opts.hourly_expiry_target.is_some()
+            || opts.swift_expiration_target.is_some()
             || opts.scanner_publication_commit_scope.is_some()
             || opts.conditional_delete_generations.is_some()
         {
@@ -8577,13 +8590,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn delete_recovery_set_legacy_requires_explicit_removal() {
-        let bucket = "recover-legacy-remove";
-        let (dirs, store, disks) = fixture(bucket).await;
-        put(&store, bucket, &vec![42; 4096], false).await;
+    async fn interrupt_legacy_delete(disks: &[DiskStore], bucket: &str) -> Uuid {
         let transaction = Uuid::new_v4();
-        for disk in &disks {
+        for disk in disks {
             disk.delete_version(
                 bucket,
                 "object",
@@ -8600,6 +8609,521 @@ mod tests {
             .await
             .expect("create undecided historical delete shape");
         }
+        transaction
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_discard_requires_complete_unchanged_evidence() {
+        let bucket = "recover-operator-proof";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, &vec![42; 4096], false).await;
+        let transaction = interrupt_legacy_delete(&disks, bucket).await;
+        let root = dirs[0].path().join(bucket).join("object");
+        let backup = root.join(transaction.to_string()).join("xl.meta.bkp");
+        let original = std::fs::read(&backup).expect("historical bytes");
+        let preview = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("inspect without writes");
+        assert!(preview.complete, "{preview:?}");
+        assert_eq!(preview.transactions.len(), 1);
+        assert_eq!(preview.participants.len(), 4);
+        assert_eq!(preview.transactions[0].copies.len(), 4);
+        let proof = preview.fingerprint.expect("eligible legacy layout");
+        assert_eq!(proof.len(), 64);
+
+        let sibling = root.join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&sibling).expect("introduce a later sibling");
+        std::fs::write(sibling.join("xl.meta.bkp"), &original).expect("seed sibling evidence");
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(std::fs::read(&backup).expect("first sibling retained"), original);
+        assert_eq!(std::fs::read(sibling.join("xl.meta.bkp")).expect("new sibling retained"), original);
+        std::fs::remove_dir_all(sibling).expect("restore fixture to previewed evidence");
+
+        let copy = disks[0]
+            .inspect_delete_transaction(bucket, "object", transaction)
+            .await
+            .expect("disk evidence");
+        let wrong_disk = disks[1].get_disk_id().await.expect("other disk").expect("formatted");
+        for transaction in [None, Some(transaction)] {
+            assert!(matches!(
+                disks[0]
+                    .read_delete_residue_on_disk(bucket, "object", wrong_disk, transaction, 4096)
+                    .await,
+                Err(DiskError::OutdatedXLMeta)
+            ));
+        }
+        assert!(matches!(
+            disks[0]
+                .settle_delete_transaction(
+                    bucket,
+                    "object",
+                    transaction,
+                    copy.fingerprint,
+                    DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id: wrong_disk }
+                )
+                .await,
+            Err(DiskError::OutdatedXLMeta)
+        ));
+        assert_eq!(std::fs::read(&backup).expect("wrong disk retained all evidence"), original);
+
+        // A duplicate drive cannot stand in for the owner of a missing slot.
+        let set = &store.pools[0].disk_set[0];
+        let offline = set.disks.write().await[3].replace(disks[1].clone());
+        let misplaced = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("partially misconfigured set");
+        assert_eq!(misplaced.participants[3].discovery, "disk_identity_mismatch");
+        assert_eq!(misplaced.transactions[0].copies[3].state, "disk_identity_mismatch");
+        assert!(misplaced.transactions[0].copies[3].fingerprint.is_none());
+        assert!(!misplaced.complete && misplaced.fingerprint.is_none());
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+
+        // An actual missing slot invalidates the same fingerprint even though a quorum is online.
+        set.disks.write().await[3] = None;
+        let incomplete = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("partial evidence");
+        assert!(!incomplete.complete && incomplete.fingerprint.is_none());
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        set.disks.write().await[3] = offline;
+
+        // A live copy appearing after the preview must not become a fresh ordinary DELETE.
+        let current = root.join("xl.meta");
+        std::fs::write(&current, &original).expect("publish a live generation");
+        let live = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("inspect current object");
+        assert!(live.fingerprint.is_none());
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(std::fs::read(&current).expect("live object untouched"), original);
+        std::fs::remove_file(current).expect("restore absent fixture");
+
+        let proof = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("fresh preview")
+            .fingerprint
+            .expect("eligible");
+        let discarded = store
+            .discard_delete_residue(bucket, "object", 0, 0, &proof)
+            .await
+            .expect("authorized exact discard");
+        assert_eq!(discarded.reclaimed, 1);
+        assert!(discarded.fingerprint.is_none());
+        assert!(dirs.iter().all(|dir| {
+            !dir.path()
+                .join(bucket)
+                .join("object")
+                .join(transaction.to_string())
+                .join("xl.meta.bkp")
+                .exists()
+        }));
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_skips_failed_discovery_for_every_sibling() {
+        let bucket = "recover-operator-failed-discovery";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, b"inline legacy", false).await;
+        let transaction = interrupt_legacy_delete(&disks, bucket).await.to_string();
+        let source = dirs[0].path().join(bucket).join("object");
+        let sibling = source.join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&sibling).expect("sibling transaction");
+        std::fs::copy(source.join(&transaction).join("xl.meta.bkp"), sibling.join("xl.meta.bkp")).expect("sibling backup");
+        // The participant answers the identity probe, but its discovery encounters
+        // a directory where the commit receipt must be a regular file.
+        let failed = dirs[3].path().join(bucket).join("object").join(&transaction);
+        std::fs::create_dir(failed.join(crate::disk::local::DELETE_QUORUM_COMMITTED_FILE)).expect("invalid receipt");
+        let inspections = |slot: usize| {
+            disks[slot]
+                .metrics_snapshot()
+                .expect("local disk metrics")
+                .api_calls
+                .get("inspect_delete_transaction")
+                .copied()
+                .unwrap_or(0)
+        };
+        let before = (inspections(0), inspections(3));
+        let report = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("retain partial evidence");
+        assert_eq!(report.transactions.len(), 2);
+        assert!(!report.complete && report.fingerprint.is_none());
+        assert_eq!(report.reason, "incomplete");
+        assert_ne!(report.participants[3].discovery, "complete");
+        for transaction in &report.transactions {
+            let copy = &transaction.copies[3];
+            assert_eq!(copy.slot, 3);
+            assert_eq!(copy.state, report.participants[3].discovery);
+            assert!(copy.fingerprint.is_none() && copy.backup_present.is_none());
+        }
+        assert_eq!(inspections(0) - before.0, 2, "both siblings checked on the healthy participant");
+        assert_eq!(inspections(3), before.1, "no per-transaction inspection after discovery failed");
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_discards_two_inline_siblings_on_one_disk() {
+        let bucket = "recover-operator-siblings";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, b"inline legacy", false).await;
+        let source = disks[0]
+            .read_version(
+                "",
+                bucket,
+                "object",
+                "",
+                &ReadOptions {
+                    read_data: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("inline source");
+        assert!(source.inline_data() && source.data.is_some());
+        let transaction = interrupt_legacy_delete(&disks, bucket).await;
+        let root = dirs[0].path().join(bucket).join("object");
+        let first = root.join(transaction.to_string()).join("xl.meta.bkp");
+        // Make this sibling sort after the original v4 transaction.
+        let sibling = root.join(Uuid::from_u128(u128::MAX).to_string());
+        std::fs::create_dir(&sibling).expect("second transaction directory");
+        let second = sibling.join("xl.meta.bkp");
+        std::fs::copy(&first, &second).expect("second inline backup");
+
+        let report = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("discover both transactions");
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.transactions.len(), 2);
+        assert_eq!(report.reason, "discard_eligible");
+        let proof = report.fingerprint.expect("one proof for the complete set");
+        let original = std::fs::read(&second).expect("second backup");
+        std::fs::write(&second, vec![0; original.len()]).expect("invalidate only the last backup");
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(std::fs::read(&first).expect("the first backup is untouched"), original);
+        assert!(dirs.iter().all(|dir| {
+            dir.path()
+                .join(bucket)
+                .join("object")
+                .join(transaction.to_string())
+                .join("xl.meta.bkp")
+                .exists()
+        }));
+        std::fs::write(&second, &original).expect("restore the exact previewed evidence");
+
+        let discarded = store
+            .discard_delete_residue(bucket, "object", 0, 0, &proof)
+            .await
+            .expect("discard both authorized backups without invalidating the sibling");
+        assert_eq!(discarded.reclaimed, 2);
+        assert!(!first.exists() && !second.exists());
+        let after = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("verify cleanup");
+        assert!(after.complete && after.transactions.is_empty() && after.fingerprint.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_rejects_siblings_sharing_external_data_before_discard() {
+        let bucket = "recover-operator-shared-data";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, &vec![74; 2 * 1024 * 1024], false).await;
+        let source = disks[0]
+            .read_version("", bucket, "object", "", &ReadOptions::default())
+            .await
+            .expect("external source");
+        assert!(!source.inline_data());
+        let root = std::path::PathBuf::from(disks[0].endpoint().to_string())
+            .join(bucket)
+            .join("object");
+        let part = root
+            .join(source.data_dir.expect("external directory").to_string())
+            .join("part.1");
+        let original = std::fs::read(&part).expect("external data");
+
+        // Keep the data directory in place and give every disk one legacy
+        // backup. Only the first disk will have a competing second claim.
+        let transaction = Uuid::new_v4();
+        for dir in &dirs {
+            let object = dir.path().join(bucket).join("object");
+            let backup = object.join(transaction.to_string());
+            std::fs::create_dir(&backup).expect("legacy transaction");
+            std::fs::rename(object.join(STORAGE_FORMAT_FILE), backup.join("xl.meta.bkp")).expect("stage backup");
+        }
+        let proof = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("one owner per disk")
+            .fingerprint
+            .expect("one unambiguous backup is eligible");
+
+        let sibling = Uuid::new_v4();
+        let second = root.join(sibling.to_string());
+        std::fs::create_dir(&second).expect("sibling directory");
+        std::fs::copy(root.join(transaction.to_string()).join("xl.meta.bkp"), second.join("xl.meta.bkp"))
+            .expect("same external directory claimed twice");
+        for id in [transaction, sibling] {
+            let copy = disks[0]
+                .inspect_delete_transaction(bucket, "object", id)
+                .await
+                .expect("each copy is safe in isolation");
+            assert!(copy.explicit_delete_safe);
+        }
+        let blocked = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("report ambiguous group");
+        assert_eq!(blocked.transactions.len(), 2);
+        assert!(
+            blocked
+                .participants
+                .iter()
+                .any(|participant| participant.discovery == "corrupt")
+        );
+        assert!(!blocked.complete && blocked.fingerprint.is_none());
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert!(dirs.iter().all(|dir| {
+            dir.path()
+                .join(bucket)
+                .join("object")
+                .join(transaction.to_string())
+                .join("xl.meta.bkp")
+                .exists()
+        }));
+        assert!(second.join("xl.meta.bkp").exists());
+        assert_eq!(std::fs::read(part).expect("unmodified data"), original);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_recovery_operator_cancelled_discard_retains_fences_through_disk_write() {
+        use crate::disk::os::prepared_publication_test_hooks as hooks;
+        use std::time::Duration;
+
+        let bucket = "recover-operator-cancel";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, b"legacy", false).await;
+        let transaction = interrupt_legacy_delete(&disks, bucket).await;
+        let mut report = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("eligible legacy residue");
+        let proof = report.fingerprint.take().expect("discard proof");
+        report.participants.clear();
+        report.transactions.clear();
+
+        let crate::disk::Disk::Local(disk) = disks[0].as_ref() else {
+            panic!("local disk fixture");
+        };
+        let backup = disk
+            .get_disk()
+            .get_object_path_for_io(bucket, "object")
+            .expect("pinned object path")
+            .join(transaction.to_string())
+            .join("xl.meta.bkp");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let _hook = hooks::install_at(hooks::Stage::Remove, &backup, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        });
+
+        // Drop the coordinator while the actual disk executor still owns a write,
+        // as happens when the per-disk operation timeout expires.
+        let gate = store.ctx.data_movement_operation_gate();
+        let movement_guard = gate.clone().read_owned().await;
+        let pool = &store.pools[0];
+        let mut discard = Box::pin(pool.disk_set[0].operator_delete_residue(
+            "object",
+            report,
+            Some(&proof),
+            true,
+            &pool.format.erasure.sets[0],
+            Arc::new(move || {
+                let _guard = &movement_guard;
+                true
+            }),
+        ));
+        tokio::select! {
+            result = &mut discard => panic!("discard finished before reaching the executor: {result:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(10), entered_rx) => {
+                entered.expect("reach backup removal").expect("disk entered executor");
+            }
+        }
+        drop(discard);
+        assert!(gate.try_write().is_err(), "a deferred write still owns the movement fence");
+        release_tx.send(()).expect("resume backup removal");
+        let _writer = tokio::time::timeout(Duration::from_secs(10), gate.write())
+            .await
+            .expect("last executor released its owner");
+        assert!(!backup.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_preserves_undecided_journal_and_legacy_sibling() {
+        let bucket = "recover-operator-prepared";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, &vec![39; 4096], false).await;
+        let prepared = applied(&store, &disks, bucket, None, 3).await;
+        let legacy = interrupt_legacy_delete(&disks[3..], bucket).await;
+        let report = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("inspect both transactions");
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.transactions.len(), 2);
+        assert_eq!(report.reason, "unsafe_layout");
+        assert!(report.fingerprint.is_none());
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &"0".repeat(64)).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        for (slot, transaction, expected) in [
+            (0, prepared, DeleteRecoveryState::NewPrepared),
+            (3, legacy, DeleteRecoveryState::LegacyAmbiguous),
+        ] {
+            let copy = disks[slot]
+                .inspect_delete_transaction(bucket, "object", transaction)
+                .await
+                .expect("retained evidence");
+            assert_eq!(copy.state, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_rejects_versioning_and_object_lock_after_preview() {
+        use crate::bucket::metadata::{BUCKET_VERSIONING_CONFIG, OBJECT_LOCK_CONFIG};
+        for (bucket, config, xml) in [
+            (
+                "recover-operator-enabled",
+                BUCKET_VERSIONING_CONFIG,
+                "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            ),
+            (
+                "recover-operator-suspended",
+                BUCKET_VERSIONING_CONFIG,
+                "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+            ),
+            (
+                "recover-operator-lock",
+                OBJECT_LOCK_CONFIG,
+                "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+            ),
+        ] {
+            let (dirs, store, disks) = fixture(bucket).await;
+            put(&store, bucket, &vec![21; 4096], false).await;
+            let transaction = interrupt_legacy_delete(&disks, bucket).await;
+            let backup = dirs[0]
+                .path()
+                .join(bucket)
+                .join("object")
+                .join(transaction.to_string())
+                .join("xl.meta.bkp");
+            let original = std::fs::read(&backup).expect("historical bytes");
+            let pre = store
+                .inspect_delete_residue(bucket, "object", 0, 0)
+                .await
+                .expect("first inspection");
+            let proof = pre.fingerprint.expect("eligible before bucket config change");
+            crate::bucket::metadata_sys::update_in(&store.ctx, bucket, config, xml.as_bytes().to_vec())
+                .await
+                .expect("publish bucket protection");
+            let blocked = store
+                .inspect_delete_residue(bucket, "object", 0, 0)
+                .await
+                .expect("inspect protected residue");
+            assert_eq!(blocked.reason, "bucket_protected");
+            assert!(blocked.fingerprint.is_none());
+            assert!(matches!(
+                store.discard_delete_residue(bucket, "object", 0, 0, &proof).await,
+                Err(StorageError::PreconditionFailed)
+            ));
+            assert_eq!(std::fs::read(backup).expect("protected evidence retained"), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_operator_preview_does_not_survive_bucket_recreation() {
+        let bucket = "recover-operator-recreate";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, b"stable bytes", false).await;
+        interrupt_legacy_delete(&disks, bucket).await;
+        let old = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("old generation");
+        let old_proof = old.fingerprint.expect("historical shape eligible");
+        // Preserve every original byte and drive slot while changing only bucket identity.
+        for dir in &dirs {
+            std::fs::rename(dir.path().join(bucket).join("object"), dir.path().join("saved-residue"))
+                .expect("hold original evidence");
+        }
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("delete empty original bucket");
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("recreate bucket");
+        for dir in &dirs {
+            std::fs::rename(dir.path().join("saved-residue"), dir.path().join(bucket).join("object"))
+                .expect("restore original evidence");
+        }
+        let new = store
+            .inspect_delete_residue(bucket, "object", 0, 0)
+            .await
+            .expect("new generation");
+        assert_ne!(old.incarnation, new.incarnation);
+        assert_eq!(old.transactions, new.transactions);
+        assert_ne!(new.fingerprint.as_deref(), Some(old_proof.as_str()));
+        assert!(matches!(
+            store.discard_delete_residue(bucket, "object", 0, 0, &old_proof).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(
+            store
+                .inspect_delete_residue(bucket, "object", 0, 0)
+                .await
+                .expect("unchanged evidence"),
+            new
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_set_legacy_requires_explicit_removal() {
+        let bucket = "recover-legacy-remove";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, &vec![42; 4096], false).await;
+        let transaction = interrupt_legacy_delete(&disks, bucket).await;
         let report = store
             .recover_delete_transactions(bucket, &HealOpts::default())
             .await
@@ -10242,10 +10766,18 @@ mod tests {
         let (dirs, store, disks) = fixture(bucket).await;
         let set = &store.pools[0].disk_set[0];
 
-        // 1. Write non-inline gen0 (data_dir = D0) to all 4 drives.
+        // 1. Disk 3 must have gen0 before we read it directly and take it offline.
         let payload0 = vec![0x11_u8; 256 * 1024];
         store
-            .put_object(bucket, object, &mut PutObjReader::from_vec(payload0), &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(payload0),
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("put gen0");
         let gen0_fi = disks[3]

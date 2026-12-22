@@ -116,6 +116,8 @@ pub use rio_v2::fuzz_rio_v2_compress_and_dare;
 #[cfg(feature = "core")]
 pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "core")]
+pub use rustfs_scanner::fuzz_exports::fuzz_usage_cache_pages;
+#[cfg(feature = "core")]
 pub use s3_headers_governance::fuzz_s3_headers_tagging_and_governance;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
@@ -131,6 +133,11 @@ pub use storage_ranges::{fuzz_erasure_range_decode, fuzz_multipart_read_ranges};
 pub use stream_integrity::{fuzz_compression_stream, fuzz_multipart_checksum};
 #[cfg(feature = "core")]
 pub use trusted_proxies::fuzz_trusted_proxies_forwarding;
+
+#[cfg(feature = "rustfs-data-usage")]
+mod usage_observation;
+#[cfg(feature = "rustfs-data-usage")]
+pub use usage_observation::fuzz_usage_observation;
 
 use std::sync::OnceLock;
 

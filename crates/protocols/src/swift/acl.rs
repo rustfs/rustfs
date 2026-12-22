@@ -341,18 +341,31 @@ impl ContainerAcl {
 
     /// Check if a referrer header matches a pattern
     ///
-    /// Pattern matching rules:
-    /// - `*` at start matches any subdomain: `*.example.com` matches `www.example.com`
-    /// - Exact match otherwise
+    /// The header is parsed as a URL and only its host is compared:
+    /// - `*.example.com` matches a subdomain ending in `.example.com` (not the apex)
+    /// - otherwise the pattern must match the host exactly
+    /// - malformed URLs and patterns never match
     fn matches_referrer_pattern(referrer: &str, pattern: &str) -> bool {
-        if let Some(suffix) = pattern.strip_prefix('*') {
-            // Wildcard match: *.example.com matches www.example.com, api.example.com, etc.
-            // Remove leading *
-            referrer.ends_with(suffix)
-        } else {
-            // Exact match
-            referrer == pattern
+        let Ok(url) = url::Url::parse(referrer) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host = host.to_ascii_lowercase();
+
+        if let Some(wildcard_domain) = pattern.strip_prefix("*.") {
+            let Ok(domain) = url::Host::parse(wildcard_domain) else {
+                return false;
+            };
+            let domain = domain.to_string().to_ascii_lowercase();
+            return host.strip_suffix(&domain).is_some_and(|prefix| prefix.ends_with('.'));
         }
+
+        let Ok(pattern_host) = url::Host::parse(pattern) else {
+            return false;
+        };
+        host == pattern_host.to_string().to_ascii_lowercase()
     }
 
     /// Convert read grants to header value
@@ -489,11 +502,11 @@ mod tests {
         acl.read.push(AclGrant::PublicReadReferrer("*.example.com".to_string()));
 
         // Matches wildcard
-        assert!(acl.check_read_access(None, None, Some("www.example.com")));
-        assert!(acl.check_read_access(None, None, Some("api.example.com")));
+        assert!(acl.check_read_access(None, None, Some("https://www.example.com/")));
+        assert!(acl.check_read_access(None, None, Some("https://api.example.com/path")));
 
         // Doesn't match
-        assert!(!acl.check_read_access(None, None, Some("www.other.com")));
+        assert!(!acl.check_read_access(None, None, Some("https://www.other.com/")));
         assert!(!acl.check_read_access(None, None, None));
     }
 
@@ -601,9 +614,9 @@ mod tests {
         acl.read = grants;
 
         // Verify referrer matching
-        assert!(acl.check_read_access(None, None, Some("www.example.com")));
-        assert!(acl.check_read_access(None, None, Some("api.example.com")));
-        assert!(!acl.check_read_access(None, None, Some("www.other.com")));
+        assert!(acl.check_read_access(None, None, Some("https://www.example.com/")));
+        assert!(acl.check_read_access(None, None, Some("https://api.example.com/")));
+        assert!(!acl.check_read_access(None, None, Some("https://www.other.com/")));
         assert!(!acl.check_read_access(None, None, None));
     }
 
@@ -633,7 +646,7 @@ mod tests {
         acl.read = grants;
 
         // Verify various access patterns
-        assert!(acl.check_read_access(None, None, Some("api.cdn.com"))); // Referrer
+        assert!(acl.check_read_access(None, None, Some("https://api.cdn.com/"))); // Referrer
         assert!(acl.check_read_access(Some("AUTH_abc123"), None, None)); // Account
         assert!(acl.check_read_access(Some("AUTH_def456"), Some("user1"), None)); // User
         assert!(!acl.check_read_access(Some("AUTH_def456"), Some("user2"), None)); // Wrong user
@@ -726,15 +739,15 @@ mod tests {
         acl.read.push(AclGrant::PublicReadReferrer("*.example.com".to_string()));
 
         // Test various subdomain patterns
-        assert!(acl.check_read_access(None, None, Some("www.example.com")));
-        assert!(acl.check_read_access(None, None, Some("api.example.com")));
-        assert!(acl.check_read_access(None, None, Some("cdn.example.com")));
-        assert!(acl.check_read_access(None, None, Some("a.b.c.example.com")));
+        assert!(acl.check_read_access(None, None, Some("https://www.example.com/")));
+        assert!(acl.check_read_access(None, None, Some("https://api.example.com/")));
+        assert!(acl.check_read_access(None, None, Some("https://cdn.example.com/")));
+        assert!(acl.check_read_access(None, None, Some("https://a.b.c.example.com/")));
 
         // Should not match
-        assert!(!acl.check_read_access(None, None, Some("example.com"))); // No subdomain
-        assert!(!acl.check_read_access(None, None, Some("example.org")));
-        assert!(!acl.check_read_access(None, None, Some("notexample.com")));
+        assert!(!acl.check_read_access(None, None, Some("https://example.com/"))); // No subdomain
+        assert!(!acl.check_read_access(None, None, Some("https://example.org/")));
+        assert!(!acl.check_read_access(None, None, Some("https://notexample.com/")));
         assert!(!acl.check_read_access(None, None, None)); // No referrer
     }
 
@@ -744,11 +757,11 @@ mod tests {
         acl.read.push(AclGrant::PublicReadReferrer("cdn.example.com".to_string()));
 
         // Exact match only
-        assert!(acl.check_read_access(None, None, Some("cdn.example.com")));
+        assert!(acl.check_read_access(None, None, Some("https://cdn.example.com/asset.js")));
 
         // Should not match
-        assert!(!acl.check_read_access(None, None, Some("api.cdn.example.com")));
-        assert!(!acl.check_read_access(None, None, Some("www.example.com")));
+        assert!(!acl.check_read_access(None, None, Some("https://api.cdn.example.com/asset.js")));
+        assert!(!acl.check_read_access(None, None, Some("https://www.example.com/asset.js")));
         assert!(!acl.check_read_access(None, None, None));
     }
 
@@ -792,9 +805,9 @@ mod tests {
         acl.read = grants;
 
         // Should match either pattern
-        assert!(acl.check_read_access(None, None, Some("www.example.com")));
-        assert!(acl.check_read_access(None, None, Some("api.cdn.com")));
-        assert!(!acl.check_read_access(None, None, Some("www.other.com")));
+        assert!(acl.check_read_access(None, None, Some("https://www.example.com/")));
+        assert!(acl.check_read_access(None, None, Some("https://api.cdn.com/")));
+        assert!(!acl.check_read_access(None, None, Some("https://www.other.com/")));
     }
 
     #[test]
@@ -832,7 +845,7 @@ mod tests {
         acl.write = write_grants;
 
         // Read access scenarios
-        assert!(acl.check_read_access(None, None, Some("d111.cloudfront.net"))); // CDN
+        assert!(acl.check_read_access(None, None, Some("https://d111.cloudfront.net/"))); // CDN
         assert!(acl.check_read_access(Some("AUTH_admin"), None, None)); // Admin account
         assert!(acl.check_read_access(Some("AUTH_support"), Some("viewer"), None)); // Support viewer
         assert!(!acl.check_read_access(Some("AUTH_support"), Some("other"), None)); // Wrong user
@@ -844,5 +857,63 @@ mod tests {
         assert!(!acl.check_write_access("AUTH_publisher", Some("viewer"))); // Wrong role
         assert!(!acl.check_write_access("AUTH_support", Some("viewer"))); // Read-only
         assert!(!acl.check_write_access("AUTH_other", None)); // Unauthorized
+    }
+
+    #[test]
+    fn ghsa_cq6h_referrer_host_matching_rejects_suffix_and_userinfo_tricks() {
+        let mut acl = ContainerAcl::new();
+        acl.read.push(AclGrant::PublicReadReferrer("*.example.com".to_string()));
+
+        for referrer in [
+            "https://attacker.example/.example.com",
+            "https://evil-example.com/",
+            "https://example.com.evil/",
+            "https://a.example.com@evil.test/",
+            "https://example.com/",
+            "www.example.com",
+        ] {
+            assert!(
+                !acl.check_read_access(None, None, Some(referrer)),
+                "referrer {referrer} must not satisfy *.example.com"
+            );
+        }
+        for referrer in [
+            "https://www.example.com/",
+            "https://api.example.com/path?next=https://evil.test/",
+            "https://WWW.EXAMPLE.COM/",
+            "https://www.example.com:8443/",
+        ] {
+            assert!(
+                acl.check_read_access(None, None, Some(referrer)),
+                "referrer {referrer} must satisfy *.example.com"
+            );
+        }
+
+        let mut idna = ContainerAcl::new();
+        idna.read.push(AclGrant::PublicReadReferrer("*.bücher.example".to_string()));
+        assert!(idna.check_read_access(None, None, Some("https://shop.bücher.example/")));
+        assert!(!idna.check_read_access(None, None, Some("https://shop.xn--bcher-kva.example.evil/")));
+
+        let mut exact = ContainerAcl::new();
+        exact.read.push(AclGrant::PublicReadReferrer("cdn.example.com".to_string()));
+        assert!(exact.check_read_access(None, None, Some("https://cdn.example.com/asset.js")));
+        assert!(!exact.check_read_access(None, None, Some("https://cdn.example.com@evil.test/asset.js")));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn referrer_host_matching_is_domain_label_bounded(
+            label in "[a-z0-9]{1,12}",
+            path in "[A-Za-z0-9._/-]{0,32}",
+        ) {
+            let mut acl = ContainerAcl::new();
+            acl.read.push(AclGrant::PublicReadReferrer("*.example.com".to_string()));
+            let matching = format!("https://{label}.example.com/{path}");
+            proptest::prop_assert!(acl.check_read_access(None, None, Some(&matching)));
+            let unrelated = format!("https://{label}.example.com.evil/{path}");
+            proptest::prop_assert!(!acl.check_read_access(None, None, Some(&unrelated)));
+            let path_suffix = format!("https://attacker.example/{label}.example.com");
+            proptest::prop_assert!(!acl.check_read_access(None, None, Some(&path_suffix)));
+        }
     }
 }

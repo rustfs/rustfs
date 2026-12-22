@@ -74,7 +74,8 @@ pub enum BreakerVerdict {
     Success,
     /// Counts toward the threshold; re-opens a half-open breaker.
     Failure,
-    /// Leaves the breaker untouched.
+    /// Leaves the breaker state and failure streak untouched; releases a
+    /// consumed half-open probe slot so the source can be probed again.
     Neutral,
 }
 
@@ -160,7 +161,13 @@ impl Breaker {
         match verdict {
             BreakerVerdict::Success => self.record_success(),
             BreakerVerdict::Failure => self.record_failure(),
-            BreakerVerdict::Neutral => None,
+            BreakerVerdict::Neutral => {
+                let mut inner = self.inner.lock();
+                if inner.state == BreakerState::HalfOpen {
+                    inner.half_open_probes = inner.half_open_probes.saturating_sub(1);
+                }
+                None
+            }
         }
     }
 
@@ -301,6 +308,23 @@ mod tests {
             assert_eq!(breaker.record_failure(), None);
         }
         assert_eq!(breaker.state(), BreakerState::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_open_neutral_probe_releases_the_probe_budget() {
+        let breaker = Breaker::new();
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            breaker.record_failure();
+        }
+        tokio::time::advance(BREAKER_OPEN_DURATION).await;
+        assert!(breaker.allow_request());
+        assert_eq!(breaker.record(BreakerVerdict::Neutral), None);
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+        assert!(
+            breaker.allow_request(),
+            "a neutral probe must release its half-open slot for the next request"
+        );
+        assert!(!breaker.allow_request(), "the probe budget is still bounded to one");
     }
 
     #[tokio::test(start_paused = true)]

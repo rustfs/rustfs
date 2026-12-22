@@ -88,6 +88,7 @@ pub struct AppContext {
     object_retention_admission: Option<Arc<AdaptiveAdmission>>,
     table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
     vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
+    vector_bucket_directory_runtime: Arc<crate::table_catalog::VectorBucketDirectoryRuntime>,
     vector_diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
 }
 
@@ -143,6 +144,7 @@ impl AppContext {
             object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),
+            vector_bucket_directory_runtime: Arc::default(),
             vector_diagnostics: Arc::new(crate::table_catalog::VectorDiagnostics::new(Some(instance_id))),
         }
     }
@@ -184,6 +186,10 @@ impl AppContext {
 
     pub(crate) fn vector_numeric_proof_cache(&self) -> Arc<crate::vector::lance::LanceNumericProofCache> {
         self.vector_numeric_proof_cache.clone()
+    }
+
+    pub(crate) fn vector_bucket_directory_runtime(&self) -> Arc<crate::table_catalog::VectorBucketDirectoryRuntime> {
+        self.vector_bucket_directory_runtime.clone()
     }
 
     pub(crate) fn vector_diagnostics(&self) -> Arc<crate::table_catalog::VectorDiagnostics> {
@@ -414,6 +420,7 @@ impl AppContext {
             object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),
+            vector_bucket_directory_runtime: Arc::default(),
             vector_diagnostics: Arc::new(crate::table_catalog::VectorDiagnostics::new(Some(instance_id))),
         }
     }

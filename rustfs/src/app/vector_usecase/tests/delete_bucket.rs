@@ -177,7 +177,7 @@ fn vector_bucket_delete_recreates_name_and_rejects_old_admission() {
         create_bucket(&fixture, &bucket).await;
         let replacement = fixture.service.admit(fixture.verified(request.clone())).await.unwrap();
         let replacement = replacement.bucket.as_ref().unwrap().clone();
-        assert_eq!(previous.storage_bucket_id(), replacement.storage_bucket_id());
+        assert_ne!(previous.storage_bucket_id(), replacement.storage_bucket_id());
         assert_ne!(previous.incarnation(), replacement.incarnation());
         let before = current_metadata(&fixture, &replacement).await;
 

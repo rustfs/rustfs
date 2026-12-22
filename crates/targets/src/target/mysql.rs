@@ -318,7 +318,7 @@ impl MySqlDsn {
             }
         }
 
-        let Some((credentials, host_part)) = body.split_once('@') else {
+        let Some((credentials, host_part)) = body.rsplit_once('@') else {
             return Err(TargetError::Configuration(
                 "MySQL dsn_string must contain user:password@tcp(host:port)/database".to_string(),
             ));
@@ -490,52 +490,73 @@ pub(crate) fn quote_table_name(table: &str) -> Result<String, TargetError> {
 
 /// Extracts `event_time` from a serialized event JSON body.
 ///
-/// Reads `Records[0].eventTime` from the JSON payload, parses it as an
-/// RFC 3339 timestamp, and returns it formatted as a MySQL DATETIME(6)
-/// string (`YYYY-MM-DD HH:MM:SS.ffffff`).
+/// Reads `Records[0].eventTime` from notification-style payloads (RFC 3339),
+/// or `Records[0].time` from audit entries (epoch milliseconds), and returns
+/// it formatted as a MySQL DATETIME(6) string (`YYYY-MM-DD HH:MM:SS.ffffff`).
 ///
-/// Returns an error if the field is missing, not a string, or cannot
-/// be parsed; never falls back to the current time.
+/// Returns an error if the field is missing or cannot be parsed; never falls
+/// back to the current time.
 pub(crate) fn extract_event_time(body: &[u8]) -> Result<String, TargetError> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| TargetError::Serialization(format!("Failed to parse event_data JSON: {e}")))?;
 
-    let event_time = value
+    let record = value
         .get("Records")
         .and_then(|r| r.get(0))
-        .and_then(|r| r.get("eventTime"))
-        .and_then(|v| v.as_str())
         .ok_or_else(|| TargetError::Serialization("event_data is missing Records[0].eventTime".to_string()))?;
 
-    let pieces = jiff::fmt::temporal::Pieces::parse(event_time)
-        .map_err(|e| TargetError::Serialization(format!("Failed to parse eventTime '{}': {}", event_time, e)))?;
-    let time = pieces
-        .time()
-        .ok_or_else(|| TargetError::Serialization(format!("Failed to parse eventTime '{}': missing RFC3339 time", event_time)))?;
-    if pieces.offset().is_none() {
-        return Err(TargetError::Serialization(format!(
-            "Failed to parse eventTime '{}': missing RFC3339 offset",
-            event_time
-        )));
-    }
-    if pieces.time_zone_annotation().is_some() {
-        return Err(TargetError::Serialization(format!(
-            "Failed to parse eventTime '{}': RFC3339 timestamp must not include a time zone annotation",
-            event_time
-        )));
-    }
-    let date = pieces.date();
+    if let Some(event_time) = record.get("eventTime").and_then(|v| v.as_str()) {
+        let pieces = jiff::fmt::temporal::Pieces::parse(event_time)
+            .map_err(|e| TargetError::Serialization(format!("Failed to parse eventTime '{}': {}", event_time, e)))?;
+        let time = pieces.time().ok_or_else(|| {
+            TargetError::Serialization(format!("Failed to parse eventTime '{}': missing RFC3339 time", event_time))
+        })?;
+        if pieces.offset().is_none() {
+            return Err(TargetError::Serialization(format!(
+                "Failed to parse eventTime '{}': missing RFC3339 offset",
+                event_time
+            )));
+        }
+        if pieces.time_zone_annotation().is_some() {
+            return Err(TargetError::Serialization(format!(
+                "Failed to parse eventTime '{}': RFC3339 timestamp must not include a time zone annotation",
+                event_time
+            )));
+        }
+        let date = pieces.date();
 
-    Ok(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-        date.year(),
-        date.month(),
-        date.day(),
-        time.hour(),
-        time.minute(),
-        time.second(),
-        time.subsec_nanosecond() / 1_000
-    ))
+        return Ok(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+            date.year(),
+            date.month(),
+            date.day(),
+            time.hour(),
+            time.minute(),
+            time.second(),
+            time.subsec_nanosecond() / 1_000
+        ));
+    }
+
+    // Audit entries serialize their timestamp as `time` in epoch milliseconds.
+    if let Some(epoch_millis) = record.get("time").and_then(|v| v.as_i64()) {
+        let timestamp = jiff::Timestamp::from_millisecond(epoch_millis)
+            .map_err(|e| TargetError::Serialization(format!("Failed to parse Records[0].time '{}': {}", epoch_millis, e)))?;
+        let zoned = timestamp.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        let date = zoned.date();
+        let time = zoned.time();
+        return Ok(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+            date.year(),
+            date.month(),
+            date.day(),
+            time.hour(),
+            time.minute(),
+            time.second(),
+            time.subsec_nanosecond() / 1_000
+        ));
+    }
+
+    Err(TargetError::Serialization("event_data is missing Records[0].eventTime".to_string()))
 }
 
 /// Validates the required `event_time`/`event_data` columns and reports whether
@@ -724,15 +745,18 @@ where
     /// | Existing table has incompatible schema | `Initialization` |
     /// | DSN parse failure / invalid config | `Configuration` |
     async fn get_or_init_pool(&self) -> Result<Pool, TargetError> {
-        // Adapter-managed path: use the material directly from the coordinator.
+        // Adapter-managed path: serve the pool installed by the last rotation, and only seed it
+        // from the coordinator's published material when no pool is cached yet. The coordinator
+        // publishes new material after apply_tls_material swaps self.pool, so reading
+        // current_material() on every checkout could overwrite the rotated pool with the previous
+        // generation while the retired pool drains.
         if let Some(adapter) = &self.tls_adapter {
-            let pool: Pool = (*adapter.current_material()).clone();
-
-            // Ensure the pool is also stored locally so that close() can drain it.
-            {
-                let mut guard = self.pool.lock().await;
-                *guard = Some(pool.clone());
+            let mut guard = self.pool.lock().await;
+            if let Some(pool) = guard.as_ref() {
+                return Ok(pool.clone());
             }
+            let pool: Pool = (*adapter.current_material()).clone();
+            *guard = Some(pool.clone());
             return Ok(pool);
         }
 
@@ -1162,8 +1186,20 @@ where
         material: Arc<Self::Material>,
         _mode: ReloadApplyMode,
     ) -> Result<(), TargetError> {
-        let mut guard = self.pool.lock().await;
-        *guard = Some((*material).clone());
+        // Swap under the lock, then disconnect the retired pool outside it so its
+        // connections are closed gracefully instead of leaked across rotations.
+        let old_pool = {
+            let mut guard = self.pool.lock().await;
+            guard.replace((*material).clone())
+        };
+        if let Some(old_pool) = old_pool {
+            // Re-applying the same pool must not disconnect the pool that stays installed.
+            if !Arc::ptr_eq(&old_pool.metrics(), &material.metrics())
+                && let Err(err) = old_pool.disconnect().await
+            {
+                warn!(target_id = %self.id, error = %err, "Failed to disconnect stale MySQL pool during TLS reload");
+            }
+        }
         Ok(())
     }
 
@@ -1186,6 +1222,18 @@ mod tests {
         let dsn = MySqlDsn::parse("rustfs:secret123@tcp(mysql.example.com:3306)/rustfs_events").expect("valid DSN");
         assert_eq!(dsn.user, "rustfs");
         assert_eq!(dsn.password, "secret123");
+        assert_eq!(dsn.host, "mysql.example.com");
+        assert_eq!(dsn.port, 3306);
+        assert_eq!(dsn.database, "rustfs_events");
+        assert!(!dsn.tls);
+    }
+
+    #[test]
+    fn parse_dsn_password_containing_at_sign() {
+        let dsn = MySqlDsn::parse("rustfs:p@ss@w0rd@tcp(mysql.example.com:3306)/rustfs_events")
+            .expect("valid DSN whose password contains @");
+        assert_eq!(dsn.user, "rustfs");
+        assert_eq!(dsn.password, "p@ss@w0rd");
         assert_eq!(dsn.host, "mysql.example.com");
         assert_eq!(dsn.port, 3306);
         assert_eq!(dsn.database, "rustfs_events");
@@ -1326,6 +1374,184 @@ mod tests {
         assert!(sql.contains("PRIMARY KEY (event_id)"));
     }
 
+    #[tokio::test]
+    async fn apply_tls_material_disconnects_the_replaced_pool() {
+        let target = MySqlTarget::<String>::new(
+            "mysql:reload-test".to_string(),
+            MySqlArgs {
+                enable: false,
+                dsn_string: String::new(),
+                table: "events".to_string(),
+                format: "access".to_string(),
+                tls_ca: String::new(),
+                tls_client_cert: String::new(),
+                tls_client_key: String::new(),
+                queue_dir: String::new(),
+                queue_limit: 0,
+                max_open_connections: 0,
+                target_type: TargetType::NotifyEvent,
+            },
+        )
+        .expect("disabled target builds");
+        let old_pool = Pool::new(Opts::default());
+        let new_pool = Pool::new(Opts::default());
+        *target.pool.lock().await = Some(old_pool.clone());
+
+        <MySqlTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(new_pool.clone()),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("apply succeeds");
+
+        let err = tokio::time::timeout(Duration::from_secs(1), old_pool.get_conn())
+            .await
+            .expect("a disconnected pool rejects checkouts promptly")
+            .expect_err("the retired pool no longer hands out connections");
+        assert!(
+            format!("{err:?}").contains("PoolDisconnected"),
+            "the retired pool was disconnected, got {err:?}"
+        );
+        let stored = target.pool.lock().await.clone().expect("the new pool is cached");
+        assert!(
+            Arc::ptr_eq(&stored.metrics(), &new_pool.metrics()),
+            "the rotated material becomes the cached pool"
+        );
+    }
+
+    struct StaticPoolTlsTarget {
+        pool: Pool,
+    }
+
+    #[async_trait]
+    impl ReloadableTargetTls for StaticPoolTlsTarget {
+        type Material = Pool;
+
+        fn tls_input_set(&self) -> TargetTlsInputSet {
+            TargetTlsInputSet {
+                ca_path: String::new(),
+                client_cert_path: String::new(),
+                client_key_path: String::new(),
+                target_label: "mysql:adapter-race-test".to_string(),
+            }
+        }
+
+        async fn build_tls_material(&self) -> Result<Self::Material, TargetError> {
+            Ok(self.pool.clone())
+        }
+
+        async fn apply_tls_material(
+            &self,
+            _generation: TargetTlsGeneration,
+            _material: Arc<Self::Material>,
+            _mode: ReloadApplyMode,
+        ) -> Result<(), TargetError> {
+            Ok(())
+        }
+
+        async fn validate_tls_files(&self) -> Result<(), TargetError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_get_or_init_pool_never_overwrites_a_rotated_pool_with_stale_material() {
+        use crate::runtime::tls::{TargetTlsReloadCoordinator, config::TlsReloadOptions};
+
+        let old_pool = Pool::new(Opts::default());
+        let new_pool = Pool::new(Opts::default());
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = TlsReloadAdapter::try_register(
+            Arc::new(StaticPoolTlsTarget { pool: old_pool.clone() }),
+            TlsReloadOptions::default(),
+            &coordinator,
+        )
+        .await
+        .expect("fake adapter target registers");
+        let mut target = MySqlTarget::<String>::new(
+            "mysql:reload-race-test".to_string(),
+            MySqlArgs {
+                enable: false,
+                dsn_string: String::new(),
+                table: "events".to_string(),
+                format: "access".to_string(),
+                tls_ca: String::new(),
+                tls_client_cert: String::new(),
+                tls_client_key: String::new(),
+                queue_dir: String::new(),
+                queue_limit: 0,
+                max_open_connections: 0,
+                target_type: TargetType::NotifyEvent,
+            },
+        )
+        .expect("disabled target builds");
+        target.tls_adapter = Some(adapter.clone());
+        // apply_tls_material has installed the rotated pool, while the coordinator has not yet
+        // published the rotated material to runtime_state.current.
+        *target.pool.lock().await = Some(new_pool.clone());
+
+        let served = target
+            .get_or_init_pool()
+            .await
+            .expect("adapter-managed checkout serves the cached pool");
+        assert!(
+            Arc::ptr_eq(&served.metrics(), &new_pool.metrics()),
+            "checkout serves the rotated pool instead of the previous published material"
+        );
+        let stored = target.pool.lock().await.clone().expect("a pool stays cached");
+        assert!(
+            Arc::ptr_eq(&stored.metrics(), &new_pool.metrics()),
+            "stale material must not overwrite the rotated pool"
+        );
+        adapter.unregister(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn apply_tls_material_with_the_same_pool_keeps_it_usable() {
+        let target = MySqlTarget::<String>::new(
+            "mysql:reload-same-pool-test".to_string(),
+            MySqlArgs {
+                enable: false,
+                dsn_string: String::new(),
+                table: "events".to_string(),
+                format: "access".to_string(),
+                tls_ca: String::new(),
+                tls_client_cert: String::new(),
+                tls_client_key: String::new(),
+                queue_dir: String::new(),
+                queue_limit: 0,
+                max_open_connections: 0,
+                target_type: TargetType::NotifyEvent,
+            },
+        )
+        .expect("disabled target builds");
+        let opts = Opts::from(OptsBuilder::default().ip_or_hostname("127.0.0.1").tcp_port(1));
+        let pool = Pool::new(opts);
+        *target.pool.lock().await = Some(pool.clone());
+
+        <MySqlTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(pool.clone()),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("apply succeeds");
+
+        let err = tokio::time::timeout(Duration::from_secs(2), pool.get_conn())
+            .await
+            .expect("an open pool attempts a checkout promptly")
+            .expect_err("nothing is listening on the test port");
+        assert!(
+            !format!("{err:?}").contains("PoolDisconnected"),
+            "re-applying the installed pool must not disconnect it, got {err:?}"
+        );
+        let stored = target.pool.lock().await.clone().expect("the pool stays cached");
+        assert!(Arc::ptr_eq(&stored.metrics(), &pool.metrics()));
+    }
+
     #[test]
     fn debug_redacts_mysql_secret_fields() {
         let args = MySqlArgs {
@@ -1404,6 +1630,13 @@ mod tests {
         let body = br#"{"EventName":"s3:ObjectCreated:Put","Records":[{"eventTime":"2026-05-03T10:00:00.123456789+08:00"}]}"#;
         let result = extract_event_time(body).expect("valid event_time");
         assert_eq!(result, "2026-05-03 10:00:00.123456");
+    }
+
+    #[test]
+    fn extract_event_time_reads_audit_epoch_milliseconds() {
+        let body = br#"{"EventName":"s3:ObjectCreated:Put","Key":"bucket/obj.txt","Records":[{"time":1711423698870,"event":"s3:ObjectCreated:Put"}]}"#;
+        let result = extract_event_time(body).expect("audit entry timestamp should be accepted");
+        assert_eq!(result, "2024-03-26 03:28:18.870000");
     }
 
     #[test]

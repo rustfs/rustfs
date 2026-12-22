@@ -749,86 +749,142 @@ fn replication_writeback_metadata_value<'a>(
     Some(if found { current } else { None })
 }
 
-fn replication_writeback_metadata_matches(
-    object_info: &ObjectInfo,
-    next_eval_metadata: Option<&HashMap<String, String>>,
-    prefix: &str,
-    arn: &str,
-    expected: Option<&str>,
-) -> bool {
-    let Some(current) = replication_writeback_metadata_value(&object_info.user_defined, prefix, arn) else {
-        return false;
-    };
-    if current == expected {
-        return true;
+fn replication_writeback_stamp<'a>(metadata: &'a HashMap<String, String>, prefix: &str, arn: &str) -> ReplicationStamp<'a> {
+    match replication_writeback_metadata_value(metadata, prefix, arn) {
+        Some(Some(value)) => ReplicationStamp::Value(value),
+        Some(None) => ReplicationStamp::Absent,
+        None => ReplicationStamp::Unknown,
     }
-    let Some(next) = next_eval_metadata.and_then(|metadata| replication_writeback_metadata_value(metadata, prefix, arn)) else {
-        return false;
-    };
-    current.is_some() && current == next
 }
 
-#[cfg(test)]
-fn replication_status_writeback_is_current(object_info: &ObjectInfo, condition: &ReplicationStatusWritebackCondition) -> bool {
-    replication_status_writeback_is_current_for(object_info, condition, None)
+fn replication_writeback_statuses(eval_metadata: &HashMap<String, String>) -> Option<HashMap<String, ReplicationStatusType>> {
+    rustfs_utils::http::metadata_compat::get_str(eval_metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
+        .map(|status| crate::bucket::replication::replication_statuses_map(&status))
 }
 
-pub(crate) fn replication_status_writeback_is_current_for(
+/// Decide a replication writeback against the version it is about to change:
+/// the metadata to store, or `PreconditionFailed` when it is superseded: the
+/// version belongs to another generation, or newer results leave nothing of
+/// this one to record.
+///
+/// Every target is decided on its own (see
+/// [`merge_replication_target_statuses`]), so what is stored can differ from
+/// what the attempt asked for. Where the version records a newer status or
+/// stamp of a target (see [`replication_result_superseded`]), none of the
+/// stamps the attempt has for that target is written, whether or not the
+/// result has a status for it, and the version keeps its status. What the
+/// attempt learned about the replica of a target that gets no status for
+/// another reason stays true and is stored.
+pub(crate) fn replication_writeback_metadata<'a>(
     object_info: &ObjectInfo,
     condition: &ReplicationStatusWritebackCondition,
-    next_eval_metadata: Option<&HashMap<String, String>>,
-) -> bool {
-    let current = object_info.replication_generation_snapshot();
-    if condition.expected_generation.invalid || current.invalid || current != condition.expected_generation {
-        return false;
-    }
+    eval_metadata: Option<&'a HashMap<String, String>>,
+) -> Result<Option<Cow<'a, HashMap<String, String>>>> {
     let Some(expected) = condition.expected_state.as_ref() else {
-        return true;
+        // Nothing tells which targets the generation covers, nor their
+        // statuses, so only the very same snapshot is current.
+        let current = object_info.replication_generation_snapshot();
+        return if !current.invalid && current == condition.expected_generation {
+            Ok(eval_metadata.map(Cow::Borrowed))
+        } else {
+            Err(Error::PreconditionFailed)
+        };
     };
-    let next_targets = next_eval_metadata
-        .and_then(|metadata| {
-            rustfs_utils::http::metadata_compat::get_str(metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
-        })
-        .map(|status| crate::bucket::replication::replication_statuses_map(&status));
-    let current_targets = object_info.replication_state().targets;
-    if current_targets.len() != expected.target_statuses.len()
-        || !expected.target_statuses.iter().all(|(arn, expected)| {
-            current_targets.get(arn).is_some_and(|current| {
-                current == expected
-                    || next_targets
-                        .as_ref()
-                        .and_then(|targets| targets.get(arn))
-                        .is_some_and(|next| next == current)
-            })
-        })
-    {
-        return false;
+    if !object_info.is_replication_generation(&condition.expected_generation, expected.target_statuses.keys()) {
+        return Err(Error::PreconditionFailed);
     }
-    expected.resync_stamps.iter().all(|(arn, expected)| {
-        replication_writeback_metadata_matches(
-            object_info,
-            next_eval_metadata,
-            rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX,
-            arn,
-            expected.as_deref(),
-        )
-    }) && expected.target_version_ledger.iter().all(|(arn, expected)| {
-        replication_writeback_metadata_matches(
-            object_info,
-            next_eval_metadata,
+    let current = object_info.replication_state().targets;
+    debug_assert!(
+        object_info.replication_generation_snapshot() != condition.expected_generation
+            || (current.len() == expected.target_statuses.len()
+                && current.keys().all(|arn| expected.target_statuses.contains_key(arn))),
+        "a writeback must expect a status for exactly the targets its generation covers"
+    );
+    let stamps = [
+        (rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX, &expected.resync_stamps),
+        (
             rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
-            arn,
-            expected.as_deref(),
-        )
-    }) && expected.expired_retention_rejections.iter().all(|(arn, expected)| {
-        replication_writeback_metadata_matches(
-            object_info,
-            next_eval_metadata,
+            &expected.target_version_ledger,
+        ),
+        (
             rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
-            arn,
-            expected.as_deref(),
-        )
-    })
+            &expected.expired_retention_rejections,
+        ),
+    ];
+    // The expectation names exactly the stamps that the writeback sets.
+    let stamps = || {
+        stamps
+            .into_iter()
+            .flat_map(|(prefix, expected)| expected.iter().map(move |(arn, expected)| (prefix, arn, expected)))
+    };
+    let mut written_stamps: HashMap<&str, Vec<ReplicationTargetValue<ReplicationStamp<'_>>>> = HashMap::new();
+    for (prefix, arn, expected) in stamps() {
+        written_stamps.entry(arn).or_default().push(ReplicationTargetValue {
+            current: replication_writeback_stamp(&object_info.user_defined, prefix, arn),
+            expected: expected.as_deref().map_or(ReplicationStamp::Absent, ReplicationStamp::Value),
+            result: eval_metadata.map_or(ReplicationStamp::Absent, |metadata| replication_writeback_stamp(metadata, prefix, arn)),
+        });
+    }
+    let Some(next) = eval_metadata.and_then(replication_writeback_statuses) else {
+        // Without a status to record, this validates the version or sets
+        // stamps of targets it leaves as they are. Any newer status, or a
+        // superseded stamp, rejects all of it.
+        let changed = current
+            .iter()
+            .any(|(arn, status)| expected.target_statuses.get(arn) != Some(status));
+        let superseded = written_stamps.iter().any(|(arn, stamps)| {
+            let status = ReplicationTargetValue {
+                current: current.get(*arn),
+                expected: expected.target_statuses.get(*arn),
+                result: None,
+            };
+            replication_result_superseded(status, stamps.iter().copied())
+        });
+        return if changed || superseded {
+            Err(Error::PreconditionFailed)
+        } else {
+            Ok(eval_metadata.map(Cow::Borrowed))
+        };
+    };
+    let Some(eval_metadata) = eval_metadata else {
+        return Ok(None);
+    };
+    let merged = merge_replication_target_statuses(
+        &current,
+        &expected.target_statuses,
+        &next,
+        &written_stamps,
+        expected.owed_targets.as_ref(),
+    );
+    if merged.statuses == next && merged.superseded.is_empty() {
+        return Ok(Some(Cow::Borrowed(eval_metadata)));
+    }
+
+    let mut stored = eval_metadata.clone();
+    let mut records_something = merged.statuses != current;
+    for (prefix, arn, _) in stamps() {
+        let suffix = format!("{prefix}{arn}");
+        if merged.superseded.contains(arn) {
+            rustfs_utils::http::remove_str(&mut stored, &suffix);
+        } else {
+            records_something |= replication_writeback_metadata_value(&object_info.user_defined, prefix, arn)
+                != replication_writeback_metadata_value(eval_metadata, prefix, arn);
+        }
+    }
+    if !merged.superseded.is_empty() && !records_something {
+        return Err(Error::PreconditionFailed);
+    }
+    let mut state = crate::bucket::replication::ReplicationState::default();
+    state.merge_target_statuses(&merged.statuses);
+    match state.replication_status_internal {
+        Some(status) => {
+            rustfs_utils::http::insert_str(&mut stored, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, status);
+        }
+        None => {
+            rustfs_utils::http::remove_str(&mut stored, rustfs_utils::http::SUFFIX_REPLICATION_STATUS);
+        }
+    }
+    Ok(Some(Cow::Owned(stored)))
 }
 
 /// Merge storage-authored evaluated metadata without leaving compatibility
@@ -1029,8 +1085,9 @@ use crate::object_api::WriteCompletion;
 use crate::object_api::write_commit_context::WriteCommitContext;
 use crate::object_api::{GetObjectBodySource, get_object_body_cache_hook_suppressed};
 use crate::object_api::{
-    NamespaceLockFence, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode,
-    SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY,
+    NamespaceLockFence, ReplicationStamp, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode,
+    ReplicationTargetValue, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, merge_replication_target_statuses,
+    replication_result_superseded,
 };
 use crate::services::notification_sys::RemoteVersionStateFleetProofToken;
 use crate::services::tier::tier::{TierConfigMgr, TierDestinationId, TierOperationLease, tier_destination_id_from_metadata};
@@ -1257,6 +1314,13 @@ fn take_scanner_publication_lease_tokens(user_defined: &mut HashMap<String, Stri
 #[cfg(test)]
 mod replication_status_writeback_tests {
     use super::*;
+
+    fn replication_status_writeback_is_current(
+        object_info: &ObjectInfo,
+        condition: &ReplicationStatusWritebackCondition,
+    ) -> bool {
+        replication_writeback_metadata(object_info, condition, None).is_ok()
+    }
 
     #[test]
     fn replication_status_writeback_matches_exact_raw_generation() {
@@ -1560,6 +1624,149 @@ mod replication_status_writeback_tests {
         assert!(!replication_status_writeback_is_current(&same_state, &reopened));
     }
 
+    /// Writebacks of the same generation drop the targets the bucket has given
+    /// up and add those it owes now. Neither supersedes a result, nor does the
+    /// result undo it, but a newer status or another payload still does.
+    #[test]
+    fn replication_status_writeback_tolerates_only_dropped_and_added_targets() {
+        let generation = Uuid::from_u128(1).to_string();
+        let source = |status: &str, etag_tag: &str| {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, "same".to_string());
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_GENERATION, generation.clone());
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, status.to_string());
+            ObjectInfo {
+                replication_status_internal: Some(status.to_string()),
+                user_tags: Arc::new(etag_tag.to_string()),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            }
+        };
+        let condition = |owed: Option<&str>| ReplicationStatusWritebackCondition {
+            expected_generation: source("arn:a=PENDING;arn:b=PENDING;arn:gone=PENDING;", "").replication_generation_snapshot(),
+            expected_state: Some(crate::object_api::ReplicationWritebackStateExpectation {
+                target_statuses: ["arn:a", "arn:b", "arn:gone"]
+                    .map(|arn| (arn.to_string(), ReplicationStatusType::Pending))
+                    .into(),
+                owed_targets: owed.map(|owed| owed.split_whitespace().map(str::to_string).collect()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let both = Some("arn:a arn:b");
+        // (case, owed, status now, tags now, status to write, status stored)
+        for (case, owed, now, tags, next, stored) in [
+            (
+                "given up there",
+                both,
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                "",
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "given up there, still named",
+                None,
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                "",
+                "arn:a=COMPLETED;arn:b=COMPLETED;arn:gone=FAILED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "given up here after a sibling recorded it",
+                both,
+                "arn:a=PENDING;arn:b=PENDING;arn:gone=COMPLETED;",
+                "",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                Some("arn:a=COMPLETED;arn:b=PENDING;"),
+            ),
+            (
+                "left out, owed again",
+                Some("arn:a arn:b arn:gone"),
+                "arn:a=PENDING;arn:b=PENDING;arn:gone=FAILED;",
+                "",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                Some("arn:a=COMPLETED;arn:b=PENDING;arn:gone=FAILED;"),
+            ),
+            (
+                "left out, configuration unreadable",
+                None,
+                "arn:a=PENDING;arn:b=PENDING;arn:gone=PENDING;",
+                "",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                Some("arn:a=COMPLETED;arn:b=PENDING;arn:gone=PENDING;"),
+            ),
+            (
+                "added since",
+                Some("arn:a arn:b arn:new"),
+                "arn:a=PENDING;arn:b=PENDING;arn:new=PENDING;",
+                "",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                Some("arn:a=COMPLETED;arn:b=PENDING;arn:new=PENDING;"),
+            ),
+            (
+                "payload changed",
+                both,
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                "k=v",
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                None,
+            ),
+            (
+                "newer status",
+                both,
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                "",
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                None,
+            ),
+            ("no target left", both, "", "", "arn:a=COMPLETED;arn:b=COMPLETED;", None),
+            (
+                "newer status of one target only",
+                both,
+                "arn:a=COMPLETED;arn:b=PENDING;",
+                "",
+                "arn:a=FAILED;arn:b=COMPLETED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "newer status of a target that is not owed",
+                both,
+                "arn:a=PENDING;arn:b=PENDING;arn:gone=FAILED;",
+                "",
+                "arn:a=COMPLETED;arn:b=COMPLETED;arn:gone=COMPLETED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "result of a target that is not owed",
+                both,
+                "arn:a=COMPLETED;arn:b=COMPLETED;arn:gone=PENDING;",
+                "",
+                "arn:gone=FAILED;",
+                Some("arn:a=COMPLETED;arn:b=COMPLETED;"),
+            ),
+            (
+                "only targets that are not owed are left",
+                Some(""),
+                "arn:gone=PENDING;",
+                "",
+                "arn:a=FAILED;arn:gone=FAILED;",
+                Some("arn:gone=FAILED;"),
+            ),
+        ] {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, next.to_string());
+            let written = replication_writeback_metadata(&source(now, tags), &condition(owed), Some(&metadata));
+            assert_eq!(
+                written.ok().map(|written| {
+                    replication_writeback_statuses(&written.expect("metadata to store")).expect("statuses to store")
+                }),
+                stored.map(crate::bucket::replication::replication_statuses_map),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn replication_status_writeback_rejects_same_status_with_newer_ledger_or_deadline() {
         let arn = "arn:target:a";
@@ -1603,7 +1810,7 @@ mod replication_status_writeback_tests {
         rustfs_utils::http::insert_str(&mut metadata, &deadline_suffix, "older-deadline".to_string());
         newer_ledger.user_defined = Arc::new(metadata);
         assert!(
-            !replication_status_writeback_is_current_for(&newer_ledger, &condition, Some(&next)),
+            replication_writeback_metadata(&newer_ledger, &condition, Some(&next)).is_err(),
             "same target status must not overwrite a newer target version ledger"
         );
 
@@ -1614,7 +1821,7 @@ mod replication_status_writeback_tests {
         rustfs_utils::http::insert_str(&mut metadata, &deadline_suffix, "newer-deadline".to_string());
         newer_deadline.user_defined = Arc::new(metadata);
         assert!(
-            !replication_status_writeback_is_current_for(&newer_deadline, &condition, Some(&next)),
+            replication_writeback_metadata(&newer_deadline, &condition, Some(&next)).is_err(),
             "same target status must not overwrite a newer expired-retention rejection"
         );
 
@@ -1625,9 +1832,138 @@ mod replication_status_writeback_tests {
         rustfs_utils::http::insert_str(&mut metadata, &deadline_suffix, "older-deadline".to_string());
         same_as_next.user_defined = Arc::new(metadata);
         assert!(
-            replication_status_writeback_is_current_for(&same_as_next, &condition, Some(&next)),
+            replication_writeback_metadata(&same_as_next, &condition, Some(&next)).is_ok(),
             "an idempotent replay of the same ledger and deadline remains current"
         );
+    }
+
+    /// The stamps of a result belong to it. Once a newer status or stamp of its
+    /// target supersedes the result, none of them is written: a stale rejection
+    /// or resync stamp would hold back work that the target is owed. That holds
+    /// for a target that has been given up too, whose rule may come back.
+    #[test]
+    fn a_superseded_result_leaves_its_stamps_behind() {
+        use rustfs_utils::http::{
+            SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX as REJECTION, SUFFIX_REPLICATION_RESET_ARN_PREFIX as RESYNC,
+            SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX as LEDGER, metadata_compat::get_str,
+        };
+
+        let prefixes = [LEDGER, RESYNC, REJECTION];
+        let generation = Uuid::from_u128(1).to_string();
+        let source = |status: &str, stamps: &[(&str, &str, &str)]| {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, "same".to_string());
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_GENERATION, generation.clone());
+            rustfs_utils::http::insert_str(&mut metadata, SUFFIX_REPLICATION_STATUS, status.to_string());
+            for (prefix, arn, value) in stamps {
+                rustfs_utils::http::insert_str(&mut metadata, &format!("{prefix}{arn}"), (*value).to_string());
+            }
+            ObjectInfo {
+                replication_status_internal: Some(status.to_string()),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            }
+        };
+        // Every stamp of every target is absent when the attempt starts.
+        let condition = |expected: &str, owed: &str| ReplicationStatusWritebackCondition {
+            expected_generation: source(expected, &[]).replication_generation_snapshot(),
+            expected_state: Some(crate::object_api::ReplicationWritebackStateExpectation {
+                target_statuses: crate::bucket::replication::replication_statuses_map(expected),
+                target_version_ledger: ["arn:a", "arn:b"].map(|arn| (arn.to_string(), None)).into(),
+                resync_stamps: ["arn:a", "arn:b"].map(|arn| (arn.to_string(), None)).into(),
+                expired_retention_rejections: ["arn:a", "arn:b"].map(|arn| (arn.to_string(), None)).into(),
+                owed_targets: Some(owed.split_whitespace().map(str::to_string).collect()),
+            }),
+            ..Default::default()
+        };
+        let next = |status: &str| {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, SUFFIX_REPLICATION_STATUS, status.to_string());
+            for prefix in prefixes {
+                for arn in ["arn:a", "arn:b"] {
+                    rustfs_utils::http::insert_str(&mut metadata, &format!("{prefix}{arn}"), "stale".to_string());
+                }
+            }
+            metadata
+        };
+
+        // (case, expected, owed, now, stamps now, result, status stored)
+        let mut written_stale = Vec::new();
+        for (case, expected, owed, now, stamps, result, stored) in [
+            (
+                "newer status of a target that is given up",
+                "arn:a=PENDING;arn:b=PENDING;",
+                "arn:a",
+                "arn:a=PENDING;arn:b=FAILED;",
+                &[][..],
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                "arn:a=COMPLETED;",
+            ),
+            (
+                "newer status of an owed target",
+                "arn:a=PENDING;arn:b=PENDING;",
+                "arn:a arn:b",
+                "arn:a=PENDING;arn:b=FAILED;",
+                &[][..],
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                "arn:a=COMPLETED;arn:b=FAILED;",
+            ),
+            (
+                "newer stamp of a target without a status",
+                "arn:a=PENDING;",
+                "arn:a arn:b",
+                "arn:a=PENDING;",
+                &[(LEDGER, "arn:b", "newer")][..],
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+            ),
+            // The result has stamps for `arn:b` but no status, so the version
+            // got the newer status from another writeback.
+            (
+                "newer status of a target the result has no status for",
+                "arn:a=PENDING;",
+                "arn:a arn:b",
+                "arn:a=PENDING;arn:b=COMPLETED;",
+                &[][..],
+                "arn:a=COMPLETED;",
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+            ),
+            (
+                "newer status of a target the result dropped as given up",
+                "arn:a=PENDING;arn:b=PENDING;",
+                "arn:a",
+                "arn:a=PENDING;arn:b=COMPLETED;",
+                &[][..],
+                "arn:a=COMPLETED;",
+                "arn:a=COMPLETED;",
+            ),
+            (
+                "newer status of a given-up target the result has no status for",
+                "arn:a=PENDING;",
+                "arn:a",
+                "arn:a=PENDING;arn:b=COMPLETED;",
+                &[][..],
+                "arn:a=COMPLETED;",
+                "arn:a=COMPLETED;",
+            ),
+        ] {
+            let (current, next) = (source(now, stamps), next(result));
+            let written = replication_writeback_metadata(&current, &condition(expected, owed), Some(&next))
+                .unwrap_or_else(|error| panic!("{case}: {error}"))
+                .expect("metadata to store");
+            assert_eq!(
+                replication_writeback_statuses(&written),
+                Some(crate::bucket::replication::replication_statuses_map(stored)),
+                "{case}"
+            );
+            for prefix in prefixes {
+                assert_eq!(get_str(&written, &format!("{prefix}arn:a")).as_deref(), Some("stale"), "{case}");
+                if get_str(&written, &format!("{prefix}arn:b")).is_some() {
+                    written_stale.push(format!("{case}: {prefix}"));
+                }
+            }
+        }
+        assert_eq!(written_stale, Vec::<String>::new());
     }
 }
 
@@ -4046,9 +4382,11 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 plan_sink_segments(offset, length, erasure_block_size, segments.max_segments, segments.min_segment_bytes);
             (ranges.len() >= 2).then_some(ranges)
         });
+        let mut sink_taken = false;
         let downstream = match (caller_sink, segment_ranges) {
             (Some(sink), Some(ranges)) => match sink.take_segments() {
                 Some(segments) => {
+                    sink_taken = true;
                     drop(wd);
                     LegacyProducerDownstream::Segments(segments, ranges)
                 }
@@ -4056,6 +4394,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             },
             (Some(sink), None) => match sink.take() {
                 Some(writer) => {
+                    sink_taken = true;
                     drop(wd);
                     LegacyProducerDownstream::Writer(writer)
                 }
@@ -4067,10 +4406,11 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // The producer is otherwise detached from the returned reader. Tie its
         // lifetime to the source stream so a cancelled copy (or an abandoned
         // GET) releases in-flight shard opens, response bodies, and the read
-        // lock immediately instead of waiting for a disk timeout. Segment
-        // producers always get a token so one failed segment stops the rest.
+        // lock immediately instead of waiting for a disk timeout. Any taken
+        // caller sink bypasses `wd`, so both sequential and segmented sink
+        // producers always need a token to stop on reader drop.
         let mut producer_cancellation = crate::set_disk::get_object_read_cancellation();
-        if producer_cancellation.is_none() && matches!(downstream, LegacyProducerDownstream::Segments(..)) {
+        if producer_cancellation.is_none() && (sink_taken || matches!(downstream, LegacyProducerDownstream::Segments(..))) {
             producer_cancellation = Some(CancellationToken::new());
         }
         if let Some(cancellation) = producer_cancellation.as_ref() {
@@ -4209,47 +4549,66 @@ async fn run_legacy_producer_segment(
     // The read future is boxed so the producer future stays pointer-sized:
     // `get_object_reader` builds one producer per arm (and per segment), and
     // embedding the whole read pipeline inline there overflows a 2 MiB stack.
-    let read = crate::set_disk::with_get_object_read_policy(
-        context.read_policy,
-        SetDisks::get_object_with_shuffled_fileinfo(
-            &context.bucket,
-            &context.object,
-            Arc::clone(&context.erasure_cache),
-            offset,
-            length,
-            &mut writer,
-            &context.fi,
-            Arc::clone(&context.files),
-            Arc::clone(&context.disks),
-            context.set_index,
-            context.pool_index,
-            context.skip_verify,
-            context.suppress_read_repair,
-            false,
-            false,
-            GET_OBJECT_PATH_LEGACY_DUPLEX,
-            context.object_class,
-            context.size_bucket,
-        ),
-    )
-    .boxed();
-    let read = async move {
-        match emitter {
-            Some(emitter) => crate::erasure::codec::shard_emit::with_shard_emitter(emitter, read).await,
-            None => read.await,
+    let mut producer_result = {
+        let read = crate::set_disk::with_get_object_read_policy(
+            context.read_policy,
+            SetDisks::get_object_with_shuffled_fileinfo(
+                &context.bucket,
+                &context.object,
+                Arc::clone(&context.erasure_cache),
+                offset,
+                length,
+                &mut writer,
+                &context.fi,
+                Arc::clone(&context.files),
+                Arc::clone(&context.disks),
+                context.set_index,
+                context.pool_index,
+                context.skip_verify,
+                context.suppress_read_repair,
+                false,
+                false,
+                GET_OBJECT_PATH_LEGACY_DUPLEX,
+                context.object_class,
+                context.size_bucket,
+            ),
+        )
+        .boxed();
+        let read = async move {
+            match emitter {
+                Some(emitter) => crate::erasure::codec::shard_emit::with_shard_emitter(emitter, read).await,
+                None => read.await,
+            }
+        };
+        tokio::select! {
+            biased;
+            result = read => result,
+            _ = async {
+                if let Some(cancellation) = context.cancellation.as_ref() {
+                    cancellation.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Err(Error::OperationCanceled),
         }
     };
-    let producer_result = tokio::select! {
-        biased;
-        result = read => result,
-        _ = async {
-            if let Some(cancellation) = context.cancellation.as_ref() {
-                cancellation.cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => Err(Error::OperationCanceled),
-    };
+    if let Ok(written) = producer_result {
+        if context.cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            producer_result = Err(Error::OperationCanceled);
+        } else {
+            producer_result = tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(cancellation) = context.cancellation.as_ref() {
+                        cancellation.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => Err(Error::OperationCanceled),
+                res = tokio::io::AsyncWriteExt::shutdown(&mut writer) => res.map(|()| written).map_err(Error::Io),
+            };
+        }
+    }
     if let Err(e) = &producer_result
         && !matches!(e, Error::OperationCanceled)
     {
@@ -4508,6 +4867,157 @@ mod get_object_sink_bounds_tests {
             .expect("wait for producer completion");
         assert!(pipe_drain.is_empty(), "pipe carries only completion when sink is used");
         assert_eq!(*exact_recorded.0.lock().expect("sink buffer lock"), payload);
+    }
+
+    #[tokio::test]
+    async fn dropping_single_segment_sink_reader_cancels_detached_producer_without_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingSingleSegmentSink {
+            block_on_write: bool,
+            entered: Arc<tokio::sync::Notify>,
+            shutdown_called: Arc<AtomicBool>,
+            is_dropped: Arc<AtomicBool>,
+            dropped: Arc<tokio::sync::Notify>,
+        }
+
+        impl Drop for BlockingSingleSegmentSink {
+            fn drop(&mut self) {
+                self.is_dropped.store(true, Ordering::SeqCst);
+                self.dropped.notify_waiters();
+            }
+        }
+
+        impl tokio::io::AsyncWrite for BlockingSingleSegmentSink {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if self.block_on_write {
+                    self.entered.notify_waiters();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(Ok(buf.len()))
+                }
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                if self.block_on_write {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    self.entered.notify_waiters();
+                    std::task::Poll::Pending
+                }
+            }
+        }
+
+        let (_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "sink-single-segment-cancel";
+        let object = "plain.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let payload = b"rustfs-single-segment-sink-cancel-".repeat(32_768);
+        let mut upload = PutObjReader::from_vec(payload.clone());
+        set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut upload,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("upload fixture object");
+
+        // Case 1: reader dropped while single-segment producer is parked in `poll_write`.
+        let entered_write = Arc::new(tokio::sync::Notify::new());
+        let write_entered_waiter = entered_write.notified();
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let is_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let dropped_waiter = dropped.notified();
+        let sink = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(BlockingSingleSegmentSink {
+            block_on_write: true,
+            entered: Arc::clone(&entered_write),
+            shutdown_called: Arc::clone(&shutdown_called),
+            is_dropped: Arc::clone(&is_dropped),
+            dropped: Arc::clone(&dropped),
+        })))
+        .with_max_bytes(payload.len() as u64);
+        let opts = ObjectOptions {
+            get_object_sink: Some(sink.clone()),
+            ..Default::default()
+        };
+        let reader = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+            .await
+            .expect("open single-segment sink reader");
+        assert!(sink.is_taken(), "single-segment sink must be taken");
+        drop(opts);
+        drop(sink);
+        tokio::time::timeout(std::time::Duration::from_secs(5), write_entered_waiter)
+            .await
+            .expect("producer must enter poll_write");
+
+        drop(reader);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped_waiter)
+            .await
+            .expect("dropping reader must cancel detached single-segment producer promptly");
+        assert!(is_dropped.load(Ordering::SeqCst));
+        assert!(
+            !shutdown_called.load(Ordering::SeqCst),
+            "cancelled single-segment producer must not flush/shutdown the sink"
+        );
+
+        // Case 2: reader dropped while single-segment producer is parked in `poll_shutdown`.
+        let entered_shutdown = Arc::new(tokio::sync::Notify::new());
+        let shutdown_entered_waiter = entered_shutdown.notified();
+        let shutdown_called_2 = Arc::new(AtomicBool::new(false));
+        let is_dropped_2 = Arc::new(AtomicBool::new(false));
+        let dropped_2 = Arc::new(tokio::sync::Notify::new());
+        let dropped_waiter_2 = dropped_2.notified();
+        let sink_2 = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(BlockingSingleSegmentSink {
+            block_on_write: false,
+            entered: Arc::clone(&entered_shutdown),
+            shutdown_called: Arc::clone(&shutdown_called_2),
+            is_dropped: Arc::clone(&is_dropped_2),
+            dropped: Arc::clone(&dropped_2),
+        })))
+        .with_max_bytes(payload.len() as u64);
+        let opts_2 = ObjectOptions {
+            get_object_sink: Some(sink_2.clone()),
+            ..Default::default()
+        };
+        let reader_2 = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts_2)
+            .await
+            .expect("open second single-segment sink reader");
+        drop(opts_2);
+        drop(sink_2);
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_entered_waiter)
+            .await
+            .expect("producer must enter poll_shutdown");
+
+        drop(reader_2);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped_waiter_2)
+            .await
+            .expect("dropping reader must cancel pending poll_shutdown promptly");
+        assert!(is_dropped_2.load(Ordering::SeqCst));
     }
 }
 
@@ -5300,6 +5810,18 @@ impl SetDisks {
             && !opts.restore_copyback
             && !is_meta_bucketname(bucket)
             && (context.acquires_namespace() || context.has_borrowed_owner())
+    }
+
+    async fn empty_local_index(disks: &[Option<DiskStore>], bucket: &str, object: &str) -> bool {
+        let [Some(disk)] = disks else { return false };
+        if disk.is_local()
+            && let Ok(mut reader) = disk
+                .read_file(bucket, &format!("{object}/{}", crate::disk::STORAGE_FORMAT_FILE))
+                .await
+        {
+            return matches!(tokio::io::AsyncReadExt::read(&mut reader, &mut [0; 1]).await, Ok(0));
+        }
+        false
     }
 
     /// Under the namespace write lock, use one uncached head for both the
@@ -6341,7 +6863,23 @@ impl SetDisks {
             let (put_predecessors, local_head) = if let Some(store) = multipool_store {
                 (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
             } else if Self::orders_single_pool_versions(bucket, opts, &write_context) {
-                (None, Some(self.single_pool_put_predecessor(bucket, object, opts).boxed().await?))
+                let head = match self.single_pool_put_predecessor(bucket, object, opts).boxed().await {
+                    // A truncated single-drive index has no version records left to order.
+                    // Never discard a nonempty index: even unreadable metadata can hold inline data.
+                    Err(Error::FileCorrupt)
+                        if self.set_drive_count == 1
+                            && opts.versioned
+                            && !opts.version_suspended
+                            && opts.http_preconditions.is_none()
+                            && opts.expected_current_version_id.is_none()
+                            && opts.object_lock_config_snapshot.as_ref().is_some_and(|s| matches!(s.state(), ObjectLockConfigState::ConfirmedAbsent))
+                            && Self::empty_local_index(&shuffle_disks, bucket, object).await =>
+                    {
+                        SinglePoolPutHead { previous: None, version_id: None }
+                    }
+                    result => result?,
+                };
+                (None, Some(head))
             } else {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -6889,6 +7427,15 @@ impl SetDisks {
             } else {
                 (0, 0)
             };
+            // The routing policy may skip normal multi-pool ordering for
+            // replication, but its caller-selected version still needs an owner.
+            if !opts.data_movement && !opts.restore_copyback && opts.version_id.is_some()
+                && let (Some(store), Some(version)) = (store, committed_version_id)
+            {
+                crate::disk::version_placement::reserve(store, self, bucket, object, version, &mut parts_metadatas)
+                    .boxed()
+                    .await?;
+            }
             let quota_reservation = quota_context.reserve(quota_old_size, quota_new_size).await?;
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_QUOTA_RESERVE,
@@ -7586,6 +8133,7 @@ impl SetDisks {
                         .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
+                rustfs_utils::http::remove_str(&mut fi.metadata, crate::disk::version_placement::CLAIM);
                 let lock_held_post_rename_started = rustfs_io_metrics::put_stage_timer();
                 if let (Some(source), Some(free_version_id)) =
                     (put_tier_free_version_source.as_ref(), commit_put_tier_free_version_id)
@@ -15444,11 +15992,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let obj_info = ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended);
 
-        if opts.replication_status_writeback.as_ref().is_some_and(|condition| {
-            !replication_status_writeback_is_current_for(&obj_info, condition, opts.eval_metadata.as_ref())
-        }) {
-            return Err(Error::PreconditionFailed);
-        }
+        let eval_metadata = match opts.replication_status_writeback.as_deref() {
+            Some(condition) => replication_writeback_metadata(&obj_info, condition, opts.eval_metadata.as_ref())?,
+            None => opts.eval_metadata.as_ref().map(Cow::Borrowed),
+        };
 
         check_object_lock_retention_update(&self.ctx, bucket, object, &obj_info, opts).await?;
 
@@ -15485,7 +16032,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
         drop(obj_info);
 
-        if let Some(mt) = &opts.eval_metadata
+        if let Some(mt) = eval_metadata.as_deref()
             && merge_evaluated_metadata(&mut fi.metadata, mt)?
         {
             rebuild_file_info_replication_state(&mut fi);
@@ -21737,6 +22284,77 @@ mod metadata_mutation_generation_tests {
         assert_eq!(completed.replication_status_internal.as_deref(), Some("arn:test=COMPLETED;"));
     }
 
+    /// A result decided before another writeback dropped a given-up target
+    /// still names that target. The commit records the rest of it and does not
+    /// put the target back.
+    #[tokio::test]
+    async fn replication_status_writeback_does_not_restore_a_target_the_source_lost() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-status-writeback-lost-target";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+        let object = "object";
+        let mutation = Uuid::from_u128(1).to_string();
+        let mut reader = PutObjReader::from_vec(b"payload".to_vec());
+        set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    user_defined: replication_metadata(Some("time"), Some(&mutation), "arn:a=PENDING;arn:gone=PENDING;"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("source object should be written");
+        let queued = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("source object");
+        let writeback = |status: &str, owed: Option<&[&str]>| ObjectOptions {
+            eval_metadata: Some(replication_metadata(None, None, status)),
+            replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                expected_generation: queued.replication_generation_snapshot(),
+                expected_state: Some(crate::object_api::ReplicationWritebackStateExpectation {
+                    target_statuses: queued.replication_state().targets,
+                    owed_targets: owed.map(|owed| owed.iter().map(|arn| (*arn).to_string()).collect()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let stale = "arn:a=COMPLETED;arn:gone=FAILED;";
+        let both = "arn:a=PENDING;arn:gone=PENDING;";
+        for (status, owed, stored) in [
+            // Left out by the attempt, but it may be owed again by now.
+            ("arn:a=PENDING;", None, both),
+            ("arn:a=PENDING;", Some(["arn:a", "arn:gone"].as_slice()), both),
+            ("arn:a=PENDING;", Some(["arn:a"].as_slice()), "arn:a=PENDING;"),
+            (stale, None, "arn:a=COMPLETED;"),
+            (stale, Some(["arn:a"].as_slice()), "arn:a=COMPLETED;"),
+            // Its rule was restored in between.
+            (stale, Some(["arn:a", "arn:gone"].as_slice()), stale),
+        ] {
+            set_disks
+                .put_object_metadata(bucket, object, &writeback(status, owed))
+                .await
+                .expect("writeback of the same generation");
+            let source = set_disks
+                .get_object_info(bucket, object, &ObjectOptions::default())
+                .await
+                .expect("source object");
+            assert_eq!(
+                source.replication_state().targets,
+                crate::bucket::replication::replication_statuses_map(stored),
+                "owed {owed:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn replication_status_writeback_cas_applies_current_rejects_stale_and_supports_legacy_absence() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
@@ -22052,7 +22670,7 @@ mod metadata_mutation_generation_tests {
             )
             .await
             .expect("same-generation status commit should succeed");
-        let rejected = set_disks
+        set_disks
             .put_object_metadata(
                 bucket,
                 status_object,
@@ -22067,16 +22685,19 @@ mod metadata_mutation_generation_tests {
                 },
             )
             .await
-            .expect_err("pending writeback must not revert a newer same-generation target status");
-        assert!(matches!(rejected, Error::PreconditionFailed));
+            .expect("the newer status of one target must not discard the result for the other");
         let current = set_disks
             .get_object_info(bucket, status_object, &ObjectOptions::default())
             .await
             .expect("newer status should remain readable");
-        assert_eq!(current.replication_status_internal.as_deref(), Some(completed_status.as_str()));
+        assert_eq!(
+            current.replication_state().targets,
+            crate::bucket::replication::replication_statuses_map(&completed_status),
+            "pending writeback must not revert a newer same-generation target status"
+        );
         assert_eq!(
             rustfs_utils::http::get_str(current.user_defined.as_ref(), &stamp_suffix).as_deref(),
-            Some("old-stamp")
+            Some("new-stamp")
         );
 
         // A newer same-generation resync stamp must also reject the pending writeback.

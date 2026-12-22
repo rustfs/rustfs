@@ -28,6 +28,7 @@ core = [
     "dep:rustfs-config",
     "dep:rustfs-credentials",
     "dep:rustfs-crypto",
+    "rustfs-data-usage",
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
     "dep:rustfs-heal",
@@ -51,6 +52,7 @@ core = [
     "dep:rustfs-s3-types",
     "dep:rustfs-s3tables-protocol",
     "dep:rustfs-s3vectors-protocol",
+    "dep:rustfs-scanner",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
     "dep:rustfs-site-replication",
@@ -80,7 +82,7 @@ jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 nkeys = { path = "../vendor/nkeys", features = ["xkeys"], optional = true }
 prost = { version = "0.14.6", optional = true }
-quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
+quick-xml = { version = "0.43.0", features = ["serialize", "serde-types", "encoding"] }
 rand = { version = "0.10.5", optional = true }
 rsa = { version = "0.10.0", features = ["pkcs1v15"], optional = true }
 russh-sftp = { version = "4.0.0", optional = true }
@@ -91,6 +93,7 @@ rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-config = { path = "../crates/config", features = ["server-config-model"], optional = true }
 rustfs-credentials = { path = "../crates/credentials", optional = true }
 rustfs-crypto = { path = "../crates/crypto", optional = true }
+rustfs-data-usage = { path = "../crates/data-usage", optional = true }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
 rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
@@ -113,6 +116,7 @@ rustfs-protos = { path = "../crates/protos", optional = true }
 rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
 rustfs-rio-v2 = { path = "../crates/rio-v2", optional = true }
+rustfs-scanner = { path = "../crates/scanner", features = ["fuzzing"], optional = true }
 rustfs-s3-ops = { path = "../crates/s3-ops" }
 rustfs-s3-types = { path = "../crates/s3-types", features = ["http-response"], optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
@@ -257,6 +261,10 @@ opt-level = 3
 debug = "line-tables-only"
 
 [profile.release.package.rustfs-s3-types]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-scanner]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -506,6 +514,14 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_usage_observation"
+path = "fuzz_targets/fuzz_usage_observation.rs"
+required-features = ["rustfs-data-usage"]
+test = false
+doc = false
+bench = false
+
 [[test]]
 name = "corpus_smoke"
 required-features = ["core"]
@@ -678,6 +694,14 @@ bench = false
 [[bin]]
 name = "fuzz_diagnostics_cgroup_and_vendored"
 path = "fuzz_targets/fuzz_diagnostics_cgroup_and_vendored.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_usage_cache_pages"
+path = "fuzz_targets/fuzz_usage_cache_pages.rs"
 required-features = ["core"]
 test = false
 doc = false

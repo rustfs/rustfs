@@ -55,7 +55,9 @@
 //!    last one, or after the wall clock stepped back (NTP, VM resume), can
 //!    leave the device, inode, mtime and ctime identical.
 //!
-//! Entries also expire after a TTL and each cache is bounded in bytes. Both
+//! Sorted listings expire after a TTL without successful stamp/generation
+//! validation; active pagination renews them. Object entries retain a fixed
+//! TTL. Each cache is bounded in bytes. Both
 //! caches run only on Linux, and only on filesystems known to be local (see
 //! `LOCAL_FILESYSTEMS`): elsewhere every listing reads the directory and
 //! `xl.meta`.
@@ -566,6 +568,7 @@ pub(crate) struct DirListing {
     stamp: Option<Stamp>,
     generation: u64,
     installed: Instant,
+    last_validated_ms: AtomicU64,
     bytes: usize,
     last_used: AtomicU64,
 }
@@ -598,6 +601,7 @@ impl DirListing {
             stamp: None,
             generation: 0,
             installed: Instant::now(),
+            last_validated_ms: AtomicU64::new(0),
             bytes,
             last_used: AtomicU64::new(0),
         })
@@ -605,6 +609,12 @@ impl DirListing {
 
     pub(crate) fn keys(&self) -> &[Box<str>] {
         &self.keys
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.installed
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.last_validated_ms.load(Ordering::Relaxed)))
     }
 
     pub(crate) fn lower_bound(&self, key: &str) -> usize {
@@ -650,6 +660,12 @@ impl Candidate {
         if self.listing.stamp.as_ref() != Some(current) || generation != self.listing.generation || in_flight != 0 {
             return None;
         }
+        // Renew only after both freshness checks succeed. Concurrent readers
+        // must not move the last validation time backwards.
+        self.listing.last_validated_ms.fetch_max(
+            u64::try_from(self.listing.installed.elapsed().as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         STATS.hits.fetch_add(1, Ordering::Relaxed);
         Some(self.listing)
     }
@@ -661,7 +677,7 @@ pub(crate) fn lookup(dir: &Path, slot: usize) -> Option<Candidate> {
     let mut cache = CACHE.lock();
     let listing = cache.entries.get(dir)?.clone();
     let (generation, in_flight) = observe(slot);
-    if generation != listing.generation || in_flight != 0 || listing.installed.elapsed() >= config().ttl {
+    if generation != listing.generation || in_flight != 0 || listing.idle_for() >= config().ttl {
         if let Some(removed) = cache.entries.remove(dir) {
             cache.bytes -= removed.bytes;
         }
@@ -1019,6 +1035,47 @@ mod tests {
         assert!(candidate.validate(&Stamp::of(&dir).expect("stamp")).is_some());
         drop(DirMutationTicket::begin([dir.join("c").as_path()]));
         assert!(lookup(&dir, slot).is_none(), "a finished mutation must invalidate the listing");
+    }
+
+    #[test]
+    fn sorted_listing_reuses_validated_pages_beyond_creation_ttl_and_expires_when_idle() {
+        let root = tempfile::tempdir().expect("cache root");
+        register_disk_root(&[root.path()]);
+        let dir = root.path().join("bucket");
+        std::fs::create_dir(&dir).expect("cache directory");
+        let slot = directory_slot(&dir).expect("registered directory slot");
+        let stamp = Stamp {
+            mtime: (0, 0),
+            ctime: (0, 0),
+            ..Stamp::of(&dir).expect("directory stamp")
+        };
+        let mut fresh = listing(&["a", "b"]);
+        // Model an old listing validated within the last TTL, without sleeping.
+        fresh.installed = Instant::now() - config().ttl * 2;
+        fresh.last_validated_ms.store(
+            u64::try_from((config().ttl + config().ttl / 2).as_millis()).expect("test duration fits u64"),
+            Ordering::Relaxed,
+        );
+        let cached = install(&dir, ReadTicket::start(slot), stamp, fresh);
+        let candidate = lookup(&dir, slot).expect("recently validated pages must reuse an old listing");
+        let validated = candidate.validate(&stamp).expect("unchanged stamp and generation");
+        assert!(Arc::ptr_eq(&cached, &validated), "continuation must reuse the same sorted keys");
+        assert!(validated.idle_for() < config().ttl);
+
+        let last_validated = validated.last_validated_ms.load(Ordering::Relaxed);
+        let changed = Stamp {
+            ino: stamp.ino + 1,
+            ..stamp
+        };
+        assert!(lookup(&dir, slot).expect("live cache candidate").validate(&changed).is_none());
+        assert_eq!(
+            validated.last_validated_ms.load(Ordering::Relaxed),
+            last_validated,
+            "failed validation must not renew the listing"
+        );
+
+        validated.last_validated_ms.store(0, Ordering::Relaxed);
+        assert!(lookup(&dir, slot).is_none(), "an idle listing must expire");
     }
 
     #[test]

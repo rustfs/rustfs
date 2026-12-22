@@ -193,6 +193,9 @@ fn is_reserved_swift_user_metadata_key(key: &str) -> bool {
     if rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-amz-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-rustfs-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-minio-")
+        // Swift reads bare control keys from the same map as user metadata.
+        || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-swift-")
+        || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-slo-")
     {
         return true;
     }
@@ -200,13 +203,10 @@ fn is_reserved_swift_user_metadata_key(key: &str) -> bool {
     // them under the user-metadata prefix prevents X-Object-Meta-* headers from
     // materializing expiration, symlink, manifest, or SLO state.
     [
-        "x-delete-at",
+        SWIFT_DELETE_AT_METADATA,
         "x-delete-after",
         "x-object-symlink-target",
         "x-object-manifest",
-        "x-swift-slo",
-        "x-slo-etag",
-        "x-slo-size",
         "x-static-large-object",
     ]
     .iter()
@@ -1238,9 +1238,13 @@ pub async fn update_object_metadata(
     // 10. Validate metadata limits
     validate_metadata(&new_metadata)?;
 
-    // 11. Prepare options for metadata update
-    // Swift POST replaces all custom metadata, not merges
+    // ECStore applies metadata-only changes from eval_metadata under the object lock.
+    // Only escaped user keys belong in that map. Bare names may be storage control fields.
+    let escaped = new_metadata
+        .extract_if(|key, _| key.starts_with(USER_METADATA_PREFIX))
+        .collect::<HashMap<_, _>>();
     let update_opts = SwiftObjectOptions {
+        eval_metadata: (!escaped.is_empty()).then_some(escaped),
         user_defined: new_metadata,
         mod_time: existing_info.mod_time,
         version_id: existing_info.version_id.map(|v| v.to_string()),
@@ -1299,7 +1303,7 @@ pub async fn copy_object(
     credentials: &Credentials,
     headers: &HeaderMap,
 ) -> SwiftResult<String> {
-    copy_object_with_quota(
+    copy_object_internal(
         src_account,
         src_container,
         src_object,
@@ -1308,12 +1312,16 @@ pub async fn copy_object(
         dst_object,
         credentials,
         headers,
+        false,
     )
     .await
 }
 
+/// Copy a version without carrying its expiration metadata into the
+/// destination. Used for version-archive writes and restores so stale
+/// `x-delete-at` values never expire version history or a restored live object.
 #[allow(clippy::too_many_arguments)]
-async fn copy_object_with_quota(
+pub(super) async fn copy_object_without_expiration(
     src_account: &str,
     src_container: &str,
     src_object: &str,
@@ -1322,6 +1330,32 @@ async fn copy_object_with_quota(
     dst_object: &str,
     credentials: &Credentials,
     headers: &HeaderMap,
+) -> SwiftResult<String> {
+    copy_object_internal(
+        src_account,
+        src_container,
+        src_object,
+        dst_account,
+        dst_container,
+        dst_object,
+        credentials,
+        headers,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_object_internal(
+    src_account: &str,
+    src_container: &str,
+    src_object: &str,
+    dst_account: &str,
+    dst_container: &str,
+    dst_object: &str,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+    strip_expiration: bool,
 ) -> SwiftResult<String> {
     // 1. Validate source account access and get project_id
     let src_project_id = validate_account_access(src_account, credentials)?;
@@ -1421,8 +1455,16 @@ async fn copy_object_with_quota(
     if let Some(ct) = content_type {
         new_metadata.insert("content-type".to_string(), ct);
     }
+    if strip_expiration {
+        new_metadata.retain(|key, _| !key.eq_ignore_ascii_case(SWIFT_DELETE_AT_METADATA));
+    }
     sse::strip_source_encryption_metadata(&mut new_metadata);
     validate_metadata(&new_metadata)?;
+
+    // A copied DLO resolves its segment container in the destination account.
+    if let Some(manifest) = new_metadata.get("x-object-manifest") {
+        super::dlo::authorize_dlo_manifest(dst_account, manifest, credentials, headers).await?;
+    }
 
     // 13. Atomically reserve destination container quota. Overwriting an
     // existing destination does not add an object and only needs the positive
@@ -1954,6 +1996,25 @@ mod tests {
         assert!(ObjectKeyMapper::validate_object_name("file with spaces.pdf").is_ok());
         assert!(ObjectKeyMapper::validate_object_name("special-chars_@#$.txt").is_ok());
         assert!(ObjectKeyMapper::validate_object_name("unicode-文件.txt").is_ok());
+    }
+
+    /// GHSA-5vv7-r7jv-3rx3: user metadata must never set a Swift control field.
+    #[test]
+    fn ghsa_5vv7_swift_control_keys_round_trip_as_user_metadata() {
+        for key in [
+            "X-Object-Manifest",
+            "x-swift-slo",
+            "x-swift-custom",
+            "X-Slo-Size",
+            "x-slo-etag",
+            "x-object-symlink-target",
+            "x-delete-at",
+        ] {
+            let stored = stored_swift_user_metadata_key(key);
+            assert_eq!(stored, format!("x-amz-meta-{key}"));
+            assert_eq!(swift_response_user_metadata_key(&stored), Some(key));
+        }
+        assert_eq!(stored_swift_user_metadata_key("description"), "description");
     }
 
     #[test]

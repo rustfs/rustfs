@@ -2412,12 +2412,11 @@ async fn migrate_object_inner(
             });
             owner.with_mutation_id(mutation_id)
         });
-        // Capture the exact source/tier identity before any client-paced read, but
-        // defer both the tier lease and source/target write locks to the final
-        // publication. Decommission already owns main's fixed-domain mutation
-        // fence, so reacquiring that domain as a write lock would self-deadlock.
+        // Both PUT and multipart rebalance publication must serialize with
+        // store-level deletes, even when neither physical set shares the fixed
+        // lock domain. Decommission supplies its own read anchor at commit.
         let remote_tuple_publication_fence = store
-            .acquire_remote_tuple_publication_fence(&bucket, pool_idx, &object_info, false)
+            .acquire_remote_tuple_publication_fence(&bucket, pool_idx, &object_info, mutation_fence.is_none())
             .await?;
         let has_part_checksums = object_info
             .parts

@@ -13,7 +13,9 @@ mod recovery;
 mod runtime;
 mod source;
 
-pub(crate) use runtime::spawn;
+#[cfg(test)]
+pub(super) use runtime::run_directory_pass;
+pub(crate) use runtime::{ensure_directory_initialized, spawn};
 #[cfg(test)]
 pub(crate) use runtime::{execution_context, run_text_build_batch};
 
@@ -100,6 +102,7 @@ fn identity_conditions(app: &AppContext, credentials: &Credentials) -> Result<Ha
     let mut conditions = HashMap::from([
         ("CurrentTime".into(), vec![now.format(&Rfc3339).map_err(ApiError::other)?]),
         ("EpochTime".into(), vec![now.unix_timestamp().to_string()]),
+        ("MultiFactorAuthPresent".into(), vec!["false".into()]),
         ("userid".into(), vec![credentials.access_key.clone()]),
         ("username".into(), vec![credentials.access_key.clone()]),
         ("principaltype".into(), vec![principal_type.into()]),

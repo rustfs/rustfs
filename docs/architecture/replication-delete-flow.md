@@ -92,7 +92,7 @@ For each record, `replay_one` takes, in this order: the replication lock, the bu
 
 - a target the heartbeat marked offline is recorded as `FAILED` without a network call (`target_is_offline`);
 - a target whose recorded status is already `COMPLETED` is skipped;
-- for a delete marker, the worker first issues a version-addressed `HEAD` on the target. A marker with that version already there counts as completed, a regular object there fails closed, and an ambiguous answer is `FAILED`.
+- for a delete marker, the worker first issues a version-addressed `HEAD` on the target. A marker with that version already there counts as completed, a regular object there fails closed, and an ambiguous answer is `FAILED`. A target that assigns its own version ids is asked for the id it assigned when the marker was sent there before (`assigned_marker_version`); without a recorded id there is nothing to ask for.
 
 `build_remove_object_headers` sets the headers that make the request a replica delete: the replication request flag, the `REPLICA` status, the source version id, the source modification time, and whether a delete marker is being created. `resolve_delete_api_version_id` drops the `versionId` query for marker creation.
 
@@ -112,6 +112,8 @@ The worker merges the per-target results and writes them back to the source with
 
 - Every target completed: the status becomes `COMPLETED`, `ObjectReplicationComplete` is emitted, and the journal record is removed. For a version delete this is the step that physically removes the source version.
 - Any target failed: the status becomes `FAILED`, `ObjectReplicationFailed` is emitted, and the journal record is kept.
+
+An attempt on a delete marker may cover only some of its targets, so it starts from the per-target statuses the source holds (`current_marker_state`), read under the replication lock before any target is contacted. A target already `COMPLETED` there is not sent the marker again, except by a resync, and the results are merged into the same statuses. A journal replay reads them under its fence. The copy a work item carries is not enough: a scanner snapshot may be outdated, and an entry from `mrf.bin` carries none. The targets are chosen under the lock too: one that is not owed is sent nothing and is left out of the result, whether its rule went before or during the wait. While the configuration cannot be read, a target the marker records is served, and one it does not record is sent nothing and keeps the delete for a later attempt. If no target is left, the attempt only drops the statuses of given-up targets. If the marker was removed or replaced while the attempt waited for the lock, it is neither sent nor written back; for a removed marker, copies already on the targets are purged. If the lock is lost before the writeback, or while storage waits to commit it (the writeback carries the lock to the commit, `delete_state_options`), the result is not written and the delete is kept for a later attempt.
 
 ## Failure handling
 
@@ -139,7 +141,7 @@ The target heartbeat (`heartbeat` in the bucket target system) probes on the int
 
 A record that was not retired is replayed again. The loop is woken by new records after `MRF_WAKE_REPLAY_DEBOUNCE`, backs off up to `MRF_RETAINED_RETRY_MAX_INTERVAL` while records remain, and falls back to `MRF_REPLAY_INTERVAL` when idle.
 
-While a record exists, the scanner sees the `FAILED` status but does not queue a second attempt: `queue_replica_delete_task` asks the journal (`owns`), skips the item, and wakes the replay loop. A version delete refused by object lock has its own backoff so it is not resent every scanner cycle.
+While a record exists, the scanner sees the `FAILED` status but does not queue a second attempt for the targets the record holds: `queue_replica_delete_task` asks the journal for them (`held_targets`) and wakes the replay loop. A version delete is left to the journal as a whole. A delete marker heal keeps the targets of its decision that the record does not hold and that have not completed (`heal_targets_outside_journal`), and is skipped when none is left. That is how a target added after the delete receives the marker while the journal is still retrying an earlier target. A version delete refused by object lock has its own backoff so it is not resent every scanner cycle.
 
 ### Source temporarily unavailable
 
@@ -153,7 +155,30 @@ A journaled delete in the same situation simply keeps its record for the next pa
 
 ### Target removed or replaced
 
-During replay, a target that is no longer in the configuration is handled by shape. For a delete marker the target is skipped, and the record retires when no target is left. For a version delete the target is settled as abandoned so the source version can be released.
+One rule decides whether the source still owes a target anything (`owed_target_arns`). A target is owed while an enabled rule replicates to it, or while a disabled rule names it and the target is still defined. A disabled rule is a pause: deletes already admitted for its target are still delivered, and re-enabling the rule resumes the rest. Any other target has been given up by the operator, whether or not its definition was kept.
+
+| The target's rule | The target | Owed | Stored status of an object version or a delete marker | Pending version delete |
+|---|---|---|---|---|
+| enabled | defined | yes | kept | delivered |
+| disabled | defined | yes | kept | delivered |
+| disabled | deleted | no | dropped | abandoned |
+| removed | defined or deleted | no | dropped | abandoned |
+
+The rule covers the per-target status of an object version as well as of a delete, and it is applied in three places:
+
+- The status writeback of a replication attempt drops the stored status of a target that is no longer owed, and records no result for it.
+- A journal replay skips a recorded target that is no longer owed and retires the record when none is left. This holds for the delete retry journal and for object entries in `mrf.bin` (`mrf_entry_for_owed_targets`), and for delete-marker entries there, including one that still has to remove a marker from a target. Without it a target that is unreachable but still defined would have its failure written back on every replay. An object entry may also carry a result that a synchronous target of the same write could not store yet. That result follows its own target, whatever happens to the targets the entry replays to.
+- The delete worker abandons a version delete pending on such a target.
+
+Dropping a target does not start a new replication generation. A result that another attempt, an in-memory retry or a journal entry decided before the drop is still recorded for the targets that are owed (`ObjectInfo::is_replication_generation`), and it does not put a dropped target back unless that target is owed again by then. The statuses are merged target by target when the result is stored (`merge_replication_target_statuses`), and no target decides over another. A target that is known not to be owed neither gets a result nor keeps its status, unless no other status is left. The status of a target that the result leaves out is otherwise kept, so a rule that was restored in between, or a configuration that cannot be read, keeps it. One rule decides, target by target, whether a result is superseded (`replication_result_superseded`): it is when the version records, for that target, a status that is neither the one it recorded when the attempt started nor the result's (a result without a status for the target expects it unchanged), or, for a stamp the result writes (the resync stamp, the target's version id or an expired-retention rejection), a value that is neither the expected one nor the result's. A status that is gone is not newer; the target was given up. A superseded result writes none of its stamps for the target, whether or not it has a status for it and whether or not the target is still owed, since a stale rejection or resync stamp would hold back work once its rule is restored. The version keeps its status; where it records none because only a stamp was newer, the status is decided like any other, since a stamp alone settles nothing. Otherwise every stamp is written, whatever becomes of the status. The commit and the filter of a carried result apply this rule, and a journaled writeback is replayed through the same commit. A change of the version itself supersedes the whole result.
+
+Every result of an attempt ends up on the version, or is superseded there, or belongs to a target that is known not to be owed. A result for which none of this holds, because the configuration could not be read, stays in the `mrf.bin` entry that repeats the work (`AttemptResults`). That includes a completed one: without its status and the version id the target assigned, a restored rule would find the target unreplicated. A synchronous attempt and a manual resync have no entry behind them. When such an attempt cannot tell what the version records, for example because its writeback failed or the source could not be read after a rejection, it journals its work: the state it was queued with is no evidence of what the version records.
+
+A stored status therefore disappears with the first writeback after the configuration change, not at the moment of the change. It is never dropped while the configuration or the target definitions cannot be read, and never when that would leave the version with no status at all. Until it is dropped, a `FAILED` left by the given-up target keeps the version's status at `FAILED` and the scanner requeues the version on every cycle. A version that no current rule replicates gets no attempt and keeps the status.
+
+When a rule names a given-up target again, the dropped statuses are not restored, except by work for the version that was still queued or journaled when the rule came back. Such a version has no status for that target, like a version written while the rule was absent: existing-object replication treats it as an existing object, and a rule without existing-object replication needs a resync.
+
+During replay, a target that is no longer owed is handled by shape. For a delete marker the target is skipped, and the record retires when no target is left. If the rule comes back while the record still waits for another target, the marker no longer has a status for the restored one. The heal leaves every target of the record to the journal, so the replay treats it as pending and delivers the marker. For a version delete the target is settled as abandoned so the source version can be released.
 
 When the ARN is the same but the fingerprint changed, for example an edited endpoint, the record is kept and a warning is logged. The replay never sends to an endpoint the record was not admitted for.
 
@@ -189,4 +214,5 @@ A resync walks every version for one target and re-drives it for that target, in
 - When a source delete marker is removed shortly after it was created, a detached task (`watch_and_purge_source_delete_marker`) removes the marker already delivered to the targets. Its intent is not durable across a process exit.
 - Replay is a single pass at a time for the whole cluster. The catch-up rate of a large delete backlog is bounded by it.
 - A delete marker whose only recorded target is gone, in a bucket where no rule replicates that delete any more, keeps its `FAILED` status. A delete marker written back with no replication status is removed from the source, so the stale status is kept instead.
-- Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete.
+- The replay of a prefix force delete from `mrf.bin` drives the targets recorded in the entry without consulting the owed-target rule.
+- Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete. A delete marker that is already `COMPLETED` on its recorded targets is not healed, so reaching a later target takes a resync.
