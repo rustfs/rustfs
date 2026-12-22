@@ -1251,11 +1251,14 @@ impl SetDisks {
     pub(in crate::set_disk) fn local_miss_has_mutation_hint(
         disks: &[Option<DiskStore>],
         errors: &[Option<DiskError>],
+        absence_cutoff_unanswered: u64,
         bucket: &str,
         object: &str,
     ) -> bool {
-        disks.iter().zip(errors).any(|(slot, error)| {
-            matches!(error, Some(DiskError::FileNotFound))
+        disks.iter().zip(errors).enumerate().any(|(idx, (slot, error))| {
+            let cut_off = (idx < u64::BITS as usize && (absence_cutoff_unanswered & (1u64 << idx)) != 0)
+                || (idx >= u64::BITS as usize && absence_cutoff_unanswered != 0 && matches!(error, Some(DiskError::Timeout)));
+            (matches!(error, Some(DiskError::FileNotFound)) || cut_off)
                 && slot.as_ref().is_some_and(|disk| {
                     disk.is_local() && crate::disk::os::metadata_mutation_retained(&disk.path().join(bucket).join(object))
                 })
@@ -4703,6 +4706,30 @@ mod tests {
         // the decision while the remaining five drives are still prepared.
         publish(&disks[0], bucket, transaction).await;
         assert_missing().await;
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_mutation_hint_recognizes_absence_cutoff_local_slots() {
+        let bucket = "recover-cutoff-hint";
+        let (_dirs, _store, disks) = fixture_with_drive_count(bucket, 6).await;
+        let disk_slots: Vec<Option<DiskStore>> = disks.iter().cloned().map(Some).collect();
+        let all_timeout = vec![Some(DiskError::Timeout); 6];
+        let cutoff_on_slot_5 = 1u64 << 5;
+
+        assert!(
+            !SetDisks::local_miss_has_mutation_hint(&disk_slots, &all_timeout, cutoff_on_slot_5, bucket, "object"),
+            "no retained lock means no mutation hint"
+        );
+        let retained = crate::disk::os::lookup_metadata_mutation_lock(&disks[5].path().join(bucket).join("object"));
+        assert!(
+            !SetDisks::local_miss_has_mutation_hint(&disk_slots, &all_timeout, 0, bucket, "object"),
+            "real timeout without absence cutoff must not trigger hint"
+        );
+        assert!(
+            SetDisks::local_miss_has_mutation_hint(&disk_slots, &all_timeout, cutoff_on_slot_5, bucket, "object"),
+            "absence-cutoff local slot retaining a mutation gate must trigger hint"
+        );
+        drop(retained);
     }
 
     #[tokio::test]

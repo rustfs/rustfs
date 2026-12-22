@@ -1562,6 +1562,39 @@ impl SetDisks {
             }
         };
         let metadata_fanout_complete = metadata_read.is_complete();
+        // Absence cutoffs leave slower drives unanswered and legacy readers see
+        // them as Timeout; capture observed absence before that conversion so
+        // the undecided-delete read guard still sees all-missing cutoffs and
+        // any cut-off local drive retaining a prepared delete gate.
+        let mut absence_cutoff_unanswered = 0u64;
+        let observed_all_not_found = if allow_absence_cutoff && !metadata_fanout_complete {
+            let mut saw_missing = false;
+            let mut all_missing = !metadata_read.slots.is_empty();
+            for (idx, slot) in metadata_read.slots.iter().enumerate() {
+                match &slot.result {
+                    None => {
+                        if idx < u64::BITS as usize {
+                            absence_cutoff_unanswered |= 1u64 << idx;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        if matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound) {
+                            saw_missing = true;
+                        } else if !matches!(err, DiskError::DiskNotFound) && !OBJECT_OP_IGNORED_ERRS.contains(err) {
+                            all_missing = false;
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {
+                        all_missing = false;
+                        break;
+                    }
+                }
+            }
+            all_missing && saw_missing
+        } else {
+            false
+        };
         // Keep the original cache exclusion even when only admission failed.
         let bypass_error_snapshot = !opts.suppress_read_repair && metadata_read.has_disk_error();
         let observed_disk_failure = bypass_error_snapshot && metadata_read.has_repair_evidence();
@@ -1571,6 +1604,7 @@ impl SetDisks {
         metadata_fanout_diagnostics.record(metadata_metrics_path);
         let mut metadata_resolve_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let mut quorum = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count);
+        let mut quorum_rescued = false;
         if Self::metadata_needs_quorum_rescue(&quorum, &errs) {
             let replies_updated = self
                 .rescue_bypassed_metadata_quorum_slots(
@@ -1587,6 +1621,7 @@ impl SetDisks {
             // Peer I/O belongs to recovery rather than metadata resolution.
             metadata_resolve_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
             if replies_updated {
+                quorum_rescued = true;
                 quorum = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count);
             }
         }
@@ -1626,10 +1661,10 @@ impl SetDisks {
                     && !opts.suppress_read_repair
                     && !opts.data_movement
                     && !opts.replication_request
-                    && Self::all_not_found_metadata(&errs)
+                    && (Self::all_not_found_metadata(&errs) || (observed_all_not_found && !quorum_rescued))
                     && crate::set_disk::DELETE_INFO_LOOKUP.try_with(|_| ()).is_err()
                     && crate::set_disk::get_object_read_policy() != crate::set_disk::GetObjectReadPolicy::CopySource
-                    && Self::local_miss_has_mutation_hint(&disks, &errs, bucket, object)
+                    && Self::local_miss_has_mutation_hint(&disks, &errs, absence_cutoff_unanswered, bucket, object)
                     && Self::local_miss_may_rollback(&disks, bucket, object, opts.expected_bucket_incarnation_id)
                         .boxed()
                         .await
