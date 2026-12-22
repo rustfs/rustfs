@@ -461,6 +461,11 @@ impl ECStore {
                 tokio::select! {
                     result = done_rx.recv() => {
                         quit = true;
+                        // Other participating pools can still have entries running. Drain their
+                        // local read guards before taking the movement gate, just as for stats.
+                        let _activation_guard = store
+                            .rebalance_activation_write_guard(Some(save_rebalance_id.as_ref()), "save terminal rebalance stats")
+                            .await?;
                         let movement_gate = store.ctx.data_movement_operation_gate();
                         let movement_guard = movement_gate.write().await;
                         let terminal_at = store.next_scanner_data_movement_update(OffsetDateTime::now_utc()).await;
@@ -982,12 +987,20 @@ impl ECStore {
 impl ECStore {
     #[tracing::instrument(level = "trace", skip(self))]
     pub async fn save_rebalance_stats(&self, pool_idx: usize, opt: RebalSaveOpt) -> Result<()> {
+        // Entries take activation (read) -> rebalance.bin (read) -> movement.
+        // Queue the activation writer first so new entries cannot starve this
+        // checkpoint and existing entries can still finish using the movement gate.
+        let _activation_guard = self.rebalance_activation_write_guard(None, "save rebalance stats").await?;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;
         self.save_rebalance_stats_inner(pool_idx, opt, None).await
     }
 
     pub async fn save_rebalance_stats_for_id(&self, pool_idx: usize, opt: RebalSaveOpt, expected_id: &str) -> Result<()> {
+        // Match the activation -> movement -> metadata order of stop and unscoped saves.
+        let _activation_guard = self
+            .rebalance_activation_write_guard(Some(expected_id), "save rebalance stats")
+            .await?;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;
         self.save_rebalance_stats_inner(pool_idx, opt, Some(expected_id)).await

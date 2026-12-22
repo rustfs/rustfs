@@ -65,12 +65,19 @@ pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
 pub use multipart_list_parts_quorum::fuzz_multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
+#[cfg(feature = "core")]
+pub use rustfs_scanner::fuzz_exports::fuzz_usage_cache_pages;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 #[cfg(feature = "core")]
 pub use storage_ranges::{fuzz_erasure_range_decode, fuzz_multipart_read_ranges};
 #[cfg(feature = "core")]
 pub use stream_integrity::{fuzz_compression_stream, fuzz_multipart_checksum};
+
+#[cfg(feature = "rustfs-data-usage")]
+mod usage_observation;
+#[cfg(feature = "rustfs-data-usage")]
+pub use usage_observation::fuzz_usage_observation;
 
 use std::sync::OnceLock;
 

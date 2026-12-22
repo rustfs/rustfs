@@ -16,6 +16,7 @@ use rustfs_audit::{AuditEntry, AuditError, AuditPipeline, AuditRegistry, AuditRu
 use rustfs_targets::SharedTarget;
 use rustfs_targets::testkit::MockTarget;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
 /// Builds a target whose `save()` always fails, used to exercise the dispatch
@@ -185,4 +186,50 @@ async fn audit_runtime_facade_replace_targets_commits_runtime_state() {
     let runtime_view = AuditRuntimeView::new(registry);
     assert_eq!(runtime_view.list_targets().await, vec!["primary:webhook".to_string()]);
     assert_eq!(replay_workers.read().await.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_runtime_facade_replace_releases_locks_before_target_close() {
+    let registry = Arc::new(Mutex::new(AuditRegistry::new()));
+    let replay_workers = Arc::new(RwLock::new(rustfs_targets::ReplayWorkerManager::new()));
+    let facade = AuditRuntimeFacade::new(registry.clone(), replay_workers.clone());
+    let old = MockTarget::new("old", "webhook");
+    old.set_block_on_close(true);
+    let old_observer = old.clone();
+    facade
+        .replace_targets(rustfs_targets::RuntimeActivation {
+            replay_workers: rustfs_targets::ReplayWorkerManager::new(),
+            targets: vec![Arc::new(old) as SharedTarget<rustfs_audit::AuditEntry>],
+        })
+        .await
+        .expect("initial replace should succeed");
+
+    let new = MockTarget::new("new", "webhook");
+    let replace_facade = facade.clone();
+    let replace = tokio::spawn(async move {
+        replace_facade
+            .replace_targets(rustfs_targets::RuntimeActivation {
+                replay_workers: rustfs_targets::ReplayWorkerManager::new(),
+                targets: vec![Arc::new(new) as SharedTarget<rustfs_audit::AuditEntry>],
+            })
+            .await
+    });
+    let close_started = old_observer.close_started();
+    tokio::time::timeout(Duration::from_secs(2), close_started.notified())
+        .await
+        .expect("old target close should start");
+
+    assert!(registry.try_lock().is_ok(), "registry lock must not be held during target close");
+    assert!(
+        replay_workers.try_read().is_ok(),
+        "replay worker lock must not be held during target close"
+    );
+    old_observer.close_gate().add_permits(1);
+    replace
+        .await
+        .expect("replace task should join")
+        .expect("replace should succeed");
+
+    let runtime_view = AuditRuntimeView::new(registry);
+    assert_eq!(runtime_view.list_targets().await, vec!["new:webhook".to_string()]);
 }
