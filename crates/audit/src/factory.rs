@@ -37,7 +37,7 @@ mod tests {
 
     fn amqp_base_config() -> KVS {
         let mut config = KVS::new();
-        config.insert(AMQP_URL.to_string(), "amqp://127.0.0.1:5672/%2f".to_string());
+        config.insert(AMQP_URL.to_string(), "amqp://broker.example.com:5672/%2f".to_string());
         config.insert(AMQP_EXCHANGE.to_string(), "rustfs.audit".to_string());
         config.insert(AMQP_ROUTING_KEY.to_string(), "audit".to_string());
         config.insert(AMQP_QUEUE_DIR.to_string(), String::new());
