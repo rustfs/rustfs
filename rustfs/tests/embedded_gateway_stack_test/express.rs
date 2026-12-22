@@ -651,6 +651,67 @@ async fn verify_adapter_route_floors_controls_and_session_mode(server: RustFSSer
     server.shutdown().await;
 }
 
+async fn send_s3_signed_with_headers(
+    endpoint: &str,
+    method: http::Method,
+    path: &str,
+    access_key: &str,
+    secret_key: &str,
+    extra_headers: &[(&str, &str)],
+    body: &'static [u8],
+) -> (u16, String) {
+    let authority = endpoint.strip_prefix("http://").expect("http endpoint");
+    let stream = tokio::net::TcpStream::connect(authority).await.expect("connect server");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let probe = http::Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header(http::header::HOST, authority)
+        .body(bytes::Bytes::new())
+        .expect("probe request");
+    let accepted = WireRequest::accept(probe, &Limits::default()).expect("valid authority host");
+    let stamp = AmzDate::parse(&chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()).expect("valid amz date");
+    let creds = SigningCredentials::new(access_key, secret_key.as_bytes()).expect("valid creds");
+    let scope = SigningScope::new(stamp.day(), "us-east-1", SigService::S3).expect("valid scope");
+    let mut signer = SigV4Signer::new(creds, scope);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::HOST, http::HeaderValue::from_str(authority).expect("host header"));
+    for (k, v) in extra_headers {
+        headers.insert(
+            http::HeaderName::from_bytes(k.as_bytes()).expect("valid header name"),
+            http::HeaderValue::from_str(v).expect("valid header value"),
+        );
+    }
+    let signing_req = SigningRequest::new(
+        &method,
+        path,
+        "",
+        &headers,
+        accepted.host().raw_for_signing(),
+        PayloadMode::Unsigned,
+        stamp,
+    );
+    let signed = signer.sign_headers(&signing_req).expect("sign s3 request");
+
+    let mut builder = hyper::Request::builder().method(method).uri(path);
+    for (k, v) in signed.headers() {
+        builder = builder.header(k, v);
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from_static(body)))
+        .expect("build s3 request");
+    let resp = sender.send_request(req).await.expect("send s3 request");
+    let status = resp.status().as_u16();
+    let resp_body = resp.into_body().collect().await.expect("collect body").to_bytes();
+    (status, String::from_utf8_lossy(&resp_body).into_owned())
+}
+
 async fn send_s3_control_signed(
     endpoint: &str,
     method: http::Method,
@@ -1416,21 +1477,47 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         .into_bytes();
     assert_eq!(copied_to_dir.as_ref(), b"gp-kms-bucket-key-body");
 
-    // Dir -> GP CopyObject must apply GP bucket default SSE-KMS + tags!
+    // Dir -> GP CopyObject must apply GP bucket default SSE-KMS + Bucket Key + requested checksum + tags
+    // without post-commit duplicate Bucket-Key header 500!
+    let expected_crc32 = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, b"top-secret-kms-payload")
+        .expect("compute expected CRC32")
+        .encoded;
     let dir_to_gp_copy = root
         .copy_object()
         .bucket(KMS_GP)
         .key("dir-to-gp-kms.txt")
         .copy_source(format!("{KMS_DIR}/secret.txt"))
+        .checksum_algorithm(aws_sdk_s3::types::ChecksumAlgorithm::Crc32)
         .tagging_directive(aws_sdk_s3::types::TaggingDirective::Replace)
         .tagging("env=prod")
         .send()
         .await
-        .expect("Dir->GP CopyObject through GP PutObject usecase");
+        .expect("Dir->GP CopyObject through GP PutObject usecase with Bucket Key and CRC32");
     assert_eq!(
         dir_to_gp_copy.server_side_encryption(),
         Some(&ServerSideEncryption::AwsKms),
         "Dir->GP CopyObject must apply GP SSE-KMS"
+    );
+    // Note: static_kms reports `supports_bucket_keys() == false`, so `bucket_key_enabled()` is
+    // None here; Bucket Key header de-duplication against `CopyObject::encode` +
+    // `append_extra_headers` is verified directly in `s3_express::tests`.
+    assert_eq!(
+        dir_to_gp_copy.copy_object_result().and_then(|r| r.checksum_crc32()),
+        Some(expected_crc32.as_str()),
+        "Dir->GP CopyObject must compute and return the requested CRC32 checksum"
+    );
+    let dir_to_gp_head = root
+        .head_object()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-kms.txt")
+        .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+        .send()
+        .await
+        .expect("head Dir->GP checksummed object");
+    assert_eq!(
+        dir_to_gp_head.checksum_crc32(),
+        Some(expected_crc32.as_str()),
+        "HeadObject must return the persisted Dir->GP CRC32 checksum"
     );
     let dir_to_gp_body = root
         .get_object()
@@ -1461,14 +1548,55 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         dir_to_gp_tags.tag_set()
     );
 
-    // Dir -> GP UploadPartCopy into an SSE-KMS GP MPU must encrypt parts properly so Complete + GetObject decrypts cleanly!
+    // Dir -> GP CopyObject must strip forged client checksums, snowball auto-extract, and RDMA headers.
+    let (forged_status, forged_body) = send_s3_signed_with_headers(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/{KMS_GP}/dir-to-gp-sanitized.txt"),
+        ROOT_ACCESS_KEY,
+        super::ROOT_SECRET_KEY,
+        &[
+            ("x-amz-copy-source", &format!("{KMS_DIR}/secret.txt")),
+            ("x-amz-checksum-crc32", "AAAAAA=="),
+            ("x-amz-meta-snowball-auto-extract", "true"),
+            ("x-amz-snowball-auto-extract", "true"),
+            ("x-amz-rdma-token", "forged-rdma-token"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        forged_status, 200,
+        "Dir->GP CopyObject with stripped forged headers must succeed: {forged_body}"
+    );
+    assert!(
+        !forged_body.contains("AAAAAA=="),
+        "Dir->GP CopyObject must never echo unverified client checksum headers: {forged_body}"
+    );
+    let sanitized_body = root
+        .get_object()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-sanitized.txt")
+        .send()
+        .await
+        .expect("get sanitized Dir->GP object")
+        .body
+        .collect()
+        .await
+        .expect("collect sanitized Dir->GP body")
+        .into_bytes();
+    assert_eq!(sanitized_body.as_ref(), b"top-secret-kms-payload");
+
+    // Dir -> GP UploadPartCopy into a checksummed SSE-KMS + Bucket-Key GP MPU must compute & validate
+    // the part checksum and return Bucket Key enabled without post-commit duplicate header 500!
     let gp_kms_mpu = root
         .create_multipart_upload()
         .bucket(KMS_GP)
         .key("dir-to-gp-mpu-kms.txt")
+        .checksum_algorithm(aws_sdk_s3::types::ChecksumAlgorithm::Crc32)
         .send()
         .await
-        .expect("create SSE-KMS GP MPU")
+        .expect("create checksummed SSE-KMS + Bucket-Key GP MPU")
         .upload_id()
         .expect("gp kms upload id")
         .to_owned();
@@ -1481,7 +1609,21 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         .copy_source(format!("{KMS_DIR}/secret.txt"))
         .send()
         .await
-        .expect("Dir->GP UploadPartCopy into SSE-KMS GP MPU");
+        .expect("Dir->GP UploadPartCopy into checksummed SSE-KMS + Bucket-Key GP MPU");
+    assert_eq!(
+        upc.server_side_encryption(),
+        Some(&ServerSideEncryption::AwsKms),
+        "Dir->GP UploadPartCopy must apply GP SSE-KMS"
+    );
+    let part_crc32 = upc
+        .copy_part_result()
+        .and_then(|r| r.checksum_crc32())
+        .expect("UploadPartCopy CRC32")
+        .to_owned();
+    assert_eq!(
+        part_crc32, expected_crc32,
+        "Dir->GP UploadPartCopy must compute the exact CRC32 required by the GP MPU"
+    );
     let part_etag = upc
         .copy_part_result()
         .and_then(|r| r.e_tag())
@@ -1497,13 +1639,14 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
                     aws_sdk_s3::types::CompletedPart::builder()
                         .part_number(1)
                         .e_tag(part_etag)
+                        .checksum_crc32(part_crc32)
                         .build(),
                 )
                 .build(),
         )
         .send()
         .await
-        .expect("complete SSE-KMS GP MPU populated via Dir->GP UploadPartCopy");
+        .expect("complete checksummed SSE-KMS + Bucket-Key GP MPU populated via Dir->GP UploadPartCopy");
     let mpu_body = root
         .get_object()
         .bucket(KMS_GP)
@@ -1518,6 +1661,93 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         .into_bytes();
     assert_eq!(mpu_body.as_ref(), b"top-secret-kms-payload");
 
+    // 9. Federated/OIDC Service Accounts carrying VERIFIED_FEDERATED_POLICY_CLAIM whose virtual
+    //    parent does not exist in built-in IAM `users` must succeed on BOTH live Express sessions
+    //    AND S3 Control requests (never rejected 403 by `iam.check_key(virtual_parent)`).
+    let fed_pol = rustfs_policy::policy::Policy::parse_config(
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["s3express:*"], "Resource": ["*"] },
+                { "Effect": "Allow", "Action": ["kms:*"], "Resource": ["*"] }
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("federated SA policy");
+    iam.set_policy("fed-express-pol", fed_pol)
+        .await
+        .expect("store federated SA policy");
+    let virtual_parent = "oidc-virtual-parent-99";
+    assert!(
+        iam.check_key(virtual_parent).await.expect("check virtual parent").0.is_none(),
+        "virtual OIDC parent must not exist in built-in IAM users"
+    );
+    let fed_claims = std::collections::HashMap::from([
+        ("iss".to_owned(), serde_json::json!("rustfs-oidc")),
+        ("oidc_provider".to_owned(), serde_json::json!("test-idp")),
+        ("sub".to_owned(), serde_json::json!("oidc-subject-99")),
+        ("x-rustfs-internal-oidc-virtual-parent".to_owned(), serde_json::json!(virtual_parent)),
+        ("x-rustfs-internal-federated-policy".to_owned(), serde_json::json!(true)),
+        ("policy".to_owned(), serde_json::json!("fed-express-pol")),
+    ]);
+    let (fed_sa_cred, _) = iam
+        .new_service_account(
+            virtual_parent,
+            None,
+            rustfs_iam::sys::NewServiceAccountOpts {
+                session_policy: None,
+                access_key: "fedexprsa01".to_owned(),
+                secret_key: USER_SECRET_KEY.to_owned(),
+                name: None,
+                description: None,
+                expiration: None,
+                allow_site_replicator_account: false,
+                claims: Some(fed_claims),
+                status: None,
+            },
+        )
+        .await
+        .expect("create verified federated service account");
+    let fed_client = s3_client(&endpoint, &fed_sa_cred.access_key, USER_SECRET_KEY);
+    let fed_sess = fed_client
+        .create_session()
+        .bucket(KMS_DIR)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("federated SA CreateSession must succeed")
+        .credentials()
+        .expect("federated SA session creds")
+        .clone();
+    let (fed_get_status, fed_get_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{KMS_DIR}/secret.txt"), &fed_sess, b"").await;
+    assert_eq!(
+        fed_get_status, 200,
+        "federated SA live Express session GetObject must succeed: {fed_get_body}"
+    );
+    assert_eq!(fed_get_body, "top-secret-kms-payload");
+    let (fed_ctrl_status, fed_ctrl_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::GET,
+        "/v20180820/accesspointfordirectory",
+        &fed_sa_cred.access_key,
+        USER_SECRET_KEY,
+        b"",
+    )
+    .await;
+    assert_eq!(
+        fed_ctrl_status, 200,
+        "federated SA S3 Control ListAccessPointsForDirectoryBuckets must succeed: {fed_ctrl_body}"
+    );
+    assert!(
+        fed_ctrl_body.contains("ListAccessPointsForDirectoryBucketsResult"),
+        "expected S3 Control XML payload: {fed_ctrl_body}"
+    );
+
     server.shutdown().await;
 }
 
@@ -1529,6 +1759,7 @@ fn express_kms_iam_copy_mpu_and_scoped_session_security() {
             ("RUSTFS_ZONE_ID", Some(MATRIX_ZONE_ID)),
             ("RUSTFS_SSE_S3_MASTER_KEY", Some(MATRIX_SSE_MASTER_KEY)),
             (rustfs_config::ENV_RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY, Some("true")),
+            (rustfs_config::ENV_RUSTFS_SSE_KMS_BUCKET_KEYS_ENABLE, Some("true")),
         ],
         verify_express_kms_iam_copy_mpu_and_scoped_session,
     );

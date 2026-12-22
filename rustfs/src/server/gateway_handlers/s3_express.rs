@@ -201,12 +201,17 @@ pub(super) async fn try_admit_express_session(
                     return Err(s3_error!(AccessDenied, "Parent credential for S3 Express session is expired or invalid"));
                 }
                 let is_oidc = claims.as_ref().is_some_and(rustfs_iam::sys::is_rustfs_oidc_claims);
-                if identity.credentials.is_service_account() || (identity.credentials.is_temp() && !is_oidc) {
-                    let parent_name = if !identity.credentials.parent_user.is_empty() {
-                        identity.credentials.parent_user.as_str()
-                    } else {
-                        payload.parent_user.as_deref().unwrap_or("")
-                    };
+                let live_claims = identity.credentials.claims.as_ref().or(claims.as_ref());
+                let parent_name = if !identity.credentials.parent_user.is_empty() {
+                    identity.credentials.parent_user.as_str()
+                } else {
+                    payload.parent_user.as_deref().unwrap_or("")
+                };
+                let is_verified_federated_sa = identity.credentials.is_service_account()
+                    && live_claims.is_some_and(|c| rustfs_iam::sys::is_verified_federated_service_account(c, parent_name));
+                if (identity.credentials.is_service_account() && !is_verified_federated_sa)
+                    || (identity.credentials.is_temp() && !is_oidc && !identity.credentials.is_service_account())
+                {
                     if !parent_name.is_empty() {
                         match iam.check_key(parent_name).await {
                             Ok((Some(parent_id), true)) if !parent_id.credentials.is_expired() => {
@@ -3810,6 +3815,75 @@ pub(super) async fn execute_copy_object(
     }
 }
 
+struct ComputedDirectoryToGeneralChecksum {
+    header_name: &'static str,
+    algorithm_name: String,
+    encoded: String,
+    checksum_type_header: Option<&'static str>,
+    checksum_crc32: Option<String>,
+    checksum_crc32c: Option<String>,
+    checksum_sha1: Option<String>,
+    checksum_sha256: Option<String>,
+    checksum_crc64nvme: Option<String>,
+}
+
+fn compute_directory_to_general_checksum(
+    checksum_type: rustfs_rio::ChecksumType,
+    bytes: &[u8],
+) -> S3Result<ComputedDirectoryToGeneralChecksum> {
+    let header_name = checksum_type
+        .key()
+        .ok_or_else(|| s3_error!(InvalidArgument, "Unsupported checksum algorithm"))?;
+    let computed = rustfs_rio::Checksum::new_from_data(checksum_type, bytes)
+        .ok_or_else(|| s3_error!(InternalError, "Failed to compute checksum for copied object"))?;
+    let encoded = computed.encoded;
+    let mut out = ComputedDirectoryToGeneralChecksum {
+        header_name,
+        algorithm_name: checksum_type.to_string(),
+        encoded: encoded.clone(),
+        checksum_type_header: checksum_type
+            .is(rustfs_rio::ChecksumType::FULL_OBJECT)
+            .then_some("FULL_OBJECT"),
+        checksum_crc32: None,
+        checksum_crc32c: None,
+        checksum_sha1: None,
+        checksum_sha256: None,
+        checksum_crc64nvme: None,
+    };
+    match checksum_type.base() {
+        rustfs_rio::ChecksumType::CRC32 => out.checksum_crc32 = Some(encoded),
+        rustfs_rio::ChecksumType::CRC32C => out.checksum_crc32c = Some(encoded),
+        rustfs_rio::ChecksumType::SHA1 => out.checksum_sha1 = Some(encoded),
+        rustfs_rio::ChecksumType::SHA256 => out.checksum_sha256 = Some(encoded),
+        rustfs_rio::ChecksumType::CRC64_NVME => out.checksum_crc64nvme = Some(encoded),
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn insert_computed_checksum_headers(headers: &mut HeaderMap, computed: &ComputedDirectoryToGeneralChecksum) -> S3Result<()> {
+    headers.insert(
+        HeaderName::from_static(computed.header_name),
+        HeaderValue::from_str(&computed.encoded).map_err(|_| s3_error!(InternalError, "Invalid computed checksum value"))?,
+    );
+    headers.insert(
+        HeaderName::from_static("x-amz-checksum-algorithm"),
+        HeaderValue::from_str(&computed.algorithm_name)
+            .map_err(|_| s3_error!(InternalError, "Invalid computed checksum algorithm"))?,
+    );
+    if let Some(checksum_type_header) = computed.checksum_type_header {
+        headers.insert(
+            HeaderName::from_static("x-amz-checksum-type"),
+            HeaderValue::from_static(checksum_type_header),
+        );
+    }
+    Ok(())
+}
+
+fn take_header_string(headers: &mut HeaderMap, name: &str) -> Option<String> {
+    headers.remove(name).and_then(|v| v.to_str().ok().map(str::to_owned))
+}
+
 fn normalize_directory_to_general_body_headers(headers: &mut HeaderMap, byte_len: usize) -> S3Result<()> {
     for name in [
         "x-amz-decoded-content-length",
@@ -3822,8 +3896,21 @@ fn normalize_directory_to_general_body_headers(headers: &mut HeaderMap, byte_len
         "x-amz-copy-source-if-none-match",
         "x-amz-copy-source-if-modified-since",
         "x-amz-copy-source-if-unmodified-since",
+        "x-amz-sdk-checksum-algorithm",
+        "x-amz-rdma-token",
     ] {
         headers.remove(name);
+    }
+    let strip_keys: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let key = name.as_str();
+            key.starts_with("x-amz-checksum-") || rustfs_utils::http::is_snowball_transport_key(key)
+        })
+        .cloned()
+        .collect();
+    for key in strip_keys {
+        headers.remove(key);
     }
     headers.insert(
         http::header::CONTENT_LENGTH,
@@ -3842,6 +3929,14 @@ pub(super) async fn execute_copy_from_directory_to_general(
 ) -> S3Result<Resp<dto::CopyObject>> {
     use crate::app::object::{DefaultObjectUsecase, PutObjectWriteInput};
 
+    let requested_checksum_type = input
+        .checksum_algorithm
+        .as_ref()
+        .map(|alg| rustfs_rio::ChecksumType::from_string(alg.as_str()));
+    if requested_checksum_type.is_some_and(|ct| !ct.is_set()) {
+        return Err(s3_error!(InvalidArgument, "Unsupported checksum algorithm"));
+    }
+
     let (principal, _, _, _) = caller_principal(&envelope);
     let snapshot = ExpressUsecase::read_snapshot(context.as_deref(), &source_target.bucket_name, source_key)
         .await
@@ -3859,6 +3954,13 @@ pub(super) async fn execute_copy_from_directory_to_general(
     let entry = snapshot.entry;
     let byte_len = bytes.len();
     let content_length = i64::try_from(byte_len).map_err(|_| s3_error!(EntityTooLarge))?;
+    let computed_checksum = requested_checksum_type
+        .map(|ct| compute_directory_to_general_checksum(ct, &bytes))
+        .transpose()?;
+    let mut checksum_headers = HeaderMap::new();
+    if let Some(ref computed) = computed_checksum {
+        insert_computed_checksum_headers(&mut checksum_headers, computed)?;
+    }
 
     let replace_metadata = input
         .metadata_directive
@@ -3932,7 +4034,7 @@ pub(super) async fn execute_copy_from_directory_to_general(
         content_length: Some(content_length),
         metadata,
         metadata_headers,
-        checksum_headers: Some(HeaderMap::new()),
+        checksum_headers: Some(checksum_headers),
         specific_if_none_match: input.if_none_match.as_deref().is_some_and(|v| v.trim() != "*"),
         object_lock_retain_until_date: retain_until,
         cache_control,
@@ -3953,19 +4055,43 @@ pub(super) async fn execute_copy_from_directory_to_general(
         object_lock_mode: input.object_lock_mode.map(|v| v.as_str().to_owned()),
         storage_class: input.storage_class.map(|v| v.as_str().to_owned()),
         website_redirect_location: input.website_redirect_location,
-        checksum_algorithm: input.checksum_algorithm.map(|v| v.as_str().to_owned()),
+        checksum_algorithm: computed_checksum.as_ref().map(|c| c.algorithm_name.clone()),
+        checksum_crc32: computed_checksum.as_ref().and_then(|c| c.checksum_crc32.clone()),
+        checksum_crc32c: computed_checksum.as_ref().and_then(|c| c.checksum_crc32c.clone()),
+        checksum_sha1: computed_checksum.as_ref().and_then(|c| c.checksum_sha1.clone()),
+        checksum_sha256: computed_checksum.as_ref().and_then(|c| c.checksum_sha256.clone()),
+        checksum_crc64nvme: computed_checksum.as_ref().and_then(|c| c.checksum_crc64nvme.clone()),
         ..Default::default()
     };
 
     let output = Box::pin(DefaultObjectUsecase::with_context(context).execute_put_object(envelope, put_input)).await?;
-    let extra_headers = output.headers;
+    Ok(project_dir_to_gp_copy_output(output))
+}
+
+fn project_dir_to_gp_copy_output(output: crate::app::object_usecase::PutObjectWriteOutput) -> Resp<dto::CopyObject> {
+    let mut extra_headers = output.headers;
     let bucket_key_enabled = extra_headers
-        .get("x-amz-server-side-encryption-bucket-key-enabled")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<bool>().ok());
-    Ok(Resp::new(dto::CopyObjectOutput {
+        .remove(rustfs_sse::BUCKET_KEY_HEADER)
+        .and_then(|v| v.to_str().ok().and_then(|s| s.parse::<bool>().ok()));
+    let checksum_md5 = take_header_string(&mut extra_headers, "x-amz-checksum-md5");
+    let checksum_sha512 = take_header_string(&mut extra_headers, "x-amz-checksum-sha512");
+    let checksum_xxhash3 = take_header_string(&mut extra_headers, "x-amz-checksum-xxhash3");
+    let checksum_xxhash64 = take_header_string(&mut extra_headers, "x-amz-checksum-xxhash64");
+    let checksum_xxhash128 = take_header_string(&mut extra_headers, "x-amz-checksum-xxhash128");
+    let has_any_checksum = output.checksum_crc32.is_some()
+        || output.checksum_crc32c.is_some()
+        || output.checksum_sha1.is_some()
+        || output.checksum_sha256.is_some()
+        || output.checksum_crc64nvme.is_some()
+        || checksum_md5.is_some()
+        || checksum_sha512.is_some()
+        || checksum_xxhash3.is_some()
+        || checksum_xxhash64.is_some()
+        || checksum_xxhash128.is_some();
+    Resp::new(dto::CopyObjectOutput {
         e_tag: output.e_tag.as_deref().map(dto_values::stored_etag),
         version_id: output.version_id,
+        expiration: output.expiration.map(OpaqueString::from),
         last_modified: Some(unix_ts(now_unix_secs())),
         server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
         ssekms_key_id: output.ssekms_key_id,
@@ -3977,9 +4103,15 @@ pub(super) async fn execute_copy_from_directory_to_general(
         checksum_sha1: output.checksum_sha1,
         checksum_sha256: output.checksum_sha256,
         checksum_crc64nvme: output.checksum_crc64nvme,
+        checksum_md5,
+        checksum_sha512,
+        checksum_xxhash3,
+        checksum_xxhash64,
+        checksum_xxhash128,
+        checksum_type: has_any_checksum.then(|| dto::ChecksumType::FULL_OBJECT.as_str().to_owned()),
         ..Default::default()
     })
-    .with_extra_headers(extra_headers))
+    .with_extra_headers(extra_headers)
 }
 
 pub(super) async fn execute_upload_part_copy_from_directory_to_general(
@@ -3992,6 +4124,20 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartTarget, UploadPartWriteInput};
     use crate::storage_api::server::directory_copy::{MultipartOperations, StorageError, StorageObjectOptions};
 
+    struct GeneralRecordedUpload {
+        bucket: String,
+        key: String,
+        user_defined: HashMap<String, String>,
+    }
+    impl rustfs_gateway_types::RecordedUpload for GeneralRecordedUpload {
+        fn bucket(&self) -> &str {
+            &self.bucket
+        }
+        fn key(&self) -> &str {
+            &self.key
+        }
+    }
+
     let _part_num = usize::try_from(input.part_number)
         .ok()
         .filter(|&n| (1..=10_000).contains(&n))
@@ -4000,17 +4146,18 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     let store = current_object_store_handle_for_context(context.as_deref())
         .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
     let dst_opts = StorageObjectOptions::default();
-    // Resolve destination upload existence BEFORE buffering up to 5 GiB of directory source bytes.
-    let _ = rustfs_gateway_types::resolve_upload_async(&input.upload_id, &input.bucket, &input.key, |id| {
+    // Resolve destination upload existence and checksum settings BEFORE buffering up to 5 GiB of directory source bytes.
+    let (_, recorded_upload) = rustfs_gateway_types::resolve_upload_async(&input.upload_id, &input.bucket, &input.key, |id| {
         let store = &store;
         let dst_opts = &dst_opts;
         let bucket = input.bucket.as_str();
         let key = input.key.as_str();
         async move {
             match store.get_multipart_info(bucket, key, id, dst_opts).await {
-                Ok(_) => Ok(Some(ExpressRecordedUpload {
+                Ok(mp_info) => Ok(Some(GeneralRecordedUpload {
                     bucket: bucket.to_owned(),
                     key: key.to_owned(),
+                    user_defined: mp_info.user_defined,
                 })),
                 Err(StorageError::InvalidUploadID(..)) => Ok(None),
                 Err(err) => Err(crate::error::ApiError::from(err).into()),
@@ -4020,6 +4167,27 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     .await
     .map_err(|e: S3Error| e)?
     .map_err(|rejection| S3Error::with_message(S3ErrorCode::NoSuchUpload, rejection.reason()))?;
+
+    let multipart_checksum_type = if let Some(alg) = recorded_upload
+        .user_defined
+        .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+        .filter(|alg| !alg.is_empty())
+    {
+        let ct = rustfs_rio::ChecksumType::from_string_with_obj_type(
+            alg,
+            recorded_upload
+                .user_defined
+                .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE)
+                .map(String::as_str)
+                .unwrap_or_default(),
+        );
+        if !ct.is_set() {
+            return Err(s3_error!(InternalError, "Invalid stored multipart checksum algorithm"));
+        }
+        Some(ct)
+    } else {
+        None
+    };
 
     let (principal, _, _, _) = caller_principal(&envelope);
     let snapshot = ExpressUsecase::read_snapshot(context.as_deref(), &source_target.bucket_name, source_key)
@@ -4037,10 +4205,19 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     let bytes = snapshot.collect(range, &principal).await.map_err(express_err_to_s3_error)?;
     let byte_len = bytes.len();
     let content_length = i64::try_from(byte_len).map_err(|_| s3_error!(EntityTooLarge))?;
-    envelope.mutate_headers(|headers| normalize_directory_to_general_body_headers(headers, byte_len))?;
+    let computed_checksum = multipart_checksum_type
+        .map(|ct| compute_directory_to_general_checksum(ct, &bytes))
+        .transpose()?;
+    envelope.mutate_headers(|headers| {
+        normalize_directory_to_general_body_headers(headers, byte_len)?;
+        if let Some(ref computed) = computed_checksum {
+            insert_computed_checksum_headers(headers, computed)?;
+        }
+        Ok::<(), S3Error>(())
+    })?;
 
     // Route through the full general-purpose UploadPart usecase so destination MPU encryption
-    // (SSE-S3, SSE-KMS + Bucket Key, SSE-C), quota, bucket generation guard, and audit apply.
+    // (SSE-S3, SSE-KMS + Bucket Key, SSE-C), checksums, quota, bucket generation guard, and audit apply.
     let part_input = UploadPartWriteInput {
         target: UploadPartTarget::Gateway {
             bucket: input.bucket,
@@ -4053,27 +4230,37 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
         trailing_headers: None,
         frame_trailers: None,
         content_md5: None,
-        checksum_algorithm: None,
-        checksum_crc32: None,
-        checksum_crc32c: None,
-        checksum_crc64nvme: None,
-        checksum_sha1: None,
-        checksum_sha256: None,
+        checksum_algorithm: computed_checksum.as_ref().map(|c| c.algorithm_name.clone()),
+        checksum_crc32: computed_checksum.as_ref().and_then(|c| c.checksum_crc32.clone()),
+        checksum_crc32c: computed_checksum.as_ref().and_then(|c| c.checksum_crc32c.clone()),
+        checksum_crc64nvme: computed_checksum.as_ref().and_then(|c| c.checksum_crc64nvme.clone()),
+        checksum_sha1: computed_checksum.as_ref().and_then(|c| c.checksum_sha1.clone()),
+        checksum_sha256: computed_checksum.as_ref().and_then(|c| c.checksum_sha256.clone()),
         sse_customer_algorithm: input.sse_customer_algorithm,
         sse_customer_key: input.sse_customer_key.map(|v| v.expose_secret().to_owned()),
         sse_customer_key_md5: input.sse_customer_key_md5,
     };
     let output =
         Box::pin(DefaultMultipartUsecase::with_context(context).execute_upload_part_with_audit(envelope, part_input)).await?;
+    project_dir_to_gp_upload_part_copy_output(output)
+}
+
+fn project_dir_to_gp_upload_part_copy_output(
+    output: crate::app::multipart_usecase::UploadPartWriteOutput,
+) -> S3Result<Resp<dto::UploadPartCopy>> {
     let etag = output
         .e_tag
         .as_deref()
         .ok_or_else(|| s3_error!(InternalError, "UploadPartCopy from directory to general bucket missing ETag"))?;
-    let extra_headers = output.headers;
+    let mut extra_headers = output.headers;
     let bucket_key_enabled = extra_headers
-        .get("x-amz-server-side-encryption-bucket-key-enabled")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<bool>().ok());
+        .remove(rustfs_sse::BUCKET_KEY_HEADER)
+        .and_then(|v| v.to_str().ok().and_then(|s| s.parse::<bool>().ok()));
+    let checksum_md5 = take_header_string(&mut extra_headers, "x-amz-checksum-md5");
+    let checksum_sha512 = take_header_string(&mut extra_headers, "x-amz-checksum-sha512");
+    let checksum_xxhash3 = take_header_string(&mut extra_headers, "x-amz-checksum-xxhash3");
+    let checksum_xxhash64 = take_header_string(&mut extra_headers, "x-amz-checksum-xxhash64");
+    let checksum_xxhash128 = take_header_string(&mut extra_headers, "x-amz-checksum-xxhash128");
     Ok(Resp::new(dto::UploadPartCopyOutput {
         e_tag: dto_values::stored_etag(etag),
         last_modified: Some(unix_ts(now_unix_secs())),
@@ -4087,6 +4274,11 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
         checksum_sha1: output.checksum_sha1,
         checksum_sha256: output.checksum_sha256,
         checksum_crc64nvme: output.checksum_crc64nvme,
+        checksum_md5,
+        checksum_sha512,
+        checksum_xxhash3,
+        checksum_xxhash64,
+        checksum_xxhash128,
         ..Default::default()
     })
     .with_extra_headers(extra_headers))
@@ -4410,5 +4602,163 @@ mod projected_read_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dir_to_gp_header_normalization_strips_unsafe_headers_and_computes_verified_checksums() {
+        let mut headers = HeaderMap::new();
+        for (k, v) in [
+            ("x-amz-checksum-crc32", "AAAAAA=="),
+            ("x-amz-checksum-sha256", "forged"),
+            ("x-amz-checksum-algorithm", "SHA256"),
+            ("x-amz-checksum-type", "FULL_OBJECT"),
+            ("x-amz-sdk-checksum-algorithm", "CRC32"),
+            ("x-amz-meta-snowball-auto-extract", "true"),
+            ("x-amz-snowball-auto-extract", "true"),
+            ("x-amz-meta-snowball-prefix", "untar/"),
+            ("x-amz-rdma-token", "rdma-123"),
+            ("x-amz-copy-source", "dir--use1-az1--x-s3/obj"),
+            ("x-amz-meta-keep", "ok"),
+        ] {
+            headers.insert(
+                HeaderName::from_bytes(k.as_bytes()).expect("name"),
+                HeaderValue::from_str(v).expect("val"),
+            );
+        }
+        normalize_directory_to_general_body_headers(&mut headers, 11).expect("normalize");
+        assert_eq!(headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some("11"));
+        assert_eq!(headers.get("x-amz-meta-keep").and_then(|v| v.to_str().ok()), Some("ok"));
+        for stripped in [
+            "x-amz-checksum-crc32",
+            "x-amz-checksum-sha256",
+            "x-amz-checksum-algorithm",
+            "x-amz-checksum-type",
+            "x-amz-sdk-checksum-algorithm",
+            "x-amz-meta-snowball-auto-extract",
+            "x-amz-snowball-auto-extract",
+            "x-amz-meta-snowball-prefix",
+            "x-amz-rdma-token",
+            "x-amz-copy-source",
+        ] {
+            assert!(!headers.contains_key(stripped), "{stripped} must be stripped");
+        }
+
+        let payload = b"hello world";
+        let crc32_full = compute_directory_to_general_checksum(
+            rustfs_rio::ChecksumType::from_string_with_obj_type("CRC32", "FULL_OBJECT"),
+            payload,
+        )
+        .expect("crc32 full");
+        assert_eq!(crc32_full.header_name, "x-amz-checksum-crc32");
+        assert_eq!(crc32_full.checksum_type_header, Some("FULL_OBJECT"));
+        assert_eq!(crc32_full.checksum_crc32.as_deref(), Some(crc32_full.encoded.as_str()));
+        insert_computed_checksum_headers(&mut headers, &crc32_full).expect("insert headers");
+        assert_eq!(
+            headers.get("x-amz-checksum-crc32").and_then(|v| v.to_str().ok()),
+            Some(crc32_full.encoded.as_str())
+        );
+        assert_eq!(headers.get("x-amz-checksum-type").and_then(|v| v.to_str().ok()), Some("FULL_OBJECT"));
+
+        let sha512 = compute_directory_to_general_checksum(rustfs_rio::ChecksumType::SHA512, payload).expect("sha512");
+        assert_eq!(sha512.header_name, "x-amz-checksum-sha512");
+        assert_eq!(sha512.checksum_type_header, None);
+        assert!(sha512.checksum_crc32.is_none());
+    }
+
+    #[test]
+    fn dir_to_gp_output_projection_encodes_bucket_key_and_extended_checksums_without_duplicate_header_error() {
+        use rustfs_gateway_core::codec::OperationCodec;
+        use rustfs_gateway_core::{MetaView, TargetKind};
+        use rustfs_gateway_http::{Limits, WireRequest};
+        use rustfs_gateway_types::NamePolicy;
+
+        let req = http::Request::builder()
+            .method(http::Method::PUT)
+            .uri("/gp-bucket/dst.txt")
+            .header(http::header::HOST, "s3.example.com")
+            .body(())
+            .expect("valid request");
+        let wire = WireRequest::accept(req, &Limits::default()).expect("wire request");
+        let meta = MetaView::addressed_with(&wire, TargetKind::Object, None, &NamePolicy::default()).expect("meta");
+
+        // 1. CopyObject projection with Bucket Key + extended SHA-512 + non-typed EC block size header.
+        let mut put_headers = HeaderMap::new();
+        put_headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+        put_headers.insert(HeaderName::from_static("x-amz-checksum-sha512"), HeaderValue::from_static("c2hhNTEy"));
+        put_headers.insert(HeaderName::from_static("x-amz-ec-block-size"), HeaderValue::from_static("1048576"));
+        let copy_resp = project_dir_to_gp_copy_output(crate::app::object_usecase::PutObjectWriteOutput {
+            e_tag: Some("deadbeef".to_owned()),
+            server_side_encryption: Some("aws:kms".to_owned()),
+            ssekms_key_id: Some("kms-key-1".to_owned()),
+            expiration: Some(r#"expiry-date="Fri, 21 Dec 2029 00:00:00 GMT", rule-id="r1""#.to_owned()),
+            checksum_crc32: Some("AAAAAA==".to_owned()),
+            headers: put_headers,
+            ..Default::default()
+        });
+        let (answer, status, extra_headers, positions) = copy_resp.into_encoding_parts();
+        let output = match answer {
+            rustfs_gateway_core::Answer::Settled(output) => output,
+            _ => panic!("expected settled CopyObjectOutput"),
+        };
+        assert_eq!(output.bucket_key_enabled, Some(true));
+        assert_eq!(output.checksum_sha512.as_deref(), Some("c2hhNTEy"));
+        assert_eq!(output.checksum_type.as_deref(), Some("FULL_OBJECT"));
+        let mut encoded = <dto::CopyObject as OperationCodec>::encode_with_order(output, &meta, status, positions.as_deref())
+            .expect("CopyObject encode");
+        encoded
+            .append_extra_headers(extra_headers)
+            .expect("Bucket Key and extended checksum headers must not collide with CopyObject encoder");
+        let bk_values: Vec<&str> = encoded
+            .headers
+            .get_all(rustfs_sse::BUCKET_KEY_HEADER)
+            .iter()
+            .map(|v| v.to_str().expect("ascii"))
+            .collect();
+        assert_eq!(bk_values, vec!["true"]);
+        assert_eq!(encoded.headers.get("x-amz-ec-block-size").and_then(|v| v.to_str().ok()), Some("1048576"));
+        assert!(encoded.headers.get("x-amz-checksum-sha512").is_none());
+
+        // 2. UploadPartCopy projection with Bucket Key + extended SHA-512 header.
+        let mut part_headers = HeaderMap::new();
+        part_headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+        part_headers.insert(HeaderName::from_static("x-amz-checksum-sha512"), HeaderValue::from_static("c2hhNTEy"));
+        let upc_resp = project_dir_to_gp_upload_part_copy_output(crate::app::multipart_usecase::UploadPartWriteOutput {
+            e_tag: Some("partetag1".to_owned()),
+            size: 11,
+            version_id: None,
+            upload_id: "upload-1".to_owned(),
+            part_number: 1,
+            checksum_crc32: Some("AAAAAA==".to_owned()),
+            checksum_crc32c: None,
+            checksum_crc64nvme: None,
+            checksum_sha1: None,
+            checksum_sha256: None,
+            server_side_encryption: Some("aws:kms".to_owned()),
+            ssekms_key_id: Some("kms-key-1".to_owned()),
+            sse_customer_algorithm: None,
+            sse_customer_key_md5: None,
+            headers: part_headers,
+        })
+        .expect("UploadPartCopy projection");
+        let (answer, status, extra_headers, positions) = upc_resp.into_encoding_parts();
+        let output = match answer {
+            rustfs_gateway_core::Answer::Settled(output) => output,
+            _ => panic!("expected settled UploadPartCopyOutput"),
+        };
+        assert_eq!(output.bucket_key_enabled, Some(true));
+        assert_eq!(output.checksum_sha512.as_deref(), Some("c2hhNTEy"));
+        let mut encoded = <dto::UploadPartCopy as OperationCodec>::encode_with_order(output, &meta, status, positions.as_deref())
+            .expect("UploadPartCopy encode");
+        encoded
+            .append_extra_headers(extra_headers)
+            .expect("Bucket Key and extended checksum headers must not collide with UploadPartCopy encoder");
+        let bk_values: Vec<&str> = encoded
+            .headers
+            .get_all(rustfs_sse::BUCKET_KEY_HEADER)
+            .iter()
+            .map(|v| v.to_str().expect("ascii"))
+            .collect();
+        assert_eq!(bk_values, vec!["true"]);
+        assert!(encoded.headers.get("x-amz-checksum-sha512").is_none());
     }
 }

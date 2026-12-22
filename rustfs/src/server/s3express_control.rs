@@ -302,9 +302,14 @@ async fn resolve_control_credentials(
 
     let claims = user.credentials.claims.clone().unwrap_or_default();
     let is_oidc = rustfs_iam::sys::is_rustfs_oidc_claims(&claims);
+    let is_verified_federated_sa = user.credentials.is_service_account()
+        && rustfs_iam::sys::is_verified_federated_service_account(&claims, &user.credentials.parent_user);
     let mut groups = user.credentials.groups.clone();
-    // Verify active parent_user and adopt live parent groups for service accounts and non-federated STS sessions.
-    if (user.credentials.is_service_account() || (user.credentials.is_temp() && !is_oidc))
+    // Verify active parent_user and adopt live parent groups for non-federated service accounts
+    // and non-federated STS sessions. Verified federated/OIDC service accounts carry a virtual
+    // parent_user that does not exist in built-in IAM `users`.
+    if ((user.credentials.is_service_account() && !is_verified_federated_sa)
+        || (user.credentials.is_temp() && !is_oidc && !user.credentials.is_service_account()))
         && !user.credentials.parent_user.is_empty()
     {
         let parent_is_root = root_cred

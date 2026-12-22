@@ -3596,6 +3596,12 @@ fn is_valid_verified_federated_policy(claims: &HashMap<String, Value>, parent_us
         })
 }
 
+/// Returns `true` when `claims` belong to a verified federated/OIDC service account
+/// whose virtual `parent_user` does not exist in built-in IAM `users`.
+pub fn is_verified_federated_service_account(claims: &HashMap<String, Value>, parent_user: &str) -> bool {
+    is_valid_verified_federated_policy(claims, parent_user)
+}
+
 fn federated_policy_boundary(claims: &HashMap<String, Value>) -> Result<Option<Policy>> {
     let Some(boundary) = claims.get(FEDERATED_POLICY_BOUNDARY_CLAIM) else {
         return Ok(None);
