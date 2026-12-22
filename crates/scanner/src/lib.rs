@@ -62,6 +62,15 @@ pub mod data_usage_define;
 #[cfg(feature = "e2e-test-hooks")]
 #[doc(hidden)]
 pub mod e2e_barrier;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_exports {
+    /// Exercise the production `pagesV1` usage-cache envelope decoder, CDC page encoder,
+    /// and `VerifiedBackupPages` state without panicking.
+    pub fn fuzz_usage_cache_pages(data: &[u8]) {
+        crate::data_usage_define::fuzz_usage_cache_pages(data);
+    }
+}
 pub mod error;
 mod heal_completion;
 mod lifecycle_cache;

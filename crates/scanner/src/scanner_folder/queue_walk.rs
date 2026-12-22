@@ -304,6 +304,12 @@ impl FolderScanner {
             if listing.found_object_metadata {
                 return Ok(true);
             }
+            if self.classify_missing_erasure_metadata(ctx, folder).await?
+                == super::MissingErasureMetadataDisposition::ProvenUnhealableOrphan
+            {
+                self.record_unhealable_orphan_erasure_data(folder);
+                return Ok(true);
+            }
             // Earlier namespace siblings may have completed, but none
             // can certify coverage of this unresolved parent object.
             self.coverage_gap |= listing.forward_sweep;
@@ -420,11 +426,13 @@ mod tests {
             failed_object_paths_seen: HashSet::new(),
             failed_by_age: None,
             resolved_failed_object_paths: HashSet::new(),
+            orphan_erasure_paths_seen: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
             pacing_debt: PacingDebt::default(),
             node_admission: None,
             disks: Vec::new(),
             disks_quorum: 0,
+            set_drive_count: None,
             usage_updates: Some(ScannerUsageUpdates::new(update_tx, "bucket".to_string())),
             checkpoint_tx: None,
             checkpoint_ancestors: Vec::new(),
@@ -662,11 +670,13 @@ mod tests {
             failed_object_paths_seen: HashSet::new(),
             failed_by_age: None,
             resolved_failed_object_paths: HashSet::new(),
+            orphan_erasure_paths_seen: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
             pacing_debt: PacingDebt::default(),
             node_admission: None,
             disks: Vec::new(),
             disks_quorum: 0,
+            set_drive_count: None,
             usage_updates: Some(ScannerUsageUpdates::new(update_tx, "bucket".to_string())),
             checkpoint_tx: None,
             checkpoint_ancestors: Vec::new(),
