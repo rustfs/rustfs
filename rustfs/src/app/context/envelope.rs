@@ -504,6 +504,10 @@ impl RequestEnvelope {
         &self.headers
     }
 
+    pub(crate) fn mutate_headers<T>(&mut self, f: impl FnOnce(&mut HeaderMap) -> T) -> T {
+        f(&mut self.headers)
+    }
+
     /// `None` means the request is anonymous.
     pub fn credentials(&self) -> Option<&RequestCredentials> {
         self.credentials.as_ref()

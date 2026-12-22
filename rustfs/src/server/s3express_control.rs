@@ -281,8 +281,9 @@ async fn resolve_control_credentials(
         return Err(ExpressError::ExpiredToken("Caller credentials are expired or invalid".into()));
     }
 
-    // Strictly verify STS x-amz-security-token on temporary credentials!
-    if user.credentials.is_temp() {
+    // Strictly verify STS x-amz-security-token on temporary STS credentials (service accounts carry
+    // an internal JWT in `session_token` and therefore have `is_temp() == true`, so exclude them).
+    if user.credentials.is_temp() && !user.credentials.is_service_account() {
         let Some(tok) = presented_sts_token else {
             return Err(ExpressError::InvalidToken(
                 "Missing required x-amz-security-token for temporary STS credentials".into(),
@@ -300,6 +301,31 @@ async fn resolve_control_credentials(
     }
 
     let claims = user.credentials.claims.clone().unwrap_or_default();
+    let is_oidc = rustfs_iam::sys::is_rustfs_oidc_claims(&claims);
+    let mut groups = user.credentials.groups.clone();
+    // Verify active parent_user and adopt live parent groups for service accounts and non-federated STS sessions.
+    if (user.credentials.is_service_account() || (user.credentials.is_temp() && !is_oidc))
+        && !user.credentials.parent_user.is_empty()
+    {
+        let parent_is_root = root_cred
+            .as_ref()
+            .is_some_and(|root| constant_time_eq(user.credentials.parent_user.as_bytes(), root.access_key.as_bytes()));
+        if !parent_is_root {
+            match iam.check_key(&user.credentials.parent_user).await {
+                Ok((Some(parent_id), true)) if !parent_id.credentials.is_expired() => {
+                    groups = parent_id.credentials.groups;
+                }
+                Ok(_) => {
+                    return Err(ExpressError::AccessDenied(
+                        "Parent user for caller credential is inactive or deleted".into(),
+                    ));
+                }
+                Err(_) => {
+                    return Err(ExpressError::ServiceUnavailable("IAM service unavailable".into()));
+                }
+            }
+        }
+    }
     let has_scoped_policy_or_boundary = claims.contains_key("sessionPolicy")
         || claims.contains_key("sessionPolicy-extracted")
         || claims.contains_key("x-rustfs-internal-federated-policy")
@@ -307,7 +333,7 @@ async fn resolve_control_credentials(
     let is_owner = root_cred.as_ref().is_some_and(|root| {
         !user.credentials.parent_user.is_empty()
             && constant_time_eq(user.credentials.parent_user.as_bytes(), root.access_key.as_bytes())
-            && !rustfs_iam::sys::is_rustfs_oidc_claims(&claims)
+            && !is_oidc
             && !has_scoped_policy_or_boundary
     });
     let secret = user.credentials.secret_key.clone();
@@ -317,7 +343,7 @@ async fn resolve_control_credentials(
             access_key: access_key.to_owned(),
             is_owner,
             claims,
-            groups: user.credentials.groups,
+            groups,
             is_https,
         },
     ))
@@ -592,17 +618,6 @@ where
         Err(err) => return xml_error_response(&err, &request_id),
     };
 
-    let store = match current_object_store_handle_for_context(ctx_ref) {
-        Some(s) => s,
-        None => {
-            return xml_error_response(&ExpressError::ServiceUnavailable("Storage backend unavailable".into()), &request_id);
-        }
-    };
-    let engine = match get_or_init_express_engine(ctx_ref).await {
-        Ok(e) => e,
-        Err(err) => return xml_error_response(&err, &request_id),
-    };
-
     // Stream-bounded body read (strictly capped at 2 MiB even under chunked transfer encoding!)
     tokio::pin!(body);
     let mut raw_body = Vec::new();
@@ -632,6 +647,18 @@ where
     if let Err(err) = verify_sigv4_signature(&parts, &body_bytes, &sig_params, &secret_key) {
         return xml_error_response(&err, &request_id);
     }
+
+    // Only initialize ExpressEngine / sync ECStore AFTER full SigV4 signature verification succeeds.
+    let store = match current_object_store_handle_for_context(ctx_ref) {
+        Some(s) => s,
+        None => {
+            return xml_error_response(&ExpressError::ServiceUnavailable("Storage backend unavailable".into()), &request_id);
+        }
+    };
+    let engine = match get_or_init_express_engine(ctx_ref).await {
+        Ok(e) => e,
+        Err(err) => return xml_error_response(&err, &request_id),
+    };
 
     if let Err(err) = sync_from_ecstore(&store, &engine).await {
         return xml_error_response(&err, &request_id);
@@ -704,13 +731,6 @@ where
             }
         }
         S3ControlRoute::DeleteAccessPoint { name } => {
-            let alias = engine
-                .state
-                .read()
-                .access_points
-                .get(&(account_id.clone(), name.clone()))
-                .map(|ap| ap.alias.clone())
-                .unwrap_or_else(|| name.clone());
             let res = distributed_commit(
                 &store,
                 &engine,
@@ -720,8 +740,12 @@ where
                 },
             )
             .await;
-            if res.is_ok() {
-                engine.sessions.bump_access_point_scope(&alias, u64::MAX);
+            if let Ok(rustfs_s3express::state::CommandResult::AccessPointDeleted {
+                alias,
+                min_scope_version,
+            }) = &res
+            {
+                engine.sessions.bump_access_point_scope(alias, *min_scope_version);
                 if let Err(err) = publish_revocation_watermark(&store, &engine).await {
                     return xml_error_response(&err, &request_id);
                 }

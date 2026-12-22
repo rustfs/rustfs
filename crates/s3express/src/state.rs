@@ -857,6 +857,10 @@ pub enum CommandResult {
         arn: String,
         alias: String,
     },
+    AccessPointDeleted {
+        alias: String,
+        min_scope_version: u64,
+    },
 }
 
 /// Snapshot-isolated `ListObjectsV2` page result.
@@ -896,6 +900,10 @@ pub struct ZonalStateMachine {
     pub access_points: BTreeMap<(String, String), AccessPointRecord>,
     /// Index from access point alias -> `(account_id, name)`.
     pub access_point_aliases: BTreeMap<String, (String, String)>,
+    /// Monotonic minimum `scope_version` floor per access point alias so deleting an access point
+    /// revokes old sessions without permanently bricking recreated access points of the same name.
+    #[serde(default)]
+    pub access_point_scope_floors: BTreeMap<String, u64>,
     /// Legacy v7 records and private effects produced by apply(). The v8
     /// publisher converts new effects to operation ownership before a CAS.
     /// A v7 reader requires this field, so omission also fences old writers.
@@ -1441,6 +1449,9 @@ impl ZonalStateMachine {
                 let alias = record.alias.clone();
                 let mut rec = record;
                 rec.arn = arn.clone();
+                let floor = self.access_point_scope_floors.get(&alias).copied().unwrap_or(0);
+                rec.scope_version = rec.scope_version.max(floor).max(1);
+                self.access_point_scope_floors.insert(alias.clone(), rec.scope_version);
                 self.access_point_aliases.insert(alias.clone(), map_key.clone());
                 self.access_points.insert(map_key, rec);
                 CommandResult::AccessPointCreated { arn, alias }
@@ -1452,7 +1463,18 @@ impl ZonalStateMachine {
                     .remove(&map_key)
                     .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
                 self.access_point_aliases.remove(&removed.alias);
-                CommandResult::Empty
+                let next_floor = self
+                    .access_point_scope_floors
+                    .get(&removed.alias)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(removed.scope_version)
+                    .saturating_add(1);
+                self.access_point_scope_floors.insert(removed.alias.clone(), next_floor);
+                CommandResult::AccessPointDeleted {
+                    alias: removed.alias,
+                    min_scope_version: next_floor,
+                }
             }
             ZonalCommand::PutAccessPointPolicy {
                 account_id,
@@ -1465,6 +1487,8 @@ impl ZonalStateMachine {
                     .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
                 ap.policy_json = Some(policy_json);
                 ap.scope_version = ap.scope_version.saturating_add(1);
+                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
+                self.access_point_scope_floors.insert(alias, ver);
                 CommandResult::Empty
             }
             ZonalCommand::DeleteAccessPointPolicy { account_id, name } => {
@@ -1474,6 +1498,8 @@ impl ZonalStateMachine {
                     .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
                 ap.policy_json = None;
                 ap.scope_version = ap.scope_version.saturating_add(1);
+                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
+                self.access_point_scope_floors.insert(alias, ver);
                 CommandResult::Empty
             }
             ZonalCommand::PutAccessPointScope { account_id, name, scope } => {
@@ -1484,6 +1510,8 @@ impl ZonalStateMachine {
                     .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
                 ap.scope = Some(scope);
                 ap.scope_version = ap.scope_version.saturating_add(1);
+                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
+                self.access_point_scope_floors.insert(alias, ver);
                 CommandResult::Empty
             }
             ZonalCommand::DeleteAccessPointScope { account_id, name } => {
@@ -1493,6 +1521,8 @@ impl ZonalStateMachine {
                     .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
                 ap.scope = None;
                 ap.scope_version = ap.scope_version.saturating_add(1);
+                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
+                self.access_point_scope_floors.insert(alias, ver);
                 CommandResult::Empty
             }
             ZonalCommand::TagResource { resource_arn, tags } => {
@@ -3916,5 +3946,134 @@ mod tests {
         let decoded: ZonalStateMachine = serde_json::from_slice(&json_bytes).expect("ZonalStateMachine JSON decode");
         assert_eq!(decoded.access_points.len(), 1);
         assert_eq!(decoded.buckets.values().next().unwrap().rename_idempotency.len(), 1);
+    }
+
+    #[test]
+    fn delete_and_recreate_access_point_revokes_old_sessions_without_bricking_new_ones() {
+        use crate::session::{IssueSessionRequest, SessionManager, SessionMode};
+        let mut sm = ZonalStateMachine::default();
+        let pool_a1 = Uuid::new_v4();
+        let inst = Uuid::new_v4();
+        let bkt = "ap-recreate--use1-az4--x-s3".to_owned();
+        let ap_name = "reusable--use1-az4--xa-s3".to_owned();
+        sm.apply(
+            1,
+            ZonalCommand::CreateDirectoryBucket {
+                bucket_name: bkt.clone(),
+                bucket_instance_id: inst,
+                account_id: "111122223333".into(),
+                region: "us-east-1".into(),
+                zone_id: "use1-az4".into(),
+                primary_pool_uuid: pool_a1,
+                allowed_pool_uuids: vec![pool_a1],
+                topology_epoch: 1,
+                tags: BTreeMap::new(),
+                now_unix: 1000,
+            },
+        )
+        .unwrap();
+        let make_ap = || AccessPointRecord {
+            name: ap_name.clone(),
+            alias: ap_name.clone(),
+            arn: format!("arn:aws:s3express:us-east-1:111122223333:accesspoint/{ap_name}"),
+            account_id: "111122223333".into(),
+            region: "us-east-1".into(),
+            bucket_name: bkt.clone(),
+            bucket_instance_id: inst,
+            zone_id: "use1-az4".into(),
+            created_at_unix: 1010,
+            policy_json: None,
+            scope: None,
+            scope_version: 1,
+            tags: BTreeMap::new(),
+        };
+        sm.apply(2, ZonalCommand::CreateAccessPoint { record: make_ap() }).unwrap();
+        assert_eq!(sm.access_points[&("111122223333".into(), ap_name.clone())].scope_version, 1);
+
+        let cluster_id = Uuid::new_v4();
+        let sessions = SessionManager::new(cluster_id, [9u8; 32]);
+        sessions
+            .confirm_revocation_watermark(None, 1020)
+            .expect("confirm initial watermark");
+        let issue = |scope_version: u64| {
+            sessions
+                .issue(IssueSessionRequest {
+                    parent_principal: "alice".into(),
+                    parent_user: None,
+                    parent_is_root: false,
+                    parent_groups: None,
+                    parent_claims: None,
+                    parent_expiration_unix: None,
+                    account_id: "111122223333".into(),
+                    region: "us-east-1".into(),
+                    bucket_name: bkt.clone(),
+                    bucket_instance_id: inst,
+                    zone_id: "use1-az4".into(),
+                    access_point_alias: Some(ap_name.clone()),
+                    mode: SessionMode::ReadWrite,
+                    encryption: crate::session::SessionEncryptionSpec::default(),
+                    policy_epoch: 0,
+                    scope_version,
+                    now_unix: 1020,
+                    ttl_secs: None,
+                })
+                .unwrap()
+        };
+        let old_sess = issue(1);
+
+        let deleted = sm
+            .apply(
+                3,
+                ZonalCommand::DeleteAccessPoint {
+                    account_id: "111122223333".into(),
+                    name: ap_name.clone(),
+                },
+            )
+            .unwrap();
+        let min_scope = match deleted {
+            CommandResult::AccessPointDeleted {
+                alias,
+                min_scope_version,
+            } => {
+                assert_eq!(alias, ap_name);
+                min_scope_version
+            }
+            other => panic!("expected AccessPointDeleted, got {other:?}"),
+        };
+        assert_eq!(min_scope, 2);
+        sessions.bump_access_point_scope(&ap_name, min_scope);
+
+        let aad = crate::session::SealedTokenAad {
+            cluster_id,
+            account_id: "111122223333".into(),
+            region: "us-east-1".into(),
+            bucket_instance_id: inst,
+            zone_id: "use1-az4".into(),
+            access_point_alias: Some(ap_name.clone()),
+        };
+        assert!(
+            matches!(
+                sessions.verify(&old_sess.session_token, Some(&old_sess.access_key_id), &aad, Some(1025)),
+                Err(ExpressError::AccessDenied(_))
+            ),
+            "session from deleted AP must be revoked"
+        );
+
+        // Recreate AP with the SAME name: must advance scope_version above persisted floor (2),
+        // keeping old_sess rejected while allowing fresh sessions!
+        sm.apply(4, ZonalCommand::CreateAccessPoint { record: make_ap() }).unwrap();
+        let new_ver = sm.access_points[&("111122223333".into(), ap_name.clone())].scope_version;
+        assert_eq!(new_ver, 2);
+        assert!(matches!(
+            sessions.verify(&old_sess.session_token, Some(&old_sess.access_key_id), &aad, Some(1030)),
+            Err(ExpressError::AccessDenied(_))
+        ));
+        let new_sess = issue(new_ver);
+        assert!(
+            sessions
+                .verify(&new_sess.session_token, Some(&new_sess.access_key_id), &aad, Some(1030))
+                .is_ok(),
+            "new session on recreated AP must succeed"
+        );
     }
 }

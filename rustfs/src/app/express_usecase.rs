@@ -1434,6 +1434,56 @@ async fn directory_bucket_present(
     Ok(engine.is_active_directory_bucket(bucket))
 }
 
+/// Enforce IAM KMS action (`kms:GenerateDataKey` / `kms:Decrypt`) for an S3 Express request
+/// envelope against the exact caller credential (`cred.access_key`), live groups, sealed claims,
+/// and request conditions.
+pub(crate) async fn authorize_express_kms_action(
+    envelope: &crate::app::RequestEnvelope,
+    action: rustfs_policy::policy::action::KmsAction,
+    kms_key_id: &str,
+) -> Result<(), ExpressError> {
+    use rustfs_policy::policy::Args;
+    use rustfs_policy::policy::action::Action;
+
+    let Some(info) = envelope.req_info() else {
+        return Err(ExpressError::AccessDenied("Missing caller identity".into()));
+    };
+    let Some(cred) = info.cred.as_ref() else {
+        return Err(ExpressError::AccessDenied(
+            "Anonymous access cannot use SSE-KMS on directory buckets".into(),
+        ));
+    };
+    let has_policy_boundary = cred.claims.as_ref().is_some_and(rustfs_iam::sys::claims_have_policy_boundary);
+    if info.is_owner && cred.parent_user.is_empty() && !has_policy_boundary {
+        return Ok(());
+    }
+    let Some(iam) = crate::runtime_sources::current_iam_handle() else {
+        return Err(ExpressError::AccessDenied("IAM subsystem unavailable".into()));
+    };
+    let conditions = crate::storage::authorization::resource_free_condition_values(envelope, cred);
+    let claims = cred.claims.clone().unwrap_or_default();
+    // Always evaluate against `cred.access_key` (never replacing a scoped STS/service-account key
+    // with `cred.parent_user`) so IAM enforces session policies, federated boundaries, groups, and claims.
+    let allowed = iam
+        .is_allowed(&Args {
+            account: cred.access_key.as_str(),
+            groups: &cred.groups,
+            action: Action::KmsAction(action),
+            bucket: "",
+            object: kms_key_id,
+            conditions: &conditions,
+            is_owner: false,
+            claims: &claims,
+            deny_only: false,
+        })
+        .await;
+    if allowed {
+        Ok(())
+    } else {
+        Err(ExpressError::AccessDenied("Caller lacks required KMS key permission".into()))
+    }
+}
+
 /// High-level Directory Bucket operations facade invoked by gateway handlers & S3 Control dispatch.
 pub(crate) struct ExpressUsecase;
 
@@ -1796,6 +1846,7 @@ impl ExpressUsecase {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn put_or_append_object(
         context: Option<&AppContext>,
+        kms_envelope: &crate::app::RequestEnvelope,
         bucket_name: &str,
         key: &str,
         write_offset_bytes: Option<u64>,
@@ -1830,6 +1881,16 @@ impl ExpressUsecase {
             requested_kms_key_id.as_deref(),
             requested_bucket_key,
         )?;
+        // Re-verify `kms:GenerateDataKey` against the authoritative post-sync resolved write
+        // encryption right before sealing so a concurrent `PutBucketEncryption` upgrade during
+        // body buffering cannot bypass KMS authorization (TOCTOU guard).
+        if eff_alg == DirectorySseAlgorithm::AwsKms {
+            let key_id = eff_kms
+                .as_deref()
+                .ok_or_else(|| ExpressError::AccessDenied("Missing KMS key identifier for SSE-KMS directory write".into()))?;
+            authorize_express_kms_action(kms_envelope, rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction, key_id)
+                .await?;
+        }
 
         let seg_checksum_raw = match (checksum_algorithm, expected_checksum_b64) {
             (Some(alg), Some(exp)) => Some(alg.verify_base64(&body, exp)?),
@@ -2102,6 +2163,7 @@ impl ExpressUsecase {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_multipart_upload(
         context: Option<&AppContext>,
+        kms_envelope: &crate::app::RequestEnvelope,
         bucket_name: &str,
         key: &str,
         content_type: String,
@@ -2127,6 +2189,13 @@ impl ExpressUsecase {
             requested_kms_key_id.as_deref(),
             requested_bucket_key,
         )?;
+        if eff_alg == DirectorySseAlgorithm::AwsKms {
+            let key_id = eff_kms
+                .as_deref()
+                .ok_or_else(|| ExpressError::AccessDenied("Missing KMS key identifier for SSE-KMS multipart upload".into()))?;
+            authorize_express_kms_action(kms_envelope, rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction, key_id)
+                .await?;
+        }
         let upload_id = format!("exp-{}", Uuid::new_v4());
         let record = MultipartUploadRecord {
             upload_id: upload_id.clone(),
@@ -2148,8 +2217,10 @@ impl ExpressUsecase {
     }
 
     /// UploadPart on a directory bucket (returns `(etag, checksum_algorithm, checksum_raw)` and cleans up on commit error).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn upload_part(
         context: Option<&AppContext>,
+        kms_envelope: &crate::app::RequestEnvelope,
         bucket_name: &str,
         upload_id: &str,
         part_number: u32,
@@ -2163,6 +2234,14 @@ impl ExpressUsecase {
         let (bucket, upload) =
             with_active_bucket(&engine, bucket_name, |b| (BucketSettings::from(b), b.uploads.get(upload_id).cloned()))?;
         let upload = upload.ok_or_else(|| ExpressError::NoSuchUpload(upload_id.to_owned()))?;
+        if upload.encryption_algorithm == DirectorySseAlgorithm::AwsKms {
+            let key_id = upload
+                .kms_key_id
+                .as_deref()
+                .ok_or_else(|| ExpressError::AccessDenied("Missing KMS key identifier on SSE-KMS multipart upload".into()))?;
+            authorize_express_kms_action(kms_envelope, rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction, key_id)
+                .await?;
+        }
 
         // An individually checksummed part must be verified even when initiation
         // did not request an aggregate checksum. Never reinterpret a digest as
@@ -2604,15 +2683,27 @@ impl ExpressUsecase {
         let opts = get_opts(source_bucket, source_key, source_version.map(str::to_owned), None, &HeaderMap::new())
             .await
             .map_err(|e| map_copy_source_storage_error(source_bucket, source_key, e))?;
-        let src_info = store
-            .get_object_info(source_bucket, source_key, &opts)
+        // Pin the exact prepared source object before authorizing `kms:Decrypt` and binding the
+        // Bucket-Key reader so concurrent overwrites cannot create a TOCTOU window.
+        let prepared = Box::pin(store.prepare_get_object_reader(source_bucket, source_key, range, HeaderMap::new(), &opts))
             .await
             .map_err(|e| map_copy_source_storage_error(source_bucket, source_key, e))?;
-        crate::storage::sse::authorize_sse_kms_object_read(read_principal, &src_info.user_defined)
-            .await
-            .map_err(|err| ExpressError::AccessDenied(err.to_string()))?;
-        let reader = store
-            .get_object_reader(source_bucket, source_key, range, HeaderMap::new(), &opts)
+        {
+            let prepared_info = prepared.object_info();
+            if prepared_info.delete_marker {
+                let err = if opts.version_id.is_none() {
+                    StorageError::ObjectNotFound(source_bucket.to_owned(), source_key.to_owned())
+                } else {
+                    StorageError::MethodNotAllowed
+                };
+                return Err(map_copy_source_storage_error(source_bucket, source_key, err));
+            }
+            crate::storage::sse::authorize_sse_kms_object_read(read_principal, &prepared_info.user_defined)
+                .await
+                .map_err(|err| ExpressError::AccessDenied(err.to_string()))?;
+        }
+        let prepared = crate::storage::sse::bind_bucket_key_reader(prepared, read_principal);
+        let (reader, _source_cancel_guard) = Box::pin(prepared.into_reader_for_copy())
             .await
             .map_err(|e| map_copy_source_storage_error(source_bucket, source_key, e))?;
         let info = reader.object_info;
@@ -2697,6 +2788,15 @@ impl ExpressUsecase {
         // The alias currently equals the AP name and shares the bucket namespace.
         ensure_directory_name_available(&store, &engine, name).await?;
         let arn = directory_access_point_arn(&bucket.region, account_id, name);
+        let scope_version = engine
+            .state
+            .read()
+            .access_point_scope_floors
+            .get(name)
+            .copied()
+            .unwrap_or(0)
+            .max(engine.sessions.access_point_min_scope(name))
+            .max(1);
         let record = AccessPointRecord {
             name: name.to_owned(),
             alias: name.to_owned(),
@@ -2709,7 +2809,7 @@ impl ExpressUsecase {
             created_at_unix: now_unix_secs(),
             policy_json: None,
             scope,
-            scope_version: 1,
+            scope_version,
             tags,
         };
         let res = distributed_commit(&store, &engine, ZonalCommand::CreateAccessPoint { record }).await?;

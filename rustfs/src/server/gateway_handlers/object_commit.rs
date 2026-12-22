@@ -192,12 +192,14 @@ impl Served for dto::CopyObject {
                     if src_ver.as_deref().is_some_and(|version| version != "null") {
                         return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
                     }
+                    let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
                     return Box::pin(super::s3_express::execute_copy_from_directory_to_general(
-                        context.as_deref(),
+                        context,
                         envelope,
                         &src_target,
                         src_k,
                         request.into_input(),
+                        retain_until_offset,
                     ))
                     .await;
                 }
@@ -311,7 +313,7 @@ impl Served for dto::UploadPartCopy {
                         return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
                     }
                     return Box::pin(super::s3_express::execute_upload_part_copy_from_directory_to_general(
-                        context.as_deref(),
+                        context,
                         envelope,
                         &src_target,
                         src_k,

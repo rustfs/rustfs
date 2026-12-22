@@ -32,7 +32,7 @@ use crate::app::express_usecase::{
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_iam_handle, current_object_store_handle_for_context, current_region,
 };
-use crate::storage_api::server::directory_copy::{SseKmsPrincipal, SseKmsPrincipalExt as _, resource_free_condition_values};
+use crate::storage_api::server::directory_copy::{SseKmsPrincipal, SseKmsPrincipalExt as _};
 use crate::storage_api::server::http::access::ReqInfo;
 use crate::storage_api::server::http::access::access_owned::object_commit::CopySourceObject;
 use base64_simd::STANDARD as BASE64;
@@ -191,29 +191,53 @@ pub(super) async fn try_admit_express_session(
     let claims = payload.parent_claims.clone();
     let has_policy_boundary = claims.as_ref().is_some_and(rustfs_iam::sys::claims_have_policy_boundary);
     let is_owner = payload.parent_is_root && payload.parent_user.is_none() && !has_policy_boundary;
-    if !is_owner && let Some(iam) = current_iam_handle() {
+    if !is_owner {
+        let Some(iam) = current_iam_handle() else {
+            return Err(s3_error!(ServiceUnavailable, "IAM subsystem unavailable"));
+        };
         match iam.check_key(&payload.parent_principal).await {
             Ok((Some(identity), true)) => {
-                if !identity.credentials.is_service_account() && !identity.credentials.is_temp() {
-                    // Regular IAM user: adopt live group memberships immediately so added denies
-                    // and removed grants take effect without waiting for session expiry.
-                    groups = identity.credentials.groups;
-                } else if identity.credentials.is_service_account() {
-                    if !identity.credentials.parent_user.is_empty()
-                        && let Ok((Some(parent_id), true)) = iam.check_key(&identity.credentials.parent_user).await
-                    {
-                        groups = parent_id.credentials.groups;
+                if !identity.credentials.is_valid() || identity.credentials.is_expired() {
+                    return Err(s3_error!(AccessDenied, "Parent credential for S3 Express session is expired or invalid"));
+                }
+                let is_oidc = claims.as_ref().is_some_and(rustfs_iam::sys::is_rustfs_oidc_claims);
+                if identity.credentials.is_service_account() || (identity.credentials.is_temp() && !is_oidc) {
+                    let parent_name = if !identity.credentials.parent_user.is_empty() {
+                        identity.credentials.parent_user.as_str()
+                    } else {
+                        payload.parent_user.as_deref().unwrap_or("")
+                    };
+                    if !parent_name.is_empty() {
+                        match iam.check_key(parent_name).await {
+                            Ok((Some(parent_id), true)) if !parent_id.credentials.is_expired() => {
+                                // Adopt live parent groups so group grants/denies take effect immediately.
+                                groups = parent_id.credentials.groups;
+                            }
+                            Ok(_) => {
+                                return Err(s3_error!(AccessDenied, "Parent user for S3 Express session is inactive or deleted"));
+                            }
+                            Err(_) => {
+                                return Err(s3_error!(ServiceUnavailable, "IAM subsystem unavailable"));
+                            }
+                        }
                     } else if identity.credentials.groups.is_some() {
                         groups = identity.credentials.groups;
                     }
+                } else if !identity.credentials.is_temp() {
+                    // Regular IAM user: adopt live group memberships immediately so added denies
+                    // and removed grants take effect without waiting for session expiry.
+                    groups = identity.credentials.groups;
                 } else if identity.credentials.groups.is_some() {
                     groups = identity.credentials.groups;
                 }
             }
-            Ok((Some(_), false)) => {
-                return Err(s3_error!(AccessDenied, "Parent credential for S3 Express session is no longer active"));
+            Ok((Some(_), false)) | Ok((None, _)) => {
+                // Fail closed for disabled/deleted users, deleted service accounts, and generation-revoked STS sessions.
+                return Err(s3_error!(
+                    AccessDenied,
+                    "Parent credential for S3 Express session is no longer active or has been revoked"
+                ));
             }
-            Ok((None, _)) => {}
             Err(_) => {
                 return Err(s3_error!(ServiceUnavailable, "IAM subsystem unavailable"));
             }
@@ -565,41 +589,9 @@ async fn authorize_express_fallback(envelope: &RequestEnvelope, bucket: Option<&
 }
 
 async fn authorize_express_kms(envelope: &RequestEnvelope, action: KmsAction, kms_key_id: &str) -> S3Result<()> {
-    let Some(info) = envelope.req_info() else {
-        return Err(s3_error!(AccessDenied, "Missing caller identity"));
-    };
-    let Some(cred) = info.cred.as_ref() else {
-        return Err(s3_error!(AccessDenied, "Anonymous access cannot use SSE-KMS on directory buckets"));
-    };
-    let has_policy_boundary = cred.claims.as_ref().is_some_and(rustfs_iam::sys::claims_have_policy_boundary);
-    if info.is_owner && cred.parent_user.is_empty() && !has_policy_boundary {
-        return Ok(());
-    }
-    let Some(iam) = current_iam_handle() else {
-        return Err(s3_error!(AccessDenied, "IAM subsystem unavailable"));
-    };
-    let conditions = resource_free_condition_values(envelope, cred);
-    let claims = cred.claims.clone().unwrap_or_default();
-    // Always evaluate against `cred.access_key` (never replacing a scoped STS/service-account key
-    // with `cred.parent_user`) so IAM enforces session policies, federated boundaries, groups, and claims.
-    let allowed = iam
-        .is_allowed(&Args {
-            account: cred.access_key.as_str(),
-            groups: &cred.groups,
-            action: Action::KmsAction(action),
-            bucket: "",
-            object: kms_key_id,
-            conditions: &conditions,
-            is_owner: false,
-            claims: &claims,
-            deny_only: false,
-        })
-        .await;
-    if allowed {
-        Ok(())
-    } else {
-        Err(s3_error!(AccessDenied, "Caller lacks required KMS key permission"))
-    }
+    crate::app::express_usecase::authorize_express_kms_action(envelope, action, kms_key_id)
+        .await
+        .map_err(express_err_to_s3_error)
 }
 
 async fn authorize_directory_entry_kms_decrypt(envelope: &RequestEnvelope, entry: &DirectoryObjectEntry) -> S3Result<()> {
@@ -635,12 +627,10 @@ async fn authorize_express_write_kms(
     requested_bucket_key: Option<bool>,
     session_encryption: Option<&SessionEncryptionSpec>,
 ) -> S3Result<()> {
-    let Ok((encryption, lifetime_bound_kms_key)) =
+    let (encryption, lifetime_bound_kms_key) =
         ExpressUsecase::select_active_bucket(context, bucket_name, |b| (b.encryption.clone(), b.lifetime_bound_kms_key.clone()))
             .await
-    else {
-        return Ok(());
-    };
+            .map_err(express_err_to_s3_error)?;
     let (effective_alg, effective_kms, _) = rustfs_s3express::encryption::resolve_and_validate_write_encryption(
         &encryption,
         lifetime_bound_kms_key.as_deref(),
@@ -2464,6 +2454,7 @@ pub(super) async fn execute_put_object(
 
     let res = ExpressUsecase::put_or_append_object(
         context,
+        &envelope,
         &target.bucket_name,
         input.key.as_str(),
         write_offset_bytes,
@@ -3158,6 +3149,7 @@ pub(super) async fn execute_create_multipart_upload(
     let user_metadata: BTreeMap<String, String> = input.metadata.into_iter().collect();
     let (upload_id, eff_sse, eff_kms, eff_bkey) = ExpressUsecase::create_multipart_upload(
         context,
+        &envelope,
         &target.bucket_name,
         input.key.as_str(),
         content_type,
@@ -3287,9 +3279,10 @@ pub(super) async fn execute_upload_part(
         (None, None) if input.checksum_spec.is_none() => None,
         _ => return Err(s3_error!(InvalidRequest, "UploadPart requires a supported checksum header or trailer")),
     };
-    let (etag, cs_alg, cs_raw) = ExpressUsecase::upload_part(context, &target.bucket_name, &upload_id, part_num, body, expected)
-        .await
-        .map_err(express_err_to_s3_error)?;
+    let (etag, cs_alg, cs_raw) =
+        ExpressUsecase::upload_part(context, &envelope, &target.bucket_name, &upload_id, part_num, body, expected)
+            .await
+            .map_err(express_err_to_s3_error)?;
     let (c32, c32c, c64, s1, s256) = split_part_checksum_b64(cs_alg, cs_raw.as_deref());
     let checksum_spec = c32
         .as_deref()
@@ -3770,6 +3763,7 @@ pub(super) async fn execute_copy_object(
 
     let res = ExpressUsecase::put_or_append_object(
         context,
+        &envelope,
         &dest_target.bucket_name,
         input.key.as_str(),
         None,
@@ -3816,20 +3810,40 @@ pub(super) async fn execute_copy_object(
     }
 }
 
+fn normalize_directory_to_general_body_headers(headers: &mut HeaderMap, byte_len: usize) -> S3Result<()> {
+    for name in [
+        "x-amz-decoded-content-length",
+        "content-md5",
+        "x-amz-content-sha256",
+        "x-amz-trailer",
+        "x-amz-copy-source",
+        "x-amz-copy-source-range",
+        "x-amz-copy-source-if-match",
+        "x-amz-copy-source-if-none-match",
+        "x-amz-copy-source-if-modified-since",
+        "x-amz-copy-source-if-unmodified-since",
+    ] {
+        headers.remove(name);
+    }
+    headers.insert(
+        http::header::CONTENT_LENGTH,
+        HeaderValue::from_str(&byte_len.to_string()).map_err(|_| s3_error!(InvalidArgument, "Invalid copied content length"))?,
+    );
+    Ok(())
+}
+
 pub(super) async fn execute_copy_from_directory_to_general(
-    context: Option<&AppContext>,
-    envelope: RequestEnvelope,
+    context: Option<Arc<AppContext>>,
+    mut envelope: RequestEnvelope,
     source_target: &DirectoryTarget,
     source_key: &str,
     input: dto::CopyObjectInput,
+    retain_until_offset: Option<i32>,
 ) -> S3Result<Resp<dto::CopyObject>> {
-    use crate::app::storage_api::access::{apply_bucket_generation_guard, replication_request_authorized};
-    use crate::app::storage_api::options::copy_dst_opts_with_replication_authorization;
-    use crate::error::ApiError;
-    use crate::storage_api::server::directory_copy::{ObjectIO, StoragePutObjReader};
+    use crate::app::object::{DefaultObjectUsecase, PutObjectWriteInput};
 
     let (principal, _, _, _) = caller_principal(&envelope);
-    let snapshot = ExpressUsecase::read_snapshot(context, &source_target.bucket_name, source_key)
+    let snapshot = ExpressUsecase::read_snapshot(context.as_deref(), &source_target.bucket_name, source_key)
         .await
         .map_err(express_err_to_s3_error)?;
     authorize_directory_entry_kms_decrypt(&envelope, &snapshot.entry).await?;
@@ -3843,76 +3857,151 @@ pub(super) async fn execute_copy_from_directory_to_general(
     )?;
     let bytes = snapshot.collect(None, &principal).await.map_err(express_err_to_s3_error)?;
     let entry = snapshot.entry;
+    let byte_len = bytes.len();
+    let content_length = i64::try_from(byte_len).map_err(|_| s3_error!(EntityTooLarge))?;
 
-    let store = current_object_store_handle_for_context(context)
-        .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
-    let mut user_defined = HashMap::new();
-    let replace = input
+    let replace_metadata = input
         .metadata_directive
         .as_ref()
         .is_some_and(|d| d.as_str().eq_ignore_ascii_case("REPLACE"));
-    if replace {
-        if let Some(ct) = input.content_type {
-            user_defined.insert("content-type".to_owned(), ct);
+    let replace_tagging = input
+        .tagging_directive
+        .as_ref()
+        .is_some_and(|d| d.as_str().eq_ignore_ascii_case("REPLACE"));
+    let retain_until =
+        super::object_write::retain_until_with_offset(input.object_lock_retain_until_date.as_ref(), retain_until_offset)?;
+
+    envelope.mutate_headers(|headers| {
+        normalize_directory_to_general_body_headers(headers, byte_len)?;
+        if !replace_tagging {
+            headers.remove("x-amz-tagging");
         }
-        for (k, v) in input.metadata {
-            user_defined.insert(format!("x-amz-meta-{k}"), v);
-        }
+        Ok::<(), S3Error>(())
+    })?;
+
+    let (
+        content_type,
+        metadata,
+        metadata_headers,
+        cache_control,
+        content_disposition,
+        content_encoding,
+        content_language,
+        expires,
+    ) = if replace_metadata {
+        (
+            input.content_type,
+            Some(input.metadata.into_iter().collect()),
+            None,
+            input.cache_control,
+            input.content_disposition,
+            input.content_encoding,
+            input.content_language,
+            input.expires.map(|v| v.as_str().to_owned()),
+        )
     } else {
-        user_defined.insert("content-type".to_owned(), entry.content_type);
-        for (k, v) in entry.user_metadata {
-            user_defined.insert(format!("x-amz-meta-{k}"), v);
+        let mut copied_headers = HeaderMap::new();
+        if let Ok(ct) = HeaderValue::from_str(&entry.content_type) {
+            copied_headers.insert(http::header::CONTENT_TYPE, ct);
         }
-    }
-    // ECStore evaluates destination conditions under its commit lock.
-    let mut opts = copy_dst_opts_with_replication_authorization(
-        input.bucket.as_str(),
-        input.key.as_str(),
-        super::object_write::request_version_id(&envelope),
-        envelope.headers(),
-        user_defined,
-        replication_request_authorized(&envelope),
-    )
-    .await
-    .map_err(ApiError::from)?;
-    apply_bucket_generation_guard(&envelope, input.bucket.as_str(), &mut opts)?;
-    let mut reader = StoragePutObjReader::from_vec(bytes);
-    let info = store
-        .put_object(input.bucket.as_str(), input.key.as_str(), &mut reader, &opts)
-        .await
-        .map_err(ApiError::from)?;
-    let mtime = info.mod_time.map(|t| t.unix_timestamp()).unwrap_or_else(now_unix_secs);
-    Ok(Resp::new(dto::CopyObjectOutput {
-        e_tag: info.etag.as_deref().map(dto_values::stored_etag),
-        version_id: info
-            .version_id
-            .map(|id| if id.is_nil() { "null".to_owned() } else { id.to_string() }),
-        last_modified: Some(unix_ts(mtime)),
+        for (k, v) in &entry.user_metadata {
+            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes()), HeaderValue::from_str(v))
+            {
+                copied_headers.insert(name, val);
+            }
+        }
+        (
+            Some(entry.content_type),
+            Some(entry.user_metadata.into_iter().collect()),
+            Some(copied_headers),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+
+    // Route through the full general-purpose PutObject usecase so destination SSE (SSE-S3/KMS/C,
+    // bucket defaults, Bucket Key), Object Lock (WORM/retention/legal hold), quota, tags,
+    // replication, conditional writes, audit, and notifications are enforced uniformly.
+    let put_input = PutObjectWriteInput {
+        bucket: input.bucket.as_str().to_owned(),
+        key: input.key.as_str().to_owned(),
+        body: Some(rustfs_gateway_stream::Body::from(bytes)),
+        content_length: Some(content_length),
+        metadata,
+        metadata_headers,
+        checksum_headers: Some(HeaderMap::new()),
+        specific_if_none_match: input.if_none_match.as_deref().is_some_and(|v| v.trim() != "*"),
+        object_lock_retain_until_date: retain_until,
+        cache_control,
+        content_disposition,
+        content_encoding,
+        content_language,
+        content_type,
+        expires,
+        tagging: replace_tagging.then_some(input.tagging).flatten(),
+        version_id: super::object_write::request_version_id(&envelope),
+        server_side_encryption: input.server_side_encryption.map(|v| v.as_str().to_owned()),
+        sse_customer_algorithm: input.sse_customer_algorithm,
+        sse_customer_key: input.sse_customer_key.map(|v| v.expose_secret().to_owned()),
+        sse_customer_key_md5: input.sse_customer_key_md5,
+        ssekms_key_id: input.ssekms_key_id,
+        bucket_key_enabled: input.bucket_key_enabled,
+        object_lock_legal_hold_status: input.object_lock_legal_hold_status.map(|v| v.as_str().to_owned()),
+        object_lock_mode: input.object_lock_mode.map(|v| v.as_str().to_owned()),
+        storage_class: input.storage_class.map(|v| v.as_str().to_owned()),
+        website_redirect_location: input.website_redirect_location,
+        checksum_algorithm: input.checksum_algorithm.map(|v| v.as_str().to_owned()),
         ..Default::default()
-    }))
+    };
+
+    let output = Box::pin(DefaultObjectUsecase::with_context(context).execute_put_object(envelope, put_input)).await?;
+    let extra_headers = output.headers;
+    let bucket_key_enabled = extra_headers
+        .get("x-amz-server-side-encryption-bucket-key-enabled")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<bool>().ok());
+    Ok(Resp::new(dto::CopyObjectOutput {
+        e_tag: output.e_tag.as_deref().map(dto_values::stored_etag),
+        version_id: output.version_id,
+        last_modified: Some(unix_ts(now_unix_secs())),
+        server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
+        ssekms_key_id: output.ssekms_key_id,
+        bucket_key_enabled,
+        sse_customer_algorithm: output.sse_customer_algorithm,
+        sse_customer_key_md5: output.sse_customer_key_md5,
+        checksum_crc32: output.checksum_crc32,
+        checksum_crc32c: output.checksum_crc32c,
+        checksum_sha1: output.checksum_sha1,
+        checksum_sha256: output.checksum_sha256,
+        checksum_crc64nvme: output.checksum_crc64nvme,
+        ..Default::default()
+    })
+    .with_extra_headers(extra_headers))
 }
 
 pub(super) async fn execute_upload_part_copy_from_directory_to_general(
-    context: Option<&AppContext>,
-    envelope: RequestEnvelope,
+    context: Option<Arc<AppContext>>,
+    mut envelope: RequestEnvelope,
     source_target: &DirectoryTarget,
     source_key: &str,
     input: dto::UploadPartCopyInput,
 ) -> S3Result<Resp<dto::UploadPartCopy>> {
-    use crate::storage_api::server::directory_copy::{
-        MultipartOperations, StorageError, StorageObjectOptions, StoragePutObjReader,
-    };
+    use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartTarget, UploadPartWriteInput};
+    use crate::storage_api::server::directory_copy::{MultipartOperations, StorageError, StorageObjectOptions};
 
-    let part_num = usize::try_from(input.part_number)
+    let _part_num = usize::try_from(input.part_number)
         .ok()
         .filter(|&n| (1..=10_000).contains(&n))
         .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
     let range = parse_copy_source_range(input.copy_source_range.as_deref())?;
-    let store = current_object_store_handle_for_context(context)
+    let store = current_object_store_handle_for_context(context.as_deref())
         .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
     let dst_opts = StorageObjectOptions::default();
-    // Resolve destination upload ID BEFORE buffering directory source bytes and propagate storage failures accurately.
-    let (resolved_id, _) = rustfs_gateway_types::resolve_upload_async(&input.upload_id, &input.bucket, &input.key, |id| {
+    // Resolve destination upload existence BEFORE buffering up to 5 GiB of directory source bytes.
+    let _ = rustfs_gateway_types::resolve_upload_async(&input.upload_id, &input.bucket, &input.key, |id| {
         let store = &store;
         let dst_opts = &dst_opts;
         let bucket = input.bucket.as_str();
@@ -3931,10 +4020,9 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     .await
     .map_err(|e: S3Error| e)?
     .map_err(|rejection| S3Error::with_message(S3ErrorCode::NoSuchUpload, rejection.reason()))?;
-    let upload_id = resolved_id.id().to_owned();
 
     let (principal, _, _, _) = caller_principal(&envelope);
-    let snapshot = ExpressUsecase::read_snapshot(context, &source_target.bucket_name, source_key)
+    let snapshot = ExpressUsecase::read_snapshot(context.as_deref(), &source_target.bucket_name, source_key)
         .await
         .map_err(express_err_to_s3_error)?;
     authorize_directory_entry_kms_decrypt(&envelope, &snapshot.entry).await?;
@@ -3947,21 +4035,61 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
         input.copy_source_if_unmodified_since.as_ref().map(|t| t.secs()),
     )?;
     let bytes = snapshot.collect(range, &principal).await.map_err(express_err_to_s3_error)?;
-    let mut reader = StoragePutObjReader::from_vec(bytes);
-    let part_info = store
-        .put_object_part(input.bucket.as_str(), input.key.as_str(), &upload_id, part_num, &mut reader, &dst_opts)
-        .await
-        .map_err(|e| s3_error!(InternalError, "UploadPartCopy from directory to general bucket failed: {e}"))?;
-    let etag = part_info
-        .etag
+    let byte_len = bytes.len();
+    let content_length = i64::try_from(byte_len).map_err(|_| s3_error!(EntityTooLarge))?;
+    envelope.mutate_headers(|headers| normalize_directory_to_general_body_headers(headers, byte_len))?;
+
+    // Route through the full general-purpose UploadPart usecase so destination MPU encryption
+    // (SSE-S3, SSE-KMS + Bucket Key, SSE-C), quota, bucket generation guard, and audit apply.
+    let part_input = UploadPartWriteInput {
+        target: UploadPartTarget::Gateway {
+            bucket: input.bucket,
+            key: input.key,
+            upload_id: input.upload_id,
+        },
+        part_number: input.part_number,
+        content_length: Some(content_length),
+        body: Some(rustfs_gateway_stream::Body::from(bytes)),
+        trailing_headers: None,
+        frame_trailers: None,
+        content_md5: None,
+        checksum_algorithm: None,
+        checksum_crc32: None,
+        checksum_crc32c: None,
+        checksum_crc64nvme: None,
+        checksum_sha1: None,
+        checksum_sha256: None,
+        sse_customer_algorithm: input.sse_customer_algorithm,
+        sse_customer_key: input.sse_customer_key.map(|v| v.expose_secret().to_owned()),
+        sse_customer_key_md5: input.sse_customer_key_md5,
+    };
+    let output =
+        Box::pin(DefaultMultipartUsecase::with_context(context).execute_upload_part_with_audit(envelope, part_input)).await?;
+    let etag = output
+        .e_tag
         .as_deref()
         .ok_or_else(|| s3_error!(InternalError, "UploadPartCopy from directory to general bucket missing ETag"))?;
-    let mtime = part_info.last_mod.map(|t| t.unix_timestamp()).unwrap_or_else(now_unix_secs);
+    let extra_headers = output.headers;
+    let bucket_key_enabled = extra_headers
+        .get("x-amz-server-side-encryption-bucket-key-enabled")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<bool>().ok());
     Ok(Resp::new(dto::UploadPartCopyOutput {
         e_tag: dto_values::stored_etag(etag),
-        last_modified: Some(unix_ts(mtime)),
+        last_modified: Some(unix_ts(now_unix_secs())),
+        server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
+        ssekms_key_id: output.ssekms_key_id,
+        bucket_key_enabled,
+        sse_customer_algorithm: output.sse_customer_algorithm,
+        sse_customer_key_md5: output.sse_customer_key_md5,
+        checksum_crc32: output.checksum_crc32,
+        checksum_crc32c: output.checksum_crc32c,
+        checksum_sha1: output.checksum_sha1,
+        checksum_sha256: output.checksum_sha256,
+        checksum_crc64nvme: output.checksum_crc64nvme,
         ..Default::default()
-    }))
+    })
+    .with_extra_headers(extra_headers))
 }
 
 fn parse_copy_source_range(raw: Option<&str>) -> S3Result<Option<(u64, u64)>> {
@@ -4019,7 +4147,7 @@ pub(super) async fn execute_upload_part_copy(
     )?;
 
     let (etag, cs_alg, cs_raw) =
-        ExpressUsecase::upload_part(context, &dest_target.bucket_name, &upload_id, part_num, payload.bytes, None)
+        ExpressUsecase::upload_part(context, &envelope, &dest_target.bucket_name, &upload_id, part_num, payload.bytes, None)
             .await
             .map_err(express_err_to_s3_error)?;
     let (c32, c32c, c64, s1, s256) = split_part_checksum_b64(cs_alg, cs_raw.as_deref());

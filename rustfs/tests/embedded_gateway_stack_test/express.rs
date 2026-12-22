@@ -651,6 +651,64 @@ async fn verify_adapter_route_floors_controls_and_session_mode(server: RustFSSer
     server.shutdown().await;
 }
 
+async fn send_s3_control_signed(
+    endpoint: &str,
+    method: http::Method,
+    path: &str,
+    access_key: &str,
+    secret_key: &str,
+    body: &'static [u8],
+) -> (u16, String) {
+    let authority = endpoint.strip_prefix("http://").expect("http endpoint");
+    let stream = tokio::net::TcpStream::connect(authority).await.expect("connect server");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let probe = http::Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header(http::header::HOST, authority)
+        .body(bytes::Bytes::new())
+        .expect("probe request");
+    let accepted = WireRequest::accept(probe, &Limits::default()).expect("valid authority host");
+    let stamp = AmzDate::parse(&chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()).expect("valid amz date");
+    let creds = SigningCredentials::new(access_key, secret_key.as_bytes()).expect("valid creds");
+    let scope = SigningScope::new(stamp.day(), "us-east-1", SigService::S3).expect("valid scope");
+    let mut signer = SigV4Signer::new(creds, scope);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::HOST, http::HeaderValue::from_str(authority).expect("host header"));
+    headers.insert(
+        http::HeaderName::from_static("x-amz-account-id"),
+        http::HeaderValue::from_static("123456789012"),
+    );
+    let signing_req = SigningRequest::new(
+        &method,
+        path,
+        "",
+        &headers,
+        accepted.host().raw_for_signing(),
+        PayloadMode::Unsigned,
+        stamp,
+    );
+    let signed = signer.sign_headers(&signing_req).expect("sign control request");
+
+    let mut builder = hyper::Request::builder().method(method).uri(path);
+    for (k, v) in signed.headers() {
+        builder = builder.header(k, v);
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from_static(body)))
+        .expect("build control request");
+    let resp = sender.send_request(req).await.expect("send control request");
+    let status = resp.status().as_u16();
+    let resp_body = resp.into_body().collect().await.expect("collect body").to_bytes();
+    (status, String::from_utf8_lossy(&resp_body).into_owned())
+}
+
 async fn send_express_session_signed(
     endpoint: &str,
     method: http::Method,
@@ -961,7 +1019,7 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
     // Re-enable SSE-KMS default for service-account & group session tests.
     root.put_bucket_encryption()
         .bucket(KMS_DIR)
-        .server_side_encryption_configuration(kms_enc_cfg)
+        .server_side_encryption_configuration(kms_enc_cfg.clone())
         .customize()
         .config_override(disable_express_auto_session())
         .send()
@@ -1159,6 +1217,307 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         "group Deny kms:Decrypt must immediately block existing Express session: {grp_denied_body}"
     );
 
+    // 5. Deleting a user MUST immediately invalidate their existing Express session (no fail-open on None).
+    iam.delete_user("groupkmsuser", false).await.expect("delete groupkmsuser");
+    let (deleted_put_status, deleted_put_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/{KMS_DIR}/after-delete.txt"),
+        &grp_sess,
+        b"blocked",
+    )
+    .await;
+    assert_eq!(
+        deleted_put_status, 403,
+        "deleted IAM user must fail closed on existing Express session: {deleted_put_body}"
+    );
+
+    // 6. Active Service Account: works on S3 Control (not rejected as STS temp!), works on
+    //    Express sessions, and immediately fails closed when its parent user is disabled.
+    create_user_without_a_policy("saparentuser").await;
+    attach_user_policy(
+        "saparentuser",
+        "saparent-full-pol",
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["s3express:*"], "Resource": ["*"] },
+                { "Effect": "Allow", "Action": ["kms:*"], "Resource": ["*"] }
+            ]
+        }),
+    )
+    .await;
+    let (live_sa, _) = iam
+        .new_service_account(
+            "saparentuser",
+            None,
+            rustfs_iam::sys::NewServiceAccountOpts {
+                session_policy: None,
+                access_key: "liveexprsa01".to_owned(),
+                secret_key: USER_SECRET_KEY.to_owned(),
+                name: None,
+                description: None,
+                expiration: None,
+                allow_site_replicator_account: false,
+                claims: None,
+                status: None,
+            },
+        )
+        .await
+        .expect("create live service account");
+    let live_sa_client = s3_client(&endpoint, &live_sa.access_key, USER_SECRET_KEY);
+    let live_sa_sess = live_sa_client
+        .create_session()
+        .bucket(KMS_DIR)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("live SA CreateSession")
+        .credentials()
+        .expect("live SA session creds")
+        .clone();
+    let (sa_ok_status, sa_ok_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{KMS_DIR}/secret.txt"), &live_sa_sess, b"").await;
+    assert_eq!(sa_ok_status, 200, "active SA session must succeed: {sa_ok_body}");
+
+    // Disabling the SA's parent user must immediately fail closed on the existing SA Express session!
+    iam.set_user_status("saparentuser", rustfs_madmin::AccountStatus::Disabled)
+        .await
+        .expect("disable SA parent user");
+    let (sa_disabled_status, sa_disabled_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{KMS_DIR}/secret.txt"), &live_sa_sess, b"").await;
+    assert_eq!(
+        sa_disabled_status, 403,
+        "disabled SA parent user must fail closed on existing Express session: {sa_disabled_body}"
+    );
+    iam.set_user_status("saparentuser", rustfs_madmin::AccountStatus::Enabled)
+        .await
+        .expect("re-enable SA parent user");
+
+    // 7. S3 Control with Service Account + DeleteAccessPoint / recreate same name:
+    //    SA must NOT be rejected with 400 InvalidToken; deleting AP revokes old sessions;
+    //    recreating the same AP name must NOT be bricked by u64::MAX!
+    const RECREATE_AP: &str = "recreate-ap--use1-az1--xa-s3";
+    let ap_path = format!("/v20180820/accesspoint/{RECREATE_AP}");
+    let ap_xml = format!("<CreateAccessPointRequest><Bucket>{KMS_DIR}</Bucket></CreateAccessPointRequest>");
+    let ap_xml_bytes: &'static [u8] = Box::leak(ap_xml.into_bytes().into_boxed_slice());
+    let (create_ap_status, create_ap_body) =
+        send_s3_control_signed(&endpoint, http::Method::PUT, &ap_path, &live_sa.access_key, USER_SECRET_KEY, ap_xml_bytes).await;
+    assert_eq!(
+        create_ap_status, 200,
+        "Service Account S3 Control CreateAccessPoint must succeed: {create_ap_body}"
+    );
+    let ap_sess_1 = live_sa_client
+        .create_session()
+        .bucket(RECREATE_AP)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("CreateSession on first AP")
+        .credentials()
+        .expect("AP session 1 creds")
+        .clone();
+    let (ap1_ok_status, ap1_ok_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{RECREATE_AP}/secret.txt"), &ap_sess_1, b"").await;
+    assert_eq!(ap1_ok_status, 200, "first AP session must succeed: {ap1_ok_body}");
+
+    let (del_ap_status, del_ap_body) =
+        send_s3_control_signed(&endpoint, http::Method::DELETE, &ap_path, &live_sa.access_key, USER_SECRET_KEY, b"").await;
+    assert_eq!(del_ap_status, 200, "DeleteAccessPoint must succeed: {del_ap_body}");
+
+    let (recreate_ap_status, recreate_ap_body) =
+        send_s3_control_signed(&endpoint, http::Method::PUT, &ap_path, &live_sa.access_key, USER_SECRET_KEY, ap_xml_bytes).await;
+    assert_eq!(recreate_ap_status, 200, "recreating same AP name must succeed: {recreate_ap_body}");
+
+    let (ap1_revoked_status, ap1_revoked_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{RECREATE_AP}/secret.txt"), &ap_sess_1, b"").await;
+    assert_eq!(
+        ap1_revoked_status, 403,
+        "old AP session must stay revoked after AP recreate: {ap1_revoked_body}"
+    );
+
+    let ap_sess_2 = live_sa_client
+        .create_session()
+        .bucket(RECREATE_AP)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("CreateSession on recreated AP")
+        .credentials()
+        .expect("AP session 2 creds")
+        .clone();
+    let (ap2_ok_status, ap2_ok_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{RECREATE_AP}/secret.txt"), &ap_sess_2, b"").await;
+    assert_eq!(
+        ap2_ok_status, 200,
+        "fresh session on recreated AP must succeed (never bricked by u64::MAX): {ap2_ok_body}"
+    );
+
+    // 8. Bidirectional SSE-KMS + Bucket Key CopyObject & UploadPartCopy (GP<->Directory):
+    //    - GP->Dir enforces kms:Decrypt via pinned prepare_get_object_reader + bind_bucket_key_reader
+    //    - Dir->GP routes through full GP PutObject / UploadPart usecases, encrypting destination
+    //      SSE-KMS objects & MPU parts and preserving tags without corrupting encrypted GP MPUs!
+    root.put_bucket_encryption()
+        .bucket(KMS_GP)
+        .server_side_encryption_configuration(kms_enc_cfg)
+        .send()
+        .await
+        .expect("enable SSE-KMS + Bucket Key on GP bucket");
+    root.put_object()
+        .bucket(KMS_GP)
+        .key("gp-secret.txt")
+        .body(ByteStream::from_static(b"gp-kms-bucket-key-body"))
+        .send()
+        .await
+        .expect("put SSE-KMS object into GP bucket");
+
+    let gp_to_dir_denied = outcome(
+        no_decrypt
+            .copy_object()
+            .bucket(KMS_DIR)
+            .key("gp-denied.txt")
+            .copy_source(format!("{KMS_GP}/gp-secret.txt"))
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("GP->Dir CopyObject without kms:Decrypt must be denied");
+    assert_eq!(gp_to_dir_denied.status, Some(403), "{gp_to_dir_denied:?}");
+
+    root.copy_object()
+        .bucket(KMS_DIR)
+        .key("from-gp.txt")
+        .copy_source(format!("{KMS_GP}/gp-secret.txt"))
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("root GP->Dir SSE-KMS CopyObject must succeed");
+    let copied_to_dir = root
+        .get_object()
+        .bucket(KMS_DIR)
+        .key("from-gp.txt")
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("get copied GP->Dir object")
+        .body
+        .collect()
+        .await
+        .expect("collect GP->Dir body")
+        .into_bytes();
+    assert_eq!(copied_to_dir.as_ref(), b"gp-kms-bucket-key-body");
+
+    // Dir -> GP CopyObject must apply GP bucket default SSE-KMS + tags!
+    let dir_to_gp_copy = root
+        .copy_object()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-kms.txt")
+        .copy_source(format!("{KMS_DIR}/secret.txt"))
+        .tagging_directive(aws_sdk_s3::types::TaggingDirective::Replace)
+        .tagging("env=prod")
+        .send()
+        .await
+        .expect("Dir->GP CopyObject through GP PutObject usecase");
+    assert_eq!(
+        dir_to_gp_copy.server_side_encryption(),
+        Some(&ServerSideEncryption::AwsKms),
+        "Dir->GP CopyObject must apply GP SSE-KMS"
+    );
+    let dir_to_gp_body = root
+        .get_object()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-kms.txt")
+        .send()
+        .await
+        .expect("get Dir->GP SSE-KMS object")
+        .body
+        .collect()
+        .await
+        .expect("collect Dir->GP body")
+        .into_bytes();
+    assert_eq!(dir_to_gp_body.as_ref(), b"top-secret-kms-payload");
+    let dir_to_gp_tags = root
+        .get_object_tagging()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-kms.txt")
+        .send()
+        .await
+        .expect("get Dir->GP tags");
+    assert!(
+        dir_to_gp_tags
+            .tag_set()
+            .iter()
+            .any(|t| t.key() == "env" && t.value() == "prod"),
+        "Dir->GP CopyObject must preserve replaced tags: {:?}",
+        dir_to_gp_tags.tag_set()
+    );
+
+    // Dir -> GP UploadPartCopy into an SSE-KMS GP MPU must encrypt parts properly so Complete + GetObject decrypts cleanly!
+    let gp_kms_mpu = root
+        .create_multipart_upload()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-mpu-kms.txt")
+        .send()
+        .await
+        .expect("create SSE-KMS GP MPU")
+        .upload_id()
+        .expect("gp kms upload id")
+        .to_owned();
+    let upc = root
+        .upload_part_copy()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-mpu-kms.txt")
+        .upload_id(&gp_kms_mpu)
+        .part_number(1)
+        .copy_source(format!("{KMS_DIR}/secret.txt"))
+        .send()
+        .await
+        .expect("Dir->GP UploadPartCopy into SSE-KMS GP MPU");
+    let part_etag = upc
+        .copy_part_result()
+        .and_then(|r| r.e_tag())
+        .expect("UploadPartCopy ETag")
+        .to_owned();
+    root.complete_multipart_upload()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-mpu-kms.txt")
+        .upload_id(&gp_kms_mpu)
+        .multipart_upload(
+            aws_sdk_s3::types::CompletedMultipartUpload::builder()
+                .parts(
+                    aws_sdk_s3::types::CompletedPart::builder()
+                        .part_number(1)
+                        .e_tag(part_etag)
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .expect("complete SSE-KMS GP MPU populated via Dir->GP UploadPartCopy");
+    let mpu_body = root
+        .get_object()
+        .bucket(KMS_GP)
+        .key("dir-to-gp-mpu-kms.txt")
+        .send()
+        .await
+        .expect("decrypt completed SSE-KMS GP MPU")
+        .body
+        .collect()
+        .await
+        .expect("collect completed GP MPU body")
+        .into_bytes();
+    assert_eq!(mpu_body.as_ref(), b"top-secret-kms-payload");
+
     server.shutdown().await;
 }
 
@@ -1169,6 +1528,7 @@ fn express_kms_iam_copy_mpu_and_scoped_session_security() {
             (ENV_S3_STACK, GATEWAY),
             ("RUSTFS_ZONE_ID", Some(MATRIX_ZONE_ID)),
             ("RUSTFS_SSE_S3_MASTER_KEY", Some(MATRIX_SSE_MASTER_KEY)),
+            (rustfs_config::ENV_RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY, Some("true")),
         ],
         verify_express_kms_iam_copy_mpu_and_scoped_session,
     );

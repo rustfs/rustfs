@@ -534,6 +534,16 @@ impl SessionManager {
         rev.global_epoch
     }
 
+    /// Return the current monotonic minimum valid scope version recorded for `ap_alias`.
+    pub fn access_point_min_scope(&self, ap_alias: &str) -> u64 {
+        self.revocation
+            .read()
+            .access_point_min_scope
+            .get(ap_alias)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Advance global policy epoch (invalidating sessions issued under older policy epochs if checked).
     pub fn current_revocation_epoch(&self) -> u64 {
         self.revocation.read().global_epoch
