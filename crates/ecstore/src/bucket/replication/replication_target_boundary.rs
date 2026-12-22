@@ -256,8 +256,8 @@ impl ReplicationTargetStore {
         BucketTargetSys::get().get_remote_target_client(bucket, arn).await
     }
 
-    /// The client in use for `arn`. Unlike [`Self::remote_target_client`], an
-    /// unknown target does not reload the bucket's targets.
+    /// The bucket's published client for `arn`, read from the cache alone:
+    /// unlike [`Self::remote_target_client`] a miss reloads nothing.
     pub(crate) async fn published_target_client(bucket: &str, arn: &str) -> Option<Arc<TargetClient>> {
         BucketTargetSys::get().get_remote_target_client_by_arn(bucket, arn).await
     }
