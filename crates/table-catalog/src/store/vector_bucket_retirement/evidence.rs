@@ -115,6 +115,7 @@ pub(super) struct IndexedBucketCatalog {
     pub(super) targets_in_order: Vec<VectorCatalogRetirementTargetV1>,
     classified_by_key: BTreeMap<String, VectorCatalogRetirementTargetV1>,
     pub(super) by_resource: BTreeMap<(String, String, String), IndexedRetiredResource>,
+    pub(super) bucket_committed_for_retirement: bool,
 }
 
 impl IndexedBucketCatalog {
@@ -751,6 +752,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 classified_by_key.insert(key.clone(), target.clone());
                 targets_in_order.push(target);
             }
+            let bucket_committed_for_retirement = is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?;
             self.backend.revalidate_bucket_handle(bucket).await?;
             fence.ensure_held()?;
             Ok(IndexedBucketCatalog {
@@ -758,6 +760,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 targets_in_order,
                 classified_by_key,
                 by_resource,
+                bucket_committed_for_retirement,
             })
         })
     }
@@ -1114,6 +1117,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .as_ref()
                 .ok_or_else(|| evidence_error("terminal retirement target lacks original receipt"))?;
             receipt.validate()?;
+            let planned_target = &auth.targets[ordinal];
+            let is_quota_exempt_session = rustfs_ecstore::api::bucket::metadata::is_vector_pagination_session(
+                auth.resource.bucket.storage_bucket_id.as_str(),
+                &planned_target.object_key,
+            );
             let ntp_skew_allowance = time::Duration::seconds(60);
             if vector_maintenance_timestamp(&receipt.completed_at)? + ntp_skew_allowance
                 < vector_maintenance_timestamp(&dispatch.admitted_at)?
@@ -1122,8 +1130,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || receipt.accounting.as_ref().is_some_and(|accounting| {
                     accounting
                         .size
-                        .is_some_and(|size| size != auth.targets[ordinal].content_length)
-                        || accounting.version_id != auth.targets[ordinal].version_id
+                        .is_some_and(|size| size != planned_target.content_length && !(is_quota_exempt_session && size == 0))
+                        || accounting.version_id != planned_target.version_id
                 })
             {
                 return Err(evidence_error(
@@ -1179,10 +1187,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     return Err(evidence_error("retirement recovery source differs from original authorization"));
                 }
             }
-            if !vector_retirement_target_is_old_enough(
+            if !vector_retirement_target_is_old_enough_for_bucket(
                 &auth.targets[ordinal],
                 evidence.retention.clone(),
                 vector_maintenance_timestamp(&auth.created_at)?,
+                index.bucket_committed_for_retirement,
             )? {
                 return Err(evidence_error("original retirement did not satisfy its safety window"));
             }

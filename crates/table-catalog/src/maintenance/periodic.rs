@@ -363,7 +363,29 @@ impl VectorTextBuildRequests {
     pub fn submit_deleted_index(&self, entry: &VectorCatalogEntry) {
         let head = entry.head();
         if let Ok(resource) = VectorMaintenanceResourceV1::try_new(head.resource_identity(), head.namespace(), head.name()) {
-            self.enqueue_resource_advance(resource, VectorMaintenanceResourceGcStage::History);
+            self.submit_deleted_resource(resource);
+        }
+    }
+
+    /// Submit a logically deleted Vector index resource instance (for example when
+    /// a retiring Vector bucket still has deleted index artifacts draining in background).
+    /// Avoids downgrading an already-queued or in-flight continuation stage (such as
+    /// `HistoryPrepared -> OrphanGc`) back to `History`.
+    pub fn submit_deleted_resource(&self, resource: VectorMaintenanceResourceV1) {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return;
+        };
+        let target = VectorMaintenanceQueuedTarget::new(
+            resource,
+            VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History),
+        );
+        match queue.push_if_idle(target) {
+            Ok(true) => self.ready.notify_one(),
+            Ok(false) => {}
+            Err(_) => {
+                self.mark_overflow();
+                self.ready.notify_one();
+            }
         }
     }
 
@@ -421,6 +443,10 @@ struct SharedVectorMaintenanceQueue {
 impl SharedVectorMaintenanceQueue {
     fn push(&self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
         self.slots.lock().push(target)
+    }
+
+    fn push_if_idle(&self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        self.slots.lock().push_if_idle(target)
     }
 
     fn len(&self) -> usize {
@@ -523,6 +549,23 @@ impl VectorMaintenanceQueue {
 
     fn len(&self) -> usize {
         self.compute.len() + self.control.len()
+    }
+
+    fn push_if_idle(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        if self
+            .compute
+            .iter()
+            .chain(&self.control)
+            .any(|slot| slot.target.resource == target.resource)
+        {
+            return Ok(false);
+        }
+        if let Ok(identity) = target.resource.identity()
+            && self.budgets.is_resource_active(&identity)
+        {
+            return Ok(false);
+        }
+        self.push(target)
     }
 
     fn push(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
@@ -1257,6 +1300,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             let Some((next_target, next_stage)) =
                                 context.source.next_resource_target(&target.resource, stage, &budget).await?
                             else {
+                                context.executor.on_resource_terminal(&target.resource);
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
                             let Some(queued) = prepare_vector_maintenance_target(
@@ -1270,6 +1314,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             )
                             .await?
                             else {
+                                context.executor.on_resource_terminal(&target.resource);
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
                             return Ok(VectorMaintenanceWorkerResult::NextTarget {
@@ -1392,21 +1437,21 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                         &result,
                         Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged))
                     );
-                    if completed {
-                        permit.complete();
-                        if let Some((requests, resource, progress)) = continuation
-                            && let Some(&checkpoint) = progress.get()
-                        {
-                            requests.enqueue(resource, checkpoint);
-                        }
-                    } else {
-                        drop(permit);
-                    }
                     if (completed || resource_changed)
                         && allow_resource_continuation
                         && let Some((requests, resource, stage)) = resource_continuation
                     {
                         requests.enqueue_resource_advance(resource, stage);
+                    }
+                    if completed {
+                        if let Some((requests, resource, progress)) = continuation
+                            && let Some(&checkpoint) = progress.get()
+                        {
+                            requests.enqueue(resource, checkpoint);
+                        }
+                        permit.complete();
+                    } else {
+                        drop(permit);
                     }
                     // The descriptor allocation also remains owned while dispatch uses its strings.
                     drop(_memory);

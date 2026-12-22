@@ -672,6 +672,23 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
         }
         result
     }
+
+    fn on_job_finished(
+        &self,
+        _resource: &crate::table_catalog::VectorMaintenanceResourceV1,
+        kind: crate::table_catalog::VectorMaintenanceKind,
+        state: crate::table_catalog::VectorMaintenanceJobState,
+    ) {
+        if state == crate::table_catalog::VectorMaintenanceJobState::Succeeded
+            && kind == crate::table_catalog::VectorMaintenanceKind::OrphanGc
+        {
+            self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+        }
+    }
+
+    fn on_resource_terminal(&self, _resource: &crate::table_catalog::VectorMaintenanceResourceV1) {
+        self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+    }
 }
 
 fn managed_encryption(encryption: &VectorEffectiveEncryptionV1) -> ManagedEncryption {

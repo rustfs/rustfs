@@ -481,6 +481,7 @@ pub(crate) struct VectorBucketListPage {
 pub(crate) enum VectorBucketRecoveryOutcome {
     ActiveInFlight,
     CleanedUp,
+    Deferred,
     Published(BucketHandle),
 }
 
@@ -1058,6 +1059,12 @@ impl DefaultBucketUsecase {
         {
             return Err(BucketResolveError::IdentityMismatch);
         }
+        if crate::table_catalog::is_committed_pending_vector_bucket_retirement(&backend, &handle)
+            .await
+            .map_err(StorageError::other)?
+        {
+            return Ok(());
+        }
         #[cfg(test)]
         {
             let hook = LEGACY_VECTOR_BUCKET_IMPORT_HOOK
@@ -1074,6 +1081,12 @@ impl DefaultBucketUsecase {
             Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
+        if crate::table_catalog::is_committed_pending_vector_bucket_retirement(&backend, &handle)
+            .await
+            .map_err(StorageError::other)?
+        {
+            return Ok(());
+        }
         let snapshot = match self.read_managed_bucket_metadata(&handle, &guard).await {
             Ok(snapshot) => snapshot,
             Err(BucketResolveError::MissingIdentity) => return Ok(()),
@@ -1174,7 +1187,9 @@ impl DefaultBucketUsecase {
                     return Err(StorageError::PreconditionFailed.into());
                 }
                 match self.recover_vector_bucket_reservation(&existing, false).await? {
-                    VectorBucketRecoveryOutcome::ActiveInFlight | VectorBucketRecoveryOutcome::Published(_) => {
+                    VectorBucketRecoveryOutcome::ActiveInFlight
+                    | VectorBucketRecoveryOutcome::Deferred
+                    | VectorBucketRecoveryOutcome::Published(_) => {
                         return Err(StorageError::PreconditionFailed.into());
                     }
                     VectorBucketRecoveryOutcome::CleanedUp => {}
@@ -1408,12 +1423,167 @@ impl DefaultBucketUsecase {
         .boxed()
     }
 
+    /// Reconcile or physically reclaim a pending Vector bucket retirement record.
+    pub(crate) fn recover_pending_vector_bucket_retirement<'a>(
+        &'a self,
+        pending: &'a crate::table_catalog::VectorBucketPendingRetirementSnapshot,
+        text_build_requests: Option<&'a crate::table_catalog::VectorTextBuildRequests>,
+    ) -> BoxFuture<'a, Result<VectorBucketRecoveryOutcome, BucketResolveError>> {
+        async move {
+            let handle = &pending.handle;
+            self.validate_vector_bucket_handle(handle)?;
+            let (context, store, backend) = self.vector_catalog_backend()?;
+            let runtime = context.vector_bucket_directory_runtime();
+            if runtime.is_active_cleanup(handle) {
+                return Ok(VectorBucketRecoveryOutcome::ActiveInFlight);
+            }
+            let _active_cleanup = runtime.register_active_cleanup(handle);
+            let committed_slot = std::sync::Mutex::new(None);
+            let committed_ref = &committed_slot;
+            let deferred_resources_slot = std::sync::Mutex::new(Vec::new());
+            let deferred_resources_ref = &deferred_resources_slot;
+            let reconcile_backend = &backend;
+            let prepare_backend = &backend;
+            let finalize_backend = &backend;
+            let cleanup_instance_id = store.id;
+            let outcome = managed::recover_retired_managed_bucket_cleanup(
+                &store,
+                handle,
+                move |guard| async move {
+                    if guard.is_lock_lost() {
+                        return Err(StorageError::PreconditionFailed);
+                    }
+                    match crate::table_catalog::reconcile_pending_vector_bucket_retirement(reconcile_backend, handle, None)
+                        .await
+                        .map_err(StorageError::other)?
+                    {
+                        crate::table_catalog::PendingVectorBucketRetirementStatus::Committed(committed) => {
+                            if guard.is_lock_lost() {
+                                return Err(StorageError::PreconditionFailed);
+                            }
+                            *committed_ref.lock().expect("committed pending vector bucket retirement") = Some(*committed);
+                            Ok(true)
+                        }
+                        crate::table_catalog::PendingVectorBucketRetirementStatus::Absent
+                        | crate::table_catalog::PendingVectorBucketRetirementStatus::RolledBackPreCommit => Ok(false),
+                    }
+                },
+                move |guard| async move {
+                    let catalog =
+                        crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(prepare_backend.clone(), handle.clone())
+                            .await
+                            .map_err(StorageError::other)?;
+                    let execution =
+                        crate::table_catalog::CatalogCleanupExecution::new(cleanup_instance_id).map_err(StorageError::other)?;
+                    match catalog.prepare_vector_bucket_delete(handle, guard.clone(), execution).await {
+                        Ok(()) => Ok(()),
+                        Err(crate::table_catalog::TableCatalogStoreError::Conflict(message)) => {
+                            let is_draining = message.starts_with("NeedsRecovery:")
+                                || matches!(
+                                    message.as_str(),
+                                    "Deleted resource lacks retirement binding"
+                                        | "Deleted resource lacks original complete retirement evidence"
+                                        | "Deleted resource still has unresolved or protected data references"
+                                        | "retirement target is unresolved or lacks native confirmation"
+                                        | "committed data reference lacks exact original retirement confirmation"
+                                        | "retirement progress is missing"
+                                        | "retirement progress has no complete original confirmation"
+                                );
+                            if is_draining
+                                && let Ok(deleted_resources) = catalog.ensure_no_active_vector_indexes(handle, guard).await
+                                && !deleted_resources.is_empty()
+                            {
+                                *deferred_resources_ref.lock().expect("deferred deleted vector resources") = deleted_resources;
+                                return Err(StorageError::BucketNotEmpty(handle.storage_bucket_id().as_str().to_owned()));
+                            }
+                            Err(StorageError::other(crate::table_catalog::TableCatalogStoreError::Conflict(message)))
+                        }
+                        Err(error) => Err(StorageError::other(error)),
+                    }
+                },
+                move || async move {
+                    #[cfg(feature = "e2e-test-hooks")]
+                    pause_vector_bucket_for_crash(handle, "after-physical-delete").await?;
+                    #[cfg(test)]
+                    crate::app::vector_usecase::maybe_pause_vector_bucket_after_physical_delete(handle).await;
+                    let committed = committed_ref
+                        .lock()
+                        .expect("committed pending vector bucket retirement")
+                        .take()
+                        .ok_or(StorageError::PreconditionFailed)?;
+                    crate::table_catalog::finish_pending_vector_bucket_retirement(finalize_backend, &committed)
+                        .await
+                        .map_err(StorageError::other)
+                },
+            )
+            .await?;
+            match outcome {
+                managed::ManagedBucketRetirementOutcome::ActiveInFlight => Ok(VectorBucketRecoveryOutcome::ActiveInFlight),
+                managed::ManagedBucketRetirementOutcome::Completed => Ok(VectorBucketRecoveryOutcome::CleanedUp),
+                managed::ManagedBucketRetirementOutcome::DeferredNotEmpty => {
+                    if let Some(requests) = text_build_requests {
+                        let from_catalog_conflict = {
+                            let guard = deferred_resources_slot.lock().expect("deferred deleted vector resources");
+                            !guard.is_empty()
+                        };
+                        let mut deferred =
+                            std::mem::take(&mut *deferred_resources_slot.lock().expect("deferred deleted vector resources"));
+                        if deferred.is_empty()
+                            && let Ok(catalog) =
+                                crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), handle.clone())
+                                    .await
+                            && let Ok(guard) = self.acquire_bucket_handle_guard(handle).await
+                            && let Ok(resources) = catalog.ensure_no_active_vector_indexes(handle, Arc::new(guard)).await
+                        {
+                            deferred = resources;
+                        }
+                        for resource in deferred {
+                            if !from_catalog_conflict {
+                                let prefix = format!(".rustfs-table/{}/", resource.table_id());
+                                let still_has_objects =
+                                    crate::table_catalog::TableCatalogObjectBackend::list_catalog_objects_page(
+                                        &backend,
+                                        handle.storage_bucket_id().as_str(),
+                                        &prefix,
+                                        None,
+                                        std::num::NonZeroUsize::MIN,
+                                    )
+                                    .await
+                                    .map(|page| !page.objects.is_empty())
+                                    .unwrap_or(true);
+                                if !still_has_objects {
+                                    continue;
+                                }
+                            }
+                            requests.submit_deleted_resource(resource);
+                        }
+                    }
+                    Ok(VectorBucketRecoveryOutcome::Deferred)
+                }
+            }
+        }
+        .boxed()
+    }
+
+    #[cfg(test)]
     /// Visit every pending entry, reporting the first failure after the sweep.
     pub(crate) fn recover_vector_bucket_directory<'a>(
         &'a self,
         account: &'a AccountNamespaceId,
         region: &'a str,
         single_node_restart: bool,
+    ) -> BoxFuture<'a, Result<Vec<VectorBucketRecoveryOutcome>, BucketResolveError>> {
+        self.recover_vector_bucket_directory_with_requests(account, region, single_node_restart, None)
+    }
+
+    /// Visit every pending reservation and pending bucket retirement entry, reporting
+    /// the first failure after the sweep.
+    pub(crate) fn recover_vector_bucket_directory_with_requests<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+        single_node_restart: bool,
+        text_build_requests: Option<&'a crate::table_catalog::VectorTextBuildRequests>,
     ) -> BoxFuture<'a, Result<Vec<VectorBucketRecoveryOutcome>, BucketResolveError>> {
         async move {
             self.validate_managed_bucket_deployment(account, region)?;
@@ -1439,6 +1609,36 @@ impl DefaultBucketUsecase {
                 }
                 marker = page.next_marker;
                 if marker.is_none() {
+                    break;
+                }
+            }
+            let mut retirement_marker = None;
+            loop {
+                let page = crate::table_catalog::list_pending_vector_bucket_retirements(
+                    &backend,
+                    account,
+                    region,
+                    retirement_marker.as_deref(),
+                )
+                .await
+                .map_err(StorageError::other)?;
+                for entry in page.entries {
+                    let result = match entry {
+                        Ok(entry) => {
+                            self.recover_pending_vector_bucket_retirement(&entry, text_build_requests)
+                                .await
+                        }
+                        Err(error) => Err(StorageError::other(error).into()),
+                    };
+                    match result {
+                        Ok(outcome) => outcomes.push(outcome),
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+                retirement_marker = page.next_marker;
+                if retirement_marker.is_none() {
                     break;
                 }
             }

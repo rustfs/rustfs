@@ -550,6 +550,20 @@ pub trait VectorMaintenanceExecutor<B: TableCatalogObjectBackend>: Send + Sync {
         action: VectorMaintenancePreparationAction,
         control: VectorMaintenanceControl,
     ) -> Result<(), VectorMaintenanceExecutionError>;
+
+    /// Invoked after a claimed maintenance job commits its terminal durable state
+    /// and releases its dispatch/lifecycle guards.
+    fn on_job_finished(
+        &self,
+        _resource: &VectorMaintenanceResourceV1,
+        _kind: VectorMaintenanceKind,
+        _state: VectorMaintenanceJobState,
+    ) {
+    }
+
+    /// Invoked when an `AdvanceResource` check observes that all necessary maintenance
+    /// and retirement steps for `resource` have already reached terminal completion.
+    fn on_resource_terminal(&self, _resource: &VectorMaintenanceResourceV1) {}
 }
 
 struct VectorMaintenanceOwnedResult<T> {
@@ -933,6 +947,7 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
         let diag_resource =
             VectorDiagnosticResourceRef::from_maintenance_resource(diag_control.diagnostics().instance_id(), &resource);
         let initial_kind = control.expected_kind();
+        let mut executed_kind = initial_kind;
         let mut task_kind = VectorMaintenanceTaskType::from_kind(initial_kind);
         let mut task_lane = lane_from_kind(initial_kind);
         let mut can_retry = initial_kind == Some(VectorMaintenanceKind::TextBuild);
@@ -940,13 +955,13 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
         let mut durable_state: Option<VectorMaintenanceJobState> = None;
         let mut durable_failure: Option<VectorMaintenanceFailureCode> = None;
         let mut unknown_reason: Option<VectorMaintenanceFailureCode> = None;
+        let VectorMaintenanceExecutionContext {
+            identity,
+            source,
+            executor,
+        } = context;
 
         let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
-            let VectorMaintenanceExecutionContext {
-                identity,
-                source,
-                executor,
-            } = context;
             if control.dispatch_guard().is_ok() {
                 return Err(TableCatalogStoreError::Invalid("maintenance worker requires an unowned control".into()).into());
             }
@@ -965,6 +980,7 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
                 .await?
                 .ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into()))?;
             let kind = *snapshot.job().kind();
+            executed_kind = Some(kind);
             task_kind = VectorMaintenanceTaskType::from_kind(Some(kind));
             task_lane = lane_from_kind(Some(kind));
             can_retry = snapshot.job().can_retry_after(*snapshot.job().attempt());
@@ -1246,6 +1262,9 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
             durable_state,
             failure_code,
         );
+        if let (Some(kind), Some(state)) = (executed_kind, durable_state) {
+            executor.on_job_finished(&resource, kind, state);
+        }
         result
     })
 }

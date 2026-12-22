@@ -373,6 +373,13 @@ impl MaintenanceExecutor {
             } else {
                 Vec::new()
             };
+            let bucket_committed_for_retirement = if snapshot.state() == VectorMaintenanceResourceState::Deleted
+                && let Some(vector_bucket) = identity.vector_bucket()
+            {
+                crate::table_catalog::is_committed_pending_vector_bucket_retirement(&self.source.backend, vector_bucket).await?
+            } else {
+                false
+            };
             let mut targets = Vec::new();
             for (key, metadata) in objects {
                 control.check_admission()?;
@@ -391,11 +398,17 @@ impl MaintenanceExecutor {
                     continue;
                 }
                 let target = VectorRetirementTargetV1::from_object_metadata(&identity, key, &metadata)?;
-                if vector_retirement_target_is_old_enough(&target, retention.clone(), OffsetDateTime::now_utc())? {
+                if crate::table_catalog::vector_retirement_target_is_old_enough_for_bucket(
+                    &target,
+                    retention.clone(),
+                    OffsetDateTime::now_utc(),
+                    bucket_committed_for_retirement,
+                )? {
                     targets.push(target);
                 }
             }
             if targets.is_empty() {
+                let exhausted_scan = next_key.is_none();
                 self.save_gc_continuation(
                     current_scan.as_ref(),
                     continuation.as_ref(),
@@ -405,6 +418,9 @@ impl MaintenanceExecutor {
                     next_key,
                     &control,
                 )?;
+                if kind == VectorMaintenanceKind::OrphanGc && bucket_committed_for_retirement && exhausted_scan {
+                    self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+                }
                 return Ok(());
             }
             let source = match snapshot.source_intent() {

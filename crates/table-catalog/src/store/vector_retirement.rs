@@ -448,9 +448,18 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             self.verify_retirement_intent_copy(current, evidence.delete_intent_ref.as_ref())
                 .await?;
             let history = self.verify_retirement_history_evidence(current, &evidence).await?;
+            let bucket_committed_for_retirement = match prepared.resource.vector_bucket() {
+                Some(bucket) => is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?,
+                None => false,
+            };
             let retirement_now = OffsetDateTime::now_utc();
             for target in &prepared.targets {
-                if !vector_retirement_target_is_old_enough(target, evidence.retention.clone(), retirement_now)? {
+                if !vector_retirement_target_is_old_enough_for_bucket(
+                    target,
+                    evidence.retention.clone(),
+                    retirement_now,
+                    bucket_committed_for_retirement,
+                )? {
                     return Err(TableCatalogStoreError::Conflict(
                         "retirement target is inside its safety window or lacks modification time".into(),
                     ));
@@ -1387,7 +1396,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
 
             let cutoff_seconds = if snapshot.state == VectorMaintenanceResourceState::Deleted {
-                TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS
+                let bucket_retiring = match guard.resource_identity().vector_bucket() {
+                    Some(bucket) => is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?,
+                    None => false,
+                };
+                if bucket_retiring {
+                    0
+                } else {
+                    TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS
+                }
             } else {
                 VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS
             };
@@ -2404,6 +2421,21 @@ pub fn vector_retirement_target_is_old_enough(
     retention: VectorHistoryRetentionV1,
     now: OffsetDateTime,
 ) -> TableCatalogStoreResult<bool> {
+    vector_retirement_target_is_old_enough_for_bucket(target, retention, now, false)
+}
+
+pub fn vector_retirement_target_is_old_enough_for_bucket(
+    target: &VectorRetirementTargetV1,
+    retention: VectorHistoryRetentionV1,
+    now: OffsetDateTime,
+    bucket_committed_for_retirement: bool,
+) -> TableCatalogStoreResult<bool> {
+    let Some(time) = &target.mod_time else {
+        return Ok(false);
+    };
+    if bucket_committed_for_retirement && retention == VectorHistoryRetentionV1::All {
+        return Ok(time.to_time()? <= now + Duration::seconds(60));
+    }
     let minimum = match retention {
         VectorHistoryRetentionV1::All => TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS,
         VectorHistoryRetentionV1::Last { min_age_seconds, .. } => i64::try_from(min_age_seconds)
@@ -2416,9 +2448,6 @@ pub fn vector_retirement_target_is_old_enough(
         minimum.max(VECTOR_QUERY_RESULTS_RETENTION_SECONDS)
     } else {
         minimum
-    };
-    let Some(time) = &target.mod_time else {
-        return Ok(false);
     };
     Ok(time.to_time()? <= now - Duration::seconds(minimum))
 }

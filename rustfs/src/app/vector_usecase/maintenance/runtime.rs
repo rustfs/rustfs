@@ -41,12 +41,12 @@ pub(crate) fn spawn(
         let config = app.server_config().get().unwrap_or_default();
         let enabled = super::super::s3vectors_enabled_from_env();
         if enabled {
-            run_directory_pass(&app, &cancellation).await;
+            run_directory_pass_with_requests(&app, None, &cancellation).await;
         }
         if cancellation.is_cancelled() {
             return Ok(());
         }
-        let result = admitted_runtime(app.clone(), server, config, node_admission, &cancellation).await;
+        let result = admitted_runtime(app.clone(), server.clone(), config, node_admission, &cancellation).await;
         let mut worker = match result {
             Ok(Some(worker)) => worker,
             Ok(None) => return Ok(()),
@@ -64,16 +64,33 @@ pub(crate) fn spawn(
         let period = crate::table_catalog::DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE;
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let result = loop {
-            tokio::select! {
-                biased;
-                result = worker.join_result() => break result,
-                _ = cancellation.cancelled() => break worker.join_result().await,
-                _ = interval.tick(), if enabled => {
-                    tokio::select! {
-                        biased;
-                        result = worker.join_result() => break result,
-                        () = run_directory_pass(&app, &cancellation) => {}
+        let directory_runtime = app.vector_bucket_directory_runtime();
+        let result = 'run: {
+            if enabled {
+                tokio::select! {
+                    biased;
+                    result = worker.join_result() => break 'run result,
+                    () = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => {}
+                }
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    result = worker.join_result() => break result,
+                    _ = cancellation.cancelled() => break worker.join_result().await,
+                    _ = directory_runtime.bucket_retirement_notified(), if enabled => {
+                        tokio::select! {
+                            biased;
+                            result = worker.join_result() => break result,
+                            () = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => {}
+                        }
+                    }
+                    _ = interval.tick(), if enabled => {
+                        tokio::select! {
+                            biased;
+                            result = worker.join_result() => break result,
+                            () = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => {}
+                        }
                     }
                 }
             }
@@ -139,7 +156,7 @@ pub(crate) fn ensure_directory_initialized(
                 let imported = usecase
                     .import_legacy_vector_buckets(&crate::app::storage_api::managed::AccountNamespaceId::empty(), &region)
                     .await;
-                recover_directory(app, single_node_restart).await;
+                recover_directory(app, single_node_restart, None).await;
                 imported
             })
             .await?;
@@ -154,7 +171,16 @@ fn directory_region(app: &AppContext) -> String {
         .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned())
 }
 
+#[cfg(test)]
 pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppContext>, cancellation: &CancellationToken) {
+    run_directory_pass_with_requests(app, None, cancellation).await;
+}
+
+async fn run_directory_pass_with_requests(
+    app: &Arc<AppContext>,
+    text_build_requests: Option<&crate::table_catalog::VectorTextBuildRequests>,
+    cancellation: &CancellationToken,
+) {
     if cancellation.is_cancelled() {
         return;
     }
@@ -162,7 +188,7 @@ pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppCont
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {}
-            () = recover_directory(app, false) => {}
+            () = recover_directory(app, false, text_build_requests) => {}
         }
     } else {
         let result = tokio::select! {
@@ -177,17 +203,28 @@ pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppCont
                 error = %error,
                 "Vector bucket directory initialization failed"
             );
+        } else if text_build_requests.is_some() && !cancellation.is_cancelled() {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {}
+                () = recover_directory(app, false, text_build_requests) => {}
+            }
         }
     }
 }
 
-async fn recover_directory(app: &Arc<AppContext>, single_node_restart: bool) {
+async fn recover_directory(
+    app: &Arc<AppContext>,
+    single_node_restart: bool,
+    text_build_requests: Option<&crate::table_catalog::VectorTextBuildRequests>,
+) {
     let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
     if let Err(error) = usecase
-        .recover_vector_bucket_directory(
+        .recover_vector_bucket_directory_with_requests(
             &crate::app::storage_api::managed::AccountNamespaceId::empty(),
             &directory_region(app),
             single_node_restart,
+            text_build_requests,
         )
         .await
     {
