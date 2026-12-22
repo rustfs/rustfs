@@ -578,7 +578,7 @@ pub(super) async fn read_data_usage_persist_baseline(
 /// Short-lived publication inputs captured for one usage persistence attempt.
 /// Keeping the movement epoch, lease deadline, and target fence together makes
 /// it explicit that they are one proof rather than independent options.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct ScannerPublicationFence {
     pub(super) expected_publication_epoch: Option<u64>,
     pub(super) remote_lease_deadline: Option<std::time::Instant>,
@@ -588,6 +588,12 @@ pub(super) struct ScannerPublicationFence {
     pub(super) best_effort_lease_release_safe: Option<Arc<AtomicBool>>,
     pub(super) ack_expectation: Option<crate::scanner_io::ScannerPublicationExpectation>,
     pub(super) record_metrics: bool,
+}
+
+impl Default for ScannerPublicationFence {
+    fn default() -> Self {
+        Self::new(None, None, None)
+    }
 }
 
 impl ScannerPublicationFence {
