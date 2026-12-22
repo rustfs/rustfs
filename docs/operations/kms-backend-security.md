@@ -131,11 +131,9 @@ Do not rotate any key until **every** RustFS node runs a build that understands 
 
 An SSE-C request carries the customer's AES key in a request header, so AWS S3 and MinIO both refuse one that did not arrive over TLS. A plaintext hop hands that key to anyone on the path, and because the object cannot be read without the same key, the exposure lasts as long as the object does.
 
-This release reports rather than refuses, because flipping straight to a rejection would break every plaintext staging and test deployment inside a release window:
+RustFS requires TLS for SSE-C by default. A plaintext request returns `400 InvalidRequest`. Terminate TLS on the listener or configure a trusted proxy that terminates TLS.
 
-- Every SSE-C request on a plaintext transport increments `rustfs_ssec_plaintext_requests_total` and logs one `ssec_request_without_tls` warning per process.
-- `RUSTFS_SSE_C_REQUIRE_TLS=true` (default `false`) refuses those requests now, with the same `400 InvalidRequest` wording AWS uses. Confirm the counter reads zero before enabling it.
-- The default is expected to flip in a later release.
+Before upgrading a deployment that still uses plaintext SSE-C, check the `rustfs_ssec_plaintext_requests_total` counter. If clients cannot switch immediately, set `RUSTFS_SSE_C_REQUIRE_TLS=false` explicitly before the rolling upgrade. This exposes customer keys to the network. Migrate the clients, confirm the counter no longer increases, then remove the override on every node.
 
 The guard covers the object's own SSE-C headers, the `x-amz-copy-source-server-side-encryption-customer-*` headers that `CopyObject` and `UploadPartCopy` use to read an SSE-C source, and the same `x-amz-server-side-encryption-customer-*` names sent as `POST Object` form fields (all of which are governed by `RUSTFS_SSE_C_REQUIRE_TLS` and counted in `rustfs_ssec_plaintext_requests_total`): each carries a customer key.
 
