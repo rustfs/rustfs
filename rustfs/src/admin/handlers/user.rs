@@ -1291,6 +1291,18 @@ impl Operation for ImportIam {
                         return Err(s3_error!(InvalidArgument, "can't set policy for temp user {user_name}"));
                     }
 
+                    match iam_store.is_service_account(&user_name).await {
+                        Ok((true, _)) => {
+                            return Err(s3_error!(InvalidArgument, "can't set policy for service account {user_name}"));
+                        }
+                        Ok((false, _)) => {}
+                        Err(e) => {
+                            if !matches!(e, rustfs_iam::error::Error::NoSuchUser(_)) {
+                                return Err(s3_error!(InternalError, "is service account failed, name: {user_name}, err: {e}"));
+                            }
+                        }
+                    }
+
                     if let Err(e) = iam_store
                         .policy_db_set(&user_name, UserType::Reg, false, &policies.policies)
                         .await
@@ -1379,6 +1391,18 @@ impl Operation for ImportIam {
                         return Err(s3_error!(InvalidArgument, "can't set policy for temp user {user_name}"));
                     }
 
+                    match iam_store.is_service_account(&user_name).await {
+                        Ok((true, _)) => {
+                            return Err(s3_error!(InvalidArgument, "can't set policy for service account {user_name}"));
+                        }
+                        Ok((false, _)) => {}
+                        Err(e) => {
+                            if !matches!(e, rustfs_iam::error::Error::NoSuchUser(_)) {
+                                return Err(s3_error!(InternalError, "is service account failed, name: {user_name}, err: {e}"));
+                            }
+                        }
+                    }
+
                     if let Err(e) = iam_store
                         .policy_db_set(&user_name, UserType::Sts, false, &policies.policies)
                         .await
@@ -1435,22 +1459,28 @@ impl Operation for ImportIam {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExportIam, GROUP_POLICY_MAPPING_USER_TYPE, HeaderMap, ListUsers, MAX_IAM_IMPORT_EXPANDED_SIZE, MAX_IAM_IMPORT_SIZE,
-        Operation, Params, RemoveUser, SERVICE_ACCOUNT_ACCESS_KEY_MISMATCH_ERROR, SERVICE_ACCOUNT_PARENT_SCOPE_ERROR,
-        SetUserStatus, add_user_targets_requester_parent, imported_service_account_access_key_failure,
-        imported_service_account_parent_allowed, imported_service_account_parent_scope_failure, imported_service_account_status,
-        map_add_user_create_error, read_import_member, should_check_deny_only, should_reject_group_import_name,
-        should_restore_group_as_disabled,
+        ExportIam, GROUP_POLICY_MAPPING_USER_TYPE, HeaderMap, ImportIam, ListUsers, MAX_IAM_IMPORT_EXPANDED_SIZE,
+        MAX_IAM_IMPORT_SIZE, MappedPolicy, Operation, Params, RemoveUser, SERVICE_ACCOUNT_ACCESS_KEY_MISMATCH_ERROR,
+        SERVICE_ACCOUNT_PARENT_SCOPE_ERROR, SetUserStatus, add_user_targets_requester_parent,
+        imported_service_account_access_key_failure, imported_service_account_parent_allowed,
+        imported_service_account_parent_scope_failure, imported_service_account_status, map_add_user_create_error,
+        read_import_member, should_check_deny_only, should_reject_group_import_name, should_restore_group_as_disabled,
     };
     use crate::admin::operation::AdminRequest;
+    use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface};
     use http::{Extensions, Method, Uri};
     use rustfs_credentials::{Credentials, IAM_POLICY_CLAIM_NAME_SA};
     use rustfs_iam::error::Error as IamError;
+    use rustfs_iam::store::UserType;
+    use rustfs_iam::store::object::ObjectStore;
+    use rustfs_iam::sys::{IamSys, NewServiceAccountOpts};
     use rustfs_madmin::user::SRSvcAccCreate;
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
     use rustfs_s3_types::Body;
     use rustfs_s3_types::S3ErrorCode;
     use serde_json::Value;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn self_rotation_without_a_secret_key_is_refused() {
@@ -2348,5 +2378,192 @@ mod tests {
                 publish_test_app_context(previous);
             }
         });
+    }
+
+    struct ImportIamReadyIam(Arc<IamSys<ObjectStore>>);
+
+    impl IamInterface for ImportIamReadyIam {
+        fn handle(&self) -> Arc<IamSys<ObjectStore>> {
+            Arc::clone(&self.0)
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    struct ImportIamTestKms;
+
+    impl KmsInterface for ImportIamTestKms {
+        fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+            Arc::new(rustfs_kms::KmsServiceManager::new())
+        }
+    }
+
+    struct ImportIamServiceAccountFixture {
+        _directory: tempfile::TempDir,
+        _paths: Vec<Vec<std::path::PathBuf>>,
+        context: Arc<AppContext>,
+        iam: Arc<IamSys<ObjectStore>>,
+    }
+
+    async fn import_iam_service_account_fixture(
+        root_access_key: &str,
+        root_secret_key: &str,
+        parent_user: &str,
+        service_account_access_key: &str,
+        service_account_secret_key: &str,
+    ) -> ImportIamServiceAccountFixture {
+        use rustfs_iam::store::Store as _;
+
+        let (directory, paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
+        let context = Arc::new(AppContext::new(
+            store,
+            Arc::new(ImportIamReadyIam(Arc::clone(&iam))),
+            Arc::new(ImportIamTestKms),
+        ));
+        assert!(context.publish_action_credentials(Credentials {
+            access_key: root_access_key.to_owned(),
+            secret_key: root_secret_key.to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        iam.create_user(
+            parent_user,
+            &AddOrUpdateUserReq {
+                secret_key: "parent-user-secret".to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create service-account parent user");
+        iam.new_service_account(
+            parent_user,
+            None,
+            NewServiceAccountOpts {
+                access_key: service_account_access_key.to_owned(),
+                secret_key: service_account_secret_key.to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create service account");
+
+        ImportIamServiceAccountFixture {
+            _directory: directory,
+            _paths: paths,
+            context,
+            iam,
+        }
+    }
+
+    fn build_iam_import_archive(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        use std::io::Write as _;
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (path, content) in entries {
+            writer.start_file(*path, options).expect("start IAM import archive member");
+            writer.write_all(content).expect("write IAM import archive member");
+        }
+        writer.finish().expect("finish IAM import archive").into_inner()
+    }
+
+    async fn call_import_iam_with_mapping(
+        fixture: &ImportIamServiceAccountFixture,
+        mapping_file: &str,
+        service_account_key: &str,
+        root_access_key: &str,
+        root_secret_key: &str,
+    ) -> rustfs_s3_types::S3Error {
+        use crate::admin::operation::test_support::TestRequest;
+
+        let mappings = HashMap::from([(service_account_key.to_owned(), MappedPolicy::new("readwrite"))]);
+        let archive =
+            build_iam_import_archive(&[(mapping_file, serde_json::to_vec(&mappings).expect("serialize IAM policy mappings"))]);
+        let request = TestRequest::new(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-iam"))
+            .credentials(root_access_key, root_secret_key, None)
+            .body(archive)
+            .build();
+        crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            ImportIam {}.call(request, Params::new()).await
+        })
+        .await
+        .expect_err("service accounts must not receive imported policy mappings")
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn import_iam_rejects_service_account_in_user_policy_mappings() {
+        const SERVICE_ACCOUNT_KEY: &str = "svc-account-import";
+        let fixture = import_iam_service_account_fixture(
+            "import-iam-root",
+            "import-iam-root-secret",
+            "svc-parent",
+            SERVICE_ACCOUNT_KEY,
+            "svc-account-import-secret",
+        )
+        .await;
+        let error = call_import_iam_with_mapping(
+            &fixture,
+            "iam-assets/user_mappings.json",
+            SERVICE_ACCOUNT_KEY,
+            "import-iam-root",
+            "import-iam-root-secret",
+        )
+        .await;
+        assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
+        assert_eq!(error.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        assert_eq!(error.message(), Some("can't set policy for service account svc-account-import"));
+        assert!(
+            fixture
+                .iam
+                .get_mapped_policy_record(SERVICE_ACCOUNT_KEY, UserType::Reg, false)
+                .await
+                .is_none(),
+            "rejected user policy mapping must not be stored"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn import_iam_rejects_service_account_in_sts_user_policy_mappings() {
+        const SERVICE_ACCOUNT_KEY: &str = "svc-account-import";
+        let fixture = import_iam_service_account_fixture(
+            "import-iam-root",
+            "import-iam-root-secret",
+            "svc-parent",
+            SERVICE_ACCOUNT_KEY,
+            "svc-account-import-secret",
+        )
+        .await;
+        let error = call_import_iam_with_mapping(
+            &fixture,
+            "iam-assets/stsuser_mappings.json",
+            SERVICE_ACCOUNT_KEY,
+            "import-iam-root",
+            "import-iam-root-secret",
+        )
+        .await;
+        assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
+        assert_eq!(error.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        assert_eq!(error.message(), Some("can't set policy for service account svc-account-import"));
+        assert!(
+            fixture
+                .iam
+                .get_mapped_policy_record(SERVICE_ACCOUNT_KEY, UserType::Sts, false)
+                .await
+                .is_none(),
+            "rejected STS user policy mapping must not be stored"
+        );
     }
 }
