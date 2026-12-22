@@ -34,6 +34,32 @@ use rustfs_gateway::{AuthzRequest, ClientFacts, HostRequestId, InputAuthzRequest
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
+#[test]
+fn sts_uses_the_verified_location_and_keeps_web_identity_separate() {
+    use rustfs_gateway_core::{MetaView, OperationCodec, RequestBody, TargetKind};
+    use rustfs_gateway_http::{Limits, WireRequest};
+    use rustfs_gateway_types::ErrorCode;
+
+    let request = http::Request::post("/")
+        .header("host", "localhost")
+        .body(())
+        .expect("request");
+    let wire = WireRequest::accept(request, &Limits::default()).expect("valid transport");
+    let meta = MetaView::of(&wire, TargetKind::Service).expect("service");
+    let decode = |body: &'static str| {
+        super::control_plane::StsForm::decode(&meta, RequestBody::Buffered(Bytes::from_static(body.as_bytes())))
+    };
+    assert_eq!(decode("Action=AssumeRole").unwrap_err().code(), &ErrorCode::ACCESS_DENIED);
+    let web = "Action=AssumeRoleWithWebIdentity";
+    assert_eq!(decode(web).expect("token verification belongs to STS"), web);
+    assert_eq!(
+        decode("Action=AssumeRoleWithWebIdentity&Action=AssumeRole")
+            .unwrap_err()
+            .code(),
+        &ErrorCode::INVALID_REQUEST
+    );
+}
+
 struct StalledBody(Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for StalledBody {
@@ -216,6 +242,17 @@ fn an_unusable_region_fails_the_assembly() {
     });
 
     assert!(matches!(refused, Err(GatewayAssemblyError::Region { .. })), "{:?}", refused.err());
+}
+
+#[test]
+fn configured_region_obeys_the_signing_scope_byte_limit() {
+    for (length, accepted) in [(64, true), (65, false)] {
+        let result = GatewayStack::assemble(GatewayAssembly {
+            region: Some("r".repeat(length)),
+            ..assembly()
+        });
+        assert_eq!(result.is_ok(), accepted, "{length}");
+    }
 }
 
 #[test]
@@ -881,11 +918,7 @@ async fn delete_objects_fails_auth_before_body_read_and_verifies_digests_post_au
     assert!(dropped.load(Ordering::SeqCst), "unread body must be released on auth refusal");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // 2. Signed aws-chunked + x-amz-trailer DeleteObjects reaches gateway post-auth trailer
-    // verification (no pre-auth MissingContentMD5 from ControlBodyDigestService). A tampered
-    // trailer is rejected post-auth with 400 BadDigest; a valid trailer passes trailer checking
-    // and currently hits gateway's rustfs_profile() refuse_unsized_buffered_bodies_as_legacy_rustfs
-    // gate (400 IncompleteBody) until gateway drops that switch from rustfs_profile().
+    // Verify the trailer after authentication, then decode and dispatch only the verified list.
     let crc32 = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, DELETE_XML.as_bytes())
         .expect("crc32 checksum")
         .encoded;
@@ -925,19 +958,10 @@ async fn delete_objects_fails_auth_before_body_read_and_verifies_digests_post_au
     let valid_chunked_status = valid_chunked.status();
     let valid_chunked_body = valid_chunked.into_body().collect().await.unwrap().to_bytes();
     let valid_chunked_text = String::from_utf8_lossy(&valid_chunked_body);
-    assert!(
-        !valid_chunked_text.contains("<Code>MissingContentMD5</Code>"),
-        "pre-auth ControlBodyDigestService must not reject trailer DeleteObjects: {valid_chunked_text}"
-    );
-    assert!(
-        valid_chunked_status == StatusCode::OK
-            || (valid_chunked_status == StatusCode::BAD_REQUEST && valid_chunked_text.contains("<Code>IncompleteBody</Code>")),
-        "{valid_chunked_status}: {valid_chunked_text}"
-    );
-    let baseline_calls = calls.load(Ordering::SeqCst);
+    assert_eq!(valid_chunked_status, StatusCode::OK, "{valid_chunked_text}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // 3. Supplied Content-MD5, head x-amz-checksum-*, and SigV4 without MD5/checksum are all
-    // verified post-auth by gateway.
+    // The signature alone does not supply the operation's required body checksum.
     let good_md5 = base64_simd::STANDARD.encode_to_string(md5::Md5::digest(DELETE_XML.as_bytes()));
     for (header_pair, payload, expected_status, expected_code) in [
         (Some(("content-md5", good_md5.as_str())), DELETE_XML, StatusCode::OK, None),
@@ -960,7 +984,7 @@ async fn delete_objects_fails_auth_before_body_read_and_verifies_digests_post_au
             StatusCode::BAD_REQUEST,
             Some("BadDigest"),
         ),
-        (None, DELETE_XML, StatusCode::OK, None),
+        (None, DELETE_XML, StatusCode::BAD_REQUEST, Some("InvalidRequest")),
     ] {
         let mut headers = HeaderMap::new();
         if let Some((name, value)) = header_pair {
@@ -988,7 +1012,7 @@ async fn delete_objects_fails_auth_before_body_read_and_verifies_digests_post_au
             assert!(text.contains(&format!("<Code>{code}</Code>")), "{header_pair:?}: {text}");
         }
     }
-    assert_eq!(calls.load(Ordering::SeqCst), baseline_calls + 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

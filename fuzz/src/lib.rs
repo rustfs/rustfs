@@ -65,6 +65,8 @@ pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
 pub use multipart_list_parts_quorum::fuzz_multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
+#[cfg(feature = "core")]
+pub use rustfs_scanner::fuzz_exports::fuzz_usage_cache_pages;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 #[cfg(feature = "core")]

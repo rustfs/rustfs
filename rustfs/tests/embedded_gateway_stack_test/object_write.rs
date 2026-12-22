@@ -548,12 +548,6 @@ fn gateway_put_crc32_trailer_with_matching_sdk_algorithm() {
 
 #[test]
 #[serial_test::serial]
-fn gateway_put_crc32_trailer_overrides_mismatching_sdk_algorithm() {
-    super::with_stack(super::GATEWAY, |server| gateway_crc32_trailer_control(server, Some("SHA256")));
-}
-
-#[test]
-#[serial_test::serial]
 fn gateway_put_refuses_invalid_crc32_trailers_without_publishing() {
     super::with_stack(super::GATEWAY, |server| async move {
         const BUCKET: &str = "dg-put-trailer-refusal";
@@ -570,7 +564,8 @@ fn gateway_put_refuses_invalid_crc32_trailers_without_publishing() {
                 b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n".as_slice(),
                 "BadDigest",
             ),
-            ("missing-trailer", b"5\r\nhello\r\n0\r\n\r\n".as_slice(), "BadDigest"),
+            ("missing-trailer", b"5\r\nhello\r\n0\r\n\r\n".as_slice(), "InvalidRequest"),
+            ("sdk-mismatch", VALID_CRC32_TRAILER, "BadDigest"),
             (
                 "short-trailer-body",
                 b"3\r\nabc\r\n0\r\nx-amz-checksum-crc32:NSRBwg==\r\n\r\n".as_slice(),
@@ -581,6 +576,8 @@ fn gateway_put_refuses_invalid_crc32_trailers_without_publishing() {
             let mut headers = CRC32_TRAILER_HEADERS.to_vec();
             if key == "conflict" {
                 headers.push(("x-amz-checksum-crc32", "NhCmhg=="));
+            } else if key == "sdk-mismatch" {
+                headers.push(("x-amz-sdk-checksum-algorithm", "SHA256"));
             }
             let path = format!("/{BUCKET}/{key}");
             let answer = client.request("PUT", &path, body, &headers, None).await;
