@@ -9720,9 +9720,10 @@ mod tests {
     #[tokio::test]
     async fn codec_streaming_fileinfo_builds_lazy_multipart_reader_from_inline_shards() {
         let part_data = b"abcdefgh";
-        let erasure = coding::Erasure::new(4, 2, part_data.len());
+        // Each part crosses a padded block boundary. The eighth byte must come from the next block (#10777).
+        let erasure = coding::Erasure::new(4, 2, 7);
         let mut fi = codec_streaming_test_fileinfo(16, 2);
-        fi.erasure.block_size = part_data.len();
+        fi.erasure.block_size = erasure.block_size;
         fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
         for part in &mut fi.parts {
             part.size = part_data.len();
@@ -9843,11 +9844,15 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn mid_size_reader_restores_plain_objects_without_duplex() {
-        for size in [256_usize * 1024, 1024_usize * 1024] {
+        for (size, block_size) in [
+            (256_usize * 1024, 1024 * 1024),
+            (1024 * 1024, 1024 * 1024),
+            (256 * 1024, 128 * 1024 - 1),
+        ] {
             let payload = (0..size)
                 .map(|index| u8::try_from(index % 251).expect("pattern byte fits u8"))
                 .collect::<Vec<_>>();
-            let erasure = coding::Erasure::new(4, 2, 1024 * 1024);
+            let erasure = coding::Erasure::new(4, 2, block_size);
             let mut fi = codec_streaming_test_fileinfo(i64::try_from(size).expect("test size fits i64"), 1);
             fi.erasure.block_size = erasure.block_size;
             fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
@@ -10754,14 +10759,19 @@ mod tests {
     }
 
     async fn codec_streaming_inline_files(erasure: &coding::Erasure, part_data: &[u8]) -> Vec<FileInfo> {
-        let shards = erasure.encode_data(part_data).expect("test part should encode");
         let distribution = (1..=erasure.total_shard_count()).collect::<Vec<_>>();
-        let mut files = Vec::with_capacity(shards.len());
+        let mut writers = (0..erasure.total_shard_count())
+            .map(|_| BitrotWriter::new(Cursor::new(Vec::new()), erasure.shard_size(), HashAlgorithm::HighwayHash256S))
+            .collect::<Vec<_>>();
+        for block in part_data.chunks(erasure.block_size) {
+            let shards = erasure.encode_data(block).expect("test block should encode");
+            for (writer, shard) in writers.iter_mut().zip(shards) {
+                writer.write(&shard).await.expect("test shard should write with bitrot hash");
+            }
+        }
 
-        for shard in shards {
-            let mut writer = BitrotWriter::new(Cursor::new(Vec::new()), erasure.shard_size(), HashAlgorithm::HighwayHash256S);
-            writer.write(&shard).await.expect("test shard should write with bitrot hash");
-
+        let mut files = Vec::with_capacity(writers.len());
+        for writer in writers {
             let mut fi = FileInfo::new(CODEC_STREAMING_TEST_OBJECT, erasure.data_shards, erasure.parity_shards);
             fi.volume = CODEC_STREAMING_TEST_BUCKET.to_string();
             fi.name = CODEC_STREAMING_TEST_OBJECT.to_string();

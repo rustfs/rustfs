@@ -1930,6 +1930,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn erasure_decode_reader_trims_shard_padding_from_each_block() {
+        // Three 6-byte shards carry each 16-byte block, so every full block
+        // has 2 padding bytes that must not reach the output (#10777).
+        let erasure = Erasure::new(3, 1, 16);
+        let object = (0..50u8).collect::<Vec<_>>();
+        let missing_cases: [&[usize]; 2] = [&[], &[1]];
+        for len in [1, 15, 16, 17, 48, 50] {
+            let data = &object[..len];
+            for missing in missing_cases {
+                for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+                    let legacy = LegacyEcDecodeEngine::new(erasure.clone());
+                    let decoded = decode_all_with_engine_and_policy(&erasure, legacy, data, missing, policy)
+                        .await
+                        .expect("legacy engine should decode a padded multi-block object");
+                    assert_eq!(decoded, data, "legacy engine, len {len}, missing {missing:?}, {policy:?}");
+
+                    let rustfs = RustfsCodecDecodeEngine::new(&erasure).expect("engine should be created");
+                    let decoded = decode_all_with_engine_and_policy(&erasure, rustfs, data, missing, policy)
+                        .await
+                        .expect("rustfs engine should decode a padded multi-block object");
+                    assert_eq!(decoded, data, "rustfs engine, len {len}, missing {missing:?}, {policy:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn single_inflight_reader_reads_full_body_without_lookahead() {
         let erasure = Erasure::new(4, 2, 32);
         let data = (0..96u8).collect::<Vec<_>>();
