@@ -2309,6 +2309,13 @@ impl std::fmt::Display for S3ClientError {
     }
 }
 
+/// How long the connection may take nothing of an upload before the SDK gives
+/// the request up. Its default of 5 seconds is shorter than ordinary pauses on a
+/// slow link: the kernel asks for more only once a good part of the send buffer
+/// has drained, and a lost packet can hold the rest back for seconds. An upload
+/// that still moves is bounded by its operation budget.
+const REPLICATION_UPLOAD_STALL_GRACE: Duration = Duration::from_secs(20);
+
 /// Replication request budgets, snapshotted when a target client is built.
 /// Streamed GET bodies are not subject to the upload-response budget.
 #[derive(Debug, Clone, Copy)]
@@ -2380,6 +2387,11 @@ impl TargetRequestTimeouts {
             .timeout_config(
                 aws_smithy_types::timeout::TimeoutConfig::builder()
                     .operation_timeout(self.upload_timeout(size)?)
+                    .build(),
+            )
+            .stalled_stream_protection(
+                aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+                    .grace_period(REPLICATION_UPLOAD_STALL_GRACE)
                     .build(),
             )
             .interceptor(UploadResponseDeadline(self.request)))
@@ -4383,6 +4395,71 @@ mod tests {
                 assert!(counted > 0, "{operation}: the body is counted as it leaves");
                 assert_eq!(given_up, gives_up, "{operation}");
             }
+        }
+    }
+
+    /// Takes the first chunk of a body, pauses, and takes the rest.
+    #[derive(Debug, Clone)]
+    struct PausingConnector(Duration);
+
+    impl SmithyHttpConnector for PausingConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let pause = self.0;
+            HttpConnectorFuture::new(async move {
+                let mut body = request.into_body();
+                let io = aws_smithy_runtime_api::client::result::ConnectorError::io;
+                http_body_util::BodyExt::frame(&mut body)
+                    .await
+                    .expect("a first chunk")
+                    .map_err(io)?;
+                tokio::time::sleep(pause).await;
+                http_body_util::BodyExt::collect(body).await.map_err(io)?;
+                let status = aws_smithy_runtime_api::http::StatusCode::try_from(200u16).expect("status");
+                let mut response = HttpResponse::new(status, SdkBody::empty());
+                response.headers_mut().insert("etag", "\"test-etag\"");
+                Ok(response)
+            })
+        }
+    }
+
+    /// The SDK reads its own clock, which must follow the paused one.
+    #[derive(Debug)]
+    struct TokioClock(tokio::time::Instant);
+
+    impl aws_smithy_async::time::TimeSource for TokioClock {
+        fn now(&self) -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH + self.0.elapsed()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_outlasts_a_pause_of_the_connection_but_not_a_dead_one() {
+        for (pause, succeeds) in [(15, true), (45, false)] {
+            let (mut target, _) = header_recording_target_client(Vec::new());
+            let connector = SharedHttpConnector::new(PausingConnector(Duration::from_secs(pause)));
+            target.client = Arc::new(S3Client::from_conf(
+                target
+                    .client
+                    .config()
+                    .to_builder()
+                    .http_client(http_client_fn(move |_settings, _components| connector.clone()))
+                    .time_source(TokioClock(tokio::time::Instant::now()))
+                    .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                    .build(),
+            ));
+            let chunks =
+                (0..4).map(|_| Ok::<_, std::io::Error>(http_body::Frame::data(bytes::Bytes::from_static(&[b'x'; 1024]))));
+            let body = SdkBody::from_body_1_x(http_body_util::StreamBody::new(futures::stream::iter(chunks)));
+            let started = tokio::time::Instant::now();
+            let result = target
+                .put_object("bucket", "key", 4096, ByteStream::new(body), &PutObjectOptions::default())
+                .await;
+            assert_eq!(result.is_ok(), succeeds, "a pause of {pause} seconds: {result:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "a dead connection is given up well before the 63 second budget: {:?}",
+                started.elapsed()
+            );
         }
     }
 

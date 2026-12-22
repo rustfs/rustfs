@@ -51,8 +51,8 @@ const WINDOW: Duration = Duration::from_secs(5);
 const HOLD: Duration = Duration::from_secs(60);
 
 /// Bytes per second below which an upload is in trouble whatever its budget: the
-/// SDK gives up a body that the connection does not read from for seconds, which
-/// a connection at about 10 KB/s already runs into.
+/// SDK gives up a body that the connection reads nothing of for a while, which a
+/// connection at a few KB/s runs into while its send buffer drains.
 const MIN_UPLOAD_RATE: f64 = 16.0 * 1024.0;
 /// What a new connection may take into its send buffer at once. The rate of an
 /// upload shows only after that; a smaller body never gets to wait for long.
