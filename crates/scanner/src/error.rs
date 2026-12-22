@@ -40,6 +40,10 @@ pub enum ScannerError {
     #[error("Scanner error: {0}")]
     Other(String),
 
+    /// Target bucket does not exist on storage.
+    #[error("Bucket not found: {0}")]
+    BucketNotFound(String),
+
     /// The persisted scanner cycle state could not be read (for example a lock timeout), so the
     /// leader fence is unknown rather than known to have changed.
     #[error("Scanner error: failed to read persisted scanner cycle state: {0}")]
