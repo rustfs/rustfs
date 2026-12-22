@@ -214,15 +214,17 @@ impl AuditSystem {
 
         if targets.is_empty() {
             if !creation_failures.is_empty() {
-                warn!(
+                let summary = creation_failures.join("; ");
+                error!(
                     event = EVENT_AUDIT_SYSTEM_STATE,
                     component = LOG_COMPONENT_AUDIT,
                     subsystem = LOG_SUBSYSTEM_SYSTEM,
                     state = "degraded",
-                    reason = "no_enabled_targets",
-                    failures = %creation_failures.join("; "),
-                    "Audit target creation failures left no enabled targets"
+                    reason = "target_creation_failed",
+                    failures = %summary,
+                    "Audit target creation failed for every configured target; preserving current runtime"
                 );
+                return (Err(AuditError::Target(rustfs_targets::TargetError::Initialization(summary))), cleanup);
             }
             debug_audit_state("stopped", Some("no_enabled_targets"), None, 0);
 
@@ -1504,6 +1506,61 @@ mod tests {
             .expect("first commit task should join")
             .expect("first commit should succeed");
         system.close().await.expect("system should close");
+    }
+
+    #[tokio::test]
+    async fn reload_with_all_target_creation_failures_preserves_running_runtime() {
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook");
+        let old_observer = old.clone();
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+        let old_config = rustfs_config::server_config::Config(HashMap::new());
+        *system.config.write().await = Some(old_config.clone());
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+        let old_worker = tokio::spawn(async move {
+            let _ = cancel_rx.recv().await;
+        });
+        {
+            let mut replay_workers = system.stream_cancellers.write().await;
+            replay_workers.insert_with_handle("old:webhook".to_string(), cancel_tx, old_worker);
+        }
+
+        let mut bad_kvs = rustfs_config::server_config::KVS::new();
+        bad_kvs.insert(rustfs_config::ENABLE_KEY.to_string(), "enable".to_string());
+        let mut bad_config = rustfs_config::server_config::Config(HashMap::new());
+        bad_config
+            .0
+            .insert("audit_webhook".to_string(), HashMap::from([("bad".to_string(), bad_kvs)]));
+
+        let result = system.reload_config(bad_config).await;
+
+        match result {
+            Err(AuditError::Target(rustfs_targets::TargetError::Initialization(summary))) => {
+                assert!(summary.contains("webhook/bad"), "unexpected failure summary: {summary}");
+            }
+            other => panic!("all-failed target config must return a typed target error, got {other:?}"),
+        }
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        assert_eq!(system.list_targets().await, vec!["old:webhook".to_string()]);
+        assert_eq!(*system.config.read().await, Some(old_config));
+        assert_eq!(old_observer.close_call_count(), 0, "old runtime must stay open");
+        let status = system.runtime_status_snapshot().await;
+        assert_eq!(status.target_count, 1);
+        assert_eq!(status.replay_worker_count, 1, "old replay worker must stay attached");
+        system
+            .dispatch(Arc::new(AuditEntry::default()))
+            .await
+            .expect("preserved runtime must remain usable");
+        assert_eq!(old_observer.save_call_count(), 1);
+        system.close().await.expect("system should close");
+        assert_eq!(old_observer.close_call_count(), 1);
     }
 
     #[tokio::test]
