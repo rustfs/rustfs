@@ -1222,11 +1222,10 @@ async fn release_embedded_runtime_after_drain(
     table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
     vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
 ) {
-    // Install the last-owner cleanup barrier before stopping this server's
-    // workers or touching process-global detached/delivery/notification state.
-    // Non-last releases return None and leave process-global state to the last
-    // owner's cleanup task.
-    let cleanup = runtime_owner.as_mut().and_then(EmbeddedRuntimeOwner::release);
+    // Stop this server's catalog workers before releasing ownership so the last
+    // owner's process-global cleanup never runs while another server's workers
+    // are still active. Non-last releases return None and leave process-global
+    // state to the last owner's cleanup task.
     let catalog_result = async {
         let (rename_result, vector_result) = tokio::join!(
             stop_catalog_background_task(table_rename_recovery),
@@ -1240,7 +1239,7 @@ async fn release_embedded_runtime_after_drain(
             event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED, service = "catalog_background_tasks", error = %error,
             "Embedded shutdown cleanup failed");
     }
-    if let Some(cleanup) = cleanup {
+    if let Some(cleanup) = runtime_owner.as_mut().and_then(EmbeddedRuntimeOwner::release) {
         run_embedded_shutdown_cleanup(cleanup).await;
     }
 }
@@ -1942,9 +1941,35 @@ mod tests {
         });
         started_rx.await.expect("tracked delivery starts");
 
-        tokio::time::timeout(Duration::from_millis(250), release_embedded_runtime_after_drain(Some(second), None, None))
+        let catalog_shutdown = CancellationToken::new();
+        let (catalog_started_tx, catalog_started_rx) = tokio::sync::oneshot::channel();
+        let (catalog_stopping_tx, catalog_stopping_rx) = tokio::sync::oneshot::channel();
+        let (release_catalog_tx, release_catalog_rx) = tokio::sync::oneshot::channel();
+        let recovery = crate::table_catalog::CatalogBackgroundTask::start(&catalog_shutdown, move |stop| async move {
+            let _ = catalog_started_tx.send(());
+            stop.cancelled().await;
+            let _ = catalog_stopping_tx.send(());
+            let _ = release_catalog_rx.await;
+        });
+        catalog_started_rx.await.expect("catalog worker starts");
+
+        let release_task = tokio::spawn(release_embedded_runtime_after_drain(Some(second), Some(recovery), None));
+        catalog_stopping_rx.await.expect("release requests catalog worker stop");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            super::EMBEDDED_RUNTIME_OWNERS.owner_count(),
+            2,
+            "the non-last owner must stop its catalog workers before releasing ownership"
+        );
+        assert!(
+            !release_task.is_finished(),
+            "the non-last release must wait for its blocked catalog worker"
+        );
+        release_catalog_tx.send(()).expect("release blocked catalog worker");
+        tokio::time::timeout(Duration::from_secs(5), release_task)
             .await
-            .expect("non-last owner release must not wait for process-global delivery drains");
+            .expect("non-last owner release should finish after its catalog worker stops")
+            .expect("non-last owner release task should not panic");
         assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 1);
         assert!(
             !crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_millis(20)).await,
