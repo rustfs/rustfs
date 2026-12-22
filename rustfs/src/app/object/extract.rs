@@ -3124,6 +3124,8 @@ impl DefaultObjectUsecase {
                 return Err(err);
             }
         };
+        #[cfg(test)]
+        super::super::storage_api::object_usecase::helper::pause_committed_mutation_for_test(&bucket).await;
         let result = Ok(output);
         let _ = helper.complete_owned(&result, http::StatusCode::OK, &HeaderMap::new());
         put_request_guard.finish_ok();
