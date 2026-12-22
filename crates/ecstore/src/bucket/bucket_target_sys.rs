@@ -309,6 +309,15 @@ fn version_digest(version: &str) -> String {
     hex_simd::encode_to_string(Sha256::digest(version.as_bytes()), hex_simd::AsciiCase::Lower)
 }
 
+fn replica_history_contains(history: &[u8], version: &str) -> bool {
+    let digest = version_digest(version);
+    history
+        .as_chunks::<REPLICA_VERSION_DIGEST_LEN>()
+        .0
+        .iter()
+        .any(|entry| entry == digest.as_bytes())
+}
+
 fn replica_origin_lookup_incomplete() -> HeadObjectSdkError {
     Box::new(SdkError::construction_failure(ReplicaOriginIndeterminate::IncompleteHistory))
 }
@@ -2905,6 +2914,45 @@ impl TargetClient {
         Err(replica_origin_lookup_incomplete())
     }
 
+    /// The version digests of a baseline taken on this endpoint and bucket.
+    fn parse_replica_history<'a>(&self, baseline: &'a str) -> Option<&'a [u8]> {
+        baseline
+            .strip_prefix(&self.replica_history_prefix())
+            .map(str::as_bytes)
+            .filter(|value| {
+                value.len() <= REPLICA_ORIGIN_MAX_HEADS * REPLICA_VERSION_DIGEST_LEN
+                    && value.len().is_multiple_of(REPLICA_VERSION_DIGEST_LEN)
+                    && value
+                        .iter()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            })
+    }
+
+    /// Whether the record of `version`'s first write to this target rules out
+    /// `target_version` as its replica: the baseline taken before that write
+    /// lists it, no write was attempted yet, or the record cannot be read.
+    /// Without a record, or with one whose baseline is unknown (the target
+    /// denied the listing, or a retry staged the record), nothing is ruled out.
+    pub(super) fn replica_precedes_first_write(
+        &self,
+        source: &HashMap<String, String>,
+        version: Uuid,
+        target_version: &str,
+    ) -> bool {
+        let suffix = self.replica_history_suffix(version);
+        let record = rustfs_utils::http::get_consistent_str(source, &suffix);
+        if record.is_none() {
+            return rustfs_utils::http::contains_key_str(source, &suffix);
+        }
+        match replica_write_marker(version, record) {
+            Some((_, Some("unknown"))) => false,
+            Some((_, Some(baseline))) => self
+                .parse_replica_history(baseline)
+                .is_none_or(|history| replica_history_contains(history, target_version)),
+            _ => true,
+        }
+    }
+
     pub(super) async fn replica_with_source_version(
         &self,
         object: &str,
@@ -2921,33 +2969,15 @@ impl TargetClient {
                 .and_then(|meta| meta.get(REPLICA_SOURCE_VERSION_META))
                 .is_some_and(|value| value == &marker)
         };
-        let history = history_before_write
-            .and_then(|value| value.strip_prefix(&self.replica_history_prefix()))
-            .map(str::as_bytes)
-            .filter(|value| {
-                value.len() <= REPLICA_ORIGIN_MAX_HEADS * REPLICA_VERSION_DIGEST_LEN
-                    && value.len().is_multiple_of(REPLICA_VERSION_DIGEST_LEN)
-                    && value
-                        .iter()
-                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            });
+        let history = history_before_write.and_then(|value| self.parse_replica_history(value));
         if history.is_none() && history_before_write.is_some_and(|record| record != "unknown") {
             return Err(replica_origin_lookup_incomplete());
         }
         // A version already present before the write cannot be our replica,
         // even when its user-provided metadata happens to match the marker.
         // Another source version may have completed since the snapshot.
-        let disowned = |id: &str| {
-            claimed_by_siblings.contains(id)
-                || history.is_some_and(|value| {
-                    let digest = version_digest(id);
-                    value
-                        .as_chunks::<REPLICA_VERSION_DIGEST_LEN>()
-                        .0
-                        .iter()
-                        .any(|entry| entry == digest.as_bytes())
-                })
-        };
+        let disowned =
+            |id: &str| claimed_by_siblings.contains(id) || history.is_some_and(|history| replica_history_contains(history, id));
         // A parsed baseline disowns pre-existing versions, so any remaining
         // unmarked version is new and may be a replica whose ETag changed on
         // an encrypting destination or whose marker was dropped. Without a

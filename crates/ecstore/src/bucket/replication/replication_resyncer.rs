@@ -708,17 +708,32 @@ pub(super) fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
 #[async_trait::async_trait]
 pub(crate) trait SiblingLedger: Send + Sync {
     async fn claimed_target_versions(&self, bucket: &str, object: &str, exclude: Option<Uuid>, arn: &str) -> HashSet<String>;
+
+    /// Target version ids `source` must not take over from its records of
+    /// former targets (see [`former_record_claims`]). `None` when the
+    /// siblings cannot be listed completely, so ownership stays unknown.
+    async fn former_record_claims(
+        &self,
+        bucket: &str,
+        object: &str,
+        source: &ObjectInfo,
+        arn: &str,
+    ) -> Result<Option<HashSet<String>>>;
 }
 
-/// No sibling knowledge: every content match stays a candidate. For paths
-/// that only count replicas and never mutate them (resync verification), and
-/// for tests.
+/// No sibling knowledge: every content match stays a candidate.
+#[cfg(test)]
 pub(crate) struct NoSiblingLedger;
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl SiblingLedger for NoSiblingLedger {
     async fn claimed_target_versions(&self, _bucket: &str, _object: &str, _exclude: Option<Uuid>, _arn: &str) -> HashSet<String> {
         HashSet::new()
+    }
+
+    async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<Option<HashSet<String>>> {
+        Ok(Some(HashSet::new()))
     }
 }
 
@@ -757,6 +772,53 @@ impl<S: ReplicationStorage> SiblingLedger for Arc<S> {
             .filter_map(|info| ledger_target_version_id(&info.user_defined, arn))
             .collect()
     }
+
+    async fn former_record_claims(
+        &self,
+        bucket: &str,
+        object: &str,
+        source: &ObjectInfo,
+        arn: &str,
+    ) -> Result<Option<HashSet<String>>> {
+        let listed = self
+            .clone()
+            .list_object_versions(bucket, object, None, None, None, SIBLING_LEDGER_MAX_VERSIONS)
+            .await?;
+        // Keys sort before longer ones they prefix, so a page that reached
+        // another key holds every version of this one.
+        let complete = !listed.is_truncated || listed.objects.last().is_some_and(|last| last.name != object);
+        Ok(complete
+            .then(|| former_record_claims(&listed.objects, object, source, arn))
+            .flatten())
+    }
+}
+
+/// Target version ids recorded by other versions of the key that `source`
+/// must not adopt from a former target's record: those a sibling already
+/// claims for `arn`, and those an older sibling records for any target. The
+/// upload that created a replica was recorded on one version; a version
+/// created from it by copy inherits the record and is always written later, so
+/// the oldest version carrying an id owns it, whatever the target's clock
+/// says. `None` when a sibling's records are inconsistent.
+fn former_record_claims(versions: &[ObjectInfo], object: &str, source: &ObjectInfo, arn: &str) -> Option<HashSet<String>> {
+    let mut claims = HashSet::new();
+    for sibling in versions
+        .iter()
+        .filter(|info| info.name == object && info.version_id != source.version_id)
+    {
+        let (ledger, corrupt) = replication_target_versions(&sibling.user_defined);
+        if corrupt {
+            return None;
+        }
+        let newer = matches!((sibling.mod_time, source.mod_time), (Some(sibling), Some(source)) if sibling > source);
+        claims.extend(
+            ledger
+                .into_iter()
+                .filter(|(recorded_arn, _)| recorded_arn == arn || !newer)
+                .map(|(_, version_id)| version_id),
+        );
+    }
+    Some(claims)
 }
 
 /// The version id a drifting target assigned to this object version, as the
@@ -813,7 +875,9 @@ async fn former_target_version_ids(bucket: &str, user_defined: &HashMap<String, 
 
 /// Whether the target stored `head` no earlier than the source version was
 /// written, as every replica of it is. A record carried over from the version
-/// this one was copied from names a replica that is older.
+/// this one was copied from names a replica that is older. Second granularity
+/// and the target's clock limit what this proves; the pre-write baseline and
+/// [`former_record_claims`] do not depend on either.
 fn replica_not_older_than_source(head: &HeadObjectOutput, source: &ObjectInfo) -> bool {
     match (head.last_modified(), source.mod_time) {
         (Some(written), Some(mod_time)) => written.secs() >= mod_time.unix_timestamp(),
@@ -959,18 +1023,26 @@ fn replica_head_fallback<'a>(
             // id recorded for the former target. That id is exact where
             // content identity is not: same-size encrypted generations share
             // a shape, and some replicas report another ETag than the source.
-            let former = former_target_version_ids(source_bucket, &source_object.user_defined, &tgt_client.arn).await;
-            // A same-content sibling without a record of its own may already
-            // have adopted this replica for this target by content; a second
-            // owner would let either one's permanent delete remove it.
-            let claimed = if former.is_empty() {
-                HashSet::new()
-            } else {
-                siblings
-                    .claimed_target_versions(source_bucket, object, source_version_id, &tgt_client.arn)
+            let mut former = former_target_version_ids(source_bucket, &source_object.user_defined, &tgt_client.arn).await;
+            // A replica that was there before this version's first write is
+            // another version's, whatever its timestamp says.
+            if let Some(version) = source_version_id.filter(|id| !id.is_nil()) {
+                former.retain(|id| !tgt_client.replica_precedes_first_write(&source_object.user_defined, version, id));
+            }
+            // A second owner would let either version's permanent delete
+            // remove the other's replica. An unreadable sibling listing is
+            // retried; an incomplete one leaves the former records unused.
+            if !former.is_empty() {
+                match siblings
+                    .former_record_claims(source_bucket, object, source_object, &tgt_client.arn)
                     .await
-            };
-            for former_version_id in former.into_iter().filter(|id| !claimed.contains(id)) {
+                {
+                    Ok(Some(claimed)) => former.retain(|id| !claimed.contains(id)),
+                    Ok(None) => former.clear(),
+                    Err(error) => return Some(Err(Box::new(SdkError::construction_failure(error)))),
+                }
+            }
+            for former_version_id in former {
                 match head_object_for_worker(tgt_client, &tgt_client.bucket, object, Some(former_version_id.clone())).await {
                     Ok(head) => {
                         let written_for_this_version = replica_not_older_than_source(&head, source_object);
@@ -2676,13 +2748,15 @@ async fn verify_resync_marker_head(
 /// together with any verification error. `source` is the source version as
 /// stored after the resync replicated it (its ledger and encryption decide
 /// how the replica is recognised); without it the queued ETag is all there
-/// is to go on.
+/// is to go on. `siblings` keeps a replica another source version recorded
+/// from being counted as this one's.
 fn verify_resync_head_result<'a>(
     head_result: std::result::Result<HeadObjectOutput, HeadObjectSdkError>,
     roi: &'a ReplicateObjectInfo,
     source: Option<&'a ObjectInfo>,
     st: &'a mut TargetReplicationResyncStatus,
     target_client: &'a Arc<TargetClient>,
+    siblings: &'a dyn SiblingLedger,
 ) -> BoxFuture<'a, (i64, Option<ResyncVerificationError>)> {
     Box::pin(async move {
         if roi.delete_marker {
@@ -2725,7 +2799,7 @@ fn verify_resync_head_result<'a>(
                         source_object: source,
                         origin_replay_object: None,
                     },
-                    Some(&NoSiblingLedger),
+                    Some(siblings),
                     &err,
                 )
                 .await
@@ -2884,7 +2958,7 @@ async fn resync_worker_verify_object<S: ReplicationStorage>(
     } else {
         None
     };
-    let (size, err) = verify_resync_head_result(head_result, &roi, source.as_ref(), &mut st, target_client).await;
+    let (size, err) = verify_resync_head_result(head_result, &roi, source.as_ref(), &mut st, target_client, storage).await;
 
     if err.is_some() {
         debug!(
@@ -9606,7 +9680,8 @@ mod tests {
         let version_id = roi.version_id.expect("test source has a version ID").to_string();
         let head_result = head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, Some(version_id.clone())).await;
         let mut stats = TargetReplicationResyncStatus::default();
-        let (size, err) = verify_resync_head_result(head_result, &roi, Some(&object), &mut stats, &target).await;
+        let (size, err) =
+            verify_resync_head_result(head_result, &roi, Some(&object), &mut stats, &target, &NoSiblingLedger).await;
 
         assert!(err.is_some());
         assert_eq!((size, stats.replicated_count, stats.failed_count), (0, 0, 1));
@@ -9625,7 +9700,7 @@ mod tests {
 
         let head_result =
             head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_none(), "{err:?}");
         assert_eq!((size, st.replicated_count, st.failed_count), (4, 1, 0));
@@ -10179,6 +10254,233 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn former_record_in_the_pre_write_baseline_is_not_adopted() {
+        // A version copied from an older one inherits its record. The first
+        // upload failed after the baseline was taken, and the older replica's
+        // timestamp does not rule it out (same second, or a target clock that
+        // runs ahead): the baseline does.
+        let (endpoint, server) = spawn_recorded_replica_target(
+            DRIFTED_ETAG,
+            &[(OTHER_BYTES_ID, OTHER_ETAG), (DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)],
+        );
+        let target = test_target_client(endpoint.clone());
+        let (roi, mut object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+        let version = roi.version_id.expect("test source has a version ID");
+        let baseline = target.replica_history_before_write("object").await.expect("baseline listing");
+        object_info.replication_status_internal = Some(format!("{}=FAILED;", target.arn));
+        insert_str(
+            Arc::make_mut(&mut object_info.user_defined),
+            &target.replica_history_suffix(version),
+            format!("2:{}:{baseline}", Uuid::new_v4()),
+        );
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(
+            matches!(action, Some((ReplicationAction::All, _))),
+            "{action:?} {:?} {seen:?}",
+            rinfo.error
+        );
+        assert!(rinfo.target_version_id.is_none(), "{:?}", rinfo.target_version_id);
+    }
+
+    #[tokio::test]
+    async fn pre_write_record_rules_out_only_what_it_proves() {
+        let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
+        let target = test_target_client(endpoint.clone());
+        let baseline = target.replica_history_before_write("object").await.expect("baseline listing");
+        stop_scripted_target_server(&endpoint);
+        server.join().expect("test HTTP server should finish");
+        let version = Uuid::new_v4();
+        let write_id = Uuid::new_v4();
+        for (record, id, ruled_out) in [
+            (None, DRIFTED_ASSIGNED_VERSION_ID, false),
+            (Some(format!("2:{write_id}:{baseline}")), DRIFTED_ASSIGNED_VERSION_ID, true),
+            (Some(format!("2:{write_id}:{baseline}")), OTHER_BYTES_ID, false),
+            (Some(baseline.clone()), DRIFTED_ASSIGNED_VERSION_ID, true),
+            (Some(format!("2:{write_id}:unknown")), DRIFTED_ASSIGNED_VERSION_ID, false),
+            (Some("unknown".to_owned()), DRIFTED_ASSIGNED_VERSION_ID, false),
+            (Some(REPLICA_WRITE_DEFERRED.to_owned()), DRIFTED_ASSIGNED_VERSION_ID, true),
+            (Some(format!("2:{write_id}:1:other-bucket:")), OTHER_BYTES_ID, true),
+            (Some("2:not-a-uuid:unknown".to_owned()), OTHER_BYTES_ID, true),
+            (Some(String::new()), OTHER_BYTES_ID, true),
+        ] {
+            let mut metadata = HashMap::new();
+            if let Some(record) = &record {
+                insert_str(&mut metadata, &target.replica_history_suffix(version), record.clone());
+            }
+            assert_eq!(target.replica_precedes_first_write(&metadata, version, id), ruled_out, "{record:?} {id}");
+        }
+    }
+
+    #[test]
+    fn former_record_belongs_to_the_oldest_version_that_carries_it() {
+        const OWN_ARN: &str = "arn:rustfs:replication:us-east-1:target:readded";
+        let version = |secs: Option<i64>, records: &[(&str, &str)]| {
+            let mut info = ObjectInfo {
+                name: "object".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                mod_time: secs.map(|secs| OffsetDateTime::from_unix_timestamp(secs).expect("valid timestamp")),
+                ..Default::default()
+            };
+            for (arn, id) in records {
+                record_target_version(&mut info, arn, id);
+            }
+            info
+        };
+        let original = version(Some(10), &[(FORMER_TARGET_ARN, "t1")]);
+        let copied = version(Some(20), &[(FORMER_TARGET_ARN, "t1")]);
+        let versions = [copied.clone(), original.clone()];
+        let claims = |versions: &[ObjectInfo], source: &ObjectInfo| former_record_claims(versions, "object", source, OWN_ARN);
+
+        assert_eq!(
+            claims(&versions, &copied),
+            Some(HashSet::from(["t1".to_string()])),
+            "the copy inherited it"
+        );
+        assert_eq!(claims(&versions, &original), Some(HashSet::new()), "the original keeps it");
+
+        // Written at the same time, or at an unknown one: neither may take it.
+        for secs in [Some(10), None] {
+            let twin = version(secs, &[(FORMER_TARGET_ARN, "t1")]);
+            assert_eq!(claims(&[twin], &original), Some(HashSet::from(["t1".to_string()])), "{secs:?}");
+        }
+        // A newer version that already recorded it for this target keeps it.
+        let claimed = version(Some(20), &[(OWN_ARN, "t1")]);
+        assert_eq!(claims(&[claimed], &original), Some(HashSet::from(["t1".to_string()])));
+        // Another key's version says nothing.
+        let mut other_key = version(Some(5), &[(FORMER_TARGET_ARN, "t1")]);
+        other_key.name = "object2".to_string();
+        assert_eq!(claims(&[other_key], &original), Some(HashSet::new()));
+        // Records that disagree across the internal prefixes prove nothing.
+        let mut corrupt = version(Some(5), &[(FORMER_TARGET_ARN, "t1")]);
+        let metadata = Arc::make_mut(&mut corrupt.user_defined);
+        let key = metadata.keys().next().expect("a record").clone();
+        metadata.insert(key, "t2".to_string());
+        assert_eq!(claims(&[corrupt], &original), None);
+    }
+
+    /// A sibling listing that fails, or that does not reach the last version.
+    struct UnlistedSiblings {
+        fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl SiblingLedger for UnlistedSiblings {
+        async fn claimed_target_versions(&self, _: &str, _: &str, _: Option<Uuid>, _: &str) -> HashSet<String> {
+            HashSet::new()
+        }
+
+        async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<Option<HashSet<String>>> {
+            if self.fails { Err(Error::ErasureReadQuorum) } else { Ok(None) }
+        }
+    }
+
+    #[tokio::test]
+    async fn former_record_is_not_adopted_while_its_owner_is_unknown() {
+        for fails in [true, false] {
+            let (endpoint, server) =
+                spawn_recorded_replica_target(MULTIPART_REPLICA_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, MULTIPART_REPLICA_ETAG)]);
+            let target = test_target_client(endpoint.clone());
+            let (roi, object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+            let mut rinfo = replicate_all_target_info(&roi, &target);
+
+            let action = resolve_replicate_all_action(
+                ReplicateAllActionContext {
+                    write: ReplicaWrite::Replay,
+                    siblings: &UnlistedSiblings { fails },
+                    roi: &roi,
+                    tgt_client: &target,
+                    bucket: &roi.bucket,
+                    object: &roi.name,
+                    start_time: OffsetDateTime::now_utc(),
+                    ssec_audit_required: false,
+                },
+                object_info,
+                &mut rinfo,
+            )
+            .await;
+
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("test HTTP server should finish");
+            assert!(rinfo.target_version_id.is_none(), "{:?}", rinfo.target_version_id);
+            assert!(!seen.iter().any(|line| line.contains(DRIFTED_ASSIGNED_VERSION_ID)), "{seen:?}");
+            if fails {
+                assert!(action.is_none(), "a failed listing is retried, not re-sent: {action:?} {seen:?}");
+                assert!(rinfo.error.is_some(), "{rinfo:?}");
+            } else {
+                assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?} {seen:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sibling_listing_must_cover_every_version_of_the_key() {
+        let source = ObjectInfo {
+            name: "object".to_string(),
+            version_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let named = |name: &str| ObjectInfo {
+            name: name.to_string(),
+            version_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        for (listed, truncated, complete) in [
+            (vec![named("object")], false, true),
+            (vec![named("object")], true, false),
+            (vec![named("object"), named("object2")], true, true),
+            (vec![], true, false),
+        ] {
+            let storage = Arc::new(ReplayTestStorage {
+                lock_manager: Arc::new(rustfs_lock::GlobalLockManager::new()),
+                current_info: StdMutex::new(source.clone()),
+                info_queue: StdMutex::new(std::collections::VecDeque::new()),
+                siblings: StdMutex::new(listed),
+                siblings_truncated: truncated,
+                put_metadata_result: StdMutex::new(None),
+                put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
+                last_put_eval: StdMutex::new(None),
+                last_put_generation: StdMutex::new(None),
+                stateful_writeback: false,
+            });
+            let claims = storage
+                .former_record_claims("source", "object", &source, "arn")
+                .await
+                .expect("listing succeeds");
+            assert_eq!(claims.is_some(), complete, "truncated {truncated}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_verification_does_not_count_a_siblings_replica() {
+        // This version's upload failed. The one replica with its content is
+        // an older version's, so the resync must count it as failed.
+        for recorded in [true, false] {
+            let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
+            let target = test_target_client(endpoint.clone());
+            let (roi, mut object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
+            if !recorded {
+                object_info.user_defined = Arc::new(HashMap::new());
+            }
+            let mut st = TargetReplicationResyncStatus::default();
+            let head_result =
+                head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
+
+            let siblings = ClaimedBySibling(DRIFTED_ASSIGNED_VERSION_ID);
+            let (size, err) = verify_resync_head_result(head_result, &roi, Some(&object_info), &mut st, &target, &siblings).await;
+
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("test HTTP server should finish");
+            assert!(err.is_some(), "{seen:?}");
+            assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1), "{seen:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn failed_read_of_a_former_record_is_retried_instead_of_re_sending() {
         // 503 says nothing about the replica: carrying on to the listing
         // could re-send a version the bucket holds.
@@ -10526,7 +10828,7 @@ mod tests {
 
         let head_result =
             head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-        let (_, err) = verify_resync_head_result(head_result, &roi, Some(&object_info), &mut st, &target).await;
+        let (_, err) = verify_resync_head_result(head_result, &roi, Some(&object_info), &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_none(), "{err:?}");
         assert_eq!((st.replicated_count, st.failed_count), (1, 0));
@@ -10887,7 +11189,7 @@ mod tests {
             .insert(target.arn.clone(), ReplicationStatusType::Completed);
         let head = head_object_for_worker(&target, &target.bucket, &roi.name, resync_head_version(&roi, &target.arn)).await;
         let mut st = TargetReplicationResyncStatus::default();
-        let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+        let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target, &NoSiblingLedger).await;
         assert_eq!((st.replicated_count, st.failed_count), (0, 1));
         assert!(matches!(err, Some(ResyncVerificationError::Head(err)) if has_raw_status(&err, 403)));
         assert!(!server.join().expect("target requests")[1].contains("versionId="));
@@ -10903,7 +11205,7 @@ mod tests {
             let mut st = TargetReplicationResyncStatus::default();
             let version = roi.version_id.expect("marker version").to_string();
             let head = head_object_for_worker(&target, &target.bucket, &roi.name, Some(version.clone())).await;
-            let (size, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+            let (size, err) = verify_resync_head_result(head, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
             assert!(err.is_some(), "a missing marker must fail resync for {capability:?}");
             assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1));
@@ -10922,7 +11224,7 @@ mod tests {
         ] {
             let head = HeadObjectOutput::builder().set_delete_marker(marker).build();
             let mut st = TargetReplicationResyncStatus::default();
-            let (size, err) = verify_resync_head_result(Ok(head), &roi, None, &mut st, &target).await;
+            let (size, err) = verify_resync_head_result(Ok(head), &roi, None, &mut st, &target, &NoSiblingLedger).await;
             assert_eq!(err.is_none(), success);
             assert_eq!((size, st.replicated_count, st.failed_count), (0, i64::from(success), i64::from(!success)));
         }
@@ -10953,7 +11255,7 @@ mod tests {
                 .insert(target.arn.clone(), ReplicationStatusType::Completed);
             let mut st = TargetReplicationResyncStatus::default();
             let head = head_object_for_worker(&target, &target.bucket, &roi.name, roi.version_id.map(|id| id.to_string())).await;
-            let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+            let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target, &NoSiblingLedger).await;
             assert_eq!(err.is_none(), success);
             assert_eq!((st.replicated_count, st.failed_count), (i64::from(success), i64::from(!success)));
             assert!(!server.join().expect("target requests")[1].contains("versionId="));
@@ -10977,7 +11279,7 @@ mod tests {
             roi.replication_state = Some(state);
             let mut st = TargetReplicationResyncStatus::default();
             let head = head_object_for_worker(&target, &target.bucket, &roi.name, resync_head_version(&roi, &target.arn)).await;
-            let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+            let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target, &NoSiblingLedger).await;
             assert_eq!(err.is_none(), success);
             assert_eq!((st.replicated_count, st.failed_count), (i64::from(success), i64::from(!success)));
             assert!(server.join().expect("target requests")[0].contains("versionId=assigned-marker"));
@@ -11030,7 +11332,7 @@ mod tests {
             None,
             "the fixture must reproduce the codeless 405 the SDK yields for a bodiless HEAD"
         );
-        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_none(), "{err:?}");
         assert_eq!((size, st.replicated_count, st.failed_count), (0, 1, 0));
@@ -11057,7 +11359,7 @@ mod tests {
 
             let head_result =
                 head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-            let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+            let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
             assert!(err.is_some(), "a 405 must not count as a completed purge ({status:?})");
             assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1), "{status:?}");
@@ -11075,7 +11377,7 @@ mod tests {
 
         let head_result =
             head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_none(), "{err:?}");
         assert_eq!((size, st.replicated_count, st.failed_count), (0, 1, 0));
@@ -11092,7 +11394,7 @@ mod tests {
 
         let head_result =
             head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_some(), "a 503 must not count as a propagated delete marker");
         assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1));
@@ -11165,7 +11467,7 @@ mod tests {
 
         let head_result =
             head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_none(), "{err:?}");
         assert_eq!((size, st.replicated_count, st.failed_count), (0, 1, 0));
@@ -11192,7 +11494,7 @@ mod tests {
 
         let head_result =
             head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_some(), "a live latest version must not verify the marker");
         assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1));
@@ -11210,7 +11512,7 @@ mod tests {
 
         let head_result =
             head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target, &NoSiblingLedger).await;
 
         assert!(err.is_some(), "a 403 must not count as a propagated delete marker");
         assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1));
@@ -11669,6 +11971,7 @@ mod tests {
         current_info: StdMutex<ObjectInfo>,
         info_queue: StdMutex<std::collections::VecDeque<ObjectInfo>>,
         siblings: StdMutex<Vec<ObjectInfo>>,
+        siblings_truncated: bool,
         put_metadata_result: StdMutex<Option<Error>>,
         put_metadata_queue: StdMutex<std::collections::VecDeque<Option<Error>>>,
         last_put_eval: StdMutex<Option<HashMap<String, String>>>,
@@ -11906,6 +12209,7 @@ mod tests {
         ) -> Result<Self::ListObjectVersionsInfo> {
             Ok(StorageListObjectVersionsInfo {
                 objects: self.siblings.lock().expect("siblings lock").clone(),
+                is_truncated: self.siblings_truncated,
                 ..Default::default()
             })
         }
@@ -11991,6 +12295,7 @@ mod tests {
             current_info: StdMutex::new(source),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(Vec::new()),
+            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::from([None, Some(Error::ErasureReadQuorum)])),
             last_put_eval: StdMutex::new(None),
@@ -12005,6 +12310,7 @@ mod tests {
             current_info: StdMutex::new(source),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(Vec::new()),
+            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
@@ -13053,6 +13359,7 @@ mod tests {
             current_info: StdMutex::new(pending_info.clone()),
             info_queue: StdMutex::new(std::collections::VecDeque::from([pending_info, completed_info])),
             siblings: StdMutex::new(Vec::new()),
+            siblings_truncated: false,
             put_metadata_result: StdMutex::new(Some(Error::PreconditionFailed)),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
@@ -13128,6 +13435,7 @@ mod tests {
             }),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(vec![sibling_v1]),
+            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
@@ -13212,6 +13520,7 @@ mod tests {
             current_info: StdMutex::new(source_info3.clone()),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(Vec::new()),
+            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::from([None, Some(Error::ErasureReadQuorum)])),
             last_put_eval: StdMutex::new(None),
@@ -13620,6 +13929,10 @@ mod tests {
     impl SiblingLedger for ClaimedBySibling {
         async fn claimed_target_versions(&self, _: &str, _: &str, _: Option<Uuid>, _: &str) -> HashSet<String> {
             HashSet::from([self.0.to_string()])
+        }
+
+        async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<Option<HashSet<String>>> {
+            Ok(Some(HashSet::from([self.0.to_string()])))
         }
     }
 
