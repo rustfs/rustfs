@@ -2951,22 +2951,26 @@ impl ECStore {
         let mut set_listings = stream::iter(sets.into_iter().map(move |(pool_index, set_index, set)| async move {
             set.list_bucket_with_quorum(quorum)
                 .await
-                .map(|(buckets, complete)| (pool_index, set_index, buckets, complete))
+                .map(|listing| (pool_index, set_index, listing))
         }))
         .buffer_unordered(concurrency);
         let mut topology_complete = set_count != 0;
+        let mut all_sets_responsive = set_count != 0;
         let mut bucket_map = BTreeMap::<String, BucketInfo>::new();
+        let mut divergent_buckets = std::collections::BTreeSet::<String>::new();
         let mut scoped_buckets = Vec::with_capacity(set_count);
         while let Some(set_listing) = set_listings.next().await {
-            let (pool_index, set_index, buckets, set_complete) = set_listing?;
-            topology_complete &= set_complete;
-            for bucket in &buckets {
+            let (pool_index, set_index, set_listing) = set_listing?;
+            all_sets_responsive &= set_listing.all_disks_responded;
+            topology_complete &= set_listing.topology_complete;
+            divergent_buckets.extend(set_listing.divergent_buckets);
+            for bucket in &set_listing.buckets {
                 bucket_map.entry(bucket.name.clone()).or_insert_with(|| bucket.clone());
             }
             scoped_buckets.push(crate::cluster::rpc::ScannerSetBucketListing {
                 pool_index,
                 set_index,
-                buckets,
+                buckets: set_listing.buckets,
             });
         }
         scoped_buckets.sort_unstable_by_key(|scope| (scope.pool_index, scope.set_index));
@@ -2974,6 +2978,11 @@ impl ECStore {
             buckets: bucket_map.into_values().collect(),
             set_buckets: scoped_buckets,
             topology_complete,
+            divergent_buckets: if all_sets_responsive {
+                divergent_buckets.into_iter().collect()
+            } else {
+                Vec::new()
+            },
         };
 
         if !opts.no_metadata {
@@ -2999,6 +3008,54 @@ impl ECStore {
         }
 
         Ok(listing)
+    }
+
+    async fn scanner_bucket_volume_presence(&self, bucket: &str) -> Vec<BucketVolumePresence> {
+        let mut sets = self.all_set_disks();
+        sets.sort_unstable_by_key(|set| (set.pool_index, set.set_index));
+        let mut slots = Vec::new();
+        for set in sets {
+            for disk in set.disk_inventory().await {
+                slots.push(disk);
+            }
+        }
+        let bucket = bucket.to_string();
+        let mut results = vec![BucketVolumePresence::Unavailable; slots.len()];
+        let mut probes = stream::iter(slots.into_iter().enumerate().map(|(idx, disk)| {
+            let bucket = bucket.clone();
+            async move {
+                let state = match disk {
+                    Some(disk) => match disk.stat_volume(&bucket).await {
+                        Ok(_) => BucketVolumePresence::Present,
+                        Err(DiskError::VolumeNotFound) => BucketVolumePresence::Missing,
+                        Err(_) => BucketVolumePresence::Unavailable,
+                    },
+                    None => BucketVolumePresence::Unavailable,
+                };
+                (idx, state)
+            }
+        }))
+        .buffer_unordered(16);
+        while let Some((idx, state)) = probes.next().await {
+            results[idx] = state;
+        }
+        results
+    }
+
+    /// Run a non-force `heal_bucket` and detect whether any set disk across any pool
+    /// (local or remote) transitioned volume presence (`Present <-> Missing`).
+    /// This avoids relying on `HealResultItem.before/after.drives`, which remote peer
+    /// `HealBucketResponse` RPCs omit and `dispatch_heal_bucket` only returns for `clients[0]`.
+    pub async fn heal_divergent_bucket_for_scanner(&self, bucket: &str) -> Result<bool> {
+        let before = self.scanner_bucket_volume_presence(bucket).await;
+        <Self as crate::storage_api_contracts::heal::HealOperations>::heal_bucket(
+            self,
+            bucket,
+            &rustfs_heal_contracts::heal_channel::HealOpts::default(),
+        )
+        .await?;
+        let after = self.scanner_bucket_volume_presence(bucket).await;
+        Ok(bucket_volume_presence_changed(&before, &after))
     }
 
     pub(super) fn handle_delete_bucket<'a>(
@@ -3632,6 +3689,24 @@ impl ECStore {
         crate::store::list_objects::observe_scanner_namespace_mutations(bucket, 1);
         Ok(notification)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketVolumePresence {
+    Present,
+    Missing,
+    Unavailable,
+}
+
+fn bucket_volume_presence_changed(before: &[BucketVolumePresence], after: &[BucketVolumePresence]) -> bool {
+    before.len() != after.len()
+        || before.iter().zip(after).any(|(b, a)| {
+            matches!(
+                (b, a),
+                (BucketVolumePresence::Present, BucketVolumePresence::Missing)
+                    | (BucketVolumePresence::Missing, BucketVolumePresence::Present)
+            )
+        })
 }
 
 #[cfg(test)]
@@ -8094,6 +8169,10 @@ mod tests {
 
         assert!(listing.buckets.iter().any(|entry| entry.name == bucket));
         assert!(!listing.topology_complete);
+        assert!(
+            listing.divergent_buckets.is_empty(),
+            "offline drives must not emit divergent bucket heal candidates"
+        );
     }
 
     #[tokio::test]
@@ -8120,6 +8199,121 @@ mod tests {
 
         assert!(listing.buckets.iter().all(|entry| entry.name != bucket));
         assert!(!listing.topology_complete);
+        assert_eq!(listing.divergent_buckets, vec![bucket]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn scanner_divergent_minority_bucket_remnant_heals_empty_and_restores_topology_complete() {
+        let (temp_dir, ecstore) = setup_bucket_quorum_test_env(&[4], None).await;
+        let bucket = format!("minority-delete-remnant-{}", Uuid::new_v4().simple());
+        // Simulate a degraded DeleteBucket that succeeded at write quorum (3/4) while leaving
+        // an empty bucket directory remnant on one straggler drive.
+        tokio::fs::create_dir_all(temp_dir.path().join("pool0-disk0").join(&bucket))
+            .await
+            .expect("create empty minority bucket remnant");
+
+        let before = ecstore
+            .list_bucket_for_scanner(&crate::storage_api_contracts::bucket::BucketOptions {
+                no_metadata: true,
+                ..Default::default()
+            })
+            .await
+            .expect("all responsive drives should list");
+        assert!(!before.topology_complete);
+        assert!(before.buckets.iter().all(|entry| entry.name != bucket));
+        assert_eq!(before.divergent_buckets, vec![bucket.clone()]);
+
+        let changed = ecstore
+            .heal_divergent_bucket_for_scanner(&bucket)
+            .await
+            .expect("bucket heal should remove empty minority remnant safely");
+        assert!(
+            changed,
+            "removing empty minority remnant must report volume presence change so scanner relists"
+        );
+
+        let after = ecstore
+            .list_bucket_for_scanner(&crate::storage_api_contracts::bucket::BucketOptions {
+                no_metadata: true,
+                ..Default::default()
+            })
+            .await
+            .expect("post-heal scanner listing should succeed");
+        assert!(
+            after.topology_complete,
+            "removing empty minority remnant must restore scanner topology_complete"
+        );
+        assert!(after.divergent_buckets.is_empty());
+        assert!(!temp_dir.path().join("pool0-disk0").join(&bucket).exists());
+
+        // Presence-diff helper must detect local or remote Present<->Missing transitions
+        // while ignoring unchanged slots or transient offline (`Unavailable`) flaps.
+        use super::{BucketVolumePresence, bucket_volume_presence_changed};
+        assert!(bucket_volume_presence_changed(
+            &[BucketVolumePresence::Missing, BucketVolumePresence::Present],
+            &[BucketVolumePresence::Missing, BucketVolumePresence::Missing],
+        ));
+        assert!(bucket_volume_presence_changed(
+            &[BucketVolumePresence::Present, BucketVolumePresence::Missing],
+            &[BucketVolumePresence::Present, BucketVolumePresence::Present],
+        ));
+        assert!(!bucket_volume_presence_changed(
+            &[BucketVolumePresence::Present, BucketVolumePresence::Missing],
+            &[BucketVolumePresence::Present, BucketVolumePresence::Missing],
+        ));
+        assert!(!bucket_volume_presence_changed(
+            &[BucketVolumePresence::Present, BucketVolumePresence::Missing],
+            &[BucketVolumePresence::Unavailable, BucketVolumePresence::Unavailable],
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn scanner_divergent_minority_bucket_heal_preserves_non_empty_directory() {
+        let (temp_dir, ecstore) = setup_bucket_quorum_test_env(&[4], None).await;
+        let bucket = format!("minority-nonempty-remnant-{}", Uuid::new_v4().simple());
+        let remnant_dir = temp_dir.path().join("pool0-disk0").join(&bucket);
+        let payload = remnant_dir.join("preserved-object-shard");
+        tokio::fs::create_dir_all(&remnant_dir)
+            .await
+            .expect("create non-empty minority bucket remnant");
+        tokio::fs::write(&payload, b"keep-me")
+            .await
+            .expect("write file inside minority remnant");
+
+        let before = ecstore
+            .list_bucket_for_scanner(&crate::storage_api_contracts::bucket::BucketOptions {
+                no_metadata: true,
+                ..Default::default()
+            })
+            .await
+            .expect("all responsive drives should list");
+        assert!(!before.topology_complete);
+        assert_eq!(before.divergent_buckets, vec![bucket.clone()]);
+
+        let changed = ecstore
+            .heal_divergent_bucket_for_scanner(&bucket)
+            .await
+            .expect("non-force bucket heal should preserve non-empty remnant without panicking");
+        assert!(
+            !changed,
+            "preserving a non-empty minority bucket remnant must report unchanged so scanner skips relist churn"
+        );
+
+        assert!(
+            payload.exists(),
+            "non-force bucket heal must never delete a non-empty minority bucket directory"
+        );
+        let after = ecstore
+            .list_bucket_for_scanner(&crate::storage_api_contracts::bucket::BucketOptions {
+                no_metadata: true,
+                ..Default::default()
+            })
+            .await
+            .expect("post-heal listing should remain fail-closed");
+        assert!(!after.topology_complete);
+        assert_eq!(after.divergent_buckets, vec![bucket]);
     }
 
     // These tests share one isolated instance and mutate its bucket metadata;

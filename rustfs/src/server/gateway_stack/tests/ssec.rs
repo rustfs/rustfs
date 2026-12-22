@@ -155,10 +155,10 @@ fn ssec_deployment_policy_and_key_handoff() {
                         let text = String::from_utf8_lossy(&body);
                         let observed_code = ["InvalidRequest", "InvalidArgument", "AccessDenied", "SignatureDoesNotMatch", "InvalidAccessKeyId", "AuthorizationHeaderMalformed", "InternalError", "NotImplemented"]
                             .into_iter().find(|code| text.contains(&format!("<Code>{code}</Code>"))).unwrap_or("none_or_other");
-                        let allowed = invalid.is_none() && authenticated && (secure || setting != Some("true"));
+                        let allowed = invalid.is_none() && authenticated && (secure || setting == Some("false"));
                         let expected_status = if allowed {
                             StatusCode::OK
-                        } else if !authenticated && (secure || setting != Some("true")) {
+                        } else if !authenticated && (secure || setting == Some("false")) {
                             StatusCode::FORBIDDEN
                         } else {
                             StatusCode::BAD_REQUEST
@@ -170,7 +170,7 @@ fn ssec_deployment_policy_and_key_handoff() {
                         );
                         assert_eq!(probe.0.load(Ordering::SeqCst) - before, usize::from(allowed), "key handoff count");
                         if !allowed {
-                            let code = if !secure && setting == Some("true") {
+                            let code = if !secure && setting != Some("false") {
                                 "InvalidRequest"
                             } else if !authenticated {
                                 "AccessDenied"
@@ -178,7 +178,7 @@ fn ssec_deployment_policy_and_key_handoff() {
                                 "InvalidRequest"
                             };
                             assert_eq!(observed_code, code, "the refusal code");
-                            if authenticated && (secure || setting != Some("true")) {
+                            if authenticated && (secure || setting == Some("false")) {
                                 let message = match invalid {
                                     Some("malformed") => "Invalid SSE-C key: not valid Base64.",
                                     Some("digest") => "The calculated MD5 hash of the key did not match the hash that was provided.",

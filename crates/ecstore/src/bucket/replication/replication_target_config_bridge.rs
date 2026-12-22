@@ -33,12 +33,19 @@ impl ReplicationTargetConfigBridge {
             .collect()
     }
 
-    /// The targets a pending version purge is still owed to: those an
-    /// enabled rule replicates to, and those a disabled rule names while the
-    /// target is still defined (re-enabling the rule resumes them). A target
-    /// named only by a disabled rule and no longer defined can never confirm
-    /// the purge.
-    pub(crate) fn purge_owed_target_arns(
+    /// The targets a version's unfinished replication is still owed to: those
+    /// an enabled rule replicates to, and those a disabled rule names while
+    /// the target is still defined (the rule is paused, and re-enabling it
+    /// resumes them).
+    ///
+    /// Every other target has been given up by the operator, whether the
+    /// target definition was kept or not: its rule was removed, or its rule
+    /// is disabled and the target itself is gone. No new work is decided for
+    /// it, so its stored status is dropped at the next writeback that did not
+    /// reach it, a retry journal stops replaying to it, and a version purge
+    /// pending on it is abandoned. This one rule decides all three, for an
+    /// object version, a delete marker and a version purge alike.
+    pub(crate) fn owed_target_arns(
         config: &PersistedReplicationConfiguration,
         defined_targets: &HashSet<String>,
     ) -> HashSet<String> {
@@ -104,11 +111,11 @@ mod tests {
         // A purge stays owed to the disabled rule's target only while that
         // target is still defined.
         assert_eq!(
-            ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &HashSet::new()),
+            ReplicationTargetConfigBridge::owed_target_arns(&config, &HashSet::new()),
             HashSet::from(["arn:live".to_string()])
         );
         assert_eq!(
-            ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &HashSet::from(["arn:off".to_string()])),
+            ReplicationTargetConfigBridge::owed_target_arns(&config, &HashSet::from(["arn:off".to_string()])),
             HashSet::from(["arn:live".to_string(), "arn:off".to_string()])
         );
     }

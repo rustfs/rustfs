@@ -19,8 +19,9 @@ use super::replication_error_boundary::Error;
 use super::replication_filemeta_boundary::{replication_state_from_filemeta, version_purge_status_from_filemeta};
 pub(crate) type ReplicationObjectStore = crate::store::ECStore;
 pub(crate) use crate::object_api::{
-    GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader, ReplicationStatusWritebackCondition,
-    ReplicationStatusWritebackMode, ReplicationWritebackStateExpectation, WriteCommitGuard, WriteCompletion,
+    GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader, ReplicationStamp, ReplicationStatusWritebackCondition,
+    ReplicationStatusWritebackMode, ReplicationTargetValue, ReplicationWritebackStateExpectation, WriteCommitGuard,
+    WriteCompletion, merge_replication_target_statuses, replication_result_superseded,
 };
 #[cfg(test)]
 pub(crate) use crate::object_api::{NamespaceLockFence, NamespaceLockSignalTestFence};

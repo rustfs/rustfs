@@ -1230,6 +1230,7 @@ mod tests {
                 ],
                 set_buckets: Vec::new(),
                 topology_complete: true,
+                divergent_buckets: Vec::new(),
             }),
             &mut buckets,
         );
@@ -1253,6 +1254,7 @@ mod tests {
                 }],
                 set_buckets: Vec::new(),
                 topology_complete: false,
+                divergent_buckets: Vec::new(),
             }),
             &mut buckets,
         );
