@@ -655,11 +655,8 @@ async fn send_express_session_signed(
     endpoint: &str,
     method: http::Method,
     path: &str,
-    access_key: &str,
-    secret_key: &str,
-    session_token: &str,
+    session: &aws_sdk_s3::types::SessionCredentials,
     body: &'static [u8],
-    extra_headers: &[(&'static str, &'static str)],
 ) -> (u16, String) {
     let authority = endpoint.strip_prefix("http://").expect("http endpoint");
     let stream = tokio::net::TcpStream::connect(authority).await.expect("connect server");
@@ -678,16 +675,13 @@ async fn send_express_session_signed(
         .expect("probe request");
     let accepted = WireRequest::accept(probe, &Limits::default()).expect("valid authority host");
     let stamp = AmzDate::parse(&chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()).expect("valid amz date");
-    let creds = SigningCredentials::new(access_key, secret_key.as_bytes())
+    let creds = SigningCredentials::new(session.access_key_id(), session.secret_access_key().as_bytes())
         .expect("valid session creds")
-        .with_s3_express_session_token(SessionToken::new(session_token).expect("valid session token"));
+        .with_s3_express_session_token(SessionToken::new(session.session_token()).expect("valid session token"));
     let scope = SigningScope::new(stamp.day(), "us-east-1", SigService::S3Express).expect("valid scope");
     let mut signer = SigV4Signer::new(creds, scope);
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::HOST, http::HeaderValue::from_str(authority).expect("host header"));
-    for (k, v) in extra_headers {
-        headers.insert(http::HeaderName::from_static(k), http::HeaderValue::from_static(v));
-    }
     let signing_req = SigningRequest::new(
         &method,
         path,
@@ -1051,43 +1045,15 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         Some(403)
     );
     // Express session token issued to scoped SA: STILL denied kms:GenerateDataKey & kms:Decrypt!
-    let (sa_put_status, sa_put_body) = send_express_session_signed(
-        &endpoint,
-        http::Method::PUT,
-        &format!("/{KMS_DIR}/sa-sess.txt"),
-        sa_sess.access_key_id(),
-        sa_sess.secret_access_key(),
-        sa_sess.session_token(),
-        b"nope",
-        &[],
-    )
-    .await;
+    let (sa_put_status, sa_put_body) =
+        send_express_session_signed(&endpoint, http::Method::PUT, &format!("/{KMS_DIR}/sa-sess.txt"), &sa_sess, b"nope").await;
     assert_eq!(sa_put_status, 403, "scoped SA Express session PutObject must be denied: {sa_put_body}");
-    let (sa_get_status, sa_get_body) = send_express_session_signed(
-        &endpoint,
-        http::Method::GET,
-        &format!("/{KMS_DIR}/secret.txt"),
-        sa_sess.access_key_id(),
-        sa_sess.secret_access_key(),
-        sa_sess.session_token(),
-        b"",
-        &[],
-    )
-    .await;
+    let (sa_get_status, sa_get_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{KMS_DIR}/secret.txt"), &sa_sess, b"").await;
     assert_eq!(sa_get_status, 403, "scoped SA Express session GetObject must be denied: {sa_get_body}");
 
     // Non-Express S3 op (ListBuckets) carrying x-amz-s3session-token is refused 403 by the gateway floor.
-    let (lb_status, lb_body) = send_express_session_signed(
-        &endpoint,
-        http::Method::GET,
-        "/",
-        sa_sess.access_key_id(),
-        sa_sess.secret_access_key(),
-        sa_sess.session_token(),
-        b"",
-        &[],
-    )
-    .await;
+    let (lb_status, lb_body) = send_express_session_signed(&endpoint, http::Method::GET, "/", &sa_sess, b"").await;
     assert_eq!(lb_status, 403, "ListBuckets must refuse x-amz-s3session-token: {lb_body}");
 
     // 4. IAM group KMS grant works across CreateSession, and an explicit group Deny takes effect immediately.
@@ -1146,28 +1112,16 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         &endpoint,
         http::Method::PUT,
         &format!("/{KMS_DIR}/group-ok.txt"),
-        grp_sess.access_key_id(),
-        grp_sess.secret_access_key(),
-        grp_sess.session_token(),
+        &grp_sess,
         b"group-kms-payload",
-        &[],
     )
     .await;
     assert_eq!(
         grp_put_status, 200,
         "group-granted KMS PutObject via session must succeed: {grp_put_body}"
     );
-    let (grp_get_status, grp_get_body) = send_express_session_signed(
-        &endpoint,
-        http::Method::GET,
-        &format!("/{KMS_DIR}/group-ok.txt"),
-        grp_sess.access_key_id(),
-        grp_sess.secret_access_key(),
-        grp_sess.session_token(),
-        b"",
-        &[],
-    )
-    .await;
+    let (grp_get_status, grp_get_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{KMS_DIR}/group-ok.txt"), &grp_sess, b"").await;
     assert_eq!(
         grp_get_status, 200,
         "group-granted KMS GetObject via session must succeed: {grp_get_body}"
@@ -1198,17 +1152,8 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         .await
         .expect("attach deny policy to group");
 
-    let (grp_denied_status, grp_denied_body) = send_express_session_signed(
-        &endpoint,
-        http::Method::GET,
-        &format!("/{KMS_DIR}/group-ok.txt"),
-        grp_sess.access_key_id(),
-        grp_sess.secret_access_key(),
-        grp_sess.session_token(),
-        b"",
-        &[],
-    )
-    .await;
+    let (grp_denied_status, grp_denied_body) =
+        send_express_session_signed(&endpoint, http::Method::GET, &format!("/{KMS_DIR}/group-ok.txt"), &grp_sess, b"").await;
     assert_eq!(
         grp_denied_status, 403,
         "group Deny kms:Decrypt must immediately block existing Express session: {grp_denied_body}"
