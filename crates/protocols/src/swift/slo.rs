@@ -74,7 +74,7 @@ impl SLOManifest {
                 "SLO manifest exceeds maximum of {MAX_SLO_SEGMENTS} segments"
             )));
         }
-        manifest.checked_total_size()?
+        manifest.checked_total_size()?;
         Ok(manifest)
     }
 
