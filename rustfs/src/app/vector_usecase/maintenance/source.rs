@@ -459,11 +459,29 @@ impl MaintenanceSource {
                     | VectorMaintenanceJobState::RetryScheduled
             )
         {
-            if !include_optimizations
-                && job.job().kind().is_performance_optimization()
-                && (observed.state() == VectorMaintenanceResourceState::Active
-                    || *job.job().state() == VectorMaintenanceJobState::Running)
-            {
+            let require_exact_base_head = !matches!(
+                job.job().kind(),
+                VectorMaintenanceKind::DeleteRecovery | VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
+            );
+            let superseded_unclaimed = matches!(
+                job.job().state(),
+                VectorMaintenanceJobState::Queued | VectorMaintenanceJobState::RetryScheduled
+            ) && require_exact_base_head
+                && job
+                    .job()
+                    .input()
+                    .base_head()
+                    .as_ref()
+                    .is_some_and(|expected| observed.head() != Some(expected));
+            let optimization_deferred = job.job().kind().is_performance_optimization()
+                && (!include_optimizations
+                    || observed
+                        .head()
+                        .map(|head| self.text_build_checkpoint(head))
+                        .transpose()?
+                        .flatten()
+                        .is_some());
+            if superseded_unclaimed || optimization_deferred {
                 Ok(None)
             } else {
                 Ok(Some(VectorMaintenanceTarget::ExistingJob {
