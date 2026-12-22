@@ -1541,7 +1541,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     );
                     let resource_changed = matches!(
                         &result,
-                        Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged))
+                        Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
+                            | VectorMaintenanceWorkerResult::Replay(VectorMaintenanceJobState::Succeeded))
                     );
                     let reset_to_history = task_requests
                         .as_ref()
@@ -1886,7 +1887,30 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
         {
             return Ok(None);
         }
-        let not_before = if let Some(value) = snapshot.job().next_retry_at() {
+        let require_exact_base_head = !matches!(
+            snapshot.job().kind(),
+            VectorMaintenanceKind::DeleteRecovery | VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
+        );
+        let superseded_retry = *snapshot.job().state() == VectorMaintenanceJobState::RetryScheduled
+            && require_exact_base_head
+            && if let Some(expected) = snapshot.job().input().base_head() {
+                if !budget.try_start_call() {
+                    return Ok(None);
+                }
+                let namespace =
+                    Namespace::parse(resource.namespace()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
+                let name =
+                    CatalogName::parse(resource.name().clone()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
+                let observed = store
+                    .read_vector_maintenance_resource(&resource.identity()?, &namespace, &name)
+                    .await?;
+                observed.head() != Some(expected)
+            } else {
+                false
+            };
+        let not_before = if superseded_retry {
+            None
+        } else if let Some(value) = snapshot.job().next_retry_at() {
             Some(
                 OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
                     .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance retry time".into()))?,

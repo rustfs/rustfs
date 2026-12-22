@@ -3470,3 +3470,247 @@ fn vector_catalog_recovery_and_gc_inspection_recover_expired_leases_safely() {
         assert_eq!(del_work_2.lease().worker_id(), "worker-b");
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn superseded_retry_scheduled_optimization_job_resolves_to_succeeded_before_backoff_even_when_deleted() {
+    use crate::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
+    run_native_vector_delete_test("vector-pr05-superseded-retry-scheduled", || async {
+        let (store, original, _fixture) = native_vector_index_fixture().await;
+        let entry = VectorCatalogEntry::from_entry(original).expect("vector entry");
+        let resource = entry.head().resource_identity().clone();
+        let entry = store
+            .enroll_vector_maintenance(
+                &entry,
+                vector_maintenance_enroll_commit_id(&resource, &VectorMaintenanceHeadV1::from_entry(&entry).expect("v3 head"))
+                    .expect("enroll commit id"),
+            )
+            .await
+            .expect("enroll vector maintenance");
+        let base_head = VectorMaintenanceHeadV1::from_entry(&entry).expect("enrolled v4 head");
+        let resource_record = VectorMaintenanceResourceV1::try_new(&resource, entry.head().namespace(), entry.head().name())
+            .expect("maintenance resource record");
+        let identity =
+            VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [17; 16]).expect("execution identity");
+        let long_backoff_policy = VectorMaintenancePolicyV1::try_new(120, 30, 3, 300, 300).expect("long backoff policy");
+
+        let ann_spec = VectorMaintenanceJobSpec::from_semantic(
+            VectorMaintenanceSemanticSpec::try_new(
+                resource_record.clone(),
+                VectorMaintenanceKind::AnnBuild,
+                VectorMaintenanceOrigin::Periodic,
+                VectorMaintenanceInputV1::try_new(Some(base_head.clone()), None, None).expect("ann input"),
+                identity.clone(),
+                None,
+                long_backoff_policy.clone(),
+            )
+            .expect("ann semantic spec"),
+        )
+        .expect("ann job spec");
+        let ann_job_id = ann_spec.job_id;
+        let ann_work = claim_native_job(&store, ann_spec).await;
+        let ann_guard = store
+            .begin_vector_maintenance_dispatch(ann_work.lease())
+            .await
+            .expect("begin ann dispatch");
+        let unresolved_ann = store
+            .finish_vector_maintenance_job(
+                &ann_guard,
+                *ann_work.snapshot().job.revision(),
+                VectorMaintenanceExecutionOutcome::Unknown {
+                    reason: VectorMaintenanceFailureCode::Conflict,
+                },
+            )
+            .await
+            .expect("finish ann unknown conflict");
+        drop(ann_guard);
+        assert_eq!(unresolved_ann.job.state, VectorMaintenanceJobState::RecoveryRequired);
+
+        let original_source = store
+            .copy_vector_maintenance_source(&resource, unresolved_ann.observed_object())
+            .await
+            .expect("copy unresolved ann source");
+        let recovery_spec = VectorMaintenanceJobSpec::from_semantic(
+            VectorMaintenanceSemanticSpec::try_new(
+                resource_record,
+                VectorMaintenanceKind::CommitRecovery,
+                VectorMaintenanceOrigin::Recovery,
+                VectorMaintenanceInputV1::try_new(
+                    None,
+                    Some(
+                        VectorMaintenanceSourceV1::try_new(
+                            VectorMaintenanceSourceKind::MaintenanceJob,
+                            (&original_source).into(),
+                        )
+                        .expect("recovery source"),
+                    ),
+                    None,
+                )
+                .expect("recovery input"),
+                identity.clone(),
+                None,
+                long_backoff_policy,
+            )
+            .expect("recovery semantic spec"),
+        )
+        .expect("recovery job spec");
+        let recovery_work = claim_native_job(&store, recovery_spec).await;
+        let recovery_guard = store
+            .begin_vector_maintenance_dispatch(recovery_work.lease())
+            .await
+            .expect("begin recovery dispatch");
+        let ann_stage_id = vector_maintenance_stage_commit_id(ann_job_id, 1, "ann-build").expect("ann stage commit id");
+        let not_prepared = VectorMaintenanceStageResultV1::try_new(
+            "ann-build".into(),
+            ann_stage_id.clone(),
+            Some(base_head),
+            None,
+            VectorMaintenanceStageOutcome::NotPrepared,
+            None,
+        )
+        .expect("not prepared stage");
+        let completion =
+            VectorMaintenanceOwnedCompletion::try_from_completed_operations(ann_work.lease(), Vec::new(), Vec::new())
+                .expect("owned completion");
+        let recovery_evidence = PreparedVectorMaintenanceRecovery::try_from_verified_parts(
+            original_source,
+            recovery_work.lease().clone(),
+            vec![not_prepared],
+            completion,
+        )
+        .expect("recovery evidence")
+        .with_absent_candidates(vec![
+            VectorMaintenanceAbsentStageCandidate::try_new(
+                "ann-build".into(),
+                CatalogObjectKey::try_new(format!("{}_versions/{}/2.manifest", resource.dataset_prefix(), ann_stage_id.as_str()))
+                    .expect("absent candidate key"),
+            )
+            .expect("absent candidate"),
+        ])
+        .expect("attach absent candidate");
+        let retry_scheduled = store
+            .recover_vector_maintenance_job(&recovery_guard, &unresolved_ann, recovery_evidence)
+            .await
+            .expect("recover ann to RetryScheduled");
+        let completed_ref = store
+            .read_vector_maintenance_completed_original_with_guard(&recovery_guard)
+            .await
+            .expect("read completed original")
+            .expect("completed original ref");
+        store
+            .finish_vector_maintenance_job(
+                &recovery_guard,
+                *recovery_work.snapshot().job.revision(),
+                VectorMaintenanceExecutionOutcome::Completed {
+                    result: Box::new(
+                        VectorMaintenanceResultV1::try_for_work(
+                            &recovery_work,
+                            VectorMaintenanceResultEffect::Recovered,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            vec![(&completed_ref).into()],
+                            None,
+                        )
+                        .expect("recovery result"),
+                    ),
+                },
+            )
+            .await
+            .expect("finish CommitRecovery");
+        drop(recovery_guard);
+        assert_eq!(retry_scheduled.job.state, VectorMaintenanceJobState::RetryScheduled);
+        assert_eq!(retry_scheduled.job.attempt, 1);
+
+        let worker = VectorMaintenanceWorker::try_new("worker-superseded".into(), Uuid::new_v4(), identity).expect("worker");
+        let active_same_head = store
+            .read_vector_maintenance_resource(&resource, entry.head().namespace(), entry.head().name())
+            .await
+            .expect("read active resource");
+        assert!(matches!(
+            store
+                .claim_vector_maintenance_job(
+                    &resource,
+                    ann_job_id,
+                    VectorMaintenanceClaimCondition::from_snapshot(&retry_scheduled, active_same_head),
+                    worker.clone(),
+                    Uuid::new_v4(),
+                )
+                .await
+                .expect("claim on unchanged head"),
+            VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::NotDue)
+        ));
+
+        // Delete the index while AnnBuild is still 300s before `next_retry_at`: claiming must
+        // immediately finalize it to `Succeeded` (`NoWork / Superseded`) so bucket retirement succeeds!
+        let (del_guard, current_entry) = store
+            .begin_vector_operation(
+                resource.vector_bucket().expect("vector bucket"),
+                entry.head().namespace(),
+                entry.head().name(),
+            )
+            .await
+            .expect("begin delete op");
+        store
+            .delete_vector_index_with_guard(
+                &del_guard,
+                &current_entry,
+                CatalogCommitId::try_new(Uuid::new_v4().to_string()).expect("delete commit id"),
+            )
+            .await
+            .expect("delete vector index");
+        drop(del_guard);
+
+        let deleted_res = store
+            .read_vector_maintenance_resource(&resource, entry.head().namespace(), entry.head().name())
+            .await
+            .expect("read deleted resource");
+        let VectorMaintenanceClaimOutcome::Replay(finished) = store
+            .claim_vector_maintenance_job(
+                &resource,
+                ann_job_id,
+                VectorMaintenanceClaimCondition::from_snapshot(&retry_scheduled, deleted_res),
+                worker,
+                Uuid::new_v4(),
+            )
+            .await
+            .expect("claim superseded RetryScheduled job")
+        else {
+            panic!("superseded RetryScheduled job must immediately replay as finalized Succeeded");
+        };
+        assert_eq!(finished.job.state, VectorMaintenanceJobState::Succeeded);
+        assert_eq!(finished.job.attempt, 1);
+        assert!(finished.job.failure.is_none());
+        assert!(finished.job.next_retry_at.is_none());
+        let result_ref = CatalogMetadataRef::try_from(finished.job.result_ref.as_ref().expect("result_ref")).expect("parse ref");
+        let result_obj = store.maintenance_read_ref(&result_ref).await.expect("read result");
+        let result = decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&result_obj.data).expect("decode result");
+        assert_eq!(result.recorded_by_job_id, ann_job_id);
+        assert_eq!(result.attempt, 1);
+        assert_eq!(result.effect, VectorMaintenanceResultEffect::NoWork);
+        assert_eq!(result.reason, Some(VectorMaintenanceNoWorkReason::Superseded));
+
+        // Verify DeleteVectorBucket Catalog source indexing and job-result validation accept both
+        // the CommitRecovery job and the finalized superseded `NoWork / Superseded` AnnBuild job
+        // (reaching the deleted-data retirement binding check rather than failing on unfinished jobs).
+        let bucket = resource.vector_bucket().expect("vector bucket");
+        let lifecycle = store
+            .backend
+            .acquire_bucket_lifecycle_read(bucket)
+            .await
+            .expect("bucket lifecycle read");
+        let guard = lifecycle.lifecycle_guard.clone().expect("native lifecycle guard");
+        let prep_err = store
+            .prepare_vector_bucket_delete(bucket, guard, CatalogCleanupExecution::new(Uuid::new_v4()).expect("cleanup execution"))
+            .await
+            .expect_err("data retirement has not run yet");
+        assert!(
+            matches!(
+                &prep_err,
+                TableCatalogStoreError::Conflict(msg)
+                    if msg.contains("Deleted resource lacks original complete retirement evidence")
+            ),
+            "expected source/job classification to pass and reach deleted-data retirement evidence check, got {prep_err:?}"
+        );
+    });
+}

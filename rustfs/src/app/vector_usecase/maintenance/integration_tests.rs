@@ -3253,8 +3253,206 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                 );
                 assert_eq!(read_entry().await.head().generation(), settled_gen);
 
+                // Force a started (`attempt = 1`) AnnBuild conflict -> RecoveryRequired -> CommitRecovery ->
+                // RetryScheduled (`next_retry_at` 300s in the future) on `settled_head`, then advance the head
+                // via `UpdateMetadataConfiguration` (`BUILDING`): verify discovery & claim immediately resolve
+                // the superseded `RetryScheduled` job to `Succeeded` (`NoWork / Superseded`) even during active
+                // `TextBuild`, so zero started jobs remain unresolved and `DeleteVectorBucket` later succeeds!
+                let settled_head =
+                    crate::table_catalog::VectorMaintenanceHeadV1::from_entry(&settled_entry).expect("settled head");
+                let maint_resource = crate::table_catalog::VectorMaintenanceResourceV1::try_new(
+                    &resource_id,
+                    settled_entry.head().namespace(),
+                    settled_entry.head().name(),
+                )
+                .expect("maint resource");
+                let long_backoff_policy =
+                    crate::table_catalog::VectorMaintenancePolicyV1::try_new(120, 30, 3, 300, 300).expect("300s backoff policy");
+                let conflict_ann_spec = crate::table_catalog::VectorMaintenanceJobSpec::from_semantic(
+                    VectorMaintenanceSemanticSpec::try_new(
+                        maint_resource.clone(),
+                        VectorMaintenanceKind::AnnBuild,
+                        VectorMaintenanceOrigin::Periodic,
+                        VectorMaintenanceInputV1::try_new(Some(settled_head.clone()), None, None).expect("conflict ann input"),
+                        exec_ctx.identity.clone(),
+                        Some("pr05-superseded-retry".into()),
+                        long_backoff_policy.clone(),
+                    )
+                    .expect("conflict ann semantic spec"),
+                )
+                .expect("conflict ann job spec");
+                let conflict_ann_id = conflict_ann_spec.job_id();
+                let queued_conflict_ann = catalog
+                    .create_vector_maintenance_job(conflict_ann_spec)
+                    .await
+                    .expect("create conflict ann job");
+                let observed_settled = catalog
+                    .read_vector_maintenance_resource(&resource_id, settled_entry.head().namespace(), settled_entry.head().name())
+                    .await
+                    .expect("read settled resource");
+                let test_worker = VectorMaintenanceWorker::try_new(
+                    "pr05-conflict-worker".into(),
+                    uuid::Uuid::new_v4(),
+                    exec_ctx.identity.clone(),
+                )
+                .expect("conflict worker");
+                let crate::table_catalog::VectorMaintenanceClaimOutcome::Acquired(conflict_work) = catalog
+                    .claim_vector_maintenance_job(
+                        &resource_id,
+                        conflict_ann_id,
+                        crate::table_catalog::VectorMaintenanceClaimCondition::from_snapshot(
+                            &queued_conflict_ann,
+                            observed_settled.clone(),
+                        ),
+                        test_worker.clone(),
+                        uuid::Uuid::new_v4(),
+                    )
+                    .await
+                    .expect("claim conflict ann")
+                else {
+                    panic!("expected Acquired on conflict ann");
+                };
+                let conflict_guard = catalog
+                    .begin_vector_maintenance_dispatch(conflict_work.lease())
+                    .await
+                    .expect("begin conflict ann dispatch");
+                let unresolved_ann = catalog
+                    .finish_vector_maintenance_job(
+                        &conflict_guard,
+                        *conflict_work.snapshot().job().revision(),
+                        crate::table_catalog::VectorMaintenanceExecutionOutcome::Unknown {
+                            reason: crate::table_catalog::VectorMaintenanceFailureCode::Conflict,
+                        },
+                    )
+                    .await
+                    .expect("finish conflict ann Unknown(Conflict)");
+                drop(conflict_guard);
+                assert_eq!(*unresolved_ann.job().state(), VectorMaintenanceJobState::RecoveryRequired);
+
+                let original_source = catalog
+                    .copy_vector_maintenance_source(&resource_id, unresolved_ann.observed_object())
+                    .await
+                    .expect("copy unresolved ann source");
+                let recovery_spec = crate::table_catalog::VectorMaintenanceJobSpec::from_semantic(
+                    VectorMaintenanceSemanticSpec::try_new(
+                        maint_resource,
+                        VectorMaintenanceKind::CommitRecovery,
+                        VectorMaintenanceOrigin::Recovery,
+                        VectorMaintenanceInputV1::try_new(
+                            None,
+                            Some(
+                                VectorMaintenanceSourceV1::try_new(
+                                    VectorMaintenanceSourceKind::MaintenanceJob,
+                                    (&original_source).into(),
+                                )
+                                .expect("recovery source"),
+                            ),
+                            None,
+                        )
+                        .expect("recovery input"),
+                        exec_ctx.identity.clone(),
+                        None,
+                        long_backoff_policy,
+                    )
+                    .expect("recovery semantic spec"),
+                )
+                .expect("recovery job spec");
+                let recovery_job_id = recovery_spec.job_id();
+                let queued_recovery = catalog
+                    .create_vector_maintenance_job(recovery_spec)
+                    .await
+                    .expect("create CommitRecovery job");
+                let crate::table_catalog::VectorMaintenanceClaimOutcome::Acquired(recovery_work) = catalog
+                    .claim_vector_maintenance_job(
+                        &resource_id,
+                        recovery_job_id,
+                        crate::table_catalog::VectorMaintenanceClaimCondition::from_snapshot(&queued_recovery, observed_settled),
+                        test_worker,
+                        uuid::Uuid::new_v4(),
+                    )
+                    .await
+                    .expect("claim CommitRecovery")
+                else {
+                    panic!("expected Acquired on CommitRecovery");
+                };
+                let recovery_guard = catalog
+                    .begin_vector_maintenance_dispatch(recovery_work.lease())
+                    .await
+                    .expect("begin CommitRecovery dispatch");
+                let ann_stage_id =
+                    crate::table_catalog::vector_maintenance_stage_commit_id(conflict_ann_id, 1, "ann-build").expect("stage id");
+                let not_prepared_stage = crate::table_catalog::VectorMaintenanceStageResultV1::try_new(
+                    "ann-build".into(),
+                    ann_stage_id.clone(),
+                    Some(settled_head),
+                    None,
+                    crate::table_catalog::VectorMaintenanceStageOutcome::NotPrepared,
+                    None,
+                )
+                .expect("not prepared stage");
+                let owned_completion = crate::table_catalog::VectorMaintenanceOwnedCompletion::try_from_completed_operations(
+                    conflict_work.lease(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .expect("owned completion");
+                let recovery_evidence = crate::table_catalog::PreparedVectorMaintenanceRecovery::try_from_verified_parts(
+                    original_source,
+                    recovery_work.lease().clone(),
+                    vec![not_prepared_stage],
+                    owned_completion,
+                )
+                .expect("recovery evidence")
+                .with_absent_candidates(vec![
+                    crate::table_catalog::VectorMaintenanceAbsentStageCandidate::try_new(
+                        "ann-build".into(),
+                        crate::table_catalog::CatalogObjectKey::try_new(format!(
+                            "{}_versions/{}/999999.manifest",
+                            resource_id.dataset_prefix(),
+                            ann_stage_id.as_str()
+                        ))
+                        .expect("absent candidate key"),
+                    )
+                    .expect("absent candidate"),
+                ])
+                .expect("attach absent candidate");
+                let retry_scheduled_ann = catalog
+                    .recover_vector_maintenance_job(&recovery_guard, &unresolved_ann, recovery_evidence)
+                    .await
+                    .expect("recover ann to RetryScheduled");
+                assert_eq!(*retry_scheduled_ann.job().state(), VectorMaintenanceJobState::RetryScheduled);
+                assert_eq!(*retry_scheduled_ann.job().attempt(), 1);
+                let completed_original_ref = catalog
+                    .read_vector_maintenance_completed_original_with_guard(&recovery_guard)
+                    .await
+                    .expect("read completed original")
+                    .expect("completed original ref");
+                catalog
+                    .finish_vector_maintenance_job(
+                        &recovery_guard,
+                        *recovery_work.snapshot().job().revision(),
+                        crate::table_catalog::VectorMaintenanceExecutionOutcome::Completed {
+                            result: Box::new(
+                                crate::table_catalog::VectorMaintenanceResultV1::try_for_work(
+                                    &recovery_work,
+                                    crate::table_catalog::VectorMaintenanceResultEffect::Recovered,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    vec![(&completed_original_ref).into()],
+                                    None,
+                                )
+                                .expect("recovery result"),
+                            ),
+                        },
+                    )
+                    .await
+                    .expect("finish CommitRecovery");
+                drop(recovery_guard);
+
                 // Coordinate Compaction & AnnBuild during active TextBuild (`BUILDING`):
-                // discovery must defer AnnBuild/Compaction until TextBuild finishes, then resume optimization cleanly!
+                // discovery must defer NEW AnnBuild/Compaction until TextBuild finishes, while immediately
+                // resolving the superseded `RetryScheduled` optimization job to `Succeeded` (`NoWork / Superseded`)!
                 fixture
                     .execute(Request::UpdateMetadataConfiguration(
                         serde_json::from_value(json!({
@@ -3275,8 +3473,9 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                 );
                 let opt_jobs_before_text = count_opt_jobs().await;
 
-                // Run a full 5-pass Catalog discovery sweep while `BUILDING` is active:
-                // zero new AnnBuild/Compaction jobs may be created!
+                // Run a full Catalog discovery sweep while `BUILDING` is active:
+                // zero new AnnBuild/Compaction jobs may be created, AND the superseded `RetryScheduled` job
+                // must resolve immediately to `Succeeded` (`NoWork / Superseded`)!
                 let mut paused_text_scheduler = VectorMaintenanceScheduler::new(
                     VectorMaintenanceRuntimeConfig {
                         text_build_requests: None,
@@ -3294,6 +3493,10 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                         .run_pass(&token, Instant::now() + Duration::from_secs(30))
                         .await
                         .expect("discovery pass during BUILDING");
+                    let _ = paused_text_scheduler
+                        .start_ready(&token)
+                        .await
+                        .expect("start ready during BUILDING");
                     let _ = paused_text_scheduler.drain().await;
                 }
                 assert_eq!(
@@ -3301,6 +3504,17 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                     opt_jobs_before_text,
                     "AnnBuild and Compaction must be deferred while TextBuild is BUILDING"
                 );
+                let resolved_superseded_ann = catalog
+                    .read_vector_maintenance_job(&resource_id, conflict_ann_id)
+                    .await
+                    .expect("read resolved superseded ann")
+                    .expect("resolved superseded ann exists");
+                assert_eq!(
+                    *resolved_superseded_ann.job().state(),
+                    VectorMaintenanceJobState::Succeeded,
+                    "superseded RetryScheduled optimization job must resolve to Succeeded even during active TextBuild"
+                );
+                assert!(resolved_superseded_ann.job().result_ref().is_some());
 
                 // Now complete TextBuild and verify optimization resumes cleanly once TextBuild reaches ACTIVE!
                 timeout(Duration::from_secs(60), async {
@@ -3345,6 +3559,21 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                     count_opt_jobs().await > opt_jobs_before_text,
                     "AnnBuild/Compaction must resume automatically once TextBuild becomes ACTIVE"
                 );
+                let converged_jobs = list_jobs().await;
+                for j in &converged_jobs {
+                    if *j.job().attempt() > 0 {
+                        assert!(
+                            matches!(
+                                j.job().state(),
+                                VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::PartialRecovered
+                            ),
+                            "every started (attempt > 0) job must converge to Succeeded | PartialRecovered, got {:?} on {:?}",
+                            j.job().state(),
+                            j.job().kind()
+                        );
+                        assert!(j.job().result_ref().is_some());
+                    }
+                }
 
                 // Verify foreground latency distribution and background resource budget peaks!
                 fg_latencies_us.sort_unstable();
