@@ -10020,9 +10020,10 @@ mod tests {
     #[tokio::test]
     async fn codec_streaming_fileinfo_builds_lazy_multipart_reader_from_inline_shards() {
         let part_data = b"abcdefgh";
-        let erasure = coding::Erasure::new(4, 2, part_data.len());
+        // Each part crosses a padded block boundary. The eighth byte must come from the next block (#10777).
+        let erasure = coding::Erasure::new(4, 2, 7);
         let mut fi = codec_streaming_test_fileinfo(16, 2);
-        fi.erasure.block_size = part_data.len();
+        fi.erasure.block_size = erasure.block_size;
         fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
         for part in &mut fi.parts {
             part.size = part_data.len();
@@ -10143,11 +10144,15 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn mid_size_reader_restores_plain_objects_without_duplex() {
-        for size in [256_usize * 1024, 1024_usize * 1024] {
+        for (size, block_size) in [
+            (256_usize * 1024, 1024 * 1024),
+            (1024 * 1024, 1024 * 1024),
+            (256 * 1024, 128 * 1024 - 1),
+        ] {
             let payload = (0..size)
                 .map(|index| u8::try_from(index % 251).expect("pattern byte fits u8"))
                 .collect::<Vec<_>>();
-            let erasure = coding::Erasure::new(4, 2, 1024 * 1024);
+            let erasure = coding::Erasure::new(4, 2, block_size);
             let mut fi = codec_streaming_test_fileinfo(i64::try_from(size).expect("test size fits i64"), 1);
             fi.erasure.block_size = erasure.block_size;
             fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
@@ -11054,14 +11059,19 @@ mod tests {
     }
 
     async fn codec_streaming_inline_files(erasure: &coding::Erasure, part_data: &[u8]) -> Vec<FileInfo> {
-        let shards = erasure.encode_data(part_data).expect("test part should encode");
         let distribution = (1..=erasure.total_shard_count()).collect::<Vec<_>>();
-        let mut files = Vec::with_capacity(shards.len());
+        let mut writers = (0..erasure.total_shard_count())
+            .map(|_| BitrotWriter::new(Cursor::new(Vec::new()), erasure.shard_size(), HashAlgorithm::HighwayHash256S))
+            .collect::<Vec<_>>();
+        for block in part_data.chunks(erasure.block_size) {
+            let shards = erasure.encode_data(block).expect("test block should encode");
+            for (writer, shard) in writers.iter_mut().zip(shards) {
+                writer.write(&shard).await.expect("test shard should write with bitrot hash");
+            }
+        }
 
-        for shard in shards {
-            let mut writer = BitrotWriter::new(Cursor::new(Vec::new()), erasure.shard_size(), HashAlgorithm::HighwayHash256S);
-            writer.write(&shard).await.expect("test shard should write with bitrot hash");
-
+        let mut files = Vec::with_capacity(writers.len());
+        for writer in writers {
             let mut fi = FileInfo::new(CODEC_STREAMING_TEST_OBJECT, erasure.data_shards, erasure.parity_shards);
             fi.volume = CODEC_STREAMING_TEST_BUCKET.to_string();
             fi.name = CODEC_STREAMING_TEST_OBJECT.to_string();
@@ -14290,6 +14300,48 @@ mod dangling_read_tests {
             .await
             .expect("one definite miss cannot authorize If-None-Match: *");
         assert!(is_read_quorum_error(&err), "expected uncertain head, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn issue_10820_only_rebuild_empty_single_drive_history() {
+        use crate::bucket::metadata_sys::ObjectLockConfigState;
+        use crate::object_api::ObjectLockConfigSnapshot;
+        let bucket = "empty-history";
+        let key = "nested/key";
+        let (dirs, set) = dangling_test_set_with(bucket, 1, 0).await;
+        let old = put(&set, bucket, key, b"old", true).await;
+        let path = object_dir(&dirs, 0, bucket, key).join(STORAGE_FORMAT_FILE);
+        let mut opts = ObjectOptions {
+            versioned: true,
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        let replace = async |opts: &ObjectOptions| {
+            set.put_object(bucket, key, &mut PutObjReader::from_vec(b"new".to_vec()), opts)
+                .await
+        };
+        tokio::fs::write(&path, b"damaged").await.unwrap();
+        assert!(replace(&opts).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"damaged");
+        tokio::fs::write(&path, []).await.unwrap();
+        assert!(get(&set, bucket, key, None).await.is_err());
+        opts.expected_current_version_id = Some(old.version_id.unwrap().to_string());
+        assert!(replace(&opts).await.is_err());
+        opts.expected_current_version_id = None;
+        let snapshot = opts.object_lock_config_snapshot.take();
+        assert!(replace(&opts).await.is_err());
+        opts.object_lock_config_snapshot = snapshot;
+        assert_eq!(tokio::fs::metadata(&path).await.unwrap().len(), 0);
+        let new = replace(&opts).await.unwrap();
+        assert_ne!(new.version_id.unwrap(), old.version_id.unwrap());
+        assert_eq!(get(&set, bucket, key, None).await.unwrap(), b"new");
+        put(&set, bucket, key, b"next", true).await;
+        assert_eq!(
+            get(&set, bucket, key, Some(&new.version_id.unwrap().to_string()))
+                .await
+                .unwrap(),
+            b"new"
+        );
     }
 
     #[tokio::test]
