@@ -2,7 +2,7 @@
 
 **Use this when:** you design, implement, or review storage for an LLM KV cache (an inference engine's offloaded attention and state pages) in RustFS, change the lockless cache-bucket path, or need to know which object-store guarantees a cache bucket gives up and what replaces them.
 
-Status: the `kv-cache` bucket engine, the first engine on the [bucket engine framework](bucket-engines.md), implements this design in `crates/kvcache` (store core) and `rustfs/src/kvcache_engine` (routing, batch operations, peers), built with the `bucket-engines` feature. The lockless mode (`RUSTFS_LOCKLESS_CACHE_BUCKETS`, `crates/ecstore/src/bucket/lockless_cache.rs`) is a separate, lighter option that keeps the erasure-coded object layout.
+Status: the `kv-cache` bucket engine, the first engine on the [bucket engine framework](bucket-engines.md), implements this design in `crates/kvcache` (store core) and `rustfs/src/kvcache_engine` (routing, batch operations, peers). Default and `full` server builds include the `bucket-engines` feature; `--no-default-features` omits it unless `bucket-engines` is requested explicitly. The lockless mode (`RUSTFS_LOCKLESS_CACHE_BUCKETS`, `crates/ecstore/src/bucket/lockless_cache.rs`) is a separate, lighter option that keeps the erasure-coded object layout.
 
 ## Why a separate engine
 
