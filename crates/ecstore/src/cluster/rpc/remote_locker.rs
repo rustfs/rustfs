@@ -36,9 +36,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout, timeout_at};
 use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response};
@@ -525,10 +526,47 @@ enum AcquisitionCleanup {
     Uncertain,
 }
 
+// A single PUT can release several locks together. Keep small bursts on
+// the unary path without taking the queue mutex or yielding to the runtime.
+const DIRECT_UNLOCKS: usize = 3;
+const MAX_UNLOCK_BATCH: usize = 32;
+
+type PendingUnlock = (LockId, oneshot::Sender<LockCleanupOutcome>);
+
+#[derive(Default)]
+struct UnlockQueue {
+    active: AtomicUsize,
+    pending: parking_lot::Mutex<Vec<PendingUnlock>>,
+}
+
+struct UnlockAttempt<'a> {
+    queue: &'a UnlockQueue,
+    collecting: bool,
+}
+
+impl Drop for UnlockAttempt<'_> {
+    fn drop(&mut self) {
+        self.queue.active.fetch_sub(1, Ordering::Relaxed);
+        if self.collecting {
+            // Cancellation before dispatch closes all waiters in this group.
+            // They retry their own IDs through the normal unary path.
+            let pending = std::mem::take(&mut *self.queue.pending.lock());
+            drop(pending);
+        }
+    }
+}
+
 /// Remote lock client implementation
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteClient {
     addr: String,
+    unlocks: Arc<UnlockQueue>,
+}
+
+impl std::fmt::Debug for RemoteClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteClient").field("addr", &self.addr).finish()
+    }
 }
 
 impl RemoteClient {
@@ -555,7 +593,10 @@ impl RemoteClient {
 
     pub fn new(mut endpoint: String) -> Self {
         endpoint.truncate(rustfs_io_metrics::internode_metrics::normalize_peer_key(&endpoint).len());
-        Self { addr: endpoint }
+        Self {
+            addr: endpoint,
+            unlocks: Arc::default(),
+        }
     }
 
     fn ping_body() -> Bytes {
@@ -1389,6 +1430,53 @@ impl RemoteClient {
                 outcome
             })
             .collect()
+    }
+
+    async fn cleanup_single(&self, lock_id: &LockId) -> Result<LockCleanupOutcome> {
+        let resp = self.request_release(lock_id).await?;
+        let outcome = cleanup_outcome(resp.success, resp.error_info.as_deref(), resp.release_status)?;
+        if matches!(outcome, LockCleanupOutcome::Released | LockCleanupOutcome::AlreadyAbsent) {
+            self.record_release_ack(lock_id, outcome);
+        }
+        Ok(outcome)
+    }
+
+    async fn cleanup_busy(&self, lock_id: &LockId, attempt: &mut UnlockAttempt<'_>) -> Result<LockCleanupOutcome> {
+        let receiver = {
+            let mut pending = self.unlocks.pending.lock();
+            if pending.len() >= MAX_UNLOCK_BATCH {
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                attempt.collecting = pending.is_empty();
+                pending.push((lock_id.clone(), tx));
+                Some(rx)
+            }
+        };
+        let Some(receiver) = receiver else {
+            return self.cleanup_single(lock_id).await;
+        };
+        if attempt.collecting {
+            tokio::task::yield_now().await;
+            let pending = std::mem::take(&mut *self.unlocks.pending.lock());
+            attempt.collecting = false;
+            if pending.len() == 1 {
+                return self.cleanup_single(lock_id).await;
+            }
+
+            // Keep the RPC in the caller's cleanup task. If it is cancelled or
+            // the peer rejects batching, closing the channels restores unary cleanup.
+            let (ids, senders): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+            if let Ok(results) = self.cleanup_grants_batch(&ids).await {
+                for (tx, result) in senders.into_iter().zip(results) {
+                    let _ = tx.send(result);
+                }
+            }
+        }
+        match receiver.await {
+            Ok(result) => Ok(result),
+            Err(_) => self.cleanup_single(lock_id).await,
+        }
     }
 
     async fn cleanup_grants_batch(&self, lock_ids: &[LockId]) -> Result<Vec<LockCleanupOutcome>> {
@@ -2381,12 +2469,15 @@ impl LockClient for RemoteClient {
     }
 
     async fn cleanup_grant(&self, lock_id: &LockId) -> Result<LockCleanupOutcome> {
-        let resp = self.request_release(lock_id).await?;
-        let outcome = cleanup_outcome(resp.success, resp.error_info.as_deref(), resp.release_status)?;
-        if matches!(outcome, LockCleanupOutcome::Released | LockCleanupOutcome::AlreadyAbsent) {
-            self.record_release_ack(lock_id, outcome);
+        let active = self.unlocks.active.fetch_add(1, Ordering::Relaxed);
+        let mut attempt = UnlockAttempt {
+            queue: &self.unlocks,
+            collecting: false,
+        };
+        if active < DIRECT_UNLOCKS {
+            return self.cleanup_single(lock_id).await;
         }
-        Ok(outcome)
+        self.cleanup_busy(lock_id, &mut attempt).await
     }
 
     async fn release_locks_batch(&self, lock_ids: &[LockId]) -> Result<Vec<bool>> {
@@ -2628,6 +2719,71 @@ mod tests {
                 "must retain cleanup ownership for status {status}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn quiet_unlocks_bypass_the_queue_and_cancelled_collectors_free_waiters() {
+        ensure_test_rpc_secret();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pending-handshake peer");
+        let client = RemoteClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let other = client.clone();
+        let ids: Vec<_> = (0..DIRECT_UNLOCKS + MAX_UNLOCK_BATCH + 1)
+            .map(|i| LockId::new_unique(&ObjectKey::new("bucket", format!("cleanup-{i}"))))
+            .collect();
+
+        // Hold the unary RPCs at the handshake. Poll once per call so the
+        // collector cannot start dispatching until all other requests arrive.
+        let mut calls = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let mut call = other.cleanup_grant(id);
+            assert!(futures::poll!(&mut call).is_pending());
+            calls.push(call);
+            let queued = (i + 1).saturating_sub(DIRECT_UNLOCKS).min(MAX_UNLOCK_BATCH);
+            assert_eq!(client.unlocks.pending.lock().len(), queued);
+        }
+        assert_eq!(client.unlocks.active.load(Ordering::Relaxed), ids.len());
+        drop(calls.remove(DIRECT_UNLOCKS));
+        assert!(client.unlocks.pending.lock().is_empty());
+        // The remaining waiters must leave the cancelled group and start their
+        // own unary calls, even though the peer is still busy.
+        for call in &mut calls[DIRECT_UNLOCKS..] {
+            assert!(futures::poll!(call).is_pending());
+        }
+        assert!(client.unlocks.pending.lock().is_empty());
+        drop(calls);
+        assert_eq!(client.unlocks.active.load(Ordering::Relaxed), 0);
+        let mut next = client.cleanup_grant(&ids[0]);
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(client.unlocks.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_dispatched_unlock_does_not_clear_the_next_group() {
+        ensure_test_rpc_secret();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pending-handshake peer");
+        let client = RemoteClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let ids: Vec<_> = (0..DIRECT_UNLOCKS + 3)
+            .map(|i| LockId::new_unique(&ObjectKey::new("bucket", format!("unlock-{i}"))))
+            .collect();
+        let mut calls = Vec::new();
+        for id in &ids[..DIRECT_UNLOCKS + 2] {
+            let mut call = client.cleanup_grant(id);
+            assert!(futures::poll!(&mut call).is_pending());
+            calls.push(call);
+        }
+        assert_eq!(client.unlocks.pending.lock().len(), 2);
+        let mut first = calls.remove(DIRECT_UNLOCKS);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(client.unlocks.pending.lock().is_empty());
+
+        let mut next = client.cleanup_grant(&ids[DIRECT_UNLOCKS + 2]);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(first);
+        assert_eq!(client.unlocks.pending.lock().len(), 1);
+        drop(next);
+        assert!(client.unlocks.pending.lock().is_empty());
+        drop(calls);
+        assert_eq!(client.unlocks.active.load(Ordering::Relaxed), 0);
     }
 
     #[test]
