@@ -304,6 +304,8 @@ fn internal_object_authorization_ignores_unapplied_request_options() {
             "AWS4-HMAC-SHA256 Credential=test/20260801/us-east-1/s3tables/aws4_request",
         )
         .header("user-agent", "pyiceberg/test")
+        .header("MultiFactorAuthPresent", "true")
+        .header("x-rustfs-mfa-verified", "true")
         .header("x-amz-server-side-encryption", "AES256")
         .header("x-amz-tagging", "classification=%ZZ")
         .build();
@@ -327,6 +329,11 @@ fn internal_object_authorization_ignores_unapplied_request_options() {
     assert_eq!(conditions.get("authType"), Some(&vec!["REST-HEADER".to_string()]));
     assert_eq!(conditions.get("signatureversion"), Some(&vec!["AWS4-HMAC-SHA256".to_string()]));
     assert_eq!(conditions.get("UserAgent"), Some(&vec!["pyiceberg/test".to_string()]));
+    assert_eq!(
+        conditions.get("MultiFactorAuthPresent"),
+        Some(&vec!["false".to_string()]),
+        "internal authorization keeps the server-derived MFA fact and ignores spoofed headers"
+    );
     assert!(!conditions.contains_key("authorization"));
     assert!(!conditions.contains_key("x-amz-server-side-encryption"));
     assert!(!conditions.contains_key("RequestObjectTag/classification"));
