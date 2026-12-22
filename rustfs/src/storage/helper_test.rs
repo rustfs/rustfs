@@ -113,6 +113,94 @@ async fn detached_mutation_owner_drain_waits_for_owners_and_times_out() {
     );
 }
 
+#[tokio::test]
+#[serial]
+async fn delivery_and_detached_mutation_drains_release_panicking_and_aborted_guards() {
+    assert!(
+        super::drain_background_deliveries(std::time::Duration::from_secs(5)).await,
+        "prior serial deliveries must drain before the test starts"
+    );
+    assert!(
+        super::drain_detached_mutation_owners(std::time::Duration::from_secs(5)).await,
+        "prior serial mutation owners must drain before the test starts"
+    );
+
+    super::spawn_delivery(async {
+        panic!("injected tracked delivery panic");
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_background_deliveries(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("panicking delivery must release its guard"),
+        "panicking tracked delivery must not wedge the delivery drain"
+    );
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let guard: super::BackgroundTaskGuard<'static> = super::DELIVERY_TASKS.enter();
+    let aborted_delivery = tokio::spawn(async move {
+        let _guard = guard;
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    started_rx.await.expect("aborted delivery task starts");
+    aborted_delivery.abort();
+    assert!(
+        aborted_delivery
+            .await
+            .expect_err("aborted delivery task must be cancelled")
+            .is_cancelled()
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_background_deliveries(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("aborted delivery must release its guard"),
+        "aborted tracked delivery must not wedge the delivery drain"
+    );
+
+    let panicked_owner = super::spawn_detached_mutation_owner(async {
+        panic!("injected detached mutation owner panic");
+    });
+    assert!(panicked_owner.await.expect_err("mutation owner panics").is_panic());
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_detached_mutation_owners(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("panicking mutation owner must release its guard"),
+        "panicking mutation owner must not wedge the owner drain"
+    );
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let aborted_owner = super::spawn_detached_mutation_owner(async move {
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    started_rx.await.expect("aborted mutation owner starts");
+    aborted_owner.abort();
+    assert!(
+        aborted_owner
+            .await
+            .expect_err("aborted mutation owner must be cancelled")
+            .is_cancelled()
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_detached_mutation_owners(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("aborted mutation owner must release its guard"),
+        "aborted mutation owner must not wedge the owner drain"
+    );
+}
+
 #[cfg(feature = "diagnostic-read-version-caller")]
 #[tokio::test]
 #[serial]

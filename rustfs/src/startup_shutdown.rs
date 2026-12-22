@@ -27,7 +27,6 @@ use crate::{
 };
 use futures::FutureExt as _;
 use rustfs_heal::shutdown_ahm_services;
-use rustfs_notify::NotificationLifecycleTransition;
 use rustfs_object_capacity::capacity_manager::CapacityBackgroundTasks;
 use rustfs_utils::get_env_bool_with_aliases;
 use std::future::Future;
@@ -107,9 +106,9 @@ impl EmbeddedRuntimeOwners {
         }
 
         let completion = CancellationToken::new();
-        // The disable generation must be accepted while registration is excluded;
-        // otherwise a concurrently starting owner can enable targets first and be
-        // overwritten by this last-owner release.
+        // Publish the cleanup barrier while registration is excluded so a
+        // concurrently starting owner waits for this last-owner cleanup instead
+        // of racing its process-global drains and notification target disable.
         let cleanup = prepare_cleanup(completion.clone());
         state.pending_cleanup = Some(completion);
         Some(cleanup)
@@ -130,21 +129,12 @@ pub(crate) struct EmbeddedRuntimeOwner {
 
 pub(crate) struct EmbeddedRuntimeCleanup {
     completion: CancellationToken,
-    notification: Option<NotificationLifecycleTransition>,
     runtime: tokio::runtime::Handle,
-    drain_deliveries: bool,
 }
 
 impl EmbeddedRuntimeCleanup {
-    fn prepare(completion: CancellationToken, runtime: tokio::runtime::Handle, drain_deliveries: bool) -> Self {
-        let _runtime_guard = runtime.enter();
-        let system = rustfs_notify::ensure_live_events();
-        Self {
-            completion,
-            notification: Some(system.publish_targets_enabled(false, None)),
-            runtime,
-            drain_deliveries,
-        }
+    fn prepare(completion: CancellationToken, runtime: tokio::runtime::Handle) -> Self {
+        Self { completion, runtime }
     }
 }
 
@@ -160,23 +150,12 @@ impl EmbeddedRuntimeOwner {
     }
 
     pub(crate) fn release(&mut self) -> Option<EmbeddedRuntimeCleanup> {
-        self.release_with_delivery_drain(true)
-    }
-
-    /// Release after the caller already drained tracked deliveries before publishing the
-    /// disabled notification target generation.
-    pub(crate) fn release_after_delivery_drain(&mut self) -> Option<EmbeddedRuntimeCleanup> {
-        self.release_with_delivery_drain(false)
-    }
-
-    fn release_with_delivery_drain(&mut self, drain_deliveries: bool) -> Option<EmbeddedRuntimeCleanup> {
         if !self.active {
             return None;
         }
         self.active = false;
         let runtime = self.cleanup_runtime_handle();
-        EMBEDDED_RUNTIME_OWNERS
-            .release_with(move |completion| EmbeddedRuntimeCleanup::prepare(completion, runtime, drain_deliveries))
+        EMBEDDED_RUNTIME_OWNERS.release_with(move |completion| EmbeddedRuntimeCleanup::prepare(completion, runtime))
     }
 }
 
@@ -422,50 +401,6 @@ where
     .await;
     stop_deliveries_then_targets(inputs.detached_mutation_timeout, drain_deliveries, stop_notifier, stop_audit).await;
     maintenance_result
-}
-
-async fn finish_embedded_background_shutdown<S, SFut, W, WaitFut, D, DFut>(
-    stop_catalog: S,
-    detached_mutation_timeout: std::time::Duration,
-    wait_for_detached_mutations: W,
-    drain_deliveries: D,
-) -> std::io::Result<()>
-where
-    S: FnOnce() -> SFut,
-    SFut: Future<Output = std::io::Result<()>>,
-    W: FnOnce(std::time::Duration) -> WaitFut,
-    WaitFut: Future<Output = bool>,
-    D: FnOnce(std::time::Duration) -> DFut,
-    DFut: Future<Output = bool>,
-{
-    let catalog_result = stop_catalog().await;
-    let detached_mutations_drained = wait_for_detached_mutations(detached_mutation_timeout).await;
-    if !detached_mutations_drained {
-        warn!(
-            component = LOG_COMPONENT_EMBEDDED,
-            subsystem = LOG_SUBSYSTEM_EMBEDDED,
-            event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
-            service = "detached_mutations",
-            state = "stop_failed",
-            reason = "timeout",
-            timeout_secs = detached_mutation_timeout.as_secs(),
-            "Embedded shutdown cleanup failed"
-        );
-    }
-    let deliveries_drained = drain_deliveries(detached_mutation_timeout).await;
-    if !deliveries_drained {
-        warn!(
-            component = LOG_COMPONENT_EMBEDDED,
-            subsystem = LOG_SUBSYSTEM_EMBEDDED,
-            event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
-            service = "background_deliveries",
-            state = "drain_incomplete",
-            reason = "timeout",
-            timeout_secs = detached_mutation_timeout.as_secs(),
-            "Embedded shutdown cleanup failed"
-        );
-    }
-    catalog_result
 }
 
 type PendingCapacityShutdown = std::pin::Pin<Box<dyn Future<Output = std::result::Result<(), tokio::task::JoinError>> + Send>>;
@@ -1164,15 +1099,11 @@ pub(crate) async fn run_startup_shutdown_sequence(
     .await
 }
 
-async fn run_embedded_runtime_cleanup(mut cleanup: EmbeddedRuntimeCleanup) {
-    let notification = cleanup.notification.take();
-    let drain_deliveries = cleanup.drain_deliveries;
-    stop_deliveries_then_targets(
-        DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
-        move |timeout| async move {
-            if !drain_deliveries {
-                return true;
-            }
+async fn run_embedded_runtime_cleanup(cleanup: EmbeddedRuntimeCleanup) {
+    run_embedded_runtime_cleanup_with(
+        cleanup,
+        || wait_for_detached_mutations(DETACHED_MUTATION_SHUTDOWN_TIMEOUT),
+        |timeout| async move {
             let drained = drain_background_deliveries(timeout).await;
             if !drained {
                 warn!(
@@ -1188,12 +1119,9 @@ async fn run_embedded_runtime_cleanup(mut cleanup: EmbeddedRuntimeCleanup) {
             }
             drained
         },
-        move || async move {
-            let result = match notification {
-                Some(notification) => notification.wait().await,
-                None => Ok(()),
-            };
-            if let Err(err) = &result {
+        || async {
+            let system = rustfs_notify::ensure_live_events();
+            if let Err(err) = system.publish_targets_enabled(false, None).wait().await {
                 warn!(
                     component = LOG_COMPONENT_EMBEDDED,
                     subsystem = LOG_SUBSYSTEM_EMBEDDED,
@@ -1203,7 +1131,6 @@ async fn run_embedded_runtime_cleanup(mut cleanup: EmbeddedRuntimeCleanup) {
                     "Embedded shutdown cleanup failed"
                 );
             }
-            result
         },
         || async {
             if let Err(err) = stop_audit_system().await {
@@ -1216,19 +1143,51 @@ async fn run_embedded_runtime_cleanup(mut cleanup: EmbeddedRuntimeCleanup) {
                     "Embedded shutdown cleanup failed"
                 );
             }
+            if let Err(err) = startup_runtime_sources::shutdown_observability_guard() {
+                warn!(
+                    component = LOG_COMPONENT_EMBEDDED,
+                    subsystem = LOG_SUBSYSTEM_EMBEDDED,
+                    event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
+                    service = "observability",
+                    error = %err,
+                    "Embedded shutdown cleanup failed"
+                );
+            }
         },
     )
     .await;
-    if let Err(err) = startup_runtime_sources::shutdown_observability_guard() {
+}
+
+async fn run_embedded_runtime_cleanup_with<W, WFut, D, DFut, N, NFut, A, AFut>(
+    cleanup: EmbeddedRuntimeCleanup,
+    wait_detached_mutations: W,
+    drain_deliveries: D,
+    disable_notification: N,
+    stop_audit: A,
+) where
+    W: FnOnce() -> WFut,
+    WFut: Future<Output = bool>,
+    D: FnOnce(std::time::Duration) -> DFut,
+    DFut: Future<Output = bool>,
+    N: FnOnce() -> NFut,
+    NFut: Future<Output = ()>,
+    A: FnOnce() -> AFut,
+    AFut: Future<Output = ()>,
+{
+    let detached_mutations_drained = wait_detached_mutations().await;
+    if !detached_mutations_drained {
         warn!(
             component = LOG_COMPONENT_EMBEDDED,
             subsystem = LOG_SUBSYSTEM_EMBEDDED,
             event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
-            service = "observability",
-            error = %err,
+            service = "detached_mutations",
+            state = "stop_failed",
+            reason = "timeout",
+            timeout_secs = DETACHED_MUTATION_SHUTDOWN_TIMEOUT.as_secs(),
             "Embedded shutdown cleanup failed"
         );
     }
+    stop_deliveries_then_targets(DETACHED_MUTATION_SHUTDOWN_TIMEOUT, drain_deliveries, disable_notification, stop_audit).await;
     cleanup.completion.cancel();
 }
 
@@ -1263,27 +1222,25 @@ async fn release_embedded_runtime_after_drain(
     table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
     vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
 ) {
-    let catalog_result = finish_embedded_background_shutdown(
-        move || async move {
-            let (rename_result, vector_result) = tokio::join!(
-                stop_catalog_background_task(table_rename_recovery),
-                stop_catalog_background_task(vector_maintenance),
-            );
-            rename_result.and(vector_result)
-        },
-        DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
-        wait_for_detached_mutations,
-        drain_background_deliveries,
-    )
+    // Install the last-owner cleanup barrier before stopping this server's
+    // workers or touching process-global detached/delivery/notification state.
+    // Non-last releases return None and leave process-global state to the last
+    // owner's cleanup task.
+    let cleanup = runtime_owner.as_mut().and_then(EmbeddedRuntimeOwner::release);
+    let catalog_result = async {
+        let (rename_result, vector_result) = tokio::join!(
+            stop_catalog_background_task(table_rename_recovery),
+            stop_catalog_background_task(vector_maintenance),
+        );
+        rename_result.and(vector_result)
+    }
     .await;
     if let Err(error) = catalog_result {
         warn!(component = LOG_COMPONENT_EMBEDDED, subsystem = LOG_SUBSYSTEM_EMBEDDED,
             event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED, service = "catalog_background_tasks", error = %error,
             "Embedded shutdown cleanup failed");
     }
-    if let Some(runtime_owner) = runtime_owner.as_mut()
-        && let Some(cleanup) = runtime_owner.release_after_delivery_drain()
-    {
+    if let Some(cleanup) = cleanup {
         run_embedded_shutdown_cleanup(cleanup).await;
     }
 }
@@ -1414,9 +1371,9 @@ pub(crate) async fn run_embedded_server_shutdown(
 mod tests {
     use super::{
         BackgroundShutdownStep, EmbeddedRuntimeOwners, background_shutdown_steps,
-        finish_detached_mutations_and_clear_unclean_shutdown_markers, finish_embedded_background_shutdown,
-        finish_embedded_server_cleanup, finish_server_shutdown_after_fronts, run_embedded_server_drop_cleanup,
-        signal_embedded_startup_shutdown, stop_deliveries_then_targets,
+        finish_detached_mutations_and_clear_unclean_shutdown_markers, finish_embedded_server_cleanup,
+        finish_server_shutdown_after_fronts, release_embedded_runtime_after_drain, run_embedded_runtime_cleanup_with,
+        run_embedded_server_drop_cleanup, signal_embedded_startup_shutdown, stop_deliveries_then_targets,
     };
     use crate::server::ShutdownHandle;
     use std::sync::{Arc, mpsc};
@@ -1899,11 +1856,15 @@ mod tests {
         let observed_completion = completion.clone();
         let cleanup = super::EmbeddedRuntimeCleanup {
             completion,
-            notification: None,
             runtime: tokio::runtime::Handle::current(),
-            drain_deliveries: true,
         };
-        let cleanup_task = tokio::spawn(super::run_embedded_runtime_cleanup(cleanup));
+        let cleanup_task = tokio::spawn(run_embedded_runtime_cleanup_with(
+            cleanup,
+            || async { true },
+            |timeout| async move { crate::storage_api::startup::shutdown::drain_background_deliveries(timeout).await },
+            || async {},
+            || async {},
+        ));
         tokio::task::yield_now().await;
         assert!(!cleanup_task.is_finished(), "embedded cleanup must wait for tracked deliveries");
         assert!(!observed_completion.is_cancelled());
@@ -1916,18 +1877,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embedded_background_shutdown_orders_catalog_detached_before_drain() {
+    async fn embedded_runtime_cleanup_orders_detached_drain_notification_and_audit() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let catalog_order = Arc::clone(&order);
         let detached_order = Arc::clone(&order);
         let drain_order = Arc::clone(&order);
-        let result = finish_embedded_background_shutdown(
+        let notify_order = Arc::clone(&order);
+        let audit_order = Arc::clone(&order);
+        let completion = CancellationToken::new();
+        let observed_completion = completion.clone();
+        let cleanup = super::EmbeddedRuntimeCleanup {
+            completion,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        run_embedded_runtime_cleanup_with(
+            cleanup,
             move || async move {
-                catalog_order.lock().expect("shutdown order").push("catalog");
-                Ok::<(), std::io::Error>(())
-            },
-            Duration::from_secs(1),
-            move |_| async move {
                 detached_order.lock().expect("shutdown order").push("detached");
                 true
             },
@@ -1935,10 +1899,80 @@ mod tests {
                 drain_order.lock().expect("shutdown order").push("drain");
                 true
             },
+            move || async move {
+                notify_order.lock().expect("shutdown order").push("notify");
+            },
+            move || async move {
+                audit_order.lock().expect("shutdown order").push("audit");
+            },
         )
         .await;
-        assert!(result.is_ok());
-        assert_eq!(&*order.lock().expect("shutdown order"), &["catalog", "detached", "drain"]);
+        assert_eq!(
+            &*order.lock().expect("shutdown order"),
+            &["detached", "drain", "notify", "audit"],
+            "embedded cleanup must finish detached mutations and deliveries before disabling targets"
+        );
+        assert!(observed_completion.is_cancelled());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn real_embedded_owner_release_defers_process_global_cleanup_until_last_owner() {
+        assert!(
+            crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_secs(5)).await,
+            "prior serial deliveries must drain before the test starts"
+        );
+        assert_eq!(
+            super::EMBEDDED_RUNTIME_OWNERS.owner_count(),
+            0,
+            "prior serial tests must release real embedded owners"
+        );
+        let mut first = super::register_embedded_runtime_owner().await;
+        let second = super::register_embedded_runtime_owner().await;
+        let mut third = super::register_embedded_runtime_owner().await;
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 3);
+        assert!(first.release().is_none(), "a non-last owner release must not return cleanup");
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 2);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        crate::storage_api::server::event::spawn_delivery(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+        });
+        started_rx.await.expect("tracked delivery starts");
+
+        tokio::time::timeout(Duration::from_millis(250), release_embedded_runtime_after_drain(Some(second), None, None))
+            .await
+            .expect("non-last owner release must not wait for process-global delivery drains");
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 1);
+        assert!(
+            !crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_millis(20)).await,
+            "non-last release must leave tracked deliveries to the last owner"
+        );
+
+        let cleanup = third.release().expect("last owner receives cleanup barrier");
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 0);
+        assert!(
+            !crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_millis(20)).await,
+            "release() itself must not drain process-global deliveries before cleanup runs"
+        );
+        let completion = cleanup.completion.clone();
+        let cleanup_task = tokio::spawn(run_embedded_runtime_cleanup_with(
+            cleanup,
+            || async { true },
+            |timeout| async move { crate::storage_api::startup::shutdown::drain_background_deliveries(timeout).await },
+            || async {},
+            || async {},
+        ));
+        tokio::task::yield_now().await;
+        assert!(!cleanup_task.is_finished(), "deferred cleanup must wait for tracked deliveries");
+        release_tx.send(()).expect("release tracked delivery");
+        tokio::time::timeout(Duration::from_secs(5), cleanup_task)
+            .await
+            .expect("deferred cleanup should finish")
+            .expect("deferred cleanup task should not panic");
+        assert!(completion.is_cancelled());
     }
 
     #[tokio::test]
