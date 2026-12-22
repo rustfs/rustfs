@@ -8085,6 +8085,51 @@ async fn decommission_multipart_quorum_lost_after_upload_creation() {
 }
 
 #[tokio::test]
+async fn decommission_multipart_quorum_reports_active_upload_before_ambiguous_paths() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "decommission-mixed-uploads";
+    make_bucket_on_all(&disks, bucket).await;
+    let key = "active";
+    let upload = set
+        .new_multipart_upload(bucket, key, &ObjectOptions::default())
+        .await
+        .expect("create an active upload");
+    let active = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+    // A lexically earlier one-copy orphan might have a second copy on disk 0.
+    let orphan = format!("{}/{}", "0".repeat(64), Uuid::new_v4());
+    tokio::fs::create_dir_all(dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&orphan))
+        .await
+        .expect("stage an orphan on one reachable disk");
+    set.disks.write().await[0] = None;
+    // Even when two missing disks could hide an entirely unseen path, the
+    // other two can still prove the presence of this active upload.
+    for slot in [Some(disks[2].clone()), None] {
+        set.disks.write().await[2] = slot;
+        assert_eq!(
+            set.first_multipart_upload_path_for_decommission(bucket)
+                .await
+                .expect("uncertainty must not mask a proven blocker"),
+            Some((active.clone(), Some(bucket.to_owned())))
+        );
+    }
+    set.disks.write().await[2] = Some(disks[2].clone());
+    set.abort_multipart_upload(bucket, key, &upload.upload_id, &ObjectOptions::default())
+        .await
+        .expect("abort the confirmed upload");
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    set.disks.write().await[0] = Some(disks[0].clone());
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("after recovery both paths are below the discovery threshold")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn decommission_multipart_quorum_cannot_exclude_hidden_orphan() {
     let (dirs, disks, set) = hermetic_set_disks(4).await;
     // Intentionally leave the user volume absent. The staging area is set-wide.
@@ -8111,15 +8156,21 @@ async fn decommission_multipart_quorum_cannot_exclude_hidden_orphan() {
         slots[0] = Some(disks[0].clone());
         slots[1] = Some(disks[1].clone());
     }
-    // A failed traversal on a nominally online disk must count as unknown too.
+    // An unrelated broken directory makes the initial listing incomplete,
+    // but probing the exact orphan under lock can still prove both copies.
     let bad_dir = root(0).join(SetDisks::get_multipart_sha_dir(bucket, "other"));
     tokio::fs::write(&bad_dir, b"not a directory")
         .await
         .expect("break enumeration");
-    assert!(matches!(
-        set.first_multipart_upload_path_for_decommission(bucket).await,
-        Err(Error::ErasureReadQuorum)
-    ));
+    multipart_upload_paths_on_disk(disks[0].clone(), "", "")
+        .await
+        .expect_err("the initial traversal must actually fail");
+    assert_eq!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("recheck the known path despite the failed enumeration"),
+        Some((path.clone(), None))
+    );
     tokio::fs::remove_file(bad_dir).await.expect("restore enumeration");
     assert_eq!(
         set.first_multipart_upload_path_for_decommission(bucket)

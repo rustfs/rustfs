@@ -1058,6 +1058,15 @@ async fn abort_multipart_upload_three_of_four_stays_terminal_after_aborted_disk_
             guard[3] = all_disks[3].clone();
         }
 
+        // The returning disk still has the directory. A surviving committed
+        // abort proves that this one-copy leftover cannot stall retirement.
+        assert!(
+            set.first_multipart_upload_path_for_decommission(&bucket)
+                .await
+                .expect("degraded sweep must consult committed abort evidence")
+                .is_none()
+        );
+
         // New binary: ListMultipartUploads, UploadPart, CompleteMultipartUpload, ListParts,
         // GetMultipartInfo, and re-Abort all agree the upload is terminally aborted.
         let listed = store

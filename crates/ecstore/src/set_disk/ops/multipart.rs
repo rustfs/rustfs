@@ -2016,6 +2016,14 @@ enum MultipartDiscovery {
     AllDisks,
 }
 
+struct MultipartUploadPaths {
+    disks: Vec<Option<DiskStore>>,
+    candidates: Vec<String>,
+    minorities: Vec<(String, usize)>,
+    quorum: usize,
+    unknown: usize,
+}
+
 struct MultipartUploadListScope<'a> {
     bucket: &'a str,
     prefix: &'a str,
@@ -2420,7 +2428,7 @@ impl SetDisks {
         error_path: &str,
         root_prefix: &str,
         mode: MultipartDiscovery,
-    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, usize, bool)> {
+    ) -> Result<MultipartUploadPaths> {
         let disks = self.disks.read().await.clone();
         self.discover_multipart_upload_paths_on_disks(disks, orig_bucket, error_path, root_prefix, mode)
             .await
@@ -2433,22 +2441,7 @@ impl SetDisks {
         error_path: &str,
         root_prefix: &str,
         mode: MultipartDiscovery,
-    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, usize, bool)> {
-        let (disks, candidate_paths, minority_paths, discovery_quorum) = self
-            .discover_multipart_upload_paths_with_minorities(disks, orig_bucket, error_path, root_prefix, mode)
-            .await?;
-        let has_minority_candidate = !minority_paths.is_empty();
-        Ok((disks, candidate_paths, discovery_quorum, has_minority_candidate))
-    }
-
-    async fn discover_multipart_upload_paths_with_minorities(
-        &self,
-        disks: Vec<Option<DiskStore>>,
-        orig_bucket: &str,
-        error_path: &str,
-        root_prefix: &str,
-        mode: MultipartDiscovery,
-    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, Vec<String>, usize)> {
+    ) -> Result<MultipartUploadPaths> {
         if disks.len() != self.set_drive_count || self.set_drive_count == 0 {
             return Err(Error::ErasureReadQuorum);
         }
@@ -2490,14 +2483,8 @@ impl SetDisks {
             }
         }
 
-        // A successful listing quorum alone cannot prove a retiring set is drained.
-        // Unreadable disks may hide an entire path or enough copies of a minority path.
-        let unknown = if mode == MultipartDiscovery::Decommission {
-            discovery_errors.iter().flatten().count()
-        } else {
-            0
-        };
-        if unknown >= discovery_quorum {
+        let unknown = discovery_errors.iter().flatten().count();
+        if mode == MultipartDiscovery::Decommission && disks.len() - unknown < discovery_quorum {
             return Err(Error::ErasureReadQuorum);
         }
         let required_discoveries = if mode == MultipartDiscovery::AllDisks {
@@ -2509,30 +2496,47 @@ impl SetDisks {
             return Err(to_object_err(err.into(), vec![orig_bucket, error_path]));
         }
 
-        let mut candidate_paths = Vec::new();
-        let mut minority_paths = Vec::new();
+        let mut candidates = Vec::new();
+        let mut minorities = Vec::new();
         for (path, count) in candidate_counts {
             if count >= discovery_quorum {
-                candidate_paths.push(path);
-            } else if count + unknown >= discovery_quorum {
-                return Err(Error::ErasureReadQuorum);
+                candidates.push(path);
             } else {
-                minority_paths.push(path);
+                minorities.push((path, count));
             }
         }
-        candidate_paths.sort_unstable();
-        minority_paths.sort_unstable();
-        Ok((disks, candidate_paths, minority_paths, discovery_quorum))
+        candidates.sort_unstable();
+        minorities.sort_unstable();
+        Ok(MultipartUploadPaths {
+            disks,
+            candidates,
+            minorities,
+            quorum: discovery_quorum,
+            unknown,
+        })
     }
 
     pub(crate) async fn first_multipart_upload_path_for_decommission(
         &self,
         bucket: &str,
     ) -> Result<Option<(String, Option<String>)>> {
-        let (disks, paths, discovery_quorum, _) = self
+        let MultipartUploadPaths {
+            disks,
+            candidates,
+            minorities,
+            quorum,
+            unknown,
+        } = self
             .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "", MultipartDiscovery::Decommission)
             .await?;
-        for path in paths {
+
+        // Unknown disks can hide an entire path. For observed minorities they
+        // only justify a recheck: a committed abort may already cover the path.
+        let mut inconclusive = unknown >= quorum;
+        let ambiguous = minorities
+            .into_iter()
+            .filter_map(|(path, count)| (count + unknown >= quorum).then_some(path));
+        for path in candidates.into_iter().chain(ambiguous) {
             // The staging root spans buckets. Follow the lifecycle -> upload lock order
             // and let a concurrent Complete/Abort in another bucket finish its cleanup.
             #[cfg(test)]
@@ -2542,13 +2546,18 @@ impl SetDisks {
                 .await?;
             fence_commit_on_lock_loss(Some(&guard), "decommission_multipart_drain", &path)?;
             let (owner, upload_quorum) = self.decommission_upload_identity(&disks, &path).await.unzip();
-            let remaining = self
-                .recheck_decommission_upload(&disks, &path, discovery_quorum, upload_quorum)
-                .await?;
+            let remaining = self.recheck_decommission_upload(&disks, &path, quorum, upload_quorum).await;
             fence_commit_on_lock_loss(Some(&guard), "decommission_multipart_drain", &path)?;
-            if remaining {
-                return Ok(Some((path, owner)));
+            match remaining {
+                Ok(true) => return Ok(Some((path, owner))),
+                Ok(false) => {}
+                // Retry only if no other path proves that the operator must drain an upload.
+                Err(Error::ErasureReadQuorum) => inconclusive = true,
+                Err(err) => return Err(err),
             }
+        }
+        if inconclusive {
+            return Err(Error::ErasureReadQuorum);
         }
         Ok(None)
     }
@@ -3154,10 +3163,14 @@ impl SetDisks {
         upload_identity: &str,
     ) -> Result<Vec<String>> {
         let expected_parent = format!("{DATA_MOVEMENT_MULTIPART_PREFIX}/{}", Self::get_multipart_sha_dir(bucket, object));
-        let (_, candidate_paths, _, has_minority_candidate) = self
+        let MultipartUploadPaths {
+            candidates: candidate_paths,
+            minorities,
+            ..
+        } = self
             .discover_multipart_upload_paths(bucket, object, &expected_parent, MultipartDiscovery::Quorum)
             .await?;
-        if has_minority_candidate {
+        if !minorities.is_empty() {
             return Err(Error::DecommissionCapacityBlocked {
                 message: "data movement multipart cleanup found an upload path on fewer than the discovery quorum of disks"
                     .to_string(),
@@ -3951,11 +3964,15 @@ impl SetDisks {
         // remove catalog protection from the bucket.
         let authority = self.multipart_proof_verification_context();
         for root_prefix in ["", DATA_MOVEMENT_MULTIPART_PREFIX] {
-            let disks = self.disks.read().await.clone();
-            let (disks, paths, minority_paths, _) = self
-                .discover_multipart_upload_paths_with_minorities(disks, bucket, "", root_prefix, MultipartDiscovery::AllDisks)
+            let MultipartUploadPaths {
+                disks,
+                candidates: paths,
+                minorities,
+                ..
+            } = self
+                .discover_multipart_upload_paths(bucket, "", root_prefix, MultipartDiscovery::AllDisks)
                 .await?;
-            for upload_path in minority_paths {
+            for (upload_path, _) in minorities {
                 let (sha_dir, _) = upload_path
                     .rsplit_once('/')
                     .filter(|(directory, upload_id)| !directory.is_empty() && !upload_id.is_empty())
@@ -4349,7 +4366,7 @@ impl SetDisks {
         } else {
             self.multipart_index_roots(bucket).await
         };
-        let (disks, candidate_paths, _, _) = if let Some((disks, mut roots, quorum)) = covered {
+        let (disks, candidate_paths) = if let Some((disks, mut roots, _)) = covered {
             // Legacy no-incarnation callers can list an exact-prefix orphan after
             // completion moved xl.meta. Its SHA is known without foreign scanning.
             if expected_incarnation_id.is_none() && !prefix.is_empty() {
@@ -4365,14 +4382,15 @@ impl SetDisks {
             }))
             .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY);
             while let Some(discovered) = discoveries.next().await {
-                let (_, paths, _, _) = discovered?;
-                candidates.extend(paths);
+                candidates.extend(discovered?.candidates);
             }
             drop(discoveries);
-            (disks, candidates, quorum, false)
+            (disks, candidates)
         } else {
-            self.discover_multipart_upload_paths(bucket, prefix, &root, MultipartDiscovery::Quorum)
-                .await?
+            let paths = self
+                .discover_multipart_upload_paths(bucket, prefix, &root, MultipartDiscovery::Quorum)
+                .await?;
+            (paths.disks, paths.candidates)
         };
         let default_write_quorum = self.default_write_quorum();
         let bucket_created = tokio::sync::OnceCell::new();
