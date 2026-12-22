@@ -25,6 +25,7 @@ core = [
     "dep:rustfs-policy",
     "rustfs-replication",
     "dep:rustfs-rio",
+    "dep:rustfs-scanner",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
     "dep:rustfs-sse",
@@ -56,6 +57,7 @@ rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
 rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
+rustfs-scanner = { path = "../crates/scanner", features = ["fuzzing"], optional = true }
 rustfs-s3-ops = { path = "../crates/s3-ops" }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
@@ -119,6 +121,10 @@ opt-level = 3
 debug = "line-tables-only"
 
 [profile.release.package.rustfs-rio]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-scanner]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -396,6 +402,14 @@ bench = false
 [[bin]]
 name = "fuzz_multipart_list_parts_quorum"
 path = "fuzz_targets/fuzz_multipart_list_parts_quorum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_usage_cache_pages"
+path = "fuzz_targets/fuzz_usage_cache_pages.rs"
 required-features = ["core"]
 test = false
 doc = false

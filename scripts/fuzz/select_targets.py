@@ -65,6 +65,7 @@ ALL_TARGETS = (
     "fuzz_multipart_read_ranges",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
+    "fuzz_usage_cache_pages",
     "heal_admission",
     "local_metadata",
     "notify_xml",
@@ -123,6 +124,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "rustfs/src/app/multipart_usecase/upload_part.rs",
         "rustfs/src/auth.rs",
     ),
+    "fuzz_usage_cache_pages": ("crates/scanner/**", "crates/data-usage/**"),
     "heal_admission": (
         "crates/heal-contracts/**", "crates/heal/**", "crates/ecstore/src/set_disk/**",
         "crates/common/**",

@@ -1023,6 +1023,115 @@ fn build_args_asks_about_the_target_as_the_principal() {
 }
 
 #[test]
+fn multi_factor_auth_condition_is_true_only_for_verified_rustfs_sessions() {
+    let now = OffsetDateTime::now_utc();
+    let facts = Case::new("mfa", Who::Anonymous).facts(now);
+    let condition = |credentials: &Credentials| {
+        let principal = AuthzPrincipal::new(credentials, "");
+        build_conditions(&principal, &facts).get("MultiFactorAuthPresent").cloned()
+    };
+
+    let anonymous = Credentials::default();
+    assert_eq!(condition(&anonymous), Some(vec!["false".to_owned()]));
+
+    let long_term = credentials(Who::User);
+    assert_eq!(condition(&long_term), Some(vec!["false".to_owned()]));
+
+    let verified = Credentials {
+        access_key: "mfa-session".to_owned(),
+        secret_key: "secret".to_owned(),
+        session_token: "token".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        parent_user: "mfa-parent".to_owned(),
+        claims: claims(&[
+            ("parent", json!("mfa-parent")),
+            ("exp", json!(4_102_444_800_u64)),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(condition(&verified), Some(vec!["true".to_owned()]));
+
+    let mfa_minted_service_account = Credentials {
+        access_key: "mfa-service-account".to_owned(),
+        secret_key: "secret".to_owned(),
+        session_token: "token".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        parent_user: "mfa-parent".to_owned(),
+        claims: claims(&[
+            ("parent", json!("mfa-parent")),
+            ("exp", json!(4_102_444_800_u64)),
+            ("sa-policy", json!("inherited-policy")),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(
+        condition(&mfa_minted_service_account),
+        Some(vec!["false".to_owned()]),
+        "a static service account minted from an MFA session must never evaluate as MFA"
+    );
+
+    let spoofed_claim = Credentials {
+        access_key: "long-term-spoof".to_owned(),
+        secret_key: "secret".to_owned(),
+        claims: claims(&[("x-rustfs-mfa-verified", json!(true))]),
+        ..Default::default()
+    };
+    assert_eq!(
+        condition(&spoofed_claim),
+        Some(vec!["false".to_owned()]),
+        "a bare verified claim on a non-temporary credential must not count"
+    );
+
+    let oidc = Credentials {
+        access_key: "oidc-session".to_owned(),
+        secret_key: "secret".to_owned(),
+        session_token: "token".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        parent_user: "oidc-parent".to_owned(),
+        claims: claims(&[
+            ("iss", json!("rustfs-oidc")),
+            ("oidc_provider", json!("provider")),
+            ("sub", json!("subject")),
+            ("parent", json!("oidc-parent")),
+            ("exp", json!(4_102_444_800_u64)),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(condition(&oidc), Some(vec!["false".to_owned()]));
+
+    let keystone = Credentials {
+        access_key: "keystone:user".to_owned(),
+        parent_user: "keystone:user".to_owned(),
+        expiration: Some(now + Duration::hours(1)),
+        claims: claims(&[
+            ("auth_source", json!("keystone")),
+            ("parent", json!("keystone:user")),
+            ("exp", json!(4_102_444_800_u64)),
+            ("x-rustfs-mfa-verified", json!(true)),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(condition(&keystone), Some(vec!["false".to_owned()]));
+
+    let spoofed_headers = Case::new("mfa-header-spoof", Who::User)
+        .header("MultiFactorAuthPresent", "true")
+        .header("x-rustfs-mfa-verified", "true")
+        .facts(now);
+    let long_term = credentials(Who::User);
+    let principal = AuthzPrincipal::new(&long_term, "");
+    assert_eq!(
+        build_conditions(&principal, &spoofed_headers)
+            .get("MultiFactorAuthPresent")
+            .cloned(),
+        Some(vec!["false".to_owned()]),
+        "caller-supplied MFA headers must never satisfy the condition"
+    );
+}
+
+#[test]
 fn keystone_session_presence_preserves_legacy_username_without_retaining_a_token() {
     for (had_session, expired, expected) in [
         (false, false, "keystone:user-id"),

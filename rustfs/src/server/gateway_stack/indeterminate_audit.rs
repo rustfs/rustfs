@@ -179,9 +179,9 @@ pub(in crate::server) fn finish<B>(response: &mut Response<B>) {
     if id != pending.record.request_id && !pending.context.as_ref().is_some_and(|ctx| ctx.request_id == id) {
         return;
     }
-    with_auditor(|auditor| {
-        auditor.audit_if_admitted(pending.record.access_key.is_none(), || pending.entry(response.status(), id))
-    });
+    let anonymous = pending.record.access_key.is_none();
+    let principal = pending.record.access_key.clone();
+    with_auditor(|auditor| auditor.audit_if_admitted(anonymous, principal.as_deref(), || pending.entry(response.status(), id)));
 }
 
 fn with_auditor<T>(f: impl FnOnce(&DenialAuditor) -> T) -> T {
