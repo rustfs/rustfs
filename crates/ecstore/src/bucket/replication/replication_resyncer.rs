@@ -704,46 +704,58 @@ pub(super) fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SiblingClaims {
     target_versions: HashSet<String>,
-    /// Whether every sibling was read. A claim that was not read can be on any
-    /// target version, so without this no single match proves ownership.
+    /// Whether every record that matters was readable. An unreadable claim can
+    /// be on any target version, so without this no match proves ownership.
     complete: bool,
 }
 
+/// Which target records of a sibling count as claims.
+enum ClaimScope<'a> {
+    Target(&'a str),
+    AnyTarget,
+}
+
 impl SiblingClaims {
-    /// Collect what `claimed_by` takes from the records of `siblings`, the
-    /// other versions of one key. Records that disagree across the internal
-    /// prefixes cannot be read, so they leave the claims incomplete.
-    fn collect<'a>(
-        siblings: impl Iterator<Item = &'a ObjectInfo>,
-        listed_all: bool,
-        claimed_by: impl Fn(&ObjectInfo, &str) -> bool,
-    ) -> Self {
+    /// Collect the claims of `siblings`, the other versions of one key.
+    fn collect<'a, 's>(siblings: impl Iterator<Item = &'a ObjectInfo>, scope: impl Fn(&ObjectInfo) -> ClaimScope<'s>) -> Self {
         let mut claims = Self {
             target_versions: HashSet::new(),
-            complete: listed_all,
+            complete: true,
         };
         for sibling in siblings {
-            let (ledger, corrupt) = replication_target_versions(&sibling.user_defined);
-            claims.complete &= !corrupt;
-            claims.target_versions.extend(
-                ledger
-                    .into_iter()
-                    .filter(|(arn, _)| !corrupt && claimed_by(sibling, arn))
-                    .map(|(_, version_id)| version_id),
-            );
+            let (mut ledger, corrupt) = replication_target_versions(&sibling.user_defined);
+            match scope(sibling) {
+                ClaimScope::Target(arn) => match ledger.remove(arn) {
+                    Some(version_id) => {
+                        claims.target_versions.insert(version_id);
+                    }
+                    // Another target's unreadable record says nothing here.
+                    None => claims.complete &= !(corrupt && mentions_target_version(&sibling.user_defined, arn)),
+                },
+                ClaimScope::AnyTarget => {
+                    claims.complete &= !corrupt;
+                    claims.target_versions.extend(ledger.into_values());
+                }
+            }
         }
         claims
     }
 
-    /// Locate the replica among the target versions no sibling claims. With
-    /// incomplete claims a single match may still be a sibling's: it proves
-    /// the bytes are on the target, never which version they belong to.
-    fn locate(&self, candidates: ReplicaCandidates) -> (ReplicaLocation, ReplicaEvidence) {
-        match candidates.locate(&self.target_versions) {
-            (ReplicaLocation::Unique(newest), evidence) if !self.complete => (ReplicaLocation::Ambiguous { newest }, evidence),
-            located => located,
-        }
+    /// Locate the replica among the target versions no sibling claims. `None`
+    /// when a match is left but an unreadable record may claim it: the match
+    /// can be a sibling's replica, so it does not even prove that this version
+    /// has one.
+    fn locate(&self, candidates: ReplicaCandidates) -> Option<(ReplicaLocation, ReplicaEvidence)> {
+        let located = candidates.locate(&self.target_versions);
+        (self.complete || matches!(located.0, ReplicaLocation::Missing)).then_some(located)
     }
+}
+
+/// Whether the metadata has any target-version record for `arn`, readable or
+/// not. Case is ignored so that a damaged key still counts.
+fn mentions_target_version(user_defined: &HashMap<String, String>, arn: &str) -> bool {
+    let suffix = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{arn}").to_ascii_lowercase();
+    user_defined.keys().any(|key| key.to_ascii_lowercase().ends_with(&suffix))
 }
 
 /// Which target version ids other versions of the same source key claim
@@ -751,7 +763,7 @@ impl SiblingClaims {
 /// two same-bytes generations apart on a target that mints its own ids; the
 /// sibling ledgers can — a candidate a sibling recorded is that sibling's
 /// replica, never this version's. An error means the siblings could not be
-/// listed: the caller retries later instead of assuming there are none.
+/// read: the caller retries later instead of assuming there are none.
 #[async_trait::async_trait]
 pub(crate) trait SiblingLedger: Send + Sync {
     async fn claimed_target_versions(
@@ -793,25 +805,7 @@ impl SiblingLedger for NoSiblingLedger {
     }
 }
 
-/// Source-side sibling ledgers: one listing of the exact key, bounded to a
-/// page. The claims of a key with more versions than that are incomplete.
-const SIBLING_LEDGER_MAX_VERSIONS: i32 = 1000;
-
-/// One page of the key's versions, and whether it holds all of them. Keys sort
-/// before longer ones they prefix, so a page that reached another key does.
-async fn list_sibling_versions<S: ReplicationStorage>(
-    storage: &Arc<S>,
-    bucket: &str,
-    object: &str,
-) -> Result<(Vec<ObjectInfo>, bool)> {
-    let listed = storage
-        .clone()
-        .list_object_versions(bucket, object, None, None, None, SIBLING_LEDGER_MAX_VERSIONS)
-        .await?;
-    let listed_all = !listed.is_truncated || listed.objects.last().is_some_and(|last| last.name != object);
-    Ok((listed.objects, listed_all))
-}
-
+/// Source-side sibling ledgers, read from the key's complete version history.
 #[async_trait::async_trait]
 impl<S: ReplicationStorage> SiblingLedger for Arc<S> {
     async fn claimed_target_versions(
@@ -821,37 +815,36 @@ impl<S: ReplicationStorage> SiblingLedger for Arc<S> {
         exclude: Option<Uuid>,
         arn: &str,
     ) -> Result<SiblingClaims> {
-        let (versions, listed_all) = list_sibling_versions(self, bucket, object).await?;
-        let siblings = versions
-            .iter()
-            .filter(|info| info.name == object && info.version_id != exclude);
-        Ok(SiblingClaims::collect(siblings, listed_all, |_, recorded_arn| recorded_arn == arn))
+        let versions = self.object_version_history(bucket, object).await?;
+        Ok(SiblingClaims::collect(other_versions(&versions, exclude), |_| ClaimScope::Target(arn)))
     }
 
     async fn former_record_claims(&self, bucket: &str, object: &str, source: &ObjectInfo, arn: &str) -> Result<SiblingClaims> {
-        let (versions, listed_all) = list_sibling_versions(self, bucket, object).await?;
-        Ok(former_record_claims(&versions, listed_all, object, source, arn))
+        let versions = self.object_version_history(bucket, object).await?;
+        Ok(former_record_claims(&versions, source, arn))
     }
 }
 
+/// The versions of a key other than `version_id`. The null version may carry
+/// a nil id or none.
+fn other_versions(versions: &[ObjectInfo], version_id: Option<Uuid>) -> impl Iterator<Item = &ObjectInfo> {
+    let id = |id: Option<Uuid>| id.filter(|id| !id.is_nil());
+    versions.iter().filter(move |info| id(info.version_id) != id(version_id))
+}
+
 /// See [`SiblingLedger::former_record_claims`].
-fn former_record_claims(
-    versions: &[ObjectInfo],
-    listed_all: bool,
-    object: &str,
-    source: &ObjectInfo,
-    arn: &str,
-) -> SiblingClaims {
-    let siblings = versions
-        .iter()
-        .filter(|info| info.name == object && info.version_id != source.version_id);
-    SiblingClaims::collect(siblings, listed_all, |sibling, recorded_arn| {
+fn former_record_claims(versions: &[ObjectInfo], source: &ObjectInfo, arn: &str) -> SiblingClaims {
+    SiblingClaims::collect(other_versions(versions, source.version_id), |sibling| {
         let newer = matches!((sibling.mod_time, source.mod_time), (Some(sibling), Some(source)) if sibling > source);
-        recorded_arn == arn || !newer
+        if newer {
+            ClaimScope::Target(arn)
+        } else {
+            ClaimScope::AnyTarget
+        }
     })
 }
 
-/// A sibling listing failure as a lookup failure: retried, never re-sent.
+/// A failure to read the siblings as a lookup failure: retried, never re-sent.
 fn sibling_lookup_failed(error: Error) -> HeadObjectSdkError {
     Box::new(SdkError::construction_failure(error))
 }
@@ -1294,7 +1287,9 @@ fn disowned_replica_location<'a>(
         let claims = siblings
             .claimed_target_versions(source_bucket, object, source_version_id, arn)
             .await?;
-        Ok(claims.locate(candidates))
+        claims
+            .locate(candidates)
+            .ok_or_else(|| Error::other("another version's target version record is inconsistent"))
     })
 }
 
@@ -5197,11 +5192,9 @@ fn scoped_version_purge_source(
         .map(|target| {
             (
                 target.arn.clone(),
-                Ok(SiblingClaims::collect(
-                    history.iter().filter(|version| version.version_id != source.version_id),
-                    true,
-                    |_, recorded_arn| recorded_arn == target.arn,
-                )),
+                Ok(SiblingClaims::collect(other_versions(history, source.version_id), |_| {
+                    ClaimScope::Target(&target.arn)
+                })),
             )
         })
         .collect();
@@ -5332,10 +5325,10 @@ fn resolve_purge_replica<'a>(
             Ok(candidates) => {
                 // Several shape matches stay ambiguous here: a purge never picks
                 // one to delete.
-                match claims.locate(candidates).0 {
-                    ReplicaLocation::Unique(assigned) => PurgeReplicaResolution::Resolved(assigned),
-                    ReplicaLocation::Missing => PurgeReplicaResolution::Absent,
-                    ReplicaLocation::Ambiguous { .. } => PurgeReplicaResolution::Ambiguous,
+                match claims.locate(candidates) {
+                    Some((ReplicaLocation::Unique(assigned), _)) => PurgeReplicaResolution::Resolved(assigned),
+                    Some((ReplicaLocation::Missing, _)) => PurgeReplicaResolution::Absent,
+                    Some((ReplicaLocation::Ambiguous { .. }, _)) | None => PurgeReplicaResolution::Ambiguous,
                 }
             }
             Err(error) => PurgeReplicaResolution::LookupFailed(error.to_string()),
@@ -11167,8 +11160,7 @@ mod tests {
         let original = version(Some(10), &[(FORMER_TARGET_ARN, "t1")]);
         let copied = version(Some(20), &[(FORMER_TARGET_ARN, "t1")]);
         let versions = [copied.clone(), original.clone()];
-        let claims =
-            |versions: &[ObjectInfo], source: &ObjectInfo| former_record_claims(versions, true, "object", source, OWN_ARN);
+        let claims = |versions: &[ObjectInfo], source: &ObjectInfo| former_record_claims(versions, source, OWN_ARN);
 
         assert_eq!(claims(&versions, &copied), sibling_claims(&["t1"], true), "the copy inherited it");
         assert_eq!(claims(&versions, &original), sibling_claims(&[], true), "the original keeps it");
@@ -11181,10 +11173,6 @@ mod tests {
         // A newer version that already recorded it for this target keeps it.
         let claimed = version(Some(20), &[(OWN_ARN, "t1")]);
         assert_eq!(claims(&[claimed], &original), sibling_claims(&["t1"], true));
-        // Another key's version says nothing.
-        let mut other_key = version(Some(5), &[(FORMER_TARGET_ARN, "t1")]);
-        other_key.name = "object2".to_string();
-        assert_eq!(claims(&[other_key], &original), sibling_claims(&[], true));
         // Records that disagree across the internal prefixes prove nothing.
         let mut corrupt = version(Some(5), &[(FORMER_TARGET_ARN, "t1")]);
         let metadata = Arc::make_mut(&mut corrupt.user_defined);
@@ -11193,7 +11181,7 @@ mod tests {
         assert_eq!(claims(&[corrupt], &original), sibling_claims(&[], false));
     }
 
-    /// A sibling listing that fails, or that does not reach the last version.
+    /// Siblings that cannot be read, or whose records are inconsistent.
     struct UnlistedSiblings {
         fails: bool,
     }
@@ -11283,13 +11271,8 @@ mod tests {
             stop_scripted_target_server(&endpoint);
             let seen = server.join().expect("test HTTP server should finish");
             assert!(rinfo.target_version_id.is_none(), "{:?} {seen:?}", rinfo.target_version_id);
-            if fails {
-                assert!(action.is_none(), "a failed listing is retried, not re-sent: {action:?} {seen:?}");
-                assert!(rinfo.error.is_some(), "{rinfo:?}");
-            } else {
-                // The bytes are on the target; whose replica they are is not known.
-                assert!(matches!(action, Some((ReplicationAction::None, _))), "{action:?} {seen:?}");
-            }
+            assert!(action.is_none(), "neither re-sent nor reported as replicated: {action:?} {seen:?}");
+            assert!(rinfo.error.is_some(), "{rinfo:?}");
         }
     }
 
@@ -11362,53 +11345,55 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn sibling_listing_must_cover_every_version_of_the_key() {
-        let source = ObjectInfo {
-            name: "object".to_string(),
+    #[test]
+    fn unreadable_record_leaves_claims_incomplete_only_for_its_target() {
+        const ARN: &str = "arn:rustfs:replication:us-east-1:target:own";
+        let conflicting = |arn: &str| {
+            let key = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{arn}");
+            [
+                (format!("{}{key}", rustfs_utils::http::RUSTFS_INTERNAL_PREFIX), "t1".to_string()),
+                (format!("{}{key}", rustfs_utils::http::MINIO_INTERNAL_PREFIX), "t2".to_string()),
+            ]
+        };
+        let sibling = |records: Vec<(String, String)>| ObjectInfo {
             version_id: Some(Uuid::new_v4()),
+            user_defined: Arc::new(records.into_iter().collect()),
             ..Default::default()
         };
-        let named = |name: &str| ObjectInfo {
-            name: name.to_string(),
-            version_id: Some(Uuid::new_v4()),
+        let claims = |siblings: &[ObjectInfo]| SiblingClaims::collect(siblings.iter(), |_| ClaimScope::Target(ARN));
+
+        // A readable record still counts next to an unreadable one.
+        let mut mixed = sibling(conflicting(FORMER_TARGET_ARN).to_vec());
+        record_target_version(&mut mixed, ARN, "mine");
+        assert_eq!(claims(&[mixed.clone()]), sibling_claims(&["mine"], true));
+        assert_eq!(claims(&[sibling(conflicting(FORMER_TARGET_ARN).to_vec())]), sibling_claims(&[], true));
+        assert_eq!(claims(&[mixed, sibling(conflicting(ARN).to_vec())]), sibling_claims(&["mine"], false));
+        assert_eq!(
+            SiblingClaims::collect([sibling(conflicting(FORMER_TARGET_ARN).to_vec())].iter(), |_| ClaimScope::AnyTarget),
+            sibling_claims(&[], false)
+        );
+    }
+
+    #[test]
+    fn null_version_is_not_its_own_sibling() {
+        let null = |version_id| ObjectInfo {
+            version_id,
             ..Default::default()
         };
-        for (listed, truncated, complete) in [
-            (vec![named("object")], false, true),
-            (vec![named("object")], true, false),
-            (vec![named("object"), named("object2")], true, true),
-            (vec![], true, false),
-        ] {
-            let storage = Arc::new(ReplayTestStorage {
-                lock_manager: Arc::new(rustfs_lock::GlobalLockManager::new()),
-                current_info: StdMutex::new(source.clone()),
-                info_queue: StdMutex::new(std::collections::VecDeque::new()),
-                siblings: StdMutex::new(listed),
-                siblings_truncated: truncated,
-                put_metadata_result: StdMutex::new(None),
-                put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
-                last_put_eval: StdMutex::new(None),
-                last_put_generation: StdMutex::new(None),
-                stateful_writeback: false,
-                faults: Default::default(),
-            });
-            for claims in [
-                storage.former_record_claims("source", "object", &source, "arn").await,
-                storage
-                    .claimed_target_versions("source", "object", source.version_id, "arn")
-                    .await,
-            ] {
-                assert_eq!(claims.expect("listing succeeds").complete, complete, "truncated {truncated}");
-            }
+        for (listed, own) in [(None, Some(Uuid::nil())), (Some(Uuid::nil()), None)] {
+            assert_eq!(other_versions(&[null(listed)], own).count(), 0);
         }
+        assert_eq!(other_versions(&[null(None)], Some(Uuid::new_v4())).count(), 1);
     }
 
     #[tokio::test]
     async fn resync_verification_does_not_count_a_siblings_replica() {
         // This version's upload failed. The one replica with its content is
-        // an older version's, so the resync must count it as failed.
-        for recorded in [true, false] {
+        // an older version's, or may be, so the resync must count it as failed.
+        let claimed = ClaimedBySibling(DRIFTED_ASSIGNED_VERSION_ID);
+        let (unread, unreadable) = (UnlistedSiblings { fails: true }, UnlistedSiblings { fails: false });
+        let ledgers: [&dyn SiblingLedger; 3] = [&claimed, &unread, &unreadable];
+        for (siblings, recorded) in ledgers.into_iter().flat_map(|siblings| [(siblings, true), (siblings, false)]) {
             let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
             let target = test_target_client(endpoint.clone());
             let (roi, mut object_info) = formerly_replicated(FORMER_TARGET_ARN, DRIFTED_ASSIGNED_VERSION_ID);
@@ -11418,9 +11403,7 @@ mod tests {
             let mut st = TargetReplicationResyncStatus::default();
             let head_result =
                 head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
-
-            let siblings = ClaimedBySibling(DRIFTED_ASSIGNED_VERSION_ID);
-            let (size, err) = verify_resync_head_result(head_result, &roi, Some(&object_info), &mut st, &target, &siblings).await;
+            let (size, err) = verify_resync_head_result(head_result, &roi, Some(&object_info), &mut st, &target, siblings).await;
 
             stop_scripted_target_server(&endpoint);
             let seen = server.join().expect("test HTTP server should finish");
@@ -13855,8 +13838,8 @@ mod tests {
 
     use super::super::replication_filemeta_boundary::MrfReplicateEntry;
     use super::super::replication_storage_boundary::{
-        DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, StorageListObjectVersionsInfo,
-        StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
+        DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, ReplicationVersionHistory,
+        StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
     };
 
     #[derive(Debug)]
@@ -13865,7 +13848,6 @@ mod tests {
         current_info: StdMutex<ObjectInfo>,
         info_queue: StdMutex<std::collections::VecDeque<ObjectInfo>>,
         siblings: StdMutex<Vec<ObjectInfo>>,
-        siblings_truncated: bool,
         put_metadata_result: StdMutex<Option<Error>>,
         put_metadata_queue: StdMutex<std::collections::VecDeque<Option<Error>>>,
         last_put_eval: StdMutex<Option<HashMap<String, String>>>,
@@ -14098,6 +14080,13 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl ReplicationVersionHistory for ReplayTestStorage {
+        async fn object_version_history(&self, _: &str, _: &str) -> Result<Vec<ObjectInfo>> {
+            Ok(self.siblings.lock().expect("siblings lock").clone())
+        }
+    }
+
+    #[async_trait::async_trait]
     impl ListOperations for ReplayTestStorage {
         type Error = Error;
         type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
@@ -14132,7 +14121,6 @@ mod tests {
         ) -> Result<Self::ListObjectVersionsInfo> {
             Ok(StorageListObjectVersionsInfo {
                 objects: self.siblings.lock().expect("siblings lock").clone(),
-                is_truncated: self.siblings_truncated,
                 ..Default::default()
             })
         }
@@ -14218,7 +14206,6 @@ mod tests {
             current_info: StdMutex::new(source),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(Vec::new()),
-            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::from([None, Some(Error::ErasureReadQuorum)])),
             last_put_eval: StdMutex::new(None),
@@ -14234,7 +14221,6 @@ mod tests {
             current_info: StdMutex::new(source),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(Vec::new()),
-            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
@@ -17419,7 +17405,6 @@ mod tests {
             current_info: StdMutex::new(pending_info.clone()),
             info_queue: StdMutex::new(std::collections::VecDeque::from([pending_info, completed_info])),
             siblings: StdMutex::new(Vec::new()),
-            siblings_truncated: false,
             put_metadata_result: StdMutex::new(Some(Error::PreconditionFailed)),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
@@ -17496,7 +17481,6 @@ mod tests {
             }),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(vec![sibling_v1]),
-            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
@@ -17582,7 +17566,6 @@ mod tests {
             current_info: StdMutex::new(source_info3.clone()),
             info_queue: StdMutex::new(std::collections::VecDeque::new()),
             siblings: StdMutex::new(Vec::new()),
-            siblings_truncated: false,
             put_metadata_result: StdMutex::new(None),
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::from([None, Some(Error::ErasureReadQuorum)])),
             last_put_eval: StdMutex::new(None),

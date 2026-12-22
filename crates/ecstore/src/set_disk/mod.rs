@@ -1248,6 +1248,7 @@ pub(crate) use core::io_primitives::{ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, ren
 pub(crate) use core::read_budget;
 mod ctx;
 mod metadata;
+pub(crate) use metadata::KeyAbsence;
 mod ops;
 pub(crate) use ops::bucket::BucketInfoQuorum;
 pub use ops::delete_recovery::scoped::{
