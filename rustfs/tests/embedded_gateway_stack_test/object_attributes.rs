@@ -285,17 +285,16 @@ async fn attributes_wire(server: RustFSServer) {
         }
         let observed = observe(&server, &path, &headers, None).await;
         {
-            // The gateway refuses an empty selection and a malformed SSE-C header on a missing
-            // object or a delete marker before the object is looked up; the legacy stack looks up first.
-            let refused_first = matches!(
-                label,
-                "empty-selection" | "whitespace-selection" | "missing-object" | "current-marker" | "explicit-marker"
-            );
+            // A present empty selection reaches attribute validation. A missing selection
+            // or malformed SSE-C request is rejected before the object lookup.
+            let refused_first = matches!(label, "missing-object" | "current-marker" | "explicit-marker");
             let (status, count, code) = match label {
                 _ if refused_first => (400, 0, "InvalidRequest"),
                 "absent-selection" => (400, 0, "InvalidRequest"),
                 "bad-version-before-lookup"
                 | "empty-version"
+                | "empty-selection"
+                | "whitespace-selection"
                 | "commas-selection"
                 | "unknown-selection"
                 | "mixed-unknown-selection" => (400, 1, "InvalidArgument"),

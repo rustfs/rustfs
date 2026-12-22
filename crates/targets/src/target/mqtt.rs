@@ -196,6 +196,17 @@ fn default_broker_port(scheme: &str) -> u16 {
     }
 }
 
+/// Effective default port for outbound-policy origin matching on an MQTT broker URL.
+pub fn outbound_default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "mqtt" | "tcp" => Some(DEFAULT_MQTT_TCP_PORT),
+        "mqtts" | "ssl" | "tcps" | "tls" => Some(DEFAULT_MQTT_TLS_PORT),
+        "ws" => Some(80),
+        "wss" => Some(DEFAULT_MQTT_WSS_PORT),
+        _ => None,
+    }
+}
+
 fn websocket_broker_url(broker: &Url, secure: bool) -> Result<String, TargetError> {
     let mut url = broker.clone();
     url.set_scheme("ws")

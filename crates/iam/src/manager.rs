@@ -14,7 +14,10 @@
 
 use crate::error::{Error, Result, is_err_config_not_found};
 use crate::is_iam_first_cluster_node_local;
-use crate::sys::{get_claims_from_token_with_secret, get_claims_from_token_with_secret_allow_missing_exp};
+use crate::sys::{
+    get_claims_from_token_with_secret, get_claims_from_token_with_secret_allow_expired,
+    get_claims_from_token_with_secret_allow_missing_exp,
+};
 use crate::{
     cache::{Cache, CacheEntity, LockedCache},
     error::{Error as IamError, is_err_no_such_group, is_err_no_such_policy, is_err_no_such_user},
@@ -1006,7 +1009,7 @@ where
             .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
             .await?;
 
-        self.update_user_with_claims(&u.credentials.access_key, u.clone())?;
+        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
 
         Ok(updated_at)
     }
@@ -1023,6 +1026,29 @@ where
         name: &str,
         opts: UpdateServiceAccountOpts,
         updated_at: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        self.update_service_account_inner(name, opts, updated_at, false).await
+    }
+
+    /// Replicated service-account upsert with the source site's write stamp. A peer may apply a
+    /// later edit or disable to an account whose expiration has already elapsed (or replay a
+    /// timestamp-less expired record stamped with the local clock), so replicated writes bypass
+    /// the past-expiration rejection that guards local administrative updates.
+    pub async fn replicate_service_account_at(
+        &self,
+        name: &str,
+        opts: UpdateServiceAccountOpts,
+        updated_at: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        self.update_service_account_inner(name, opts, updated_at, true).await
+    }
+
+    async fn update_service_account_inner(
+        &self,
+        name: &str,
+        opts: UpdateServiceAccountOpts,
+        updated_at: OffsetDateTime,
+        allow_past_expiration: bool,
     ) -> Result<OffsetDateTime> {
         let _mutation_guard = self.cache.service_account_mutation_lock().lock().await;
         let cache = self.cache.snapshot();
@@ -1062,23 +1088,32 @@ where
             cr.description = opts.description;
         }
 
-        let token_without_expiration = cr.expiration.is_none();
-
-        if opts.expiration.is_some() {
-            // TODO: check expiration
-            cr.expiration = opts.expiration;
+        if let Some(expiration) = opts.expiration {
+            // An update may extend an account that already expired, but it
+            // must not install a new expiration that is already in the past.
+            // Compare against the write's logical timestamp so replicated
+            // historical edits remain valid at their source time.
+            let unchanged_expiration = cr
+                .expiration
+                .is_some_and(|current| current.unix_timestamp() == expiration.unix_timestamp());
+            if !allow_past_expiration && !unchanged_expiration && expiration <= updated_at {
+                return Err(Error::InvalidArgument);
+            }
+            cr.expiration = Some(expiration);
         }
 
         if let Some(status) = opts.status {
             cr.status = account_status_flag(&status).to_owned();
         }
 
-        let mut m: HashMap<String, Value> = if token_without_expiration {
-            get_claims_from_token_with_secret_allow_missing_exp(&cr.session_token, &current_secret_key)?
-        } else {
-            get_claims_from_token_with_secret(&cr.session_token, &current_secret_key)?
-        };
+        // Administrative updates must still repair expired accounts, whose
+        // signed token carries a past `exp`. Signature verification remains.
+        let mut m: HashMap<String, Value> =
+            get_claims_from_token_with_secret_allow_expired(&cr.session_token, &current_secret_key)?;
         m.remove(SESSION_POLICY_NAME_EXTRACTED);
+        // A service account is a static credential; never preserve a session-only MFA marker
+        // when an update re-signs its token.
+        m.remove(rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM);
 
         let nosp = if let Some(policy) = &opts.session_policy {
             policy.version.is_empty() && policy.statements.is_empty()
@@ -1110,6 +1145,8 @@ where
         if let Some(expiration) = opts.expiration {
             m.insert("exp".to_owned(), Value::Number(serde_json::Number::from(expiration.unix_timestamp())));
         }
+        // Persist the stricter token bound as well as hydrating the cache below.
+        hydrate_expiration_from_claims(&mut cr, &m);
 
         m.insert("accessKey".to_owned(), Value::String(name.to_owned()));
         if name == SITE_REPLICATOR_SERVICE_ACCOUNT && opts.allow_site_replicator_account {
@@ -1127,7 +1164,7 @@ where
         self.api
             .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
             .await?;
-        self.update_user_with_claims(&u.credentials.access_key, u.clone())?;
+        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
 
         Ok(updated_at)
     }
@@ -1723,7 +1760,7 @@ where
             .upsert_regular_user(access_key, &mut user_entry, allow_status_change)
             .await?;
 
-        self.update_user_with_claims(access_key, user_entry)?;
+        self.update_user_with_claims(access_key, user_entry, false)?;
 
         Ok((updated_at, secret_changed, parent_guard))
     }
@@ -1998,7 +2035,7 @@ where
 
         self.api.save_regular_user_revision(access_key, &u, Some(&revision)).await?;
 
-        self.update_user_with_claims(access_key, u)?;
+        self.update_user_with_claims(access_key, u, false)?;
         Ok((updated_at, status, parent_guard))
     }
 
@@ -2021,7 +2058,7 @@ where
             .save_regular_user_revision(access_key, &user_identity, Some(&revision))
             .await?;
 
-        self.update_user_with_claims(access_key, user_identity)
+        self.update_user_with_claims(access_key, user_identity, false)
     }
 
     pub async fn set_user_status(&self, access_key: &str, status: AccountStatus) -> Result<OffsetDateTime> {
@@ -2076,14 +2113,23 @@ where
             .save_regular_user_revision(access_key, &user_entry, Some(&revision))
             .await?;
 
-        self.update_user_with_claims(access_key, user_entry)?;
+        self.update_user_with_claims(access_key, user_entry, false)?;
 
         Ok(updated_at)
     }
 
-    fn update_user_with_claims(&self, k: &str, u: UserIdentity) -> Result<()> {
+    fn update_user_with_claims(&self, k: &str, u: UserIdentity, is_service_account: bool) -> Result<()> {
         let mut u = u;
-        if !u.credentials.session_token.is_empty() {
+        if is_service_account {
+            if !u.credentials.session_token.is_empty() {
+                let claims = extract_jwt_claims_allow_expired(&u)?;
+                hydrate_expiration_from_claims(&mut u.credentials, &claims);
+                u.credentials.claims = Some(claims);
+            } else if let Some(claims) = u.credentials.claims.take() {
+                hydrate_expiration_from_claims(&mut u.credentials, &claims);
+                u.credentials.claims = Some(claims);
+            }
+        } else if !u.credentials.session_token.is_empty() {
             u.credentials.claims = Some(if u.credentials.expiration.is_none() {
                 extract_jwt_claims_allow_missing_exp(&u)?
             } else {
@@ -2091,7 +2137,7 @@ where
             });
         }
 
-        if u.credentials.is_temp() && !u.credentials.is_service_account() {
+        if u.credentials.is_temp() && !is_service_account {
             self.cache.add_or_update_sts_account(k, &u, OffsetDateTime::now_utc());
         } else {
             self.cache.add_or_update_user(k, &u, OffsetDateTime::now_utc());
@@ -2773,6 +2819,61 @@ pub fn extract_jwt_claims(u: &UserIdentity) -> Result<HashMap<String, Value>> {
     Err(Error::other("unable to extract claims"))
 }
 
+/// Parse the token's `exp` claim into the expiration bound it asserts.
+///
+/// An absent or `null` claim leaves the stored expiration untouched. Any other
+/// value fails closed: RFC 7519 NumericDate accepts integer or fractional
+/// seconds (fractional values are floored), while negative, out-of-range, or
+/// malformed values map to the Unix epoch so the credential is expired.
+fn claim_expiration_bound(claims: &HashMap<String, Value>) -> Option<OffsetDateTime> {
+    let exp = claims.get("exp")?;
+    if exp.is_null() {
+        return None;
+    }
+
+    let unix_timestamp = match exp {
+        Value::Number(number) => {
+            if let Some(seconds) = number.as_i64() {
+                seconds
+            } else if let Some(seconds) = number.as_u64() {
+                i64::try_from(seconds).unwrap_or(0)
+            } else if let Some(seconds) = number.as_f64().filter(|seconds| seconds.is_finite()) {
+                let floored = seconds.floor();
+                if (0.0..=i64::MAX as f64).contains(&floored) {
+                    floored as i64
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+    let expiration = if unix_timestamp < 0 {
+        OffsetDateTime::UNIX_EPOCH
+    } else {
+        OffsetDateTime::from_unix_timestamp(unix_timestamp).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+    };
+    Some(expiration)
+}
+
+/// Apply a service account token's `exp` claim as an expiration bound so
+/// `Credentials::is_expired()`/`check_key()` cannot accept a credential whose
+/// stored expiration is missing or later than the signed token allows.
+pub fn hydrate_expiration_from_claims(credentials: &mut Credentials, claims: &HashMap<String, Value>) {
+    let Some(claim_expiration) = claim_expiration_bound(claims) else {
+        return;
+    };
+    let expiration = match credentials.expiration {
+        // Apply the stricter bound at whole-second precision; on a tie keep the
+        // stored value so subsecond detail survives unchanged.
+        Some(stored) if stored.unix_timestamp() <= claim_expiration.unix_timestamp() => stored,
+        _ => claim_expiration,
+    };
+    credentials.expiration = Some(expiration);
+}
+
 pub fn extract_jwt_claims_allow_missing_exp(u: &UserIdentity) -> Result<HashMap<String, Value>> {
     let Some(sys_key) = get_token_signing_key() else {
         return Err(Error::other("global active sk not init"));
@@ -2782,6 +2883,23 @@ pub fn extract_jwt_claims_allow_missing_exp(u: &UserIdentity) -> Result<HashMap<
 
     for key in keys {
         if let Ok(claims) = get_claims_from_token_with_secret_allow_missing_exp(&u.credentials.session_token, key) {
+            return Ok(claims);
+        }
+    }
+    Err(Error::other("unable to extract claims"))
+}
+
+/// Extract claims for an already-expired internally held identity so metadata
+/// repair can cache it without accepting the token for authentication.
+pub fn extract_jwt_claims_allow_expired(u: &UserIdentity) -> Result<HashMap<String, Value>> {
+    let Some(sys_key) = get_token_signing_key() else {
+        return Err(Error::other("global active sk not init"));
+    };
+
+    let keys = vec![&sys_key, &u.credentials.secret_key];
+
+    for key in keys {
+        if let Ok(claims) = get_claims_from_token_with_secret_allow_expired(&u.credentials.session_token, key) {
             return Ok(claims);
         }
     }
@@ -3500,6 +3618,310 @@ mod tests {
             !snapshot.sts_accounts.contains_key(&cred.access_key),
             "cache must not publish a temp user that was not durably visible"
         );
+    }
+
+    #[test]
+    fn update_user_with_claims_accepts_expired_service_account_token_without_stored_expiration() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("TESTROOTACCESSKEY".to_string()),
+            Some("TESTROOTSECRET123".to_string()),
+        );
+        let cache = build_test_iam_cache(FailingInitialLoadStore);
+        let access_key = "EXPIREDSERVICE01";
+        let secret_key = "expiredServiceSecret123";
+        let expired_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let metadata = HashMap::from([
+            ("parent".to_string(), Value::String("parent-user".to_string())),
+            (iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.to_string())),
+            ("exp".to_string(), Value::Number(expired_at.unix_timestamp().into())),
+        ]);
+        let credentials = Credentials {
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+            session_token: jwt_sign(&metadata, secret_key).expect("sign expired service account token"),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            expiration: None,
+            claims: None,
+            ..Default::default()
+        };
+
+        cache
+            .update_user_with_claims(access_key, UserIdentity::new(credentials), true)
+            .expect("expired service account token with no stored expiration should cache");
+
+        let snapshot = cache.cache.snapshot();
+        let cached = snapshot.users.get(access_key).expect("cached service account");
+        assert_eq!(
+            cached.credentials.claims.as_ref().and_then(|claims| claims.get("parent")),
+            Some(&json!("parent-user"))
+        );
+        assert_eq!(
+            cached.credentials.expiration.map(|expiration| expiration.unix_timestamp()),
+            Some(expired_at.unix_timestamp()),
+            "the verified token exp backfills the missing expiration"
+        );
+        assert!(!cached.credentials.is_valid(), "a hydrated expired service account must not authenticate");
+    }
+
+    fn hydration_test_credentials(expiration: Option<OffsetDateTime>) -> Credentials {
+        Credentials {
+            access_key: "SERVICEACCOUNT01".to_string(),
+            secret_key: "serviceAccountSecret123".to_string(),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            expiration,
+            ..Default::default()
+        }
+    }
+
+    fn service_account_claims_with_exp(exp: Value) -> HashMap<String, Value> {
+        HashMap::from([
+            ("parent".to_string(), Value::String("parent-user".to_string())),
+            (iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.to_string())),
+            ("exp".to_string(), exp),
+        ])
+    }
+
+    fn service_account_credentials_with_expiration(
+        access_key: &str,
+        secret_key: &str,
+        expiration: Option<OffsetDateTime>,
+        claims: &HashMap<String, Value>,
+    ) -> Credentials {
+        Credentials {
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+            session_token: jwt_sign(claims, secret_key).expect("sign service account token"),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            expiration,
+            claims: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hydrate_expiration_clamps_desynced_future_stored_expiration_to_expired_claim() {
+        let stored_expiration = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let expired_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let mut credentials = hydration_test_credentials(Some(stored_expiration));
+        assert!(credentials.is_valid(), "fixture future stored expiration is valid before hydration");
+
+        hydrate_expiration_from_claims(
+            &mut credentials,
+            &HashMap::from([("exp".to_string(), json!(expired_at.unix_timestamp()))]),
+        );
+
+        assert_eq!(
+            credentials.expiration.map(|expiration| expiration.unix_timestamp()),
+            Some(expired_at.unix_timestamp())
+        );
+        assert!(!credentials.is_valid(), "the expired JWT exp must override a later stored expiration");
+    }
+
+    #[test]
+    fn hydrate_expiration_floors_fractional_exp_claims() {
+        let future_at = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let future_seconds = future_at.unix_timestamp();
+        let future_exp = serde_json::Number::from_f64(future_seconds as f64 + 0.9).expect("finite fractional exp");
+        let mut credentials = hydration_test_credentials(None);
+
+        hydrate_expiration_from_claims(&mut credentials, &HashMap::from([("exp".to_string(), Value::Number(future_exp))]));
+
+        assert_eq!(credentials.expiration.map(|expiration| expiration.unix_timestamp()), Some(future_seconds));
+        assert!(
+            credentials.is_valid(),
+            "a future fractional exp must floor to its second and remain valid"
+        );
+
+        let past_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let past_seconds = past_at.unix_timestamp();
+        let past_exp = serde_json::Number::from_f64(past_seconds as f64 + 0.9).expect("finite fractional exp");
+        let mut credentials = hydration_test_credentials(None);
+
+        hydrate_expiration_from_claims(&mut credentials, &HashMap::from([("exp".to_string(), Value::Number(past_exp))]));
+
+        assert_eq!(credentials.expiration.map(|expiration| expiration.unix_timestamp()), Some(past_seconds));
+        assert!(!credentials.is_valid(), "an expired fractional exp must floor to an expired second");
+    }
+
+    #[test]
+    fn hydrate_expiration_fails_closed_for_negative_and_out_of_range_exp() {
+        for exp in [json!(-1), json!(i64::MAX), json!(u64::MAX), json!(-1.5), json!(1e30)] {
+            let mut credentials = hydration_test_credentials(Some(OffsetDateTime::now_utc() + time::Duration::hours(1)));
+
+            hydrate_expiration_from_claims(&mut credentials, &HashMap::from([("exp".to_string(), exp)]));
+
+            assert_eq!(
+                credentials.expiration,
+                Some(OffsetDateTime::UNIX_EPOCH),
+                "invalid exp must clamp to the Unix epoch"
+            );
+            assert!(!credentials.is_valid(), "a fail-closed expiration must reject authentication");
+        }
+    }
+
+    #[test]
+    fn hydrate_expiration_fails_closed_for_malformed_exp_claims() {
+        for exp in [
+            json!("1700000000"),
+            json!(false),
+            json!({"seconds": 1700000000u64}),
+            json!([1700000000u64]),
+        ] {
+            let mut credentials = hydration_test_credentials(Some(OffsetDateTime::now_utc() + time::Duration::hours(1)));
+
+            hydrate_expiration_from_claims(&mut credentials, &HashMap::from([("exp".to_string(), exp)]));
+
+            assert_eq!(
+                credentials.expiration,
+                Some(OffsetDateTime::UNIX_EPOCH),
+                "malformed exp must clamp to the Unix epoch"
+            );
+            assert!(!credentials.is_valid(), "a malformed exp must fail closed");
+        }
+    }
+
+    #[test]
+    fn hydrate_expiration_leaves_stored_expiration_for_absent_or_null_exp() {
+        let stored = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let claims_without_exp = HashMap::from([("parent".to_string(), Value::String("parent-user".to_string()))]);
+        let claims_with_null_exp = HashMap::from([("exp".to_string(), Value::Null)]);
+
+        let mut credentials = hydration_test_credentials(Some(stored));
+        hydrate_expiration_from_claims(&mut credentials, &claims_without_exp);
+        assert_eq!(
+            credentials.expiration,
+            Some(stored),
+            "an absent exp leaves the stored expiration untouched"
+        );
+        assert!(credentials.is_valid());
+
+        let mut credentials = hydration_test_credentials(Some(stored));
+        hydrate_expiration_from_claims(&mut credentials, &claims_with_null_exp);
+        assert_eq!(credentials.expiration, Some(stored), "a null exp leaves the stored expiration untouched");
+        assert!(credentials.is_valid());
+
+        let mut credentials = hydration_test_credentials(None);
+        hydrate_expiration_from_claims(&mut credentials, &claims_without_exp);
+        assert_eq!(credentials.expiration, None, "an absent exp does not invent an expiration");
+
+        let mut credentials = hydration_test_credentials(None);
+        hydrate_expiration_from_claims(&mut credentials, &claims_with_null_exp);
+        assert_eq!(credentials.expiration, None, "a null exp does not invent an expiration");
+    }
+
+    #[test]
+    fn hydrate_expiration_keeps_stored_subsecond_value_on_equal_second_bound() {
+        let stored = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let mut credentials = hydration_test_credentials(Some(stored));
+
+        hydrate_expiration_from_claims(&mut credentials, &HashMap::from([("exp".to_string(), json!(stored.unix_timestamp()))]));
+
+        assert_eq!(
+            credentials.expiration,
+            Some(stored),
+            "equal whole-second bounds preserve the stored value"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_key_rejects_service_account_with_desynced_or_malformed_exp() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("TESTROOTACCESSKEY".to_string()),
+            Some("TESTROOTSECRET123".to_string()),
+        );
+        let cache = Arc::new(build_test_iam_cache(FailingInitialLoadStore));
+        let iam = crate::sys::IamSys::new(Arc::clone(&cache));
+        let expired_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let future_expiration = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let cases = [
+            (
+                "DESYNCEDSA0001",
+                "desyncedServiceSecret01",
+                json!(expired_at.unix_timestamp()),
+                expired_at.unix_timestamp(),
+            ),
+            ("MALFORMEDSA001", "malformedServiceSecret1", json!("not-a-number"), 0),
+            ("BOOLSA00000001", "boolExpServiceSecret1", json!(true), 0),
+            ("OBJSA000000001", "objectExpServiceSecret", json!({"exp": 1}), 0),
+            ("ARRAYSA0000001", "arrayExpServiceSecret1", json!([expired_at.unix_timestamp()]), 0),
+        ];
+
+        for (access_key, secret_key, exp, expected_timestamp) in cases {
+            let credentials = service_account_credentials_with_expiration(
+                access_key,
+                secret_key,
+                Some(future_expiration),
+                &service_account_claims_with_exp(exp),
+            );
+            assert!(
+                credentials.is_valid(),
+                "{access_key}: fixture stored expiration is valid before hydration"
+            );
+            if let Err(error) = cache.update_user_with_claims(access_key, UserIdentity::new(credentials), true) {
+                panic!("{access_key}: service account with invalid token exp should still cache fail-closed: {error}");
+            }
+
+            let snapshot = cache.cache.snapshot();
+            let cached = snapshot.users.get(access_key).expect("cached service account");
+            assert_eq!(
+                cached.credentials.expiration.map(|expiration| expiration.unix_timestamp()),
+                Some(expected_timestamp),
+                "{access_key}: hydrated expiration"
+            );
+            assert!(!cached.credentials.is_valid(), "{access_key}: hydrated credential must not be valid");
+            drop(snapshot);
+
+            let (looked_up, valid) = iam
+                .check_key(access_key)
+                .await
+                .expect("check_key should resolve cached service account");
+            assert!(looked_up.is_some(), "{access_key}: service account should resolve");
+            assert!(!valid, "{access_key}: expired or malformed token exp must reject check_key");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_key_accepts_service_account_with_future_fractional_exp() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("TESTROOTACCESSKEY".to_string()),
+            Some("TESTROOTSECRET123".to_string()),
+        );
+        let cache = Arc::new(build_test_iam_cache(FailingInitialLoadStore));
+        let iam = crate::sys::IamSys::new(Arc::clone(&cache));
+        let access_key = "FLOATSA0000001";
+        let secret_key = "floatExpServiceSecret1";
+        let future_at = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let future_seconds = future_at.unix_timestamp();
+        let exp = serde_json::Number::from_f64(future_seconds as f64 + 0.75).expect("finite fractional exp");
+        let credentials = service_account_credentials_with_expiration(
+            access_key,
+            secret_key,
+            None,
+            &service_account_claims_with_exp(Value::Number(exp)),
+        );
+        cache
+            .update_user_with_claims(access_key, UserIdentity::new(credentials), true)
+            .expect("service account with fractional exp should cache");
+
+        let snapshot = cache.cache.snapshot();
+        let cached = snapshot.users.get(access_key).expect("cached service account");
+        assert_eq!(
+            cached.credentials.expiration.map(|expiration| expiration.unix_timestamp()),
+            Some(future_seconds),
+            "a floating-point NumericDate exp must hydrate at its floored second"
+        );
+        assert!(cached.credentials.is_valid());
+        drop(snapshot);
+
+        let (looked_up, valid) = iam
+            .check_key(access_key)
+            .await
+            .expect("check_key should resolve cached service account");
+        assert!(looked_up.is_some());
+        assert!(valid, "a future fractional exp must remain valid after hydration");
     }
 
     #[tokio::test]

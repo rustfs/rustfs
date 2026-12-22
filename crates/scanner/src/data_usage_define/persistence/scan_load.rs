@@ -162,6 +162,8 @@ impl DataUsageCache {
             main: loaded.main_revision,
             backup: loaded.backup_revision.or(backup),
             damaged_pages: loaded.damaged_pages,
+            verified_backup_pages: VerifiedBackupPages::default(),
+            backup_retry_not_before: None,
         };
         *self = loaded.cache;
         if self.info.scan_identity.is_some()

@@ -726,6 +726,8 @@ async fn cache_save_reconciles_an_ambiguous_committed_write() {
         main: DataUsageCacheRevision::Missing,
         damaged_pages: DamagedPages::default(),
         backup: None,
+        verified_backup_pages: VerifiedBackupPages::default(),
+        backup_retry_not_before: None,
     };
 
     cache
@@ -852,6 +854,8 @@ fn baseline_revisions_allow_only_a_decoded_unchanged_primary_backup_catchup() {
             main: etag("primary"),
             backup: Some(etag("old-backup")),
             damaged_pages: DamagedPages::default(),
+            verified_backup_pages: VerifiedBackupPages::default(),
+            backup_retry_not_before: None,
         },
         loaded_from_main: true,
     };
@@ -3035,6 +3039,8 @@ async fn test_save_backup_budget_tracks_primary_cost() {
             main: DataUsageCacheRevision::Missing,
             damaged_pages: DamagedPages::default(),
             backup: Some(DataUsageCacheRevision::Etag("backup-etag".to_string())),
+            verified_backup_pages: VerifiedBackupPages::default(),
+            backup_retry_not_before: None,
         };
         DataUsageCache::default()
             .save_with_revisions(store.clone(), DATA_USAGE_CACHE_NAME, &revisions)
@@ -3088,6 +3094,8 @@ async fn test_checkpoint_budget_covers_retries_and_reconciliation() {
                 main: DataUsageCacheRevision::Missing,
                 damaged_pages: DamagedPages::default(),
                 backup: Some(DataUsageCacheRevision::Etag("backup-etag".to_string())),
+                verified_backup_pages: VerifiedBackupPages::default(),
+                backup_retry_not_before: None,
             };
             let started = Instant::now();
             timeout(
