@@ -528,12 +528,12 @@ pub fn fuzz_admin_inputs(data: &[u8]) {
     }
 
     // Well-formed ASCII conditional DeleteObjects XML must be accepted identically by both readers.
-    let safe_key: String = short
+    let safe_seg: String = short
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
-        .take(48)
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
         .collect();
-    let safe_key = if safe_key.is_empty() { "k".to_owned() } else { safe_key };
+    let safe_key = format!("obj-{safe_seg}");
     let safe_size = u64::from(selector) * 1024;
     let well_formed_xml = format!(
         "<Delete><Object><Key>{safe_key}</Key><ETag>\"d41d8cd98f00b204e9800998ecf8427e\"</ETag><LastModifiedTime>Sat, 01 Jan 2000 00:00:00 GMT</LastModifiedTime><Size>{safe_size}</Size></Object><Quiet>{}</Quiet></Delete>",
@@ -708,6 +708,8 @@ mod tests {
             b"\x00\xff\x80\x7f\x01\x02\x03\x04",
             // Reproducer discovered by libFuzzer smoke: invalid UTF-8 -> U+FFFD in ETag.
             b"C<e\xff\xff<?xm",
+            // Reproducer discovered by libFuzzer smoke: leading `//` rejected by NamePolicy.
+            b"//to\"u{\xf1a\":4301173",
         ];
         for seed in seeds {
             fuzz_admin_inputs(seed);
