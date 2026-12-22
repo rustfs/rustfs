@@ -96,9 +96,17 @@ impl NotifyRuntimeFacade {
                                 "notify replay retry budget exhausted, entry stays queued and retries"
                             );
                         }
-                        ReplayEvent::Dropped { target, .. } | ReplayEvent::PermanentFailure { target, .. } => {
+                        ReplayEvent::Dropped { target, .. } => {
                             target.record_final_failure();
                             metrics.increment_failed();
+                        }
+                        ReplayEvent::PermanentFailure { target, retained, .. } => {
+                            target.record_final_failure();
+                            if retained {
+                                metrics.record_retained_failure();
+                            } else {
+                                metrics.increment_failed();
+                            }
                         }
                         ReplayEvent::UnreadableEntry { key, target, .. } => {
                             error!(

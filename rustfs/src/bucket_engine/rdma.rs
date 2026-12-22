@@ -32,20 +32,61 @@ pub(crate) const RDMA_BYTES_TRANSFERRED_HEADER: &str = "x-amz-rdma-bytes-transfe
 #[cfg(all(feature = "nixl", target_os = "linux"))]
 mod imp {
     use std::sync::{Arc, OnceLock};
+    #[cfg(feature = "bucket-engines")]
+    use std::time::{Duration, Instant};
 
     use http::HeaderMap;
     use rustfs_bucket_engine::RdmaTransfer;
     use rustfs_nixl::{NIXL_AGENT_HEADER, NIXL_BUFFER_HEADER, NIXL_METADATA_HEADER, NixlServer, RdmaToken};
+    #[cfg(feature = "bucket-engines")]
+    use rustfs_nixl::{NixlError, StagingChunk};
+    use tokio::sync::Semaphore;
 
-    static SERVER: OnceLock<Arc<NixlServer>> = OnceLock::new();
+    struct BucketEngineRdma {
+        server: Arc<NixlServer>,
+        #[cfg_attr(not(feature = "bucket-engines"), allow(dead_code))]
+        s3_chunk_permits: Option<Arc<Semaphore>>,
+    }
 
-    pub(crate) fn set_server(server: Arc<NixlServer>) -> bool {
-        SERVER.set(server).is_ok()
+    static SERVER: OnceLock<BucketEngineRdma> = OnceLock::new();
+
+    pub(crate) fn set_server(server: Arc<NixlServer>, s3_chunk_permits: Option<Arc<Semaphore>>) -> bool {
+        SERVER
+            .set(BucketEngineRdma {
+                server,
+                s3_chunk_permits,
+            })
+            .is_ok()
     }
 
     #[cfg(feature = "bucket-engines")]
     pub(crate) fn server() -> Option<Arc<NixlServer>> {
-        SERVER.get().cloned()
+        SERVER.get().map(|entry| Arc::clone(&entry.server))
+    }
+
+    /// Reserves a staging chunk subject to the shared S3-over-RDMA pool budget,
+    /// binding any budget permit directly onto the returned [`StagingChunk`].
+    #[cfg(feature = "bucket-engines")]
+    pub(crate) async fn reserve(timeout: Duration) -> Result<StagingChunk, NixlError> {
+        let entry = SERVER
+            .get()
+            .ok_or_else(|| NixlError::Token("RDMA is not running".to_owned()))?;
+        let started = Instant::now();
+        let permit = match &entry.s3_chunk_permits {
+            Some(permits) => Some(
+                tokio::time::timeout(timeout, Arc::clone(permits).acquire_owned())
+                    .await
+                    .map_err(|_| NixlError::PoolExhausted)?
+                    .map_err(|_| NixlError::PoolExhausted)?,
+            ),
+            None => None,
+        };
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let chunk = entry.server.reserve(remaining).await?;
+        Ok(match permit {
+            Some(permit) => chunk.with_guard(Arc::new(permit)),
+            None => chunk,
+        })
     }
 
     /// The transfer a request asks for: `None` without NIXL headers, when the
@@ -74,7 +115,7 @@ mod imp {
 #[cfg(all(feature = "nixl", target_os = "linux"))]
 pub(crate) use imp::set_server;
 #[cfg(all(feature = "nixl", target_os = "linux", feature = "bucket-engines"))]
-pub(crate) use imp::{server, token};
+pub(crate) use imp::{reserve, server, token};
 
 /// The RDMA transfer a request asks for, when the RDMA service runs.
 pub(crate) fn transfer_from_headers(headers: &HeaderMap) -> Option<RdmaTransfer> {
