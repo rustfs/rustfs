@@ -3857,9 +3857,9 @@ mod tests {
                 credentials.is_valid(),
                 "{access_key}: fixture stored expiration is valid before hydration"
             );
-            cache
-                .update_user_with_claims(access_key, UserIdentity::new(credentials), true)
-                .expect("service account with invalid token exp should still cache fail-closed");
+            if let Err(error) = cache.update_user_with_claims(access_key, UserIdentity::new(credentials), true) {
+                panic!("{access_key}: service account with invalid token exp should still cache fail-closed: {error}");
+            }
 
             let snapshot = cache.cache.snapshot();
             let cached = snapshot.users.get(access_key).expect("cached service account");

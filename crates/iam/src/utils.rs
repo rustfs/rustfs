@@ -55,7 +55,42 @@ pub fn extract_claims_allow_expired<T: DeserializeOwned + Clone>(
     validation.validate_exp = false;
 
     let key = DecodingKey::from_secret(secret.as_bytes())?;
-    jsonwebtoken::decode::<T>(token, &key, &validation)
+    match jsonwebtoken::decode::<T>(token, &key, &validation) {
+        Ok(decoded) => Ok(decoded),
+        // jsonwebtoken's validation-claims parser does not consume a compound `exp` value after
+        // rejecting it, which corrupts its JSON cursor. Retry with signature verification only so
+        // an administrator can still inspect and fail-closed handle a malformed `exp`.
+        Err(error) if matches!(error.kind(), jsonwebtoken::errors::ErrorKind::Json(_)) => {
+            decode_verified_claims_without_validation::<T>(token, &key, &validation)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn decode_verified_claims_without_validation<T: DeserializeOwned + Clone>(
+    token: &str,
+    key: &DecodingKey,
+    validation: &jsonwebtoken::Validation,
+) -> std::result::Result<jsonwebtoken::TokenData<T>, jsonwebtoken::errors::Error> {
+    use jsonwebtoken::errors::{Error, ErrorKind};
+
+    if token.split('.').count() != 3 {
+        return Err(Error::from(ErrorKind::InvalidToken));
+    }
+    let (message, signature) = token.rsplit_once('.').ok_or_else(|| Error::from(ErrorKind::InvalidToken))?;
+    let header = jsonwebtoken::decode_header(token)?;
+    if !validation.algorithms.contains(&header.alg) {
+        return Err(Error::from(ErrorKind::InvalidAlgorithm));
+    }
+    if !jsonwebtoken::crypto::verify(signature, message.as_bytes(), key, header.alg)? {
+        return Err(Error::from(ErrorKind::InvalidSignature));
+    }
+    let (_header, payload) = message.split_once('.').ok_or_else(|| Error::from(ErrorKind::InvalidToken))?;
+    let payload = base64_simd::URL_SAFE_NO_PAD
+        .decode_to_vec(payload.as_bytes())
+        .map_err(|_| Error::from(ErrorKind::InvalidToken))?;
+    let claims = serde_json::from_slice(&payload)?;
+    Ok(jsonwebtoken::TokenData { header, claims })
 }
 
 #[cfg(test)]
@@ -256,5 +291,25 @@ mod tests {
             extract_claims_allow_expired::<Claims>(&token, "wrong_secret").is_err(),
             "allowing expired tokens must not bypass signature verification"
         );
+    }
+
+    #[test]
+    fn test_extract_claims_allow_expired_handles_compound_exp() {
+        use std::collections::HashMap;
+
+        for exp in [serde_json::json!({"exp": 1}), serde_json::json!([1_700_000_000])] {
+            let claims = HashMap::from([
+                ("parent".to_string(), serde_json::json!("parent-user")),
+                ("exp".to_string(), exp.clone()),
+            ]);
+            let token = generate_jwt(&claims, "compound_exp_secret").expect("sign claims");
+            let decoded = extract_claims_allow_expired::<HashMap<String, serde_json::Value>>(&token, "compound_exp_secret")
+                .unwrap_or_else(|error| panic!("{exp}: administrative decoding failed: {error:?}"));
+            assert_eq!(decoded.claims.get("exp"), Some(&exp));
+            assert!(
+                extract_claims_allow_expired::<HashMap<String, serde_json::Value>>(&token, "wrong_secret").is_err(),
+                "compound exp fallback must still verify the signature"
+            );
+        }
     }
 }
