@@ -1123,6 +1123,27 @@ mod tests {
         build_console_redirect_with_policy(None, access_key, secret_key, session_token, expiration, redirect_after, logout_token)
     }
 
+    // Discovery policy, IAM and peer notifications are process-wide. Give
+    // each mock issuer its own runtime, including when tests run together.
+    fn run_in_oidc_child(test: &str) -> bool {
+        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_HANDLER_CHILD";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(test) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("admin::handlers::oidc::tests::{test}"), "--nocapture"])
+            .env(CHILD_ENV, test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[tokio::test]
     async fn validate_handler_preserves_workload_null_and_console_endpoints() {
         use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
@@ -1131,24 +1152,7 @@ mod tests {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // The outbound policy and IAM are initialized once per process.
-        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_VALIDATE_HANDLER_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "admin::handlers::oidc::tests::validate_handler_preserves_workload_null_and_console_endpoints",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_in_oidc_child("validate_handler_preserves_workload_null_and_console_endpoints") {
             return;
         }
 
@@ -2176,7 +2180,11 @@ mod tests {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        if run_in_oidc_child("authorize_and_callback_handlers_enforce_browser_state_cookie_lifecycle") {
+            return;
+        }
         let signing_key = SigningKey::generate();
+        let logout_key = signing_key.clone();
         let spki = signing_key
             .verifying_key()
             .to_public_key_der()
@@ -2259,6 +2267,7 @@ mod tests {
                         let payload = serde_json::json!({
                             "iss": server_base,
                             "sub": "alice-cookie-test",
+                            "sid": "console-session",
                             "aud": "rustfs-cookie-test",
                             "nonce": nonce,
                             "iat": now,
@@ -2483,6 +2492,37 @@ mod tests {
                     Some("code exchange failed: invalid or expired OIDC state")
                 );
                 idp_task.await.expect("mock IdP server should complete cleanly");
+
+                // Deliver a signed IdP event twice, without a browser or admin credentials.
+                crate::startup_notification::init_notification_system(Default::default()).await.unwrap();
+                let iam = crate::admin::runtime_sources::current_ready_iam_handle().unwrap();
+                let fragment = console_location.split_once('#').unwrap().1;
+                let access_key = url::form_urlencoded::parse(fragment.as_bytes())
+                    .find(|(key, _)| key == "accessKey").unwrap().1;
+                assert!(iam.get_user(&access_key).await.is_some());
+                let now = OffsetDateTime::now_utc().unix_timestamp();
+                let header = serde_json::json!({"alg": "ES256", "typ": "logout+jwt", "kid": "oidc-cookie-test-key"});
+                let claims = serde_json::json!({
+                    "iss": base, "aud": "rustfs-cookie-test", "sid": "console-session",
+                    "iat": now, "exp": now + 120, "jti": "logout-event",
+                    "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+                });
+                let message = format!("{}.{}", B64URL.encode_to_string(header.to_string()), B64URL.encode_to_string(claims.to_string()));
+                let signature: Signature = logout_key.sign(message.as_bytes());
+                let form = format!("logout_token={message}.{}", B64URL.encode_to_string(signature.to_bytes()));
+                let path = "/rustfs/admin/v3/oidc/backchannel-logout/default";
+                let mut router = matchit::Router::new();
+                router.insert("/rustfs/admin/v3/oidc/backchannel-logout/{provider_id}", ()).unwrap();
+                for _ in 0..2 {
+                    let request = crate::admin::operation::test_support::TestRequest::new(Method::POST, path)
+                        .header("content-type", "application/x-www-form-urlencoded; charset=utf-8")
+                        .body(Body::from(form.clone())).build();
+                    let response = OidcBackchannelLogoutHandler {}.call(request, router.at(path).unwrap().params).await.unwrap();
+                    let (status, headers, _) = response.into_parts();
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+                    assert!(iam.get_user(&access_key).await.is_none());
+                }
             },
         )
         .await;

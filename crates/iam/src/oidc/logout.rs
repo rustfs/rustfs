@@ -15,12 +15,12 @@
 //! OIDC Back-Channel Logout 1.0 §2.4–2.6. Logout tokens have a distinct
 //! claims profile, but use the Console provider's existing discovery and JWKS.
 use super::{
-    provider::ProviderState,
+    provider::{ProviderState, is_provider_signature},
     runtime::{OidcClaims, OidcSys},
 };
 use crate::federation::{ConsoleSession, FederationError, Result, VerifiedLogout};
 use base64_simd::URL_SAFE_NO_PAD;
-use openidconnect::{JsonWebKey, JwsSigningAlgorithm, core::CoreJwsSigningAlgorithm};
+use openidconnect::{JsonWebKey, core::CoreJwsSigningAlgorithm};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -78,8 +78,7 @@ impl<'a> SignedLogout<'a> {
         let signature = URL_SAFE_NO_PAD.decode_to_vec(encoded_signature).ok()?;
         let header: Header = serde_json::from_slice(&URL_SAFE_NO_PAD.decode_to_vec(header).ok()?).ok()?;
         if signature.is_empty()
-            || header.alg.uses_shared_secret()
-            || header.alg.key_type().is_none()
+            || !is_provider_signature(&header.alg)
             || header.extra.contains_key("crit")
             || header.extra.contains_key("b64")
             || header

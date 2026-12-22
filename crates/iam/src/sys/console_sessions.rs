@@ -194,7 +194,10 @@ impl IamSys<ObjectStore> {
             self.revoke_sts_accounts(keys).await?;
             self.store
                 .api
-                .edit_console_index(shard, |index: &mut Index| Ok(index.complete(&event)))
+                .edit_console_index(shard, |index: &mut Index| {
+                    index.complete(&event);
+                    Ok(())
+                })
                 .await?;
         }
         Ok(())
@@ -269,6 +272,11 @@ mod tests {
                 .build(),
         )
         .await;
+        use crate::store::{Store, object::IAM_CONFIG_PREFIX};
+        ObjectStore::new(env.ecstore.clone())
+            .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
         let node = || async { IamSys::new(IamCache::new(ObjectStore::new(env.ecstore.clone())).await.unwrap()) };
         let iam = node().await;
         let auth = FederatedAuthorizationFixture {
@@ -281,7 +289,14 @@ mod tests {
         let parent = auth.oidc_virtual_parent().unwrap();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let issue = || {
-            let claims = HashMap::from([("parent".into(), json!(parent)), ("exp".into(), json!(now + 3600))]);
+            let claims = HashMap::from([
+                ("parent".into(), json!(parent)),
+                (crate::federation::OIDC_VIRTUAL_PARENT_CLAIM.into(), json!(parent)),
+                ("iss".into(), json!("rustfs-oidc")),
+                ("oidc_provider".into(), json!(auth.provider_id())),
+                ("sub".into(), json!(auth.subject())),
+                ("exp".into(), json!(now + 3600)),
+            ]);
             let mut creds =
                 get_new_credentials_with_metadata(&claims, &crate::root_credentials::token_signing_key().unwrap()).unwrap();
             creds.parent_user = parent.clone();
@@ -311,6 +326,9 @@ mod tests {
         iam.set_temp_user(&legacy.access_key, &legacy, None).await.unwrap();
         drop(iam);
         let iam = node().await;
+        for credential in [&a, &b, &other, &legacy] {
+            assert!(iam.get_user(&credential.access_key).await.is_some());
+        }
         let probe = IamSys::<ObjectStore>::load_user_notification_probe(0, false, false);
         crate::LOAD_USER_NOTIFICATION_PROBE
             .scope(probe.clone(), async {

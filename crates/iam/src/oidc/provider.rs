@@ -19,8 +19,8 @@ use crate::{EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC};
 use futures::future::BoxFuture;
 use openidconnect::core::{CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
 use openidconnect::{
-    AsyncHttpClient, ClaimsVerificationError, ClientId, DiscoveryError, IssuerUrl, JsonWebKeySetUrl, NonceVerifier,
-    ProviderMetadataWithLogout, SignatureVerificationError, TokenUrl,
+    AsyncHttpClient, ClaimsVerificationError, ClientId, DiscoveryError, IssuerUrl, JsonWebKeySetUrl, JwsSigningAlgorithm,
+    NonceVerifier, ProviderMetadataWithLogout, SignatureVerificationError, TokenUrl,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -229,22 +229,19 @@ impl DiscoveredProviderMetadata {
             Self::Console(metadata) => (metadata.issuer(), metadata.jwks(), metadata.id_token_signing_alg_values_supported()),
             Self::Workload(metadata) => (&metadata.issuer, &metadata.jwks, &metadata.id_token_signing_alg_values_supported),
         };
-        // Caller-supplied tokens must prove possession of the issuer's signing
-        // key. A client secret is shared with clients and cannot provide that proof.
         let algorithms = algorithms
             .iter()
-            .filter(|algorithm| {
-                !matches!(
-                    algorithm,
-                    CoreJwsSigningAlgorithm::HmacSha256
-                        | CoreJwsSigningAlgorithm::HmacSha384
-                        | CoreJwsSigningAlgorithm::HmacSha512
-                )
-            })
+            .filter(|algorithm| is_provider_signature(algorithm))
             .cloned()
             .collect::<Vec<_>>();
         CoreIdTokenVerifier::new_public_client(client_id, issuer.clone(), jwks.clone()).set_allowed_algs(algorithms)
     }
+}
+
+// Caller-supplied tokens must prove possession of the issuer's signing
+// key. A client secret is shared with clients and cannot provide that proof.
+pub(super) fn is_provider_signature(algorithm: &CoreJwsSigningAlgorithm) -> bool {
+    !algorithm.uses_shared_secret() && algorithm.key_type().is_some()
 }
 
 pub(super) fn verify_id_token_claims<'a, N: NonceVerifier>(
