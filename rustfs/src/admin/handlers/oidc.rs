@@ -21,7 +21,7 @@ use crate::admin::service::oidc_config;
 use crate::admin::utils::owned_json_response;
 use crate::auth::constant_time_eq;
 use crate::server::rate_limit::{RateLimitDecision, RateLimitQuota, RateLimiter, ThrottleInfo, apply_throttle_headers};
-use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, console_prefix};
+use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, console_api_prefix, console_prefix};
 use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
@@ -707,7 +707,12 @@ fn derive_callback_uri_with_redirect_policy(
 }
 
 fn oidc_callback_path(provider_id: &str) -> String {
-    format!("{ADMIN_PREFIX}{OIDC_CALLBACK_SUFFIX}{provider_id}")
+    oidc_callback_path_under(console_api_prefix().unwrap_or(""), provider_id)
+}
+
+// The identity provider redirects the browser, so the callback must carry the external console API prefix.
+fn oidc_callback_path_under(api_prefix: &str, provider_id: &str) -> String {
+    format!("{api_prefix}{ADMIN_PREFIX}{OIDC_CALLBACK_SUFFIX}{provider_id}")
 }
 
 /// Extract a query parameter from the URI.
@@ -1383,6 +1388,16 @@ mod tests {
         assert!(validate_browser_redirect_base("https://console.example.com/proxy").is_err());
         assert!(validate_browser_redirect_base("https://console.example.com?next=/").is_err());
         assert!(validate_browser_redirect_base("https://console.example.com/#fragment").is_err());
+    }
+
+    #[test]
+    fn oidc_callback_path_includes_console_api_prefix() {
+        assert_eq!(oidc_callback_path_under("", "default"), "/rustfs/admin/v3/oidc/callback/default");
+        assert_eq!(oidc_callback_path("default"), "/rustfs/admin/v3/oidc/callback/default");
+        assert_eq!(
+            oidc_callback_path_under("/tools/rustfs/api", "default"),
+            "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default"
+        );
     }
 
     #[test]

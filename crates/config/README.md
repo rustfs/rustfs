@@ -77,9 +77,10 @@ Choose a prefix that does not collide with S3 bucket paths.
 
 The console routes, embedded frontend asset URLs, browser redirects, and OIDC
 console redirects use this prefix. Admin API paths and the identity provider's
-`/rustfs/admin/v3/oidc/callback/...` URL remain unchanged. `RUSTFS_CONSOLE_ADDRESS`
-continues to control only the listening address and port. The server adapts bundled
-console asset references from their build-time base path to the runtime prefix.
+`/rustfs/admin/v3/oidc/callback/...` URL remain unchanged unless
+`RUSTFS_CONSOLE_API_PREFIX` is set. `RUSTFS_CONSOLE_ADDRESS` continues to control only
+the listening address and port. The server adapts bundled console asset references
+from their build-time base path to the runtime prefix.
 
 OEM builds can set `RUSTFS_CONSOLE_BASE_PATH` when compiling RustFS to embed a
 different default, such as `/nuofans/console`. Build the bundled console with the
@@ -92,6 +93,14 @@ Changing `RUSTFS_CONSOLE_BASE_PATH` when starting an existing binary has no effe
 rebuild both components to change the embedded default. If a runtime prefix is
 configured, asset adaptation uses the compiled base path as its source, including
 when restoring `/rustfs/console` for a custom OEM build.
+
+## Console API prefix
+
+`RUSTFS_CONSOLE_API_PREFIX` serves the requests the embedded console makes (its admin API, STS, and S3 calls) under a path prefix, so a reverse proxy can expose the console and its APIs under one path without stripping the prefix. It is unset by default and disabled when empty. For example, `RUSTFS_CONSOLE_API_PREFIX=/tools/rustfs/api` moves the default console to `/tools/rustfs/api/rustfs/console`; setting `RUSTFS_CONSOLE_PREFIX=/tools/rustfs/console` keeps the UI at `/tools/rustfs/console` while its API remains under `/tools/rustfs/api`. Unprefixed routes keep working for direct and in-cluster clients.
+
+The API prefix follows the same syntax and reserved-route validation as `RUSTFS_CONSOLE_PREFIX`. It must not equal or be nested under the console prefix; the console may be nested under the API prefix. Console paths are matched first, so the console subtree is not stripped and belongs to the console rather than to an S3 bucket. Internode HTTP and gRPC paths are never served through the prefix. A request whose path matches the prefix only after percent-decoding is rejected with HTTP 400.
+
+The bundled console sends the prefix on the wire while signing the unprefixed path (`NEXT_PUBLIC_API_PREFIX`). RustFS injects that runtime value into served HTML and strips the prefix before routing and signature verification, so SigV4 matches the path the console signed. Clients that sign the prefixed path, such as stock AWS SDKs configured with a prefixed endpoint, are not supported by this option and must keep using the unprefixed endpoint. OIDC callback URLs, object Lambda source URLs, and object ZIP download links include the configured API prefix. Two console features still use unprefixed URLs in current bundled console builds: OIDC provider discovery requests `/rustfs/admin/v3/oidc/...`, and browser presigned URLs request the S3 endpoint at the origin root for object previews and downloads. Forward those unprefixed paths to the same listener when using OIDC or browser presigned downloads behind a prefix-only proxy.
 
 ## Browser redirect environment variables
 
