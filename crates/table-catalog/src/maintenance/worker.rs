@@ -941,6 +941,33 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
     control: VectorMaintenanceControl,
 ) -> BoxFuture<'static, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> {
     Box::pin(async move {
+        let executor = context.executor.clone();
+        let hook_resource = resource.clone();
+        let (result, finished) =
+            execute_vector_maintenance_job_deferred_hook(store, resource, job_id, worker, context, control).await;
+        if let Some((kind, state)) = finished {
+            executor.on_job_finished(&hook_resource, kind, state);
+        }
+        result
+    })
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObjectBackend>(
+    store: ObjectTableCatalogStore<B>,
+    resource: VectorMaintenanceResourceV1,
+    job_id: Uuid,
+    worker: VectorMaintenanceWorker,
+    context: VectorMaintenanceExecutionContext<B>,
+    control: VectorMaintenanceControl,
+) -> BoxFuture<
+    'static,
+    (
+        Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>,
+        Option<(VectorMaintenanceKind, VectorMaintenanceJobState)>,
+    ),
+> {
+    Box::pin(async move {
         let started = std::time::Instant::now();
         let worker_boot_id = Some(worker.worker_boot_id());
         let diag_control = control.clone();
@@ -1262,10 +1289,8 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
             durable_state,
             failure_code,
         );
-        if let (Some(kind), Some(state)) = (executed_kind, durable_state) {
-            executor.on_job_finished(&resource, kind, state);
-        }
-        result
+        let _ = executor;
+        (result, executed_kind.zip(durable_state))
     })
 }
 

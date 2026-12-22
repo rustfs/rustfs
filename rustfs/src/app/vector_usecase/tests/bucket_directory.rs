@@ -2172,3 +2172,423 @@ fn vector_bucket_multi_node_pre_and_post_unbind_crash_atomicity_and_legacy_retir
         ));
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_previous_binary_restart_between_unbind_and_cleanup_never_resurrects_legacy_bucket() {
+    run_large_stack_test("vector-bucket-prev-binary-restart-legacy-fence", || async {
+        use crate::app::bucket_usecase::legacy_vector_storage_bucket_id;
+        use crate::table_catalog::{
+            import_legacy_vector_bucket, is_committed_pending_vector_bucket_retirement, lookup_pending_vector_bucket_retirement,
+        };
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let peer_a = Fixture::new().await;
+        let peer_b_app = Arc::new(AppContext::new(peer_a.app.object_store(), peer_a.app.iam(), peer_a.app.kms()));
+        if let Some(root) = peer_a.app.action_credentials().get() {
+            let _ = peer_b_app.publish_action_credentials(root);
+        }
+        let peer_b = IsolatedCluster::build_node_fixture(peer_b_app, peer_a.credentials.clone(), peer_a.policy.clone());
+        maintenance::ensure_directory_initialized(&peer_a.app).await.unwrap();
+        maintenance::ensure_directory_initialized(&peer_b.app).await.unwrap();
+        let store = peer_a.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = peer_a.service.region.clone();
+
+        // Seed a legacy 48-hex Vector bucket with an index and live Lance objects, then
+        // logically delete the index so physical cleanup is genuinely delayed after unbind.
+        let legacy_name = format!("legacy-prev-bin-{}", Uuid::new_v4().simple());
+        let legacy_public = BucketPublicName::try_new(legacy_name.clone()).unwrap();
+        let legacy_id = legacy_vector_storage_bucket_id(&account, &region, &legacy_public).unwrap();
+        let legacy_handle = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            account.clone(),
+            region.clone(),
+            legacy_public.clone(),
+            legacy_id.clone(),
+            BucketIncarnation::try_new(Uuid::new_v4()).unwrap(),
+        )
+        .unwrap();
+        crate::app::storage_api::managed::make_managed_bucket(&store, &legacy_handle, &[], &[], &MakeBucketOptions::default())
+            .await
+            .unwrap();
+        peer_a
+            .service
+            .buckets()
+            .import_legacy_vector_buckets(&account, &region)
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::CreateIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": legacy_name,
+                    "indexName": "delayed.idx",
+                    "dataType": "float32",
+                    "dimension": 2,
+                    "distanceMetric": "euclidean"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::PutVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName": legacy_name,
+                    "indexName": "delayed.idx",
+                    "vectors": [{"key": "v1", "data": {"float32": [1.0, 2.0]}}]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::DeleteIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": legacy_name,
+                    "indexName": "delayed.idx"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        // Upgraded `peer_a` commits `DeleteVectorBucket` (no background worker spawned yet,
+        // so physical volume, Lance files, and `.metadata.bin` remain live on disk).
+        peer_a
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": legacy_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let disk_meta = store.get_bucket_metadata_from_disk(legacy_id.as_str()).await.unwrap();
+        assert!(
+            disk_meta.is_retiring_vector_bucket().unwrap(),
+            "upgraded node must mark physical .metadata.bin retiring before directory unbind"
+        );
+        assert!(
+            is_committed_pending_vector_bucket_retirement(&backend, &legacy_handle)
+                .await
+                .unwrap()
+        );
+
+        // Simulate a peer running the unmodified PREVIOUS BINARY (`origin/main`) restarting
+        // between directory unbind and physical cleanup:
+        // Read the raw `.rustfs.sys/buckets/<legacy_id>/.metadata.bin` object bytes from
+        // storage and strip `BucketRetirementCommitted` by re-decoding only the fields
+        // known to `origin/main`, then execute `origin/main`'s exact legacy-import gates
+        // (which do NOT consult `bucket-pending-retirements/v1/`).
+        let raw_meta_key = format!("buckets/{}/.metadata.bin", legacy_id.as_str());
+        let raw_meta_obj = crate::table_catalog::TableCatalogObjectBackend::read_object(
+            &backend,
+            crate::table_catalog::CATALOG_META_BUCKET,
+            &raw_meta_key,
+        )
+        .await
+        .unwrap()
+        .expect("persisted .metadata.bin between unbind and cleanup");
+        assert!(raw_meta_obj.data.len() > 4);
+        let msgpack_payload = &raw_meta_obj.data[4..];
+        let false_field = b"\xb7BucketCreationCommitted\xc2";
+        let true_field = b"\xb7BucketCreationCommitted\xc3";
+        let retiring_field = b"\xb9BucketRetirementCommitted\xc3";
+        assert!(
+            msgpack_payload.windows(false_field.len()).any(|w| w == false_field)
+                && !msgpack_payload.windows(true_field.len()).any(|w| w == true_field),
+            "previous binary (`origin/main`) must observe `BucketCreationCommitted = false` in `.metadata.bin` and skip legacy re-import"
+        );
+        assert!(
+            msgpack_payload.windows(retiring_field.len()).any(|w| w == retiring_field),
+            "upgraded binary must persist `BucketRetirementCommitted = true` in `.metadata.bin`"
+        );
+        // Because `base_revision_is_uncommitted_intent` is true, `origin/main`'s
+        // `import_legacy_vector_bucket` returns `Ok(())` at its first gate without
+        // inserting into `bucket-directory/v1/`.
+        assert!(
+            peer_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .is_err()
+        );
+
+        // Defense-in-depth: even if a stale `Committed` directory entry with a new
+        // `reservation_id` were force-inserted for `legacy_handle`, upgraded `peer_b`'s
+        // reconciliation must repair/unbind it rather than rolling back as `RolledBackPreCommit`,
+        // and default background maintenance must drain Lance objects and reclaim `legacy_id`.
+        import_legacy_vector_bucket(
+            &backend,
+            &legacy_handle,
+            disk_meta.created,
+            peer_b.app.vector_bucket_directory_runtime().boot_id(),
+        )
+        .await
+        .unwrap();
+        let outcome = peer_b
+            .service
+            .buckets()
+            .recover_pending_vector_bucket_retirement(
+                &lookup_pending_vector_bucket_retirement(&backend, &legacy_handle)
+                    .await
+                    .unwrap()
+                    .expect("pending retirement still present"),
+                Some(&peer_b.service.server.text_build_requests),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, VectorBucketRecoveryOutcome::Deferred);
+        assert!(
+            peer_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .is_err(),
+            "reconcile_pending_vector_bucket_retirement must unbind resurrected directory entry"
+        );
+
+        // Immediate same-name recreation now succeeds cleanly while `legacy_id` drains!
+        peer_b
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": legacy_name, "tags": {"gen": "recreated"}})).unwrap(),
+            ))
+            .await
+            .expect("recreate same-name bucket after repairing resurrected legacy binding");
+        let recreated_handle = peer_b
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+            .await
+            .unwrap();
+        assert_ne!(recreated_handle.storage_bucket_id(), legacy_handle.storage_bucket_id());
+
+        let shutdown = CancellationToken::new();
+        let mut maint_task = maintenance::spawn(peer_b.service.server.clone(), None, &shutdown);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let pending_gone = lookup_pending_vector_bucket_retirement(&backend, &legacy_handle)
+                    .await
+                    .unwrap()
+                    .is_none();
+                let meta_gone = matches!(
+                    store.get_bucket_metadata_from_disk(legacy_id.as_str()).await,
+                    Err(crate::app::storage_api::vector_usecase::StorageError::ConfigNotFound)
+                );
+                if pending_gone && meta_gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("background maintenance drains delayed legacy bucket and completes physical cleanup");
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), maint_task.join()).await;
+
+        assert!(
+            store
+                .is_bucket_incarnation_retired(legacy_id.as_str(), legacy_handle.incarnation().as_uuid())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            peer_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .unwrap(),
+            recreated_handle
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_retirement_deferred_on_backoff_and_sibling_complete_never_busy_spins() {
+    run_large_stack_test("vector-bucket-deferred-no-busy-spin", || async {
+        use crate::table_catalog::{
+            CatalogName, Namespace, ObjectTableCatalogStore, VECTOR_MAINTENANCE_SYSTEM_GENERATION,
+            VectorMaintenanceClaimCondition, VectorMaintenanceClaimOutcome, VectorMaintenanceExecutionIdentityV1,
+            VectorMaintenanceInputV1, VectorMaintenanceJobSpec, VectorMaintenanceJobState, VectorMaintenanceKind,
+            VectorMaintenanceOrigin, VectorMaintenancePolicyV1, VectorMaintenanceSemanticSpec, VectorMaintenanceSourceKind,
+            VectorMaintenanceSourceV1, VectorMaintenanceWorker, lookup_pending_vector_bucket_retirement,
+        };
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let fixture = Fixture::new().await;
+        maintenance::ensure_directory_initialized(&fixture.app).await.unwrap();
+        let store = fixture.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = fixture.service.region.clone();
+        let bucket_name = format!("no-spin-{}", Uuid::new_v4().simple());
+        let public = BucketPublicName::try_new(bucket_name.clone()).unwrap();
+
+        fixture
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": bucket_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        for idx in ["done.idx", "blocked.idx"] {
+            fixture
+                .execute(Request::CreateIndex(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket_name,
+                        "indexName": idx,
+                        "dataType": "float32",
+                        "dimension": 2,
+                        "distanceMetric": "euclidean"
+                    }))
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+            fixture
+                .execute(Request::DeleteIndex(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket_name,
+                        "indexName": idx
+                    }))
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+        let handle = fixture
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &region, &public)
+            .await
+            .unwrap();
+        let catalog = ObjectTableCatalogStore::for_vector_scope(backend.clone(), handle.clone())
+            .await
+            .unwrap();
+        let guard = fixture.service.buckets().acquire_bucket_handle_guard(&handle).await.unwrap();
+        let resources = catalog
+            .ensure_no_active_vector_indexes(&handle, Arc::new(guard))
+            .await
+            .unwrap();
+        assert_eq!(resources.len(), 2);
+        let done_resource = resources.iter().find(|res| res.name() == "done.idx").unwrap().clone();
+        let blocked_resource = resources.iter().find(|res| res.name() == "blocked.idx").unwrap().clone();
+
+        // Seed an unfinished `Running` job with an unexpired 900s lease (simulating a
+        // peer worker whose lease has not yet expired) on `blocked.idx` so
+        // `prepare_vector_bucket_delete` hits a draining `Conflict` while `done.idx`
+        // completes `DeleteRecovery` with 0 objects.
+        let blocked_id = blocked_resource.identity().unwrap();
+        let ns = Namespace::parse(blocked_resource.namespace()).unwrap();
+        let cname = CatalogName::parse(blocked_resource.name()).unwrap();
+        let observed = catalog
+            .read_vector_maintenance_resource(&blocked_id, &ns, &cname)
+            .await
+            .unwrap();
+        let source_ref = catalog
+            .copy_vector_maintenance_source(&blocked_id, observed.source_intent().unwrap())
+            .await
+            .unwrap();
+        let exec_id =
+            VectorMaintenanceExecutionIdentityV1::try_new("sys:vector-maintenance".into(), VECTOR_MAINTENANCE_SYSTEM_GENERATION)
+                .unwrap();
+        let spec = VectorMaintenanceSemanticSpec::try_new(
+            blocked_resource.clone(),
+            VectorMaintenanceKind::DeleteRecovery,
+            VectorMaintenanceOrigin::Recovery,
+            VectorMaintenanceInputV1::try_new(
+                None,
+                Some(
+                    VectorMaintenanceSourceV1::try_new(VectorMaintenanceSourceKind::DeleteIntent, (&source_ref).into()).unwrap(),
+                ),
+                None,
+            )
+            .unwrap(),
+            exec_id.clone(),
+            None,
+            VectorMaintenancePolicyV1::try_new(900, 60, 3, 1, 1).unwrap(),
+        )
+        .unwrap();
+        let job = catalog
+            .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(spec).unwrap())
+            .await
+            .unwrap();
+        let VectorMaintenanceClaimOutcome::Acquired(work) = catalog
+            .claim_vector_maintenance_job(
+                &blocked_id,
+                *job.job().job_id(),
+                VectorMaintenanceClaimCondition::from_snapshot(&job, observed.clone()),
+                VectorMaintenanceWorker::try_new("backoff-test".into(), Uuid::new_v4(), exec_id).unwrap(),
+                Uuid::new_v4(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected job lease");
+        };
+        assert_eq!(*work.snapshot().job().state(), VectorMaintenanceJobState::Running);
+
+        fixture
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": bucket_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let mut maint_task = maintenance::spawn(fixture.service.server.clone(), None, &shutdown);
+        // Wait for `done.idx` to finish its full `DeleteRecovery -> HistoryGc -> OrphanGc`
+        // physical object reclamation AND for `OrphanGc`'s own `finish_vector_maintenance_job`
+        // diagnostic record to settle, then verify zero additional maintenance tasks execute
+        // over a 600ms window while `blocked.idx` remains leased.
+        let done_prefix = format!(".rustfs-table/{}/", done_resource.table_id());
+        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut prev_recorded = None;
+        loop {
+            let page = crate::table_catalog::TableCatalogObjectBackend::list_catalog_objects_page(
+                &backend,
+                handle.storage_bucket_id().as_str(),
+                &done_prefix,
+                None,
+                std::num::NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            let current_recorded = fixture.app.vector_diagnostics().snapshot().total_maintenance_recorded;
+            if page.objects.is_empty() && current_recorded >= 4 {
+                if prev_recorded == Some(current_recorded) {
+                    break;
+                }
+                prev_recorded = Some(current_recorded);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            assert!(
+                tokio::time::Instant::now() < settle_deadline,
+                "timed out waiting for done.idx physical reclamation to complete"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let recorded_before = fixture.app.vector_diagnostics().snapshot().total_maintenance_recorded;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let recorded_after = fixture.app.vector_diagnostics().snapshot().total_maintenance_recorded;
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), maint_task.join()).await;
+
+        assert!(
+            lookup_pending_vector_bucket_retirement(&backend, &handle)
+                .await
+                .unwrap()
+                .is_some(),
+            "bucket retirement must remain durably deferred while blocked.idx awaits retry backoff"
+        );
+        assert_eq!(
+            recorded_after, recorded_before,
+            "deferred bucket retirement must not busy-spin maintenance tasks on completed sibling indexes"
+        );
+    });
+}

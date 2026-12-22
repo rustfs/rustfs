@@ -1194,6 +1194,18 @@ impl ECStore {
         self.delete_managed_bucket_with_precheck_preparation_and_finalize(identity, precheck, prepare, || async { Ok(()) })
     }
 
+    /// Persist or clear the cross-version physical retiring marker on a Vector
+    /// bucket's `.metadata.bin` while the caller holds the physical bucket
+    /// deletion locks (`publication`, `lifecycle`, `metadata transaction`, and
+    /// `namespace`).
+    pub fn set_vector_bucket_retiring_state<'a>(
+        &'a self,
+        identity: &'a BucketHandle,
+        retiring: bool,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        metadata_sys::set_vector_bucket_retiring_state_in(&self.ctx, self.id, identity, retiring)
+    }
+
     /// Authorize and durably unbind a Vector bucket under the physical bucket
     /// lifecycle and deletion locks without running synchronous physical volume
     /// removal on the request path.
@@ -1613,6 +1625,12 @@ impl ECStore {
                 self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
                 let metadata =
                     crate::bucket::metadata::load_vector_bucket_metadata_for_recovery(state.store.clone(), bucket).await?;
+                if metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta.bucket_incarnation_sidecar && !meta.bucket_retirement_committed)
+                {
+                    self.set_vector_bucket_retiring_state(identity, true).await?;
+                }
                 let present = match self.ensure_bucket_volume_absent_on_all_sets(bucket).await {
                     Ok(()) => false,
                     Err(Error::BucketExists(_)) => true,
@@ -2846,7 +2864,10 @@ impl ECStore {
                 // permission to serve degraded reads.
                 return Err(Error::ErasureReadQuorum);
             }
-            if (metadata.lock_enabled || metadata.bucket_kind()? == BucketKind::Vector) && !metadata.bucket_creation_committed {
+            if (metadata.lock_enabled || metadata.bucket_kind()? == BucketKind::Vector)
+                && !metadata.bucket_creation_committed
+                && !metadata.bucket_retirement_committed
+            {
                 return Err(Error::ErasureWriteQuorum);
             }
             if metadata.name != bucket {

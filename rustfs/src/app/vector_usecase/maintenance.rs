@@ -680,15 +680,26 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
         kind: crate::table_catalog::VectorMaintenanceKind,
         state: crate::table_catalog::VectorMaintenanceJobState,
     ) {
-        if state == crate::table_catalog::VectorMaintenanceJobState::Succeeded
-            && kind == crate::table_catalog::VectorMaintenanceKind::OrphanGc
-        {
+        if matches!(
+            state,
+            crate::table_catalog::VectorMaintenanceJobState::Succeeded
+                | crate::table_catalog::VectorMaintenanceJobState::PartialRecovered
+        ) && matches!(
+            kind,
+            crate::table_catalog::VectorMaintenanceKind::HistoryGc
+                | crate::table_catalog::VectorMaintenanceKind::OrphanGc
+                | crate::table_catalog::VectorMaintenanceKind::DeleteRecovery
+                | crate::table_catalog::VectorMaintenanceKind::CommitRecovery
+                | crate::table_catalog::VectorMaintenanceKind::CreateRecovery
+        ) {
             self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
         }
     }
 
     fn on_resource_terminal(&self, _resource: &crate::table_catalog::VectorMaintenanceResourceV1) {
-        self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+        // 0-target no-op GC scans make no storage or catalog state progress and must
+        // not re-wake bucket retirement in a zero-backoff loop while sibling resources
+        // wait on retry backoff or manual review.
     }
 }
 

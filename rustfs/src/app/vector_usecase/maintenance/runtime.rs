@@ -66,12 +66,15 @@ pub(crate) fn spawn(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let directory_runtime = app.vector_bucket_directory_runtime();
         let result = 'run: {
+            let mut deferred_backoff_until: Option<tokio::time::Instant> = None;
             if enabled {
-                tokio::select! {
+                let deferred_only = tokio::select! {
                     biased;
                     result = worker.join_result() => break 'run result,
-                    () = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => {}
-                }
+                    deferred_only = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => deferred_only,
+                };
+                deferred_backoff_until =
+                    deferred_only.then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(100));
             }
             loop {
                 tokio::select! {
@@ -79,18 +82,30 @@ pub(crate) fn spawn(
                     result = worker.join_result() => break result,
                     _ = cancellation.cancelled() => break worker.join_result().await,
                     _ = directory_runtime.bucket_retirement_notified(), if enabled => {
-                        tokio::select! {
+                        if let Some(until) = deferred_backoff_until
+                            && tokio::time::Instant::now() < until
+                        {
+                            tokio::select! {
+                                biased;
+                                result = worker.join_result() => break result,
+                                _ = cancellation.cancelled() => break worker.join_result().await,
+                                _ = tokio::time::sleep_until(until) => {}
+                            }
+                        }
+                        let deferred_only = tokio::select! {
                             biased;
                             result = worker.join_result() => break result,
-                            () = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => {}
-                        }
+                            deferred_only = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => deferred_only,
+                        };
+                        deferred_backoff_until = deferred_only.then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(100));
                     }
                     _ = interval.tick(), if enabled => {
-                        tokio::select! {
+                        let deferred_only = tokio::select! {
                             biased;
                             result = worker.join_result() => break result,
-                            () = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => {}
-                        }
+                            deferred_only = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => deferred_only,
+                        };
+                        deferred_backoff_until = deferred_only.then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(100));
                     }
                 }
             }
@@ -173,27 +188,29 @@ fn directory_region(app: &AppContext) -> String {
 
 #[cfg(test)]
 pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppContext>, cancellation: &CancellationToken) {
-    run_directory_pass_with_requests(app, None, cancellation).await;
+    let _ = run_directory_pass_with_requests(app, None, cancellation).await;
 }
 
+/// Returns `true` when the pass observed at least one `Deferred` retirement and zero
+/// `CleanedUp` completions, allowing notification bursts to coalesce cleanly.
 async fn run_directory_pass_with_requests(
     app: &Arc<AppContext>,
     text_build_requests: Option<&crate::table_catalog::VectorTextBuildRequests>,
     cancellation: &CancellationToken,
-) {
+) -> bool {
     if cancellation.is_cancelled() {
-        return;
+        return false;
     }
     if app.vector_bucket_directory_runtime().startup.initialized() {
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => {}
-            () = recover_directory(app, false, text_build_requests) => {}
+            _ = cancellation.cancelled() => false,
+            deferred_only = recover_directory(app, false, text_build_requests) => deferred_only,
         }
     } else {
         let result = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return,
+            _ = cancellation.cancelled() => return false,
             result = ensure_directory_initialized(app) => result,
         };
         if let Err(error) = result {
@@ -203,12 +220,15 @@ async fn run_directory_pass_with_requests(
                 error = %error,
                 "Vector bucket directory initialization failed"
             );
+            false
         } else if text_build_requests.is_some() && !cancellation.is_cancelled() {
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => {}
-                () = recover_directory(app, false, text_build_requests) => {}
+                _ = cancellation.cancelled() => false,
+                deferred_only = recover_directory(app, false, text_build_requests) => deferred_only,
             }
+        } else {
+            false
         }
     }
 }
@@ -217,9 +237,9 @@ async fn recover_directory(
     app: &Arc<AppContext>,
     single_node_restart: bool,
     text_build_requests: Option<&crate::table_catalog::VectorTextBuildRequests>,
-) {
+) -> bool {
     let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
-    if let Err(error) = usecase
+    match usecase
         .recover_vector_bucket_directory_with_requests(
             &crate::app::storage_api::managed::AccountNamespaceId::empty(),
             &directory_region(app),
@@ -228,12 +248,24 @@ async fn recover_directory(
         )
         .await
     {
-        tracing::warn!(
-            event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
-            component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
-            error = %error,
-            "Vector bucket directory recovery incomplete"
-        );
+        Ok(outcomes) => {
+            let any_deferred = outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, crate::app::bucket_usecase::VectorBucketRecoveryOutcome::Deferred));
+            let any_cleaned = outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, crate::app::bucket_usecase::VectorBucketRecoveryOutcome::CleanedUp));
+            any_deferred && !any_cleaned
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
+                component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
+                error = %error,
+                "Vector bucket directory recovery incomplete"
+            );
+            true
+        }
     }
 }
 

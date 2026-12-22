@@ -556,10 +556,16 @@ impl DefaultVectorUsecase {
                 Ok(()) => {
                     #[cfg(test)]
                     diagnostic.managed_returned(&Ok::<(), StorageError>(()));
+                    // Release `_active_cleanup` before waking background retirement so a
+                    // peer worker task on multi-threaded Tokio never observes
+                    // `is_active_cleanup(identity) == true` and drops the immediate wakeup.
+                    drop(_active_cleanup);
                     let deleted_resources =
                         std::mem::take(&mut *deleted_resources_slot.lock().expect("deleted vector resources"));
                     for resource in deleted_resources {
-                        self.server.text_build_requests.submit_deleted_resource(resource);
+                        self.server
+                            .text_build_requests
+                            .submit_deleted_resource_for_retiring_bucket(resource);
                     }
                     if let Some(app) = self.server.installed_app_context() {
                         app.vector_bucket_directory_runtime().notify_bucket_retirement();

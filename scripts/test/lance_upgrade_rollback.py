@@ -340,18 +340,26 @@ def verify_bucket_interruption(binary, directory, stage):
     deleting = stage in ("before-directory-unbind", "after-delete-preparation", "after-physical-delete")
     with ThreadPoolExecutor(max_workers=1) as executor:
         with server(binary, directory, armed, crash_on_exit=True) as (client, proc):
+            pending = None
             if deleting:
                 client.create_vector_bucket(vectorBucketName=BUCKET, tags=old_tags)
                 policy = bucket_policy(env, arn)
                 client.put_vector_bucket_policy(vectorBucketName=BUCKET, policy=policy)
                 if json.loads(client.get_vector_bucket_policy(vectorBucketName=BUCKET)["policy"]) != json.loads(policy):
                     raise AssertionError("Original bucket policy was not persisted")
-                pending = executor.submit(client.delete_vector_bucket, vectorBucketName=BUCKET)
+                if stage == "after-physical-delete":
+                    # `DeleteVectorBucket` returns HTTP 200 synchronously once directory
+                    # unbind commits, while background maintenance asynchronously performs
+                    # physical cleanup and reaches `after-physical-delete`. Await the
+                    # HTTP 200 response before waiting to SIGKILL the server.
+                    client.delete_vector_bucket(vectorBucketName=BUCKET)
+                else:
+                    pending = executor.submit(client.delete_vector_bucket, vectorBucketName=BUCKET)
             else:
                 pending = executor.submit(client.create_vector_bucket, vectorBucketName=BUCKET, tags=old_tags)
             deadline = time.monotonic() + 25
             while not (directory / stage).is_dir():
-                if stage != "after-physical-delete" and pending.done():
+                if pending is not None and pending.done():
                     pending.result()
                     raise AssertionError(f"Request completed before reaching {stage}")
                 if proc.poll() is not None or time.monotonic() >= deadline:
@@ -359,9 +367,7 @@ def verify_bucket_interruption(binary, directory, stage):
                 time.sleep(0.05)
         if proc.returncode != -signal.SIGKILL:
             raise AssertionError(f"Expected SIGKILL at {stage}, got {proc.returncode}")
-        if stage == "after-physical-delete":
-            pending.result(timeout=35)
-        else:
+        if pending is not None:
             try:
                 pending.result(timeout=35)
             except (ConnectionClosedError, EndpointConnectionError):

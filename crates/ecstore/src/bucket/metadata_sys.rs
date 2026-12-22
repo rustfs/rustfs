@@ -904,6 +904,20 @@ pub(crate) fn commit_bucket_metadata_in(
     })
 }
 
+pub(crate) fn set_vector_bucket_retiring_state_in<'a>(
+    ctx: &'a crate::runtime::instance::InstanceContext,
+    expected_store_id: Uuid,
+    identity: &'a crate::storage_api_contracts::bucket::BucketHandle,
+    retiring: bool,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let sys = bucket_metadata_sys_of(ctx)?;
+        let lock = sys.read().await.clone();
+        lock.set_vector_bucket_retiring_state(expected_store_id, identity, retiring)
+            .await
+    })
+}
+
 pub(crate) fn remove_bucket_metadata_in<'a>(
     ctx: &'a crate::runtime::instance::InstanceContext,
     bucket: &'a str,
@@ -3951,6 +3965,46 @@ impl BucketMetadataSys {
         Ok(())
     }
 
+    async fn set_vector_bucket_retiring_state(
+        &self,
+        expected_store_id: Uuid,
+        identity: &crate::storage_api_contracts::bucket::BucketHandle,
+        retiring: bool,
+    ) -> Result<()> {
+        if identity.kind() != crate::storage_api_contracts::bucket::BucketKind::Vector {
+            return Err(Error::PreconditionFailed);
+        }
+        let store = self.object_store_if_live().ok_or(Error::PreconditionFailed)?;
+        if store.id != expected_store_id {
+            return Err(Error::PreconditionFailed);
+        }
+        let bucket = identity.storage_bucket_id().as_str();
+        let (mut bm, persisted) = super::metadata::load_bucket_metadata_parse_with_presence(store.clone(), bucket, true).await?;
+        if !persisted {
+            if retiring && super::retirement::is_retired(store.clone(), bucket, identity.incarnation().as_uuid()).await? {
+                return Ok(());
+            }
+            return if retiring { Err(Error::ConfigNotFound) } else { Ok(()) };
+        }
+        bm.validate_managed_bucket_delete_identity(identity)?;
+        bm.validate_managed_authoritative_configs()?;
+        let desired_committed = !retiring;
+        if bm.bucket_retirement_committed == retiring
+            && bm.bucket_creation_committed == desired_committed
+            && bm.bucket_creation_commit_record_present
+        {
+            return Ok(());
+        }
+        self.revoke_pending_bucket_creation(bucket).await;
+        bm.bucket_retirement_committed = retiring;
+        bm.bucket_creation_committed = desired_committed;
+        bm.bucket_creation_commit_record_present = true;
+        bm.bucket_incarnation_sidecar = true;
+        bm.save_with_store_committed(store).await?;
+        self.set(bm.name.clone(), Arc::new(bm)).await;
+        Ok(())
+    }
+
     async fn bucket_names(&self) -> Vec<String> {
         let mut names = self.metadata_map.read().await.keys().cloned().collect::<HashSet<_>>();
         names.extend(self.fabricated_metadata.read().await.iter().cloned());
@@ -5178,6 +5232,7 @@ impl BucketMetadataSys {
             if persisted
                 && (metadata.lock_enabled || metadata.bucket_kind()? == crate::storage_api_contracts::bucket::BucketKind::Vector)
                 && !metadata.bucket_creation_committed
+                && !metadata.bucket_retirement_committed
             {
                 return Err(Error::ErasureWriteQuorum);
             }

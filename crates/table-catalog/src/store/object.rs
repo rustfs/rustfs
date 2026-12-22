@@ -9589,17 +9589,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                     validate_vector_delete_intent_object(&self.paths, &delete_path, &delete_intent)?;
                                     if !matches!(
                                         delete_intent.phase,
-                                        VectorIndexDeletePhase::LogicallyDeleted
-                                            | VectorIndexDeletePhase::RetirementPending
-                                            | VectorIndexDeletePhase::Complete
+                                        VectorIndexDeletePhase::LogicallyDeleted | VectorIndexDeletePhase::Complete
                                     ) {
                                         return Err(TableCatalogStoreError::Conflict(
                                             "Vector index deletion is incomplete".into(),
                                         ));
                                     }
                                 }
-                                VectorIndexCreatePhase::Aborted => {}
-                                VectorIndexCreatePhase::Reserved
+                                VectorIndexCreatePhase::Aborted
+                                | VectorIndexCreatePhase::Reserved
                                 | VectorIndexCreatePhase::CandidateReady
                                 | VectorIndexCreatePhase::ManualReview => {
                                     return Err(TableCatalogStoreError::Conflict(
@@ -9668,9 +9666,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         }
                         if !matches!(
                             delete_intent.phase,
-                            VectorIndexDeletePhase::LogicallyDeleted
-                                | VectorIndexDeletePhase::RetirementPending
-                                | VectorIndexDeletePhase::Complete
+                            VectorIndexDeletePhase::LogicallyDeleted | VectorIndexDeletePhase::Complete
                         ) {
                             return Err(TableCatalogStoreError::Conflict("Vector index deletion is incomplete".into()));
                         }

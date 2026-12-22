@@ -264,7 +264,14 @@ impl MaintenanceExecutor {
                 .await?;
             // Account for both exact references and map keys while constructing the bounded proof.
             let _proof_memory = control.reserve_memory(64 * 1024 * 1024)?;
-            bound.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
+            let reclaimed_failed_commits = bound.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
+            let bucket_committed_for_retirement = if snapshot.state() == VectorMaintenanceResourceState::Deleted
+                && let Some(vector_bucket) = identity.vector_bucket()
+            {
+                crate::table_catalog::is_committed_pending_vector_bucket_retirement(&self.source.backend, vector_bucket).await?
+            } else {
+                false
+            };
 
             let retention =
                 if snapshot.state() == VectorMaintenanceResourceState::Active && kind == VectorMaintenanceKind::HistoryGc {
@@ -305,6 +312,9 @@ impl MaintenanceExecutor {
                     next_key,
                     &control,
                 )?;
+                if reclaimed_failed_commits > 0 && bucket_committed_for_retirement {
+                    self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+                }
                 return Ok(());
             }
             let mut history_refs = BTreeMap::new();
@@ -373,13 +383,6 @@ impl MaintenanceExecutor {
             } else {
                 Vec::new()
             };
-            let bucket_committed_for_retirement = if snapshot.state() == VectorMaintenanceResourceState::Deleted
-                && let Some(vector_bucket) = identity.vector_bucket()
-            {
-                crate::table_catalog::is_committed_pending_vector_bucket_retirement(&self.source.backend, vector_bucket).await?
-            } else {
-                false
-            };
             let mut targets = Vec::new();
             for (key, metadata) in objects {
                 control.check_admission()?;
@@ -408,7 +411,6 @@ impl MaintenanceExecutor {
                 }
             }
             if targets.is_empty() {
-                let exhausted_scan = next_key.is_none();
                 self.save_gc_continuation(
                     current_scan.as_ref(),
                     continuation.as_ref(),
@@ -418,7 +420,7 @@ impl MaintenanceExecutor {
                     next_key,
                     &control,
                 )?;
-                if kind == VectorMaintenanceKind::OrphanGc && bucket_committed_for_retirement && exhausted_scan {
+                if reclaimed_failed_commits > 0 && bucket_committed_for_retirement {
                     self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
                 }
                 return Ok(());

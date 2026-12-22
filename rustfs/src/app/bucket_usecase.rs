@@ -1040,7 +1040,7 @@ impl DefaultBucketUsecase {
             Err(err) if is_managed_bucket_absent_error(&err) => return Ok(()),
             Err(err) => return Err(err.into()),
         };
-        if metadata.is_uncommitted_vector_creation_intent()? {
+        if metadata.is_uncommitted_vector_creation_intent()? || metadata.is_retiring_vector_bucket()? {
             return Ok(());
         }
         if store
@@ -1330,6 +1330,7 @@ impl DefaultBucketUsecase {
                 match managed::load_vector_bucket_metadata_for_recovery(store.clone(), storage_id).await {
                     Ok(Some(metadata))
                         if !metadata.is_uncommitted_vector_creation_intent()?
+                            && !metadata.is_retiring_vector_bucket()?
                             && !store
                                 .is_bucket_incarnation_retired(storage_id, handle.incarnation().as_uuid())
                                 .await? =>
@@ -1453,9 +1454,13 @@ impl DefaultBucketUsecase {
                     if guard.is_lock_lost() {
                         return Err(StorageError::PreconditionFailed);
                     }
-                    match crate::table_catalog::reconcile_pending_vector_bucket_retirement(reconcile_backend, handle, None)
-                        .await
-                        .map_err(StorageError::other)?
+                    match crate::table_catalog::reconcile_pending_vector_bucket_retirement(
+                        reconcile_backend,
+                        handle,
+                        Some(guard.clone()),
+                    )
+                    .await
+                    .map_err(StorageError::other)?
                     {
                         crate::table_catalog::PendingVectorBucketRetirementStatus::Committed(committed) => {
                             if guard.is_lock_lost() {
@@ -1465,7 +1470,12 @@ impl DefaultBucketUsecase {
                             Ok(true)
                         }
                         crate::table_catalog::PendingVectorBucketRetirementStatus::Absent
-                        | crate::table_catalog::PendingVectorBucketRetirementStatus::RolledBackPreCommit => Ok(false),
+                        | crate::table_catalog::PendingVectorBucketRetirementStatus::RolledBackPreCommit => {
+                            if guard.is_lock_lost() {
+                                return Err(StorageError::PreconditionFailed);
+                            }
+                            Ok(false)
+                        }
                     }
                 },
                 move |guard| async move {
@@ -1477,28 +1487,16 @@ impl DefaultBucketUsecase {
                         crate::table_catalog::CatalogCleanupExecution::new(cleanup_instance_id).map_err(StorageError::other)?;
                     match catalog.prepare_vector_bucket_delete(handle, guard.clone(), execution).await {
                         Ok(()) => Ok(()),
-                        Err(crate::table_catalog::TableCatalogStoreError::Conflict(message)) => {
-                            let is_draining = message.starts_with("NeedsRecovery:")
-                                || matches!(
-                                    message.as_str(),
-                                    "Deleted resource lacks retirement binding"
-                                        | "Deleted resource lacks original complete retirement evidence"
-                                        | "Deleted resource still has unresolved or protected data references"
-                                        | "retirement target is unresolved or lacks native confirmation"
-                                        | "committed data reference lacks exact original retirement confirmation"
-                                        | "retirement progress is missing"
-                                        | "retirement progress has no complete original confirmation"
-                                );
-                            if is_draining
+                        Err(error) => {
+                            if crate::table_catalog::is_vector_bucket_delete_draining_conflict(&error)
                                 && let Ok(deleted_resources) = catalog.ensure_no_active_vector_indexes(handle, guard).await
                                 && !deleted_resources.is_empty()
                             {
                                 *deferred_resources_ref.lock().expect("deferred deleted vector resources") = deleted_resources;
                                 return Err(StorageError::BucketNotEmpty(handle.storage_bucket_id().as_str().to_owned()));
                             }
-                            Err(StorageError::other(crate::table_catalog::TableCatalogStoreError::Conflict(message)))
+                            Err(StorageError::other(error))
                         }
-                        Err(error) => Err(StorageError::other(error)),
                     }
                 },
                 move || async move {
@@ -1528,34 +1526,44 @@ impl DefaultBucketUsecase {
                         };
                         let mut deferred =
                             std::mem::take(&mut *deferred_resources_slot.lock().expect("deferred deleted vector resources"));
+                        let catalog =
+                            crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), handle.clone())
+                                .await
+                                .ok();
                         if deferred.is_empty()
-                            && let Ok(catalog) =
-                                crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), handle.clone())
-                                    .await
+                            && let Some(catalog) = &catalog
                             && let Ok(guard) = self.acquire_bucket_handle_guard(handle).await
                             && let Ok(resources) = catalog.ensure_no_active_vector_indexes(handle, Arc::new(guard)).await
                         {
                             deferred = resources;
                         }
+                        let now = time::OffsetDateTime::now_utc();
                         for resource in deferred {
-                            if !from_catalog_conflict {
-                                let prefix = format!(".rustfs-table/{}/", resource.table_id());
-                                let still_has_objects =
-                                    crate::table_catalog::TableCatalogObjectBackend::list_catalog_objects_page(
-                                        &backend,
-                                        handle.storage_bucket_id().as_str(),
-                                        &prefix,
-                                        None,
-                                        std::num::NonZeroUsize::MIN,
-                                    )
-                                    .await
-                                    .map(|page| !page.objects.is_empty())
-                                    .unwrap_or(true);
-                                if !still_has_objects {
-                                    continue;
-                                }
+                            let prefix = format!(".rustfs-table/{}/", resource.table_id());
+                            let still_has_objects = crate::table_catalog::TableCatalogObjectBackend::list_catalog_objects_page(
+                                &backend,
+                                handle.storage_bucket_id().as_str(),
+                                &prefix,
+                                None,
+                                std::num::NonZeroUsize::MIN,
+                            )
+                            .await
+                            .map(|page| !page.objects.is_empty())
+                            .unwrap_or(true);
+                            if !from_catalog_conflict && !still_has_objects {
+                                continue;
                             }
-                            requests.submit_deleted_resource(resource);
+                            let has_due_work = match &catalog {
+                                Some(catalog) => catalog
+                                    .vector_deleted_resource_has_due_retirement_work(&resource, still_has_objects, now)
+                                    .await
+                                    .unwrap_or(still_has_objects),
+                                None => still_has_objects,
+                            };
+                            if !has_due_work {
+                                continue;
+                            }
+                            requests.submit_deleted_resource_for_retiring_bucket(resource);
                         }
                     }
                     Ok(VectorBucketRecoveryOutcome::Deferred)
@@ -1846,7 +1854,7 @@ impl DefaultBucketUsecase {
                     Err(err) if is_managed_bucket_absent_error(&err) => continue,
                     Err(err) => return Err(err.into()),
                 };
-                if raw_meta.is_uncommitted_vector_creation_intent()? {
+                if raw_meta.is_uncommitted_vector_creation_intent()? || raw_meta.is_retiring_vector_bucket()? {
                     return Err(BucketResolveError::CapabilityUnavailable);
                 }
                 let guard =
@@ -1969,7 +1977,7 @@ impl DefaultBucketUsecase {
                             Err(err) if is_managed_bucket_absent_error(&err) => continue,
                             Err(err) => return Err(err.into()),
                         };
-                        if raw_meta.is_uncommitted_vector_creation_intent()? {
+                        if raw_meta.is_uncommitted_vector_creation_intent()? || raw_meta.is_retiring_vector_bucket()? {
                             break;
                         }
                         if raw_meta.bucket_kind()? != BucketKind::Vector {
