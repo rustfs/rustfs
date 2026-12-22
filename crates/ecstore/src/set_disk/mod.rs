@@ -1272,7 +1272,7 @@ pub use ops::multipart::fuzz_evaluate_list_parts_quorum;
 #[cfg(feature = "fuzzing")]
 pub use ops::multipart::multipart_object_checksum_record;
 #[cfg(test)]
-pub(crate) use ops::object::replication_status_writeback_is_current_for;
+pub(crate) use ops::object::replication_writeback_metadata;
 
 /// Exercise the production historical-delete decoder on a single backup.
 #[cfg(feature = "fuzzing")]

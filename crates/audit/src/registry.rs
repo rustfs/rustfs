@@ -81,12 +81,27 @@ impl AuditRegistry {
     /// 4. Combine the default configuration, file configuration, and environment variable configuration for each instance.
     /// 5. If the instance is enabled, create an asynchronous task for it to instantiate.
     /// 6. Concurrency executes all creation tasks and collects results.
+    ///
+    /// Creates all enabled audit targets from `config` while leaving their
+    /// queue stores dormant. The runtime lifecycle opens stores only after the
+    /// previous generation has been quiesced, so construction must not touch
+    /// a live queue directory.
     pub async fn create_audit_targets_from_config(
         &self,
         config: &Config,
     ) -> AuditResult<Vec<Box<dyn Target<AuditEntry> + Send + Sync>>> {
+        let (targets, _failures) = self.create_dormant_audit_targets_from_config(config).await?;
+        Ok(targets)
+    }
+
+    /// Creates all enabled audit targets without opening their queue stores and
+    /// returns per-instance creation failures for lifecycle reporting.
+    pub(crate) async fn create_dormant_audit_targets_from_config(
+        &self,
+        config: &Config,
+    ) -> AuditResult<(Vec<Box<dyn Target<AuditEntry> + Send + Sync>>, Vec<String>)> {
         self.plugins
-            .create_targets_from_config(config, AUDIT_ROUTE_PREFIX)
+            .create_dormant_targets_from_config(config, AUDIT_ROUTE_PREFIX)
             .await
             .map_err(AuditError::from)
     }
@@ -115,6 +130,12 @@ impl AuditRegistry {
     /// * `Option<SharedTarget<AuditEntry>>` - The removed target if it existed.
     pub async fn remove_target(&mut self, id: &str) -> Option<SharedTarget<AuditEntry>> {
         self.targets.remove_and_close(id).await
+    }
+
+    /// Detaches a target without awaiting its close, so callers can release
+    /// the registry lock before running asynchronous target teardown.
+    pub fn detach_target(&mut self, id: &str) -> Option<SharedTarget<AuditEntry>> {
+        self.targets.remove(id)
     }
 
     /// Gets a target from the registry
@@ -287,15 +308,53 @@ impl AuditRegistry {
 mod tests {
     use super::AuditRegistry;
     use crate::AuditError;
+    use rustfs_config::server_config::{Config, KVS};
     use rustfs_targets::TargetError;
     use rustfs_targets::target::ChannelTargetType;
     use rustfs_targets::testkit::MockTarget;
+    use std::collections::HashMap;
 
     #[test]
     fn registry_registers_amqp_factory() {
         let registry = AuditRegistry::new();
 
         assert!(registry.supports_target_type(ChannelTargetType::Amqp.as_str()));
+    }
+
+    #[tokio::test]
+    async fn create_audit_targets_from_config_defers_queue_store_open() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after the epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("rustfs-audit-dormant-store-{}-{unique}", std::process::id()));
+        std::fs::write(&base, b"not-a-directory").expect("invalid queue base should be created");
+
+        let mut config = Config(HashMap::new());
+        let mut webhook = HashMap::new();
+        let mut kvs = KVS::new();
+        kvs.insert("enable".to_string(), "on".to_string());
+        kvs.insert("endpoint".to_string(), "https://example.com/audit".to_string());
+        kvs.insert("queue_dir".to_string(), base.to_string_lossy().into_owned());
+        webhook.insert("primary".to_string(), kvs);
+        config.0.insert("audit_webhook".to_string(), webhook);
+
+        let registry = AuditRegistry::new();
+        let targets = registry
+            .create_audit_targets_from_config(&config)
+            .await
+            .expect("dormant target creation must not fail on an unopened queue path");
+        assert_eq!(targets.len(), 1, "configured target should be created even with an invalid queue path");
+        assert_eq!(targets[0].id().to_string(), "primary:webhook");
+        let store = targets[0]
+            .store()
+            .expect("configured queue_dir should attach a dormant queue store");
+        assert!(
+            store.open().is_err(),
+            "the invalid queue directory must only fail when the lifecycle opens the store"
+        );
+
+        let _ = std::fs::remove_file(&base);
     }
 
     #[tokio::test]

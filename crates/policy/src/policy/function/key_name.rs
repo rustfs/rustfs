@@ -72,6 +72,7 @@ impl KeyName {
         KeyName::Aws(AwsKeyName::AWSSourceIP),
         KeyName::Aws(AwsKeyName::AWSUserAgent),
         KeyName::Aws(AwsKeyName::AWSSecureTransport),
+        KeyName::Aws(AwsKeyName::AWSMultiFactorAuthPresent),
         KeyName::Aws(AwsKeyName::AWSCurrentTime),
         KeyName::Aws(AwsKeyName::AWSEpochTime),
         KeyName::Aws(AwsKeyName::AWSPrincipalType),
@@ -426,6 +427,9 @@ pub enum AwsKeyName {
     #[strum(serialize = "aws:SecureTransport")]
     AWSSecureTransport,
 
+    #[strum(serialize = "aws:MultiFactorAuthPresent")]
+    AWSMultiFactorAuthPresent,
+
     #[strum(serialize = "aws:CurrentTime")]
     AWSCurrentTime,
 
@@ -470,6 +474,7 @@ mod tests {
     }
 
     #[test_case(KeyName::Aws(AwsKeyName::AWSSourceIP), "${aws:SourceIp}")]
+    #[test_case(KeyName::Aws(AwsKeyName::AWSMultiFactorAuthPresent), "${aws:MultiFactorAuthPresent}")]
     #[test_case(KeyName::Jwt(JwtKeyName::JWTPrefUsername), "${jwt:preferred_username}")]
     #[test_case(KeyName::Ldap(LdapKeyName::Username), "${ldap:username}")]
     #[test_case(KeyName::S3(S3KeyName::S3LocationConstraint), "${s3:LocationConstraint}")]
@@ -489,6 +494,7 @@ mod tests {
     #[test_case("s3:if-match", KeyName::S3(S3KeyName::S3IfMatch))]
     #[test_case("s3:if-none-match", KeyName::S3(S3KeyName::S3IfNoneMatch))]
     #[test_case("aws:SecureTransport", KeyName::Aws(AwsKeyName::AWSSecureTransport))]
+    #[test_case("aws:MultiFactorAuthPresent", KeyName::Aws(AwsKeyName::AWSMultiFactorAuthPresent))]
     #[test_case("jwt:sub", KeyName::Jwt(JwtKeyName::JWTSub))]
     #[test_case("ldap:user", KeyName::Ldap(LdapKeyName::User))]
     #[test_case("sts:DurationSeconds", KeyName::Sts(StsKeyName::STSDurationSeconds))]
@@ -519,6 +525,7 @@ mod tests {
     #[test_case("s3:if-match", KeyName::S3(S3KeyName::S3IfMatch))]
     #[test_case("s3:if-none-match", KeyName::S3(S3KeyName::S3IfNoneMatch))]
     #[test_case("aws:SecureTransport", KeyName::Aws(AwsKeyName::AWSSecureTransport))]
+    #[test_case("aws:MultiFactorAuthPresent", KeyName::Aws(AwsKeyName::AWSMultiFactorAuthPresent))]
     #[test_case("jwt:sub", KeyName::Jwt(JwtKeyName::JWTSub))]
     #[test_case("ldap:user", KeyName::Ldap(LdapKeyName::User))]
     #[test_case("sts:DurationSeconds", KeyName::Sts(StsKeyName::STSDurationSeconds))]
@@ -545,6 +552,7 @@ mod tests {
     #[test_case("s3:if-match", KeyName::S3(S3KeyName::S3IfMatch))]
     #[test_case("s3:if-none-match", KeyName::S3(S3KeyName::S3IfNoneMatch))]
     #[test_case("aws:SecureTransport", KeyName::Aws(AwsKeyName::AWSSecureTransport))]
+    #[test_case("aws:MultiFactorAuthPresent", KeyName::Aws(AwsKeyName::AWSMultiFactorAuthPresent))]
     #[test_case("jwt:sub", KeyName::Jwt(JwtKeyName::JWTSub))]
     #[test_case("ldap:user", KeyName::Ldap(LdapKeyName::User))]
     #[test_case("sts:DurationSeconds", KeyName::Sts(StsKeyName::STSDurationSeconds))]

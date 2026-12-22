@@ -16,6 +16,7 @@ path = "src/lib.rs"
 [features]
 default = ["core", "s3-select"]
 core = [
+    "rustfs-data-usage",
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
     "dep:rustfs-heal",
@@ -26,6 +27,7 @@ core = [
     "rustfs-replication",
     "dep:rustfs-rio",
     "dep:rustfs-s3express",
+    "dep:rustfs-scanner",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
     "dep:rustfs-sse",
@@ -46,6 +48,7 @@ libfuzzer-sys = "0.4"
 quick-xml = { version = "0.43.0", features = ["serialize", "serde-types", "encoding"] }
 rustfs-common = { path = "../crates/common" }
 rustfs-concurrency = { path = "../crates/concurrency" }
+rustfs-data-usage = { path = "../crates/data-usage", optional = true }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
 rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
@@ -57,6 +60,7 @@ rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
 rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
+rustfs-scanner = { path = "../crates/scanner", features = ["fuzzing"], optional = true }
 rustfs-s3-ops = { path = "../crates/s3-ops" }
 rustfs-s3express = { path = "../crates/s3express", optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
@@ -126,6 +130,10 @@ opt-level = 3
 debug = "line-tables-only"
 
 [profile.release.package.rustfs-s3express]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-scanner]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -351,6 +359,14 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_usage_observation"
+path = "fuzz_targets/fuzz_usage_observation.rs"
+required-features = ["rustfs-data-usage"]
+test = false
+doc = false
+bench = false
+
 [[test]]
 name = "corpus_smoke"
 required-features = ["core", "s3-select"]
@@ -443,6 +459,14 @@ bench = false
 [[bin]]
 name = "fuzz_multipart_list_parts_quorum"
 path = "fuzz_targets/fuzz_multipart_list_parts_quorum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_usage_cache_pages"
+path = "fuzz_targets/fuzz_usage_cache_pages.rs"
 required-features = ["core"]
 test = false
 doc = false

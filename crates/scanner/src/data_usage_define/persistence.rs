@@ -16,6 +16,9 @@ mod codec;
 mod pages;
 mod scan_load;
 
+#[cfg(feature = "fuzzing")]
+pub(crate) use pages::fuzz_usage_cache_pages;
+
 use super::*;
 use bytes::Bytes;
 use std::sync::Arc;
@@ -126,8 +129,20 @@ impl DataUsageCacheLoadAttempt {
 }
 
 impl DataUsageCacheRevisions {
+    #[cfg(test)]
+    pub(crate) fn has_backup(&self) -> bool {
+        self.backup.is_some()
+    }
+
     pub(crate) async fn refresh_unknown_backup<S: ScannerObjectIO>(&mut self, store: Arc<S>, name: &str) {
         if self.backup.is_none() {
+            if self
+                .backup_retry_not_before
+                .is_some_and(|not_before| Instant::now() < not_before)
+            {
+                return;
+            }
+            self.backup_retry_not_before = None;
             self.backup = DataUsageCache::backup_revision(store, name).await;
         }
     }
@@ -182,6 +197,8 @@ impl DataUsageCache {
                 main,
                 backup,
                 damaged_pages: loaded.damaged_pages,
+                verified_backup_pages: VerifiedBackupPages::default(),
+                backup_retry_not_before: None,
             },
             loaded_from_main: loaded.loaded_from_main,
         })
@@ -223,6 +240,8 @@ impl DataUsageCache {
             main,
             backup,
             damaged_pages: DamagedPages::default(),
+            verified_backup_pages: VerifiedBackupPages::default(),
+            backup_retry_not_before: None,
         })
     }
 
@@ -752,7 +771,7 @@ impl DataUsageCache {
     }
 
     pub async fn save<S: ScannerObjectIO + ScannerConfigObjectDelete>(&self, store: Arc<S>, name: &str) -> StorageResult<()> {
-        self.save_encoded(store, name, None, None, self.encode_checkpoint(false)?)
+        self.save_encoded(store, name, None, None, self.encode_checkpoint(false)?, false)
             .await
             .map(drop)
     }
@@ -764,7 +783,7 @@ impl DataUsageCache {
         name: &str,
         revisions: &DataUsageCacheRevisions,
     ) -> StorageResult<()> {
-        self.save_encoded(store, name, Some(revisions), None, self.encode_checkpoint(false)?)
+        self.save_encoded(store, name, Some(revisions), None, self.encode_checkpoint(false)?, false)
             .await
             .map(drop)
     }
@@ -787,6 +806,20 @@ impl DataUsageCache {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn save_final_with_revisions_for_epoch<S: ScannerObjectIO + ScannerConfigObjectDelete>(
+        &self,
+        store: Arc<S>,
+        name: &str,
+        revisions: &DataUsageCacheRevisions,
+        expected_epoch: u64,
+        cancellation: CancellationToken,
+    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
+        Arc::new(self.clone())
+            .save_final_checkpoint_for_epoch(store, name, revisions, expected_epoch, cancellation)
+            .await
+    }
+
     /// All epoch-fenced cache writes use background disk admission. Incremental
     /// checkpoints pass their scan token; finalization uses a fresh token so a
     /// spent scan budget can still persist progress within the save timeout.
@@ -800,6 +833,36 @@ impl DataUsageCache {
         expected_epoch: u64,
         cancellation: CancellationToken,
     ) -> StorageResult<Option<DataUsageCacheRevisions>> {
+        self.save_checkpoint_for_epoch_inner(store, name, revisions, expected_epoch, cancellation, false)
+            .await
+    }
+
+    /// Final (certified, partial, shutdown, or remote) checkpoint persistence.
+    /// Commits primary durability first, then performs a cooldown-bypassed `.bkp`
+    /// revision probe inside `save_encoded` (bounded by the backup budget) so a
+    /// stalled `.bkp` stat can never delay or abort primary `.usage-cache.bin`
+    /// persistence.
+    pub(crate) async fn save_final_checkpoint_for_epoch<S: ScannerObjectIO + ScannerConfigObjectDelete>(
+        self: &Arc<Self>,
+        store: Arc<S>,
+        name: &str,
+        revisions: &DataUsageCacheRevisions,
+        expected_epoch: u64,
+        cancellation: CancellationToken,
+    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
+        self.save_checkpoint_for_epoch_inner(store, name, revisions, expected_epoch, cancellation, true)
+            .await
+    }
+
+    async fn save_checkpoint_for_epoch_inner<S: ScannerObjectIO + ScannerConfigObjectDelete>(
+        self: &Arc<Self>,
+        store: Arc<S>,
+        name: &str,
+        revisions: &DataUsageCacheRevisions,
+        expected_epoch: u64,
+        cancellation: CancellationToken,
+        probe_unknown_backup: bool,
+    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
         let paged = pages::eligible(self, name);
         let input = self.clone();
         let encoded = tokio::select! {
@@ -811,7 +874,9 @@ impl DataUsageCache {
             cancellation,
             crate::storage_api::ecstore_with_rpc_background_request(
                 Self::cache_save_rpc_background_request(),
-                box_save_future(move || self.save_encoded(store, name, Some(revisions), Some(expected_epoch), encoded)),
+                box_save_future(move || {
+                    self.save_encoded(store, name, Some(revisions), Some(expected_epoch), encoded, probe_unknown_backup)
+                }),
             ),
         )
         .await
@@ -843,9 +908,11 @@ impl DataUsageCache {
         revisions: Option<&DataUsageCacheRevisions>,
         expected_epoch: Option<u64>,
         (encoded, inline): (Option<pages::EncodedPages>, Bytes),
+        probe_unknown_backup: bool,
     ) -> StorageResult<Option<DataUsageCacheRevisions>> {
         let timeout_duration = Self::cache_save_timeout();
 
+        let primary_save_started = Instant::now();
         let (primary_buf, primary_retired) = match (&encoded, revisions, expected_epoch) {
             (Some(encoded), Some(revisions), Some(epoch)) => {
                 Box::pin(pages::prepare(
@@ -856,6 +923,7 @@ impl DataUsageCache {
                     encoded,
                     epoch,
                     revisions.damaged_pages.main,
+                    None,
                 ))
                 .await?
             }
@@ -881,7 +949,6 @@ impl DataUsageCache {
                 None
             }
         };
-        let primary_save_started = Instant::now();
         let main = Self::save_path_with_retry(
             store.clone(),
             &path,
@@ -899,15 +966,28 @@ impl DataUsageCache {
         let backup_path = path_join_buf(&[BUCKET_META_PREFIX, &backup_name]);
         let backup_timeout_duration = Self::backup_cache_save_timeout(timeout_duration, primary_save_started.elapsed());
         let backup_revision = revisions.and_then(|revisions| revisions.backup.clone());
+        let verified_backup_pages = revisions
+            .map(|revisions| revisions.verified_backup_pages.clone())
+            .unwrap_or_default();
         let mut committed = main.map(|main| DataUsageCacheRevisions {
             main,
             backup: None,
             damaged_pages: DamagedPages::default(),
+            verified_backup_pages: verified_backup_pages.clone(),
+            backup_retry_not_before: revisions.and_then(|revisions| revisions.backup_retry_not_before),
         });
-        if revisions.is_some() && backup_revision.is_none() {
+        if revisions.is_some() && backup_revision.is_none() && !probe_unknown_backup {
             return Ok(committed);
         }
         let save_backup = async {
+            let backup_revision = match backup_revision {
+                Some(revision) => Some(revision),
+                None if revisions.is_some() && probe_unknown_backup => match Self::backup_revision(store.clone(), name).await {
+                    Some(revision) => Some(revision),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
             let (backup_buf, retired) = match (&encoded, &backup_revision, expected_epoch) {
                 (Some(encoded), Some(revision), Some(epoch)) => {
                     Box::pin(pages::prepare(
@@ -918,6 +998,7 @@ impl DataUsageCache {
                         encoded,
                         epoch,
                         revisions.is_some_and(|revisions| revisions.damaged_pages.backup),
+                        Some(&verified_backup_pages),
                     ))
                     .await?
                 }
@@ -936,17 +1017,25 @@ impl DataUsageCache {
             pages::reclaim_retired(store, &backup_name, retired, expected_epoch).await;
             Ok::<_, StorageError>(backup)
         };
+        let mut backup_timed_out = false;
         let backup_result = match timeout(backup_timeout_duration, save_backup).await {
             Ok(result) => result,
-            Err(_) => Err(StorageError::other("scanner cache backup save timed out")),
+            Err(_) => {
+                backup_timed_out = true;
+                Err(StorageError::other("scanner cache backup save timed out"))
+            }
         };
         match backup_result {
             Ok(backup) => {
                 if let Some(committed) = &mut committed {
                     committed.backup = backup;
+                    committed.backup_retry_not_before = None;
                 }
             }
             Err(e) => {
+                if backup_timed_out && let Some(committed) = &mut committed {
+                    committed.backup_retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+                }
                 warn!(
                     target: "rustfs::scanner::data_usage",
                     event = EVENT_SCANNER_CACHE_SAVE_STATE,
