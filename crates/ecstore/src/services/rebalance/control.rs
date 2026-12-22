@@ -2113,6 +2113,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebalance_stats_save_drains_entries_before_taking_movement_gate() {
+        let id = "rebalance-checkpoint-admission";
+        let (_temp_dirs, store) = crate::services::rebalance::test_store_with_persisted_rebalance_meta(RebalanceMeta {
+            id: id.to_string(),
+            pool_stats: vec![RebalanceStats {
+                participating: true,
+                info: RebalanceInfo {
+                    status: RebalStatus::Started,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await;
+        let entry = store.rebalance_run_guard(id, "first entry").await.unwrap();
+        let save = store.save_rebalance_stats_for_id(0, super::super::RebalSaveOpt::Stats, id);
+        tokio::pin!(save);
+        assert!(futures::poll!(&mut save).is_pending());
+
+        // The pending checkpoint must let the first entry finish, but a new entry
+        // must not acquire another shared rebalance.bin lock ahead of the writer.
+        let movement = store.ctx.data_movement_operation_gate();
+        let finish = movement.try_read().expect("checkpoint blocked an admitted entry");
+        let later = store.rebalance_run_guard(id, "next entry");
+        tokio::pin!(later);
+        assert!(futures::poll!(&mut later).is_pending());
+        let gate = {
+            let mut local = store.rebalance_meta.write().await;
+            let meta = local.as_mut().unwrap();
+            meta.pool_stats[0].num_objects = 7;
+            Arc::clone(&meta.activation_gate)
+        };
+        assert!(gate.try_read().is_err(), "new readers must queue behind the checkpoint");
+        drop(finish);
+        drop(entry);
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            save.await.expect("checkpoint must finish before the next entry");
+            let resumed = later.await.expect("entry admission must resume after save");
+            resumed.ensure_held("resumed entry").unwrap();
+        })
+        .await
+        .expect("checkpoint or next entry stalled");
+        let mut persisted = RebalanceMeta::new();
+        persisted.load(Arc::clone(&store.pools[0])).await.unwrap();
+        assert_eq!(persisted.id, id);
+        assert_eq!(persisted.pool_stats[0].num_objects, 7);
+    }
+
+    #[tokio::test]
     async fn rebalance_stats_save_recovers_after_metadata_lock_timeout() {
         let id = "rebalance-stats-lock-retry";
         let (_temp_dirs, store) = crate::services::rebalance::test_store_with_persisted_rebalance_meta(RebalanceMeta {
