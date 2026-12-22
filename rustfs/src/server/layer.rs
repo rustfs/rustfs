@@ -22,9 +22,9 @@ use crate::server::rate_limit::virtual_host_bucket;
 use crate::server::{
     ADMIN_PREFIX, ApiPathMatch, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HealthProbe, MINIO_ADMIN_PREFIX,
     MINIO_HEALTH_CLUSTER_PATH, MINIO_HEALTH_CLUSTER_READ_PATH, MINIO_HEALTH_LIVE_PATH, MINIO_HEALTH_READY_PATH, PROFILE_CPU_PATH,
-    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness, console_prefix,
-    has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit, kms_ready_from_probe,
-    strip_console_api_prefix,
+    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness,
+    console_api_prefix, console_prefix, has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit,
+    kms_ready_from_probe, strip_console_api_prefix,
 };
 use crate::shared_types::ReadinessDegradedReason;
 use crate::storage_api::server::layer::apply_cors_headers;
@@ -92,7 +92,12 @@ static HTTP_SERVER_ERROR_LOGS: [rustfs_utils::LogThrottle; 100] = [const { rustf
 const SWIFT_API_PATH_PREFIX: &str = "/v1/";
 
 pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
+    redact_sensitive_uri_query_under(uri, console_api_prefix())
+}
+
+fn redact_sensitive_uri_query_under(uri: &http::Uri, api_prefix: Option<&str>) -> String {
     let path = uri.path();
+    let matching_path = path_under_console_api_prefix(path, api_prefix);
     let Some(query) = uri.query() else {
         return uri.to_string();
     };
@@ -100,14 +105,14 @@ pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
     let mut redacted_token = false;
     let mut serializer = form_urlencoded::Serializer::new(String::new());
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-        let oidc_secret = is_oidc_sensitive_query_path(path)
+        let oidc_secret = is_oidc_sensitive_query_path(matching_path)
             && ["code", "state", "logout_token"]
                 .iter()
                 .any(|sensitive| key.eq_ignore_ascii_case(sensitive));
         if ["X-Amz-Signature", "X-Amz-Security-Token", "Signature"]
             .iter()
             .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
-            || (key == "token" && is_object_zip_download_path(path))
+            || (key == "token" && is_object_zip_download_path(matching_path))
             || oidc_secret
         {
             redacted_token = true;
@@ -137,6 +142,13 @@ pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
         }
         Err(_) => uri.to_string(),
     }
+}
+
+fn path_under_console_api_prefix<'a>(path: &'a str, api_prefix: Option<&str>) -> &'a str {
+    api_prefix
+        .and_then(|prefix| path.strip_prefix(prefix))
+        .filter(|remainder| remainder.starts_with('/'))
+        .unwrap_or(path)
 }
 
 fn is_object_zip_download_path(path: &str) -> bool {
@@ -4220,6 +4232,63 @@ pub(in crate::server) mod tests {
             let redacted = context.redacted_uri();
             assert_eq!(redacted, expected);
             assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"));
+        }
+    }
+
+    #[test]
+    fn request_log_context_redacts_prefixed_console_api_paths() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_PREFIXED_CONSOLE_API_REDACTION_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["request_log_context_redacts_prefixed_console_api_paths", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated prefixed console API redaction test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+
+        for (uri, expected) in [
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token&part=1",
+                "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted&part=1",
+            ),
+            (
+                "/tools/rustfs/api/minio/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/minio/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
+                "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
+                "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
+            ),
+        ] {
+            let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
+            let context = RequestLogContext::from_request(&request);
+            let redacted = context.redacted_uri();
+            assert_eq!(redacted, expected, "{uri}");
+            assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"), "{redacted}");
         }
     }
 

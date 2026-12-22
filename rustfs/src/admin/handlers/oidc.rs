@@ -21,7 +21,7 @@ use crate::admin::service::oidc_config;
 use crate::admin::utils::owned_json_response;
 use crate::auth::constant_time_eq;
 use crate::server::rate_limit::{RateLimitDecision, RateLimitQuota, RateLimiter, ThrottleInfo, apply_throttle_headers};
-use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, console_api_prefix, console_prefix};
+use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, console_prefix};
 use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
@@ -689,7 +689,8 @@ fn derive_callback_uri_with_redirect_policy(
         return Ok(uri.clone());
     }
 
-    if let Some(url) = browser_redirect_url(&oidc_callback_path(provider_id))? {
+    let callback_path = oidc_callback_path_under(req.console_api_prefix(), provider_id);
+    if let Some(url) = browser_redirect_url(&callback_path)? {
         return Ok(url);
     }
 
@@ -703,14 +704,11 @@ fn derive_callback_uri_with_redirect_policy(
     let scheme = extract_request_scheme(req)?;
     let host = extract_request_host(req)?;
 
-    Ok(format!("{scheme}://{host}{}", oidc_callback_path(provider_id)))
+    Ok(format!("{scheme}://{host}{callback_path}"))
 }
 
-fn oidc_callback_path(provider_id: &str) -> String {
-    oidc_callback_path_under(console_api_prefix().unwrap_or(""), provider_id)
-}
-
-// The identity provider redirects the browser, so the callback must carry the external console API prefix.
+// The identity provider redirects the browser. Console-listener requests must carry the external
+// console API prefix, while the S3 listener serves the same callback route unprefixed.
 fn oidc_callback_path_under(api_prefix: &str, provider_id: &str) -> String {
     format!("{api_prefix}{ADMIN_PREFIX}{OIDC_CALLBACK_SUFFIX}{provider_id}")
 }
@@ -1178,6 +1176,15 @@ mod tests {
     }
 
     fn build_oidc_request(uri: &'static str, host: Option<&'static str>, forwarded_proto: Option<&'static str>) -> AdminRequest {
+        build_oidc_request_on_listener(uri, host, forwarded_proto, false)
+    }
+
+    fn build_oidc_request_on_listener(
+        uri: &'static str,
+        host: Option<&'static str>,
+        forwarded_proto: Option<&'static str>,
+        console_enabled: bool,
+    ) -> AdminRequest {
         let mut headers = HeaderMap::new();
         if let Some(host) = host {
             headers.insert(http::header::HOST, HeaderValue::from_static(host));
@@ -1190,6 +1197,7 @@ mod tests {
             .headers(headers)
             .extensions(Extensions::new())
             .body(Body::empty())
+            .console_enabled(console_enabled)
             .build()
     }
 
@@ -1393,11 +1401,62 @@ mod tests {
     #[test]
     fn oidc_callback_path_includes_console_api_prefix() {
         assert_eq!(oidc_callback_path_under("", "default"), "/rustfs/admin/v3/oidc/callback/default");
-        assert_eq!(oidc_callback_path("default"), "/rustfs/admin/v3/oidc/callback/default");
         assert_eq!(
             oidc_callback_path_under("/tools/rustfs/api", "default"),
             "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default"
         );
+    }
+
+    #[test]
+    fn derive_callback_uri_uses_console_api_prefix_only_on_console_listener() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_CONSOLE_LISTENER_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "derive_callback_uri_uses_console_api_prefix_only_on_console_listener",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated OIDC callback prefix test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+        let s3_request = build_oidc_request_on_listener(
+            "http://internal/rustfs/admin/v3/oidc/authorize/default",
+            Some("internal:9000"),
+            None,
+            false,
+        );
+        let console_request = build_oidc_request_on_listener(
+            "http://internal/rustfs/admin/v3/oidc/authorize/default",
+            Some("internal:9000"),
+            None,
+            true,
+        );
+
+        with_var(ENV_RUSTFS_BROWSER_REDIRECT_URL, None::<&str>, || {
+            assert_eq!(
+                derive_callback_uri_with_redirect_policy(&s3_request, "default", None)
+                    .expect("S3 listener callback URI should use the unprefixed route"),
+                "http://internal:9000/rustfs/admin/v3/oidc/callback/default"
+            );
+            assert_eq!(
+                derive_callback_uri_with_redirect_policy(&console_request, "default", None)
+                    .expect("Console listener callback URI should carry the API prefix"),
+                "http://internal:9000/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default"
+            );
+        });
     }
 
     #[test]
