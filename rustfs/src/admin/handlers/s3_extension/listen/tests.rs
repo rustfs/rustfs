@@ -439,6 +439,162 @@ async fn remote_incarnation_change_without_gap_replays_from_zero_instead_of_skip
 }
 
 #[tokio::test]
+async fn deferred_prime_completion_emits_exactly_one_gap() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let responses = Arc::new(Mutex::new(VecDeque::from([
+        Err("initial prime failed".to_string()),
+        Ok(head_batch(10, TEST_INCARNATION_A)),
+        Ok(remote_batch(Vec::new(), 10, false, false, TEST_INCARNATION_A, true)),
+    ])));
+    let peer = ScriptedPeer {
+        label: "peer-a",
+        requests: Arc::clone(&requests),
+        responses,
+    };
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    prime_remote_live_event_peers_concurrently(&mut peers).await;
+    assert!(!peers[0].state.primed, "failed initial prime leaves the cursor deferred");
+    assert!(peers[0].state.deferred_prime_gap_pending);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    let queries = requests.lock().expect("scripted peer requests lock");
+    assert_eq!(queries.len(), 3);
+    assert!(queries[0].head_only);
+    assert!(queries[1].head_only, "first deferred tick retries head-only priming");
+    assert!(!queries[2].head_only);
+    drop(queries);
+    let payloads = sent_payloads(&sink.sent);
+    assert_eq!(gap_payload_count(&payloads), 1, "deferred prime reports one gap");
+    assert!(peers[0].state.primed);
+    assert_eq!(peers[0].state.next_sequence, 10);
+    assert!(!peers[0].state.deferred_prime_gap_pending);
+}
+
+#[tokio::test]
+async fn concurrent_prime_queries_all_peers_before_waiting_for_any_response() {
+    struct BarrierPeer {
+        label: &'static str,
+        barrier: Arc<tokio::sync::Barrier>,
+        incarnation: &'static str,
+    }
+
+    impl RemoteLiveEventSource for BarrierPeer {
+        fn peer_label(&self) -> String {
+            self.label.to_string()
+        }
+
+        fn fetch_live_events<'a>(&'a self, _query: PeerLiveEventsQuery) -> BoxFuture<'a, Result<RemoteLiveEventBatch, String>> {
+            Box::pin(async move {
+                self.barrier.wait().await;
+                Ok(head_batch(7, self.incarnation))
+            })
+        }
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut peers = vec![
+        PeerLiveEventCursor {
+            client: BarrierPeer {
+                label: "peer-a",
+                barrier: Arc::clone(&barrier),
+                incarnation: TEST_INCARNATION_A,
+            },
+            state: PeerLiveEventCursorState::default(),
+        },
+        PeerLiveEventCursor {
+            client: BarrierPeer {
+                label: "peer-b",
+                barrier,
+                incarnation: TEST_INCARNATION_B,
+            },
+            state: PeerLiveEventCursorState::default(),
+        },
+    ];
+
+    tokio::time::timeout(Duration::from_secs(2), prime_remote_live_event_peers_concurrently(&mut peers))
+        .await
+        .expect("both peers must be primed concurrently");
+    assert!(peers.iter().all(|peer| peer.state.primed));
+    assert_eq!(peers[0].state.next_sequence, 7);
+    assert_eq!(peers[1].state.next_sequence, 7);
+}
+
+#[tokio::test]
+async fn peer_tick_bounds_repeated_reset_and_truncated_pages() {
+    let mut responses = vec![head_batch(5, TEST_INCARNATION_A)];
+    for index in 0..10 {
+        let incarnation = if index % 2 == 0 {
+            TEST_INCARNATION_B
+        } else {
+            TEST_INCARNATION_A
+        };
+        responses.push(remote_batch(Vec::new(), (index % 2) as u64 + 1, true, true, incarnation, true));
+    }
+    let peer = ScriptedPeer::new("peer-a", responses);
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    let queries = requests.lock().expect("scripted peer requests lock");
+    assert_eq!(
+        queries.len(),
+        2 + LISTEN_NOTIFICATION_PEER_MAX_RESET_RETRIES as usize,
+        "prime plus at most MAX_RESET_RETRIES+1 reset responses per tick"
+    );
+    drop(queries);
+    let payloads = sent_payloads(&sink.sent);
+    assert_eq!(
+        gap_payload_count(&payloads),
+        1 + LISTEN_NOTIFICATION_PEER_MAX_RESET_RETRIES as usize,
+        "each reset emits one gap until the per-tick reset cap stops the peer"
+    );
+}
+
+#[tokio::test]
+async fn peer_tick_bounds_truncated_pages_without_reset() {
+    let mut responses = vec![head_batch(0, TEST_INCARNATION_A)];
+    for next_sequence in 1..=20 {
+        responses.push(remote_batch(Vec::new(), next_sequence, true, false, TEST_INCARNATION_A, true));
+    }
+    let peer = ScriptedPeer::new("peer-a", responses);
+    let requests = peer.request_log();
+    let mut peers = vec![PeerLiveEventCursor {
+        client: peer,
+        state: PeerLiveEventCursorState::default(),
+    }];
+    let filter = test_listen_filter();
+    let mut sink = RecordingListenSink::default();
+    let (tx, _rx) = mpsc::channel(16);
+
+    assert!(fan_in_remote_live_events(&mut peers, &filter, &tx, &mut sink).await);
+
+    let queries = requests.lock().expect("scripted peer requests lock");
+    assert_eq!(
+        queries.len(),
+        1 + LISTEN_NOTIFICATION_PEER_MAX_PAGES_PER_TICK,
+        "a truncated peer is capped at the per-tick page budget"
+    );
+    drop(queries);
+    assert!(sink.sent.is_empty(), "a growing same-incarnation stream emits no spurious gaps");
+    assert_eq!(peers[0].state.next_sequence, LISTEN_NOTIFICATION_PEER_MAX_PAGES_PER_TICK as u64);
+}
+
+#[tokio::test]
 async fn pre_change_peer_responses_ignore_gap_and_keep_cursor_monotonic() {
     let peer = ScriptedPeer::new(
         "legacy-peer",
@@ -693,6 +849,7 @@ fn listen_notification_streams_close_after_identity_policy_or_bucket_revocation(
             assert_eq!(rx.recv().await.expect("previous event").expect("bytes"), Bytes::from_static(b"before"));
             assert!(rx.try_recv().is_err(), "revoked event leaked: {case}");
             let response = build_listen_notification_response(&uri, bucket_scoped.then_some(bucket.as_str()), authorization)
+                .await
                 .expect("stream headers");
             tokio::time::timeout(Duration::from_secs(8), http_body_util::BodyExt::collect(response.into_parts().2))
                 .await
@@ -715,7 +872,9 @@ async fn build_listen_notification_response_sets_event_stream_headers() {
         keystone_credentials: None,
         refresh_at: tokio::time::Instant::now(),
     };
-    let resp = build_listen_notification_response(&uri, Some("demo-bucket"), authorization).expect("response should build");
+    let resp = build_listen_notification_response(&uri, Some("demo-bucket"), authorization)
+        .await
+        .expect("response should build");
 
     let (status, headers, _) = resp.into_parts();
     assert_eq!(status, StatusCode::OK);

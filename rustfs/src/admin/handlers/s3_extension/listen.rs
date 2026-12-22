@@ -36,7 +36,7 @@ use crate::app::RequestEnvelope;
 use crate::auth::get_session_token;
 use crate::error::ApiError;
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use matchit::Params;
@@ -69,7 +69,7 @@ impl Operation for ListenNotification {
         }
         let uri = req.uri().clone();
         let authorization = ListenNotificationAuthorization::capture(req.into_envelope(), bucket, action).await?;
-        build_listen_notification_response(&uri, bucket, authorization)
+        build_listen_notification_response(&uri, bucket, authorization).await
     }
 }
 
@@ -241,6 +241,7 @@ struct PeerLiveEventCursorState {
     next_sequence: u64,
     incarnation_id: Option<String>,
     primed: bool,
+    deferred_prime_gap_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,11 +267,22 @@ const LISTEN_NOTIFICATION_PEER_PRIME_MAX_PAGES: usize = 8;
 
 const LISTEN_NOTIFICATION_PEER_MAX_RESET_RETRIES: u8 = 2;
 
+const LISTEN_NOTIFICATION_PEER_MAX_PAGES_PER_TICK: usize = 8;
+
 const LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 const LISTEN_NOTIFICATION_PEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl PeerLiveEventCursorState {
+    fn take_deferred_prime_gap(&mut self) -> bool {
+        if self.primed && self.deferred_prime_gap_pending {
+            self.deferred_prime_gap_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
     fn prime_query(&self) -> PeerLiveEventsQuery {
         PeerLiveEventsQuery {
             after_sequence: self.next_sequence,
@@ -618,15 +630,11 @@ impl ListenNotificationAuthorization {
     }
 }
 
-async fn prime_remote_live_event_peer<P, S>(peer: &mut PeerLiveEventCursor<P>, sink: &mut S) -> bool
+async fn prime_remote_live_event_peer<P>(peer: &mut PeerLiveEventCursor<P>)
 where
     P: RemoteLiveEventSource,
-    S: ListenNotificationSink,
 {
     for _ in 0..LISTEN_NOTIFICATION_PEER_PRIME_MAX_PAGES {
-        if !sink.sink_allowed().await {
-            return false;
-        }
         let batch = match tokio::time::timeout(
             LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT,
             peer.client.fetch_live_events(peer.state.prime_query()),
@@ -635,6 +643,7 @@ where
         {
             Ok(Ok(batch)) => batch,
             Ok(Err(err)) => {
+                peer.state.deferred_prime_gap_pending = true;
                 warn!(
                     event = EVENT_ADMIN_ROUTER_STATE,
                     component = LOG_COMPONENT_ADMIN,
@@ -644,9 +653,10 @@ where
                     error = %err,
                     "admin router state"
                 );
-                return true;
+                return;
             }
             Err(_) => {
+                peer.state.deferred_prime_gap_pending = true;
                 warn!(
                     event = EVENT_ADMIN_ROUTER_STATE,
                     component = LOG_COMPONENT_ADMIN,
@@ -656,12 +666,13 @@ where
                     error = "timeout",
                     "admin router state"
                 );
-                return true;
+                return;
             }
         };
         match peer.state.apply_prime_batch(&batch) {
-            PeerPrimeOutcome::Primed => return true,
+            PeerPrimeOutcome::Primed => return,
             PeerPrimeOutcome::Stalled => {
+                peer.state.deferred_prime_gap_pending = true;
                 warn!(
                     event = EVENT_ADMIN_ROUTER_STATE,
                     component = LOG_COMPONENT_ADMIN,
@@ -671,7 +682,7 @@ where
                     result = "peer_prime_stalled",
                     "admin router state"
                 );
-                return true;
+                return;
             }
             PeerPrimeOutcome::Continue => {}
         }
@@ -692,7 +703,18 @@ where
         result = "peer_prime_incomplete",
         "admin router state"
     );
-    true
+}
+
+async fn prime_remote_live_event_peers_concurrently<P>(peers: &mut [PeerLiveEventCursor<P>])
+where
+    P: RemoteLiveEventSource,
+{
+    join_all(peers.iter_mut().map(|peer| async move {
+        if !peer.state.primed {
+            prime_remote_live_event_peer(peer).await;
+        }
+    }))
+    .await;
 }
 
 fn fan_in_remote_live_events<'a, P, S>(
@@ -706,11 +728,30 @@ where
     S: ListenNotificationSink,
 {
     Box::pin(async move {
-        // Prime every unprimed cursor before polling any peer so events that
-        // arrive during startup are not mistaken for pre-subscription history.
-        for peer in peers.iter_mut() {
-            if !peer.state.primed && !prime_remote_live_event_peer(peer, sink).await {
+        // Retry cursors whose initial subscription prime failed, concurrently so one
+        // slow peer does not stall local draining or the other peers, and report one
+        // gap when the deferred prime completes.
+        if peers.iter().any(|peer| !peer.state.primed) {
+            if !sink.sink_allowed().await {
                 return false;
+            }
+            prime_remote_live_event_peers_concurrently(peers).await;
+            for peer in peers.iter_mut() {
+                if peer.state.take_deferred_prime_gap() {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                        source = "remote_peer",
+                        peer = %peer.client.peer_label(),
+                        previous_sequence = peer.state.next_sequence,
+                        result = "peer_prime_resumed_gap",
+                        "admin router state"
+                    );
+                    if !sink.sink_send(tx, serialize_listen_notification_gap(None)).await {
+                        return false;
+                    }
+                }
             }
         }
 
@@ -719,10 +760,26 @@ where
                 continue;
             }
             let mut reset_retries = 0_u8;
+            let mut fetched_pages = 0_usize;
             loop {
                 if !sink.sink_allowed().await {
                     return false;
                 }
+                if fetched_pages >= LISTEN_NOTIFICATION_PEER_MAX_PAGES_PER_TICK {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                        source = "remote_peer",
+                        peer = %peer.client.peer_label(),
+                        previous_sequence = peer.state.next_sequence,
+                        fetched_pages,
+                        result = "peer_tick_page_limit",
+                        "admin router state"
+                    );
+                    break;
+                }
+                fetched_pages += 1;
                 let batch = match tokio::time::timeout(
                     LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT,
                     peer.client.fetch_live_events(peer.state.poll_query()),
@@ -818,14 +875,26 @@ where
                     }
                 }
 
-                if outcome.retry_from_start {
+                if outcome.reset {
                     reset_retries = reset_retries.saturating_add(1);
                     if reset_retries > LISTEN_NOTIFICATION_PEER_MAX_RESET_RETRIES {
+                        warn!(
+                            event = EVENT_ADMIN_ROUTER_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                            source = "remote_peer",
+                            peer = %peer.client.peer_label(),
+                            previous_sequence,
+                            occurrences = reset_retries,
+                            result = "peer_reset_limit",
+                            "admin router state"
+                        );
                         break;
                     }
+                }
+                if outcome.retry_from_start {
                     continue;
                 }
-                reset_retries = 0;
 
                 if !batch.truncated {
                     break;
@@ -849,7 +918,7 @@ where
     })
 }
 
-fn build_listen_notification_response(
+async fn build_listen_notification_response(
     uri: &Uri,
     bucket: Option<&str>,
     mut authorization: ListenNotificationAuthorization,
@@ -858,6 +927,16 @@ fn build_listen_notification_response(
     let filter = parse_listen_notification_filter(uri, bucket)?;
     let mut live_events = notification_system().map(|system| system.subscribe_live_events());
     let mut peer_live_events = list_remote_live_event_peers();
+
+    // Prime every remote peer concurrently before returning 200 OK so a write
+    // that arrives immediately after the response is never swallowed by a later
+    // head-only prime adopting a post-subscription cursor.
+    if !peer_live_events.is_empty() {
+        if !authorization.still_allowed().await {
+            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "subscription authorization revoked"));
+        }
+        prime_remote_live_event_peers_concurrently(&mut peer_live_events).await;
+    }
 
     let (tx, rx) = mpsc::channel(16);
     let body = Body::from_stream(ReceiverStream::new(rx));
@@ -870,9 +949,9 @@ fn build_listen_notification_response(
         ticker.tick().await;
         peer_ticker.tick().await;
         if !peer_live_events.is_empty() {
-            // Prime remote cursors at each peer's current head before the
-            // first poll tick so a fresh stream neither replays retained
-            // pre-subscription history nor reports a false eviction gap.
+            // The peers were primed before the response was returned; poll any
+            // unprimed peer (deferred prime after a failure) and the primed peers
+            // immediately so the first event tick does not wait for peer_ticker.
             let primed = tokio::select! {
                 biased;
                 _ = tx.closed() => false,
