@@ -1459,6 +1459,7 @@ async fn copy_object_internal(
         new_metadata.retain(|key, _| !key.eq_ignore_ascii_case(SWIFT_DELETE_AT_METADATA));
     }
     sse::strip_source_encryption_metadata(&mut new_metadata);
+    rustfs_utils::http::metadata_compat::remove_source_replication_bookkeeping(&mut new_metadata);
     validate_metadata(&new_metadata)?;
 
     // A copied DLO resolves its segment container in the destination account.

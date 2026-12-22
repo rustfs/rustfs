@@ -2895,7 +2895,11 @@ impl TargetClient {
     }
 
     pub(super) fn replica_history_suffix(&self, version: Uuid) -> String {
-        format!("replication-target-before-write-{version}-{}", self.arn)
+        format!(
+            "{}{version}-{}",
+            rustfs_utils::http::SUFFIX_REPLICATION_TARGET_BEFORE_WRITE_PREFIX,
+            self.arn
+        )
     }
 
     fn replica_history_prefix(&self) -> String {
