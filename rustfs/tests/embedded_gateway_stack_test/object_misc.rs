@@ -17,7 +17,7 @@
 use super::bucket_configs::StatusCapture;
 use super::{
     GATEWAY, MatrixRow, NO_POLICY_USER, Outcome, USER_SECRET_KEY, anonymous_client, create_bucket_in_the_store,
-    create_user_without_a_policy, outcome, refusal, s3_client, with_stack,
+    create_user_without_a_policy, outcome, refusal, s3_client, with_environment, with_stack,
 };
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata as _;
@@ -191,7 +191,7 @@ async fn restore_admits_once_and_renews_in_place(server: RustFSServer) {
         .send()
         .await
         .expect("restore admission");
-    assert_eq!(status.take(), Some(200));
+    assert_eq!(status.take(), Some(202));
     assert_eq!(admitted.request_charged().map(|value| value.as_str()), Some("requester"));
     assert_eq!(admitted.restore_output_path(), None);
     get_barrier.wait_until_paused().await;
@@ -732,7 +732,8 @@ async fn select_parity(server: RustFSServer) {
 
 #[test]
 fn gateway_select_preserves_the_event_sequence_and_denies_unauthorized_reads() {
-    with_stack(GATEWAY, select_parity);
+    // This HTTP fixture exercises SSE-C after transport admission.
+    with_environment(vec![("RUSTFS_SSE_C_REQUIRE_TLS", Some("false"))], select_parity);
 }
 
 async fn delete_objects_checks_each_key_and_preserves_quiet_errors(server: RustFSServer) {

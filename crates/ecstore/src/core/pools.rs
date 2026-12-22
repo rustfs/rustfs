@@ -1057,7 +1057,7 @@ fn spawn_decommission_index_cancelers(
                     "Decommission routine failed"
                 );
                 store.quiesce_decommission_worker_after_join_error(&canceler).await;
-                store.retry_decommission_failed_for_operation(idx, &canceler).await;
+                store.retry_decommission_failed_for_operation(idx, &canceler, None).await;
                 stop_queue = true;
                 continue;
             }
@@ -4717,11 +4717,19 @@ fn pool_decommission_movement_snapshot(
 }
 
 pub(crate) fn pool_meta_movement_snapshot_changed(before: &PoolMeta, after: &PoolMeta) -> bool {
-    before.pools.len() != after.pools.len()
-        || before.pools.iter().zip(after.pools.iter()).any(|(before, after)| {
+    let min_len = before.pools.len().min(after.pools.len());
+    let shared_changed = before.pools[..min_len]
+        .iter()
+        .zip(&after.pools[..min_len])
+        .any(|(before, after)| {
             pool_decommission_movement_snapshot(before.decommission.as_ref())
                 != pool_decommission_movement_snapshot(after.decommission.as_ref())
-        })
+        });
+    let extra_has_movement = before.pools[min_len..]
+        .iter()
+        .chain(&after.pools[min_len..])
+        .any(|pool| pool_decommission_movement_snapshot(pool.decommission.as_ref()) != Default::default());
+    shared_changed || extra_has_movement
 }
 
 #[derive(PartialEq, Eq)]
@@ -6392,18 +6400,53 @@ fn is_transient_decommission_infra_error(err: &Error) -> bool {
     is_transient_decommission_message(&err.to_string())
 }
 
-fn is_retryable_post_decommission_check_error(err: &Error) -> bool {
-    if matches!(err, Error::Io(inner) if inner.get_ref().is_some_and(|source| source.is::<DecommissionBucketRecheck>()))
-        || is_transient_decommission_infra_error(err)
+#[derive(Debug, thiserror::Error)]
+enum DecommissionPostCheckFinding {
+    #[error("pool {pool_index} still contains multipart upload `{upload_path}` for bucket `{owner}`; resolve it before retrying decommission (set {set_index})", owner = .bucket.as_deref().unwrap_or("<unknown>"))]
+    MultipartRemaining {
+        pool_index: usize,
+        set_index: usize,
+        upload_path: String,
+        bucket: Option<String>,
+    },
+    #[error(
+        "at least {versions} object(s)/version(s) were found in bucket `{bucket}` after decommissioning; first remaining path `{first_path}`"
+    )]
+    ObjectsRemaining {
+        versions: usize,
+        bucket: String,
+        first_path: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PostCheckAction {
+    BlockOnMultipart,
+    RequeueObjects,
+    Retry,
+    Fail,
+}
+
+fn post_decommission_check_action(err: &Error) -> PostCheckAction {
+    // A path is diagnostic data. Classify the finding before any legacy text fallback.
+    if let Error::Io(inner) = err
+        && let Some(source) = inner.get_ref()
     {
-        return true;
+        if let Some(finding) = source.downcast_ref::<DecommissionPostCheckFinding>() {
+            return match finding {
+                DecommissionPostCheckFinding::MultipartRemaining { .. } => PostCheckAction::BlockOnMultipart,
+                DecommissionPostCheckFinding::ObjectsRemaining { .. } => PostCheckAction::RequeueObjects,
+            };
+        }
+        if source.is::<DecommissionBucketRecheck>() {
+            return PostCheckAction::Retry;
+        }
     }
-    let msg = err.to_string();
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("injected") {
-        return false;
+    if is_transient_decommission_infra_error(err) {
+        PostCheckAction::Retry
+    } else {
+        PostCheckAction::Fail
     }
-    msg.contains("still contains multipart upload") || msg.contains("after decommissioning; first remaining path")
 }
 
 fn decommission_routine_transient_retry_delay(attempt: usize) -> std::time::Duration {
@@ -16715,28 +16758,22 @@ impl ECStore {
         self.save_current_pool_meta_checked(indices, None).await
     }
 
-    /// Saves pool `idx` like `save_current_pool_meta`, unless the record read
-    /// under the pool metadata lock withdrew the decommission that `running`
-    /// (this node's view before the change) was running. A withdrawn worker's
-    /// terminal mark carries no generation of its own, so this is checked here
-    /// rather than by the merge; the persisted record is adopted instead.
-    async fn save_current_pool_meta_unless_withdrawn(&self, idx: usize, running: Option<PoolStatus>) -> Result<()> {
-        match running {
-            Some(running) => self.save_current_pool_meta_checked(&[idx], Some((idx, running))).await,
-            None => self.save_current_pool_meta(&[idx]).await,
-        }
-    }
-
-    async fn save_current_pool_meta_checked(&self, indices: &[usize], running: Option<(usize, PoolStatus)>) -> Result<()> {
+    // A failed record no longer carries its start time. Compare its original
+    // operation with the durable snapshot under the pool metadata write lock.
+    async fn save_current_pool_meta_checked(
+        &self,
+        indices: &[usize],
+        running: Option<(usize, PoolStatus, Option<OffsetDateTime>)>,
+    ) -> Result<()> {
         let mut save_guard = self.pool_meta_save_gate.write().await;
         let (pool_meta_guard, mut snapshot) = self
             .acquire_pool_meta_write_guard(&mut save_guard, "pool metadata save failed")
             .await?;
-        if let Some((idx, running)) = running.as_ref()
-            && snapshot
-                .pools
-                .get(*idx)
-                .is_some_and(|persisted| withdraws_running_decommission(running, persisted))
+        if let Some((idx, running, verified)) = running.as_ref()
+            && snapshot.pools.get(*idx).is_some_and(|persisted| {
+                withdraws_running_decommission(running, persisted)
+                    || verified.is_some_and(|generation| ensure_decommission_generation(&snapshot, *idx, generation).is_err())
+            })
         {
             let mut pool_meta = self.pool_meta.write().await;
             ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata save failed")?;
@@ -17403,7 +17440,10 @@ impl ECStore {
         let active_workers = self.decommission_worker_activity().await;
 
         let mut pool_meta = self.pool_meta.write().await;
-        if merge_pool_status_refresh(&mut pool_meta, persisted, &active_workers) {
+        let movement_before = pool_meta.clone();
+        if merge_pool_status_refresh(&mut pool_meta, persisted, &active_workers)
+            && pool_meta_movement_snapshot_changed(&movement_before, &pool_meta)
+        {
             self.ctx.advance_data_movement_operation_epoch();
         }
     }
@@ -18092,7 +18132,12 @@ impl ECStore {
         }
     }
 
-    async fn retry_decommission_failed_for_operation(&self, idx: usize, owner: &DecommissionCanceler) {
+    async fn retry_decommission_failed_for_operation(
+        &self,
+        idx: usize,
+        owner: &DecommissionCanceler,
+        generation: Option<OffsetDateTime>,
+    ) -> bool {
         let mut attempt = 0usize;
         loop {
             if self
@@ -18101,13 +18146,18 @@ impl ECStore {
                 .is_err()
             {
                 self.release_decommission_canceler_slot(idx, owner).await;
-                return;
+                return false;
             }
-            let Err(err) = self.decommission_failed_for_operation(idx, owner).await else {
-                return;
+            let err = match self.decommission_failed_with_owner(idx, Some(owner), generation).await {
+                Ok(committed) => return committed,
+                Err(Error::OperationCanceled) if generation.is_some() => {
+                    self.release_decommission_canceler_slot(idx, owner).await;
+                    return false;
+                }
+                Err(err) => err,
             };
             if !self.decommission_terminal_retryable_for_operation(idx, owner).await {
-                return;
+                return false;
             }
             attempt += 1;
             warn!(
@@ -22001,13 +22051,31 @@ impl ECStore {
                     let verified_unresolved_entries = match self.check_after_decommission(idx, &rx, generation).await {
                         Ok(verified_entries) => verified_entries,
                         Err(err) => {
+                            let action = post_decommission_check_action(&err);
+                            if action == PostCheckAction::BlockOnMultipart {
+                                // The sweep has dropped its movement read guard. Retry only the
+                                // terminal save and keep the original finding out of the supervisor.
+                                if self
+                                    .retry_decommission_failed_for_operation(idx, canceler, Some(generation))
+                                    .await
+                                {
+                                    error!(
+                                        event = EVENT_DECOMMISSION_STATE,
+                                        component = LOG_COMPONENT_ECSTORE,
+                                        subsystem = LOG_SUBSYSTEM_POOLS,
+                                        state = "routine_failed",
+                                        pool_index = idx,
+                                        error = %format_args!("post-check failed: {err}"),
+                                        "Decommission blocked by multipart upload"
+                                    );
+                                }
+                                return Ok(());
+                            }
                             if is_err_operation_canceled(&err) || rx.is_cancelled() {
                                 return Err(err);
                             }
-                            if is_retryable_post_decommission_check_error(&err) {
-                                let err_msg = err.to_string();
-                                if (err_msg.contains("after decommissioning; first remaining path")
-                                    || err_msg.contains("still contains multipart upload"))
+                            if matches!(action, PostCheckAction::RequeueObjects | PostCheckAction::Retry) {
+                                if action == PostCheckAction::RequeueObjects
                                     && let Ok(all_buckets) = self.get_buckets_to_decommission().await
                                 {
                                     let mut pool_meta = self.pool_meta.write().await;
@@ -22134,25 +22202,36 @@ impl ECStore {
 
     #[tracing::instrument(skip(self))]
     pub async fn decommission_failed(&self, idx: usize) -> Result<()> {
-        self.decommission_failed_with_owner(idx, None).await
+        self.decommission_failed_with_owner(idx, None, None).await.map(|_| ())
     }
 
     async fn decommission_failed_for_operation(&self, idx: usize, owner: &DecommissionCanceler) -> Result<()> {
-        self.decommission_failed_with_owner(idx, Some(owner)).await
+        self.decommission_failed_with_owner(idx, Some(owner), None).await.map(|_| ())
     }
 
-    async fn decommission_failed_with_owner(&self, idx: usize, owner: Option<&DecommissionCanceler>) -> Result<()> {
+    async fn decommission_failed_with_owner(
+        &self,
+        idx: usize,
+        owner: Option<&DecommissionCanceler>,
+        generation: Option<OffsetDateTime>,
+    ) -> Result<bool> {
         let running = self.pool_meta.read().await.pools.get(idx).cloned();
-        self.decommission_failed_with_owner_and_save(idx, owner, self.save_current_pool_meta_unless_withdrawn(idx, running))
-            .await
+        self.decommission_failed_with_owner_and_save(
+            idx,
+            owner,
+            generation,
+            self.save_current_pool_meta_checked(&[idx], running.map(|pool| (idx, pool, generation))),
+        )
+        .await
     }
 
     async fn decommission_failed_with_owner_and_save<SaveFuture>(
         &self,
         idx: usize,
         owner: Option<&DecommissionCanceler>,
+        generation: Option<OffsetDateTime>,
         save_pool_meta: SaveFuture,
-    ) -> Result<()>
+    ) -> Result<bool>
     where
         SaveFuture: Future<Output = Result<()>>,
     {
@@ -22172,10 +22251,16 @@ impl ECStore {
             let previous_pool_meta = pool_meta.clone();
             let Some(changed) =
                 update_decommission_for_operation(cancelers.as_slice(), &mut pool_meta, idx, owner, |pool_meta| {
+                    if let Some(generation) = generation
+                        && (owner.is_some_and(|owner| owner.token().is_cancelled())
+                            || ensure_decommission_generation(pool_meta, idx, generation).is_err())
+                    {
+                        return false;
+                    }
                     pool_meta.decommission_failed_at(idx, terminal_at, rebalance_meta.as_ref())
                 })
             else {
-                return Ok(());
+                return Ok(false);
             };
             let terminal_canceler = if let Some(owner) = owner {
                 Some(owner.clone())
@@ -22243,7 +22328,7 @@ impl ECStore {
             }
         }
 
-        Ok(())
+        Ok(should_reload_pool_meta)
     }
 
     #[tracing::instrument(skip(self))]
@@ -24411,10 +24496,11 @@ impl ECStore {
                         .await
                         .clone()
                         .unwrap_or_else(|| format!("{}/<unknown>", bucket_info.name));
-                    return Err(Error::other(format!(
-                        "at least {versions_found} object(s)/version(s) were found in bucket `{}` after decommissioning; first remaining path `{first_remaining_path}`",
-                        bucket_info.name,
-                    )));
+                    return Err(Error::other(DecommissionPostCheckFinding::ObjectsRemaining {
+                        versions: versions_found,
+                        bucket: bucket_info.name.clone(),
+                        first_path: first_remaining_path,
+                    }));
                 }
             }
         }
@@ -24468,16 +24554,29 @@ impl ECStore {
         // ABBA cycle. Suspension prevents new source uploads after each fence.
         for bucket in bucket_names {
             let lifecycle_guard = self.acquire_bucket_lifecycle_write_lock(bucket).await?;
-            if lifecycle_guard.is_lock_lost() {
-                return Err(Error::other(format!(
-                    "decommission multipart drain lost the bucket lifecycle fence for `{bucket}`"
-                )));
-            }
-            for set in &pool.disk_set {
-                if let Some(upload_path) = set.first_multipart_upload_path_for_decommission(bucket).await? {
-                    return Err(Error::other(format!(
-                        "pool {idx} still contains multipart upload `{upload_path}` for bucket `{bucket}`; resolve it before retrying decommission"
-                    )));
+            let check_fence = || {
+                if lifecycle_guard.is_lock_lost() {
+                    return Err(Error::NamespaceLockQuorumUnavailable {
+                        mode: "decommission_multipart_drain",
+                        bucket: bucket.to_owned(),
+                        object: String::new(),
+                        required: 1,
+                        achieved: 0,
+                    });
+                }
+                Ok(())
+            };
+            check_fence()?;
+            for (set_index, set) in pool.disk_set.iter().enumerate() {
+                let candidate = set.first_multipart_upload_path_for_decommission(bucket).await?;
+                check_fence()?;
+                if let Some((upload_path, bucket)) = candidate {
+                    return Err(Error::other(DecommissionPostCheckFinding::MultipartRemaining {
+                        pool_index: idx,
+                        set_index,
+                        upload_path,
+                        bucket,
+                    }));
                 }
             }
         }
@@ -25602,6 +25701,59 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn non_movement_pool_status_refresh_does_not_advance_scanner_movement_generation() {
+        let (_temp_dirs, store, _other_store) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        crate::services::rebalance::promote_test_pool_meta_to_v2(&store).await;
+        let in_memory = store.pool_meta.read().await.clone();
+        let mut persisted = in_memory.clone();
+        persisted.pools[1].last_update = in_memory.pools[1].last_update + Duration::minutes(1);
+        persisted
+            .save(store.pools.clone())
+            .await
+            .expect("pool metadata without decommission should persist");
+
+        // Simulate a node learning about an expanded pool (1 -> 2 pools) and a newer
+        // non-movement timestamp during status refresh without any decommission state.
+        store.pool_meta.write().await.pools.truncate(1);
+        let epoch_before = store.ctx.data_movement_operation_epoch();
+        let generation_before = store.scanner_data_movement_generation();
+        store
+            .pool_status_meta_snapshot()
+            .await
+            .expect("non-movement pool status refresh should succeed");
+
+        assert_eq!(store.pool_meta.read().await.pools.len(), 2);
+        assert_eq!(
+            store.ctx.data_movement_operation_epoch(),
+            epoch_before,
+            "a pure capacity expansion or timestamp-only pool status refresh must not advance data movement epoch"
+        );
+        assert_eq!(
+            store.scanner_data_movement_generation(),
+            generation_before,
+            "a pure capacity expansion refresh must not fabricate a scanner data-movement generation"
+        );
+
+        let mut expanded = persisted.clone();
+        expanded.pools.push(PoolStatus {
+            id: 2,
+            cmd_line: "http://expanded-pool-2:9000/data/rustfs{1...4}".to_string(),
+            last_update: persisted.pools[1].last_update,
+            decommission: None,
+        });
+        assert!(!pool_meta_movement_snapshot_changed(&in_memory, &expanded));
+
+        let mut with_decommission = expanded.clone();
+        with_decommission.pools[2].last_update += Duration::minutes(1);
+        with_decommission.pools[2].decommission = Some(PoolDecommissionInfo {
+            items_decommissioned: 1,
+            ..Default::default()
+        });
+        assert!(pool_meta_movement_snapshot_changed(&in_memory, &with_decommission));
+    }
+
     /// A two-pool store whose pool 0 can start decommissioning onto pool 1.
     pub(super) async fn startable_decommission_store() -> (Vec<tempfile::TempDir>, Arc<ECStore>, Arc<ECStore>) {
         let (temp_dirs, store, other_store) =
@@ -26231,7 +26383,7 @@ mod tests {
                 });
             }
             let err = peer
-                .decommission_failed_with_owner(0, None)
+                .decommission_failed(0)
                 .await
                 .expect_err("a withdrawn decommission must not be marked failed");
             assert!(matches!(err, Error::OperationCanceled), "{err:?}");
@@ -26313,10 +26465,7 @@ mod tests {
             .persist_decommission_unresolved_entry(0, first, test_unresolved_entry("object", first))
             .await
             .expect("the unresolved entry should persist");
-        store
-            .decommission_failed_with_owner(0, None)
-            .await
-            .expect("the first attempt should fail");
+        store.decommission_failed(0).await.expect("the first attempt should fail");
         let failed = persisted_pool_zero(store).await;
         assert!(
             failed
@@ -26425,10 +26574,7 @@ mod tests {
             saved.expect_err("the entry's own save should fail");
             assert_eq!(remaining, 0, "every write attempt must have hit the injected conflict");
 
-            store
-                .decommission_failed_with_owner(0, None)
-                .await
-                .expect("the failure mark should persist");
+            store.decommission_failed(0).await.expect("the failure mark should persist");
             let failed = persisted_pool_zero(&store).await;
             let info = failed.decommission.as_ref().expect("the failed record should persist");
             assert!(info.failed, "{failed:?}");
@@ -26454,7 +26600,7 @@ mod tests {
                     .await
                     .expect_err("a peer must not record entries for a rolled back retry");
                 let err = peer
-                    .decommission_failed_with_owner(0, None)
+                    .decommission_failed(0)
                     .await
                     .expect_err("a peer must not mark a rolled back retry failed");
                 assert!(matches!(err, Error::OperationCanceled), "{err:?}");
@@ -26529,6 +26675,44 @@ mod tests {
                 .await
                 .expect_err("a worker of a replaced generation must stop at its checkpoint");
             assert!(matches!(err, Error::OperationCanceled), "{err:?}");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn decommission_multipart_blocked_cannot_overwrite_a_newer_durable_generation() {
+        run_decommission_start_test("decommission_multipart_blocked_cannot_overwrite_a_newer_durable_generation", || async {
+            let (_dirs, store, peer) = startable_decommission_store().await;
+            store
+                .save_current_pool_meta_for_decommission_start(&[0], Vec::new())
+                .await
+                .expect("start");
+            peer.reload_pool_meta().await.expect("read original generation");
+            let generation = peer.active_decommission_generation(0).await.expect("running on peer");
+            let owner = DecommissionCanceler::new(CancellationToken::new());
+            peer.decommission_cancelers.write().await[0] = Some(owner.clone());
+            let later = generation + Duration::milliseconds(1);
+            {
+                let mut meta = store.pool_meta.write().await;
+                meta.pools[0].last_update = later;
+                meta.pools[0].decommission.as_mut().expect("active").start_time = Some(later);
+            }
+            store.save_current_pool_meta_for_test(&[0]).await.expect("save replacement");
+            assert!(
+                !peer
+                    .retry_decommission_failed_for_operation(0, &owner, Some(generation))
+                    .await
+            );
+            assert!(!owner.is_active());
+            assert_eq!(peer.active_decommission_generation(0).await.expect("adopt replacement"), later);
+            assert_eq!(
+                persisted_pool_zero(&store)
+                    .await
+                    .decommission
+                    .expect("still running")
+                    .start_time,
+                Some(later)
+            );
         });
     }
 
@@ -28377,6 +28561,72 @@ mod tests {
             .get_object_info(&bucket, multipart_object, &ObjectOptions::default())
             .await
             .expect("single-pool completed MPU must remain readable");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn decommission_multipart_blocked_stops_the_local_queue() {
+        run_decommission_start_test("decommission_multipart_blocked_stops_the_local_queue", || async {
+            let (_dirs, store, peer) = crate::services::rebalance::test_three_pool_stores_with_isolated_node_contexts(None).await;
+            let bucket = format!("queue-mpu-{}", uuid::Uuid::new_v4());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create source bucket");
+            {
+                let guard = store
+                    .acquire_bucket_lifecycle_read_lock(&bucket)
+                    .await
+                    .expect("protect upload creation");
+                let mut opts = ObjectOptions {
+                    expected_bucket_incarnation_id: Some(store.bucket_incarnation_id(&bucket).await.expect("bucket incarnation")),
+                    ..Default::default()
+                };
+                opts.add_bucket_lifecycle_lock_guard(&guard);
+                store.pools[0]
+                    .new_multipart_upload(&bucket, "pending.bin", &opts)
+                    .await
+                    .expect("start source upload");
+            }
+            let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+            set_decommission_capacity_info_overrides_for_test(
+                store.id,
+                vec![vec![
+                    DecommissionPoolCapacityInfo::for_test(0, layout, 0, 64 << 20, 64 << 20),
+                    DecommissionPoolCapacityInfo::for_test(1, layout, 0, 64 << 20, 64 << 20),
+                    DecommissionPoolCapacityInfo::for_test(2, layout, 1 << 30, 1 << 30, 0),
+                ]],
+            );
+            store
+                .save_current_pool_meta_for_decommission_start(
+                    &[0, 1],
+                    vec![DecomBucketInfo {
+                        name: bucket,
+                        ..Default::default()
+                    }],
+                )
+                .await
+                .expect("queue two retiring pools");
+            let rx = CancellationToken::new();
+            let bound = bind_decommission_cancelers(&[0, 1], &rx, store.decommission_cancelers.write().await.as_mut_slice());
+            let worker = spawn_decommission_index_cancelers(
+                store.clone(),
+                rx,
+                guard_decommission_cancelers(bound),
+                Arc::new(Semaphore::new(1)),
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(90), worker)
+                .await
+                .expect("the blocked source must stop the queue")
+                .expect("finish the local queue");
+            assert!(store.decommission_cancelers.read().await.iter().all(Option::is_none));
+            peer.reload_pool_meta().await.expect("load both terminal states");
+            let meta = peer.pool_meta.read().await;
+            assert!(meta.pools[0].decommission.as_ref().expect("blocked source").failed);
+            let successor = meta.pools[1].decommission.as_ref().expect("successor");
+            assert!(successor.canceled && !successor.failed && !successor.complete);
+            assert_eq!(successor.items_decommissioned, 0);
+        });
     }
 
     #[tokio::test]
@@ -40238,7 +40488,7 @@ mod pools_tests {
             .check_after_decommission(0, &rx, generation)
             .await
             .expect_err("an uncommitted bucket must prevent completion");
-        assert!(super::is_retryable_post_decommission_check_error(&err), "{err:?}");
+        assert_eq!(super::post_decommission_check_action(&err), super::PostCheckAction::Retry, "{err:?}");
         for file in [BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE] {
             let path = format!("{BUCKET_META_PREFIX}/{bucket}/{file}");
             assert!(
@@ -40258,13 +40508,43 @@ mod pools_tests {
     }
 
     #[test]
+    fn decommission_multipart_blocked_does_not_retry_from_diagnostic_text() {
+        let error = Error::other(
+            "pool 0 still contains multipart upload `sha/upload` for bucket `photos`; resolve it before retrying decommission",
+        );
+        assert_eq!(super::post_decommission_check_action(&error), super::PostCheckAction::Fail);
+        let error = Error::other("after decommissioning; first remaining path `photos/key`");
+        assert_eq!(super::post_decommission_check_action(&error), super::PostCheckAction::Fail);
+    }
+
+    #[test]
+    fn decommission_multipart_blocked_classifies_findings_before_path_text() {
+        use super::{DecommissionPostCheckFinding, PostCheckAction, post_decommission_check_action};
+
+        let upload = Error::other(DecommissionPostCheckFinding::MultipartRemaining {
+            pool_index: 0,
+            set_index: 1,
+            upload_path: "sha/connection reset".to_owned(),
+            bucket: None,
+        });
+        assert_eq!(post_decommission_check_action(&upload), PostCheckAction::BlockOnMultipart);
+        let objects = Error::other(DecommissionPostCheckFinding::ObjectsRemaining {
+            bucket: "photos".to_owned(),
+            versions: 1,
+            first_path: "photos/injected still contains multipart upload".to_owned(),
+        });
+        assert_eq!(post_decommission_check_action(&objects), PostCheckAction::RequeueObjects);
+        assert_eq!(post_decommission_check_action(&Error::ErasureReadQuorum), PostCheckAction::Retry);
+    }
+
+    #[test]
     fn decommission_final_sweep_retries_only_bucket_snapshot_and_listing_races() {
-        use super::{decommission_bucket_check_error, is_retryable_post_decommission_check_error};
+        use super::{PostCheckAction, decommission_bucket_check_error, post_decommission_check_action};
 
         let bucket = "bucket-a";
         for err in [Error::BucketNotFound(bucket.to_owned()), Error::PreconditionFailed] {
             let err = decommission_bucket_check_error(bucket, err);
-            assert!(is_retryable_post_decommission_check_error(&err));
+            assert_eq!(post_decommission_check_action(&err), PostCheckAction::Retry);
             assert!(!super::is_transient_decommission_infra_error(&err));
         }
         for err in [
@@ -40274,12 +40554,15 @@ mod pools_tests {
         ] {
             let err = resolve_decommission_check_after_list_result(bucket, Err(err), None)
                 .expect_err("a missing bucket cannot prove that the sweep completed");
-            assert!(is_retryable_post_decommission_check_error(&err));
+            assert_eq!(post_decommission_check_action(&err), PostCheckAction::Retry);
         }
         for err in [Error::FileCorrupt, Error::DiskNotFound] {
-            assert!(!is_retryable_post_decommission_check_error(&decommission_bucket_check_error(bucket, err)));
+            assert_eq!(
+                post_decommission_check_action(&decommission_bucket_check_error(bucket, err)),
+                PostCheckAction::Fail
+            );
         }
-        assert!(!is_retryable_post_decommission_check_error(&Error::PreconditionFailed));
+        assert_eq!(post_decommission_check_action(&Error::PreconditionFailed), PostCheckAction::Fail);
         let err = resolve_decommission_check_after_list_result(RUSTFS_META_BUCKET, Err(Error::FileNotFound), None)
             .expect_err("a missing internal prefix is not a user bucket deletion");
         assert!(matches!(err, Error::FileNotFound));
@@ -47135,7 +47418,9 @@ mod pools_tests {
         let store = decommission_worker_test_store(pool_meta, vec![Some(canceler.clone())]);
 
         store
-            .decommission_failed_with_owner_and_save(0, Some(&canceler), async { Err(Error::SlowDown) })
+            .decommission_failed_with_owner_and_save(0, Some(&canceler), Some(OffsetDateTime::UNIX_EPOCH), async {
+                Err(Error::SlowDown)
+            })
             .await
             .expect_err("injected terminal save failure should be returned");
 
@@ -47158,10 +47443,11 @@ mod pools_tests {
         }
         assert!(store.decommission_terminal_retryable_for_operation(0, &canceler).await);
 
-        store
-            .decommission_failed_with_owner_and_save(0, Some(&canceler), async { Ok(()) })
+        let committed = store
+            .decommission_failed_with_owner_and_save(0, Some(&canceler), Some(OffsetDateTime::UNIX_EPOCH), async { Ok(()) })
             .await
             .expect("terminal retry should commit");
+        assert!(committed);
 
         let pool_meta = store.pool_meta.read().await;
         assert!(
@@ -47339,6 +47625,49 @@ mod pools_tests {
             !super::matches_single_pool_path_promotion("/data1 /data2", &multi_host_pool),
             "multi-host URL pool must not match single-host path promotion"
         );
+    }
+
+    #[tokio::test]
+    async fn decommission_multipart_blocked_cannot_fail_a_replacement_or_canceled_operation() {
+        let generation = OffsetDateTime::UNIX_EPOCH;
+        for (replaced, canceled) in [(true, false), (false, true), (false, false)] {
+            let current = DecommissionCanceler::new(CancellationToken::new());
+            let stale = DecommissionCanceler::new(CancellationToken::new());
+            let owner = if replaced { &stale } else { &current };
+            if canceled {
+                owner.cancel();
+            }
+            let verified = if replaced || canceled {
+                generation
+            } else {
+                generation - time::Duration::seconds(1)
+            };
+            let meta = PoolMeta {
+                pools: vec![decommission_test_pool_status(
+                    0,
+                    Some(PoolDecommissionInfo {
+                        start_time: Some(generation),
+                        ..Default::default()
+                    }),
+                )],
+                ..Default::default()
+            };
+            let store = decommission_worker_test_store(meta, vec![Some(current.clone())]);
+            let changed = store
+                .decommission_failed_with_owner_and_save(0, Some(owner), Some(verified), async {
+                    panic!("a stale post-check must not write pool metadata");
+                })
+                .await
+                .expect("skip an obsolete post-check");
+            assert!(!changed);
+            let meta = store.pool_meta.read().await;
+            let info = meta.pools[0].decommission.as_ref().expect("active record");
+            assert_eq!(info.start_time, Some(generation));
+            assert!(!info.failed);
+            if replaced {
+                assert!(current.is_active());
+            }
+        }
     }
 
     #[tokio::test]

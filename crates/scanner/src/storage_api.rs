@@ -535,6 +535,9 @@ pub(crate) trait ScannerStorage:
     async fn setup_is_dist_erasure(&self) -> bool;
     async fn setup_is_erasure_sd(&self) -> bool;
     async fn list_bucket_for_scanner(&self, opts: &storage_contracts::BucketOptions) -> EcstoreResultType<ScannerBucketListing>;
+    async fn heal_divergent_bucket_for_scanner(&self, _bucket: &str) -> EcstoreResultType<bool> {
+        Ok(false)
+    }
     fn all_set_disks(&self) -> Vec<Arc<EcstoreSetDisks>>;
     async fn scanner_pause_backlog_writable_set_disks(&self) -> Vec<Arc<EcstoreSetDisks>>;
     async fn save_scanner_pause_backlog_replica_for_membership(
@@ -639,6 +642,10 @@ impl ScannerStorage for EcstoreStore {
 
     async fn list_bucket_for_scanner(&self, opts: &storage_contracts::BucketOptions) -> EcstoreResultType<ScannerBucketListing> {
         EcstoreStore::list_bucket_for_scanner(self, opts).await
+    }
+
+    async fn heal_divergent_bucket_for_scanner(&self, bucket: &str) -> EcstoreResultType<bool> {
+        EcstoreStore::heal_divergent_bucket_for_scanner(self, bucket).await
     }
 
     fn all_set_disks(&self) -> Vec<Arc<EcstoreSetDisks>> {

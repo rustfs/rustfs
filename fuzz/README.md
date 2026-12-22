@@ -41,6 +41,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises archive entry path normalization, prefix application, and bucket-namespace containment checks.
 - `path_containment`
   - Exercises object-path acceptance and containment invariants using public path helpers.
+- `fuzz_usage_observation`
+  - Replays hot-bucket observations through the production usage decoder, verifier and Admin projection (#10810). Every valid first observation has a paired invalid control. Covers old incarnations, incomplete pool coverage, plan and epoch changes, and counter overflow. Display estimates must never become authoritative. Run the deterministic matrix with `cargo test --manifest-path fuzz/Cargo.toml --no-default-features --features rustfs-data-usage --lib usage_observation`. This target covers storage metadata. The two Admin HTTP routes and the browser are tested in [auto-testing #366](https://github.com/rustfs/auto-testing/pull/366).
 - `heal_admission`
   - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease. The core harness also mutates durable replacement generation records and checks that only an exact legacy timeout with matching scope and exhausted rebuild budget is eligible for a guarded retry.
 - `local_metadata`

@@ -1283,7 +1283,10 @@ where
 
         if let Some(claims) = opts.claims {
             for (k, v) in claims.iter() {
-                if k != SESSION_POLICY_NAME_EXTRACTED && !m.contains_key(k) {
+                if k != SESSION_POLICY_NAME_EXTRACTED
+                    && k != rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM
+                    && !m.contains_key(k)
+                {
                     m.insert(k.to_owned(), v.to_owned());
                 }
             }
@@ -3549,7 +3552,7 @@ fn merge_derived_service_account_claims(
         target_claims.remove("groups");
     }
     for (key, value) in source_claims {
-        if key != "exp" {
+        if key != "exp" && key != rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM {
             target_claims.insert(key.clone(), value.clone());
         }
     }
@@ -3725,6 +3728,47 @@ mod tests {
     use rustfs_credentials::{Credentials, init_global_action_credentials};
     use rustfs_policy::auth::{UserIdentity, get_new_credentials_with_metadata};
     use rustfs_policy::policy::Args;
+
+    #[test]
+    fn service_account_credentials_strip_the_session_only_mfa_claim() {
+        use rustfs_policy::policy::variables::{MFA_VERIFIED_CLAIM, multi_factor_auth_present};
+
+        let opts = NewServiceAccountOpts {
+            session_policy: None,
+            access_key: String::new(),
+            secret_key: String::new(),
+            name: None,
+            description: None,
+            expiration: None,
+            allow_site_replicator_account: false,
+            claims: Some(HashMap::from([
+                (MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true)),
+                ("custom".to_string(), Value::String("value".to_string())),
+            ])),
+            status: None,
+        };
+        let created = IamSys::<StsTestMockStore>::service_account_credentials("parent-user", None, opts)
+            .expect("service account credentials build");
+        let claims = get_claims_from_token_with_secret_allow_missing_exp(&created.session_token, &created.secret_key)
+            .expect("decode service account claims");
+        assert!(!claims.contains_key(MFA_VERIFIED_CLAIM), "static accounts never persist the MFA marker");
+        assert_eq!(claims.get("custom"), Some(&Value::String("value".to_string())));
+        assert!(!multi_factor_auth_present(&claims));
+
+        let mut target = HashMap::new();
+        let source = HashMap::from([
+            ("exp".to_string(), Value::Number(4_102_444_800u64.into())),
+            (MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true)),
+            ("parent".to_string(), Value::String("parent-user".to_string())),
+        ]);
+        merge_derived_service_account_claims(&mut target, &source, None).expect("derived claims merge");
+        assert!(!target.contains_key("exp"));
+        assert!(
+            !target.contains_key(MFA_VERIFIED_CLAIM),
+            "derived service accounts drop the source MFA marker"
+        );
+        assert!(!multi_factor_auth_present(&target));
+    }
 
     #[test]
     #[allow(deprecated)]
