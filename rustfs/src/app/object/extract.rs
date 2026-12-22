@@ -2340,7 +2340,8 @@ impl DefaultObjectUsecase {
     ) -> futures::future::BoxFuture<'_, S3Result<PutObjectWriteOutput>> {
         async move {
         let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectCreatedPut, S3Operation::PutObject)
-            .suppress_event();
+            .suppress_event()
+            .with_detached_mutation_owner(DetachedMutationOwnerGuard::acquire());
         let request_context = helper.request_context_or_from_view(&envelope.audit_view());
         let is_post_object = envelope.post_object().is_some() || envelope.is_gateway_post();
         let extract_options = resolve_put_object_extract_options(envelope.headers())?;
