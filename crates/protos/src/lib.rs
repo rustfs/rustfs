@@ -5505,6 +5505,125 @@ mod tests {
         assert_eq!(decoded.protocol_version, 0);
     }
 
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct GetLiveEventsRequestV1 {
+        #[prost(uint64, tag = "1")]
+        after_sequence: u64,
+        #[prost(uint32, tag = "2")]
+        limit: u32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct GetLiveEventsResponseV1 {
+        #[prost(bool, tag = "1")]
+        success: bool,
+        #[prost(bytes = "vec", tag = "2")]
+        events: Vec<u8>,
+        #[prost(uint64, tag = "3")]
+        next_sequence: u64,
+        #[prost(bool, tag = "4")]
+        truncated: bool,
+        #[prost(string, optional, tag = "5")]
+        error_info: Option<String>,
+    }
+
+    #[test]
+    fn get_live_events_request_remains_rolling_upgrade_compatible() {
+        let current = proto_gen::node_service::GetLiveEventsRequest {
+            after_sequence: 42,
+            limit: 128,
+            supports_reset_replay: true,
+            incarnation_id: "incarnation-a".to_string(),
+            head_only: true,
+        };
+        let encoded = current.encode_to_vec();
+        let legacy = GetLiveEventsRequestV1::decode(encoded.as_slice()).expect("v1 server should ignore new request fields");
+        assert_eq!((legacy.after_sequence, legacy.limit), (42, 128));
+
+        let legacy_encoded = GetLiveEventsRequestV1 {
+            after_sequence: 7,
+            limit: 256,
+        }
+        .encode_to_vec();
+        let decoded = proto_gen::node_service::GetLiveEventsRequest::decode(legacy_encoded.as_slice())
+            .expect("new server should accept a v1 request");
+        assert_eq!(decoded.after_sequence, 7);
+        assert_eq!(decoded.limit, 256);
+        assert!(
+            !decoded.supports_reset_replay,
+            "pre-change listeners must not enable reset replay by default"
+        );
+        assert!(decoded.incarnation_id.is_empty());
+        assert!(!decoded.head_only);
+
+        // Lock the additive field numbers: supports_reset_replay = 3,
+        // incarnation_id = 4, head_only = 5.
+        let new_only = proto_gen::node_service::GetLiveEventsRequest {
+            after_sequence: 0,
+            limit: 0,
+            supports_reset_replay: true,
+            incarnation_id: "id".to_string(),
+            head_only: true,
+        }
+        .encode_to_vec();
+        assert_eq!(new_only, vec![0x18, 0x01, 0x22, 0x02, b'i', b'd', 0x28, 0x01]);
+    }
+
+    #[test]
+    fn get_live_events_response_remains_rolling_upgrade_compatible() {
+        let current = proto_gen::node_service::GetLiveEventsResponse {
+            success: true,
+            events: vec![1_u8, 2, 3].into(),
+            next_sequence: 42,
+            truncated: true,
+            error_info: Some("detail".to_string()),
+            gap: true,
+            incarnation_id: "incarnation-a".to_string(),
+            supports_reset_replay: true,
+        };
+        let encoded = current.encode_to_vec();
+        let legacy = GetLiveEventsResponseV1::decode(encoded.as_slice()).expect("v1 caller should ignore new response fields");
+        assert!(legacy.success);
+        assert_eq!(legacy.events, vec![1, 2, 3]);
+        assert_eq!(legacy.next_sequence, 42);
+        assert!(legacy.truncated);
+        assert_eq!(legacy.error_info.as_deref(), Some("detail"));
+
+        let legacy_encoded = GetLiveEventsResponseV1 {
+            success: true,
+            events: Vec::new(),
+            next_sequence: 9,
+            truncated: false,
+            error_info: None,
+        }
+        .encode_to_vec();
+        let decoded = proto_gen::node_service::GetLiveEventsResponse::decode(legacy_encoded.as_slice())
+            .expect("new caller should accept a v1 response");
+        assert!(decoded.success);
+        assert_eq!(decoded.next_sequence, 9);
+        assert!(!decoded.gap, "pre-change responses lack gap");
+        assert!(decoded.incarnation_id.is_empty(), "pre-change responses lack an incarnation id");
+        assert!(
+            !decoded.supports_reset_replay,
+            "pre-change responders must not be treated as reset-replay capable"
+        );
+
+        // Lock the additive field numbers: gap = 6, incarnation_id = 7,
+        // supports_reset_replay = 8.
+        let new_only = proto_gen::node_service::GetLiveEventsResponse {
+            success: false,
+            events: Default::default(),
+            next_sequence: 0,
+            truncated: false,
+            error_info: None,
+            gap: true,
+            incarnation_id: "id".to_string(),
+            supports_reset_replay: true,
+        }
+        .encode_to_vec();
+        assert_eq!(new_only, vec![0x30, 0x01, 0x3a, 0x02, b'i', b'd', 0x40, 0x01]);
+    }
+
     use crate::compat_manifest::{CompatPayloadField, REQUEST_COMPAT_SEND_SITES, RESPONSE_COMPAT_SEND_SITES, RequestJsonPolicy};
 
     fn proto_bin_json_fields(message_suffix: &str) -> Vec<CompatPayloadField> {
