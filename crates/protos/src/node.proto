@@ -1560,3 +1560,25 @@ service TierMutationControlService {
   rpc CommitTierMutation(TierMutationCommitRequest) returns (TierMutationControlResponse) {};
   rpc AbortTierMutation(TierMutationAbortRequest) returns (TierMutationControlResponse) {};
 }
+
+// Separate codec limits keep metadata streams independent of bulk unary messages.
+service ReadVersionService {
+  rpc ReadVersionStream(stream ReadVersionStreamRequest) returns (stream ReadVersionStreamResponse); // auth-policy: streaming
+}
+
+message ReadVersionStreamRequest {
+  uint64 request_id = 1;
+  ReadVersionRequest request = 2;
+  uint32 timeout_ms = 3;
+}
+
+message ReadVersionStreamResponse {
+  uint64 request_id = 1;
+  oneof result {
+    ReadVersionResponse response = 2;
+    uint32 ready_version = 3; // First frame only, with request_id zero.
+    bool too_large = 4;
+    bool busy = 5;
+    bool timed_out = 6;
+  }
+}

@@ -51,6 +51,11 @@ fn replay_checked_in_corpus(target: &str, exercise: fn(&[u8])) {
 }
 
 #[test]
+fn smoke_fuzz_usage_observation() {
+    replay_checked_in_corpus("fuzz_usage_observation", rustfs_fuzz::fuzz_usage_observation);
+}
+
+#[test]
 fn smoke_fuzz_compression_stream() {
     replay_checked_in_corpus("fuzz_compression_stream", rustfs_fuzz::fuzz_compression_stream);
 }
@@ -980,5 +985,18 @@ fn smoke_fuzz_multipart_list_parts_quorum_issue_10678() {
     }
     for input in synthetic_corpus(0x1067_8EC2_EC04, 128) {
         rustfs_fuzz::fuzz_multipart_list_parts_quorum(&input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_usage_cache_pages_issue_10746() {
+    let mut seeds = synthetic_corpus(0x1074_6BA0_CAFE, 128);
+    let mut valid_prefix = b"\x83\xa7pagesV1".to_vec();
+    valid_prefix.extend_from_slice(&[0x82, 0xa4, b'b', b'o', b'd', b'y', 0xa6, b'I', b'n', b'l', b'i', b'n', b'e']);
+    seeds.push(valid_prefix);
+    seeds.push(vec![0xAB; 32 * 4]);
+    seeds.push(vec![0xCD; 32 * 129]);
+    for input in &seeds {
+        rustfs_fuzz::fuzz_usage_cache_pages(input);
     }
 }

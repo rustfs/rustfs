@@ -22,7 +22,11 @@ use rustfs_s3_types::{S3ErrorCode, S3Result};
 
 const RESTORE_SUSPENDED_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn restore_for_one_day(usecase: &DefaultObjectUsecase, bucket: &str, key: &str) -> S3Result<RestoreObjectOutput> {
+async fn restore_for_one_day(
+    usecase: &DefaultObjectUsecase,
+    bucket: &str,
+    key: &str,
+) -> S3Result<(RestoreObjectOutput, http::StatusCode)> {
     Box::pin(usecase.execute_restore_object_owned(
         request_envelope(Method::POST, HeaderMap::new()),
         bucket.to_owned(),
@@ -154,9 +158,10 @@ async fn restore_object_usecase_reports_ongoing_conflict() {
     backend.clear_op_log().await;
     let get_barrier = backend.arm_get_barrier().await;
 
-    restore_for_one_day(&usecase, &bucket, object)
+    let (_, status) = restore_for_one_day(&usecase, &bucket, object)
         .await
         .expect("restore request should be accepted");
+    assert_eq!(status, http::StatusCode::ACCEPTED);
 
     get_barrier.wait_until_paused().await;
 

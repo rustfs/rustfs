@@ -789,14 +789,6 @@ pub struct MrfReplicateEntry {
     pub carried_replication_generation: Option<ReplicationGenerationSnapshot>,
 }
 
-impl MrfReplicateEntry {
-    pub fn carried_generation_matches(&self, generation: &ReplicationGenerationSnapshot) -> bool {
-        self.carried_replication_generation
-            .as_ref()
-            .is_some_and(|carried| !carried.invalid && !generation.invalid && carried == generation)
-    }
-}
-
 fn retry_count_to_mrf(retry_count: u32) -> i32 {
     i32::try_from(retry_count).unwrap_or(i32::MAX)
 }

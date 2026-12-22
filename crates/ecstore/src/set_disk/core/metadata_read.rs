@@ -135,6 +135,14 @@ impl MetadataReadResult {
         self.slots.iter().any(|slot| matches!(slot.result, Some(Err(_))))
     }
 
+    // Admission pressure leaves the slot unavailable but says nothing about
+    // its metadata. Inspect observations before grace tails become timeouts.
+    pub(in crate::set_disk) fn has_repair_evidence(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(&slot.result, Some(Err(error)) if !matches!(error, DiskError::DiskOngoingReq)))
+    }
+
     /// Legacy quorum/layout helpers still require aligned slices. Only this
     /// boundary produces their empty placeholders; the scheduler and reducer
     /// never infer a response from a default `FileInfo` or a missing error.
@@ -361,6 +369,17 @@ async fn read_version_via_coalescer(
     batching: MetadataBatching,
 ) -> disk::error::Result<FileInfo> {
     if !batching.enabled() {
+        if batching == MetadataBatching::Get
+            && opts.read_data
+            && !opts.healing
+            && matches!(disk.as_ref(), Disk::Remote(_))
+            && let Ok(mode @ (rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)) =
+                rustfs_protos::ReadStreamMode::configured()
+        {
+            return crate::cluster::rpc::read_version_stream::GET_MODE
+                .scope(mode, disk.read_version(org_bucket, bucket, object, version_id, opts))
+                .await;
+        }
         #[cfg(feature = "diagnostic-read-version-caller")]
         return crate::cluster::rpc::runtime_sources::with_read_version_request_caller_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::MetadataRead,
@@ -2538,6 +2557,34 @@ mod quorum_grace_tests {
     use super::*;
 
     #[test]
+    fn busy_metadata_slots_preserve_quorum_errors_without_requesting_repair() {
+        let mut read = MetadataReadResult {
+            slots: MetadataReadResult::pending(4),
+            diagnostics: MetadataFanoutDiagnostics::default(),
+            quorum_grace_elapsed: false,
+            condition_stopped: false,
+            verified_inline_body: None,
+        };
+        for slot in &mut read.slots[..3] {
+            slot.result = Some(Ok(FileInfo::default()));
+        }
+        read.slots[3].result = Some(Err(DiskError::DiskOngoingReq));
+        assert!(read.is_complete());
+        assert!(read.has_disk_error());
+        assert!(!read.has_repair_evidence());
+        for error in [
+            DiskError::FileNotFound,
+            DiskError::FileVersionNotFound,
+            DiskError::FileCorrupt,
+        ] {
+            read.slots[1].result = Some(Err(error));
+            assert!(read.has_repair_evidence());
+        }
+        let (_, errors, _) = read.into_legacy();
+        assert_eq!(errors, vec![None, Some(DiskError::FileCorrupt), None, Some(DiskError::DiskOngoingReq)]);
+    }
+
+    #[test]
     fn cancelled_quorum_tail_is_unavailable_without_triggering_read_repair() {
         let mut slots = MetadataReadResult::pending(4);
         for slot in &mut slots[..3] {
@@ -2552,8 +2599,10 @@ mod quorum_grace_tests {
         };
         assert!(!read.is_complete());
         assert!(!read.has_disk_error());
+        assert!(!read.has_repair_evidence());
         read.slots[0].result = Some(Err(DiskError::FileCorrupt));
         assert!(read.has_disk_error());
+        assert!(read.has_repair_evidence());
         let (_, errors, _) = read.into_legacy();
         assert_eq!(errors, vec![Some(DiskError::FileCorrupt), None, None, Some(DiskError::Timeout)]);
     }

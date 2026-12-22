@@ -1126,7 +1126,7 @@ where
             let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
                 return Err(IamError::NoSuchUser(name.to_string()));
             };
-            if u.credentials.is_temp() {
+            if u.credentials.is_temp() && !u.credentials.is_service_account() {
                 Ok((true, u.credentials.parent_user.clone()))
             } else {
                 Ok((false, String::new()))
@@ -1283,7 +1283,10 @@ where
 
         if let Some(claims) = opts.claims {
             for (k, v) in claims.iter() {
-                if k != SESSION_POLICY_NAME_EXTRACTED && !m.contains_key(k) {
+                if k != SESSION_POLICY_NAME_EXTRACTED
+                    && k != rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM
+                    && !m.contains_key(k)
+                {
                     m.insert(k.to_owned(), v.to_owned());
                 }
             }
@@ -3549,7 +3552,7 @@ fn merge_derived_service_account_claims(
         target_claims.remove("groups");
     }
     for (key, value) in source_claims {
-        if key != "exp" {
+        if key != "exp" && key != rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM {
             target_claims.insert(key.clone(), value.clone());
         }
     }
@@ -3725,6 +3728,47 @@ mod tests {
     use rustfs_credentials::{Credentials, init_global_action_credentials};
     use rustfs_policy::auth::{UserIdentity, get_new_credentials_with_metadata};
     use rustfs_policy::policy::Args;
+
+    #[test]
+    fn service_account_credentials_strip_the_session_only_mfa_claim() {
+        use rustfs_policy::policy::variables::{MFA_VERIFIED_CLAIM, multi_factor_auth_present};
+
+        let opts = NewServiceAccountOpts {
+            session_policy: None,
+            access_key: String::new(),
+            secret_key: String::new(),
+            name: None,
+            description: None,
+            expiration: None,
+            allow_site_replicator_account: false,
+            claims: Some(HashMap::from([
+                (MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true)),
+                ("custom".to_string(), Value::String("value".to_string())),
+            ])),
+            status: None,
+        };
+        let created = IamSys::<StsTestMockStore>::service_account_credentials("parent-user", None, opts)
+            .expect("service account credentials build");
+        let claims = get_claims_from_token_with_secret_allow_missing_exp(&created.session_token, &created.secret_key)
+            .expect("decode service account claims");
+        assert!(!claims.contains_key(MFA_VERIFIED_CLAIM), "static accounts never persist the MFA marker");
+        assert_eq!(claims.get("custom"), Some(&Value::String("value".to_string())));
+        assert!(!multi_factor_auth_present(&claims));
+
+        let mut target = HashMap::new();
+        let source = HashMap::from([
+            ("exp".to_string(), Value::Number(4_102_444_800u64.into())),
+            (MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true)),
+            ("parent".to_string(), Value::String("parent-user".to_string())),
+        ]);
+        merge_derived_service_account_claims(&mut target, &source, None).expect("derived claims merge");
+        assert!(!target.contains_key("exp"));
+        assert!(
+            !target.contains_key(MFA_VERIFIED_CLAIM),
+            "derived service accounts drop the source MFA marker"
+        );
+        assert!(!multi_factor_auth_present(&target));
+    }
 
     #[test]
     #[allow(deprecated)]
@@ -6766,6 +6810,81 @@ mod tests {
             .await
             .expect("service-account lookup remains available");
         assert_eq!(service.access_key, created.access_key);
+    }
+
+    #[tokio::test]
+    async fn service_accounts_are_not_classified_or_listed_as_temp_users() {
+        ensure_test_global_credentials();
+
+        let iam_sys = test_iam_sys().await;
+        let parent_user = "sts-fallback-test-parent";
+        let (service_account, _) = iam_sys
+            .new_service_account(parent_user, None, NewServiceAccountOpts::default())
+            .await
+            .expect("non-expiring service account should be created");
+        let service_account = iam_sys
+            .get_user(&service_account.access_key)
+            .await
+            .expect("created service account should be cached")
+            .credentials;
+        assert!(
+            service_account.is_service_account(),
+            "fixture must be a non-expiring service account with a session token"
+        );
+        assert!(
+            service_account.is_temp(),
+            "Credentials::is_temp still describes session-token shape; callers must pair it with is_service_account"
+        );
+
+        let (is_temp, resolved_parent) = iam_sys
+            .is_temp_user(&service_account.access_key)
+            .await
+            .expect("service account temp classification should resolve");
+        assert!(!is_temp, "service account must not be classified as a temporary user");
+        assert!(resolved_parent.is_empty());
+        let (manager_is_temp, manager_parent) = iam_sys
+            .store
+            .is_temp_user(&service_account.access_key)
+            .await
+            .expect("manager service account temp classification should resolve");
+        assert!(!manager_is_temp, "manager is_temp_user must exclude service accounts");
+        assert!(manager_parent.is_empty());
+        let listed = iam_sys
+            .list_temp_accounts(parent_user)
+            .await
+            .expect("parent temp account listing should resolve");
+        assert!(listed.is_empty(), "service accounts must not be listed as temporary accounts");
+
+        // Control: an actual STS temporary account under the same parent is still reported and listed.
+        let token_secret = crate::root_credentials::token_signing_key()
+            .expect("global action credentials should be initialized for STS token signing");
+        let mut claims = HashMap::new();
+        claims.insert("parent".to_string(), Value::String(parent_user.to_string()));
+        claims.insert(
+            "exp".to_string(),
+            Value::Number(serde_json::Number::from(
+                (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp(),
+            )),
+        );
+        let mut temp_cred = get_new_credentials_with_metadata(&claims, &token_secret).expect("STS credentials should be created");
+        temp_cred.parent_user = parent_user.to_string();
+        iam_sys
+            .set_temp_user(&temp_cred.access_key, &temp_cred, None)
+            .await
+            .expect("STS credentials should be persisted in the temp-user cache");
+
+        let (is_temp, resolved_parent) = iam_sys
+            .is_temp_user(&temp_cred.access_key)
+            .await
+            .expect("STS temp classification should resolve");
+        assert!(is_temp, "STS credentials must remain classified as temporary");
+        assert_eq!(resolved_parent, parent_user);
+        let listed = iam_sys
+            .list_temp_accounts(parent_user)
+            .await
+            .expect("parent temp account listing should resolve");
+        assert_eq!(listed.len(), 1, "only the STS temporary account should be listed");
+        assert_eq!(listed[0].credentials.access_key, temp_cred.access_key);
     }
 
     #[tokio::test]
