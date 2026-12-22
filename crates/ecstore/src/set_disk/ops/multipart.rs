@@ -3501,13 +3501,24 @@ impl SetDisks {
         {
             return Err(Error::PartMissingOrCorrupt);
         }
-        ret.is_truncated = object_parts.len() > max_parts;
-        ret.parts = Vec::with_capacity(object_parts.len().min(max_parts));
-        for part in object_parts.into_iter().take(max_parts) {
-            if let Some(err) = &part.error {
-                warn!("list_object_parts part error: {:?}", &err);
-            }
+        let valid_parts: Vec<ObjectPartInfo> = object_parts
+            .into_iter()
+            .filter(|part| {
+                if let Some(err) = &part.error {
+                    warn!("list_object_parts skipping unavailable part {}: {:?}", part.number, err);
+                    return false;
+                }
+                if part.etag.is_empty() {
+                    warn!("list_object_parts skipping part {} without etag", part.number);
+                    return false;
+                }
+                true
+            })
+            .collect();
 
+        ret.is_truncated = valid_parts.len() > max_parts;
+        ret.parts = Vec::with_capacity(valid_parts.len().min(max_parts));
+        for part in valid_parts.into_iter().take(max_parts) {
             ret.parts.push(PartInfo {
                 etag: Some(part.etag),
                 part_num: part.number,
@@ -8430,3 +8441,89 @@ mod multipart_staging_quota_tests;
 #[cfg(test)]
 #[path = "same_name_object_namespace_lock_tests.rs"]
 mod same_name_object_namespace_lock_tests;
+
+#[cfg(test)]
+mod ghost_part_filter_tests {
+    use super::*;
+    use crate::set_disk::ops::object::hermetic_set_disks_support::hermetic_set_disks_isolated;
+
+    #[tokio::test]
+    async fn list_object_parts_excludes_confirmed_missing_ghost_parts_from_page_and_pagination() {
+        let (temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "multipart-ghost-part-filter";
+        let object = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let opts = ObjectOptions::default();
+        let upload = set_disks
+            .new_multipart_upload(bucket, object, &opts)
+            .await
+            .expect("create multipart upload");
+
+        let mut p1 = PutObjReader::from_vec(b"part-1".to_vec());
+        set_disks
+            .put_object_part(bucket, object, &upload.upload_id, 1, &mut p1, &opts)
+            .await
+            .expect("upload part 1");
+        let mut p3 = PutObjReader::from_vec(b"part-3".to_vec());
+        set_disks
+            .put_object_part(bucket, object, &upload.upload_id, 3, &mut p3, &opts)
+            .await
+            .expect("upload part 3");
+
+        // Plant a stale temp-meta pair (`part.2` + `part.2.meta.tmp`) on every disk so
+        // `list_parts` includes part 2 while `read_parts` confirms `part.2.meta` missing.
+        let (fi, _) = set_disks
+            .check_upload_id_exists(bucket, object, &upload.upload_id, false)
+            .await
+            .expect("upload metadata should exist");
+        let upload_id_path = SetDisks::validated_multipart_upload_path(bucket, object, &upload.upload_id, false)
+            .expect("upload path should validate");
+        let part_dir_rel = path_join_buf(&[
+            &upload_id_path,
+            fi.data_dir.map(|v| v.to_string()).unwrap_or_default().as_str(),
+        ]);
+        for dir in &temp_dirs {
+            let part_dir = dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&part_dir_rel);
+            tokio::fs::write(part_dir.join("part.2"), b"ghost")
+                .await
+                .expect("write ghost part.2");
+            tokio::fs::write(part_dir.join("part.2.meta.tmp"), b"ghost")
+                .await
+                .expect("write ghost part.2.meta.tmp");
+        }
+
+        let page = set_disks
+            .list_object_parts(bucket, object, &upload.upload_id, None, 2, &opts)
+            .await
+            .expect("list_object_parts should succeed while filtering ghost parts");
+        assert_eq!(
+            page.parts.iter().map(|p| p.part_num).collect::<Vec<_>>(),
+            vec![1, 3],
+            "confirmed-missing ghost part 2 must be excluded from listed parts"
+        );
+        assert!(
+            page.parts.iter().all(|p| p.etag.as_deref().is_some_and(|e| !e.is_empty())),
+            "listed parts must all have non-empty etags"
+        );
+        assert!(!page.is_truncated, "ghost part must not trigger false truncation");
+        assert_eq!(page.next_part_number_marker, Some(3));
+
+        let first = set_disks
+            .list_object_parts(bucket, object, &upload.upload_id, None, 1, &opts)
+            .await
+            .expect("first page");
+        assert_eq!(first.parts.iter().map(|p| p.part_num).collect::<Vec<_>>(), vec![1]);
+        assert!(first.is_truncated);
+        assert_eq!(first.next_part_number_marker, Some(1));
+
+        let second = set_disks
+            .list_object_parts(bucket, object, &upload.upload_id, first.next_part_number_marker, 1, &opts)
+            .await
+            .expect("second page");
+        assert_eq!(second.parts.iter().map(|p| p.part_num).collect::<Vec<_>>(), vec![3]);
+        assert!(!second.is_truncated);
+        assert_eq!(second.next_part_number_marker, Some(3));
+    }
+}
