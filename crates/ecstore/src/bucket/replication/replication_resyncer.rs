@@ -700,125 +700,160 @@ pub(super) fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
     err.as_service_error().is_some_and(|se| se.is_not_found()) || has_raw_status(err, 404)
 }
 
-/// Target version ids other versions of the same source key already claim
+/// Target version ids that belong to other versions of a source key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SiblingClaims {
+    target_versions: HashSet<String>,
+    /// Whether every sibling was read. A claim that was not read can be on any
+    /// target version, so without this no single match proves ownership.
+    complete: bool,
+}
+
+impl SiblingClaims {
+    /// Collect what `claimed_by` takes from the records of `siblings`, the
+    /// other versions of one key. Records that disagree across the internal
+    /// prefixes cannot be read, so they leave the claims incomplete.
+    fn collect<'a>(
+        siblings: impl Iterator<Item = &'a ObjectInfo>,
+        listed_all: bool,
+        claimed_by: impl Fn(&ObjectInfo, &str) -> bool,
+    ) -> Self {
+        let mut claims = Self {
+            target_versions: HashSet::new(),
+            complete: listed_all,
+        };
+        for sibling in siblings {
+            let (ledger, corrupt) = replication_target_versions(&sibling.user_defined);
+            claims.complete &= !corrupt;
+            claims.target_versions.extend(
+                ledger
+                    .into_iter()
+                    .filter(|(arn, _)| !corrupt && claimed_by(sibling, arn))
+                    .map(|(_, version_id)| version_id),
+            );
+        }
+        claims
+    }
+
+    /// Locate the replica among the target versions no sibling claims. With
+    /// incomplete claims a single match may still be a sibling's: it proves
+    /// the bytes are on the target, never which version they belong to.
+    fn locate(&self, candidates: ReplicaCandidates) -> (ReplicaLocation, ReplicaEvidence) {
+        match candidates.locate(&self.target_versions) {
+            (ReplicaLocation::Unique(newest), evidence) if !self.complete => (ReplicaLocation::Ambiguous { newest }, evidence),
+            located => located,
+        }
+    }
+}
+
+/// Which target version ids other versions of the same source key claim
 /// through their ledgers, for one target. Content identity alone cannot tell
 /// two same-bytes generations apart on a target that mints its own ids; the
 /// sibling ledgers can — a candidate a sibling recorded is that sibling's
-/// replica, never this version's.
+/// replica, never this version's. An error means the siblings could not be
+/// listed: the caller retries later instead of assuming there are none.
 #[async_trait::async_trait]
 pub(crate) trait SiblingLedger: Send + Sync {
-    async fn claimed_target_versions(&self, bucket: &str, object: &str, exclude: Option<Uuid>, arn: &str) -> HashSet<String>;
-
-    /// Target version ids `source` must not take over from its records of
-    /// former targets (see [`former_record_claims`]). `None` when the
-    /// siblings cannot be listed completely, so ownership stays unknown.
-    async fn former_record_claims(
+    async fn claimed_target_versions(
         &self,
         bucket: &str,
         object: &str,
-        source: &ObjectInfo,
+        exclude: Option<Uuid>,
         arn: &str,
-    ) -> Result<Option<HashSet<String>>>;
+    ) -> Result<SiblingClaims>;
+
+    /// Target version ids `source` must not adopt from its records of former
+    /// targets: those a sibling already claims for `arn`, and those an older
+    /// sibling records for any target. The upload that created a replica was
+    /// recorded on one version; a version created from it by copy inherits the
+    /// record and is always written later, so the oldest version carrying an
+    /// id owns it, whatever the target's clock says.
+    async fn former_record_claims(&self, bucket: &str, object: &str, source: &ObjectInfo, arn: &str) -> Result<SiblingClaims>;
 }
 
-/// No sibling knowledge: every content match stays a candidate.
+/// No siblings: every content match stays a candidate.
 #[cfg(test)]
 pub(crate) struct NoSiblingLedger;
 
 #[cfg(test)]
 #[async_trait::async_trait]
 impl SiblingLedger for NoSiblingLedger {
-    async fn claimed_target_versions(&self, _bucket: &str, _object: &str, _exclude: Option<Uuid>, _arn: &str) -> HashSet<String> {
-        HashSet::new()
+    async fn claimed_target_versions(&self, _: &str, _: &str, _: Option<Uuid>, _: &str) -> Result<SiblingClaims> {
+        Ok(SiblingClaims {
+            complete: true,
+            ..Default::default()
+        })
     }
 
-    async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<Option<HashSet<String>>> {
-        Ok(Some(HashSet::new()))
+    async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<SiblingClaims> {
+        Ok(SiblingClaims {
+            complete: true,
+            ..Default::default()
+        })
     }
 }
 
-/// Source-side sibling ledgers: one listing of the exact key. Bounded to a
-/// page; a key with more generations than that keeps every candidate, which
-/// only ever makes the caller refuse (ambiguous), never guess.
+/// Source-side sibling ledgers: one listing of the exact key, bounded to a
+/// page. The claims of a key with more versions than that are incomplete.
 const SIBLING_LEDGER_MAX_VERSIONS: i32 = 1000;
+
+/// One page of the key's versions, and whether it holds all of them. Keys sort
+/// before longer ones they prefix, so a page that reached another key does.
+async fn list_sibling_versions<S: ReplicationStorage>(
+    storage: &Arc<S>,
+    bucket: &str,
+    object: &str,
+) -> Result<(Vec<ObjectInfo>, bool)> {
+    let listed = storage
+        .clone()
+        .list_object_versions(bucket, object, None, None, None, SIBLING_LEDGER_MAX_VERSIONS)
+        .await?;
+    let listed_all = !listed.is_truncated || listed.objects.last().is_some_and(|last| last.name != object);
+    Ok((listed.objects, listed_all))
+}
 
 #[async_trait::async_trait]
 impl<S: ReplicationStorage> SiblingLedger for Arc<S> {
-    async fn claimed_target_versions(&self, bucket: &str, object: &str, exclude: Option<Uuid>, arn: &str) -> HashSet<String> {
-        let listed = match self
-            .clone()
-            .list_object_versions(bucket, object, None, None, None, SIBLING_LEDGER_MAX_VERSIONS)
-            .await
-        {
-            Ok(listed) => listed,
-            Err(error) => {
-                debug!(
-                    event = EVENT_RESYNC_RUNTIME_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket,
-                    object,
-                    error = %error,
-                    reason = "sibling_ledger_listing_failed",
-                    "Could not list sibling versions for the target-version ledger"
-                );
-                return HashSet::new();
-            }
-        };
-        listed
-            .objects
-            .iter()
-            .filter(|info| info.name == object && info.version_id != exclude)
-            .filter_map(|info| ledger_target_version_id(&info.user_defined, arn))
-            .collect()
-    }
-
-    async fn former_record_claims(
+    async fn claimed_target_versions(
         &self,
         bucket: &str,
         object: &str,
-        source: &ObjectInfo,
+        exclude: Option<Uuid>,
         arn: &str,
-    ) -> Result<Option<HashSet<String>>> {
-        let listed = self
-            .clone()
-            .list_object_versions(bucket, object, None, None, None, SIBLING_LEDGER_MAX_VERSIONS)
-            .await?;
-        // Keys sort before longer ones they prefix, so a page that reached
-        // another key holds every version of this one.
-        let complete = !listed.is_truncated || listed.objects.last().is_some_and(|last| last.name != object);
-        Ok(complete
-            .then(|| former_record_claims(&listed.objects, object, source, arn))
-            .flatten())
+    ) -> Result<SiblingClaims> {
+        let (versions, listed_all) = list_sibling_versions(self, bucket, object).await?;
+        let siblings = versions
+            .iter()
+            .filter(|info| info.name == object && info.version_id != exclude);
+        Ok(SiblingClaims::collect(siblings, listed_all, |_, recorded_arn| recorded_arn == arn))
+    }
+
+    async fn former_record_claims(&self, bucket: &str, object: &str, source: &ObjectInfo, arn: &str) -> Result<SiblingClaims> {
+        let (versions, listed_all) = list_sibling_versions(self, bucket, object).await?;
+        Ok(former_record_claims(&versions, listed_all, object, source, arn))
     }
 }
 
-/// Target version ids recorded by other versions of the key that `source`
-/// must not adopt from a former target's record: those a sibling already
-/// claims for `arn`, and those an older sibling records for any target. The
-/// upload that created a replica was recorded on one version; a version
-/// created from it by copy inherits the record and is always written later, so
-/// the oldest version carrying an id owns it, whatever the target's clock
-/// says. `None` when a sibling's records are inconsistent.
-fn former_record_claims(versions: &[ObjectInfo], object: &str, source: &ObjectInfo, arn: &str) -> Option<HashSet<String>> {
-    let mut claims = HashSet::new();
-    for sibling in versions
+/// See [`SiblingLedger::former_record_claims`].
+fn former_record_claims(
+    versions: &[ObjectInfo],
+    listed_all: bool,
+    object: &str,
+    source: &ObjectInfo,
+    arn: &str,
+) -> SiblingClaims {
+    let siblings = versions
         .iter()
-        .filter(|info| info.name == object && info.version_id != source.version_id)
-    {
-        let (ledger, corrupt) = replication_target_versions(&sibling.user_defined);
-        if corrupt {
-            return None;
-        }
+        .filter(|info| info.name == object && info.version_id != source.version_id);
+    SiblingClaims::collect(siblings, listed_all, |sibling, recorded_arn| {
         let newer = matches!((sibling.mod_time, source.mod_time), (Some(sibling), Some(source)) if sibling > source);
-        claims.extend(
-            ledger
-                .into_iter()
-                .filter(|(recorded_arn, _)| recorded_arn == arn || !newer)
-                .map(|(_, version_id)| version_id),
-        );
-    }
-    Some(claims)
+        recorded_arn == arn || !newer
+    })
+}
+
+/// A sibling listing failure as a lookup failure: retried, never re-sent.
+fn sibling_lookup_failed(error: Error) -> HeadObjectSdkError {
+    Box::new(SdkError::construction_failure(error))
 }
 
 /// The version id a drifting target assigned to this object version, as the
@@ -915,6 +950,13 @@ enum ReplicaWrite {
 // id can distinguish a replica from user metadata containing the public UUID.
 fn has_replica_write_record(history: Option<&str>) -> bool {
     !matches!(history, None | Some("unknown"))
+}
+
+/// Whether the write record carries an id of its own. Only the replica that
+/// write created reports it, so it needs no sibling's record to be confirmed.
+/// Older records reuse the source version id, which copied metadata can hold.
+fn has_per_write_marker(history: Option<&str>) -> bool {
+    history.is_some_and(|record| record.starts_with("2:"))
 }
 
 fn replica_write_unsettled(info: &ObjectInfo, arn: &str) -> bool {
@@ -1030,16 +1072,16 @@ fn replica_head_fallback<'a>(
                 former.retain(|id| !tgt_client.replica_precedes_first_write(&source_object.user_defined, version, id));
             }
             // A second owner would let either version's permanent delete
-            // remove the other's replica. An unreadable sibling listing is
-            // retried; an incomplete one leaves the former records unused.
+            // remove the other's replica, so former records are only used
+            // when every sibling's records were read.
             if !former.is_empty() {
                 match siblings
                     .former_record_claims(source_bucket, object, source_object, &tgt_client.arn)
                     .await
                 {
-                    Ok(Some(claimed)) => former.retain(|id| !claimed.contains(id)),
-                    Ok(None) => former.clear(),
-                    Err(error) => return Some(Err(Box::new(SdkError::construction_failure(error)))),
+                    Ok(claims) if claims.complete => former.retain(|id| !claims.target_versions.contains(id)),
+                    Ok(_) => former.clear(),
+                    Err(error) => return Some(Err(sibling_lookup_failed(error))),
                 }
             }
             for former_version_id in former {
@@ -1073,17 +1115,24 @@ fn replica_head_fallback<'a>(
                         ReplicaOriginIndeterminate::IncompleteHistory,
                     ))));
                 }
-                let claimed = match content_identity {
-                    Some(siblings) => {
-                        siblings
-                            .claimed_target_versions(source_bucket, object, Some(version), &tgt_client.arn)
-                            .await
-                    }
-                    None => HashSet::new(),
+                let claims = match content_identity {
+                    Some(siblings) => match siblings
+                        .claimed_target_versions(source_bucket, object, Some(version), &tgt_client.arn)
+                        .await
+                    {
+                        Ok(claims) => claims,
+                        Err(error) => return Some(Err(sibling_lookup_failed(error))),
+                    },
+                    None => SiblingClaims::default(),
                 };
+                if content_identity.is_some() && !claims.complete && !has_per_write_marker(history) {
+                    return Some(Err(Box::new(SdkError::construction_failure(
+                        ReplicaOriginIndeterminate::IncompleteHistory,
+                    ))));
+                }
                 return Some(
                     tgt_client
-                        .replica_with_source_version(object, version, identity, history, &claimed)
+                        .replica_with_source_version(object, version, identity, history, &claims.target_versions)
                         .await
                         .and_then(|result| {
                             result
@@ -1150,9 +1199,19 @@ fn replica_head_fallback<'a>(
         };
         Some(match candidates {
             Ok(candidates) => {
-                let (location, evidence) =
-                    disowned_replica_location(siblings, &tgt_client.arn, source_bucket, object, source_version_id, candidates)
-                        .await;
+                let (location, evidence) = match disowned_replica_location(
+                    siblings,
+                    &tgt_client.arn,
+                    source_bucket,
+                    object,
+                    source_version_id,
+                    candidates,
+                )
+                .await
+                {
+                    Ok(located) => located,
+                    Err(error) => return Some(Err(sibling_lookup_failed(error))),
+                };
                 // Several same-ETag versions all hold the source bytes, so any of
                 // them proves the replica exists. Several same-shape versions do
                 // not: re-PUT rather than adopt the wrong generation.
@@ -1227,15 +1286,15 @@ fn disowned_replica_location<'a>(
     object: &'a str,
     source_version_id: Option<Uuid>,
     candidates: ReplicaCandidates,
-) -> BoxFuture<'a, (ReplicaLocation, ReplicaEvidence)> {
+) -> BoxFuture<'a, Result<(ReplicaLocation, ReplicaEvidence)>> {
     Box::pin(async move {
         if candidates.is_empty() {
-            return (ReplicaLocation::Missing, ReplicaEvidence::Etag);
+            return Ok((ReplicaLocation::Missing, ReplicaEvidence::Etag));
         }
-        let claimed = siblings
+        let claims = siblings
             .claimed_target_versions(source_bucket, object, source_version_id, arn)
-            .await;
-        candidates.locate(&claimed)
+            .await?;
+        Ok(claims.locate(candidates))
     })
 }
 
@@ -5054,8 +5113,9 @@ struct VersionPurgeSource {
     ledger: HashMap<String, String>,
     ledger_corrupt: bool,
     /// Target versions other generations of the key claim, per target ARN:
-    /// never a candidate for this version's purge.
-    claimed_by_siblings: HashMap<String, HashSet<String>>,
+    /// never a candidate for this version's purge. The error of a listing that
+    /// failed is kept, so only a target that needs the claims is affected.
+    claimed_by_siblings: HashMap<String, std::result::Result<SiblingClaims, String>>,
 }
 
 fn data_purge_version(dobj: &DeletedObjectReplicationInfo) -> Option<Uuid> {
@@ -5109,7 +5169,8 @@ fn version_purge_source<'a, S: ReplicationStorage>(
             if target.replicate && !source.ledger.contains_key(&target.arn) {
                 let claimed = storage
                     .claimed_target_versions(bucket, object_name, Some(version), &target.arn)
-                    .await;
+                    .await
+                    .map_err(|error| error.to_string());
                 source.claimed_by_siblings.insert(target.arn.clone(), claimed);
             }
         }
@@ -5136,11 +5197,11 @@ fn scoped_version_purge_source(
         .map(|target| {
             (
                 target.arn.clone(),
-                history
-                    .iter()
-                    .filter(|version| version.version_id != source.version_id)
-                    .filter_map(|version| ledger_target_version_id(&version.user_defined, &target.arn))
-                    .collect(),
+                Ok(SiblingClaims::collect(
+                    history.iter().filter(|version| version.version_id != source.version_id),
+                    true,
+                    |_, recorded_arn| recorded_arn == target.arn,
+                )),
             )
         })
         .collect();
@@ -5164,7 +5225,8 @@ enum PurgeReplicaResolution {
     Absent,
     /// Refuse: no ledger entry and more than one target version carries the
     /// source ETag (or, for an encrypted source on a target that computes its
-    /// own ETag, its shape), so any pick could destroy a live generation.
+    /// own ETag, its shape), or the only match may be one a sibling recorded
+    /// that could not be read, so any pick could destroy a live generation.
     Ambiguous,
     /// Refuse: the persisted ledger is inconsistent.
     LedgerCorrupt,
@@ -5192,8 +5254,11 @@ fn resolve_purge_replica<'a>(
             return PurgeReplicaResolution::SourceVersion;
         }
         let identity = replica_identity(&source.info);
-        let no_claims = HashSet::new();
-        let claimed = source.claimed_by_siblings.get(&tgt_client.arn).unwrap_or(&no_claims);
+        let unlisted = SiblingClaims::default();
+        let claims = match source.claimed_by_siblings.get(&tgt_client.arn) {
+            Some(claims) => claims.as_ref(),
+            None => Ok(&unlisted),
+        };
         // A purge can reach the target before a lost PUT response was
         // reconciled. Do not delete a pre-existing version by ETag or size.
         if let Some(version) = source.info.version_id.filter(|id| !id.is_nil()) {
@@ -5215,8 +5280,15 @@ fn resolve_purge_replica<'a>(
                         PurgeReplicaResolution::Absent
                     };
                 }
+                let claims = match claims {
+                    Ok(claims) => claims,
+                    Err(error) => return PurgeReplicaResolution::LookupFailed(error.clone()),
+                };
+                if !claims.complete && !has_per_write_marker(history) {
+                    return PurgeReplicaResolution::Ambiguous;
+                }
                 return match tgt_client
-                    .replica_with_source_version(object, version, identity, history, claimed)
+                    .replica_with_source_version(object, version, identity, history, &claims.target_versions)
                     .await
                 {
                     Ok(Some(_)) if !has_replica_write_record(history) => PurgeReplicaResolution::Ambiguous,
@@ -5252,11 +5324,15 @@ fn resolve_purge_replica<'a>(
         }) else {
             return PurgeReplicaResolution::SourceVersion;
         };
+        let claims = match claims {
+            Ok(claims) => claims,
+            Err(error) => return PurgeReplicaResolution::LookupFailed(error.clone()),
+        };
         match tgt_client.replica_candidates(&tgt_client.bucket, object, &identity).await {
             Ok(candidates) => {
                 // Several shape matches stay ambiguous here: a purge never picks
                 // one to delete.
-                match candidates.locate(claimed).0 {
+                match claims.locate(candidates).0 {
                     ReplicaLocation::Unique(assigned) => PurgeReplicaResolution::Resolved(assigned),
                     ReplicaLocation::Missing => PurgeReplicaResolution::Absent,
                     ReplicaLocation::Ambiguous { .. } => PurgeReplicaResolution::Ambiguous,
@@ -11091,33 +11167,30 @@ mod tests {
         let original = version(Some(10), &[(FORMER_TARGET_ARN, "t1")]);
         let copied = version(Some(20), &[(FORMER_TARGET_ARN, "t1")]);
         let versions = [copied.clone(), original.clone()];
-        let claims = |versions: &[ObjectInfo], source: &ObjectInfo| former_record_claims(versions, "object", source, OWN_ARN);
+        let claims =
+            |versions: &[ObjectInfo], source: &ObjectInfo| former_record_claims(versions, true, "object", source, OWN_ARN);
 
-        assert_eq!(
-            claims(&versions, &copied),
-            Some(HashSet::from(["t1".to_string()])),
-            "the copy inherited it"
-        );
-        assert_eq!(claims(&versions, &original), Some(HashSet::new()), "the original keeps it");
+        assert_eq!(claims(&versions, &copied), sibling_claims(&["t1"], true), "the copy inherited it");
+        assert_eq!(claims(&versions, &original), sibling_claims(&[], true), "the original keeps it");
 
         // Written at the same time, or at an unknown one: neither may take it.
         for secs in [Some(10), None] {
             let twin = version(secs, &[(FORMER_TARGET_ARN, "t1")]);
-            assert_eq!(claims(&[twin], &original), Some(HashSet::from(["t1".to_string()])), "{secs:?}");
+            assert_eq!(claims(&[twin], &original), sibling_claims(&["t1"], true), "{secs:?}");
         }
         // A newer version that already recorded it for this target keeps it.
         let claimed = version(Some(20), &[(OWN_ARN, "t1")]);
-        assert_eq!(claims(&[claimed], &original), Some(HashSet::from(["t1".to_string()])));
+        assert_eq!(claims(&[claimed], &original), sibling_claims(&["t1"], true));
         // Another key's version says nothing.
         let mut other_key = version(Some(5), &[(FORMER_TARGET_ARN, "t1")]);
         other_key.name = "object2".to_string();
-        assert_eq!(claims(&[other_key], &original), Some(HashSet::new()));
+        assert_eq!(claims(&[other_key], &original), sibling_claims(&[], true));
         // Records that disagree across the internal prefixes prove nothing.
         let mut corrupt = version(Some(5), &[(FORMER_TARGET_ARN, "t1")]);
         let metadata = Arc::make_mut(&mut corrupt.user_defined);
         let key = metadata.keys().next().expect("a record").clone();
         metadata.insert(key, "t2".to_string());
-        assert_eq!(claims(&[corrupt], &original), None);
+        assert_eq!(claims(&[corrupt], &original), sibling_claims(&[], false));
     }
 
     /// A sibling listing that fails, or that does not reach the last version.
@@ -11127,12 +11200,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SiblingLedger for UnlistedSiblings {
-        async fn claimed_target_versions(&self, _: &str, _: &str, _: Option<Uuid>, _: &str) -> HashSet<String> {
-            HashSet::new()
+        async fn claimed_target_versions(&self, _: &str, _: &str, _: Option<Uuid>, _: &str) -> Result<SiblingClaims> {
+            if self.fails {
+                Err(Error::ErasureReadQuorum)
+            } else {
+                Ok(SiblingClaims::default())
+            }
         }
 
-        async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<Option<HashSet<String>>> {
-            if self.fails { Err(Error::ErasureReadQuorum) } else { Ok(None) }
+        async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<SiblingClaims> {
+            if self.fails {
+                Err(Error::ErasureReadQuorum)
+            } else {
+                Ok(SiblingClaims::default())
+            }
         }
     }
 
@@ -11175,6 +11256,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_match_is_not_adopted_while_its_owner_is_unknown() {
+        for fails in [true, false] {
+            let (endpoint, server) = spawn_recorded_replica_target(DRIFTED_ETAG, &[(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG)]);
+            let target = test_target_client(endpoint.clone());
+            let (mut roi, object_info) = drifted_roi_and_object();
+            roi.op_type = ReplicationType::ExistingObject;
+            let mut rinfo = replicate_all_target_info(&roi, &target);
+
+            let action = resolve_replicate_all_action(
+                ReplicateAllActionContext {
+                    write: ReplicaWrite::Replay,
+                    siblings: &UnlistedSiblings { fails },
+                    roi: &roi,
+                    tgt_client: &target,
+                    bucket: &roi.bucket,
+                    object: &roi.name,
+                    start_time: OffsetDateTime::now_utc(),
+                    ssec_audit_required: false,
+                },
+                object_info,
+                &mut rinfo,
+            )
+            .await;
+
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("test HTTP server should finish");
+            assert!(rinfo.target_version_id.is_none(), "{:?} {seen:?}", rinfo.target_version_id);
+            if fails {
+                assert!(action.is_none(), "a failed listing is retried, not re-sent: {action:?} {seen:?}");
+                assert!(rinfo.error.is_some(), "{rinfo:?}");
+            } else {
+                // The bytes are on the target; whose replica they are is not known.
+                assert!(matches!(action, Some((ReplicationAction::None, _))), "{action:?} {seen:?}");
+            }
+        }
+    }
+
+    /// Without every sibling's records, a marked replica is adopted only when
+    /// the marker is the id of this version's own write.
+    #[tokio::test]
+    async fn write_marker_needs_no_sibling_records_only_when_it_is_per_write() {
+        let write_id = Uuid::new_v4();
+        for (per_write, fails, adopted) in [(true, false, true), (true, true, false), (false, false, false)] {
+            let (roi, mut info) = drifted_roi_and_object();
+            let version = roi.version_id.expect("test source has a version ID");
+            let marker = if per_write { write_id } else { version };
+            let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
+                if line.starts_with("HEAD ") && line.contains(&version.to_string()) {
+                    empty_response("404 Not Found")
+                } else if line.starts_with("HEAD ") {
+                    etag_head_response(DRIFTED_ASSIGNED_VERSION_ID, DRIFTED_ETAG).replace(
+                        "Connection:",
+                        &format!("x-amz-meta-rustfs-replication-source-version: {marker}\r\nConnection:"),
+                    )
+                } else if line.starts_with("GET ") && line.contains("versions") {
+                    list_versions_response(&[])
+                } else {
+                    empty_response("500 Unexpected")
+                }
+            });
+            let target = test_target_client(endpoint.clone());
+            target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+            let baseline = target.replica_history_before_write("object").await.expect("baseline listing");
+            info.replication_status_internal = Some(format!("{}=FAILED;", target.arn));
+            insert_str(
+                Arc::make_mut(&mut info.user_defined),
+                &target.replica_history_suffix(version),
+                if per_write {
+                    format!("2:{write_id}:{baseline}")
+                } else {
+                    baseline
+                },
+            );
+            let mut rinfo = replicate_all_target_info(&roi, &target);
+
+            let action = resolve_replicate_all_action(
+                ReplicateAllActionContext {
+                    write: ReplicaWrite::Replay,
+                    siblings: &UnlistedSiblings { fails },
+                    roi: &roi,
+                    tgt_client: &target,
+                    bucket: &roi.bucket,
+                    object: &roi.name,
+                    start_time: OffsetDateTime::now_utc(),
+                    ssec_audit_required: false,
+                },
+                info,
+                &mut rinfo,
+            )
+            .await;
+
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("test HTTP server should finish");
+            let expected = adopted.then_some(DRIFTED_ASSIGNED_VERSION_ID);
+            assert_eq!(
+                rinfo.target_version_id.as_deref(),
+                expected,
+                "per-write {per_write}, fails {fails}: {seen:?}"
+            );
+            if !adopted {
+                assert!(action.is_none(), "{action:?} {seen:?}");
+                assert!(rinfo.error.is_some(), "{rinfo:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sibling_listing_must_cover_every_version_of_the_key() {
         let source = ObjectInfo {
             name: "object".to_string(),
@@ -11205,11 +11393,14 @@ mod tests {
                 stateful_writeback: false,
                 faults: Default::default(),
             });
-            let claims = storage
-                .former_record_claims("source", "object", &source, "arn")
-                .await
-                .expect("listing succeeds");
-            assert_eq!(claims.is_some(), complete, "truncated {truncated}");
+            for claims in [
+                storage.former_record_claims("source", "object", &source, "arn").await,
+                storage
+                    .claimed_target_versions("source", "object", source.version_id, "arn")
+                    .await,
+            ] {
+                assert_eq!(claims.expect("listing succeeds").complete, complete, "truncated {truncated}");
+            }
         }
     }
 
@@ -11593,14 +11784,14 @@ mod tests {
         server.join().expect("test HTTP server should finish");
     }
 
-    fn encrypted_purge_source() -> Arc<VersionPurgeSource> {
+    fn encrypted_purge_source(target: &TargetClient) -> Arc<VersionPurgeSource> {
         let (_, object_info) = encrypted_roi_and_object(replica_written_secs() - 1);
         assert!(matches!(replica_identity(&object_info), Some(ReplicaIdentity::Encrypted { .. })));
         Arc::new(VersionPurgeSource {
             info: object_info,
             ledger: HashMap::new(),
             ledger_corrupt: false,
-            claimed_by_siblings: HashMap::new(),
+            claimed_by_siblings: HashMap::from([(target.arn.clone(), Ok(sibling_claims(&[], true)))]),
         })
     }
 
@@ -11620,7 +11811,7 @@ mod tests {
         target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(encrypted_purge_source())).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(encrypted_purge_source(&target))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
         let seen = server.join().expect("test HTTP server should finish");
@@ -11646,7 +11837,7 @@ mod tests {
         target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(encrypted_purge_source())).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(encrypted_purge_source(&target))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Failed);
         let seen = server.join().expect("test HTTP server should finish");
@@ -13351,7 +13542,7 @@ mod tests {
         }
     }
 
-    fn purge_source(ledger: &[(&str, &str)]) -> Arc<VersionPurgeSource> {
+    fn purge_source(target: &TargetClient, ledger: &[(&str, &str)]) -> Arc<VersionPurgeSource> {
         Arc::new(VersionPurgeSource {
             info: ObjectInfo {
                 etag: Some(DRIFTED_ETAG.to_string()),
@@ -13362,7 +13553,7 @@ mod tests {
                 .map(|(arn, version_id)| (arn.to_string(), version_id.to_string()))
                 .collect(),
             ledger_corrupt: false,
-            claimed_by_siblings: HashMap::new(),
+            claimed_by_siblings: HashMap::from([(target.arn.clone(), Ok(sibling_claims(&[], true)))]),
         })
     }
 
@@ -13379,9 +13570,12 @@ mod tests {
         register_test_target(&target).await;
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo =
-            replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[(&target.arn, DRIFTED_ASSIGNED_VERSION_ID)])))
-                .await;
+        let rinfo = replicate_delete_to_target(
+            &dobj,
+            target.clone(),
+            Some(purge_source(&target, &[(&target.arn, DRIFTED_ASSIGNED_VERSION_ID)])),
+        )
+        .await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
         let seen = server.join().expect("test HTTP server should finish");
@@ -13615,7 +13809,7 @@ mod tests {
                 }
             });
             let target = test_target_client(endpoint);
-            let mut source = purge_source(&[]);
+            let mut source = purge_source(&target, &[]);
             let info = &mut Arc::get_mut(&mut source).unwrap().info;
             info.version_id = Some(version);
             info.replication_status_internal = Some(format!("{}={status};", target.arn));
@@ -13642,7 +13836,7 @@ mod tests {
         });
         let target = test_target_client(endpoint);
         target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
-        let mut source = purge_source(&[]);
+        let mut source = purge_source(&target, &[]);
         let version = Uuid::new_v4();
         let info = &mut Arc::get_mut(&mut source).unwrap().info;
         info.version_id = Some(version);
@@ -17497,7 +17691,7 @@ mod tests {
             "broken".to_owned(),
             format!("2:{version}:broken"),
         ] {
-            let mut source = purge_source(&[]);
+            let mut source = purge_source(&target, &[]);
             let info = &mut Arc::get_mut(&mut source).unwrap().info;
             info.version_id = Some(version);
             let mut metadata = HashMap::new();
@@ -17532,7 +17726,7 @@ mod tests {
         target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
         let dobj = version_purge_dobj(&target.arn);
 
-        let mut source = purge_source(&[]);
+        let mut source = purge_source(&target, &[]);
         let info = &mut Arc::get_mut(&mut source).unwrap().info;
         info.version_id = dobj.delete_object.version_id;
         info.replication_status_internal = Some(format!("{}=COMPLETED;", target.arn));
@@ -17564,7 +17758,7 @@ mod tests {
         let dobj = version_purge_dobj(&target.arn);
         assert!(!purge_backoff_active(&dobj));
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&target, &[]))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Failed);
         assert!(
@@ -17591,7 +17785,7 @@ mod tests {
         target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&target, &[]))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
         assert_eq!(server.join().expect("test HTTP server should finish").len(), 1);
@@ -17613,9 +17807,12 @@ mod tests {
         register_test_target(&target).await;
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo =
-            replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[(&target.arn, DRIFTED_ASSIGNED_VERSION_ID)])))
-                .await;
+        let rinfo = replicate_delete_to_target(
+            &dobj,
+            target.clone(),
+            Some(purge_source(&target, &[(&target.arn, DRIFTED_ASSIGNED_VERSION_ID)])),
+        )
+        .await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
         assert!(!purge_backoff_active(&dobj));
@@ -17647,7 +17844,7 @@ mod tests {
         register_test_target(&target).await;
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&target, &[]))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
         let seen = server.join().expect("test HTTP server should finish");
@@ -17692,7 +17889,7 @@ mod tests {
         register_test_target(&target).await;
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&target, &[]))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
         let seen = server.join().expect("test HTTP server should finish");
@@ -17722,7 +17919,7 @@ mod tests {
         register_test_target(&target).await;
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&target, &[]))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Failed);
         assert!(
@@ -17752,7 +17949,7 @@ mod tests {
         register_test_target(&target).await;
         let dobj = version_purge_dobj(&target.arn);
 
-        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&target, &[]))).await;
 
         assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
         assert_eq!(server.join().expect("test HTTP server should finish").len(), 2);
@@ -17782,7 +17979,7 @@ mod tests {
             },
             ledger: HashMap::new(),
             ledger_corrupt: false,
-            claimed_by_siblings: HashMap::from([(target.arn.clone(), HashSet::from([DRIFTED_ASSIGNED_VERSION_ID.to_string()]))]),
+            claimed_by_siblings: HashMap::from([(target.arn.clone(), Ok(sibling_claims(&[DRIFTED_ASSIGNED_VERSION_ID], true)))]),
         });
 
         let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(source)).await;
@@ -17792,16 +17989,63 @@ mod tests {
         assert_eq!(seen.len(), 1, "a sibling's replica must never be deleted: {seen:?}");
     }
 
+    /// The only content match may be a sibling's whose record was not read, so
+    /// a purge must neither delete it nor report the version as gone.
+    #[tokio::test]
+    async fn version_purge_does_not_delete_a_match_whose_owner_is_unknown() {
+        for (claims, error) in [
+            (Some(Err("sibling listing failed".to_string())), "sibling listing failed"),
+            (Some(Ok(sibling_claims(&[], false))), "ambiguous"),
+            (None, "ambiguous"),
+        ] {
+            let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+                if line.starts_with("GET ") && line.contains("versions") {
+                    list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+                } else {
+                    empty_response("500 Unexpected")
+                }
+            });
+            let target = test_target_client(endpoint.clone());
+            register_test_target(&target).await;
+            target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+            let dobj = version_purge_dobj(&target.arn);
+            let source = Arc::new(VersionPurgeSource {
+                info: ObjectInfo {
+                    etag: Some(DRIFTED_ETAG.to_string()),
+                    ..Default::default()
+                },
+                ledger: HashMap::new(),
+                ledger_corrupt: false,
+                claimed_by_siblings: claims.into_iter().map(|claims| (target.arn.clone(), claims)).collect(),
+            });
+
+            let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(source)).await;
+
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("test HTTP server should finish");
+            assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Failed, "{seen:?}");
+            assert!(rinfo.error.as_deref().is_some_and(|message| message.contains(error)), "{:?}", rinfo.error);
+            assert!(!seen.iter().any(|line| line.starts_with("DELETE ")), "{seen:?}");
+        }
+    }
+
+    fn sibling_claims(target_versions: &[&str], complete: bool) -> SiblingClaims {
+        SiblingClaims {
+            target_versions: target_versions.iter().map(|id| id.to_string()).collect(),
+            complete,
+        }
+    }
+
     struct ClaimedBySibling(&'static str);
 
     #[async_trait::async_trait]
     impl SiblingLedger for ClaimedBySibling {
-        async fn claimed_target_versions(&self, _: &str, _: &str, _: Option<Uuid>, _: &str) -> HashSet<String> {
-            HashSet::from([self.0.to_string()])
+        async fn claimed_target_versions(&self, _: &str, _: &str, _: Option<Uuid>, _: &str) -> Result<SiblingClaims> {
+            Ok(sibling_claims(&[self.0], true))
         }
 
-        async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<Option<HashSet<String>>> {
-            Ok(Some(HashSet::from([self.0.to_string()])))
+        async fn former_record_claims(&self, _: &str, _: &str, _: &ObjectInfo, _: &str) -> Result<SiblingClaims> {
+            Ok(sibling_claims(&[self.0], true))
         }
     }
 
