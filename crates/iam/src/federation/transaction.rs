@@ -39,6 +39,7 @@ pub struct FederatedIdentityService {
 }
 
 struct RuntimeCodeExchange {
+    console: super::ConsoleSession,
     authorization: FederatedAuthorization,
     redirect_after: Option<String>,
     logout_continuation: OpaqueLogoutContinuation,
@@ -50,8 +51,9 @@ impl FederatedIdentityService {
             .authentication
             .exchange_identity(provider_id, state, code, redirect_uri)
             .await?;
-        let (identity, redirect_after, logout_continuation) = exchange.into_parts();
+        let (identity, redirect_after, logout_continuation, console) = exchange.into_parts();
         Ok(RuntimeCodeExchange {
+            console,
             authorization: self.mapper.map(identity),
             redirect_after,
             logout_continuation,
@@ -117,6 +119,7 @@ impl FederatedIdentityService {
         Box::pin(async move {
             let exchange = self.exchange_code(provider_id, state, code, redirect_uri).await?;
             let transaction = FederatedSessionTransaction {
+                console: Some(exchange.console),
                 authorization: exchange.authorization,
                 duration_seconds,
                 session_policy: None,
@@ -171,6 +174,7 @@ impl FederatedIdentityService {
             );
 
             let transaction = FederatedSessionTransaction {
+                console: None,
                 authorization,
                 duration_seconds,
                 session_policy,
@@ -182,6 +186,10 @@ impl FederatedIdentityService {
                 authorization: transaction.authorization,
             })
         })
+    }
+
+    pub async fn verify_logout_token(&self, provider_id: &str, token: &str) -> Result<super::VerifiedLogout> {
+        self.authentication.verify_logout_token(provider_id, token).await
     }
 
     pub fn build_logout_url<'a>(
@@ -328,7 +336,16 @@ mod tests {
                 self.identity(self.browser_provider_id),
                 Some("/browser".to_string()),
                 OpaqueLogoutContinuation::new(provider, "id-token".to_string(), url::Url::parse(redirect_uri).unwrap().origin()),
+                crate::federation::ConsoleSession {
+                    client_id: "console".into(),
+                    sid: None,
+                    issued_at: 1,
+                },
             ))
+        }
+
+        async fn verify_logout_token(&self, _: &str, _: &str) -> Result<crate::federation::VerifiedLogout> {
+            Err(FederationError::Logout("unexpected logout".into()))
         }
 
         async fn verify_identity(&self, _jwt: &str) -> Result<VerifiedFederatedIdentity> {

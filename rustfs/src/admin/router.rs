@@ -1190,7 +1190,7 @@ impl<T> S3Router<T> {
         }
 
         // Allow unauthenticated access to OIDC endpoints (user not yet authenticated)
-        if is_oidc_path(path) {
+        if is_oidc_path(method, path) {
             return Ok(());
         }
 

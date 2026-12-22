@@ -20,6 +20,9 @@ mod profile;
 mod provider;
 mod transaction;
 
+/// Lifetime of a pending Console authorization, including its browser state cookie.
+pub const CONSOLE_AUTH_STATE_TTL_SECS: u64 = 300;
+
 pub use binding::FederatedSessionBinding;
 pub use error::{FederatedSessionBindingError, FederationError, Result};
 pub(crate) use mapper::FederatedAuthorizationRule;
@@ -28,11 +31,11 @@ pub(crate) use mapper::FederatedAuthorizationRuleRef;
 #[cfg(any(test, feature = "test-util"))]
 pub use mapper::test_support::FederatedAuthorizationFixture;
 pub use mapper::{CoreFederatedAuthorizationMapper, FederatedAuthorization, FederatedAuthorizationRules};
-pub(crate) use model::{FederatedClaims, OpaqueLogoutContinuation};
 pub use model::{
-    FederatedLoginSession, FederatedProviderRef, FederatedSession, FederatedSessionTransaction, OIDC_VIRTUAL_PARENT_CLAIM,
-    VerifiedFederatedIdentity,
+    ConsoleSession, FederatedLoginSession, FederatedProviderRef, FederatedSession, FederatedSessionTransaction,
+    OIDC_VIRTUAL_PARENT_CLAIM, VerifiedFederatedIdentity, VerifiedLogout,
 };
+pub(crate) use model::{FederatedClaims, OpaqueLogoutContinuation};
 pub use profile::{FederatedProfile, OIDC_PROFILE_CLAIM};
 pub(crate) use provider::{FederatedProviderQuery, StandardOidcAuthentication, VerifiedFederatedCodeExchange};
 pub use provider::{FederatedProviderView, FederatedRedirectPolicy};

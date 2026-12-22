@@ -882,6 +882,15 @@ impl ObjectStore {
     async fn save_regular_user_record(&self, name: &str, record: &DelegationOwnerIdentity, revision: Option<&str>) -> Result<()> {
         validate_iam_record_name(name)?;
         let path = get_user_identity_path(name, UserType::Reg);
+        if !self.save_record_if_current(&path, record, revision).await? {
+            return Err(IamStorageError::PreconditionFailed.into());
+        }
+        Ok(())
+    }
+
+    /// Compare and swap an encrypted IAM record. A lost race is distinct from
+    /// a storage failure so callers can reapply edits to the latest revision.
+    async fn save_record_if_current<Item: Serialize>(&self, path: &str, record: &Item, revision: Option<&str>) -> Result<bool> {
         let conditions = match revision {
             Some("" | "*") => return Err(Error::IAMActionNotAllowed),
             Some(tag) => HTTPPreconditions {
@@ -899,8 +908,30 @@ impl ObjectStore {
             ..Default::default()
         };
         let data = Self::prepare_data_for_storage(&serde_json::to_vec(record)?)?;
-        save_iam_config_with_opts(self.api(), &path, data, &opts).await?;
-        Ok(())
+        match save_iam_config_with_opts(self.api(), path, data, &opts).await {
+            Ok(_) => Ok(true),
+            Err(IamStorageError::PreconditionFailed) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(crate) async fn edit_console_index<T, R>(&self, shard: &str, edit: impl Fn(&mut T) -> Result<R>) -> Result<R>
+    where
+        T: Serialize + DeserializeOwned + Default,
+    {
+        validate_iam_record_name(shard)?;
+        let path = format!("{IAM_CONFIG_ROOT_PREFIX}/iam/oidc-console/{shard}.json");
+        for _ in 0..8 {
+            let (mut record, revision) = match self.read_iam_record_with_revision::<T>(&path).await? {
+                Some((record, revision)) => (record, Some(revision)),
+                None => (T::default(), None),
+            };
+            let result = edit(&mut record)?;
+            if self.save_record_if_current(&path, &record, revision.as_deref()).await? {
+                return Ok(result);
+            }
+        }
+        Err(Error::other("concurrent Console session updates exceeded retry limit"))
     }
 
     /// Parameterized core of [`Store::load_user_identity`].

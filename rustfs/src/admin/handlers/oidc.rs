@@ -54,8 +54,7 @@ const OIDC_STATE_LB_HINT: &str =
 /// Cookie that binds an in-flight login to the browser that started it. It carries the
 /// `state` issued by the authorize handler and is scoped to the callback URL.
 const OIDC_STATE_COOKIE: &str = "rustfs_oidc_state";
-/// Matches the TTL of the in-flight state store in `rustfs_iam::oidc`.
-const OIDC_STATE_COOKIE_MAX_AGE_SECS: u64 = 300;
+const OIDC_STATE_COOKIE_MAX_AGE_SECS: u64 = rustfs_iam::federation::CONSOLE_AUTH_STATE_TTL_SECS;
 const OIDC_STATE_COOKIE_MISMATCH: &str =
     "OIDC login was not started by this browser; start the login again and use the same host for authorize and callback";
 /// Per-client-IP rate limit on `/oidc/authorize/{provider_id}` so a single unauthenticated
@@ -71,7 +70,7 @@ static OIDC_AUTHORIZE_RATE_LIMITER: LazyLock<RateLimiter<Option<IpAddr>>> = Lazy
     })
 });
 
-fn oidc_authorize_client_ip(req: &AdminRequest) -> Option<IpAddr> {
+fn oidc_client_ip(req: &AdminRequest) -> Option<IpAddr> {
     req.policy_source_addr().map(|addr| addr.ip().to_canonical())
 }
 
@@ -80,7 +79,7 @@ fn check_oidc_authorize_rate_limit(
     req: &AdminRequest,
     provider_id: &str,
 ) -> Option<AdminResponse> {
-    let client_ip = oidc_authorize_client_ip(req);
+    let client_ip = oidc_client_ip(req);
     match limiter.check(&client_ip) {
         RateLimitDecision::Allowed => None,
         RateLimitDecision::Limited(throttle) => {
@@ -186,6 +185,11 @@ pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
         AdminOperation(&OidcLogoutHandler {}),
     )?;
     r.insert(
+        Method::POST,
+        &format!("{ADMIN_PREFIX}/v3/oidc/backchannel-logout/{{provider_id}}"),
+        AdminOperation(&OidcBackchannelLogoutHandler {}),
+    )?;
+    r.insert(
         Method::GET,
         &format!("{ADMIN_PREFIX}/v3/oidc/config"),
         AdminOperation(&GetOidcConfigHandler {}),
@@ -209,15 +213,22 @@ pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
     Ok(())
 }
 
-/// Returns true if the given path is an OIDC endpoint (requires unauthenticated access).
-pub fn is_oidc_path(path: &str) -> bool {
-    let public_prefixes = [ADMIN_PREFIX, MINIO_ADMIN_PREFIX];
-
-    public_prefixes.iter().any(|prefix| {
-        path == format!("{prefix}{OIDC_PUBLIC_PROVIDERS_SUFFIX}")
-            || path.starts_with(&format!("{prefix}{OIDC_AUTHORIZE_SUFFIX}"))
-            || path.starts_with(&format!("{prefix}{OIDC_CALLBACK_SUFFIX}"))
-            || path == format!("{prefix}{OIDC_LOGOUT_SUFFIX}")
+/// Public OIDC requests are authenticated by the provider protocol.
+pub fn is_oidc_path(method: &Method, path: &str) -> bool {
+    [ADMIN_PREFIX, MINIO_ADMIN_PREFIX].iter().any(|prefix| {
+        let Some(suffix) = path.strip_prefix(prefix) else { return false };
+        match *method {
+            Method::POST => suffix
+                .strip_prefix("/v3/oidc/backchannel-logout/")
+                .is_some_and(is_valid_provider_id),
+            Method::GET => {
+                matches!(suffix, OIDC_PUBLIC_PROVIDERS_SUFFIX | OIDC_LOGOUT_SUFFIX)
+                    || [OIDC_AUTHORIZE_SUFFIX, OIDC_CALLBACK_SUFFIX]
+                        .iter()
+                        .any(|prefix| suffix.strip_prefix(prefix).is_some_and(is_valid_provider_id))
+            }
+            _ => false,
+        }
     })
 }
 
@@ -625,6 +636,58 @@ impl Operation for OidcCallbackHandler {
             .parse()
             .map_err(|_| s3_error!(InternalError, "failed to construct console redirect URL"))?;
         Ok(AdminResponse::oidc_redirect(location, build_oidc_state_cookie("", &redirect_uri, 0)?))
+    }
+}
+
+const LOGOUT_FORM_LIMIT: usize = 32 * 1024;
+static LOGOUT_LIMITER: LazyLock<RateLimiter<Option<IpAddr>>> = LazyLock::new(|| {
+    RateLimiter::new(RateLimitQuota {
+        requests_per_minute: 600,
+        burst: 100,
+    })
+});
+
+fn logout_form_token(body: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    let mut tokens = url::form_urlencoded::parse(body).filter_map(|(name, value)| (name == "logout_token").then_some(value));
+    let token = tokens.next()?;
+    (!token.trim().is_empty() && tokens.next().is_none()).then_some(token)
+}
+
+pub struct OidcBackchannelLogoutHandler {}
+
+#[async_trait::async_trait]
+impl Operation for OidcBackchannelLogoutHandler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        if let RateLimitDecision::Limited(throttle) = LOGOUT_LIMITER.check(&oidc_client_ip(&req)) {
+            apply_throttle_headers(&mut headers, LOGOUT_LIMITER.quota().requests_per_minute, &throttle);
+            return Ok(AdminResponse::with_headers(StatusCode::TOO_MANY_REQUESTS, Body::empty(), headers));
+        }
+        let response = |status| AdminResponse::with_headers(status, Body::empty(), headers);
+        let Some(provider_id) = params.get("provider_id").filter(|id| is_valid_provider_id(id)) else {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        };
+        let content_type = req
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        if !content_type.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded")) {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        }
+        let Ok(body) = req.take_body().store_all_limited(LOGOUT_FORM_LIMIT).await else {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        };
+        let Some(token) = logout_form_token(&body) else {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        };
+        let result = crate::admin::service::federated_identity::backchannel_logout(provider_id, &token).await;
+        Ok(response(if result.is_ok() {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        }))
     }
 }
 
@@ -1200,18 +1263,49 @@ mod tests {
 
     #[test]
     fn test_is_oidc_path() {
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/providers"));
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/authorize/okta"));
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/callback/okta"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/providers"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/authorize/okta"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/callback/okta"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/oidc/config"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/oidc/config/default"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/oidc/validate"));
-        assert!(!is_oidc_path("/minio/admin/v3/oidc/config"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/users"));
-        assert!(!is_oidc_path("/health"));
+        for prefix in [ADMIN_PREFIX, MINIO_ADMIN_PREFIX] {
+            let path = format!("{prefix}/v3/oidc/backchannel-logout/okta");
+            assert!(is_oidc_path(&Method::POST, &path));
+            assert!(!is_oidc_path(&Method::GET, &path));
+            assert!(!is_oidc_path(&Method::POST, &format!("{path}/extra")));
+            assert!(!is_oidc_path(&Method::POST, &format!("{prefix}/v3/oidc/logout")));
+        }
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/providers"));
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/authorize/okta"));
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/callback/okta"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/providers"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/authorize/okta"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/callback/okta"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/config"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/config/default"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/validate"));
+        assert!(!is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/config"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/users"));
+        assert!(!is_oidc_path(&Method::GET, "/health"));
+    }
+
+    #[test]
+    fn oidc_logout_form_requires_one_token() {
+        assert_eq!(logout_form_token(b"extra=true&logout_token=a%2Eb.c").as_deref(), Some("a.b.c"));
+        for body in [
+            "",
+            "logout_token=",
+            "logout_token=+",
+            "token=a",
+            "logout_token=a&logout_token=b",
+        ] {
+            assert!(logout_form_token(body.as_bytes()).is_none());
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn oidc_duplicate_tokens_are_always_rejected(body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256)) {
+            let mut form = b"logout_token=first&".to_vec();
+            form.extend(body);
+            form.extend(b"&logout_token=last");
+            proptest::prop_assert!(logout_form_token(&form).is_none());
+        }
     }
 
     #[test]
@@ -1628,8 +1722,8 @@ mod tests {
 
     #[test]
     fn test_is_oidc_path_includes_logout() {
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/logout"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/logout"));
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/logout"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/logout"));
     }
 
     #[test]

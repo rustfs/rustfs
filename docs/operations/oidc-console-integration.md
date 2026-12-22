@@ -97,6 +97,25 @@ mc admin service restart rustfs
 
 Behind a reverse proxy or load balancer, set `RUSTFS_BROWSER_REDIRECT_URL` and keep session affinity for the authorize and callback requests.
 
+## IdP-initiated Console logout
+
+Register the following HTTPS back-channel logout URI on the same IdP client as the Console callback. Replace the host and provider ID for each deployment.
+
+```text
+https://rustfs.example.com/rustfs/admin/v3/oidc/backchannel-logout/default
+```
+
+The IdP must be able to reach this endpoint directly. Forward the POST body and Content-Type through the reverse proxy. Use a separate client registration per environment for independent audiences. RustFS uses the configured client ID and the discovered issuer for the named provider. Additional workload audiences do not authorize logout.
+
+The endpoint accepts one form field named `logout_token` in an `application/x-www-form-urlencoded` request of at most 32 KiB. It validates the signed [OpenID Connect Back-Channel Logout Token](https://openid.net/specs/openid-connect-backchannel-1_0.html#LogoutToken) against the provider's advertised asymmetric algorithms and JWKS. A successful or already completed logout returns HTTP 200. Invalid notifications and failed revocations return HTTP 400. Rate limiting returns HTTP 429. Retry delivery after temporary failures while the signed event is valid.
+
+- If the IdP sends `sid`, configure it to include the same session ID in the login ID token. A notification with both `sid` and `sub` must match both. An unknown session leaves other devices signed in.
+- A notification with only `sub` ends Console sessions for that subject within the provider, issuer and client. Only ID tokens issued at or before the logout time are affected. Times have one-second resolution.
+- The shared IAM store indexes new Console logins by hashed selectors and records logout events for retries. Existing logins from before the upgrade expire normally. Independent web identity grants and existing policy mappings are unchanged. Upgrade every node before relying on this feature.
+- Confirm that the IdP sends a logout event on administrative sign-out or account disablement. RustFS keeps no local account status. The IdP must also refuse subsequent authorization requests for disabled users. Without a notification, the existing session retains its normal lifetime.
+
+To verify the configuration, sign in from two browsers and end one session at the IdP. Check that the next authenticated request from that browser fails on each cluster node. For a session-specific event, check that the second browser still works. Repeat with administrative account disablement and verify both event delivery and refusal of a new login.
+
 ## Policy mapping
 
 Claim values are used verbatim as policy names (after `claim_prefix`, if any). Names must satisfy `is_safe_claim_policy_name` in `crates/iam/src/sys.rs`: ASCII letters, digits, `_`, `-`, `:`, `.` only, so a value containing `/` (for example Keycloak's full group path `/consoleAdmin`) never matches. Built-in policies:

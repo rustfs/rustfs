@@ -109,6 +109,18 @@ fn select_oidc_policies(
     }
 }
 
+pub(crate) async fn backchannel_logout(provider_id: &str, token: &str) -> Result<(), rustfs_iam::federation::FederationError> {
+    use rustfs_iam::federation::FederationError;
+    let unavailable = || FederationError::Logout("logout unavailable".into());
+    let federation = crate::admin::runtime_sources::current_federated_identity_service().ok_or_else(unavailable)?;
+    let logout = federation.verify_logout_token(provider_id, token).await?;
+    current_ready_iam_handle()
+        .map_err(|_| unavailable())?
+        .revoke_console_sessions(logout)
+        .await
+        .map_err(|_| unavailable())
+}
+
 fn build_oidc_token_claims(transaction: &FederatedSessionTransaction) -> HashMap<String, Value> {
     let authorization = &transaction.authorization;
     let mut token_claims = HashMap::new();
@@ -463,10 +475,11 @@ impl FederatedSessionBinding for DefaultFederatedSessionBinding {
             .await;
         }
 
-        let updated_at = iam_store
-            .set_temp_user(&credentials.access_key, &credentials, None)
-            .await
-            .map_err(|_| FederatedSessionBindingError::Internal("failed to store temp user".to_string()))?;
+        let updated_at = match &transaction.console {
+            Some(console) => iam_store.set_console_session(&credentials, authorization, console).await,
+            None => iam_store.set_temp_user(&credentials.access_key, &credentials, None).await,
+        }
+        .map_err(|_| FederatedSessionBindingError::Internal("failed to store temp user".to_string()))?;
 
         if let Err(err) = site_replication_iam_change_hook(site_replication_item(&credentials, updated_at)).await {
             warn!("site replication OIDC STS hook failed, err: {err}");
@@ -518,6 +531,7 @@ mod tests {
 
     fn transaction_from_fixture(authorization: FederatedAuthorizationFixture) -> FederatedSessionTransaction {
         FederatedSessionTransaction {
+            console: None,
             authorization: authorization.into_authorization(),
             duration_seconds: 3600,
             session_policy: None,

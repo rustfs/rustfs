@@ -1217,6 +1217,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         PublicRouteKind::OidcBootstrap,
         RouteRiskLevel::Sensitive,
     ),
+    public(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/oidc/backchannel-logout/{provider_id}",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v3/oidc/config", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Put,

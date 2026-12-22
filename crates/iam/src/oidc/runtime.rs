@@ -1143,6 +1143,7 @@ impl StandardOidcAuthentication for StandardOidcAdapter {
             .exchange_code(provider_id, state, code, redirect_uri)
             .await
             .map_err(FederationError::CodeExchange)?;
+        let console = self.oidc.console_session(&provider_id, &claims)?;
         let provider = FederatedProviderRef::new(provider_id);
         Ok(VerifiedFederatedCodeExchange::new(
             verified_identity(provider.clone(), claims),
@@ -1154,7 +1155,12 @@ impl StandardOidcAuthentication for StandardOidcAdapter {
                     .map_err(|_| FederationError::CodeExchange("invalid OIDC callback URI".into()))?
                     .origin(),
             ),
+            console,
         ))
+    }
+
+    async fn verify_logout_token(&self, provider_id: &str, token: &str) -> FederationResult<crate::federation::VerifiedLogout> {
+        self.oidc.verify_logout_token(provider_id, token).await
     }
 
     async fn verify_identity(&self, jwt: &str) -> FederationResult<VerifiedFederatedIdentity> {

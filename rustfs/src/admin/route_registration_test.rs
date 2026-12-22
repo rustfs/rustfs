@@ -551,6 +551,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v3/oidc/authorize/{provider_id}", "/v3/oidc/authorize/default"),
         admin_route_sample(Method::GET, "/v3/oidc/callback/{provider_id}", "/v3/oidc/callback/default"),
         admin_route(Method::GET, "/v3/oidc/logout"),
+        admin_route_sample(
+            Method::POST,
+            "/v3/oidc/backchannel-logout/{provider_id}",
+            "/v3/oidc/backchannel-logout/default",
+        ),
         admin_route(Method::GET, "/v3/oidc/config"),
         admin_route_sample(Method::PUT, "/v3/oidc/config/{provider_id}", "/v3/oidc/config/default"),
         admin_route_sample(Method::DELETE, "/v3/oidc/config/{provider_id}", "/v3/oidc/config/default"),
@@ -1639,6 +1644,7 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::GET, &admin_path("/v3/oidc/authorize/default"));
     assert_route(&router, Method::GET, &admin_path("/v3/oidc/callback/default"));
     assert_route(&router, Method::GET, &admin_path("/v3/oidc/logout"));
+    assert_route(&router, Method::POST, &admin_path("/v3/oidc/backchannel-logout/default"));
 
     assert!(
         !router.contains_route(Method::GET, "/rustfs/rpc/read_file_stream"),
@@ -1688,6 +1694,7 @@ fn test_admin_alias_paths_match_existing_admin_routes() {
         (Method::GET, compat_admin_alias_path("/v3/oidc/authorize/default")),
         (Method::GET, compat_admin_alias_path("/v3/oidc/callback/default")),
         (Method::GET, compat_admin_alias_path("/v3/oidc/logout")),
+        (Method::POST, compat_admin_alias_path("/v3/oidc/backchannel-logout/default")),
         (Method::GET, compat_admin_alias_path("/v3/oidc/config")),
         (Method::PUT, compat_admin_alias_path("/v3/oidc/config/default")),
         (Method::PUT, compat_admin_alias_path("/v3/site-replication/add")),
