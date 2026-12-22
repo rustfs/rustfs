@@ -1771,6 +1771,7 @@ impl Drop for QuorumProbeFlightGuard<'_> {
 
 #[derive(Debug)]
 pub(crate) struct PeerHealthState {
+    reads: super::read_version_stream::PeerReads,
     progress_atomic: AtomicU64,
     degraded_flag: AtomicBool,
     inner: std::sync::Mutex<PeerTimeoutInner>,
@@ -1781,6 +1782,7 @@ impl Default for PeerHealthState {
     fn default() -> Self {
         let (recovery_probe_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
+            reads: Default::default(),
             progress_atomic: AtomicU64::new(0),
             degraded_flag: AtomicBool::new(false),
             inner: std::sync::Mutex::new(PeerTimeoutInner::default()),
@@ -6614,6 +6616,20 @@ impl DiskAPI for RemoteDisk {
         let encoding = encode_read_version_options(opts)?;
         record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_ENCODE, encode_started);
 
+        let timeout = get_drive_metadata_timeout();
+        let stream = super::read_version_stream::GET_MODE
+            .try_with(|mode| *mode)
+            .ok()
+            .filter(|_| !current_rpc_background_request())
+            .map(|mode| {
+                let budget = if timeout.is_zero() {
+                    rustfs_protos::READ_STREAM_LIFETIME
+                } else {
+                    timeout.min(rustfs_protos::READ_STREAM_LIFETIME)
+                };
+                (mode, tokio::time::Instant::now() + budget)
+            });
+
         // Idempotent version read: eligible for the bounded transient-network retry so a single
         // reset-by-peer during the read-after-write window does not erode the metadata read
         // quorum (see issue #2761). The request payload is rebuilt (cloned) per attempt so the
@@ -6623,53 +6639,76 @@ impl DiskAPI for RemoteDisk {
             || async {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
-                let mut retried_dual_write = false;
-                let response = loop {
-                    let opts_str = if policy.omit_eligible_json() {
-                        String::new()
-                    } else {
-                        encoding.json.clone()
-                    };
-                    let request_payload_bytes = read_version_attribution_enabled.then(|| {
-                        disk.len()
-                            .saturating_add(volume.len())
-                            .saturating_add(path.len())
-                            .saturating_add(version_id.len())
-                            .saturating_add(opts_str.len())
-                            .saturating_add(encoding.msgpack.len())
-                    });
-                    let mut request = Request::new(ReadVersionRequest {
-                        disk: disk.as_ref().to_owned(),
-                        volume: volume.to_string(),
-                        path: path.to_string(),
-                        version_id: version_id.to_string(),
-                        opts: opts_str,
-                        opts_bin: encoding.msgpack.clone(),
-                    });
-                    policy.guard_request(&mut request);
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
-                    if let Some(request_payload_bytes) = request_payload_bytes {
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_sent_bytes(
-                            request_payload_bytes,
-                        );
+                let streamed = if let Some((mode, deadline)) = stream {
+                    if let Some(err) = self.offline_bypass_error() {
+                        return Err(err);
                     }
-                    let rpc_started = read_version_stage_timer(read_version_attribution_enabled);
-                    match client.read_version(request).await {
-                        Ok(response) => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            break response.into_inner();
-                        }
-                        Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            retried_dual_write = true;
-                        }
-                        Err(err) => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
-                                crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RpcStatus,
+                    let request = ReadVersionRequest {
+                        disk: disk.as_ref().to_owned(),
+                        volume: volume.to_owned(),
+                        path: path.to_owned(),
+                        version_id: version_id.to_owned(),
+                        opts: String::new(),
+                        opts_bin: encoding.msgpack.clone(),
+                    };
+                    let started = read_version_stage_timer(read_version_attribution_enabled);
+                    let result = self.peer_health.reads.read(&self.addr, mode, request, deadline).await;
+                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, started);
+                    result?
+                } else {
+                    None
+                };
+                let response = if let Some(response) = streamed {
+                    response
+                } else {
+                    let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
+                    let mut retried_dual_write = false;
+                    loop {
+                        let opts_str = if policy.omit_eligible_json() {
+                            String::new()
+                        } else {
+                            encoding.json.clone()
+                        };
+                        let request_payload_bytes = read_version_attribution_enabled.then(|| {
+                            disk.len()
+                                .saturating_add(volume.len())
+                                .saturating_add(path.len())
+                                .saturating_add(version_id.len())
+                                .saturating_add(opts_str.len())
+                                .saturating_add(encoding.msgpack.len())
+                        });
+                        let mut request = Request::new(ReadVersionRequest {
+                            disk: disk.as_ref().to_owned(),
+                            volume: volume.to_string(),
+                            path: path.to_string(),
+                            version_id: version_id.to_string(),
+                            opts: opts_str,
+                            opts_bin: encoding.msgpack.clone(),
+                        });
+                        policy.guard_request(&mut request);
+                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
+                        if let Some(request_payload_bytes) = request_payload_bytes {
+                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_sent_bytes(
+                                request_payload_bytes,
                             );
-                            return Err(err.into());
+                        }
+                        let rpc_started = read_version_stage_timer(read_version_attribution_enabled);
+                        match client.read_version(request).await {
+                            Ok(response) => {
+                                record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                break response.into_inner();
+                            }
+                            Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
+                                record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                retried_dual_write = true;
+                            }
+                            Err(err) => {
+                                record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
+                                    crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RpcStatus,
+                                );
+                                return Err(err.into());
+                            }
                         }
                     }
                 };
@@ -6701,7 +6740,7 @@ impl DiskAPI for RemoteDisk {
 
                 Ok(file_info)
             },
-            get_drive_metadata_timeout(),
+            timeout,
         )
         .await
     }

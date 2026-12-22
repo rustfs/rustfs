@@ -1092,6 +1092,27 @@ fn object_maintenance_retirement_publishes_exact_chain_and_rejects_reintroductio
             "a live Running lease cannot enter recovery inspection"
         );
         let recovery_guard = store.begin_vector_maintenance_dispatch(recovery.lease()).await.unwrap();
+        // Reproduce the lock race deterministically with an obsolete prior
+        // owner set. The stale owner must be dropped and the actual one held.
+        let actual = recovery_guard.inner.prior_dispatch_jobs.clone();
+        assert!(actual.contains(&work.lease().job_id()));
+        let lifecycle = recovery_guard.lifecycle_owner();
+        drop(recovery_guard);
+        let recovery_guard = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            store.lock_recovery_dispatch_set(
+                recovery.lease(),
+                recovery.snapshot().job(),
+                lifecycle,
+                BTreeSet::from([Uuid::new_v4()]),
+            ),
+        )
+        .await
+        .expect("old locks released before reacquisition")
+        .expect("recover changed dispatch set");
+        assert_eq!(recovery_guard.inner.prior_dispatch_jobs, actual);
+        assert!(!recovery_guard.inner.prior_dispatch_owners.is_empty());
+        recovery_guard.check_held().expect("current dispatch protected");
         assert_eq!(
             store
                 .read_vector_retirement_authorization_with_guard(&recovery_guard)

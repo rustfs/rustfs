@@ -108,22 +108,35 @@ impl NotificationMetrics {
         }
     }
 
+    fn decrement_processing_saturating(&self) {
+        let _ = self
+            .processing_events
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1));
+    }
+
     // Provide public methods to increase count
     pub fn increment_processing(&self) {
         self.processing_events.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn increment_processed(&self) {
-        self.processing_events.fetch_sub(1, Ordering::Relaxed);
+        self.decrement_processing_saturating();
         self.processed_events.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn decrement_processing(&self) {
-        self.processing_events.fetch_sub(1, Ordering::Relaxed);
+        self.decrement_processing_saturating();
     }
 
     pub fn increment_failed(&self) {
-        self.processing_events.fetch_sub(1, Ordering::Relaxed);
+        self.decrement_processing_saturating();
+        self.failed_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a permanent replay failure whose entry remains queued for a later retry. The
+    /// event stays counted as processing until it is delivered or dropped, so a later recovery
+    /// must not decrement another in-flight event's processing slot.
+    pub fn record_retained_failure(&self) {
         self.failed_events.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -557,6 +570,41 @@ mod tests {
         assert!(!batch.gap);
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.events[0].s3.object.key, "one");
+    }
+
+    #[test]
+    fn processing_metric_decrements_saturate_at_zero() {
+        let metrics = NotificationMetrics::new();
+        metrics.increment_failed();
+        metrics.increment_processed();
+        metrics.decrement_processing();
+        assert_eq!(metrics.processing_count(), 0, "decrements must saturate instead of wrapping");
+        assert_eq!(metrics.failed_count(), 1);
+        assert_eq!(metrics.processed_count(), 1);
+
+        metrics.increment_processing();
+        metrics.increment_failed();
+        assert_eq!(metrics.processing_count(), 0, "an in-flight event is decremented exactly once");
+        assert_eq!(metrics.failed_count(), 2);
+
+        // A live-retained permanent failure keeps its processing slot; when it recovers and
+        // delivers, only its own slot is released, leaving another in-flight event counted.
+        metrics.increment_processing();
+        metrics.increment_processing();
+        metrics.record_retained_failure();
+        assert_eq!(
+            metrics.processing_count(),
+            2,
+            "retaining the failed entry must not release its processing slot"
+        );
+        assert_eq!(metrics.failed_count(), 3);
+        metrics.increment_processed();
+        assert_eq!(
+            metrics.processing_count(),
+            1,
+            "recovery releases only the recovered entry's processing slot"
+        );
+        assert_eq!(metrics.processed_count(), 2);
     }
 
     #[tokio::test]

@@ -76,7 +76,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `fuzz_delete_metadata_quorum`
   - Exercises the production EC 12+4 metadata quorum reducer with mixed live objects and delete markers, sub-quorum inline objects, and malformed replies. A second group of 16 bytes selects per-drive inline rollback backups for the recovery ownership check after an `xl.meta.bkp` round trip (#10308).
 - `fuzz_erasure_range_decode`
-  - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
+  - Exercises erasure-coded range reads, fail-closed quorum loss, the verified prefix emitted before a late bitrot error, and whole-object reads through the GET codec-streaming reader.
 - `fuzz_extract_quota`
   - Exercises `BucketQuota` wire round-trips, single-member and overflowing quota bounds for Snowball extraction, and path containment.
 - `fuzz_filemeta_version_history`
@@ -166,7 +166,7 @@ The `corpus_smoke` integration test replays each of these targets' checked-in se
 
 | Target | Observable result |
 | --- | --- |
-| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. When no parity is available, including EC:0, a late bitrot failure can emit only the verified prefix. |
+| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. When no parity is available, including EC:0, a late bitrot failure can emit only the verified prefix. Whole-object reads through the GET codec-streaming reader return the stored bytes in both in-flight modes, including layouts whose shards carry padding. |
 | `fuzz_multipart_read_ranges` | Closed, open-ended and suffix ranges select the expected bytes and map their endpoints to the correct parts. |
 | `fuzz_multipart_checksum` | The record written by multipart completion returns the expected FULL_OBJECT or COMPOSITE digest and the checksum of each numbered part. |
 | `fuzz_multipart_list_parts_quorum` | Client `ListParts` returns an empty list on degraded sets iff `confirmed_absent >= read_quorum` and unaccounted offline/artifact slots `< read_quorum`, while strict size inspection fails closed on any offline or errored disk. |

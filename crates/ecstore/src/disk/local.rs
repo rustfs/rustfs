@@ -13160,6 +13160,8 @@ impl LocalDisk {
                 let mut parts = Vec::new();
                 let mut markers = Vec::new();
                 let mut has_committed_marker = false;
+                let mut has_legacy_reservation = false;
+                let mut has_user_entries = false;
                 for entry in
                     delete_recovery::recovery_entries(entries, recovery_scope.as_ref().map(|scope| scope.budget.as_ref()))
                 {
@@ -13167,18 +13169,21 @@ impl LocalDisk {
                     let name = entry.file_name();
                     let name = name.to_str().ok_or_else(corrupt)?;
                     let kind = entry.file_type()?;
+                    let legacy_reservation =
+                        name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
                     if user_data_dir.is_some()
+                        && !legacy_reservation
                         && ((kind.is_dir() && name != committed && name != recovery_committed && name != reserved)
                             || (kind.is_file() && name == STORAGE_FORMAT_FILE))
                     {
+                        has_user_entries = true;
                         continue;
                     }
                     if !kind.is_file() {
                         return Err(corrupt());
                     }
-                    if delete_recovery_part_file(name)
-                        || (name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX))
-                    {
+                    if delete_recovery_part_file(name) || legacy_reservation {
+                        has_legacy_reservation |= legacy_reservation;
                         // An interrupted legacy delete can reserve a still-live
                         // data dir. Only this transaction's commit marker below
                         // authorizes reclaiming it; remove the old reservation
@@ -13201,7 +13206,9 @@ impl LocalDisk {
                         return Err(corrupt());
                     }
                 }
-                if !parts.is_empty() && !has_committed_marker {
+                // A current commit can retire its own parts beside child keys.
+                // An older reservation also needs an unshared payload directory.
+                if (has_legacy_reservation && has_user_entries) || (!parts.is_empty() && !has_committed_marker) {
                     return Err(corrupt());
                 }
                 for files in [parts, markers] {
