@@ -6,6 +6,94 @@ use crate::vector::{
     protocol::{ErrorCode, Request, Response, dto},
     service::{VectorExecution, VectorServiceError},
 };
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::atomic::{AtomicIsize, Ordering as AllocOrdering},
+};
+
+struct TrackingTestAllocator;
+
+static TEST_ALLOC_LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+static TEST_ALLOC_WINDOW_PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
+
+impl TrackingTestAllocator {
+    fn record_delta(delta: isize) {
+        if delta > 0 {
+            let next = TEST_ALLOC_LIVE_BYTES.fetch_add(delta, AllocOrdering::Relaxed) + delta;
+            let mut peak = TEST_ALLOC_WINDOW_PEAK_BYTES.load(AllocOrdering::Relaxed);
+            while next > peak {
+                match TEST_ALLOC_WINDOW_PEAK_BYTES.compare_exchange_weak(
+                    peak,
+                    next,
+                    AllocOrdering::Relaxed,
+                    AllocOrdering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => peak = observed,
+                }
+            }
+        } else if delta < 0 {
+            TEST_ALLOC_LIVE_BYTES.fetch_sub(-delta, AllocOrdering::Relaxed);
+        }
+    }
+
+    fn live_bytes() -> isize {
+        TEST_ALLOC_LIVE_BYTES.load(AllocOrdering::SeqCst)
+    }
+
+    fn reset_window_peak() -> isize {
+        let current = Self::live_bytes();
+        TEST_ALLOC_WINDOW_PEAK_BYTES.store(current, AllocOrdering::SeqCst);
+        current
+    }
+
+    fn window_peak_bytes() -> isize {
+        TEST_ALLOC_WINDOW_PEAK_BYTES.load(AllocOrdering::SeqCst)
+    }
+}
+
+// SAFETY: Every method delegates directly to `std::alloc::System` with identical `ptr`,
+// `layout`, and `new_size` arguments, updating only lock-free atomic byte counters on success.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for TrackingTestAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions for `layout`.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            Self::record_delta(isize::try_from(layout.size()).unwrap_or(isize::MAX));
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions for `layout`.
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            Self::record_delta(isize::try_from(layout.size()).unwrap_or(isize::MAX));
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` and `layout` originate from this allocator per `GlobalAlloc::dealloc`.
+        unsafe { System.dealloc(ptr, layout) };
+        Self::record_delta(-isize::try_from(layout.size()).unwrap_or(isize::MAX));
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `ptr`, `layout`, and `new_size` uphold `GlobalAlloc::realloc` preconditions.
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            let old = isize::try_from(layout.size()).unwrap_or(isize::MAX);
+            let new = isize::try_from(new_size).unwrap_or(isize::MAX);
+            Self::record_delta(new.saturating_sub(old));
+        }
+        new_ptr
+    }
+}
+
+#[global_allocator]
+static TEST_GLOBAL_ALLOCATOR: TrackingTestAllocator = TrackingTestAllocator;
 
 fn query(token: Option<String>) -> Request {
     Request::QueryVectors(dto::QueryVectorsInput {
@@ -732,7 +820,8 @@ async fn list_vectors_bounds_concurrent_large_page_memory_and_releases_on_mid_st
         assert_eq!(conc_budget.reserved_bytes(), 0);
         assert_eq!(conc_budget.live_arrow_batch_bytes(), 0);
 
-        // 3. Sustained saturation past acquire_timeout surfaces 503 ServiceUnavailable and recovers on release.
+        // 3. Sustained saturation past acquire_timeout surfaces 503 ServiceUnavailable BEFORE
+        //    acquiring catalog/bucket locks or opening managed dataset objects, and recovers on release.
         let tight_budget = Arc::new(
             ListVectorsMemoryBudget::new(NonZeroUsize::new(64 * 1024 * 1024).expect("nonzero"))
                 .with_acquire_timeout(Duration::from_millis(40)),
@@ -743,11 +832,17 @@ async fn list_vectors_bounds_concurrent_large_page_memory_and_releases_on_mid_st
             .expect("saturate tight budget");
         let tight_service = index_service(&fixture).with_list_budget(Arc::clone(&tight_budget));
         let overloaded_ctx = make_list_ctx();
+        let managed_calls_before = overloaded_ctx.managed_calls.load(Ordering::Acquire);
         let overloaded = tight_service.execute(&overloaded_ctx).await;
         assert!(matches!(
             overloaded,
             Err(VectorServiceError::Protocol(err)) if err.code() == ErrorCode::ServiceUnavailable
         ));
+        assert_eq!(
+            overloaded_ctx.managed_calls.load(Ordering::Acquire),
+            managed_calls_before,
+            "saturated ListVectors must reject before bind_current_index / managed_dataset I/O"
+        );
         drop(held_permit);
         let VectorExecution::Complete(Response::ListVectors(recovered)) = tight_service
             .execute(&overloaded_ctx)
@@ -757,7 +852,206 @@ async fn list_vectors_bounds_concurrent_large_page_memory_and_releases_on_mid_st
             panic!("expected ListVectors recovery");
         };
         assert_eq!(recovered.vectors.len(), 48);
+
+        // 4. Sub-quantum 512-byte budget never panics (`limit_bytes < 1024`) and guarantees single-row
+        //    forward progress across continuation pages until all 48 vectors are returned.
+        let tiny_budget = Arc::new(ListVectorsMemoryBudget::new(NonZeroUsize::new(512).expect("512 B")));
+        let tiny_service = index_service(&fixture).with_list_budget(Arc::clone(&tiny_budget));
+        let mut tiny_ctx = make_list_ctx();
+        let mut tiny_token = None;
+        let mut tiny_keys = Vec::new();
+        loop {
+            let Request::ListVectors(input) = &mut tiny_ctx.request else {
+                panic!("expected ListVectors request");
+            };
+            input.next_token = tiny_token.take();
+            let (VectorExecution::Complete(Response::ListVectors(page)), permit) = tiny_service
+                .execute_with_permit(&tiny_ctx)
+                .await
+                .expect("512-byte budget page must succeed without panicking")
+            else {
+                panic!("expected ListVectors output");
+            };
+            let permit = permit.expect("ListVectors must return held page permit");
+            assert_eq!(permit.granted_bytes(), 512);
+            assert_eq!(
+                page.vectors.len(),
+                1,
+                "32 KiB metadata rows under 512 B budget must advance 1 row per page"
+            );
+            let mut page = page;
+            tiny_keys.push(page.vectors[0].key.clone());
+            tiny_token = page.next_token.take();
+            drop(page);
+            drop(permit);
+            assert_eq!(tiny_budget.reserved_bytes(), 0);
+            assert_eq!(tiny_budget.live_decoded_bytes(), 0);
+            if tiny_token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(tiny_keys.len(), 48);
     })
     .await
     .expect("concurrency and cancellation test must complete within timeout");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn list_vectors_bounds_decoded_json_value_memory_for_500_rows_of_40000_zeros_against_actual_allocations() {
+    use crate::vector::engine::{LIST_VECTORS_MAX_DECODED_BYTES, ListVectorsMemoryBudget};
+    use serde_json::Value;
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let fixture = catalog_fixture().await;
+        let mut setup = service_request(&fixture);
+        let Request::CreateIndex(create) = &mut setup.request else {
+            panic!("expected CreateIndex");
+        };
+        create.metadata_configuration = Some(dto::MetadataConfiguration {
+            text_search_configurations: Vec::new(),
+            non_filterable_metadata_keys: vec!["zeros".into()],
+        });
+        execute(&fixture, &setup).await.expect("create index with non-filterable zeros");
+
+        // 500 rows, each with a non-filterable array of 40,000 zeros:
+        // - Raw compact JSON per row is ~80,010 B (500 * 80,010 B ≈ 38.15 MiB < 60 MiB raw processed limit).
+        // - Decoded `serde_json::Value::Array` per row holds 40,000 * 32 B = 1,280,000 B (~1.22 MiB;
+        //   without `shrink_to_fit` + decoded metering, 500 rows on 1 page retained 640–1,000 MiB!).
+        let forty_thousand_zeros = Value::Array(vec![Value::from(0); 40_000]);
+        for chunk_start in (0..500_usize).step_by(25) {
+            let chunk_end = (chunk_start + 25).min(500);
+            let vectors = (chunk_start..chunk_end)
+                .map(|ordinal| {
+                    let mut map = serde_json::Map::with_capacity(1);
+                    map.insert("zeros".into(), forty_thousand_zeros.clone());
+                    dto::PutInputVector {
+                        key: format!("dense-{ordinal:04}"),
+                        data: dto::VectorData {
+                            float32: vec![1.0, 2.0, 3.0],
+                        },
+                        metadata: Some(Value::Object(map)),
+                    }
+                })
+                .collect();
+            setup.request = Request::PutVectors(dto::PutVectorsInput {
+                vector_bucket_name: Some("vectors".into()),
+                index_name: Some("service-index".into()),
+                index_arn: None,
+                vectors,
+            });
+            execute(&fixture, &setup).await.expect("put 25 dense zero-array rows");
+        }
+        drop(forty_thousand_zeros);
+
+        let budget = Arc::new(ListVectorsMemoryBudget::default());
+        let service = index_service(&fixture).with_list_budget(Arc::clone(&budget));
+        let mut list_ctx = setup;
+        let mut next_token: Option<String> = None;
+        let mut pages_seen = 0_usize;
+        let mut total_rows = 0_usize;
+        let max_expected_retained_delta = isize::try_from(LIST_VECTORS_MAX_DECODED_BYTES + 12 * 1024 * 1024).expect("isize");
+        // Peak during `Response::into_response()` holds at most the bounded decoded page (~62 MiB)
+        // plus the compact serialized HTTP JSON body (~4 MiB for ~50 rows of 80 KB JSON) + transient buffers.
+        let max_expected_serialization_peak = isize::try_from(128 * 1024 * 1024).expect("isize");
+
+        loop {
+            list_ctx.request = Request::ListVectors(dto::ListVectorsInput {
+                vector_bucket_name: Some("vectors".into()),
+                index_name: Some("service-index".into()),
+                index_arn: None,
+                max_results: Some(500),
+                next_token: next_token.take(),
+                segment_count: None,
+                segment_index: None,
+                return_data: Some(true),
+                return_metadata: Some(true),
+            });
+
+            let baseline_live = TrackingTestAllocator::reset_window_peak();
+            let (execution, permit) = service
+                .execute_with_permit(&list_ctx)
+                .await
+                .expect("ListVectors dense array page");
+            let permit = permit.expect("ListVectors must hold ListVectorsPagePermit");
+            let retained_after_scan = (TrackingTestAllocator::live_bytes() - baseline_live).max(0);
+
+            let VectorExecution::Complete(Response::ListVectors(output)) = execution else {
+                panic!("expected ListVectors response");
+            };
+            pages_seen += 1;
+            let page_rows = output.vectors.len();
+            assert!(!output.vectors.is_empty(), "every page must make forward progress");
+            if pages_seen == 1 {
+                assert!(
+                    page_rows < 500 && output.next_token.is_some(),
+                    "500 x 40,000-zero rows must split before exhausting node memory (got {page_rows} rows)"
+                );
+            }
+            assert!(
+                budget.live_decoded_bytes() <= permit.max_decoded_bytes(),
+                "tracked decoded bytes {} exceeded permit max_decoded_bytes {}",
+                budget.live_decoded_bytes(),
+                permit.max_decoded_bytes()
+            );
+            assert!(
+                retained_after_scan <= max_expected_retained_delta,
+                "page {pages_seen} ({page_rows} rows) retained {retained_after_scan} actual heap bytes > {max_expected_retained_delta} B"
+            );
+
+            // Spot-check row ordering and 40,000-zero payload integrity before serializing HTTP body.
+            for (idx, item) in output.vectors.iter().enumerate() {
+                let expected_ordinal = total_rows + idx;
+                assert_eq!(item.key, format!("dense-{expected_ordinal:04}"));
+                let arr = item
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("zeros"))
+                    .and_then(Value::as_array)
+                    .expect("zeros array");
+                assert_eq!(arr.len(), 40_000);
+                assert_eq!(arr.first().and_then(Value::as_i64), Some(0));
+                assert_eq!(arr.last().and_then(Value::as_i64), Some(0));
+            }
+            total_rows += page_rows;
+            next_token = output.next_token.clone();
+
+            // Serialize to HTTP JSON while STILL holding `permit` (mirroring `execute_http`),
+            // verifying that decoded `output` drops before `permit` releases reservation capacity.
+            let http_response = Response::ListVectors(output)
+                .into_response()
+                .expect("serialize ListVectors HTTP JSON response");
+            assert_eq!(http_response.status(), http::StatusCode::OK);
+            assert!(!http_response.body().is_empty());
+            let page_peak_delta = (TrackingTestAllocator::window_peak_bytes() - baseline_live).max(0);
+            assert!(
+                page_peak_delta <= max_expected_serialization_peak,
+                "page {pages_seen} peak actual heap delta {page_peak_delta} B exceeded {max_expected_serialization_peak} B"
+            );
+            assert!(
+                budget.reserved_bytes() > 0 && budget.live_decoded_bytes() > 0,
+                "permit must remain active across Response::into_response() serialization"
+            );
+
+            drop(http_response);
+            drop(permit);
+            assert_eq!(budget.active_requests(), 0);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(budget.live_decoded_bytes(), 0);
+            assert_eq!(budget.live_arrow_batch_bytes(), 0);
+
+            if next_token.is_none() {
+                break;
+            }
+        }
+
+        assert_eq!(total_rows, 500, "all 500 rows must be returned across bounded pages");
+        assert!(
+            pages_seen >= 8,
+            "500 x ~1.22 MiB decoded rows must span at least 8 bounded pages (saw {pages_seen})"
+        );
+    })
+    .await
+    .expect("500 x 40,000-zero actual allocation test must complete within timeout");
 }

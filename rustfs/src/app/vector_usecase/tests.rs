@@ -939,6 +939,8 @@ fn vector_gateway_list_vectors_cancellation_aborts_scan_and_releases_node_memory
                 .await
                 .expect("populate 64 records");
 
+            let audit_probe = crate::app::storage_api::object_usecase::helper::MutationCompletionProbe::install(&bucket);
+
             // Cancel 5 consecutive large-page requests (5 * ~64 MiB = ~320 MiB > 256 MiB default node budget)
             // plus 1 multi-page `maxResults = 32` request through `VectorGatewayService::execute`.
             // If `execute_authorized` detached via `run_owned_mutation`, these cancelled requests would
@@ -1036,7 +1038,8 @@ fn vector_gateway_list_vectors_cancellation_aborts_scan_and_releases_node_memory
                 "cancelled ListVectors scan must not persist orphaned sessions: {persisted_sessions:?}"
             );
 
-            // Live request immediately succeeds with full 256 MiB node budget available.
+            // Live request through `execute_http` immediately succeeds with full 256 MiB node budget available,
+            // holding its page permit across HTTP JSON serialization before returning capacity to the pool.
             let live_req = Request::ListVectors(
                 serde_json::from_value(json!({
                     "indexArn": index_arn,
@@ -1051,19 +1054,45 @@ fn vector_gateway_list_vectors_cancellation_aborts_scan_and_releases_node_memory
                 .admit(fixture.verified(live_req.clone()))
                 .await
                 .expect("admit live ListVectors");
-            let Response::ListVectors(live_out) =
-                <DefaultVectorUsecase as VectorGatewayService>::execute(&fixture.service, live_admitted, live_req)
+            let live_http =
+                <DefaultVectorUsecase as VectorGatewayService>::execute_http(&fixture.service, live_admitted, live_req)
                     .await
-                    .expect("live ListVectors after cancellations")
-            else {
-                panic!("expected ListVectors response");
-            };
+                    .expect("live ListVectors execute_http after cancellations");
+            assert_eq!(live_http.status(), http::StatusCode::OK);
+            let live_out: crate::vector::protocol::dto::ListVectorsOutput =
+                serde_json::from_slice(live_http.body()).expect("decode ListVectors HTTP JSON body");
             assert_eq!(live_out.vectors.len(), 64);
             assert!(live_out.next_token.is_none());
             assert_eq!(budget.active_requests(), 0);
             assert_eq!(budget.active_streams(), 0);
             assert_eq!(budget.reserved_bytes(), 0);
             assert_eq!(budget.live_arrow_batch_bytes(), 0);
+            assert_eq!(budget.live_decoded_bytes(), 0);
+
+            // Verify `OperationHelper::drop` recorded 6 failure audit entries for the cancelled
+            // `ListVectors` calls plus 1 success audit entry for the completed `execute_http` call.
+            audit_probe.wait_for(7, 0).await;
+            let audits = audit_probe.audits.lock().expect("audit probe lock");
+            let list_audits: Vec<_> = audits
+                .iter()
+                .filter(|entry| entry.api.name.as_deref() == Some("ListVectors"))
+                .collect();
+            assert_eq!(list_audits.len(), 7, "expected 6 cancelled + 1 completed ListVectors audits");
+            let failure_audits: Vec<_> = list_audits
+                .iter()
+                .filter(|entry| entry.api.status.as_deref() == Some("failure"))
+                .collect();
+            let success_audit_count = list_audits
+                .iter()
+                .filter(|entry| entry.api.status.as_deref() == Some("success"))
+                .count();
+            assert_eq!(failure_audits.len(), 6);
+            assert_eq!(success_audit_count, 1);
+            assert!(
+                failure_audits
+                    .iter()
+                    .all(|entry| entry.error.as_deref() == Some("Operation ended before reporting its outcome"))
+            );
         }))
         .catch_unwind()
         .await;

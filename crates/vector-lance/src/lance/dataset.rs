@@ -293,8 +293,14 @@ type MeteredVectorBatchStream = BoxStream<'static, Result<MeteredVectorBatch, Da
 const LIST_METADATA_BATCH_ROWS: usize = 16;
 const LIST_DATA_BATCH_ROWS: usize = 64;
 const LIST_KEY_BATCH_ROWS: usize = 256;
-const LIST_BATCH_SIZE_BYTES: u64 = 2 * 1024 * 1024;
-const LIST_IO_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+const LIST_METADATA_BATCH_SIZE_BYTES: u64 = 2 * 1024 * 1024;
+const LIST_METADATA_IO_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+const LIST_DATA_BATCH_SIZE_BYTES: u64 = 1024 * 1024;
+const LIST_DATA_IO_BUFFER_BYTES: u64 = 2 * 1024 * 1024;
+const LIST_KEY_BATCH_SIZE_BYTES: u64 = 256 * 1024;
+const LIST_KEY_IO_BUFFER_BYTES: u64 = 512 * 1024;
+const LIST_METADATA_TAKE_IO_PARALLELISM: u32 = 2;
+const LIST_COMPACT_TAKE_IO_PARALLELISM: u32 = 1;
 
 /// Bounded Arrow `RecordBatch` cursor supporting O(1) per-row processed-byte metering
 /// and on-demand single-row decoding without upfront whole-batch JSON materialization.
@@ -716,6 +722,16 @@ fn list_batch_row_target(projection: VectorProjection, max_segment_rows: Option<
     max_segment_rows.map_or(base, |cap| base.min(cap)).max(1)
 }
 
+fn list_scan_buffer_limits(projection: VectorProjection) -> (u64, u64) {
+    if projection.metadata {
+        (LIST_METADATA_BATCH_SIZE_BYTES, LIST_METADATA_IO_BUFFER_BYTES)
+    } else if projection.data {
+        (LIST_DATA_BATCH_SIZE_BYTES, LIST_DATA_IO_BUFFER_BYTES)
+    } else {
+        (LIST_KEY_BATCH_SIZE_BYTES, LIST_KEY_IO_BUFFER_BYTES)
+    }
+}
+
 pub(super) fn list_metered_stream<'a>(
     dataset: &'a Dataset,
     offset: u64,
@@ -744,24 +760,30 @@ pub(super) fn list_metered_stream<'a>(
             None => None,
         };
         let target_rows = list_batch_row_target(projection, max_segment_rows);
-        let stream_guard = budget.as_ref().map(ListVectorsMemoryBudget::track_stream);
+        let (batch_size_bytes, io_buffer_bytes) = list_scan_buffer_limits(projection);
 
         let mut scanner = dataset.scan();
         scanner
             .scan_in_order(true)
             .use_scalar_index(false)
             .batch_size(target_rows)
-            .batch_size_bytes(LIST_BATCH_SIZE_BYTES)
+            .batch_size_bytes(batch_size_bytes)
             .batch_readahead(1)
             .fragment_readahead(1)
-            .io_buffer_size(LIST_IO_BUFFER_BYTES)
+            .io_buffer_size(io_buffer_bytes)
             .limit(scan_limit, Some(offset))?;
         if stride_usize > 1 {
-            // Scan live row IDs in snapshot order, then fetch the requested columns only for this segment
-            // in bounded chunks so large metadata rows are never materialized all at once.
+            // Scan live row IDs in snapshot order with compact `_rowid` buffers, then fetch the
+            // requested columns only for this segment in bounded chunks.
             let id_batch_rows = target_rows.saturating_mul(stride_usize).max(stride_usize);
-            scanner.empty_project()?.with_row_id().batch_size(id_batch_rows);
+            scanner
+                .empty_project()?
+                .with_row_id()
+                .batch_size(id_batch_rows)
+                .batch_size_bytes(LIST_KEY_BATCH_SIZE_BYTES)
+                .io_buffer_size(LIST_KEY_IO_BUFFER_BYTES);
             let stream = scanner.try_into_stream().await?;
+            let stream_guard = budget.as_ref().map(ListVectorsMemoryBudget::track_stream);
             let dataset = dataset.clone();
             let mut skip = 0;
             let mut batch_ordinal = 0_usize;
@@ -797,6 +819,7 @@ pub(super) fn list_metered_stream<'a>(
         }
         scanner.project(&projection.columns())?;
         let stream = scanner.try_into_stream().await?;
+        let stream_guard = budget.as_ref().map(ListVectorsMemoryBudget::track_stream);
         let mut batch_ordinal = 0_usize;
         let inner = stream
             .map_err(DatasetError::from)
@@ -1066,7 +1089,16 @@ fn take_metered_rows<'a>(
 ) -> BoxFuture<'a, Result<MeteredVectorBatch, DatasetError>> {
     Box::pin(async move {
         let projection_request = ProjectionRequest::from_columns(projection.columns(), dataset.schema());
-        let batch = dataset.take_rows(row_ids, projection_request).await?;
+        let io_parallelism = if projection.metadata {
+            LIST_METADATA_TAKE_IO_PARALLELISM
+        } else {
+            LIST_COMPACT_TAKE_IO_PARALLELISM
+        };
+        let batch = Arc::new(dataset.clone())
+            .take_builder(row_ids, projection_request)?
+            .with_io_parallelism(io_parallelism)
+            .execute()
+            .await?;
         MeteredVectorBatch::try_new(batch, projection, budget)
     })
 }
@@ -1230,6 +1262,39 @@ fn array_json_bytes<'a>(values: &'a ArrayRef, row: usize, column: &'static str) 
     }
 }
 
+fn shrink_oversized_json_containers(map: &mut Map<String, Value>) {
+    const SHRINK_SLACK_ELEMENTS: usize = 64;
+
+    let mut stack: Vec<&mut Value> = Vec::new();
+    for value in map.values_mut() {
+        if matches!(value, Value::Array(_) | Value::Object(_)) {
+            stack.push(value);
+        }
+    }
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Array(items) => {
+                if items.capacity().saturating_sub(items.len()) >= SHRINK_SLACK_ELEMENTS {
+                    items.shrink_to_fit();
+                }
+                for item in items.iter_mut() {
+                    if matches!(item, Value::Array(_) | Value::Object(_)) {
+                        stack.push(item);
+                    }
+                }
+            }
+            Value::Object(sub) => {
+                for child in sub.values_mut() {
+                    if matches!(child, Value::Array(_) | Value::Object(_)) {
+                        stack.push(child);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+}
+
 fn decode_record_metadata(
     filter_col: &ArrayRef,
     payload_col: &ArrayRef,
@@ -1237,17 +1302,19 @@ fn decode_record_metadata(
 ) -> Result<Option<Map<String, Value>>, DatasetError> {
     let filter_bytes = array_json_bytes(filter_col, row, FILTER_METADATA_COLUMN)?;
     let payload_bytes = array_json_bytes(payload_col, row, PAYLOAD_METADATA_COLUMN)?;
-    match (filter_bytes, payload_bytes) {
-        (None, None) => Ok(None),
-        (Some(filter), None) => Ok(Some(serde_json::from_slice(filter)?)),
-        (None, Some(payload)) => Ok(Some(serde_json::from_slice(payload)?)),
+    let mut decoded = match (filter_bytes, payload_bytes) {
+        (None, None) => return Ok(None),
+        (Some(filter), None) => serde_json::from_slice::<Map<String, Value>>(filter)?,
+        (None, Some(payload)) => serde_json::from_slice::<Map<String, Value>>(payload)?,
         (Some(filter), Some(payload)) => {
             let mut combined: Map<String, Value> = serde_json::from_slice(filter)?;
             let non_filterable: Map<String, Value> = serde_json::from_slice(payload)?;
             combined.extend(non_filterable);
-            Ok(Some(combined))
+            combined
         }
-    }
+    };
+    shrink_oversized_json_containers(&mut decoded);
+    Ok(Some(decoded))
 }
 
 pub(super) fn numeric_vector_eligible(vector: &[f32], metric: VectorDistanceMetric) -> bool {
@@ -2814,6 +2881,98 @@ mod unit_tests {
         );
         assert_eq!(metered.decode_row(0).expect("decode row 0").key, "k-none");
         assert!(matches!(metered.decode_row(1), Err(DatasetError::Json(_))));
+
+        // Sliced RecordBatches (`offset > 0`) and alternate Arrow string/binary metadata columns
+        // (`LargeStringArray` + `BinaryArray`) must meter and decode at slice-relative indices.
+        for (return_data, return_metadata) in [(false, false), (true, false), (false, true), (true, true)] {
+            let projection = VectorProjection {
+                data: return_data,
+                metadata: return_metadata,
+            };
+            let projected_cols: Vec<_> = projection
+                .columns()
+                .into_iter()
+                .map(|col_name| batch.column_by_name(col_name).expect("column").clone())
+                .collect();
+            let projected_fields: Vec<_> = projection
+                .columns()
+                .into_iter()
+                .map(|col_name| Arc::new(batch.schema().field_with_name(col_name).expect("field").clone()))
+                .collect();
+            let sliced = RecordBatch::try_new(Arc::new(lance::deps::arrow_schema::Schema::new(projected_fields)), projected_cols)
+                .expect("projected batch")
+                .slice(2, 3);
+            let metered_slice = MeteredVectorBatch::try_new(sliced, projection, None).expect("metered sliced batch");
+            assert_eq!(metered_slice.len(), 3);
+            for (slice_idx, orig_idx) in (2..5).enumerate() {
+                let record = &records[orig_idx];
+                let expected = record.key.len()
+                    + if return_data { 3 * std::mem::size_of::<f32>() } else { 0 }
+                    + if return_metadata { expected_meta_bytes[orig_idx] } else { 0 };
+                assert_eq!(
+                    metered_slice.row_processed_bytes(slice_idx).expect("sliced row bytes"),
+                    expected,
+                    "sliced mismatch at slice row {slice_idx} (orig {orig_idx}) for ({return_data}, {return_metadata})"
+                );
+                let decoded = metered_slice.decode_row(slice_idx).expect("decode sliced row");
+                assert_eq!(decoded.key, record.key);
+                assert_eq!(decoded.data.is_some(), return_data);
+                assert_eq!(decoded.metadata.is_some(), return_metadata);
+            }
+            assert!(matches!(metered_slice.row_processed_bytes(3), Err(DatasetError::InvalidOffset)));
+        }
+
+        let alt_filter = LargeStringArray::from(vec![None, Some(r#"{"tag":"alt"}"#), Some("{}"), None]);
+        let alt_payload = BinaryArray::from_opt_vec(vec![
+            None,
+            Some(br#"{"blob":"binary-payload"}"#.as_slice()),
+            None,
+            Some(br#"{"blob":[0,0,0]}"#.as_slice()),
+        ]);
+        let alt_schema = Arc::new(lance::deps::arrow_schema::Schema::new(vec![
+            Field::new(KEY_COLUMN, DataType::Utf8, false),
+            Field::new(FILTER_METADATA_COLUMN, DataType::LargeUtf8, true),
+            Field::new(PAYLOAD_METADATA_COLUMN, DataType::Binary, true),
+        ]));
+        let alt_batch = RecordBatch::try_new(
+            alt_schema,
+            vec![
+                Arc::new(StringArray::from_iter_values(["a0", "a1", "a2", "a3"])),
+                Arc::new(alt_filter),
+                Arc::new(alt_payload),
+            ],
+        )
+        .expect("alt metadata batch")
+        .slice(1, 3);
+        let alt_metered = MeteredVectorBatch::try_new(
+            alt_batch,
+            VectorProjection {
+                data: false,
+                metadata: true,
+            },
+            None,
+        )
+        .expect("metered alt batch");
+        assert_eq!(
+            alt_metered.row_processed_bytes(0).expect("alt row 0"),
+            "a1".len() + r#"{"tag":"alt"}"#.len() + br#"{"blob":"binary-payload"}"#.len()
+        );
+        assert_eq!(alt_metered.row_processed_bytes(1).expect("alt row 1"), "a2".len() + 2);
+        assert_eq!(
+            alt_metered.row_processed_bytes(2).expect("alt row 2"),
+            "a3".len() + br#"{"blob":[0,0,0]}"#.len()
+        );
+        let alt_row0 = alt_metered.decode_row(0).expect("decode alt row 0");
+        assert_eq!(alt_row0.key, "a1");
+        assert_eq!(
+            alt_row0.metadata,
+            Some(
+                json!({"tag": "alt", "blob": "binary-payload"})
+                    .as_object()
+                    .expect("obj")
+                    .clone()
+            )
+        );
     }
 
     #[tokio::test]
@@ -2925,7 +3084,67 @@ mod unit_tests {
         assert_eq!(budget.reserved_bytes(), 0);
         assert_eq!(budget.live_arrow_batch_bytes(), 0);
 
-        // 2. Acquire timeout fires cleanly when pool is saturated.
+        // 2. Segmented (`stride > 1`) mid-`take_metered_rows` cancellation also releases every gauge immediately.
+        let seg_entered = Arc::new(tokio::sync::Notify::new());
+        let seg_hold = Arc::new(tokio::sync::Notify::new());
+        {
+            let entered = Arc::clone(&seg_entered);
+            let hold = Arc::clone(&seg_hold);
+            budget.set_batch_hook(move |ordinal| {
+                let entered = Arc::clone(&entered);
+                let hold = Arc::clone(&hold);
+                Box::pin(async move {
+                    if ordinal == 0 {
+                        entered.notify_one();
+                        hold.notified().await;
+                    }
+                })
+            });
+        }
+        let seg_dataset = dataset.clone();
+        let seg_budget = Arc::clone(&budget);
+        let mut seg_fut = Box::pin(async move {
+            let _permit = seg_budget
+                .acquire_page(8, spec.dimension, projection)
+                .await
+                .expect("acquire segmented permit");
+            let mut stream = list_metered_stream(
+                &seg_dataset,
+                1,
+                NonZeroU8::new(4).expect("stride 4"),
+                projection,
+                NonZeroUsize::new(8),
+                Some(Arc::clone(&seg_budget)),
+            )
+            .await
+            .expect("open segmented metered stream");
+            let mut seen = 0_usize;
+            while let Some(chunk) = stream.try_next().await.expect("poll segmented chunk") {
+                seen += chunk.len();
+            }
+            seen
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut seg_fut => panic!("segmented scan must suspend on batch 0 hook"),
+                _ = seg_entered.notified() => {}
+            }
+        })
+        .await
+        .expect("reach segmented batch 0 hook");
+        assert_eq!(budget.active_requests(), 1);
+        assert_eq!(budget.active_streams(), 1);
+        assert!(budget.reserved_bytes() > 0);
+        assert!(budget.live_arrow_batch_bytes() > 0);
+
+        drop(seg_fut);
+        budget.clear_batch_hook();
+        assert_eq!(budget.active_requests(), 0);
+        assert_eq!(budget.active_streams(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.live_arrow_batch_bytes(), 0);
+
+        // 3. Acquire timeout fires cleanly when pool is saturated.
         let held = budget.acquire_bytes(budget.limit_bytes()).await.expect("saturate budget");
         let timed_out = tokio::time::timeout(Duration::from_secs(2), budget.acquire_bytes(4096))
             .await

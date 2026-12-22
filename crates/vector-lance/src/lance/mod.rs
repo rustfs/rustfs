@@ -35,8 +35,9 @@ pub use dataset::{
 };
 pub use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
 pub use list_budget::{
-    LIST_VECTORS_DEFAULT_ACQUIRE_TIMEOUT, LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_PROCESSED_BYTES,
-    ListVectorsBudgetError, ListVectorsMemoryBudget, ListVectorsPagePermit, estimate_list_page_memory_bytes,
+    LIST_VECTORS_DEFAULT_ACQUIRE_TIMEOUT, LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_DECODED_BYTES,
+    LIST_VECTORS_MAX_PROCESSED_BYTES, ListVectorsBudgetError, ListVectorsMemoryBudget, ListVectorsPagePermit,
+    estimate_decoded_vector_bytes, estimate_list_page_memory_bytes,
 };
 pub use object_store::ManagedObjectIoSnapshot;
 #[cfg(any(test, feature = "test-support"))]
