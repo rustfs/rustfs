@@ -134,7 +134,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(maintenance_error("stage does not belong to observed job kind"));
             }
             let resource = guard.resource_identity();
-            let id = vector_maintenance_stage_commit_id(job.job_id, job.attempt, stage)?;
+            let id = job.stage_commit_id(stage)?;
             let path = self
                 .paths
                 .commit_log_entry_path(resource.storage_bucket_id(), resource.table_id().as_str(), id.as_str());
@@ -195,6 +195,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || result.job_id != observed.job.job_id
                 || result.recorded_by_job_id != observed.job.job_id
                 || result.attempt != observed.job.attempt
+                || result.text_retry_generation != observed.job.text_retry_generation
             {
                 return Err(TableCatalogStoreError::Conflict("observed Result belongs to another execution".into()));
             }
@@ -242,6 +243,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 let result = decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&bytes.data)?;
                 if result.job_id != observed.job.job_id
                     || result.attempt != observed.job.attempt
+                    || result.text_retry_generation != observed.job.text_retry_generation
                     || result.resource != observed.job.resource
                 {
                     return Err(maintenance_error("result identity differs from observed job"));
@@ -271,6 +273,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     let original = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&source_object.data)?;
                     if original.job_id != observed.job.job_id
                         || original.attempt != observed.job.attempt
+                        || original.text_retry_generation != observed.job.text_retry_generation
                         || original.resource != observed.job.resource
                         || original.lease != observed.job.lease
                         || original.execution_identity != observed.job.execution_identity
@@ -548,9 +551,7 @@ impl<S: TableCatalogStorage + 'static> ObjectTableCatalogStore<EcStoreTableCatal
                 | VectorMaintenanceTestWriteTarget::Finalization(stage) => Some(*stage),
                 _ => None,
             };
-            let stage_id = stage
-                .map(|stage| vector_maintenance_stage_commit_id(job.job_id, job.attempt, stage.as_str()))
-                .transpose()?;
+            let stage_id = stage.map(|stage| job.stage_commit_id(stage.as_str())).transpose()?;
             let stage_log = if let Some(stage) = stage {
                 self.read_vector_maintenance_test_stage_commit_with_guard(guard, observed, stage.as_str())
                     .await?
@@ -645,6 +646,7 @@ impl<S: TableCatalogStorage + 'static> ObjectTableCatalogStore<EcStoreTableCatal
                                 && next.resource == job.resource
                                 && next.spec_sha256 == job.spec_sha256
                                 && next.attempt == job.attempt
+                                && next.text_retry_generation == job.text_retry_generation
                                 && next.execution_identity == job.execution_identity
                                 && next.lease.as_ref().map(|lease| {
                                     (&lease.lease_id, &lease.worker_id, &lease.worker_boot_id, &lease.claim_digest_sha256)
@@ -661,6 +663,7 @@ impl<S: TableCatalogStorage + 'static> ObjectTableCatalogStore<EcStoreTableCatal
                         result.resource == job.resource
                             && result.job_id == job.job_id
                             && result.attempt == job.attempt
+                            && result.text_retry_generation == job.text_retry_generation
                             && key
                                 == format!(
                                     "{prefix}results/{}/attempt-{}/{sha}.json",

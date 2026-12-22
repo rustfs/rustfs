@@ -610,6 +610,9 @@ impl LocalDisk {
             wait_for_heal_commit_test_barrier(&self.root, dst_volume, dst_path).await?;
         }
         let mut fi = fi;
+        let version_owner = crate::disk::version_placement::take_owner(&mut fi).inspect_err(|_| {
+            state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
+        })?;
         let pool_meta_condition = if super::pool_meta_native::is_object(&self.root, dst_volume, dst_path) {
             Some(super::pool_meta_native::PoolMetaNativeCasCondition::take(&mut fi).inspect_err(|_| {
                 state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
@@ -721,6 +724,9 @@ impl LocalDisk {
             Some(staging) => Some(Arc::new((state.namespace_owner.take(), staging.lease.clone()))),
             None => state.namespace_owner.take(),
         };
+        let metadata_owner = self
+            .protect_data_dir_parents(dst_volume, &root_destination_object_path, metadata_owner)
+            .await;
         let metadata_lease = os::acquire_metadata_mutation_lease(&root_destination_object_path, metadata_owner).await?;
         drop(metadata_wait);
         #[cfg(unix)]
@@ -736,13 +742,20 @@ impl LocalDisk {
         #[cfg(unix)]
         let mut receipt_mutation = native_timing
             .then(|| super::pool_meta_native::ReceiptMutationGuard::new(&self.pool_meta_durable_head, metadata_lease.clone()));
+        let placement = crate::disk::version_placement::publication_guard(self, dst_volume, dst_path, &fi, version_owner)
+            .await
+            .inspect_err(|_| state.preflight_rejection = Some(LocalRenamePreflightRejection(())))?;
+        let metadata_owner: Arc<dyn Send + Sync> = match placement {
+            Some(guard) => Arc::new((metadata_lease, guard)),
+            None => metadata_lease,
+        };
         let namespace_wait = os::StageTimer::new(native_timing, "pool_meta_native_namespace_lease_wait");
         let mutation_lease = os::acquire_rename_data_mutation_lease_with_owner(
             &self.root,
             dst_volume,
             &root_destination_object_path,
             staging_prefix.as_deref(),
-            Some(metadata_lease),
+            Some(metadata_owner),
         )
         .await;
         drop(namespace_wait);
@@ -879,6 +892,22 @@ impl LocalDisk {
         } else {
             None
         };
+        // A repair reuses its destination directory. Refuse a mixed prefix
+        // before touching either the old shard or the staged replacement.
+        // Child publishers hold this same parent metadata gate.
+        if fi_healing
+            && !crate::bucket::utils::is_meta_bucketname(dst_volume)
+            && let Some((_, dst_data_path)) = &has_data_dir_path
+        {
+            let path = dst_data_path.clone();
+            os::run_blocking_namespace_operation(mutation_lease.clone(), move || match super::orphan_data_dir_parts(&path) {
+                Ok(_) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => Ok(()),
+                Err(err) => Err(err),
+            })
+            .await
+            .map_err(to_file_error)?;
+        }
         // Healing a transitioned object stages no data dir, so nothing has created its tmp source parent.
         let remote_metadata_source = no_inline
             && fi.is_remote()
@@ -1008,10 +1037,11 @@ impl LocalDisk {
                 }
                 let version_id = fi_moved.version_id.unwrap_or_default();
                 let mut xlmeta = FileMeta::new();
+                let mut retained_inline = &[][..];
                 let mut dst_meta_unparsable = false;
                 if let Some(ref old_file) = old_destination_file {
                     if FileMeta::is_xl2_v1_format(&old_file.bytes)
-                        && let Ok((mut nmeta, old_inline_buf)) = FileMeta::load_with_borrowed_inline_data(&old_file.bytes)
+                        && let Ok((nmeta, old_inline_buf)) = FileMeta::load_with_borrowed_inline_data(&old_file.bytes)
                     {
                         if !old_inline_buf.is_empty()
                             && nmeta
@@ -1019,7 +1049,7 @@ impl LocalDisk {
                                 .iter()
                                 .any(|v| v.header.version_id.unwrap_or_default() != version_id)
                         {
-                            nmeta.data.update(old_inline_buf);
+                            retained_inline = old_inline_buf;
                         }
                         xlmeta = nmeta;
                     } else {
@@ -1071,12 +1101,23 @@ impl LocalDisk {
                     &dst_path_str,
                     version_id,
                 );
+                // Removing physical aliases and dropping stale inline data need
+                // the full map. A single inline update can borrow it until encoding.
+                if !retained_inline.is_empty() && (has_old_data_dir.is_some() || fi_moved.data.is_none()) {
+                    xlmeta.data.update(retained_inline);
+                    retained_inline = &[];
+                }
                 if let Some(old_data_dir) = has_old_data_dir.as_ref() {
                     let _ = xlmeta.data.remove_two(version_id, *old_data_dir);
                 }
                 xlmeta.add_version(fi_moved)?;
                 let version_signature = rename_data_versions_signature(&xlmeta);
-                let new_dst_buf = xlmeta.marshal_msg().map_err(std::io::Error::other)?;
+                let new_dst_buf = if retained_inline.is_empty() {
+                    xlmeta.marshal_msg()
+                } else {
+                    xlmeta.marshal_msg_with_inline_replacement(retained_inline, version_id)
+                }
+                .map_err(std::io::Error::other)?;
                 let destination_was_absent = old_destination_file.is_none();
                 let skip_parent = if destination_was_absent {
                     dst_volume_dir_owned.as_path()

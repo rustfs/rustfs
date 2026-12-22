@@ -80,7 +80,7 @@ use rustfs_madmin::{
     TimedErrStats, WorkerStat,
 };
 use rustfs_policy::policy::{
-    Policy,
+    BucketPolicy, Policy,
     action::{Action, AdminAction},
 };
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
@@ -5299,6 +5299,9 @@ fn merge_incoming_lifecycle_config(
     // document is byte-stable, so bucket metadata is written once, not on
     // every broadcast.
     let local_expiry_updated_at = local.as_ref().and_then(|config| config.expiry_updated_at.clone());
+    let transition_default_minimum_object_size = local
+        .as_ref()
+        .and_then(|config| config.transition_default_minimum_object_size);
     let mut rules: Vec<rustfs_gateway_types::persistence::PersistedLifecycleRule> = Vec::new();
     for mut rule in local.into_iter().flat_map(|config| config.rules) {
         let id = rule.id.clone().unwrap_or_default();
@@ -5340,6 +5343,7 @@ fn merge_incoming_lifecycle_config(
     }
 
     Ok(Some(rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size,
         rules,
         // Record the expiry axis the staleness guard compares on. (The PUT
         // path stamps `expiry_updated_at` only when the expiry subset
@@ -6685,7 +6689,10 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
         let data = match item.r#type.as_str() {
             "policy" => item
                 .policy
-                .map(|policy| serde_json::to_vec(&policy))
+                .map(|mut policy| {
+                    BucketPolicy::normalize_cors_actions(&mut policy);
+                    serde_json::to_vec(&policy)
+                })
                 .transpose()
                 .map_err(|e| s3_error!(InvalidRequest, "invalid bucket policy: {}", e))?,
             "quota-config" => item
@@ -7261,7 +7268,7 @@ fn apply_iam_service_account_item<'a>(
         };
         let envelope = change.oidc_service_account_envelope;
         let stamp = replicated_write_stamp(incoming_updated_at);
-        if let Some(create) = change.create {
+        if let Some(mut create) = change.create {
             // Like the user path: with the account already deleted here, the
             // recorded deletion mark is the timestamp a stale create/update
             // (a snapshot or a delayed delivery) has to beat (backlog#2291).
@@ -7319,6 +7326,7 @@ fn apply_iam_service_account_item<'a>(
                     // it in the same write: a disabled account must never exist
                     // enabled here, not even between a create and a follow-up
                     // status write that might fail (backlog#2289).
+                    create.claims.remove(rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM);
                     iam_sys
                         .new_service_account_at(
                             &create.parent,

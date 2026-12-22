@@ -22,13 +22,14 @@ use crate::admin::storage_api::config::{
 use crate::admin::storage_api::contract::admin::StorageAdminApi;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::server::{
-    MODULE_SWITCHES_SIGNAL_SUBSYSTEM, apply_audit_module_switch_for_context, reconcile_event_notifier_from_store,
+    MODULE_SWITCHES_SIGNAL_SUBSYSTEM, apply_audit_module_switch_for_context, is_audit_module_enabled,
+    reconcile_event_notifier_from_store,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rustfs_audit::reload_audit_config;
+use rustfs_audit::{AuditError, audit_system, system::AuditSystemState};
 use rustfs_config::AUDIT_DEFAULT_DIR;
-use rustfs_config::audit::{AUDIT_MQTT_SUB_SYS, AUDIT_REDIS_DEFAULT_CHANNEL, AUDIT_WEBHOOK_SUB_SYS};
+use rustfs_config::audit::{AUDIT_REDIS_DEFAULT_CHANNEL, AUDIT_SUB_SYSTEMS, AUDIT_WEBHOOK_SUB_SYS};
 use rustfs_config::notify::{NOTIFY_ROUTE_PREFIX, NOTIFY_SUB_SYSTEMS};
 use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_config::server_config::{Config as ServerConfig, KVS};
@@ -71,10 +72,8 @@ where
 
 pub fn is_dynamic_config_subsystem(sub_system: &str) -> bool {
     NOTIFY_SUB_SYSTEMS.contains(&sub_system)
-        || matches!(
-            sub_system,
-            STORAGE_CLASS_SUB_SYS | AUDIT_WEBHOOK_SUB_SYS | AUDIT_MQTT_SUB_SYS | SCANNER_SUB_SYS | HEAL_SUB_SYS
-        )
+        || AUDIT_SUB_SYSTEMS.contains(&sub_system)
+        || matches!(sub_system, STORAGE_CLASS_SUB_SYS | SCANNER_SUB_SYS | HEAL_SUB_SYS)
 }
 
 pub(crate) const FULL_CONFIG_WORKER_SUBSYSTEMS: [&str; 2] = [AUDIT_WEBHOOK_SUB_SYS, SCANNER_SUB_SYS];
@@ -471,8 +470,7 @@ fn prepare_server_config_with_mode_for_context<'a>(
                     Some(prepare_storage_class_runtime_config_for_context(context, config, storage_class_mode).await?);
             }
             Some(sub_system) if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => validate_notify_subsystem_config(config, sub_system)?,
-            Some(AUDIT_WEBHOOK_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?,
-            Some(AUDIT_MQTT_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?,
+            Some(sub_system) if AUDIT_SUB_SYSTEMS.contains(&sub_system) => validate_audit_subsystem_config(config, sub_system)?,
             Some(IDENTITY_OPENID_SUB_SYS) => validate_identity_openid_config(config)?,
             Some(SCANNER_SUB_SYS | HEAL_SUB_SYS) => rustfs_scanner::validate_scanner_runtime_config(config)
                 .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?,
@@ -487,8 +485,9 @@ fn prepare_server_config_with_mode_for_context<'a>(
                 for sub_system in NOTIFY_SUB_SYSTEMS {
                     validate_notify_subsystem_config(config, sub_system)?;
                 }
-                validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?;
-                validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?;
+                for sub_system in AUDIT_SUB_SYSTEMS {
+                    validate_audit_subsystem_config(config, sub_system)?;
+                }
                 validate_identity_openid_config(config)?;
                 rustfs_scanner::validate_scanner_runtime_config(config)
                     .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?;
@@ -555,6 +554,32 @@ pub fn validate_server_config<'a>(config: &'a ServerConfig, sub_system: Option<&
     .boxed()
 }
 
+fn audit_reload_error(error: AuditError) -> S3Error {
+    internal_error(format!("failed to reload audit config: {error}"))
+}
+
+async fn apply_audit_dynamic_config(config: &ServerConfig) -> S3Result<()> {
+    let Some(system) = audit_system() else {
+        return Ok(());
+    };
+
+    match system.get_state().await {
+        AuditSystemState::Running | AuditSystemState::Paused | AuditSystemState::Starting => {
+            system.reload_config(config.clone()).await.map_err(audit_reload_error)
+        }
+        AuditSystemState::Stopped | AuditSystemState::Stopping => {
+            if !is_audit_module_enabled() || !crate::server::audit::has_any_collected_audit_targets(config) {
+                return Ok(());
+            }
+            match system.start(config.clone()).await {
+                Ok(()) => Ok(()),
+                Err(AuditError::AlreadyInitialized) => system.reload_config(config.clone()).await.map_err(audit_reload_error),
+                Err(err) => Err(audit_reload_error(err)),
+            }
+        }
+    }
+}
+
 pub fn apply_dynamic_config_for_subsystem_for_context<'a>(
     context: Option<&'a AppContext>,
     config: &'a ServerConfig,
@@ -567,9 +592,7 @@ pub fn apply_dynamic_config_for_subsystem_for_context<'a>(
 
         match sub_system {
             STORAGE_CLASS_SUB_SYS => apply_storage_class_runtime_config_for_context(context, config).await?,
-            AUDIT_WEBHOOK_SUB_SYS | AUDIT_MQTT_SUB_SYS => reload_audit_config(config.clone())
-                .await
-                .map_err(|err| internal_error(format!("failed to reload audit config: {err}")))?,
+            sub_system if AUDIT_SUB_SYSTEMS.contains(&sub_system) => apply_audit_dynamic_config(config).await?,
             sub_system if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => {
                 // The notify lifecycle is intentionally process-wide. The explicit
                 // store keeps the persisted snapshot bound to the request context;
@@ -788,16 +811,17 @@ where
     })?
 }
 
-pub(crate) fn publish_latest_runtime_config_snapshot(sub_system: &str) -> BoxFuture<'static, S3Result<()>> {
+pub(crate) fn publish_latest_runtime_config_snapshot_for_context(
+    context: Option<&AppContext>,
+    sub_system: &str,
+) -> BoxFuture<'static, S3Result<()>> {
+    let context = context.cloned();
     let sub_system = sub_system.to_owned();
     async move {
-        let context = current_app_context();
         with_runtime_config_reload_lock(async move {
-            publish_latest_runtime_config_snapshot_under_reload_lock_for_context(
-                context.as_deref(),
-                Some(&sub_system),
-                |_| async { Ok(()) },
-            )
+            publish_latest_runtime_config_snapshot_under_reload_lock_for_context(context.as_ref(), Some(&sub_system), |_| async {
+                Ok(())
+            })
             .await
         })
         .await
@@ -1075,6 +1099,7 @@ mod tests {
     };
     use crate::storage_api::cluster::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
     use crate::storage_api::startup::storage::{init_local_disks_with_instance_ctx, new_instance_ctx};
+    use rustfs_config::audit::{AUDIT_MQTT_SUB_SYS, AUDIT_SUB_SYSTEMS, AUDIT_WEBHOOK_SUB_SYS};
     use rustfs_config::notify::{ENV_NOTIFY_WEBHOOK_ENABLE, ENV_NOTIFY_WEBHOOK_ENDPOINT, NOTIFY_WEBHOOK_SUB_SYS};
     use rustfs_config::oidc::{OIDC_CLIENT_ID, OIDC_CONFIG_URL, OIDC_SCOPES};
     use rustfs_config::{ENV_SCANNER_CYCLE, HEAL_SUB_SYS, SCANNER_CYCLE, SCANNER_SUB_SYS};
@@ -1308,6 +1333,121 @@ mod tests {
             .0
             .insert(SCANNER_SUB_SYS.to_string(), HashMap::from([(DEFAULT_DELIMITER.to_string(), kvs)]));
         config
+    }
+
+    fn audit_webhook_server_config(target: &str, queue_dir: &Path) -> ServerConfig {
+        let mut config = ServerConfig::new();
+        let mut kvs = KVS::new();
+        kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
+        kvs.insert(WEBHOOK_ENDPOINT.to_string(), "https://audit.invalid/hook".to_string());
+        kvs.insert(WEBHOOK_QUEUE_DIR.to_string(), queue_dir.to_string_lossy().into_owned());
+        config
+            .0
+            .insert(AUDIT_WEBHOOK_SUB_SYS.to_string(), HashMap::from([(target.to_string(), kvs)]));
+        config
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stopped_audit_config_reload_obeys_module_switch_and_starts_when_enabled() {
+        let temp_dir = TempDir::new().expect("audit config temp dir");
+        let previous_module_enabled = is_audit_module_enabled();
+        let system = rustfs_audit::init_audit_system();
+        system.close().await.expect("reset audit runtime to stopped");
+        let config = audit_webhook_server_config("primary", temp_dir.path());
+
+        crate::module_switches::set_audit_module_enabled(false);
+        let applied = apply_dynamic_config_for_subsystem_for_context(None, &config, AUDIT_WEBHOOK_SUB_SYS)
+            .await
+            .expect("stopped audit config reload should succeed while the audit module is disabled");
+        assert!(applied);
+        assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+        assert!(system.list_targets().await.is_empty());
+
+        crate::module_switches::set_audit_module_enabled(true);
+        let applied = apply_dynamic_config_for_subsystem_for_context(None, &config, AUDIT_WEBHOOK_SUB_SYS)
+            .await
+            .expect("stopped audit config reload should start the runtime once the audit module is enabled");
+        assert!(applied);
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        assert_eq!(system.list_targets().await, vec!["primary:webhook".to_string()]);
+
+        system.close().await.expect("close audit runtime");
+        crate::module_switches::set_audit_module_enabled(previous_module_enabled);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn stopped_audit_runtime_converges_across_dynamic_and_snapshot_reloads() {
+        temp_env::async_with_vars(
+            [
+                (storageclass::STANDARD_ENV, None::<&str>),
+                (storageclass::RRS_ENV, None::<&str>),
+                (storageclass::OPTIMIZE_ENV, None::<&str>),
+                (storageclass::INLINE_BLOCK_ENV, None::<&str>),
+            ],
+            async {
+                let fixture = runtime_config_reload_fixture().await;
+                let temp_dir = TempDir::new().expect("audit snapshot queue temp dir");
+                let previous_module_enabled = is_audit_module_enabled();
+                crate::module_switches::set_audit_module_enabled(true);
+                let system = rustfs_audit::init_audit_system();
+                system.close().await.expect("reset audit runtime to stopped");
+
+                let audit_config = audit_webhook_server_config("snapshot", temp_dir.path());
+                save_admin_server_config(fixture.context.object_store(), &audit_config)
+                    .await
+                    .expect("persist audit target config");
+                reload_dynamic_config_runtime_state_for_context(Some(&fixture.context), AUDIT_WEBHOOK_SUB_SYS)
+                    .await
+                    .expect("targeted audit reload must start a stopped runtime");
+                assert_eq!(system.get_state().await, AuditSystemState::Running);
+                assert_eq!(system.list_targets().await, vec!["snapshot:webhook".to_string()]);
+
+                system.close().await.expect("stop audit runtime before snapshot checks");
+                assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+
+                save_admin_server_config(fixture.context.object_store(), &ServerConfig::new())
+                    .await
+                    .expect("persist empty audit config");
+                reload_runtime_config_snapshot_for_context(Some(&fixture.context))
+                    .await
+                    .expect("full snapshot reload must stop the audit runtime when targets are removed");
+                assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+                assert!(system.list_targets().await.is_empty());
+
+                reload_runtime_config_snapshot_for_context(Some(&fixture.context))
+                    .await
+                    .expect("full snapshot reload must keep succeeding while the audit runtime is stopped");
+                assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+
+                save_admin_server_config(fixture.context.object_store(), &audit_config)
+                    .await
+                    .expect("persist audit target config while stopped");
+                reload_runtime_config_snapshot_for_context(Some(&fixture.context))
+                    .await
+                    .expect("full snapshot reload must restart a stopped audit runtime with targets");
+                assert_eq!(system.get_state().await, AuditSystemState::Running);
+                assert_eq!(system.list_targets().await, vec!["snapshot:webhook".to_string()]);
+
+                crate::module_switches::set_audit_module_enabled(false);
+                system.close().await.expect("stop audit runtime before disabled module check");
+                save_admin_server_config(fixture.context.object_store(), &audit_config)
+                    .await
+                    .expect("persist audit target config for disabled module check");
+                reload_runtime_config_snapshot_for_context(Some(&fixture.context))
+                    .await
+                    .expect("full snapshot reload must succeed while audit runtime is stopped and module disabled");
+                assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+                assert!(system.list_targets().await.is_empty());
+
+                system.close().await.expect("close audit runtime after test");
+                crate::module_switches::set_audit_module_enabled(previous_module_enabled);
+                rustfs_scanner::apply_scanner_runtime_config(&ServerConfig::new()).expect("restore scanner runtime defaults");
+            },
+        )
+        .await;
     }
 
     async fn build_isolated_two_pool_store(temp_dir: &Path) -> Arc<ECStore> {
@@ -2275,6 +2415,9 @@ mod tests {
 
     #[test]
     fn dynamic_config_subsystems_match_runtime_apply_support() {
+        for sub_system in AUDIT_SUB_SYSTEMS {
+            assert!(is_dynamic_config_subsystem(sub_system), "{sub_system} must reload dynamically");
+        }
         assert!(is_dynamic_config_subsystem(AUDIT_WEBHOOK_SUB_SYS));
         assert!(is_dynamic_config_subsystem(AUDIT_MQTT_SUB_SYS));
         assert!(is_dynamic_config_subsystem(SCANNER_SUB_SYS));

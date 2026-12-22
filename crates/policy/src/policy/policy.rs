@@ -236,6 +236,43 @@ pub struct BucketPolicy {
 }
 
 impl BucketPolicy {
+    /// Use the action names understood by older RustFS readers in a bucket policy document.
+    /// Returns true only if storage and replication need the rewritten JSON.
+    pub fn normalize_cors_actions(document: &mut Value) -> bool {
+        use super::action::S3Action::{self, DeleteBucketCorsAction, GetBucketCorsAction, PutBucketCorsAction};
+
+        let Some(statements) = document.get_mut("Statement").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        let mut changed = false;
+        for statement in statements {
+            for field in ["Action", "NotAction"] {
+                let Some(value) = statement.get_mut(field) else {
+                    continue;
+                };
+                let actions = match value {
+                    Value::Array(actions) => actions.as_mut_slice(),
+                    single => std::slice::from_mut(single),
+                };
+                for action in actions {
+                    let Value::String(name) = action else {
+                        continue;
+                    };
+                    if let Ok(cors @ (GetBucketCorsAction | PutBucketCorsAction | DeleteBucketCorsAction)) =
+                        S3Action::try_from(name.as_str())
+                    {
+                        let canonical: &str = cors.into();
+                        if name != canonical {
+                            canonical.clone_into(name);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub async fn is_allowed(&self, args: &BucketPolicyArgs<'_>) -> bool {
         if !s3vectors_request_is_valid(&args.action, args.bucket, args.object, args.conditions) {
             return false;
@@ -380,6 +417,66 @@ pub async fn bucket_policy_needs_existing_object_tag_for_args(policy: &BucketPol
     }
     for statement in &policy.statements {
         if !functions_use_existing_object_tag(&statement.conditions) {
+            continue;
+        }
+        if statement.request_reaches_condition_eval(args).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Managed SSE headers whose values `UploadPart`, `UploadPartCopy` and
+/// `CompleteMultipartUpload` evaluate from the stored multipart upload rather
+/// than the request headers.
+const MULTIPART_SSE_CONDITION_KEYS: [&str; 2] = ["x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"];
+
+/// True if `conditions` references a managed SSE condition key whose value a later
+/// multipart request reads from the stored upload.
+pub fn functions_use_multipart_sse_conditions(conditions: &Functions) -> bool {
+    conditions
+        .key_names()
+        .any(|name| MULTIPART_SSE_CONDITION_KEYS.iter().any(|key| name.eq_ignore_ascii_case(key)))
+}
+
+pub fn policy_uses_multipart_sse_conditions(policy: &Policy) -> bool {
+    policy
+        .statements
+        .iter()
+        .any(|statement| functions_use_multipart_sse_conditions(&statement.conditions))
+}
+
+pub fn bucket_policy_uses_multipart_sse_conditions(policy: &BucketPolicy) -> bool {
+    policy
+        .statements
+        .iter()
+        .any(|statement| functions_use_multipart_sse_conditions(&statement.conditions))
+}
+
+/// True when at least one statement that applies to `args` may evaluate a managed SSE condition.
+pub async fn policy_needs_multipart_sse_conditions_for_args(policy: &Policy, args: &Args<'_>) -> bool {
+    if !policy_uses_multipart_sse_conditions(policy) {
+        return false;
+    }
+    let resolver = variable_resolver_for_policy_args(args);
+    for statement in &policy.statements {
+        if !functions_use_multipart_sse_conditions(&statement.conditions) {
+            continue;
+        }
+        if statement.request_reaches_condition_eval(args, &resolver).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when at least one bucket-policy statement that applies to `args` may evaluate a managed SSE condition.
+pub async fn bucket_policy_needs_multipart_sse_conditions_for_args(policy: &BucketPolicy, args: &BucketPolicyArgs<'_>) -> bool {
+    if !bucket_policy_uses_multipart_sse_conditions(policy) {
+        return false;
+    }
+    for statement in &policy.statements {
+        if !functions_use_multipart_sse_conditions(&statement.conditions) {
             continue;
         }
         if statement.request_reaches_condition_eval(args).await {
@@ -3626,6 +3723,78 @@ mod test {
     }
 
     #[test]
+    fn test_multipart_sse_condition_helpers() {
+        let identity_policy = Policy::parse_config(
+            br#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption":"AES256"}}
+  }]
+}"#,
+        )
+        .expect("identity policy with multipart SSE condition should parse");
+        assert!(
+            policy_uses_multipart_sse_conditions(&identity_policy),
+            "identity policy x-amz-server-side-encryption condition should be detected"
+        );
+
+        let unrelated_policy = Policy::parse_config(
+            br#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringEquals":{"s3:x-amz-storage-class":"STANDARD"}}
+  }]
+}"#,
+        )
+        .expect("identity policy with unrelated header condition should parse");
+        assert!(
+            !policy_uses_multipart_sse_conditions(&unrelated_policy),
+            "unrelated header condition must not request multipart SSE lookup"
+        );
+
+        let value_only_policy = Policy::parse_config(
+            br#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringEquals":{"s3:prefix":"x-amz-server-side-encryption"}}
+  }]
+}"#,
+        )
+        .expect("identity policy with value-only marker should parse");
+        assert!(
+            !policy_uses_multipart_sse_conditions(&value_only_policy),
+            "marker text in a condition value must not request multipart SSE lookup"
+        );
+
+        let bucket_policy: BucketPolicy = serde_json::from_str(
+            r#"{
+  "Version":"2012-10-17",
+  "Statement":[{
+    "Effect":"Deny",
+    "Principal":"*",
+    "Action":["s3:PutObject"],
+    "Resource":["arn:aws:s3:::bucket/*"],
+    "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption":"AES256"}}
+  }]
+}"#,
+        )
+        .expect("bucket policy with multipart SSE condition should parse");
+        assert!(
+            bucket_policy_uses_multipart_sse_conditions(&bucket_policy),
+            "bucket policy x-amz-server-side-encryption condition should be detected"
+        );
+    }
+
+    #[test]
     fn test_bucket_policy_serialize_single_action_as_array() {
         use crate::policy::action::{Action, ActionSet, S3Action};
         use crate::policy::resource::{Resource, ResourceSet};
@@ -4657,6 +4826,131 @@ mod test {
         assert!(!existing_allow_alias_deny.is_allowed(&put).await);
     }
 
+    #[test]
+    fn cors_normalization_only_changes_action_values_and_is_idempotent() {
+        let mut policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Action": "S3:gEtBucketCORS", "Resource": "arn:aws:s3:::bucket/s3:GetBucketCORS"},
+                {
+                    "NotAction": ["s3:putbucketcors", "s3:GetObject", "s3:DeleteBucketCORS"],
+                    "Condition": {"StringEquals": {"s3:prefix": "s3:PutBucketCORS"}}
+                },
+                {"Action": ["s3:GetBucketCORS", "s3:PutBucketCors", "s3:PutBucketCORSRules", "S3:deletebucketcors"]},
+                {"NotAction": "S3:PUTBUCKETCORS"},
+                {"Action": "s3:DeleteBucketCORS"},
+                {"NotAction": "S3:dEleteBucketCOrS"}
+            ]
+        });
+        let mut expected = policy.clone();
+        expected["Statement"][0]["Action"] = "s3:GetBucketCors".into();
+        expected["Statement"][1]["NotAction"][0] = "s3:PutBucketCors".into();
+        expected["Statement"][1]["NotAction"][2] = "s3:DeleteBucketCors".into();
+        expected["Statement"][2]["Action"][0] = "s3:GetBucketCors".into();
+        expected["Statement"][2]["Action"][3] = "s3:DeleteBucketCors".into();
+        expected["Statement"][3]["NotAction"] = "s3:PutBucketCors".into();
+        expected["Statement"][4]["Action"] = "s3:DeleteBucketCors".into();
+        expected["Statement"][5]["NotAction"] = "s3:DeleteBucketCors".into();
+        assert!(BucketPolicy::normalize_cors_actions(&mut policy));
+        assert_eq!(policy, expected);
+        assert!(!BucketPolicy::normalize_cors_actions(&mut policy));
+        assert_eq!(policy, expected);
+    }
+
+    #[tokio::test]
+    async fn cors_action_aliases_preserve_policy_semantics() {
+        let get = Args {
+            account: "user",
+            groups: &None,
+            action: Action::S3Action(S3Action::GetBucketCorsAction),
+            bucket: "bucket",
+            conditions: &HashMap::new(),
+            is_owner: false,
+            object: "",
+            claims: &HashMap::new(),
+            deny_only: false,
+        };
+        let put = Args {
+            action: Action::S3Action(S3Action::PutBucketCorsAction),
+            ..get.clone()
+        };
+        let delete = Args {
+            action: Action::S3Action(S3Action::DeleteBucketCorsAction),
+            ..get.clone()
+        };
+        let list = Args {
+            action: Action::S3Action(S3Action::ListBucketAction),
+            ..get.clone()
+        };
+
+        let aws_spelling = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketCORS","s3:PutBucketCORS","s3:DeleteBucketCORS"],"Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy naming AWS uppercase CORS actions parses");
+        assert!(aws_spelling.is_allowed(&get).await);
+        assert!(aws_spelling.is_allowed(&put).await);
+        assert!(aws_spelling.is_allowed(&delete).await);
+        assert!(!aws_spelling.is_allowed(&list).await);
+
+        let stored = serde_json::to_value(crate::policy::PolicyDoc::new(aws_spelling)).expect("serialize stored IAM policy");
+        assert_eq!(
+            stored["Policy"]["Statement"][0]["Action"],
+            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors", "s3:DeleteBucketCors"])
+        );
+
+        let mixed_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketCors","s3:PutBucketCors","s3:DeleteBucketCors"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"S3:putbucketcors","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy mixing RustFS and AWS CORS spellings parses");
+        assert!(mixed_deny.is_allowed(&get).await);
+        assert!(!mixed_deny.is_allowed(&put).await);
+        assert!(mixed_deny.is_allowed(&delete).await);
+
+        let delete_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:DeleteBucketCors","Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"S3:deletebucketcors","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("mixed-case CORS delete policy");
+        assert!(!delete_deny.is_allowed(&delete).await);
+
+        let bucket_policy: BucketPolicy = serde_json::from_slice(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Principal":"*","Action":"s3:PutBucketCORS","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("bucket policy naming s3:PutBucketCORS parses");
+        assert!(
+            bucket_policy
+                .is_allowed(&BucketPolicyArgs {
+                    account: "user",
+                    groups: &None,
+                    action: Action::S3Action(S3Action::PutBucketCorsAction),
+                    bucket: "bucket",
+                    conditions: &HashMap::new(),
+                    is_owner: false,
+                    object: "",
+                })
+                .await
+        );
+
+        assert!(
+            Policy::parse_config(
+                br#"{"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutBucketCORSRules","Resource":"arn:aws:s3:::bucket"}
+                ]}"#
+            )
+            .is_err(),
+            "unknown CORS action names stay rejected"
+        );
+    }
+
     #[tokio::test]
     async fn force_delete_actions_require_an_explicit_grant() {
         let wildcard = Policy::parse_config(
@@ -4973,6 +5267,158 @@ mod test {
                 object: "folder/a",
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn multi_factor_auth_present_condition_enforces_bool_and_bool_if_exists() -> Result<()> {
+        use crate::policy::variables::multi_factor_auth_present;
+        use serde_json::json;
+
+        let conditions_for = |claims: &HashMap<String, Value>| {
+            HashMap::from([("MultiFactorAuthPresent".to_string(), vec![multi_factor_auth_present(claims).to_string()])])
+        };
+        let verified = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
+        let service_account = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+            ("sa-policy".to_string(), json!("inherited-policy")),
+        ]);
+        let long_term = HashMap::from([("x-rustfs-mfa-verified".to_string(), json!(true))]);
+        let expired = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!(1u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
+        let malformed_exp = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!("4102444800")),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
+        let malformed_parent = HashMap::from([
+            ("parent".to_string(), json!("")),
+            ("exp".to_string(), json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
+
+        let mfa_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"Bool":{"aws:MultiFactorAuthPresent":"true"}}}]}"#,
+        )?;
+        for (claims, expected) in [
+            (&verified, true),
+            (&service_account, false),
+            (&long_term, false),
+            (&expired, false),
+            (&malformed_exp, false),
+            (&malformed_parent, false),
+        ] {
+            let conditions = conditions_for(claims);
+            let args = Args {
+                account: "alice",
+                groups: &None,
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "bucket",
+                conditions: &conditions,
+                is_owner: false,
+                object: "object",
+                claims,
+                deny_only: false,
+            };
+            assert_eq!(
+                mfa_policy.is_allowed(&args).await,
+                expected,
+                "Bool aws:MultiFactorAuthPresent == true must only allow verified temporary sessions"
+            );
+        }
+
+        let bucket_policy: BucketPolicy = serde_json::from_str(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"BoolIfExists":{"aws:MultiFactorAuthPresent":"false"}}}]}"#,
+        )?;
+        for (claims, expected) in [
+            (&long_term, true),
+            (&service_account, true),
+            (&expired, true),
+            (&malformed_exp, true),
+            (&malformed_parent, true),
+            (&verified, false),
+        ] {
+            let conditions = conditions_for(claims);
+            let args = BucketPolicyArgs {
+                account: "alice",
+                groups: &None,
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "bucket",
+                conditions: &conditions,
+                is_owner: false,
+                object: "object",
+            };
+            assert_eq!(
+                bucket_policy.is_allowed(&args).await,
+                expected,
+                "BoolIfExists aws:MultiFactorAuthPresent == false matches non-MFA and service-account callers"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_factor_auth_present_condition_matches_normalized_variable_resolution() -> Result<()> {
+        use crate::policy::variables::{PolicyVariableResolver, VariableContext, VariableResolver};
+
+        let mfa_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"Bool":{"aws:MultiFactorAuthPresent":"true"}}}]}"#,
+        )?;
+        let claims = HashMap::from([
+            ("parent".to_string(), serde_json::json!("alice")),
+            ("exp".to_string(), serde_json::json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), serde_json::json!(true)),
+        ]);
+
+        for (values, expected) in [
+            (vec![], false),
+            (vec!["true"], true),
+            (vec!["false"], false),
+            (vec!["TRUE"], false),
+            (vec![""], false),
+            (vec!["invalid"], false),
+        ] {
+            let conditions: HashMap<String, Vec<String>> = HashMap::from([(
+                "MultiFactorAuthPresent".to_string(),
+                values.iter().map(|value| (*value).to_string()).collect(),
+            )]);
+            let resolver = VariableResolver::new(VariableContext {
+                claims: Some(claims.clone()),
+                conditions: conditions.clone(),
+                ..Default::default()
+            });
+            let resolved = resolver
+                .resolve("aws:MultiFactorAuthPresent")
+                .await
+                .expect("aws:MultiFactorAuthPresent always resolves");
+            assert_eq!(resolved, expected.to_string(), "condition values {values:?} must resolve canonically");
+
+            let args = Args {
+                account: "alice",
+                groups: &None,
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "bucket",
+                conditions: &conditions,
+                is_owner: false,
+                object: "object",
+                claims: &claims,
+                deny_only: false,
+            };
+            assert_eq!(
+                mfa_policy.is_allowed(&args).await,
+                expected,
+                "Bool aws:MultiFactorAuthPresent == true must agree with variable resolution for {values:?}"
+            );
+        }
+        Ok(())
     }
 
     async fn allows(policy: &Policy, action: &str) -> bool {

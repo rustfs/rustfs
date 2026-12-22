@@ -779,7 +779,7 @@ async fn checkpoint_uses_global_cycle_fence_with_set_scoped_cache_revisions() {
                             set.clone(),
                             make_context(),
                             cache_name,
-                            &checkpoint,
+                            &Arc::new(checkpoint.clone()),
                             &mut revisions,
                         )
                         .await,
@@ -799,7 +799,7 @@ async fn checkpoint_uses_global_cycle_fence_with_set_scoped_cache_revisions() {
                             store.clone(),
                             make_context(),
                             cache_name,
-                            &checkpoint,
+                            &Arc::new(checkpoint.clone()),
                             &mut revisions,
                         )
                         .await,
@@ -831,7 +831,7 @@ async fn checkpoint_uses_global_cycle_fence_with_set_scoped_cache_revisions() {
                             store.clone(),
                             rejected_context,
                             cache_name,
-                            &checkpoint,
+                            &Arc::new(checkpoint.clone()),
                             &mut revisions,
                         )
                         .await,
@@ -866,7 +866,7 @@ async fn checkpoint_uses_global_cycle_fence_with_set_scoped_cache_revisions() {
                         store.clone(),
                         make_context(),
                         cache_name,
-                        &checkpoint,
+                        &Arc::new(checkpoint.clone()),
                         &mut revisions,
                     )
                     .await,
@@ -1022,7 +1022,15 @@ async fn checkpoint_advances_only_with_confirmed_commit_revisions() {
         crate::DataUsageScanCheckpointReason::Objects,
     ));
     assert!(matches!(
-        persist_scanner_checkpoint(store.clone(), fence_store.clone(), context(), cache_name, &checkpoint, &mut revisions).await,
+        persist_scanner_checkpoint(
+            store.clone(),
+            fence_store.clone(),
+            context(),
+            cache_name,
+            &Arc::new(checkpoint.clone()),
+            &mut revisions
+        )
+        .await,
         ScannerCheckpointPersistResult::Skipped
     ));
     assert_eq!(revisions, initial_revisions);
@@ -1041,7 +1049,15 @@ async fn checkpoint_advances_only_with_confirmed_commit_revisions() {
         .resume_after = "checkpoint-recovery/second".to_string();
     let reads = store.reads.load(Ordering::SeqCst);
     assert!(matches!(
-        persist_scanner_checkpoint(store.clone(), fence_store.clone(), context(), cache_name, &checkpoint, &mut revisions).await,
+        persist_scanner_checkpoint(
+            store.clone(),
+            fence_store.clone(),
+            context(),
+            cache_name,
+            &Arc::new(checkpoint.clone()),
+            &mut revisions
+        )
+        .await,
         ScannerCheckpointPersistResult::Saved
     ));
     assert_eq!(store.reads.load(Ordering::SeqCst), reads, "successful PUTs supply both revisions");
@@ -1078,9 +1094,15 @@ async fn checkpoint_advances_only_with_confirmed_commit_revisions() {
                 "backup recovery must allow the same walk to resume after yielding the cache lease"
             );
         }
-        let result =
-            persist_scanner_checkpoint(store.clone(), fence_store.clone(), context(), cache_name, &checkpoint, &mut revisions)
-                .await;
+        let result = persist_scanner_checkpoint(
+            store.clone(),
+            fence_store.clone(),
+            context(),
+            cache_name,
+            &Arc::new(checkpoint.clone()),
+            &mut revisions,
+        )
+        .await;
         assert!(matches!(result, ScannerCheckpointPersistResult::Saved), "{cursor}: {result:?}");
         assert_eq!(
             store.backup_puts.load(Ordering::SeqCst),
@@ -1107,7 +1129,15 @@ async fn checkpoint_advances_only_with_confirmed_commit_revisions() {
     let reads = store.reads.load(Ordering::SeqCst);
     store.lose_primary_response.store(true, Ordering::SeqCst);
     assert!(matches!(
-        persist_scanner_checkpoint(store.clone(), fence_store.clone(), context(), cache_name, &checkpoint, &mut revisions).await,
+        persist_scanner_checkpoint(
+            store.clone(),
+            fence_store.clone(),
+            context(),
+            cache_name,
+            &Arc::new(checkpoint.clone()),
+            &mut revisions
+        )
+        .await,
         ScannerCheckpointPersistResult::Saved
     ));
     assert_eq!(
@@ -1132,7 +1162,15 @@ async fn checkpoint_advances_only_with_confirmed_commit_revisions() {
     let reads = store.reads.load(Ordering::SeqCst);
     store.omit_primary_etag.store(true, Ordering::SeqCst);
     assert!(matches!(
-        persist_scanner_checkpoint(store.clone(), fence_store, context(), cache_name, &checkpoint, &mut revisions).await,
+        persist_scanner_checkpoint(
+            store.clone(),
+            fence_store,
+            context(),
+            cache_name,
+            &Arc::new(checkpoint.clone()),
+            &mut revisions
+        )
+        .await,
         ScannerCheckpointPersistResult::RetryBucket(_)
     ));
     assert_eq!(
@@ -1271,7 +1309,7 @@ async fn checkpoint_rejects_unreadable_or_changed_global_fence() {
                         leader_epoch
                     },
                     &cache_name,
-                    &checkpoint,
+                    &Arc::new(checkpoint.clone()),
                     &mut revisions,
                 )
                 .await,
@@ -2975,6 +3013,8 @@ async fn set_snapshot_reuse_requires_execution_identity_and_fences_stale_writers
             digest: DataUsageScanPlanDigest([6; 32]),
             bucket_coverage_digest: DataUsageScanPlanDigest([6; 32]),
             checkpoint_coverage_digest: DataUsageScanPlanDigest([6; 32]),
+            checkpoint_coverage_tracks_all_producers: false,
+            local_activity_dirty_usage_generation: None,
             completed_checkpoint_cycle_floor: None,
             requires_full_scan: false,
             execution_digest: empty_execution,
@@ -3484,6 +3524,22 @@ fn scoped_scan_selects_only_current_dirty_buckets_after_baseline_validation() {
         &HashSet::from(["photos".to_string()])
     );
     assert_ne!(scope.baseline_scan_plan_digest, Some(baseline_scan_plan_digest));
+}
+
+#[test]
+fn bucket_checkpoint_binds_walk_mode_and_prefixes_instead_of_forcing_flags() {
+    let activity = DataUsageScanPlanDigest([9; 32]);
+    let normal = HealScanMode::Normal;
+    let full_sweep = scanner_bucket_checkpoint_work_digest(activity, normal, None);
+    assert_eq!(full_sweep, scanner_bucket_work_digest(activity, normal, false));
+    assert_ne!(full_sweep, scanner_bucket_work_digest(activity, normal, true));
+    assert_ne!(scanner_bucket_checkpoint_work_digest(activity, HealScanMode::Deep, None), full_sweep);
+
+    let prefixes = |name: &str| ScannerBucketPrefixScanScope::from_dirty_top_level_entries(HashSet::from([name.into()])).unwrap();
+    let prefix = prefixes("photos");
+    let scoped = scanner_bucket_checkpoint_work_digest(activity, normal, Some(&prefix));
+    assert_ne!(scoped, full_sweep);
+    assert_ne!(scoped, scanner_bucket_checkpoint_work_digest(activity, normal, Some(&prefixes("videos"))));
 }
 
 #[test]
@@ -5473,6 +5529,17 @@ async fn get_size_marks_corrupt_metadata_for_heal() {
     assert_eq!(reads.errors, before.errors);
     assert_eq!(reads.bytes, before.bytes + 18);
 
+    let mut unsupported = FileMeta::default().marshal_msg().expect("encode supported metadata");
+    unsupported[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+    tokio::fs::write(&metadata_path, &unsupported)
+        .await
+        .expect("write unknown format");
+    let err = disk.get_size(item).await.expect_err("unknown format must remain unresolved");
+    assert!(
+        matches!(err, StorageError::Io(_)),
+        "unsupported metadata must not trigger corruption repair: {err}"
+    );
+
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
@@ -6180,7 +6247,11 @@ fn namespace_scanner_walkers_multiply_local_disks_and_share_their_admission() {
     }
 }
 
-pub(crate) async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> (ScannerCycleResult, Option<DataUsageInfo>) {
+async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus {
+    run_full_cycle_with_usage(store, cycle).await.0.status
+}
+
+pub(crate) async fn run_full_cycle_with_usage(store: &Arc<ECStore>, cycle: u64) -> (ScannerCycleResult, Option<DataUsageInfo>) {
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
     let (updates, mut receiver) = mpsc::channel(8);
@@ -6244,7 +6315,7 @@ async fn walkers_per_disk_lets_one_disk_walk_two_buckets_concurrently() {
         let probe = install_coordinator_bucket_scan_probe(hold);
         let status = temp_env::async_with_vars([(ENV_SCANNER_WALKERS_PER_DISK, Some(factor))], async {
             crate::runtime_config::refresh_scanner_runtime_config_for_tests();
-            run_full_cycle(&store, cycle).await.0.status
+            run_full_cycle(&store, cycle).await
         })
         .await;
         crate::runtime_config::refresh_scanner_runtime_config_for_tests();

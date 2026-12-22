@@ -133,6 +133,13 @@ impl ReplicaMetadataReport {
             audited_repair: None,
         }
     }
+
+    fn confirms_target_version(&self, version_id: Uuid) -> bool {
+        matches!(
+            self.version_identity,
+            ReplicaIdentityStatus::SourceVersion | ReplicaIdentityStatus::RecordedTargetVersion
+        ) && self.target_version_id.as_deref() == Some(version_id.to_string().as_str())
+    }
 }
 
 /// Compare one completed source version and its exact configured replica. An apply request
@@ -361,7 +368,8 @@ async fn apply_audited_replica(
 ) -> AuditedRepairStatus {
     use AuditedRepairStatus::*;
 
-    if report.version_identity != ReplicaIdentityStatus::SourceVersion
+    // A self-assigned ID is usable only when the live source ledger led to that exact target version.
+    if !report.confirms_target_version(evidence.target.version_id)
         || target.bucket != evidence.target.bucket
         || !evidence.is_usable()
         || !evidence.matches_source(source)
@@ -441,14 +449,14 @@ fn compare_replica_tag_sets(
     if tag_sets_match(source, target) {
         return ReplicaTagStatus::Equal;
     }
-    if target_allocates_id {
-        return ReplicaTagStatus::TargetVersionAssigned;
-    }
     if !target.is_empty() {
         return ReplicaTagStatus::TargetHasDifferentTags;
     }
     if !is_replica {
         return ReplicaTagStatus::TargetReplicaUnverified;
+    }
+    if target_allocates_id {
+        return ReplicaTagStatus::TargetVersionAssigned;
     }
     if source_clock.is_none() {
         return ReplicaTagStatus::SourceTaggingTimestampUnknown;
@@ -577,6 +585,24 @@ mod tests {
     }
 
     #[test]
+    fn audited_replica_receipt_requires_the_exact_live_target_version() {
+        let source_version = Uuid::new_v4();
+        let mapped_version = Uuid::new_v4();
+        let mut report = ReplicaMetadataReport::unverified(source_version);
+        report.target_version_id = Some(mapped_version.to_string());
+        assert!(!report.confirms_target_version(mapped_version));
+
+        report.version_identity = ReplicaIdentityStatus::RecordedTargetVersion;
+        assert!(report.confirms_target_version(mapped_version));
+        assert!(!report.confirms_target_version(source_version));
+
+        report.version_identity = ReplicaIdentityStatus::SourceVersion;
+        report.target_version_id = Some(source_version.to_string());
+        assert!(report.confirms_target_version(source_version));
+        assert!(!report.confirms_target_version(mapped_version));
+    }
+
+    #[test]
     fn replica_metadata_preview_compares_full_tag_sets_before_declaring_repairable() {
         let source = HashMap::from([("key".to_owned(), "source".to_owned())]);
         let same_count = HashMap::from([("key", "target")]);
@@ -589,6 +615,14 @@ mod tests {
         assert_eq!(
             compare_replica_tag_sets(&source, &empty, true, true, clock),
             ReplicaTagStatus::TargetVersionAssigned
+        );
+        assert_eq!(
+            compare_replica_tag_sets(&source, &same_count, true, true, clock),
+            ReplicaTagStatus::TargetHasDifferentTags
+        );
+        assert_eq!(
+            compare_replica_tag_sets(&source, &empty, true, false, clock),
+            ReplicaTagStatus::TargetReplicaUnverified
         );
         assert_eq!(
             compare_replica_tag_sets(&source, &empty, false, false, clock),

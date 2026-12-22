@@ -11,6 +11,33 @@ pub struct ObservedBucketUsage {
     pub objects: u64,
     pub size: u64,
     pub completed_at: SystemTime,
+    /// Number of expected logical sources in the verified traversal.
+    #[serde(skip)]
+    pub sources: u64,
+    /// Newest `(scanner_epoch, scanner_cycle)` among the contributing sources.
+    #[serde(skip)]
+    pub newest_source: (u64, u64),
+}
+
+impl ObservedBucketUsage {
+    /// Show the verified observation as completed scan progress without replacing totals.
+    pub fn scan_progress(&self) -> Option<BucketScanProgress> {
+        let updated_at = u64::try_from(self.completed_at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        if updated_at == 0 || self.sources == 0 {
+            return None;
+        }
+        Some(BucketScanProgress {
+            stage: rustfs_data_usage::BucketScanStage::Completed,
+            updated_at,
+            objects: Some(self.objects),
+            size: Some(self.size),
+            sources_observed: self.sources,
+            sources_total: self.sources,
+            partial: false,
+            converged: true,
+            blocker: None,
+        })
+    }
 }
 
 /// Response-only view of persisted usage. Estimates are separate from certified totals.
@@ -60,7 +87,9 @@ fn initial_snapshot_available(raw: &DataUsageInfo, source: UsageSnapshotSource) 
 /// Returns the persisted snapshot's read or decode error when neither copy
 /// supplies a usable baseline.
 pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) -> Result<AdminUsageSnapshot, Error> {
-    let (raw, source) = load_data_usage_snapshot(store.clone()).await?;
+    let (raw, source) = tokio::time::timeout(ADMIN_USAGE_REFRESH_TIMEOUT, load_data_usage_snapshot(store.clone()))
+        .await
+        .map_err(|_| Error::Timeout)??;
     let healthy = source.is_authoritative() && (raw.is_completed_usage_baseline() || raw.has_usage_bootstrap_marker_shape());
     let baseline = raw.snapshot_identity();
     let certified = if healthy {
@@ -87,10 +116,6 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT,
     )
     .await;
-    let mut observed_buckets = HashMap::new();
-    if healthy {
-        collect_observed_buckets(&raw, &incarnations, None, &mut observed_buckets);
-    }
     // Check initial eligibility on unfiltered durable history. A timed-out or
     // unauthorized identity must never turn an existing row into a first scan.
     let mut initial_scan_progress = if history_available && initial_snapshot_available(&raw, source) {
@@ -98,6 +123,10 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     } else {
         HashMap::new()
     };
+    let mut observed_buckets = HashMap::new();
+    if healthy {
+        collect_observed_buckets(&raw, &incarnations, None, &mut observed_buckets);
+    }
     let usage = project_completed_bucket_usage(raw, source, certified, &incarnations, buckets)?;
     initial_scan_progress.retain(|bucket, _| !usage.buckets_usage.contains_key(bucket));
     let mut unmeasured_buckets = buckets
@@ -107,9 +136,14 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         .collect::<Vec<_>>();
     unmeasured_buckets.sort();
     unmeasured_buckets.dedup();
+    let certifications = usage
+        .buckets_usage
+        .iter()
+        .filter_map(|(bucket, row)| row.usage_certification.map(|certificate| (bucket.clone(), certificate)))
+        .collect::<HashMap<_, _>>();
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     if healthy
-        && !unmeasured_buckets.is_empty()
+        && !buckets.is_empty()
         && let Ok(Ok(Some(companion))) = tokio::time::timeout_at(deadline, load_observed_data_usage_snapshot(store.clone())).await
         && companion.usage_snapshot_authoritative_baseline == Some(baseline)
     {
@@ -121,7 +155,11 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         incarnations.extend(current_admin_bucket_incarnations(store, missing, deadline).await);
         collect_observed_buckets(&companion, &incarnations, Some(baseline), &mut observed_buckets);
     }
-    observed_buckets.retain(|bucket, _| !usage.buckets_usage.contains_key(bucket));
+    observed_buckets.retain(|bucket, observed| {
+        certifications
+            .get(bucket)
+            .is_none_or(|certificate| observed.newest_source > (certificate.epoch, certificate.cycle))
+    });
     Ok(AdminUsageSnapshot {
         usage,
         snapshot_view: true,
@@ -138,9 +176,15 @@ fn collect_observed_buckets(
     rows: &mut HashMap<String, ObservedBucketUsage>,
 ) {
     for (bucket, observation) in snapshot.verified_bucket_observations(incarnations, observed_against) {
+        let newest_source = observation
+            .sources
+            .iter()
+            .map(|source| (source.scanner_epoch, source.scanner_cycle))
+            .max()
+            .unwrap_or_default();
         if rows
             .get(bucket)
-            .is_none_or(|previous| observation.completed_at > previous.completed_at)
+            .is_none_or(|previous| (newest_source, observation.completed_at) > (previous.newest_source, previous.completed_at))
         {
             rows.insert(
                 bucket.clone(),
@@ -148,6 +192,8 @@ fn collect_observed_buckets(
                     objects: observation.usage.objects_count,
                     size: observation.usage.size,
                     completed_at: observation.completed_at,
+                    sources: u64::try_from(observation.sources.len()).unwrap_or(u64::MAX),
+                    newest_source,
                 },
             );
         }
@@ -224,6 +270,23 @@ fn project_completed_bucket_usage(
     Ok(usage)
 }
 
+/// Build the admin-only bootstrap view from a sidecar whose persisted
+/// lineage and physical sources were verified by `load_certified_buckets`.
+/// The report still checks live bucket incarnations on each request.
+pub(super) fn project_bootstrap_completed_buckets(
+    baseline: DataUsageInfo,
+    source: UsageSnapshotSource,
+    certified: DataUsageInfo,
+) -> Result<DataUsageInfo, Error> {
+    let scope = certified
+        .usage_snapshot_certified_buckets
+        .as_ref()
+        .ok_or_else(|| Error::other("missing completed-bucket scope"))?;
+    let names = certified.buckets_usage.keys().cloned().collect::<Vec<_>>();
+    let incarnations = scope.bucket_incarnations.clone();
+    project_completed_bucket_usage(baseline, source, Some(certified), &incarnations, &names)
+}
+
 fn refresh_completed_snapshot_totals(usage: &mut DataUsageInfo, changed: bool) -> Result<(), Error> {
     if !usage.checked_calculate_totals() {
         return Err(Error::other("completed snapshot totals overflow"));
@@ -247,7 +310,10 @@ fn refresh_completed_snapshot_totals(usage: &mut DataUsageInfo, changed: bool) -
     Ok(())
 }
 
-async fn load_certified_buckets(store: Arc<ECStore>, baseline: &DataUsageInfo) -> Result<Option<DataUsageInfo>, Error> {
+pub(super) async fn load_certified_buckets(
+    store: Arc<ECStore>,
+    baseline: &DataUsageInfo,
+) -> Result<Option<DataUsageInfo>, Error> {
     let path = format!("buckets/{}", rustfs_data_usage::DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME);
     let bytes = match read_config_preserve_empty(store.clone(), &path).await {
         Ok(bytes) => bytes,
@@ -296,6 +362,57 @@ async fn load_certified_buckets(store: Arc<ECStore>, baseline: &DataUsageInfo) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_admin_projection_displays_only_certified_current_buckets() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let incarnation = uuid::Uuid::from_u128(1).to_string();
+        let baseline = DataUsageInfo {
+            last_update: Some(now),
+            scanner_epoch: Some(1),
+            usage_snapshot_initial_bootstrap: true,
+            usage_snapshot_bootstrap_pending: true,
+            usage_snapshot_converged: Some(false),
+            ..Default::default()
+        };
+        let mut measured = BucketUsageInfo {
+            bucket_incarnation: Some(incarnation.clone()),
+            size: 2525,
+            objects_count: 257,
+            ..Default::default()
+        };
+        measured.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 1,
+            cycle: 1,
+            certified_at: now,
+        });
+        let current = HashMap::from([("healthy".into(), incarnation)]);
+        let certified = DataUsageInfo {
+            buckets_usage: HashMap::from([("healthy".into(), measured)]),
+            usage_snapshot_certified_buckets: Some(rustfs_data_usage::CertifiedBucketsScope {
+                version: 1,
+                baseline: baseline.snapshot_identity(),
+                baseline_initial_bootstrap: true,
+                baseline_bootstrap_pending: true,
+                baseline_rebuild_generation: None,
+                movement_generation: 0,
+                sources: vec![],
+                bucket_incarnations: current.clone(),
+            }),
+            ..Default::default()
+        };
+        assert!(baseline.has_usage_bootstrap_marker_shape());
+        let mut view = project_bootstrap_completed_buckets(baseline, UsageSnapshotSource::Primary, certified).unwrap();
+        assert_eq!(view.retain_current_bucket_usage_for_admin(&current), 0);
+        assert_eq!(view.buckets_usage["healthy"].objects_count, 257);
+        assert_eq!(view.objects_total_size, 2525);
+        assert!(!view.bucket_sizes.contains_key("unknown"));
+        assert!(view.usage_snapshot_admin_projection);
+        assert!(!view.is_complete_bucket_usage_snapshot());
+        let replaced = HashMap::from([("healthy".into(), uuid::Uuid::from_u128(2).to_string())]);
+        assert_eq!(view.retain_current_bucket_usage_for_admin(&replaced), 1);
+        assert!(view.bucket_sizes.is_empty());
+    }
 
     #[test]
     fn completed_bucket_snapshot_projection_recalculates_all_totals_without_refreshing_time() {

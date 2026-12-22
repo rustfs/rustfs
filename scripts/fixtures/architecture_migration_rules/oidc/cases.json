@@ -188,7 +188,7 @@
   {
     "id": "service_imports_http_error",
     "path": "rustfs/src/admin/service/oidc_config.rs",
-    "source": "use s3s::S3Error;\npub(crate) async fn list_config() {}\npub(crate) async fn upsert_config() {}\npub(crate) async fn delete_config() {}\npub(crate) async fn validate_config() {}\nfn storage() { read_admin_server_config_snapshot(store); save_admin_server_config_snapshot(store); }\n",
+    "source": "use s3s::S3Error;\npub(crate) async fn list_config() {}\npub(crate) async fn upsert_config() {}\npub(crate) async fn delete_config() {}\npub(crate) async fn validate_config() {}\nfn storage() { update_server_config_with_history(store); }\n",
     "expected": ["oidc-admin-service-layer"]
   },
   {
@@ -346,8 +346,26 @@
   {
     "id": "accepted_admin_service",
     "path": "rustfs/src/admin/service/oidc_config.rs",
-    "source": "pub(crate) async fn list_config() {}\npub(crate) async fn upsert_config() {}\npub(crate) async fn delete_config() {}\npub(crate) async fn validate_config() {}\nfn storage() { read_admin_server_config_snapshot(store); save_admin_server_config_snapshot(store); }\n",
+    "source": "pub(crate) async fn list_config() {}\npub(crate) async fn upsert_config() {}\npub(crate) async fn delete_config() {}\npub(crate) async fn validate_config() {}\nfn storage() { update_server_config_with_history(store); }\n",
     "expected": []
+  },
+  {
+    "id": "accepted_config_transaction_helper",
+    "path": "rustfs/src/admin/service/config_transaction.rs",
+    "source": "fn storage() { read_admin_server_config_snapshot(store); save_admin_server_config_snapshot(store); }\n",
+    "expected": []
+  },
+  {
+    "id": "config_transaction_omits_snapshot_write",
+    "path": "rustfs/src/admin/service/config_transaction.rs",
+    "source": "fn storage() { read_admin_server_config_snapshot(store); }\n",
+    "expected": ["oidc-admin-config-owner"]
+  },
+  {
+    "id": "config_transaction_imports_handler",
+    "path": "rustfs/src/admin/service/config_transaction.rs",
+    "source": "use crate::admin::handlers::config_admin::commit_server_config_transaction;\nfn storage() { read_admin_server_config_snapshot(store); save_admin_server_config_snapshot(store); }\n",
+    "expected": ["oidc-admin-service-layer"]
   },
   {
     "id": "accepted_replication_consumer",

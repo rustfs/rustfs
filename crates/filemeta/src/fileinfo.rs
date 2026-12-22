@@ -655,17 +655,22 @@ fn write_optional_bytes_json(buf: &mut Vec<u8>, bytes: Option<&Bytes>) {
         buf.extend_from_slice(b"null");
         return;
     };
-    buf.reserve(bytes.len().saturating_mul(4) + 2);
+    buf.reserve(bytes.len().saturating_mul(4).saturating_add(2));
     buf.push(b'[');
     if let Some((&first, rest)) = bytes.split_first() {
         let idx = usize::from(first);
         let len = usize::from(BYTE_JSON_LUT.1[idx]);
         buf.extend_from_slice(&BYTE_JSON_LUT.0[idx][1..len]);
+        // Copy all four bytes in one store. The next entry overwrites any
+        // padding after a short number. Drop the final padding before ']'.
+        let mut pos = buf.len();
+        buf.resize(pos + rest.len() * 4, 0);
         for &b in rest {
             let idx = usize::from(b);
-            let len = usize::from(BYTE_JSON_LUT.1[idx]);
-            buf.extend_from_slice(&BYTE_JSON_LUT.0[idx][..len]);
+            buf[pos..pos + 4].copy_from_slice(&BYTE_JSON_LUT.0[idx]);
+            pos += usize::from(BYTE_JSON_LUT.1[idx]);
         }
+        buf.truncate(pos);
     }
     buf.push(b']');
 }
@@ -3375,6 +3380,9 @@ mod tests {
         for (data, overwrite_id) in [
             (None, None),
             (Some(Bytes::new()), None),
+            (Some(Bytes::from_static(&[7])), None),
+            (Some(Bytes::from_static(&[255, 1, 9, 10])), None),
+            (Some(Bytes::from(vec![0; 32 * 1024])), None),
             (Some(Bytes::from((0u8..=255).collect::<Vec<u8>>())), Some(Uuid::new_v4())),
             (Some(Bytes::from(vec![0u8, 9, 10, 99, 100, 255, 42, 0])), None),
         ] {

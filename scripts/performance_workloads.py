@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run structured list, delete, and multipart workloads against an S3 endpoint.
+"""Run structured list, delete, multipart, and versioned-churn workloads against an S3 endpoint.
 
 This is the repository-owned half of rustfs/rustfs#9849: the measured workload
 runner and its schema-versioned JSON result live in rustfs/rustfs, while the
@@ -35,7 +35,7 @@ KIND = "rustfs-performance-workload"
 MIN_MULTIPART_PART_SIZE = 5 * 1024 * 1024
 MAX_DELETE_BATCH = 1000
 MAX_LIST_PAGE = 1000
-WORKLOADS = ("list", "delete", "multipart")
+WORKLOADS = ("list", "delete", "multipart", "churn")
 
 
 class WorkloadError(RuntimeError):
@@ -142,6 +142,35 @@ def count_keys(context: Context) -> int:
         token = response.get("NextContinuationToken")
         if not token:
             raise WorkloadError("truncated listing did not return a continuation token")
+
+
+def list_all_versions(
+    context: Context, page_samples: list[float] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    versions: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
+    pages = 0
+    key_marker: str | None = None
+    version_marker: str | None = None
+    while True:
+        arguments: dict[str, Any] = {"Bucket": context.bucket, "Prefix": context.prefix, "MaxKeys": MAX_LIST_PAGE}
+        if key_marker:
+            arguments["KeyMarker"] = key_marker
+        if version_marker:
+            arguments["VersionIdMarker"] = version_marker
+        request_started = time.perf_counter()
+        response = context.client.list_object_versions(**arguments)
+        if page_samples is not None:
+            page_samples.append((time.perf_counter() - request_started) * 1000)
+        pages += 1
+        versions.extend(response.get("Versions") or [])
+        markers.extend(response.get("DeleteMarkers") or [])
+        if not response.get("IsTruncated"):
+            return versions, markers, pages
+        key_marker = response.get("NextKeyMarker")
+        version_marker = response.get("NextVersionIdMarker")
+        if not key_marker:
+            raise WorkloadError("truncated version listing did not return a key marker")
 
 
 def run_list(context: Context, args: argparse.Namespace) -> dict[str, Any]:
@@ -350,6 +379,127 @@ def run_multipart(context: Context, args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def run_churn(context: Context, args: argparse.Namespace) -> dict[str, Any]:
+    if args.churn_keys < 1 or args.churn_cycles < 1 or args.versions_per_cycle < 1:
+        raise WorkloadError("churn keys, cycles, and versions per cycle must be positive")
+    if not 1 <= args.batch_size <= MAX_DELETE_BATCH:
+        raise WorkloadError(f"--batch-size must be between 1 and {MAX_DELETE_BATCH}")
+    started_at = utc_now()
+    started = time.perf_counter()
+    put_samples: list[float] = []
+    delete_current_samples: list[float] = []
+    list_samples: list[float] = []
+    delete_versions_samples: list[float] = []
+    lock = threading.Lock()
+    status = context.client.get_bucket_versioning(Bucket=context.bucket)
+    versioning_was_enabled = status.get("Status") == "Enabled"
+    if not versioning_was_enabled:
+        if not args.enable_versioning:
+            raise WorkloadError("--no-enable-versioning requires the bucket to have versioning enabled")
+        context.client.put_bucket_versioning(Bucket=context.bucket, VersioningConfiguration={"Status": "Enabled"})
+    payload = b"c" * args.object_size
+    versions_written = 0
+    delete_markers_written = 0
+    versions_deleted = 0
+    list_pages = 0
+    response_errors: list[dict[str, Any]] = []
+
+    for _ in range(args.churn_cycles):
+        def put_versions(key_index: int) -> None:
+            for _ in range(args.versions_per_cycle):
+                request_started = time.perf_counter()
+                context.client.put_object(Bucket=context.bucket, Key=key_for(context, key_index), Body=payload)
+                elapsed = (time.perf_counter() - request_started) * 1000
+                with lock:
+                    put_samples.append(elapsed)
+
+        run_concurrently(range(args.churn_keys), args.concurrency, put_versions)
+        versions_written += args.churn_keys * args.versions_per_cycle
+
+        def delete_current(key_index: int) -> None:
+            request_started = time.perf_counter()
+            context.client.delete_object(Bucket=context.bucket, Key=key_for(context, key_index))
+            elapsed = (time.perf_counter() - request_started) * 1000
+            with lock:
+                delete_current_samples.append(elapsed)
+
+        run_concurrently(range(args.churn_keys), args.concurrency, delete_current)
+        delete_markers_written += args.churn_keys
+
+        versions, _, pages = list_all_versions(context, list_samples)
+        list_pages += pages
+        objects = [{"Key": version["Key"], "VersionId": version["VersionId"]} for version in versions]
+        batches = [objects[offset : offset + args.batch_size] for offset in range(0, len(objects), args.batch_size)]
+
+        def delete_versions(batch: list[dict[str, Any]]) -> None:
+            request_started = time.perf_counter()
+            response = context.client.delete_objects(Bucket=context.bucket, Delete={"Objects": batch, "Quiet": True})
+            elapsed = (time.perf_counter() - request_started) * 1000
+            with lock:
+                delete_versions_samples.append(elapsed)
+                response_errors.extend(response.get("Errors") or [])
+
+        run_concurrently(batches, args.concurrency, delete_versions)
+        versions_deleted += len(objects)
+
+    duration = time.perf_counter() - started
+    if response_errors:
+        first = response_errors[0]
+        raise WorkloadError(
+            f"DeleteObjects returned {len(response_errors)} version errors, first {first.get('Code', 'unknown')}: "
+            f"{first.get('Key', 'unknown')}"
+        )
+    verification: dict[str, Any] = {
+        "passed": None,
+        "expected_delete_markers": args.churn_keys * args.churn_cycles,
+        "observed_delete_markers": None,
+        "remaining_versions": None,
+        "versioning_was_enabled": versioning_was_enabled,
+    }
+    if not args.no_verify:
+        remaining_versions, markers, _ = list_all_versions(context)
+        expected_markers = args.churn_keys * args.churn_cycles
+        verification["observed_delete_markers"] = len(markers)
+        verification["remaining_versions"] = len(remaining_versions)
+        if remaining_versions:
+            raise VerificationError(f"{len(remaining_versions)} versions remain after the churn cleanup")
+        if len(markers) != expected_markers:
+            raise VerificationError(f"observed {len(markers)} delete markers, expected {expected_markers}")
+        verification["passed"] = True
+    operations = versions_written + delete_markers_written + list_pages + len(delete_versions_samples)
+    return {
+        "name": "churn",
+        "started_at": started_at,
+        "duration_s": round(duration, 3),
+        "parameters": {
+            "keys": args.churn_keys,
+            "cycles": args.churn_cycles,
+            "versions_per_cycle": args.versions_per_cycle,
+            "object_size": args.object_size,
+            "batch_size": args.batch_size,
+            "concurrency": args.concurrency,
+            "enable_versioning": args.enable_versioning,
+        },
+        "summary": {
+            "operations": operations,
+            "objects": args.churn_keys,
+            "versions_written": versions_written,
+            "delete_markers_written": delete_markers_written,
+            "versions_deleted": versions_deleted,
+            "list_pages": list_pages,
+            "ops_per_s": round(operations / duration, 3) if duration else None,
+            "errors": 0,
+        },
+        "latency_ms": {
+            "put": latency_summary(put_samples),
+            "delete_current": latency_summary(delete_current_samples),
+            "list_versions": latency_summary(list_samples),
+            "delete_versions": latency_summary(delete_versions_samples),
+        },
+        "verification": verification,
+    }
+
+
 def build_document(
     args: argparse.Namespace,
     workloads: list[dict[str, Any]],
@@ -379,7 +529,7 @@ def execute(args: argparse.Namespace, client: Any) -> dict[str, Any]:
     started_at = utc_now()
     started = time.perf_counter()
     selected = WORKLOADS if args.workload == "all" else (args.workload,)
-    runners = {"list": run_list, "delete": run_delete, "multipart": run_multipart}
+    runners = {"list": run_list, "delete": run_delete, "multipart": run_multipart, "churn": run_churn}
     workloads: list[dict[str, Any]] = []
     for name in selected:
         context = Context(
@@ -429,6 +579,15 @@ def validate(args: argparse.Namespace) -> None:
             raise WorkloadError(
                 f"non-final multipart parts must be at least {MIN_MULTIPART_PART_SIZE} bytes"
             )
+        if args.concurrency < 1:
+            raise WorkloadError("--concurrency must be positive")
+    if args.workload in ("churn", "all"):
+        if args.churn_keys < 1 or args.churn_cycles < 1 or args.versions_per_cycle < 1:
+            raise WorkloadError("--churn-keys, --churn-cycles, and --versions-per-cycle must be positive")
+        if args.object_size < 1:
+            raise WorkloadError("--object-size must be positive")
+        if not 1 <= args.batch_size <= MAX_DELETE_BATCH:
+            raise WorkloadError(f"--batch-size must be between 1 and {MAX_DELETE_BATCH}")
         if args.concurrency < 1:
             raise WorkloadError("--concurrency must be positive")
 
@@ -491,6 +650,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--uploads", type=int, default=4)
     parser.add_argument("--parts", type=int, default=2)
     parser.add_argument("--part-size", type=int, default=MIN_MULTIPART_PART_SIZE)
+    parser.add_argument("--churn-keys", type=int, default=50)
+    parser.add_argument("--churn-cycles", type=int, default=2)
+    parser.add_argument("--versions-per-cycle", type=int, default=2)
+    parser.add_argument(
+        "--no-enable-versioning",
+        action="store_false",
+        dest="enable_versioning",
+        help="require the bucket to have versioning enabled instead of enabling it",
+    )
     return parser.parse_args(argv)
 
 

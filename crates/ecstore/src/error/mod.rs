@@ -30,6 +30,16 @@ pub(crate) struct MultipartPartChecksumRequired {
     pub header: &'static str,
 }
 
+/// A composite multipart completion omitted the per-part checksum for a declared algorithm.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error(
+    "The upload was created using a {algorithm} checksum. The complete request must include the checksum for each part. It was missing for part {part} in the request."
+)]
+pub(crate) struct MultipartCompletionPartChecksumMissing {
+    pub algorithm: String,
+    pub part: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolMetadataFailure {
     ReadUnavailable,
@@ -377,6 +387,12 @@ impl From<crate::erasure::coding::ErasureConstructionError> for StorageError {
 }
 
 impl StorageError {
+    /// Temporary inability to obtain a read quorum or complete a storage read.
+    pub fn is_transient_read_failure(&self) -> bool {
+        matches!(self, Self::ErasureReadQuorum | Self::InsufficientReadQuorum(_, _) | Self::Timeout)
+            || matches!(self, Self::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
+    }
+
     /// Returns the required part checksum header when the upload's declared algorithm was not supplied.
     pub fn multipart_part_required_checksum_header(&self) -> Option<&'static str> {
         let Self::Io(error) = self else {
@@ -386,6 +402,19 @@ impl StorageError {
             .get_ref()?
             .downcast_ref::<MultipartPartChecksumRequired>()
             .map(|required| required.header)
+    }
+
+    fn multipart_completion_part_checksum_missing_error(&self) -> Option<&MultipartCompletionPartChecksumMissing> {
+        let Self::Io(error) = self else {
+            return None;
+        };
+        error.get_ref()?.downcast_ref::<MultipartCompletionPartChecksumMissing>()
+    }
+
+    /// Returns the AWS-compatible message when a composite completion omitted a required part checksum.
+    pub fn multipart_completion_part_checksum_message(&self) -> Option<String> {
+        self.multipart_completion_part_checksum_missing_error()
+            .map(ToString::to_string)
     }
 
     pub fn pool_metadata_failure(&self) -> Option<&PoolMetadataError> {
@@ -680,6 +709,9 @@ impl Clone for StorageError {
             StorageError::Io(e) => {
                 if let Some(header) = self.multipart_part_required_checksum_header() {
                     return Self::other(MultipartPartChecksumRequired { header });
+                }
+                if let Some(missing) = self.multipart_completion_part_checksum_missing_error() {
+                    return Self::other(missing.clone());
                 }
                 if let Some(error) = DiskError::clone_rpc_status_io_error(e)
                     .or_else(|| DiskError::clone_dangling_delete_grace(e))

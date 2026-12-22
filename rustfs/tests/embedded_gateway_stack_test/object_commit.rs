@@ -378,6 +378,10 @@ async fn completes_every_upload(server: rustfs::embedded::RustFSServer, divergen
 /// The rows on which the gateway stack answers differently from the legacy stack, with the
 /// gateway's answer. Every other row is held to the legacy table above.
 const GATEWAY_COMPLETION_DIVERGENCES: &[(&str, &str)] = &[
+    (
+        "checksum of the wrong width",
+        "Some(400) Some(\"InvalidDigest\") Some(\"The checksum value is not valid for the named algorithm\")",
+    ),
     ("NUL key", "Some(400) Some(\"InvalidArgument\") Some(\"the name contains a NUL byte\")"),
     (
         "1025-byte key",
@@ -404,6 +408,61 @@ const GATEWAY_COMPLETION_DIVERGENCES: &[(&str, &str)] = &[
 #[test]
 fn the_gateway_stack_completes_every_upload() {
     with_stack(super::GATEWAY, |server| completes_every_upload(server, GATEWAY_COMPLETION_DIVERGENCES));
+}
+
+#[test]
+fn gateway_completion_rejects_duplicate_part_numbers_and_keeps_the_replacement() {
+    with_stack(super::GATEWAY, |server| async move {
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let bucket = "completion-resend";
+        let key = "object";
+        client.create_bucket().bucket(bucket).send().await.expect("CreateBucket");
+        let (upload_id, first) = one_part_upload(&client, bucket, key).await;
+        let replacement = client
+            .upload_part()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .part_number(1)
+            .body(ByteStream::from_static(b"replacement"))
+            .send()
+            .await
+            .expect("replace the first part");
+        let latest = replacement.e_tag().expect("replacement ETag");
+        let finish = |manifest| {
+            client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .multipart_upload(manifest)
+                .send()
+        };
+
+        for earlier in [first.as_str(), latest] {
+            let duplicate = CompletedMultipartUpload::builder()
+                .parts(part(Some(1), earlier))
+                .parts(part(Some(1), latest))
+                .build();
+            let error = finish(duplicate).await.expect_err("duplicate part number");
+            assert_eq!(error.raw_response().map(|r| r.status().as_u16()), Some(400));
+            assert_eq!(error.code(), Some("InvalidPartOrder"));
+            let missing = client
+                .head_object()
+                .bucket(bucket)
+                .key(key)
+                .send()
+                .await
+                .expect_err("unpublished");
+            assert_eq!(missing.raw_response().map(|r| r.status().as_u16()), Some(404));
+        }
+
+        finish(CompletedMultipartUpload::builder().parts(part(Some(1), latest)).build())
+            .await
+            .expect("retry with just the replacement");
+        let object = client.get_object().bucket(bucket).key(key).send().await.expect("GetObject");
+        assert_eq!(object.body.collect().await.expect("body").into_bytes().as_ref(), b"replacement");
+    });
 }
 
 #[test]
@@ -533,6 +592,75 @@ fn gateway_completion_rechecks_checksum_claims_on_replay() {
                 .expect("matching completion");
             assert_eq!(output.checksum_crc32(), Some(crc));
         }
+    });
+}
+
+#[test]
+fn gateway_completion_requires_declared_part_checksums() {
+    use aws_sdk_s3::types::ChecksumAlgorithm;
+    with_stack(super::GATEWAY, |server| async move {
+        let bucket = "completion-part-checksum-required";
+        let key = "object";
+        create_bucket_in_the_store(bucket).await;
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let upload = client
+            .create_multipart_upload()
+            .bucket(bucket)
+            .key(key)
+            .checksum_algorithm(ChecksumAlgorithm::Crc32)
+            .send()
+            .await
+            .expect("CreateMultipartUpload");
+        let id = upload.upload_id().expect("upload id");
+        let part = client
+            .upload_part()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(id)
+            .part_number(1)
+            .checksum_algorithm(ChecksumAlgorithm::Crc32)
+            .body(ByteStream::from_static(b"part"))
+            .send()
+            .await
+            .expect("UploadPart");
+        let crc = part.checksum_crc32().expect("part CRC32");
+        let complete = |checksum: Option<&str>| {
+            let mut completed = CompletedPart::builder()
+                .part_number(1)
+                .e_tag(part.e_tag().expect("part ETag"));
+            if let Some(checksum) = checksum {
+                completed = completed.checksum_crc32(checksum);
+            }
+            client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(id)
+                .multipart_upload(CompletedMultipartUpload::builder().parts(completed.build()).build())
+                .send()
+        };
+        let err = complete(None).await.expect_err("missing part checksum must fail");
+        assert_eq!(err.code(), Some("InvalidRequest"));
+        assert_eq!(
+            err.message(),
+            Some(
+                "The upload was created using a crc32 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
+            )
+        );
+        complete(Some(crc)).await.expect("per-part checksum completes the upload");
+        let err = complete(None)
+            .await
+            .expect_err("replayed completion without part checksums must fail");
+        assert_eq!(err.code(), Some("InvalidRequest"));
+        assert_eq!(
+            err.message(),
+            Some(
+                "The upload was created using a crc32 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
+            )
+        );
+        complete(Some(crc))
+            .await
+            .expect("replayed completion with per-part checksum succeeds");
     });
 }
 
@@ -687,6 +815,17 @@ async fn copy_contract(server: super::RustFSServer) {
 
     let etag = source.e_tag().unwrap();
     let weak = format!("W/{etag}");
+    let modified = client
+        .head_object()
+        .bucket(COPY_SOURCE_BUCKET)
+        .key(COPY_SOURCE_KEY)
+        .send()
+        .await
+        .unwrap()
+        .last_modified()
+        .unwrap()
+        .fmt(aws_sdk_s3::primitives::DateTimeFormat::HttpDate)
+        .unwrap();
     let missing_source = format!("{COPY_SOURCE_BUCKET}/absent");
     let versions = [
         format!("{COPY_SOURCE_PATH}?versionId="),
@@ -711,6 +850,11 @@ async fn copy_contract(server: super::RustFSServer) {
             "none-match-weak",
             COPY_SOURCE_PATH,
             Some(("x-amz-copy-source-if-none-match", weak.as_str())),
+        ),
+        (
+            "modified-equal",
+            COPY_SOURCE_PATH,
+            Some(("x-amz-copy-source-if-modified-since", modified.as_str())),
         ),
         (
             "modified-future",
@@ -763,20 +907,21 @@ async fn copy_contract(server: super::RustFSServer) {
             "missing" => Some(("NoSuchKey", 404)),
             "empty-version" => Some(("InvalidArgument", 400)),
             "malformed-version" => Some(("InternalError", 500)),
-            "match-wildcard" | "match-weak" | "modified-future" | "unmodified-past" | "destination-match-refusal" => {
+            "none-match-wildcard" | "match-weak" | "modified-equal" | "unmodified-past" | "destination-match-refusal" => {
                 Some(("PreconditionFailed", 412))
             }
             "modified-invalid" | "unmodified-invalid" => Some(("InvalidArgument", 400)),
             "destination-non-wildcard-none-match" | "access-point" => Some(("NotImplemented", 501)),
             "copy-with-tags" => Some(("InvalidRequest", 400)),
-            "null-version" | "match-quoted" | "match-bare" | "none-match-wildcard" | "none-match-weak" => None,
+            "null-version" | "match-quoted" | "match-bare" | "match-wildcard" | "none-match-weak" | "modified-future" => None,
             _ => panic!("missing expectation: {name}"),
         };
         if let Some((code, status)) = expected {
             let error = answer.expect_err(name);
             assert_eq!(super::refusal(&error), (Some(code.to_owned()), Some(status)), "{name}");
         } else {
-            answer.expect(name);
+            let output = answer.expect(name);
+            assert_eq!(output.copy_object_result().unwrap().e_tag(), Some(etag), "{name}");
         }
     }
     let reserved = client

@@ -22,7 +22,7 @@ use storage_api::contract_compat::ECStore;
 use storage_api::metadata_lock::{
     BucketOperations, CompletePart, DeleteBucketOptions, Error, HashReader, MakeBucketOptions, MultipartOperations,
     NamespaceLocking, ObjectIO, ObjectOperations, ObjectOptions, PutObjReader, PutObjectCommitBarrier, PutObjectCommitPause,
-    init_bucket_metadata_sys, isolated_store_over_temp_disks,
+    init_bucket_metadata_sys, isolated_store_over_temp_disks, load_bucket_metadata,
 };
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
@@ -462,8 +462,17 @@ async fn authoritative_quota_read_fails_closed_on_invalid_quota_json() {
         .make_bucket(bucket, &MakeBucketOptions::default())
         .await
         .expect("create bucket");
+    let invalid_quota = b"{not-json".to_vec();
     store
-        .update_bucket_metadata_config(bucket, "quota.json", b"{not-json".to_vec())
+        .update_bucket_metadata_config(bucket, "quota.json", invalid_quota.clone())
+        .await
+        .expect_err("reject invalid quota JSON at the configuration write boundary");
+    let mut metadata = load_bucket_metadata(Arc::clone(&store), bucket)
+        .await
+        .expect("load fixture metadata");
+    metadata.quota_config_json = invalid_quota;
+    metadata
+        .save_with_store(Arc::clone(&store))
         .await
         .expect("persist invalid quota bytes for fail-closed read");
 

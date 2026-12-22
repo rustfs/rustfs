@@ -106,6 +106,59 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     crate::sha256::hash(data)
 }
 
+/// Hardware-accelerated, FIPS-approved AES-256-GMAC sealer backed by `aws-lc-rs`.
+///
+/// Uses TLS 1.3 AES-256-GCM record sealing with empty plaintext and caller payload as AAD,
+/// enforcing strictly increasing 64-bit sequence numbers in the trailing 8 bytes of the nonce.
+pub struct Aes256GmacSealer(aws_lc_rs::aead::TlsRecordSealingKey);
+
+impl Aes256GmacSealer {
+    pub fn new(key: &[u8; 32]) -> Result<Self, &'static str> {
+        let sealing_key =
+            aws_lc_rs::aead::TlsRecordSealingKey::new(&aws_lc_rs::aead::AES_256_GCM, aws_lc_rs::aead::TlsProtocolId::TLS13, key)
+                .map_err(|_| "failed to initialize AES-256-GMAC sealing key")?;
+        Ok(Self(sealing_key))
+    }
+
+    pub fn tag(&mut self, nonce: [u8; 12], aad: &[u8]) -> Result<[u8; 16], &'static str> {
+        let tag = self
+            .0
+            .seal_in_place_separate_tag(
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(aad),
+                &mut [],
+            )
+            .map_err(|_| "failed to compute AES-256-GMAC tag")?;
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(tag.as_ref());
+        Ok(bytes)
+    }
+}
+
+/// Hardware-accelerated, FIPS-approved AES-256-GMAC verifier backed by `aws-lc-rs`.
+pub struct Aes256GmacOpener(aws_lc_rs::aead::TlsRecordOpeningKey);
+
+impl Aes256GmacOpener {
+    pub fn new(key: &[u8; 32]) -> Result<Self, &'static str> {
+        let opening_key =
+            aws_lc_rs::aead::TlsRecordOpeningKey::new(&aws_lc_rs::aead::AES_256_GCM, aws_lc_rs::aead::TlsProtocolId::TLS13, key)
+                .map_err(|_| "failed to initialize AES-256-GMAC opening key")?;
+        Ok(Self(opening_key))
+    }
+
+    pub fn verify(&self, nonce: [u8; 12], aad: &[u8], tag: &[u8; 16]) -> Result<(), &'static str> {
+        let mut tag_buf = *tag;
+        self.0
+            .open_in_place(
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(aad),
+                &mut tag_buf,
+            )
+            .map(|_| ())
+            .map_err(|_| "invalid AES-256-GMAC tag")
+    }
+}
+
 /// Base64 URL safe encoding without padding
 /// `base64_encode_url_safe_no_pad(input)`
 ///

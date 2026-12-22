@@ -179,6 +179,9 @@ impl RdmaToken {
                 .ok_or_else(|| NixlError::Token("missing buffer length".to_owned()))?,
             "buffer length",
         )?;
+        if fields.next().is_some() {
+            return Err(NixlError::Token("unexpected trailing buffer fields".to_owned()));
+        }
         if buffer_len == 0 {
             return Err(NixlError::Token("zero-length buffer".to_owned()));
         }
@@ -348,16 +351,93 @@ struct Staging {
     chunk_bytes: usize,
 }
 
-/// One registered staging chunk, exclusively owned until dropped.
+/// Disjoint windows share one physical pool permit and any attached budget
+/// guard. Allocate the reference count only when the first window is split off.
+struct ChunkWindow {
+    offset: usize,
+    capacity: usize,
+    shared: Option<Arc<()>>,
+    guard: Option<Arc<dyn Send + Sync>>,
+}
+
+impl ChunkWindow {
+    fn new(offset: usize, capacity: usize) -> Self {
+        Self {
+            offset,
+            capacity,
+            shared: None,
+            guard: None,
+        }
+    }
+
+    fn with_guard(&mut self, guard: Arc<dyn Send + Sync>) {
+        self.guard = Some(guard);
+    }
+
+    fn split_off(&mut self, at: usize) -> Option<Self> {
+        if at == 0 || at >= self.capacity {
+            return None;
+        }
+        let tail = Self {
+            offset: self.offset + at,
+            capacity: self.capacity - at,
+            shared: Some(Arc::clone(self.shared.get_or_insert_with(|| Arc::new(())))),
+            guard: self.guard.as_ref().map(Arc::clone),
+        };
+        self.capacity = at;
+        Some(tail)
+    }
+
+    fn release(&mut self) -> bool {
+        // Drop this window's reference to any external budget permit, and let
+        // exactly one concurrent drop win for the physical chunk.
+        self.guard.take();
+        self.shared.take().is_none_or(|shared| Arc::into_inner(shared).is_some())
+    }
+}
+
+/// An exclusively owned window of registered staging memory.
 pub struct StagingChunk {
     server: Arc<NixlServer>,
     index: usize,
+    window: ChunkWindow,
     len: usize,
 }
 
 impl StagingChunk {
+    fn new(server: &Arc<NixlServer>, index: usize) -> Self {
+        let capacity = server.staging.chunk_bytes;
+        Self {
+            server: Arc::clone(server),
+            index,
+            window: ChunkWindow::new(index * capacity, capacity),
+            len: 0,
+        }
+    }
+
+    /// Attaches an external budget permit whose lifetime must match this
+    /// physical staging slot across all split windows and timed-out DMAs.
+    pub fn with_guard(mut self, guard: Arc<dyn Send + Sync>) -> Self {
+        self.window.with_guard(guard);
+        self
+    }
+
+    /// Give a second writer the unused suffix while retaining the staged
+    /// prefix. Each descriptor and mutable slice stays within its own window.
+    pub fn split_off(&mut self, at: usize) -> Option<Self> {
+        if at < self.len {
+            return None;
+        }
+        Some(Self {
+            server: Arc::clone(&self.server),
+            index: self.index,
+            window: self.window.split_off(at)?,
+            len: 0,
+        })
+    }
+
     pub fn capacity(&self) -> usize {
-        self.server.staging.chunk_bytes
+        self.window.capacity
     }
 
     pub fn len(&self) -> usize {
@@ -369,10 +449,10 @@ impl StagingChunk {
     }
 
     pub fn append(&mut self, data: &[u8]) -> Result<(), NixlError> {
-        if self.len + data.len() > self.server.staging.chunk_bytes {
+        if data.len() > self.capacity() - self.len {
             return Err(NixlError::Token("staging append exceeds chunk".to_owned()));
         }
-        let offset = self.index * self.server.staging.chunk_bytes + self.len;
+        let offset = self.window.offset + self.len;
         self.server.staging.buffer.write(offset, data)?;
         self.len += data.len();
         Ok(())
@@ -383,22 +463,22 @@ impl StagingChunk {
     }
 
     pub fn is_full(&self) -> bool {
-        self.len >= self.server.staging.chunk_bytes
+        self.len >= self.capacity()
     }
 
     pub fn staged(&self) -> Result<&[u8], NixlError> {
-        let offset = self.index * self.server.staging.chunk_bytes;
+        let offset = self.window.offset;
         self.server.staging.buffer.slice(offset, self.len)
     }
 
     pub fn spare_mut(&mut self) -> Result<&mut [u8], NixlError> {
-        let offset = self.index * self.server.staging.chunk_bytes + self.len;
-        let len = self.server.staging.chunk_bytes - self.len;
+        let offset = self.window.offset + self.len;
+        let len = self.capacity() - self.len;
         self.server.staging.buffer.slice_mut(offset, len)
     }
 
     pub fn advance(&mut self, n: usize) -> Result<(), NixlError> {
-        if self.len + n > self.server.staging.chunk_bytes {
+        if n > self.capacity() - self.len {
             return Err(NixlError::Token("staging advance exceeds chunk".to_owned()));
         }
         self.len += n;
@@ -406,7 +486,7 @@ impl StagingChunk {
     }
 
     fn local_addr(&self) -> usize {
-        self.server.staging.buffer.addr() + self.index * self.server.staging.chunk_bytes
+        self.server.staging.buffer.addr() + self.window.offset
     }
 
     /// Address of the chunk in registered memory, for a peer's transfer descriptor.
@@ -425,6 +505,9 @@ impl AsRef<[u8]> for StagingChunk {
 
 impl Drop for StagingChunk {
     fn drop(&mut self) {
+        if !self.window.release() {
+            return;
+        }
         self.server.staging.free.lock().push_back(self.index);
         self.server.staging.permits.add_permits(1);
     }
@@ -666,22 +749,14 @@ impl NixlServer {
             .map_err(|_| NixlError::PoolExhausted)?;
         permit.forget();
         let index = self.staging.free.lock().pop_front().ok_or(NixlError::PoolExhausted)?;
-        Ok(StagingChunk {
-            server: Arc::clone(self),
-            index,
-            len: 0,
-        })
+        Ok(StagingChunk::new(self, index))
     }
 
     pub fn try_reserve(self: &Arc<Self>) -> Option<StagingChunk> {
         let permit = self.staging.permits.try_acquire().ok()?;
         permit.forget();
         let index = self.staging.free.lock().pop_front()?;
-        Some(StagingChunk {
-            server: Arc::clone(self),
-            index,
-            len: 0,
-        })
+        Some(StagingChunk::new(self, index))
     }
 
     pub fn available_chunks(&self) -> usize {
@@ -1067,6 +1142,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_windows_are_disjoint_and_return_one_permit() {
+        let mut first = ChunkWindow::new(128, 64);
+        assert!(first.split_off(0).is_none());
+        assert!(first.split_off(64).is_none());
+        assert!(first.split_off(65).is_none());
+        let mut second = first.split_off(17).expect("second window");
+        let mut third = second.split_off(23).expect("third window");
+        assert_eq!((first.offset, first.capacity), (128, 17));
+        assert_eq!((second.offset, second.capacity), (145, 23));
+        assert_eq!((third.offset, third.capacity), (168, 24));
+        assert!(!second.release());
+        assert!(!first.release());
+        assert!(third.release());
+        assert!(ChunkWindow::new(0, 64).release());
+    }
+
+    #[test]
+    fn split_windows_hold_physical_slot_and_budget_guard_until_last_window_releases() {
+        let physical_slots = Semaphore::new(0);
+        let outbound_budget = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&outbound_budget).try_acquire_owned().expect("outbound permit");
+        assert_eq!(outbound_budget.available_permits(), 0);
+
+        let mut first = ChunkWindow::new(0, 64);
+        first.with_guard(Arc::new(permit));
+        let mut second = first.split_off(16).expect("second window");
+        let mut third = second.split_off(24).expect("third window");
+
+        // Releasing the first two windows must return neither the physical slot
+        // nor the attached outbound budget permit.
+        if second.release() {
+            physical_slots.add_permits(1);
+        }
+        assert_eq!(physical_slots.available_permits(), 0);
+        assert_eq!(outbound_budget.available_permits(), 0);
+
+        if first.release() {
+            physical_slots.add_permits(1);
+        }
+        assert_eq!(physical_slots.available_permits(), 0);
+        assert_eq!(outbound_budget.available_permits(), 0);
+
+        // Releasing the final window returns both the physical slot and the
+        // outbound budget permit exactly once.
+        if third.release() {
+            physical_slots.add_permits(1);
+        }
+        assert_eq!(physical_slots.available_permits(), 1);
+        assert_eq!(outbound_budget.available_permits(), 1);
+    }
+
+    #[test]
     fn token_parses_memory_device_address_and_length() {
         let token = RdmaToken::from_headers("loader-7", None, "vram:4:0x7f0000000000:1073741824").expect("token");
         assert_eq!(token.agent, "loader-7");
@@ -1088,6 +1215,8 @@ mod tests {
         assert!(RdmaToken::from_headers("a", None, "vram:0:0xffffffffffffffff:2").is_err());
         assert!(RdmaToken::from_headers("a", Some("not base64!"), "vram:0:1:1").is_err());
         assert!(RdmaToken::from_headers("a", None, "vram:0:1").is_err());
+        assert!(RdmaToken::from_headers("a", None, "vram:0:1:1:extra").is_err());
+        assert!(RdmaToken::from_headers("a", None, "dram:0:4096:256:").is_err());
     }
 
     #[test]
@@ -1118,6 +1247,34 @@ mod tests {
                 assert_eq!(limit.available_permits(), 0);
                 native.succeed();
                 assert_eq!(limit.available_permits(), 1);
+            });
+    }
+
+    #[test]
+    fn attached_budget_guard_stays_held_across_timeout_until_native_completion() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let limit = Arc::new(Semaphore::new(1));
+                let budget = Arc::new(Semaphore::new(1));
+                let guard: Arc<dyn Send + Sync> = Arc::new(Arc::clone(&budget).try_acquire_owned().expect("budget permit"));
+                assert_eq!(budget.available_permits(), 0);
+
+                let (mut native, reply) = TransferCompletion::acquire(guard, &limit, Duration::ZERO)
+                    .await
+                    .expect("acquire transfer");
+                native.fail(NixlError::TransferTimeout(Duration::ZERO));
+                assert!(matches!(reply.await.expect("caller notified"), Err(NixlError::TransferTimeout(_))));
+                // Both the transfer slot and the external budget permit remain held
+                // while `Engine` retains `native` until native DMA completion.
+                assert_eq!(limit.available_permits(), 0);
+                assert_eq!(budget.available_permits(), 0);
+
+                drop(native);
+                assert_eq!(limit.available_permits(), 1);
+                assert_eq!(budget.available_permits(), 1);
             });
     }
 

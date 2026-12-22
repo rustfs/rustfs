@@ -136,9 +136,8 @@ fn put_enabled_bucket_versioning<'a>(client: &'a Client, bucket: &'a str) -> Box
     Box::pin(async move { outcome(put_versioning(client, bucket, BucketVersioningStatus::Enabled).send().await) })
 }
 
-/// A policy that grants nobody anything the matrix exercises, so GetBucketPolicy has a document to
-/// answer without changing what any other row is admitted for.
-const INERT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["arn:aws:iam::rustfs:user/nobody"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::gateway-stack-matrix/*"]}]}"#;
+/// Use an unassigned local access key so the stored policy grants no matrix caller access.
+const INERT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["gatewaystackunused"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::gateway-stack-matrix/*"]}]}"#;
 
 fn get_bucket_policy<'a>(client: &'a Client, bucket: &'a str) -> BoxFuture<'a, Outcome> {
     Box::pin(async move {
@@ -664,7 +663,7 @@ async fn versioning_writes_preserve_refusal_order_and_stored_bytes(server: RustF
     }
 
     for (client, bucket, code, http) in [
-        (&root, OTHER, "InvalidArgument", 400),
+        (&root, OTHER, "MalformedXML", 400),
         (&root, MISSING, "NoSuchBucket", 404),
         (&writer, OTHER, "AccessDenied", 403),
     ] {
@@ -673,9 +672,37 @@ async fn versioning_writes_preserve_refusal_order_and_stored_bytes(server: RustF
             .await
             .expect_err("invalid versioning status");
         assert_eq!(refusal(&invalid), (Some(code.into()), Some(http)), "{bucket}");
-        if code == "InvalidArgument" {
-            assert_eq!(invalid.message(), Some("bucket versioning configuration has an invalid status"));
+        if code == "MalformedXML" {
+            assert_eq!(invalid.message(), Some("Status must be either Enabled or Suspended"));
         }
+    }
+    assert_eq!(stored_versioning(OTHER).await, VERSIONING_ENABLED.as_bytes());
+
+    for (document, message) in [
+        (
+            "<VersioningConfiguration><Status>Paused</Status></VersioningConfiguration>",
+            "Status must be either Enabled or Suspended",
+        ),
+        (
+            "<VersioningConfiguration><Status>Disabled</Status></VersioningConfiguration>",
+            "Status must be either Enabled or Suspended",
+        ),
+        (
+            "<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Suspended</MfaDelete></VersioningConfiguration>",
+            "MfaDelete must be either Enabled or Disabled",
+        ),
+    ] {
+        let invalid = put_versioning_document(&root, OTHER, document).await.expect_err(document);
+        assert_eq!(refusal(invalid.as_ref()), (Some("MalformedXML".into()), Some(400)), "{document}");
+        assert_eq!(invalid.message(), Some(message), "{document}");
+        assert_eq!(stored_versioning(OTHER).await, VERSIONING_ENABLED.as_bytes(), "{document}");
+        let state = root
+            .get_bucket_versioning()
+            .bucket(OTHER)
+            .send()
+            .await
+            .expect("read back after rejected update");
+        assert_eq!(state.status(), Some(&BucketVersioningStatus::Enabled), "{document}");
     }
 
     let malformed = put_versioning_document(&root, OTHER, "<VersioningConfiguration>")

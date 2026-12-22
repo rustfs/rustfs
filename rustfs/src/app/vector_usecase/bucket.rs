@@ -11,8 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIST_INDEXES_PREFIX_PAGE_FLOOR: usize = 160;
-const LIST_INDEXES_MAX_SCANNED_PAGES: usize = 80;
+pub(super) const LIST_INDEXES_MAX_SCANNED_OBJECTS: usize = 80 * crate::table_catalog::TABLE_CATALOG_LIST_MAX_KEYS;
 const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
@@ -20,6 +19,8 @@ const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 pub(super) enum VectorBucketPausePoint {
     BeforeIndexCatalogParent,
     BeforeBucketControlMutationLock,
+    AfterDeletePreparation,
+    AfterPhysicalDelete,
     AfterListIndexesPageFetched,
 }
 
@@ -67,20 +68,48 @@ async fn maybe_pause_vector_bucket(bucket: &BucketHandle, stage: VectorBucketPau
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ListIndexesScanLimits {
+    initial_object_scan_limit: NonZeroUsize,
+    max_object_scan_limit: NonZeroUsize,
+    max_scanned_objects: usize,
+    #[cfg(test)]
+    elapsed: Option<Duration>,
+}
+
+impl ListIndexesScanLimits {
+    fn elapsed(&self, started: Instant) -> Duration {
+        #[cfg(test)]
+        if let Some(elapsed) = self.elapsed {
+            return elapsed;
+        }
+        started.elapsed()
+    }
+}
+
 #[cfg(test)]
-static LIST_INDEXES_SCAN_BUDGET_OVERRIDE: std::sync::Mutex<Option<(BucketHandle, usize, usize)>> = std::sync::Mutex::new(None);
+#[derive(Default)]
+struct ListIndexesScanOverride {
+    object_scan_limit: Option<usize>,
+    max_scanned_objects: Option<usize>,
+    elapsed: Option<Duration>,
+}
+
+#[cfg(test)]
+static LIST_INDEXES_SCAN_BUDGET_OVERRIDE: std::sync::Mutex<Option<(BucketHandle, ListIndexesScanOverride)>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(test)]
 struct ListIndexesScanBudgetGuard;
 
 #[cfg(test)]
 impl ListIndexesScanBudgetGuard {
-    fn install(bucket: BucketHandle, prefix_page_floor: usize, max_scanned_pages: usize) -> Self {
+    fn install(bucket: BucketHandle, limits: ListIndexesScanOverride) -> Self {
         let mut slot = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
         assert!(slot.is_none(), "list indexes scan budget override already installed");
-        *slot = Some((bucket, prefix_page_floor, max_scanned_pages));
+        *slot = Some((bucket, limits));
         Self
     }
 }
@@ -97,31 +126,159 @@ impl Drop for ListIndexesScanBudgetGuard {
 #[cfg(test)]
 pub(super) async fn with_list_indexes_scan_budget_for_test<F, T>(
     bucket: &BucketHandle,
-    prefix_page_floor: usize,
-    max_scanned_pages: usize,
+    object_scan_limit: usize,
+    max_scanned_objects: usize,
     future: F,
 ) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), prefix_page_floor, max_scanned_pages);
+    let _guard = ListIndexesScanBudgetGuard::install(
+        bucket.clone(),
+        ListIndexesScanOverride {
+            object_scan_limit: Some(object_scan_limit),
+            max_scanned_objects: Some(max_scanned_objects),
+            elapsed: None,
+        },
+    );
     future.await
 }
 
+#[cfg(test)]
+pub(super) async fn with_list_indexes_scan_time_for_test<F, T>(
+    bucket: &BucketHandle,
+    elapsed: Duration,
+    max_scanned_objects: Option<usize>,
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = ListIndexesScanBudgetGuard::install(
+        bucket.clone(),
+        ListIndexesScanOverride {
+            elapsed: Some(elapsed),
+            max_scanned_objects,
+            ..Default::default()
+        },
+    );
+    future.await
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListIndexesScanObservation {
+    pub(super) catalog_pages_fetched: usize,
+    pub(super) backend_list_calls: usize,
+    pub(super) backend_raw_objects_scanned: usize,
+    pub(super) catalog_entries_listed: usize,
+    pub(super) indexes_opened: usize,
+}
+
+#[cfg(test)]
+static LIST_INDEXES_SCAN_OBSERVATION: std::sync::Mutex<Option<(BucketHandle, ListIndexesScanObservation)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct ListIndexesScanObservationGuard;
+
+#[cfg(test)]
+impl ListIndexesScanObservationGuard {
+    fn install(bucket: BucketHandle) -> Self {
+        let mut slot = LIST_INDEXES_SCAN_OBSERVATION.lock().expect("list indexes scan observation");
+        assert!(slot.is_none(), "list indexes scan observation already installed");
+        *slot = Some((bucket, ListIndexesScanObservation::default()));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ListIndexesScanObservationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = LIST_INDEXES_SCAN_OBSERVATION.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
+fn record_list_indexes_catalog_page(
+    bucket: &BucketHandle,
+    backend_list_calls: usize,
+    raw_objects_listed: usize,
+    entries_listed: usize,
+) {
+    if let Ok(mut slot) = LIST_INDEXES_SCAN_OBSERVATION.lock()
+        && let Some((target, stats)) = slot.as_mut()
+        && target == bucket
+    {
+        stats.catalog_pages_fetched += 1;
+        stats.backend_list_calls += backend_list_calls;
+        stats.backend_raw_objects_scanned += raw_objects_listed;
+        stats.catalog_entries_listed += entries_listed;
+    }
+}
+
+#[cfg(test)]
+fn record_list_indexes_opened_index(bucket: &BucketHandle) {
+    if let Ok(mut slot) = LIST_INDEXES_SCAN_OBSERVATION.lock()
+        && let Some((target, stats)) = slot.as_mut()
+        && target == bucket
+    {
+        stats.indexes_opened += 1;
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn observe_list_indexes_scan_for_test<F, T>(bucket: &BucketHandle, future: F) -> (T, ListIndexesScanObservation)
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = ListIndexesScanObservationGuard::install(bucket.clone());
+    let output = future.await;
+    let observation = LIST_INDEXES_SCAN_OBSERVATION
+        .lock()
+        .expect("list indexes scan observation")
+        .as_ref()
+        .map(|(_, stats)| *stats)
+        .unwrap_or_default();
+    (output, observation)
+}
+
 #[cfg_attr(not(test), allow(unused_variables))]
-fn list_indexes_scan_limits(bucket: &BucketHandle) -> (usize, usize) {
+fn list_indexes_scan_limits(bucket: &BucketHandle, page_size: NonZeroUsize) -> ListIndexesScanLimits {
+    let default_initial = Catalog::default_vector_index_list_object_scan_limit(page_size);
+    let default_max = NonZeroUsize::new(crate::table_catalog::TABLE_CATALOG_LIST_MAX_KEYS).unwrap_or(default_initial);
     #[cfg(test)]
     {
         let guard = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
-        if let Some((target, prefix_page_floor, max_scanned_pages)) = guard.as_ref()
+        if let Some((target, limits)) = guard.as_ref()
             && target == bucket
         {
-            return (*prefix_page_floor, *max_scanned_pages);
+            let (initial_object_scan_limit, max_object_scan_limit) = match limits.object_scan_limit {
+                Some(limit) => {
+                    let scan_limit = NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN);
+                    (scan_limit, scan_limit)
+                }
+                None => (default_initial, default_max),
+            };
+            return ListIndexesScanLimits {
+                initial_object_scan_limit,
+                max_object_scan_limit,
+                max_scanned_objects: limits.max_scanned_objects.unwrap_or(LIST_INDEXES_MAX_SCANNED_OBJECTS),
+                elapsed: limits.elapsed,
+            };
         }
     }
-    (LIST_INDEXES_PREFIX_PAGE_FLOOR, LIST_INDEXES_MAX_SCANNED_PAGES)
+    ListIndexesScanLimits {
+        initial_object_scan_limit: default_initial,
+        max_object_scan_limit: default_max,
+        max_scanned_objects: LIST_INDEXES_MAX_SCANNED_OBJECTS,
+        #[cfg(test)]
+        elapsed: None,
+    }
 }
 
 pub(super) fn authorization_facts(
@@ -249,7 +406,7 @@ impl DefaultVectorUsecase {
         async move {
             let guard = self
                 .buckets()
-                .acquire_bucket_handle_guard(bucket)
+                .acquire_active_vector_bucket_guard(bucket)
                 .await
                 .map_err(bucket_error)?;
             let metadata = self
@@ -262,35 +419,6 @@ impl DefaultVectorUsecase {
                 return Err(unavailable());
             }
             Ok((guard, metadata, facts))
-        }
-        .boxed()
-    }
-
-    fn map_delete_storage_error<'a>(
-        &'a self,
-        identity: &'a BucketHandle,
-        error: crate::app::bucket_usecase::BucketResolveError,
-    ) -> BoxFuture<'a, ProtocolError> {
-        async move {
-            use crate::app::bucket_usecase::BucketResolveError as E;
-            use crate::app::storage_api::vector_usecase::StorageError;
-
-            if matches!(&error, E::Storage(StorageError::PreconditionFailed) | E::Storage(StorageError::Io(_)))
-                && let Err(recheck) = self.buckets().acquire_bucket_handle_guard(identity).await
-                && matches!(
-                    recheck,
-                    E::MissingIdentity
-                        | E::Storage(
-                            StorageError::BucketNotFound(_)
-                                | StorageError::ConfigNotFound
-                                | StorageError::VolumeNotFound
-                                | StorageError::ObjectNotFound(_, _)
-                        )
-                )
-            {
-                return ProtocolError::new(ErrorCode::NotFound, "Vector bucket does not exist");
-            }
-            bucket_error(error)
         }
         .boxed()
     }
@@ -312,26 +440,35 @@ impl DefaultVectorUsecase {
             let store = buckets
                 .checked_vector_store(identity)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
+            let _active_cleanup = buckets
+                .register_active_vector_bucket_cleanup(identity)
+                .map_err(ManagedBucketPrecheckError::Storage)?;
             #[cfg(test)]
             let mut diagnostic = crate::table_catalog::CatalogRetirementDeleteProbe::begin(identity, store.id);
-            let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(
-                crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone()),
-                identity.clone(),
-            )
-            .await
-            .map_err(StorageError::other);
+            let binding = buckets
+                .verify_committed_vector_bucket_directory_handle(identity)
+                .await
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone());
+            let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), identity.clone())
+                .await
+                .map_err(StorageError::other);
             #[cfg(test)]
             diagnostic.catalog_scope_returned(&catalog);
             let catalog = catalog
                 .map_err(crate::app::bucket_usecase::BucketResolveError::Storage)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
             let prepared_identity = identity.clone();
+            let pending = std::sync::Mutex::new(None);
+            let pending_slot = &pending;
+            let prepare_backend = &backend;
+            let finalize_backend = &backend;
             let cleanup_instance_id = store.id;
             #[cfg(test)]
             diagnostic.managed_started();
             #[cfg(test)]
             let mut callback_diagnostic = diagnostic.callback();
-            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation(
+            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_preparation_and_finalize(
                 &store,
                 identity,
                 precheck,
@@ -345,13 +482,46 @@ impl DefaultVectorUsecase {
                         callback_diagnostic.returned(&execution);
                     }
                     let execution = execution?;
-                    let result = catalog
-                        .prepare_vector_bucket_delete(&prepared_identity, guard, execution)
-                        .await
-                        .map_err(StorageError::other);
+                    let result = async {
+                        crate::table_catalog::verify_vector_bucket_snapshot(prepare_backend, &binding)
+                            .await
+                            .map_err(StorageError::other)?;
+                        catalog
+                            .prepare_vector_bucket_delete(&prepared_identity, guard.clone(), execution)
+                            .await
+                            .map_err(StorageError::other)?;
+                        if guard.is_lock_lost() {
+                            return Err(StorageError::PreconditionFailed);
+                        }
+                        let claimed = crate::table_catalog::begin_vector_bucket_cleanup(prepare_backend, &binding)
+                            .await
+                            .map_err(StorageError::other)?;
+                        *pending_slot.lock().expect("pending vector bucket cleanup") = Some(claimed);
+                        #[cfg(feature = "e2e-test-hooks")]
+                        crate::app::bucket_usecase::pause_vector_bucket_for_crash(&prepared_identity, "after-delete-preparation")
+                            .await?;
+                        #[cfg(test)]
+                        maybe_pause_vector_bucket(&prepared_identity, VectorBucketPausePoint::AfterDeletePreparation).await;
+                        Ok(())
+                    }
+                    .await;
                     #[cfg(test)]
                     callback_diagnostic.returned(&result);
                     result
+                },
+                move || async move {
+                    #[cfg(feature = "e2e-test-hooks")]
+                    crate::app::bucket_usecase::pause_vector_bucket_for_crash(identity, "after-physical-delete").await?;
+                    #[cfg(test)]
+                    maybe_pause_vector_bucket(identity, VectorBucketPausePoint::AfterPhysicalDelete).await;
+                    let pending = pending_slot
+                        .lock()
+                        .expect("pending vector bucket cleanup")
+                        .take()
+                        .ok_or(StorageError::PreconditionFailed)?;
+                    crate::table_catalog::finish_vector_bucket_cleanup(finalize_backend, &pending)
+                        .await
+                        .map_err(StorageError::other)
                 },
             )
             .await;
@@ -428,9 +598,7 @@ impl DefaultVectorUsecase {
                     match deletion.await {
                         Ok(()) => Ok(Response::DeleteVectorBucket(dto::DeleteVectorBucketOutput {})),
                         Err(ManagedBucketPrecheckError::Precheck(error)) => Err(error),
-                        Err(ManagedBucketPrecheckError::Storage(error)) => {
-                            Err(self.map_delete_storage_error(bucket, error).await)
-                        }
+                        Err(ManagedBucketPrecheckError::Storage(error)) => Err(bucket_error(error)),
                     }
                 }
                 AuthorizedBucketMutationPlan::MutateConfig { mutation, response } => {
@@ -469,7 +637,7 @@ impl DefaultVectorUsecase {
             let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?;
             let lifecycle = Arc::new(
                 self.buckets()
-                    .acquire_bucket_handle_guard(bucket)
+                    .acquire_active_vector_bucket_guard(bucket)
                     .await
                     .map_err(bucket_error)?,
             );
@@ -523,19 +691,6 @@ impl DefaultVectorUsecase {
                 encryption::preflight(&self.server, &envelope, &effective, true).await?;
                 let account = AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?;
                 let public_name = BucketPublicName::try_new(input.vector_bucket_name.clone()).map_err(|_| denied())?;
-                let usecase = self.buckets();
-                let storage_id = usecase
-                    .checked_storage_bucket_id(BucketKind::Vector, &account, &self.region, &public_name)
-                    .map_err(bucket_error)?;
-                let handle = BucketHandle::try_from_parts(
-                    BucketKind::Vector,
-                    account,
-                    self.region.clone(),
-                    public_name,
-                    storage_id,
-                    BucketIncarnation::try_new(Uuid::new_v4()).map_err(|_| unavailable())?,
-                )
-                .map_err(|_| denied())?;
                 let tagging = PersistedTagging {
                     tag_set: input
                         .tags
@@ -552,8 +707,9 @@ impl DefaultVectorUsecase {
                 } else {
                     crate::app::storage_api::vector_usecase::serialize(&tagging).map_err(|_| unavailable())?
                 };
-                let handle = usecase
-                    .create_managed_bucket(handle, encryption::configuration_xml(&effective)?, tags)
+                let handle = self
+                    .buckets()
+                    .create_vector_bucket(&account, &self.region, &public_name, encryption::configuration_xml(&effective)?, tags)
                     .await
                     .map_err(bucket_error)?;
                 return Ok(Response::CreateVectorBucket(dto::CreateVectorBucketOutput {
@@ -571,40 +727,34 @@ impl DefaultVectorUsecase {
                 let cursor = pagination
                     .decode(input.next_token.as_deref())
                     .map_err(normalize_resource_list_error)?;
-                let snapshots = self
-                    .buckets()
-                    .list_managed_buckets(&AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?, &self.region)
-                    .await
-                    .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
+                let account = AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?;
                 let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
+                let usecase = self.buckets();
                 if let Some(cursor) = &cursor
-                    && let Some((handle, _)) = snapshots
-                        .iter()
-                        .find(|(handle, _)| handle.public_name().as_str() == cursor.after)
+                    && let Some(anchor) = usecase
+                        .resolve_listed_vector_bucket_anchor(&account, &self.region, &cursor.after)
+                        .await
+                        .map_err(|error| normalize_resource_list_error(bucket_error(error)))?
                 {
                     pagination
-                        .check_identity(cursor, handle, None)
+                        .check_identity(cursor, &anchor, None)
                         .map_err(normalize_resource_list_error)?;
                 }
-                let mut buckets: Vec<_> = snapshots
-                    .into_iter()
-                    .filter(|(handle, _)| {
-                        cursor
-                            .as_ref()
-                            .is_none_or(|cursor| handle.public_name().as_str() > cursor.after.as_str())
-                            && input
-                                .prefix
-                                .as_ref()
-                                .is_none_or(|prefix| handle.public_name().as_str().starts_with(prefix))
-                    })
-                    .take(max.checked_add(1).ok_or_else(unavailable)?)
-                    .collect();
-                let next_token = if buckets.len() > max {
-                    buckets.pop();
-                    let (last, _) = buckets.last().ok_or_else(unavailable)?;
+                let page = usecase
+                    .list_vector_buckets_page(
+                        &account,
+                        &self.region,
+                        input.prefix.as_deref(),
+                        cursor.as_ref().map(|cursor| cursor.after.as_str()),
+                        max,
+                    )
+                    .await
+                    .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
+                let next_token = if page.has_more {
+                    let last = page.entries.last().ok_or_else(unavailable)?;
                     Some(
                         pagination
-                            .encode(last.public_name().as_str(), last, None)
+                            .encode(last.handle.public_name().as_str(), &last.handle, None)
                             .map_err(normalize_resource_list_error)?,
                     )
                 } else {
@@ -616,12 +766,13 @@ impl DefaultVectorUsecase {
                     .await
                     .map_err(normalize_resource_list_error)?;
                 return Ok(Response::ListVectorBuckets(dto::ListVectorBucketsOutput {
-                    vector_buckets: buckets
+                    vector_buckets: page
+                        .entries
                         .into_iter()
-                        .map(|(handle, snapshot)| dto::VectorBucketSummary {
-                            vector_bucket_name: handle.public_name().as_str().into(),
-                            vector_bucket_arn: arn(&handle),
-                            creation_time: snapshot.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
+                        .map(|entry| dto::VectorBucketSummary {
+                            vector_bucket_name: entry.handle.public_name().as_str().into(),
+                            vector_bucket_arn: arn(&entry.handle),
+                            creation_time: entry.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
                         })
                         .collect(),
                     next_token,
@@ -686,7 +837,7 @@ impl DefaultVectorUsecase {
         async move {
             let guard = self
                 .buckets()
-                .acquire_bucket_handle_guard(bucket)
+                .acquire_active_vector_bucket_guard(bucket)
                 .await
                 .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
             if guard.is_lock_lost() {
@@ -762,7 +913,7 @@ impl DefaultVectorUsecase {
         input: &'a dto::ListIndexesInput,
     ) -> BoxFuture<'a, Result<Response, ProtocolError>> {
         async move {
-            use crate::table_catalog::TableCatalogStore;
+            use crate::table_catalog::VectorIndexListPrefix;
 
             // Authorize against the authoritative bucket state before touching the Catalog,
             // then drop the fence so Catalog list/read methods do not nest lifecycle locks.
@@ -777,15 +928,16 @@ impl DefaultVectorUsecase {
             let position = pagination
                 .decode(input.next_token.as_deref())
                 .map_err(normalize_resource_list_error)?;
+            let list_prefix = input
+                .prefix
+                .as_deref()
+                .map(VectorIndexListPrefix::from_requested)
+                .transpose()
+                .map_err(|error| normalize_resource_list_error(catalog_error(error)))?;
             let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
-            let (prefix_page_floor, max_scanned_pages) = list_indexes_scan_limits(bucket);
             let raw_page_size = max.checked_add(1).ok_or_else(unavailable)?;
-            let bounded_page_size = if input.prefix.is_some() {
-                raw_page_size.max(prefix_page_floor)
-            } else {
-                raw_page_size
-            };
-            let page_size = NonZeroUsize::new(bounded_page_size).ok_or_else(unavailable)?;
+            let page_size = NonZeroUsize::new(raw_page_size).ok_or_else(unavailable)?;
+            let scan_limits = list_indexes_scan_limits(bucket, page_size);
             let catalog = match self.catalog(bucket, authorization.reader.clone()).await {
                 Ok(catalog) => catalog,
                 Err(error) => {
@@ -852,24 +1004,33 @@ impl DefaultVectorUsecase {
             let mut indexes = Vec::with_capacity(max.min(64));
             let mut last_returned: Option<(String, String)> = None;
             let mut next_token = None;
-            let mut scanned_pages = 0usize;
+            let mut scanned_raw_objects = 0usize;
+            let mut current_object_scan_limit = scan_limits.initial_object_scan_limit;
             let scan_started = Instant::now();
 
             'pages: loop {
-                if scanned_pages >= max_scanned_pages || scan_started.elapsed() >= LIST_INDEXES_SCAN_DEADLINE {
+                if scanned_raw_objects >= scan_limits.max_scanned_objects
+                    || scan_limits.elapsed(scan_started) >= LIST_INDEXES_SCAN_DEADLINE
+                {
                     return Err(ProtocolError::new(
                         ErrorCode::ServiceUnavailable,
                         "Vector Index prefix scan budget exceeded",
                     ));
                 }
-                scanned_pages += 1;
+                let remaining_object_budget = scan_limits.max_scanned_objects - scanned_raw_objects;
+                let request_object_scan_limit = NonZeroUsize::new(current_object_scan_limit.get().min(remaining_object_budget))
+                    .ok_or_else(|| {
+                    ProtocolError::new(ErrorCode::ServiceUnavailable, "Vector Index prefix scan budget exceeded")
+                })?;
 
                 let page = match catalog
-                    .list_tables_page(
-                        bucket.storage_bucket_id().as_str(),
-                        &namespace.public_name(),
+                    .list_vector_indexes_page_with_scan_limit(
+                        bucket,
+                        &namespace,
+                        list_prefix.as_ref(),
                         cursor.as_deref(),
                         page_size,
+                        request_object_scan_limit,
                     )
                     .await
                 {
@@ -885,12 +1046,18 @@ impl DefaultVectorUsecase {
                         return Err(normalize_resource_list_error(catalog_error(error)));
                     }
                 };
+                scanned_raw_objects = scanned_raw_objects.saturating_add(page.raw_objects_listed);
+                let skipped_non_active_objects = page.skipped_objects > 0;
+                #[cfg(test)]
+                record_list_indexes_catalog_page(bucket, page.backend_list_calls, page.raw_objects_listed, page.entries.len());
                 #[cfg(test)]
                 maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::AfterListIndexesPageFetched).await;
 
                 for listed in page.entries {
-                    if input.prefix.as_ref().is_some_and(|prefix| !listed.table.starts_with(prefix)) {
-                        continue;
+                    if let Some(prefix) = input.prefix.as_deref()
+                        && !listed.table.starts_with(prefix)
+                    {
+                        break 'pages;
                     }
                     if indexes.len() == max {
                         let (name, table_id) = last_returned.as_ref().ok_or_else(unavailable)?;
@@ -898,6 +1065,8 @@ impl DefaultVectorUsecase {
                         break 'pages;
                     }
                     let name = CatalogName::parse(&listed.table).map_err(|_| unavailable())?;
+                    #[cfg(test)]
+                    record_list_indexes_opened_index(bucket);
                     let Some((operation, current)) = self.open_listed_vector_index(&catalog, bucket, &namespace, &name).await?
                     else {
                         continue;
@@ -913,7 +1082,12 @@ impl DefaultVectorUsecase {
                     });
                 }
                 match page.next_cursor {
-                    Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+                    Some(next) if cursor.as_ref() != Some(&next) => {
+                        if skipped_non_active_objects {
+                            current_object_scan_limit = scan_limits.max_object_scan_limit;
+                        }
+                        cursor = Some(next);
+                    }
                     Some(_) => return Err(unavailable()),
                     None => break,
                 }

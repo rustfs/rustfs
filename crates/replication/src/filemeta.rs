@@ -266,6 +266,31 @@ impl ReplicationState {
         Self::default()
     }
 
+    /// Drops the replication status of every target `keep` rejects and
+    /// rebuilds the internal status string from what remains, so the
+    /// composite status stops counting those targets. Version purge statuses
+    /// are left alone: a purge owed to a removed target is settled by the
+    /// delete worker.
+    pub fn retain_replication_targets(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let before = self.targets.len();
+        self.targets.retain(|arn, _| keep(arn));
+        if self.targets.len() != before {
+            self.replication_status_internal = replication_statuses_string(&self.targets);
+        }
+    }
+
+    /// Folds statuses carried from a sibling synchronous attempt into this
+    /// state and rebuilds the internal status string from the merged targets.
+    pub fn merge_target_statuses(&mut self, updates: &HashMap<String, ReplicationStatusType>) {
+        if updates.is_empty() {
+            return;
+        }
+        for (arn, status) in updates {
+            self.targets.insert(arn.clone(), status.clone());
+        }
+        self.replication_status_internal = replication_statuses_string(&self.targets);
+    }
+
     /// Returns true if replication state is identical for version purge statuses and replication statuses
     pub fn equal(&self, other: &ReplicationState) -> bool {
         self.replica_status == other.replica_status
@@ -605,6 +630,39 @@ impl MrfOpKind {
     }
 }
 
+/// A completed replication attempt whose source status metadata could not be
+/// persisted yet. MRF replay writes this result back without contacting the
+/// targets again.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingReplicationStatusWriteback {
+    #[serde(rename = "replicationGeneration", default)]
+    pub replication_generation: ReplicationGenerationSnapshot,
+    #[serde(rename = "replicationStatusInternal", skip_serializing_if = "Option::is_none", default)]
+    pub replication_status_internal: Option<String>,
+    #[serde(rename = "expectedTargetStatuses", skip_serializing_if = "HashMap::is_empty", default)]
+    pub expected_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "expectedResyncStamps", skip_serializing_if = "HashMap::is_empty", default)]
+    pub expected_resync_stamps: HashMap<String, Option<String>>,
+    #[serde(rename = "expectedTargetVersionLedger", skip_serializing_if = "HashMap::is_empty", default)]
+    pub expected_target_version_ledger: HashMap<String, Option<String>>,
+    #[serde(
+        rename = "expectedExpiredRetentionRejections",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub expected_expired_retention_rejections: HashMap<String, Option<String>>,
+    #[serde(rename = "targetVersionLedger", skip_serializing_if = "Vec::is_empty", default)]
+    pub target_version_ledger: Vec<(String, String)>,
+    #[serde(rename = "resyncStamps", skip_serializing_if = "Vec::is_empty", default)]
+    pub resync_stamps: Vec<(String, String)>,
+    #[serde(rename = "expiredRetentionRejections", skip_serializing_if = "Vec::is_empty", default)]
+    pub expired_retention_rejections: Vec<(String, String)>,
+    #[serde(rename = "targetStatuses", default)]
+    pub target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "replicationStatus", default)]
+    pub replication_status: ReplicationStatusType,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct MrfReplicateEntry {
     #[serde(rename = "bucket")]
@@ -683,6 +741,52 @@ pub struct MrfReplicateEntry {
     // Replay is allowed only after the source-side recursive delete has committed.
     #[serde(rename = "forceDeleteLocalCommit", default)]
     pub force_delete_local_commit: bool,
+
+    // A replication result whose source metadata write failed in a previous
+    // attempt. Replay persists these fields without contacting targets again.
+    #[serde(
+        rename = "pendingReplicationStatusWriteback",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub pending_replication_status_writeback: Option<PendingReplicationStatusWriteback>,
+
+    #[serde(rename = "carriedTargetStatuses", skip_serializing_if = "HashMap::is_empty", default)]
+    pub carried_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "carriedTargetVersionLedger", skip_serializing_if = "Vec::is_empty", default)]
+    pub carried_target_version_ledger: Vec<(String, String)>,
+    #[serde(rename = "carriedResyncStamps", skip_serializing_if = "Vec::is_empty", default)]
+    pub carried_resync_stamps: Vec<(String, String)>,
+    #[serde(
+        rename = "carriedExpiredRetentionRejections",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    pub carried_expired_retention_rejections: Vec<(String, String)>,
+    #[serde(
+        rename = "carriedExpectedTargetStatuses",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub carried_expected_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "carriedExpectedResyncStamps", skip_serializing_if = "HashMap::is_empty", default)]
+    pub carried_expected_resync_stamps: HashMap<String, Option<String>>,
+    #[serde(
+        rename = "carriedExpectedTargetVersionLedger",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub carried_expected_target_version_ledger: HashMap<String, Option<String>>,
+    #[serde(
+        rename = "carriedExpectedExpiredRetentionRejections",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub carried_expected_expired_retention_rejections: HashMap<String, Option<String>>,
+    /// Source generation that the carried writeback fields belong to. Replay
+    /// drops carried state when the live object now belongs to another generation.
+    #[serde(rename = "carriedReplicationGeneration", skip_serializing_if = "Option::is_none", default)]
+    pub carried_replication_generation: Option<ReplicationGenerationSnapshot>,
 }
 
 fn retry_count_to_mrf(retry_count: u32) -> i32 {
@@ -922,6 +1026,42 @@ pub struct ReplicateObjectInfo {
     /// write-back after remote I/O.
     #[serde(default)]
     pub replication_generation: ReplicationGenerationSnapshot,
+    /// Target statuses from synchronous targets carried into an asynchronous
+    /// continuation whose status write failed before the sync state was
+    /// persisted on the source.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_target_statuses: HashMap<String, ReplicationStatusType>,
+    /// Metadata from synchronous targets carried into an asynchronous
+    /// continuation so its status write keeps the completed sync verdict's
+    /// target version ledger, stamps and retention deadlines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_target_version_ledger: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_resync_stamps: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_expired_retention_rejections: Vec<(String, String)>,
+    /// Pre-attempt target state that the carried sync verdict drew from, so a
+    /// delayed live or MRF async attempt cannot overwrite a newer same-generation
+    /// sync verdict or metadata with stale carried values.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_resync_stamps: HashMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_target_version_ledger: HashMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_expired_retention_rejections: HashMap<String, Option<String>>,
+    /// Durable target statuses captured before any legacy-role status synthesis.
+    /// `None` keeps the compatibility fallback to the in-memory snapshot for
+    /// tasks constructed without a durable capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_target_statuses: Option<HashMap<String, ReplicationStatusType>>,
+    /// Durable source metadata captured with the queued attempt, used to fence
+    /// writebacks for target version ledgers and expired-retention deadlines.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub baseline_target_version_ledger: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub baseline_expired_retention_rejections: HashMap<String, String>,
     pub ssec: bool,
     pub user_tags: String,
     pub checksum: Option<Bytes>,
@@ -951,6 +1091,15 @@ impl ReplicationWorkerOperation for ReplicateObjectInfo {
             delete_marker: false,
             delete_marker_mtime: None,
             target_arns: self.admitted_target_arns(),
+            carried_target_statuses: self.carried_target_statuses.clone(),
+            carried_target_version_ledger: self.carried_target_version_ledger.clone(),
+            carried_resync_stamps: self.carried_resync_stamps.clone(),
+            carried_expired_retention_rejections: self.carried_expired_retention_rejections.clone(),
+            carried_expected_target_statuses: self.carried_expected_target_statuses.clone(),
+            carried_expected_resync_stamps: self.carried_expected_resync_stamps.clone(),
+            carried_expected_target_version_ledger: self.carried_expected_target_version_ledger.clone(),
+            carried_expected_expired_retention_rejections: self.carried_expected_expired_retention_rejections.clone(),
+            carried_replication_generation: self.has_carried_writeback().then(|| self.replication_generation.clone()),
             ..Default::default()
         }
     }
@@ -982,6 +1131,17 @@ static REPL_STATUS_REGEX: LazyLock<Regex> = LazyLock::new(|| match Regex::new(r"
 });
 
 impl ReplicateObjectInfo {
+    fn has_carried_writeback(&self) -> bool {
+        !self.carried_target_statuses.is_empty()
+            || !self.carried_target_version_ledger.is_empty()
+            || !self.carried_resync_stamps.is_empty()
+            || !self.carried_expired_retention_rejections.is_empty()
+            || !self.carried_expected_target_statuses.is_empty()
+            || !self.carried_expected_resync_stamps.is_empty()
+            || !self.carried_expected_target_version_ledger.is_empty()
+            || !self.carried_expected_expired_retention_rejections.is_empty()
+    }
+
     /// Returns the target set captured when this queued operation was admitted.
     /// Resync decisions are more specific than the general heal decision and must
     /// win for ExistingObject work.
@@ -1032,6 +1192,15 @@ impl ReplicateObjectInfo {
             delete_marker: false,
             delete_marker_mtime: None,
             target_arns: self.admitted_target_arns(),
+            carried_target_statuses: self.carried_target_statuses.clone(),
+            carried_target_version_ledger: self.carried_target_version_ledger.clone(),
+            carried_resync_stamps: self.carried_resync_stamps.clone(),
+            carried_expired_retention_rejections: self.carried_expired_retention_rejections.clone(),
+            carried_expected_target_statuses: self.carried_expected_target_statuses.clone(),
+            carried_expected_resync_stamps: self.carried_expected_resync_stamps.clone(),
+            carried_expected_target_version_ledger: self.carried_expected_target_version_ledger.clone(),
+            carried_expected_expired_retention_rejections: self.carried_expected_expired_retention_rejections.clone(),
+            carried_replication_generation: self.has_carried_writeback().then(|| self.replication_generation.clone()),
             ..Default::default()
         }
     }
@@ -1380,6 +1549,46 @@ mod tests {
         assert_eq!(
             replication_statuses_map(&state.replication_status_internal.unwrap_or_default()).get(&target_b),
             Some(&ReplicationStatusType::Completed)
+        );
+    }
+
+    /// rustfs#10476: a removed target's FAILED must stop deciding the
+    /// composite status once the version replicated to the current target.
+    #[test]
+    fn retain_replication_targets_drops_a_removed_targets_status() {
+        let removed = "arn:target:removed".to_string();
+        let current = "arn:target:current".to_string();
+        let mut prev_state = ReplicationState::default();
+        prev_state.targets.insert(removed.clone(), ReplicationStatusType::Failed);
+        prev_state
+            .purge_targets
+            .insert(removed.clone(), VersionPurgeStatusType::Pending);
+        let rinfos = ReplicatedInfos {
+            replication_timestamp: None,
+            targets: vec![ReplicatedTargetInfo {
+                arn: current.clone(),
+                replication_status: ReplicationStatusType::Completed,
+                ..Default::default()
+            }],
+        };
+        let mut state = get_replication_state(&rinfos, &prev_state, None);
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Failed);
+
+        state.retain_replication_targets(|arn| arn == current);
+
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Completed);
+        assert_eq!(state.replication_status_internal.as_deref(), Some("arn:target:current=COMPLETED;"));
+        assert_eq!(
+            state.purge_targets.get(&removed),
+            Some(&VersionPurgeStatusType::Pending),
+            "a purge owed to the removed target is the delete worker's to settle"
+        );
+        let (targets, internal) = (state.targets.clone(), state.replication_status_internal.clone());
+        state.retain_replication_targets(|arn| arn == current);
+        assert_eq!(
+            (state.targets, state.replication_status_internal),
+            (targets, internal),
+            "nothing left to drop"
         );
     }
 }

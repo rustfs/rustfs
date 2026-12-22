@@ -58,7 +58,7 @@ use rustfs_gateway_dialect_rustfs_admin::ops::{
     get_replication_metrics_v2::GetReplicationMetricsV2, get_replication_reset_status::GetReplicationResetStatus,
     invoke_object_lambda::InvokeObjectLambda, listen_bucket_notification::ListenBucketNotification,
     listen_notification::ListenNotification, post_v3_speedtest_client_devnull::PostV3SpeedtestClientDevnull,
-    reset_bucket_replication::ResetBucketReplication,
+    reset_bucket_replication::ResetBucketReplication, sts_form_post::StsFormPost,
 };
 use rustfs_gateway_dialect_rustfs_admin::{
     AdminOperation as DialectAdminOperation, AdminResponse as WireResponse, CLAIMS, OVERLAY, TABLE_CATALOG_PREFIXES, admin,
@@ -209,8 +209,9 @@ impl Operation for StsForm {
 
 impl OperationCodec for StsForm {
     const REQUEST_BODY: RequestBodyMode = RequestBodyMode::Full;
-    fn decode(_request: &MetaView<'_>, body: RequestBody) -> Result<Bytes, CodecError> {
-        admin::buffered(body)
+    fn decode(request: &MetaView<'_>, body: RequestBody) -> Result<Bytes, CodecError> {
+        // Bind the action to the verified authentication location before dispatch (ADR-0044).
+        StsFormPost::decode(request, body)
     }
     fn encode(output: WireResponse, _request: &MetaView<'_>, status: u16) -> Result<EncodedResponse, CodecError> {
         admin::encode(output, status)
@@ -720,6 +721,13 @@ where
 /// The handler's answer as the gateway writes it: its status, its headers except those the
 /// gateway frames itself, and its body streamed with the length it declared.
 fn respond<O: Operation<Output = WireResponse>>(response: AdminResponse, protect_lambda: bool) -> HandlerResult<O> {
+    // Set-Cookie is reserved on the generic extra-header channel. Only the OIDC
+    // handlers can supply it through the admin response encoder.
+    let state_cookie = response
+        .oidc_state_cookie()
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(|_| handler_error(s3_error!(InternalError, "invalid OIDC state cookie")))?;
     let (status, mut headers, body) = response.into_parts();
     if protect_lambda {
         // Filter the upstream headers before the gateway adds its own transport and CORS headers.
@@ -735,7 +743,11 @@ fn respond<O: Operation<Output = WireResponse>>(response: AdminResponse, protect
     let remaining = body.size_hint().exact().or(declared);
     let stream = ByteStream::new(Box::pin(AdminPayload { body, remaining }))
         .map_err(|_| handler_error(s3_error!(InternalError, "failed to stream admin response")))?;
-    Ok(Resp::with_status(WireResponse::stream("", stream), status.as_u16()).with_extra_headers(headers))
+    let mut output = WireResponse::stream("", stream);
+    if let Some(cookie) = state_cookie {
+        output = output.with_header("set-cookie", cookie);
+    }
+    Ok(Resp::with_status(output, status.as_u16()).with_extra_headers(headers))
 }
 
 /// An admin response body read as the gateway's payload.

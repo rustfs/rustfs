@@ -211,3 +211,59 @@ fn manual_transition_record_marks_unknown_when_worker_result_is_lost_after_drain
     assert_eq!(decoded.report.transition_completed, 0);
     assert!(decoded.completed_at_unix_nanos.is_some());
 }
+
+#[test]
+fn manual_transition_cancelled_record_preserves_worker_terminal_counters() {
+    let options = ManualTransitionRunOptions {
+        prefix: "logs/".to_string(),
+        tier: Some("WARM".to_string()),
+        ..Default::default()
+    };
+    let job_id = Uuid::new_v4();
+    let mut record = ManualTransitionJobRecord::new(job_id, "manual-cancel-counter-bucket", &options, "owner-a");
+
+    record.report.enqueued = 2;
+    record.report.transition_completed = 1;
+    record.report.transition_failed = 1;
+    record.report.tier_failure = 1;
+    record.mark_cancel_requested();
+    record.complete(
+        ManualTransitionRunReport {
+            bucket: "manual-cancel-counter-bucket".to_string(),
+            prefix: "logs/".to_string(),
+            tier: Some("WARM".to_string()),
+            scanned: 2,
+            eligible: 2,
+            enqueued: 2,
+            ..Default::default()
+        },
+        ManualTransitionQueueSnapshot {
+            queue_capacity: 8,
+            workers: 2,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(record.state, ManualTransitionJobState::Cancelled);
+    assert!(record.cancel_requested);
+    assert!(record.report.cancelled);
+    assert_eq!(record.report.transition_completed, 1);
+    assert_eq!(record.report.transition_failed, 1);
+    assert_eq!(record.report.tier_failure, 1);
+    assert_eq!(record.queue_snapshot.queue_capacity, 8);
+    assert_eq!(record.queue_snapshot.workers, 2);
+    assert!(record.completed_at_unix_nanos.is_some());
+
+    let encoded = record.encode().expect("cancelled terminal report should encode");
+    let decoded = ManualTransitionJobRecord::decode(job_id, &encoded).expect("cancelled terminal report should decode");
+
+    assert_eq!(decoded.state, ManualTransitionJobState::Cancelled);
+    assert!(decoded.cancel_requested);
+    assert!(decoded.report.cancelled);
+    assert_eq!(decoded.report.transition_completed, 1);
+    assert_eq!(decoded.report.transition_failed, 1);
+    assert_eq!(decoded.report.tier_failure, 1);
+    assert_eq!(decoded.queue_snapshot.queue_capacity, 8);
+    assert_eq!(decoded.queue_snapshot.workers, 2);
+    assert!(decoded.completed_at_unix_nanos.is_some());
+}

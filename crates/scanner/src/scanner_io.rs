@@ -15,7 +15,7 @@
 use crate::data_usage_define::clone_cache_value;
 use crate::data_usage_define::{DATA_USAGE_CACHE_KEY_FORMAT, DataUsageCacheRevisions};
 use crate::scanner_budget::{ScannerCycleBudget, ScannerCycleBudgetConfig};
-use crate::scanner_folder::{ScannerBucketPrefixScanScope, ScannerItem, scan_data_folder_scoped};
+use crate::scanner_folder::{ScannerBucketPrefixScanScope, ScannerItem, scan_data_folder_scoped_with_set_width};
 use crate::sleeper::SCANNER_SLEEPER;
 use crate::{
     DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, DataUsageBucketServiceLedger, DataUsageCache, DataUsageCacheInfo,
@@ -1029,7 +1029,11 @@ pub struct ScannerBucketScanPlan {
     /// coordinator restart or a maintenance publication does not turn a
     /// resumed sweep into mixed coverage.
     checkpoint_coverage_digest: DataUsageScanPlanDigest,
-    completed_checkpoint_cycle_floor: Option<u64>,
+    /// Distributed coverage already includes the coordinator's producer generations.
+    checkpoint_coverage_tracks_all_producers: bool,
+    /// Coordinator's local dirty-usage generation already bound into `bucket_coverage_digest`.
+    local_activity_dirty_usage_generation: Option<u64>,
+    completed_checkpoint_cycle_floor: Option<ScannerPublicationFloor>,
     requires_full_scan: bool,
     service_cohort: Option<Arc<StdMutex<ScannerServiceCohort>>>,
     // Cache work must invalidate on namespace completion even when its scoped baseline remains reusable.
@@ -1097,8 +1101,18 @@ pub(crate) fn scanner_single_bucket_coverage_digest(
     activity: DataUsageScanPlanDigest,
 ) -> DataUsageScanPlanDigest {
     let mut hasher = Sha256::new();
-    hasher.update(b"scanner-single-bucket-coverage-v3");
-    hasher.update(scanner_bucket_plan_digest(std::slice::from_ref(bucket), activity.0).0);
+    hasher.update(b"scanner-single-bucket-coverage-v4");
+    let identity = identity.filter(crate::DataUsageScanIdentity::is_valid);
+    if identity.is_some() {
+        // Bucket inventory time comes from a quorum listing. Once storage has
+        // identified the incarnation, a different listing reply adds no fence.
+        hasher.update(activity.0);
+        let name = bucket.name.as_bytes();
+        hasher.update(u64::try_from(name.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(name);
+    } else {
+        hasher.update(scanner_bucket_plan_digest(std::slice::from_ref(bucket), activity.0).0);
+    }
     hasher.update(u64::try_from(source.pool_index).unwrap_or(u64::MAX).to_be_bytes());
     hasher.update(u64::try_from(source.set_index).unwrap_or(u64::MAX).to_be_bytes());
     if let Some(identity) = identity {
@@ -1169,6 +1183,17 @@ fn scanner_bucket_work_digest(
     DataUsageScanPlanDigest(hasher.finalize().into())
 }
 
+// Scheduling can force a full cycle even when this bucket is already walking
+// every entry. Only the actual walk mode and prefix selection affect coverage.
+fn scanner_bucket_checkpoint_work_digest(
+    activity: DataUsageScanPlanDigest,
+    scan_mode: HealScanMode,
+    prefix_scope: Option<&ScannerBucketPrefixScanScope>,
+) -> DataUsageScanPlanDigest {
+    let coverage = scanner_bucket_work_digest(activity, scan_mode, false);
+    prefix_scope.map_or(coverage, |scope| scope.checkpoint_digest(coverage))
+}
+
 fn scanner_bucket_cache_digest(
     scan_plan_digest: DataUsageScanPlanDigest,
     dirty_generation: Option<u64>,
@@ -1183,6 +1208,24 @@ fn scanner_bucket_cache_digest(
     DataUsageScanPlanDigest(hasher.finalize().into())
 }
 
+pub(crate) fn distributed_bucket_reuse_dirty_generation(
+    bucket_dirty_generation: Option<u64>,
+    checkpoint_coverage_tracks_all_producers: bool,
+    local_activity_dirty_usage_generation: Option<u64>,
+) -> Option<u64> {
+    if checkpoint_coverage_tracks_all_producers {
+        // Distributed `bucket_coverage_digest` already binds every producer's
+        // `dirty_usage_generation` in canonical host order. Only fold in a
+        // leader-local bucket dirty generation if it advanced after
+        // `activity_before` (or if the baseline generation is unavailable),
+        // so rotating leadership across quiet nodes does not discard
+        // unpublished completed pool/bucket snapshots.
+        bucket_dirty_generation.filter(|generation| local_activity_dirty_usage_generation.is_none_or(|seen| *generation > seen))
+    } else {
+        bucket_dirty_generation
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScannerBucketPlanDigests {
     pub(crate) reuse: DataUsageScanPlanDigest,
@@ -1194,13 +1237,14 @@ impl ScannerBucketPlanDigests {
         reuse: DataUsageScanPlanDigest,
         coverage: DataUsageScanPlanDigest,
         dirty_generation: Option<u64>,
-        producer_watch_active: bool,
+        coverage_tracks_all_producers: bool,
     ) -> Self {
         Self {
             reuse: scanner_bucket_cache_digest(reuse, dirty_generation),
-            // Coverage under a renewed producer watch already binds every
-            // producer revision. Only reuse depends on coordinator-local dirtiness.
-            coverage: if producer_watch_active {
+            // A producer watch or a complete distributed activity snapshot
+            // already binds all writers. A leader-local report would add a
+            // second, unstable identity to the same distributed coverage.
+            coverage: if coverage_tracks_all_producers {
                 coverage
             } else {
                 scanner_bucket_cache_digest(coverage, dirty_generation)
@@ -1825,6 +1869,8 @@ pub struct ScannerDiskScanOptions {
     pub checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
     /// Local interruption state shared with the coordinator; not part of RPC or cache formats.
     pub local_stop: Option<Arc<ScannerLocalStop>>,
+    /// Configured drive count of the owning erasure set, independent of transient offline slots.
+    pub set_drive_count: Option<usize>,
 }
 
 #[async_trait::async_trait]
@@ -2267,7 +2313,7 @@ mod peer_certification;
 mod usage_watch;
 #[cfg(test)]
 use io_cache::{ScannerSetCacheGeneration, prepare_scoped_set_scan};
-pub(crate) use io_cycle::{ScannerCycleRequest, nsscanner_with_storage_status_scoped};
+pub(crate) use io_cycle::{ScannerCycleRequest, nsscanner_checkpoint_only, nsscanner_with_storage_status_scoped};
 pub(crate) use peer_certification::ScannerRemoteDirtyUsageCertification;
 use peer_certification::{ScannerBucketCompletions, ScannerRemoteDirtyUsageWindow};
 pub use usage_watch::ScannerUsageWatchProof;

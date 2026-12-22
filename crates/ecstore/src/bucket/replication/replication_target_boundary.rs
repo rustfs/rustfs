@@ -37,11 +37,14 @@ use rustfs_utils::http::{
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use url::Url;
 
+#[cfg(test)]
+pub(crate) use crate::bucket::bucket_target_sys::TargetCapabilities;
 pub(crate) use crate::bucket::bucket_target_sys::{
-    AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions, PutObjectPartOptions,
-    RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
-    ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
+    AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError, PutObjectOptions,
+    PutObjectPartOptions, RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity,
+    ReplicaLocation, ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
 pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
 pub use rustfs_replication::SsecPassthroughCapability;
@@ -181,7 +184,41 @@ pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRet
 }
 
 pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: &TargetClient) -> bool {
-    recorded.fingerprint == replication_destination_fingerprint(target)
+    replication_destination_matches(&recorded.fingerprint, target)
+}
+
+/// Whether a persisted destination fingerprint still names `target`.
+///
+/// A scheme-default port may be spelled either way in a stored endpoint
+/// (`https://host:443` or `https://host`), and the stored spelling can change
+/// while records are pending, for example when site replication rewrites its
+/// peer targets. Both spellings address the same destination on the wire, so a
+/// record fingerprinted from either one still matches. Records keep whatever
+/// fingerprint they were written with.
+pub(crate) fn replication_destination_matches(recorded: &[u8; 32], target: &TargetClient) -> bool {
+    *recorded == replication_destination_fingerprint(target)
+        || respell_scheme_default_port(&target.endpoint).is_some_and(|endpoint| {
+            *recorded == destination_fingerprint(&endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
+        })
+}
+
+/// `endpoint` with its scheme-default port spelled the other way
+/// (`https://host:443` <-> `https://host`). `None` when the endpoint has a
+/// non-default port, no known default, or does not parse.
+fn respell_scheme_default_port(endpoint: &str) -> Option<String> {
+    let url = Url::parse(endpoint).ok()?;
+    if url.port().is_some() {
+        return None;
+    }
+    let default_port = url.port_or_known_default()?;
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let explicit_port = format!(":{default_port}");
+    let authority = match authority.strip_suffix(&explicit_port) {
+        Some(bare) => bare.to_owned(),
+        None => format!("{authority}{explicit_port}"),
+    };
+    Some(format!("{scheme}://{authority}{tail}"))
 }
 
 pub(crate) fn replication_destination_fingerprint(target: &TargetClient) -> [u8; 32] {
@@ -223,13 +260,18 @@ impl ReplicationTargetStore {
         BucketTargetSys::get().is_target_offline(target_client).await
     }
 
-    pub(crate) async fn mark_target_offline(target_client: &Arc<TargetClient>) {
-        BucketTargetSys::get().mark_target_offline(target_client).await
+    pub(crate) async fn mark_target_offline_if_unreachable(target_client: &Arc<TargetClient>) {
+        BucketTargetSys::get().mark_target_offline_if_unreachable(target_client).await
     }
 
     #[cfg(test)]
     pub(crate) async fn register_test_target(target_client: &Arc<TargetClient>) {
         BucketTargetSys::get().register_test_client(target_client).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn mark_target_offline_for_test(target_client: &Arc<TargetClient>) {
+        BucketTargetSys::get().mark_target_offline(target_client).await;
     }
 }
 
@@ -269,11 +311,12 @@ fn name_source_kms_key_for_site_peer(options: &mut PutObjectOptions, object_info
 pub(crate) fn replication_put_object_options_for_target(
     target: &TargetClient,
     object_info: &ObjectInfo,
+    native_version_adoption: bool,
 ) -> Result<(PutObjectOptions, bool)> {
     let (mut options, is_multipart) = replication_put_object_options(&target.storage_class, object_info)?;
     if target.is_site_replication_peer() {
         name_source_kms_key_for_site_peer(&mut options, object_info);
-    } else {
+    } else if !native_version_adoption {
         target.mark_replica_source_version(&mut options, &object_info.user_defined);
     }
     Ok((options, is_multipart))
@@ -710,6 +753,64 @@ mod tests {
     use std::sync::Arc;
     use time::Duration;
     use uuid::Uuid;
+
+    fn target_client_with_endpoint(endpoint: String, secure: bool) -> TargetClient {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .build();
+        TargetClient {
+            source_bucket: "source".to_owned(),
+            capabilities: Default::default(),
+            upload_slots: None,
+            endpoint,
+            credentials: None,
+            bucket: "target".to_owned(),
+            storage_class: String::new(),
+            disable_proxy: false,
+            arn: "arn:replication:target".to_owned(),
+            reset_id: String::new(),
+            site_peer_deployment_id: String::new(),
+            secure,
+            health_check_duration: std::time::Duration::from_secs(5),
+            replicate_sync: false,
+            client: Arc::new(aws_sdk_s3::Client::from_conf(config)),
+            timeouts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn destination_identity_tolerates_the_scheme_default_port_spelling() {
+        let stored = |endpoint: &str| BucketTarget {
+            endpoint: endpoint.to_owned(),
+            target_bucket: "target".to_owned(),
+            secure: endpoint.starts_with("https://"),
+            ..Default::default()
+        };
+        for (recorded, live, matches) in [
+            ("https://host.example:443", "https://host.example", true),
+            ("https://host.example", "https://host.example:443", true),
+            ("http://host.example:80", "http://host.example", true),
+            ("http://host.example", "http://host.example:80", true),
+            ("https://[::1]:443", "https://[::1]", true),
+            ("https://host.example:443/prefix", "https://host.example/prefix", true),
+            ("https://host.example:443", "https://host.example:443", true),
+            ("https://host.example:443", "https://other.example", false),
+            ("https://host.example:443", "https://host.example:9443", false),
+            ("https://host.example:9443", "https://host.example", false),
+            ("http://host.example:443", "http://host.example", false),
+            ("https://host.example:80", "https://host.example", false),
+        ] {
+            let record = configured_delete_retry_target(&stored(recorded));
+            let live = stored(live);
+            let target = target_client_with_endpoint(RemoteS3EndpointSpec::from(&live).endpoint_url(), live.secure);
+            assert_eq!(
+                delete_retry_target_matches(&record, &target),
+                matches,
+                "record from {recorded}, target now {}",
+                live.endpoint
+            );
+        }
+    }
 
     #[test]
     fn replication_source_etag_is_comparable_only_for_plaintext_sources() {

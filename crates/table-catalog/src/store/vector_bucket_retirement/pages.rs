@@ -289,7 +289,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
             Kind::MaintenanceJob => hashed_json_tail(key, &format!("{prefix}jobs/")),
             Kind::MaintenanceSource => key == format!("{prefix}sources/{}.json", target.content_sha256),
-            Kind::RetirementEvidence => key == format!("{prefix}evidence/{}.json", target.content_sha256),
+            Kind::RetirementEvidence => VectorRetirementEvidenceV1::valid_object_path(&prefix, key, &target.content_sha256),
             Kind::RetirementPlan => key == format!("{prefix}plans/{}.json", target.content_sha256),
             Kind::RetirementAuthorization => hashed_json_tail(key, &format!("{prefix}authorizations/")),
             Kind::RetirementProgress => hashed_json_tail(key, &format!("{prefix}progress/")),

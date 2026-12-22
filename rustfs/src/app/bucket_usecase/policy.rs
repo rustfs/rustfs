@@ -409,7 +409,14 @@ impl DefaultBucketUsecase {
                         return Err(s3_error!(MalformedPolicy));
                     }
 
-                    let replication_policy = serde_json::from_str(policy)
+                    if cfg.statements.iter().any(|statement| statement.principal.has_iam_arn()) {
+                        return Err(s3_error!(
+                            MalformedPolicy,
+                            "Use a local access key instead of an IAM ARN in Principal.AWS"
+                        ));
+                    }
+
+                    let mut replication_policy = serde_json::from_str(policy)
                         .map(serde_json::Value::Object)
                         .map_err(|_| s3_error!(MalformedPolicy))?;
 
@@ -441,7 +448,11 @@ impl DefaultBucketUsecase {
                         }
                     }
 
-                    let data = policy.as_bytes().to_vec();
+                    let data = if BucketPolicy::normalize_cors_actions(&mut replication_policy) {
+                        serde_json::to_vec(&replication_policy).map_err(to_internal_error)?
+                    } else {
+                        policy.as_bytes().to_vec()
+                    };
 
                     update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, data, expected_incarnation_id)
                         .await
@@ -523,6 +534,55 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn put_bucket_policy_stores_compatible_cors_actions_and_preserves_other_documents() {
+        use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient};
+
+        run_large_stack_test("bucket-policy-cors", || async {
+            let context = shared_gating_ambient().await;
+            let name = format!("cors-policy-{}", uuid::Uuid::new_v4().simple());
+            context
+                .object_store()
+                .make_bucket(&name, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let usecase = DefaultBucketUsecase::with_context(Some(context));
+            let resource = format!("arn:aws:s3:::{name}");
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Deny", "Principal": "*", "Action": "S3:pUtBucketCORS", "Resource": resource},
+                    {"Effect": "Deny", "Principal": "*", "Action": "s3:DeleteBucketCORS", "Resource": resource}
+                ]
+            });
+            let mut expected = policy.clone();
+            expected["Statement"][0]["Action"] = serde_json::json!("s3:PutBucketCors");
+            expected["Statement"][1]["Action"] = serde_json::json!("s3:DeleteBucketCors");
+            let canonical = serde_json::to_string_pretty(&expected).expect("formatted policy");
+            for input in [policy.to_string(), canonical.clone()] {
+                usecase
+                    .execute_put_bucket_policy(owned_envelope(Method::PUT), &name, &input)
+                    .await
+                    .expect("store CORS policy");
+                let stored = metadata_sys::get_global_bucket_metadata_sys()
+                    .expect("bucket metadata")
+                    .read()
+                    .await
+                    .get_config_from_disk(&name)
+                    .await
+                    .expect("reload bucket metadata");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&stored.policy_config_json).expect("policy JSON"),
+                    expected
+                );
+                if input == canonical {
+                    assert_eq!(stored.policy_config_json, canonical.as_bytes());
+                }
+            }
+        });
     }
 
     #[test]
@@ -654,6 +714,35 @@ mod tests {
                 .execute_put_bucket_policy(authorized_put_envelope().await, &bucket_name, &named_policy)
                 .await
                 .expect("named principal policy should be accepted");
+
+            // GHSA-c2r5-r25m-h37c: an unsupported identity must not replace a working policy.
+            let previous = metadata_sys::get_bucket_policy_raw(&bucket_name)
+                .await
+                .expect("stored policy")
+                .0;
+            for principal in [
+                r#"{"AWS":"arn:aws:iam::123456789012:user/alice"}"#,
+                r#"{"AWS":["alice","arn:aws:iam::123456789012:root"]}"#,
+                r#"{"AWS":"arn:aws:iam::*:user/alice"}"#,
+            ] {
+                for effect in ["Allow", "Deny"] {
+                    let policy = format!(
+                        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"{effect}","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{bucket_name}/*"}}]}}"#
+                    );
+                    let error = usecase
+                        .execute_put_bucket_policy(authorized_put_envelope().await, &bucket_name, &policy)
+                        .await
+                        .expect_err("IAM ARNs do not identify a local access key");
+                    assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::MalformedPolicy);
+                }
+            }
+            assert_eq!(
+                metadata_sys::get_bucket_policy_raw(&bucket_name)
+                    .await
+                    .expect("original policy")
+                    .0,
+                previous
+            );
 
             // A Deny statement with an empty principal is not a public grant.
             let deny_policy = format!(

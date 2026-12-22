@@ -45,6 +45,7 @@ fn companion_snapshot(bucket: &str, incarnation: uuid::Uuid) -> DataUsageInfo {
     snapshot.usage_snapshot_bucket_observations.insert(
         bucket.to_string(),
         DataUsageBucketObservation {
+            local_walk_started_at: None,
             version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
             usage: observed,
             snapshot_identity: snapshot.snapshot_identity(),
@@ -84,7 +85,14 @@ async fn strict_snapshot_observations_require_visible_current_all_source_travers
     save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
     let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
     assert_eq!(view.usage.buckets_usage[name].size, 100);
-    assert!(view.observed_buckets.is_empty(), "the carried certificate wins");
+    assert_eq!(view.usage.buckets_usage[name].usage_value_state, Some(BucketUsageValueState::Carried));
+    assert_eq!(
+        (view.observed_buckets[name].objects, view.observed_buckets[name].size),
+        (25, 250),
+        "the newer observation is exposed beside the carried certificate"
+    );
+    assert_eq!(view.observed_buckets[name].sources, 1);
+    assert_eq!(view.usage.objects_total_size, 100);
 
     root.buckets_usage.clear();
     root.bucket_sizes.clear();
@@ -143,6 +151,264 @@ async fn strict_snapshot_observations_require_visible_current_all_source_travers
     let recreated = load_admin_usage_snapshot(store, &allowed).await.unwrap();
     assert!(recreated.observed_buckets.is_empty());
     assert_eq!(recreated.unmeasured_buckets, allowed);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_snapshot_exposes_newer_companion_observation_beside_carried_certificate() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let name = "hot-carried-companion";
+    let allowed = [String::from(name)];
+    store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+    let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+    let root = companion_snapshot(name, id);
+    let baseline = root.snapshot_identity();
+    let save = |path: &'static str, value: &DataUsageInfo| save_config(store.clone(), path, serde_json::to_vec(value).unwrap());
+    let mut primary = root.clone();
+    primary.usage_snapshot_bucket_observations.clear();
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &primary).await.unwrap();
+
+    let mut observed = root;
+    observed.usage_snapshot_observational = true;
+    observed.usage_snapshot_pending_buckets.clear();
+    observed.usage_snapshot_pending_bucket_count = 0;
+    observed.scanner_cycle = Some(10);
+    observed.last_update = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(60));
+    observed.usage_snapshot_authoritative_baseline = Some(baseline);
+    let identity = observed.snapshot_identity();
+    observed
+        .usage_snapshot_bucket_observations
+        .get_mut(name)
+        .unwrap()
+        .snapshot_identity = identity;
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &observed).await.unwrap();
+
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+    assert_eq!(view.usage.buckets_usage[name].usage_value_state, Some(BucketUsageValueState::Carried));
+    assert_eq!(view.usage.buckets_usage[name].usage_certification.map(|c| c.cycle), Some(3));
+    assert_eq!((view.observed_buckets[name].objects, view.observed_buckets[name].size), (25, 250));
+    assert_eq!(view.observed_buckets[name].completed_at, SystemTime::UNIX_EPOCH + Duration::from_secs(40));
+    assert_eq!(view.observed_buckets[name].sources, 1);
+    assert!(view.unmeasured_buckets.is_empty());
+    assert_eq!(view.usage.objects_total_size, 100);
+
+    let mut stale = observed;
+    stale.usage_snapshot_bucket_observations.get_mut(name).unwrap().sources[0].scanner_cycle = 3;
+    stale.buckets_usage.clear();
+    stale.bucket_sizes.clear();
+    stale.buckets_count = 0;
+    stale.calculate_totals();
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &stale).await.unwrap();
+    let view = load_admin_usage_snapshot(store, &allowed).await.unwrap();
+    assert!(view.observed_buckets.is_empty(), "an observation at the certificate cycle is not newer");
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_snapshot_multisource_observation_requires_source_newer_than_certificate() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let name = "multisource-hot";
+    let allowed = [String::from(name)];
+    store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+    let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+    let mut root = companion_snapshot(name, id);
+    let second_state = DataUsageSnapshotSetState {
+        pool_index: 0,
+        set_index: 1,
+        ..root.usage_snapshot_set_states[0].clone()
+    };
+    root.usage_snapshot_set_states.push(second_state);
+    let observation = root.usage_snapshot_bucket_observations.get_mut(name).unwrap();
+    observation.sources[0].scanner_cycle = 2;
+    observation.sources[0].completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(25);
+    let mut second_source = observation.sources[0].clone();
+    second_source.set_index = 1;
+    second_source.scanner_cycle = 4;
+    second_source.completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(40);
+    observation.sources.push(second_source);
+    observation.completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(25);
+    let save = |path: &'static str, value: &DataUsageInfo| save_config(store.clone(), path, serde_json::to_vec(value).unwrap());
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
+
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+    let observed = &view.observed_buckets[name];
+    assert_eq!((observed.objects, observed.size), (25, 250));
+    assert_eq!(observed.completed_at, SystemTime::UNIX_EPOCH + Duration::from_secs(25));
+    assert_eq!(observed.sources, 2);
+    assert_eq!(observed.newest_source, (2, 4));
+    let progress = observed.scan_progress().expect("multisource completed progress");
+    assert_eq!((progress.sources_observed, progress.sources_total), (2, 2));
+    assert_eq!(progress.updated_at, 25_000);
+
+    root.usage_snapshot_bucket_observations.get_mut(name).unwrap().sources[1].scanner_cycle = 3;
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
+    let view = load_admin_usage_snapshot(store, &allowed).await.unwrap();
+    assert!(
+        view.observed_buckets.is_empty(),
+        "sources at or below the certificate cycle are not newer"
+    );
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_snapshot_prefers_newer_source_generation_over_frozen_completion_time() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let name = "frozen-completion-hot";
+    let allowed = [String::from(name)];
+    store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+    let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+    let mut raw = companion_snapshot(name, id);
+    raw.scanner_cycle = Some(14);
+    raw.usage_snapshot_set_states[0].scanner_cycle = Some(14);
+    let raw_identity = raw.snapshot_identity();
+    let baseline = raw_identity;
+    let observation = raw.usage_snapshot_bucket_observations.get_mut(name).unwrap();
+    observation.sources[0].scanner_cycle = 12;
+    observation.sources[0].completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(17);
+    observation.completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(17);
+    observation.snapshot_identity = raw_identity;
+    let save = |path: &'static str, value: &DataUsageInfo| save_config(store.clone(), path, serde_json::to_vec(value).unwrap());
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &raw).await.unwrap();
+
+    let mut companion = raw;
+    companion.usage_snapshot_observational = true;
+    companion.usage_snapshot_pending_buckets.clear();
+    companion.usage_snapshot_pending_bucket_count = 0;
+    companion.scanner_cycle = Some(15);
+    companion.last_update = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(60));
+    companion.usage_snapshot_authoritative_baseline = Some(baseline);
+    let companion_identity = companion.snapshot_identity();
+    let observation = companion.usage_snapshot_bucket_observations.get_mut(name).unwrap();
+    observation.usage.objects_count = 26;
+    observation.usage.size = 260;
+    observation.snapshot_identity = companion_identity;
+    observation.sources[0].scanner_cycle = 13;
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &companion).await.unwrap();
+
+    let view = load_admin_usage_snapshot(store, &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+    assert_eq!(view.usage.buckets_usage[name].usage_certification.map(|c| c.cycle), Some(3));
+    let observed = &view.observed_buckets[name];
+    assert_eq!(
+        (observed.objects, observed.size),
+        (26, 260),
+        "the newer source generation wins even with the same frozen completion time"
+    );
+    assert_eq!(observed.completed_at, SystemTime::UNIX_EPOCH + Duration::from_secs(17));
+    assert_eq!(observed.newest_source, (2, 13));
+}
+
+#[test]
+fn bootstrap_leader_change_retains_only_incarnation_checked_admin_observations() {
+    let bucket = "cold-bucket";
+    let id = uuid::Uuid::from_u128(7);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let old = DataUsageInfo::bootstrap_marker(start, Some(2));
+    let new = DataUsageInfo::bootstrap_marker(start, Some(3));
+    let mut observed = companion_snapshot(bucket, id);
+    observed.usage_snapshot_complete = false;
+    observed.usage_snapshot_partial = true;
+    observed.usage_snapshot_authoritative_baseline = Some(old.snapshot_identity());
+    assert!(observed_data_usage_is_newer(&observed, &old));
+    assert!(!observed_data_usage_is_newer(&observed, &new), "the publication fence still advances");
+
+    let (mut selected, _) = select_admin_data_usage_snapshot(new.clone(), true, Some(observed.clone()));
+    assert!(selected.buckets_usage.is_empty());
+    assert!(selected.bucket_sizes.is_empty());
+    assert!(selected.is_valid_partial_snapshot());
+    let mut recreated = selected.clone();
+    let different_id = uuid::Uuid::from_u128(8);
+    assert_eq!(
+        recreated.project_bucket_observations_for_admin(&HashMap::from([(bucket.to_owned(), different_id.to_string())])),
+        0
+    );
+    assert_eq!(
+        selected.project_bucket_observations_for_admin(&HashMap::from([(bucket.to_owned(), id.to_string())])),
+        1
+    );
+    assert_eq!(selected.buckets_usage[bucket].size, 250);
+    assert_eq!(selected.buckets_usage[bucket].usage_value_state, Some(BucketUsageValueState::Observed));
+    assert!(!selected.is_complete_bucket_usage_snapshot());
+
+    let mut nonempty = new.clone();
+    nonempty.buckets_usage = observed.buckets_usage.clone();
+    for other in [
+        nonempty,
+        DataUsageInfo::bootstrap_marker(start + Duration::from_secs(1), Some(3)),
+    ] {
+        let (selected, _) = select_admin_data_usage_snapshot(other.clone(), true, Some(observed.clone()));
+        assert_eq!(selected, other);
+    }
+    let rebuilt = DataUsageInfo {
+        usage_snapshot_rebuild_generation: Some(uuid::Uuid::from_u128(17).to_string()),
+        ..new.clone()
+    };
+    assert_eq!(select_admin_data_usage_snapshot(rebuilt.clone(), true, Some(observed.clone())).0, rebuilt);
+    let mut same_generation = observed.clone();
+    same_generation.usage_snapshot_rebuild_generation = rebuilt.usage_snapshot_rebuild_generation.clone();
+    assert!(
+        select_admin_data_usage_snapshot(rebuilt, true, Some(same_generation))
+            .0
+            .is_valid_partial_snapshot()
+    );
+    assert_eq!(select_admin_data_usage_snapshot(new.clone(), false, Some(observed)).0, new);
+}
+
+#[tokio::test]
+#[serial]
+async fn unshaded_bucket_walk_supersedes_only_prior_admin_mutations() {
+    clear_usage_memory_cache_for_test().await;
+    let bucket = "unshaded-bucket";
+    let id = uuid::Uuid::from_u128(7);
+    let mut root = companion_snapshot(bucket, id);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(37);
+    let observation = root.usage_snapshot_bucket_observations.get_mut(bucket).unwrap();
+    observation.local_walk_started_at = Some(start);
+    observation.sources[0].scanner_cycle = 9;
+    observation.sources[0].started_plan = observation.sources[0].requested_plan;
+    let incarnations = HashMap::from([(bucket.to_owned(), id.to_string())]);
+    assert!(root.usage_snapshot_bucket_observations[bucket].matches_snapshot(&root, &id.to_string()));
+    let starts = HashMap::from([(bucket.to_owned(), start)]);
+    for (mutation, expected) in [
+        (start - Duration::from_secs(1), 250),
+        (start, 99),
+        (start + Duration::from_secs(1), 99),
+    ] {
+        let mut local = cached_bucket_usage_now(BucketUsageInfo {
+            size: 99,
+            bucket_incarnation: Some(id.to_string()),
+            ..Default::default()
+        });
+        local.authoritative = true;
+        local.dirty = true;
+        local.usage_updated_at = mutation;
+        memory_cache().write().await.insert(bucket.to_owned(), local);
+        let mut response = root.clone();
+        assert_eq!(response.project_bucket_observations_for_admin(&incarnations), 1);
+        apply_bucket_usage_memory_overlay_with_walks(&mut response, true, &starts).await;
+        assert_eq!(response.buckets_usage[bucket].size, expected);
+        assert_eq!(memory_cache().read().await[bucket].usage.size, 99, "admin projection cannot rebase quota");
+    }
+    clear_usage_memory_cache_for_test().await;
 }
 
 #[test]
@@ -438,13 +704,7 @@ async fn blocked_companion_identity_stays_unknown_without_delaying_healthy_bucke
     assert_eq!(response.buckets_usage[healthy].size, 250);
     assert_eq!(response.buckets_usage[healthy].usage_value_state, Some(BucketUsageValueState::Observed));
     assert!(response.usage_snapshot_admin_projection);
-    assert!(
-        ADMIN_DATA_USAGE_SNAPSHOT_REFRESH
-            .get()
-            .expect("admin refresh mutex")
-            .try_lock()
-            .is_ok()
-    );
+    assert!(ADMIN_DATA_USAGE_SNAPSHOT_REFRESH.try_lock().is_ok());
     drop(blocked_guard);
     let recovered = load_admin_data_usage_from_backend_cached(store.clone())
         .await
@@ -811,4 +1071,40 @@ async fn admin_overlay_flags_only_change_keeps_identity_bound_cold_usage() {
     assert!(!response.is_valid_partial_snapshot());
     clear_usage_memory_cache_for_test().await;
     invalidate_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn stalled_admin_refresh_uses_only_a_still_valid_cached_generation() {
+    use crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    invalidate_data_usage_snapshot_cache().await;
+    let original = data_usage_info_for_test("existing", 3, 42, SystemTime::UNIX_EPOCH);
+    *admin_data_usage_snapshot_cache().write().await = Some(CachedDataUsageSnapshot {
+        snapshot: Some(UsageSnapshot::new(original.clone(), false)),
+        last_load_failed: false,
+        loaded_at: tokio::time::Instant::now() - Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS),
+        degraded_baseline: HashMap::new(),
+    });
+    let _held = ADMIN_DATA_USAGE_SNAPSHOT_REFRESH.lock().await;
+    assert_eq!(
+        load_admin_data_usage_snapshot_cached(store.clone())
+            .await
+            .expect("retain the original as-of"),
+        original
+    );
+    admin_data_usage_snapshot_cache()
+        .write()
+        .await
+        .as_mut()
+        .expect("cached snapshot")
+        .loaded_at -= Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
+    assert!(
+        matches!(load_admin_data_usage_snapshot_cached(store.clone()).await, Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut)
+    );
+    invalidate_data_usage_snapshot_cache().await;
+    let err = load_admin_data_usage_snapshot_cached(store)
+        .await
+        .expect_err("a retired snapshot cannot be returned");
+    assert!(matches!(err, Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut));
 }

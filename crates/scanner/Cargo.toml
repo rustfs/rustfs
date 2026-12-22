@@ -34,6 +34,7 @@ default = []
 dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults", "rustfs-ecstore/dst"]
 diagnostic-prefix-attribution = []
 e2e-test-hooks = []
+fuzzing = []
 diagnostic-read-version-caller = ["rustfs-ecstore/diagnostic-read-version-caller"]
 hotpath = [
     "hotpath/hotpath",
@@ -74,6 +75,7 @@ hotpath-cpu = [
 ]
 
 [dependencies]
+hashbrown.workspace = true
 tempfile.workspace = true
 hotpath.workspace = true
 rustfs-config = { workspace = true, features = ["server-config-model"] }

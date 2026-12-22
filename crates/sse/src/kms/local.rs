@@ -194,9 +194,13 @@ impl LocalSseDekProvider {
         let decoded = BASE64_STANDARD
             .decode_to_vec(raw_value.trim())
             .map_err(|err| sse_not_configured(format!("RUSTFS_SSE_S3_MASTER_KEY must be valid base64 for SSE-S3: {err}")))?;
-        decoded
+        let master_key: [u8; 32] = decoded
             .try_into()
-            .map_err(|_| sse_not_configured("RUSTFS_SSE_S3_MASTER_KEY must decode to exactly 32 bytes for SSE-S3"))
+            .map_err(|_| sse_not_configured("RUSTFS_SSE_S3_MASTER_KEY must decode to exactly 32 bytes for SSE-S3"))?;
+        if master_key == [0u8; 32] {
+            return Err(sse_not_configured("RUSTFS_SSE_S3_MASTER_KEY must not be an all-zero key for SSE-S3"));
+        }
+        Ok(master_key)
     }
 
     /// Wrap a DEK with the provided local master key.

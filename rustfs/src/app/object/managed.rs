@@ -712,16 +712,8 @@ impl DefaultObjectUsecase {
     ) -> futures::future::BoxFuture<'a, Result<Arc<ECStore>, ManagedObjectError>> {
         async move {
             let identity = context.access.bucket();
-            let expected_storage = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone())
-                .checked_storage_bucket_id(
-                    identity.kind(),
-                    identity.account_namespace_id(),
-                    identity.region(),
-                    identity.public_name(),
-                )?;
-            if &expected_storage != identity.storage_bucket_id() {
-                return Err(BucketResolveError::IdentityMismatch.into());
-            }
+            let bucket_usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone());
+            bucket_usecase.validate_vector_bucket_handle(identity)?;
             let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
             managed::validate_bucket_incarnation_fence(&store, guard, identity.storage_bucket_id().as_str())
                 .map_err(ApiError::from)?;
@@ -729,6 +721,11 @@ impl DefaultObjectUsecase {
                 .await
                 .map_err(ApiError::from)?;
             metadata.validate_bucket_handle(identity).map_err(ApiError::from)?;
+            if matches!(context.identity, ManagedObjectIdentity::Request { .. }) {
+                bucket_usecase
+                    .verify_committed_vector_bucket_directory_handle(identity)
+                    .await?;
+            }
             if metadata.versioning() || !metadata.versioning_config_xml.is_empty() {
                 return Err(ApiError::invalid_request("managed object storage requires an unversioned bucket").into());
             }
@@ -1380,10 +1377,7 @@ pub(super) mod tests {
     async fn managed_fixture_with_encryption(
         encryption: ManagedEncryption,
     ) -> (DefaultObjectUsecase, ManagedObjectContext, Arc<ECStore>, SseProviderReset) {
-        use crate::app::storage_api::managed::{
-            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketPublicName, ManagedTableId,
-        };
-        use crate::app::storage_api::test::contract::bucket::MakeBucketOptions;
+        use crate::app::storage_api::managed::{AccountNamespaceId, BucketPublicName, ManagedTableId};
         let (store, app_context) = super::super::test_support::real_store_test_context().await;
         let reset = SseProviderReset;
         crate::app::storage_api::test::sse::reset_sse_dek_provider();
@@ -1394,22 +1388,13 @@ pub(super) mod tests {
         }
         let account = AccountNamespaceId::empty();
         let name = BucketPublicName::try_new(format!("managed-{}", Uuid::new_v4().simple())).expect("name");
-        let id = crate::app::bucket_usecase::vector_storage_bucket_id(&account, "us-east-1", &name).expect("derived ID");
-        let identity = BucketHandle::try_from_parts(
-            BucketKind::Vector,
-            account,
-            "us-east-1".into(),
-            name,
-            id,
-            BucketIncarnation::try_new(Uuid::new_v4()).expect("incarnation"),
-        )
-        .expect("identity");
         let encryption_xml = match &encryption {
             ManagedEncryption::Unencrypted => Vec::new(),
             ManagedEncryption::Aes256 => AES256_CONFIG.to_vec(),
             ManagedEncryption::AwsKms { key_id } => format!("<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>{key_id}</KMSMasterKeyID></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>").into_bytes(),
         };
-        managed::make_managed_bucket(&store, &identity, &encryption_xml, &[], &MakeBucketOptions::default())
+        let identity = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(Arc::clone(&app_context)))
+            .create_vector_bucket(&account, "us-east-1", &name, encryption_xml, Vec::new())
             .await
             .expect("create managed bucket");
         let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str())
@@ -2081,27 +2066,36 @@ pub(super) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn managed_stale_incarnation_cannot_access_recreated_bucket() {
-        use crate::app::storage_api::managed::{BucketHandle, BucketIncarnation};
-        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions};
         let (usecase, context, store, _reset) = managed_fixture().await;
         let original = context.access.bucket();
         let bucket = original.storage_bucket_id().as_str();
+        let bucket_usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(usecase.context.clone());
+        bucket_usecase
+            .conditionally_update_vector_bucket_directory(
+                original,
+                None,
+                None,
+                crate::table_catalog::VectorBucketDirectoryUpdate::UnbindCommitted,
+            )
+            .await
+            .expect("unbind original vector bucket directory record");
         store
             .delete_bucket(bucket, &DeleteBucketOptions::default())
             .await
             .expect("delete empty managed bucket");
-        let replacement = BucketHandle::try_from_parts(
-            original.kind(),
-            original.account_namespace_id().clone(),
-            original.region().into(),
-            original.public_name().clone(),
-            original.storage_bucket_id().clone(),
-            BucketIncarnation::try_new(Uuid::new_v4()).expect("new incarnation"),
-        )
-        .expect("replacement identity");
-        managed::make_managed_bucket(&store, &replacement, AES256_CONFIG, &[], &MakeBucketOptions::default())
+        let replacement = bucket_usecase
+            .create_vector_bucket(
+                original.account_namespace_id(),
+                original.region(),
+                original.public_name(),
+                AES256_CONFIG.to_vec(),
+                Vec::new(),
+            )
             .await
             .expect("recreate same name");
+        assert_ne!(replacement.storage_bucket_id(), original.storage_bucket_id());
+        assert_ne!(replacement.incarnation(), original.incarnation());
         let key = format!("{}stale.bin", context.access.allowed_prefix());
         assert!(usecase.managed_head_object(&context, &key, None).await.is_err());
         assert!(usecase.managed_get_object(&context, &key, None, None, 32).await.is_err());

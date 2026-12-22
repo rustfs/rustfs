@@ -145,6 +145,7 @@ mod tests {
                 .collect(),
             set_buckets: vec![],
             topology_complete: true,
+            divergent_buckets: Vec::new(),
         }
     }
 

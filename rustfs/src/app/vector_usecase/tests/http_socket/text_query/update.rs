@@ -254,15 +254,20 @@ fn signed_update_metadata_preserves_vector_only_tokens_across_text_builds() {
         // Keep replacing the same key while all 100 source rows are indexed.
         // Each successful batch must shrink the remaining work or publish ACTIVE.
         let arn = index.as_str().unwrap();
-        for pass in 0..5 {
+        let mut pass = 0_u16;
+        while fields(&fixture, &index).await[0]["status"] == "BUILDING" {
+            assert!(pass <= 100, "each batch must make progress");
             let row = record("writer", pass, "fern", json!(format!("cedar{pass}")), "after");
             tokio::join!(
                 fixture.text_build_batch(arn),
                 ok(&fixture, "PutVectors", json!({"indexArn":index,"vectors":[row]}))
             );
+            pass += 1;
         }
+        assert!(pass >= 2);
         assert_eq!(fields(&fixture, &index).await[0]["status"], "ACTIVE");
-        assert_eq!(keys(&ok(&fixture, "QueryVectors", text(&index, "cedar4")).await), ["writer"]);
+        let last = format!("cedar{}", pass - 1);
+        assert_eq!(keys(&ok(&fixture, "QueryVectors", text(&index, &last)).await), ["writer"]);
         assert!(keys(&ok(&fixture, "QueryVectors", text(&index, "cedar0")).await).is_empty());
         let page = ok(&fixture, "QueryVectors", query.clone()).await;
         assert_eq!(keys(&page), ["row-100", "row-101"]);

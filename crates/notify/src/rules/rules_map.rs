@@ -25,7 +25,7 @@ pub struct RulesMap {
     map: HashMap<EventName, PatternRules>,
     /// A bitmask that represents the union of all event types in this map.
     /// Used for quick checks in `has_subscriber`.
-    total_events_mask: u64,
+    total_events_mask: u128,
 }
 
 impl RulesMap {
@@ -175,7 +175,7 @@ impl RulesMap {
     /// A private helper function that recalculates `total_events_mask` based on the content of the current `map`.
     /// Called after the removal operation to ensure the accuracy of the mask.
     fn recalculate_mask(&mut self) {
-        let mut new_mask = 0u64;
+        let mut new_mask = 0u128;
         for event_name in self.map.keys() {
             new_mask |= event_name.mask();
         }

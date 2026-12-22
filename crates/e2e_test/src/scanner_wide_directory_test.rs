@@ -219,7 +219,13 @@ async fn certifies_wide_directory_after_mid_scan_process_restart() -> TestResult
             assert_eq!((usage.objects_total_count, usage.objects_total_size), (count, bytes));
             let completed = account_bucket(&env, "accountinfo?view=snapshot").await?;
             assert_eq!(completed["initial_scan"], false);
-            assert!(completed.get("scan_progress").is_none());
+            if let Some(progress) = completed.get("scan_progress") {
+                assert_eq!(progress["stage"], "completed", "{completed}");
+                assert_eq!(progress["partial"], false, "{completed}");
+                assert_eq!(progress["converged"], true, "{completed}");
+                assert_eq!(progress["objects"], count, "{completed}");
+                assert_eq!(progress["size"], bytes, "{completed}");
+            }
             assert_eq!(completed["objects"], count);
             assert_eq!(completed["size"], bytes);
             let snapshot: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
@@ -237,6 +243,330 @@ async fn certifies_wide_directory_after_mid_scan_process_restart() -> TestResult
             Instant::now() < deadline,
             "no certified bucket after restart: {status:?}, value={:?}",
             usage.buckets_usage.get(BUCKET)
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completes_wide_directory_across_multiple_deadlines_under_live_writes() -> TestResult {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    const LIVE_BUCKET: &str = "wide-directory-live-writes";
+    const LIVE_WIDTH: usize = 512;
+    const LIVE_SCAN_ENV: &[(&str, &str)] = &[
+        (
+            "RUST_LOG",
+            "warn,rustfs::scanner::io=debug,rustfs::scanner::data_usage=debug,rustfs::scanner::folder=debug",
+        ),
+        ("RUSTFS_SCANNER_ENABLED", "true"),
+        ("RUSTFS_SCANNER_START_DELAY_SECS", "0"),
+        ("RUSTFS_SCANNER_CYCLE", "1"),
+        ("RUSTFS_SCANNER_CYCLE_MAX_DURATION_SECS", "2"),
+        ("RUSTFS_SCANNER_SPEED", "fastest"),
+        // Even a full one-second burst plus two seconds of work cannot admit all 512 entries.
+        // Leave room to publish the last checkpoint before the cycle deadline.
+        ("RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS", "160"),
+        ("RUSTFS_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC", "off"),
+    ];
+
+    let mut env = RustFSTestEnvironment::new().await?;
+    let temporary_log = tempfile::NamedTempFile::new()?;
+    let server_log = env
+        .capture_log_path
+        .get_or_insert_with(|| temporary_log.path().display().to_string())
+        .clone();
+
+    // Seed nested wide directory fake/{i:04}/chunk while the scanner is disabled so
+    // the first sweep starts cold under the tight runtime/IOPS budget.
+    env.start_rustfs_server_without_cleanup_with_env(&[("RUSTFS_SCANNER_ENABLED", "false")])
+        .await?;
+    let client = env.create_s3_client();
+    client.create_bucket().bucket(LIVE_BUCKET).send().await?;
+    stream::iter(0..LIVE_WIDTH)
+        .map(Ok)
+        .try_for_each_concurrent(16, |i| {
+            let client = &client;
+            async move {
+                client
+                    .put_object()
+                    .bucket(LIVE_BUCKET)
+                    .key(format!("fake/{i:04}/chunk"))
+                    .body(ByteStream::from(vec![42; 1 + i % 67]))
+                    .send()
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await?;
+
+    env.restart_server_preserving_data(vec![], LIVE_SCAN_ENV).await?;
+
+    // Continuously overwrite an object under an existing child prefix fake/0511/live-chunk
+    // so every scanner cycle sees a real S3 mutation (invalidating the usage watch) while
+    // leaving `fake/`'s own directory stamp stable, exercising odd/even cycle resume.
+    let stop_writes = Arc::new(AtomicBool::new(false));
+    let writes_done = Arc::new(AtomicU64::new(0));
+    let writer_stop = Arc::clone(&stop_writes);
+    let writer_count = Arc::clone(&writes_done);
+    let writer_client = client.clone();
+    let writer = tokio::spawn(async move {
+        let mut seq = 0u64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            writer_client
+                .put_object()
+                .bucket(LIVE_BUCKET)
+                .key("fake/0511/live-chunk")
+                .body(ByteStream::from(vec![7; 32 + usize::try_from(seq % 64).unwrap_or(0)]))
+                .send()
+                .await?;
+            seq += 1;
+            writer_count.store(seq, Ordering::Relaxed);
+            sleep(Duration::from_millis(1000)).await;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    // Wait for the multi-cycle sweep to cross >= 3 runtime deadlines and reach a
+    // completed observational snapshot (`observed_buckets`) despite continuous live writes.
+    let observed_deadline = Instant::now() + Duration::from_secs(180);
+    let observed_partials = loop {
+        let status: Status = admin(&env, "scanner/status").await?;
+        let snapshot: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
+        if let Some(observed_row) = snapshot["observed_buckets"].get(LIVE_BUCKET)
+            && observed_row["objects"]
+                .as_u64()
+                .is_some_and(|count| count >= u64::try_from(LIVE_WIDTH).unwrap_or(0))
+        {
+            assert!(
+                snapshot["buckets_usage"].get(LIVE_BUCKET).is_none(),
+                "a sweep bridged by live writes must stay observed, never falsely certified: {snapshot}"
+            );
+            assert_eq!(status.metrics.cycle_max_duration_seconds, 2.0, "effective cycle budget");
+            assert!(!status.disk_io_budget.is_empty(), "scanner never admitted disk I/O");
+            assert!(status.disk_io_budget.iter().all(|disk| disk.iops == Some(160)), "effective disk budget");
+            break status.metrics.partial_cycles_runtime;
+        }
+        assert!(
+            Instant::now() < observed_deadline,
+            "wide directory under live writes never completed an observed sweep: status={status:?}, snapshot={snapshot}"
+        );
+        sleep(Duration::from_millis(500)).await;
+    };
+
+    stop_writes.store(true, Ordering::Relaxed);
+    writer.await??;
+    assert!(
+        observed_partials >= 3,
+        "sweep must cross >= 3 runtime deadlines to cover odd/even watch cycles, got {observed_partials}"
+    );
+    assert!(
+        writes_done.load(Ordering::Relaxed) >= 3,
+        "live writer must mutate the bucket across multiple cycles"
+    );
+
+    // Inspect JSON logs to confirm mixed_coverage stayed sticky across consecutive
+    // resumed cycles without silently dropping resume_position back to false.
+    let log = tokio::fs::read_to_string(&server_log).await?;
+    let prepared: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["state"] == "bucket_checkpoint_prepared" && record["bucket"] == LIVE_BUCKET)
+        .collect();
+    let consecutive_mixed_resumes = prepared
+        .windows(2)
+        .filter(|pair| {
+            pair[0]["resume_position"] == true
+                && pair[0]["mixed_coverage"] == true
+                && pair[1]["resume_position"] == true
+                && pair[1]["mixed_coverage"] == true
+        })
+        .count();
+    assert!(
+        consecutive_mixed_resumes >= 1,
+        "expected consecutive mixed resumed cycles (odd+even), prepared={prepared:?}"
+    );
+
+    // After live writes stop, the scanner must certify the exact S3 inventory.
+    let expected = {
+        let mut pages = client
+            .list_objects_v2()
+            .bucket(LIVE_BUCKET)
+            .max_keys(100)
+            .into_paginator()
+            .send();
+        let mut sizes = BTreeMap::new();
+        while let Some(page) = pages.next().await {
+            for object in page?.contents() {
+                let key = object.key().ok_or("S3 inventory omitted key")?;
+                let size = u64::try_from(object.size().ok_or("S3 inventory omitted size")?)?;
+                sizes.insert(key.to_owned(), size);
+            }
+        }
+        sizes
+    };
+    let expected_count = u64::try_from(expected.len())?;
+    let expected_bytes: u64 = expected.values().sum();
+    let certify_deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let usage: DataUsageInfo = admin(&env, "datausageinfo").await?;
+        if let Some(bucket) = usage.buckets_usage.get(LIVE_BUCKET)
+            && bucket.usage_value_state == Some(BucketUsageValueState::Certified)
+            && bucket.objects_count == expected_count
+            && bucket.size == expected_bytes
+        {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < certify_deadline,
+            "bucket failed to certify after live writes stopped: expected=({expected_count}, {expected_bytes}), got={:?}",
+            usage.buckets_usage.get(LIVE_BUCKET)
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn certifies_wide_directory_with_orphan_payload_and_unlimited_cycle_without_foreground_io_degradation() -> TestResult {
+    const HDD_BUCKET: &str = "wide-hdd-orphan-10746";
+    const HDD_WIDTH: usize = 320;
+    const HDD_SCAN_ENV: &[(&str, &str)] = &[
+        (
+            "RUST_LOG",
+            "warn,rustfs::scanner::io=debug,rustfs::scanner::data_usage=debug,rustfs::scanner::folder=debug",
+        ),
+        ("RUSTFS_SCANNER_ENABLED", "true"),
+        ("RUSTFS_SCANNER_START_DELAY_SECS", "0"),
+        ("RUSTFS_SCANNER_CYCLE", "1"),
+        ("RUSTFS_SCANNER_CYCLE_MAX_DURATION_SECS", "0"),
+        ("RUSTFS_SCANNER_CACHE_SAVE_TIMEOUT_SECS", "600"),
+        ("RUSTFS_SCANNER_SPEED", "fastest"),
+    ];
+
+    let mut env = RustFSTestEnvironment::new().await?;
+    let temporary_log = tempfile::NamedTempFile::new()?;
+    let server_log = env
+        .capture_log_path
+        .get_or_insert_with(|| temporary_log.path().display().to_string())
+        .clone();
+    let bucket_metadata = Path::new(&env.temp_dir)
+        .join(RUSTFS_META_BUCKET)
+        .join(BUCKET_META_PREFIX)
+        .join(HDD_BUCKET);
+
+    env.start_rustfs_server_without_cleanup_with_env(&[("RUSTFS_SCANNER_ENABLED", "false")])
+        .await?;
+    let client = env.create_s3_client();
+    client.create_bucket().bucket(HDD_BUCKET).send().await?;
+    stream::iter(0..HDD_WIDTH)
+        .map(Ok)
+        .try_for_each_concurrent(16, |i| {
+            let client = &client;
+            async move {
+                client
+                    .put_object()
+                    .bucket(HDD_BUCKET)
+                    .key(format!("wide-prefix-{i:04}/entry-{i:064x}"))
+                    .body(ByteStream::from(vec![37; 64 + (i % 97)]))
+                    .send()
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await?;
+
+    // Inject an unhealable orphan UUID payload directory (`part.1` without parent `xl.meta`) on the single disk.
+    let orphan_dir = Path::new(&env.temp_dir)
+        .join(HDD_BUCKET)
+        .join("orphan-without-xl-meta")
+        .join("00000000-0000-4000-8000-000010746999");
+    tokio::fs::create_dir_all(&orphan_dir).await?;
+    tokio::fs::write(orphan_dir.join("part.1"), b"orphan-erasure-payload").await?;
+
+    env.restart_server_preserving_data(vec![], HDD_SCAN_ENV).await?;
+
+    // Measure foreground S3 PUT + GET latencies concurrently while the unlimited fastest scan certifies the bucket.
+    let mut fg_latencies = Vec::new();
+    for probe in 0..12usize {
+        let key = format!("foreground-probe/item-{probe:02}");
+        let body = vec![91u8; 512];
+        let started = Instant::now();
+        client
+            .put_object()
+            .bucket(HDD_BUCKET)
+            .key(&key)
+            .body(ByteStream::from(body.clone()))
+            .send()
+            .await?;
+        let fetched = client
+            .get_object()
+            .bucket(HDD_BUCKET)
+            .key(&key)
+            .send()
+            .await?
+            .body
+            .collect()
+            .await?
+            .into_bytes();
+        fg_latencies.push(started.elapsed());
+        assert_eq!(fetched.as_ref(), body.as_slice());
+    }
+    fg_latencies.sort();
+    let p95 = fg_latencies[(fg_latencies.len() * 95 / 100).min(fg_latencies.len() - 1)];
+    assert!(
+        p95 < Duration::from_secs(3),
+        "foreground S3 PUT+GET p95 latency degraded under fastest background scan: {p95:?}"
+    );
+
+    let mut expected = BTreeMap::new();
+    let mut pages = client
+        .list_objects_v2()
+        .bucket(HDD_BUCKET)
+        .max_keys(100)
+        .into_paginator()
+        .send();
+    while let Some(page) = pages.next().await {
+        for object in page?.contents() {
+            let key = object.key().ok_or("S3 inventory omitted key")?;
+            let size = u64::try_from(object.size().ok_or("S3 inventory omitted size")?)?;
+            expected.insert(key.to_owned(), size);
+        }
+    }
+    let expected_count = u64::try_from(expected.len())?;
+    let expected_bytes: u64 = expected.values().sum();
+    assert_eq!(expected.len(), HDD_WIDTH + 12);
+
+    let certify_deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let usage: DataUsageInfo = admin(&env, "datausageinfo").await?;
+        if let Some(bucket) = usage.buckets_usage.get(HDD_BUCKET)
+            && bucket.usage_value_state == Some(BucketUsageValueState::Certified)
+            && bucket.objects_count == expected_count
+            && bucket.size == expected_bytes
+        {
+            assert!(
+                bucket_metadata.join(".usage-cache.bin").join("xl.meta").is_file()
+                    && bucket_metadata.join(".usage-cache.bin.bkp").join("xl.meta").is_file(),
+                "both primary and backup usage caches must commit cleanly"
+            );
+            let log = tokio::fs::read_to_string(&server_log).await?;
+            assert!(
+                !log.contains("scanner cache backup save timed out"),
+                "server log reported `.bkp` save timeout: {log}"
+            );
+            assert!(
+                log.contains("orphan_erasure_data_unhealable"),
+                "unhealable orphan payload directory must emit structured diagnostic warning"
+            );
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < certify_deadline,
+            "Issue #10746 scenario failed to certify bucket: expected=({expected_count}, {expected_bytes}), got={:?}",
+            usage.buckets_usage.get(HDD_BUCKET)
         );
         sleep(Duration::from_millis(500)).await;
     }

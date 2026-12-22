@@ -1,0 +1,12 @@
+--- a/s3tests/functional/test_s3.py
++++ b/s3tests/functional/test_s3.py
+@@ -5896,7 +5896,8 @@
+         response = client.upload_part(UploadId=upload_id, Bucket=bucket_name, Key=key, PartNumber=part_num, Body=part,
+                                       ChecksumAlgorithm='SHA256')
+ 
+-        parts.append({'ETag': response['ETag'].strip('"'), 'PartNumber': part_num})
++        parts.append({'ETag': response['ETag'].strip('"'), 'PartNumber': part_num,
++                      'ChecksumSHA256': response['ChecksumSHA256']})
+ 
+         armored_part_cksum = base64.b64encode(hashlib.sha256(part.encode('utf-8')).digest())
+         part_checksums.append(armored_part_cksum.decode())

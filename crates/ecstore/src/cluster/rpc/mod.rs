@@ -23,6 +23,7 @@ mod network_probe;
 pub(crate) mod nixl_internode;
 pub(crate) mod peer_rest_client;
 pub(crate) mod peer_s3_client;
+pub(crate) mod read_version_stream;
 pub(crate) mod remote_disk;
 pub(crate) mod remote_locker;
 pub(crate) mod runtime_sources;
@@ -40,11 +41,11 @@ pub use http_auth::{
     AuthenticatedPeerCapabilityBitset, CanonicalSha256Sink, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
     RPC_BACKGROUND_ADMISSION_HEADER, RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER,
     RPC_CAPABILITY_BITSET_VERSION_V1, RpcReplayCacheAdmissionError, StreamAuthMacTemplate, StreamAuthVersion,
-    StreamResponseAuthDomain, TONIC_RPC_PREFIX, build_auth_headers, build_put_file_auth_trailer,
-    check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer, encode_stream_auth_data_frame,
-    encode_stream_auth_eof_frame, gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers,
-    hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
-    set_tonic_canonical_body_digest, set_tonic_canonical_body_sha256, set_tonic_mutation_body_digest,
+    StreamResponseAuthDomain, StreamResponseAuthSealer, StreamResponseAuthVersion, TONIC_RPC_PREFIX, build_auth_headers,
+    build_put_file_auth_trailer, check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer,
+    encode_stream_auth_data_frame, encode_stream_auth_eof_frame, gen_signature_headers, gen_tonic_replay_scope_headers,
+    gen_tonic_signature_headers, hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted,
+    rpc_background_admission, set_tonic_canonical_body_digest, set_tonic_canonical_body_sha256, set_tonic_mutation_body_digest,
     set_tonic_rolling_canonical_body_digest, set_tonic_rolling_canonical_body_sha256, set_tonic_rolling_mutation_body_digest,
     sign_ns_scanner_capability, sign_ns_scanner_capability_with_checkpoint_coverage,
     sign_ns_scanner_capability_with_durable_progress, sign_ns_scanner_capability_with_tier_registry_generation,

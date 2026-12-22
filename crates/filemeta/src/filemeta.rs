@@ -4452,6 +4452,66 @@ mod test {
     }
 
     #[test]
+    fn borrowed_inline_replacement_matches_the_owned_map_across_count_boundaries() -> Result<()> {
+        let start = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let make = |index: i64, value: Bytes| {
+            let mut fi = FileInfo::new("bucket/object", 2, 2);
+            fi.mod_time = Some(start + time::Duration::seconds(index));
+            fi.version_id = Some(Uuid::from_u128(index as u128));
+            fi.set_inline_data();
+            fi.data = Some(value);
+            fi
+        };
+        let mut source = FileMeta::new();
+        for count in 1..=16 {
+            source.add_version(make(count, Bytes::from(vec![7; 256])))?;
+            if !matches!(count, 1 | 15 | 16) {
+                continue;
+            }
+            let raw = source.marshal_msg()?;
+            for index in [0, 1, count + 1] {
+                let replacement = make(index, Bytes::from_static(b"new"));
+                let id = replacement.version_id.unwrap_or_default();
+                let mut owned = FileMeta::load(&raw)?;
+                owned.add_version(replacement.clone())?;
+                let (mut updated, inline) = FileMeta::load_with_borrowed_inline_data(&raw)?;
+                updated.add_version(replacement)?;
+                let written = updated.marshal_msg_with_inline_replacement(inline, id)?;
+                assert_eq!(written, owned.marshal_msg()?);
+                assert_eq!(FileMeta::load(&written)?, owned);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_inline_replacement_keeps_legacy_cleanup_and_rejects_the_wrong_entry() -> Result<()> {
+        let mut previous = InlineData::new();
+        previous.replace("00000000-0000-0000-0000-000000000000", b"legacy".to_vec())?;
+        previous.replace("other", b"keep".to_vec())?;
+        let mut updated = FileMeta::new();
+        updated.data.replace(NULL_VERSION_ID, b"new".to_vec())?;
+        let raw = updated.marshal_msg_with_inline_replacement(previous.as_slice(), Uuid::nil())?;
+        let restored = FileMeta::load(&raw)?;
+        assert_eq!(restored.data.entries()?, 2);
+        assert_eq!(restored.data.find("other")?, Some(b"keep".to_vec()));
+        assert_eq!(restored.data.find(NULL_VERSION_ID)?, Some(b"new".to_vec()));
+        assert!(
+            updated
+                .marshal_msg_with_inline_replacement(previous.as_slice(), Uuid::from_u128(1))
+                .is_err()
+        );
+        assert!(updated.marshal_msg_with_inline_replacement(&[1, 0x81], Uuid::nil()).is_err());
+        updated.data.replace("another", vec![])?;
+        assert!(
+            updated
+                .marshal_msg_with_inline_replacement(previous.as_slice(), Uuid::nil())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn inline_version_key_preserves_null_and_canonical_uuid_spelling() {
         let id = Uuid::from_u128(0xAABBCCDD_EEFF_1020_3040_5060AABBCCDD);
         let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];

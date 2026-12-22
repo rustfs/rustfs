@@ -15,7 +15,7 @@
 use crate::storage_api::startup::lifecycle::ECStore;
 use crate::{
     connect::runtime::shutdown_connect_runtimes,
-    server::{ServiceStateManager, ShutdownHandle, start_persisted_event_notifier_reconciler, wait_for_shutdown},
+    server::{ServiceStateManager, ShutdownHandle, ShutdownSignal, start_persisted_event_notifier_reconciler},
     startup_iam::{IamBootstrapDisposition, publish_ready_for_iam_bootstrap},
     startup_runtime_sources,
     startup_services::StartupServiceRuntime,
@@ -199,6 +199,7 @@ impl std::error::Error for StartupShutdownFailure {
 
 pub(crate) async fn run_startup_runtime_lifecycle(
     lifecycle: StartupRuntimeLifecycle,
+    shutdown: impl Future<Output = ShutdownSignal> + Send,
     #[cfg(feature = "internode-transport")] peer_control: &mut Option<
         Arc<crate::storage_api::startup::storage::InstalledControlService>,
     >,
@@ -227,7 +228,12 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             local_trace_capture,
             iam_bootstrap,
             enable_scanner,
+            #[cfg(feature = "swift")]
+            swift_expiration_worker,
         } = service_runtime;
+
+        #[cfg(feature = "swift")]
+        let mut swift_expiration_worker = Some(swift_expiration_worker);
 
         info!(
             target: "rustfs::main::run",
@@ -240,7 +246,14 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             iam_bootstrap = ?iam_bootstrap,
             "RustFS server ready"
         );
-        publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await?;
+        let ready_result = publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await;
+        #[cfg(feature = "swift")]
+        if ready_result.is_err()
+            && let Some(handle) = swift_expiration_worker.take()
+        {
+            rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
+        }
+        ready_result?;
         startup_runtime_sources::publish_init_time_now().await;
         let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
 
@@ -281,7 +294,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             })
         };
 
-        let shutdown_signal = wait_for_shutdown().await;
+        let shutdown_signal = shutdown.await;
         let (capacity_report, maintenance_result, front_result) = run_startup_shutdown_sequence(
             &state_manager,
             shutdown_signal,
@@ -298,6 +311,8 @@ pub(crate) async fn run_startup_runtime_lifecycle(
                 table_rename_recovery,
                 #[cfg(feature = "internode-transport")]
                 peer_control: peer_control.take(),
+                #[cfg(feature = "swift")]
+                swift_expiration_worker,
             },
             shutdown_token,
         )

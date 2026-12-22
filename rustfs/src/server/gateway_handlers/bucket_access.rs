@@ -21,7 +21,7 @@ use crate::app::bucket_usecase::{DefaultBucketUsecase, NotificationDestination};
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::authorize_bucket_request;
 use futures::future::BoxFuture;
-use rustfs_gateway::{Req, Resp, dto};
+use rustfs_gateway::{Req, Resp, dto, validate_versioning};
 use rustfs_gateway_types::persistence::{
     PersistedNotificationConfiguration, parse_notification, parse_versioning, serialize_notification_dto,
     serialize_versioning_dto,
@@ -60,10 +60,10 @@ impl Served for dto::GetBucketVersioning {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
+            DefaultBucketUsecase::with_context(context)
                 .execute_get_bucket_versioning(request.into_input())
-                .await?;
-            Ok(Resp::new(output))
+                .await
+                .map(super::resp::<Self>)
         })
     }
 }
@@ -85,8 +85,13 @@ impl Served for dto::PutBucketVersioning {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            let prepared = parse_versioning(&serialize_versioning_dto(&input.versioning_configuration))
-                .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"));
+            let configuration = &input.versioning_configuration;
+            let prepared = validate_versioning(configuration)
+                .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{}", err.reason()))
+                .and_then(|()| {
+                    parse_versioning(&serialize_versioning_dto(configuration))
+                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
+                });
             let output = DefaultBucketUsecase::with_context(context)
                 .execute_put_bucket_versioning(envelope, input.bucket.as_str(), prepared)
                 .await?;

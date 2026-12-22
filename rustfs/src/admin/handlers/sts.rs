@@ -134,6 +134,9 @@ fn sanitize_web_identity_verification_error(message: &str) -> &'static str {
         .next()
         .unwrap_or(message);
     let lower = client_reason.to_ascii_lowercase();
+    if lower.contains("group allowlist") {
+        return "token verification failed: group is not allowed";
+    }
     if lower.contains("missing 'iss' claim") {
         return "token verification failed: missing issuer claim";
     }
@@ -424,7 +427,7 @@ fn assume_role_response_xml(credentials: &rustfs_credentials::Credentials, expir
 ///
 /// Namespaced with the `x-rustfs-` prefix so it cannot collide with an OIDC
 /// claim of the same name arriving from an identity provider.
-pub(crate) const MFA_VERIFIED_CLAIM: &str = "x-rustfs-mfa-verified";
+pub(crate) use rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM;
 
 /// Require and verify a second factor when `access_key` has one enrolled.
 ///

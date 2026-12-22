@@ -25,6 +25,40 @@ use std::collections::HashSet;
 
 const MULTIPART_LIST_SET_CONCURRENCY: usize = 4;
 
+/// One committed part of an active multipart upload, ready for plaintext streaming.
+///
+/// The returned reader retains the upload and per-part read locks until it reaches
+/// EOF or is dropped. `part.actual_size` is the normalized plaintext part size.
+pub struct ActiveMultipartPart {
+    /// Plaintext reader for the requested part (or byte range within it).
+    pub reader: GetObjectReader,
+    /// Stored part metadata; `part.etag` is the stored entity tag.
+    pub part: PartInfo,
+    /// Upload version identifier on versioned buckets, if one was assigned.
+    pub version_id: Option<String>,
+    /// Upload metadata with internal multipart bookkeeping removed.
+    pub user_defined: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for ActiveMultipartPart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ActiveMultipartPart")
+            .field("part_num", &self.part.part_num)
+            .field("size", &self.part.size)
+            .field("actual_size", &self.part.actual_size)
+            .field("has_version_id", &self.version_id.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The object version a completed multipart upload published.
+#[derive(Debug, Clone, Default)]
+pub struct CompletedMultipartObject {
+    /// Metadata snapshot of the published object version.
+    pub info: ObjectInfo,
+}
+
 #[async_trait::async_trait]
 impl crate::storage_api_contracts::multipart::MultipartUploadInspection for ECStore {
     type Error = Error;
@@ -739,7 +773,10 @@ impl ECStore {
                 .await;
             let res = self
                 .run_decommission_capacity_temporary_mutation(idx, capacity_owner, None, || async {
-                    self.pools[idx].new_multipart_upload(bucket, object, &opts).await
+                    self.pools[idx]
+                        .new_multipart_upload(bucket, object, &opts)
+                        .await
+                        .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
                 })
                 .await?;
             return Ok((res, idx, opts.expected_bucket_incarnation_id));
@@ -774,7 +811,12 @@ impl ECStore {
                         &lock_object,
                         object,
                         opts,
-                        |opts| async move { self.pools[idx].new_multipart_upload(bucket, object, &opts).await },
+                        |opts| async move {
+                            self.pools[idx]
+                                .new_multipart_upload(bucket, object, &opts)
+                                .await
+                                .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
+                        },
                     )
                     .await?;
                 return Ok((res, idx, expected_bucket_incarnation_id));
@@ -797,13 +839,21 @@ impl ECStore {
                 idx,
                 DecommissionCapacityOwner::from_options(&opts),
                 None,
-                || async { self.pools[idx].new_multipart_upload(bucket, object, &opts).await },
+                || async {
+                    self.pools[idx]
+                        .new_multipart_upload(bucket, object, &opts)
+                        .await
+                        .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
+                },
             )
             .await?
         } else {
             let lock_object = encode_dir_object(object);
             self.run_external_decommission_capacity_object_mutation(idx, bucket, &lock_object, object, opts, |opts| async move {
-                self.pools[idx].new_multipart_upload(bucket, object, &opts).await
+                self.pools[idx]
+                    .new_multipart_upload(bucket, object, &opts)
+                    .await
+                    .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
             })
             .await?
         };
@@ -869,6 +919,7 @@ impl ECStore {
         self.pools[pool_idx]
             .put_object_part(bucket, object, upload_id, part_id, data, opts)
             .await
+            .inspect_err(|err| self.forget_pool_space_after_write_error(pool_idx, object, err))
     }
 
     pub(crate) async fn put_object_part_for_data_movement(
@@ -907,6 +958,7 @@ impl ECStore {
             },
         )
         .await
+        .inspect_err(|err| self.forget_pool_space_after_write_error(target_pool_idx, object, err))
     }
 
     /// Observe active upload metadata and its recorded owner from the same storage snapshot.
@@ -993,6 +1045,98 @@ impl ECStore {
                 .await?
             {
                 return Ok(Some(binding));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads one part of an active multipart upload.
+    ///
+    /// Returns `Ok(None)` when the upload exists but the part is missing. Missing,
+    /// aborted, or completed uploads return an invalid-upload-id error. Callers must
+    /// resolve the upload-id claim against its recorded bucket and key first; this
+    /// method revalidates metadata quorum and bucket incarnation while holding the
+    /// upload and part read locks.
+    ///
+    /// # Errors
+    ///
+    /// Preserves argument, bucket lifetime, access, lock, I/O and quorum errors.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_active_multipart_part(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        part_number: usize,
+        range: Option<HTTPRangeSpec>,
+        headers: &HeaderMap,
+        opts: &ObjectOptions,
+    ) -> Result<Option<ActiveMultipartPart>> {
+        check_list_parts_args(bucket, object, upload_id)?;
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
+        let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+        let order = if self.single_pool() {
+            vec![0]
+        } else {
+            self.existing_multipart_pool_order().await
+        };
+        for index in order {
+            match self.pools[index]
+                .get_active_multipart_part(bucket, object, upload_id, part_number, range.clone(), headers, &opts)
+                .await
+            {
+                Ok(part) => return Ok(part),
+                Err(error) if is_err_invalid_upload_id(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
+    }
+
+    /// Locates the object version published by a completed multipart upload.
+    ///
+    /// Returns `Ok(None)` when no live version (or historical version on versioned
+    /// buckets) records this upload id. Missing, aborted, overwritten, and deleted
+    /// completions all produce `None`.
+    ///
+    /// # Errors
+    ///
+    /// Preserves argument, bucket lifetime, lock, I/O and quorum errors.
+    pub async fn lookup_completed_multipart_object(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+    ) -> Result<Option<CompletedMultipartObject>> {
+        check_list_parts_args(bucket, object, upload_id)?;
+        let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+        let metadata_sys = crate::bucket::metadata_sys::bucket_metadata_sys_of(&self.ctx)?;
+        let metadata_sys = metadata_sys.read().await.clone();
+        let (versioning, _) = metadata_sys.get_versioning_config(bucket).await?;
+        // Derive null-version semantics from the current bucket configuration;
+        // `FileInfo.versioned` is a read option rather than persisted state.
+        let versioned = crate::bucket::versioning::VersioningApi::versioned(&versioning, object);
+        let encoded_object = encode_dir_object_ref(object);
+        let object = encoded_object.as_ref();
+        let order = if self.single_pool() {
+            vec![0]
+        } else {
+            self.existing_multipart_pool_order().await
+        };
+        let mut scan_opts = opts;
+        // Historical versions can carry the completion identity after the current
+        // version is overwritten, so scan the whole version list.
+        scan_opts.versioned = true;
+        scan_opts.version_suspended = true;
+        for index in order {
+            if let Some(fi) = self.pools[index]
+                .find_completed_multipart_fileinfo(bucket, object, upload_id, &scan_opts, false)
+                .await?
+            {
+                let info = ObjectInfo::from_file_info(&fi, bucket, object, versioned);
+                return Ok(Some(CompletedMultipartObject { info }));
             }
         }
         Ok(None)
@@ -1423,8 +1567,9 @@ impl ECStore {
             return Err(err);
         }
 
+        let store = self.as_ref();
         let complete = |pool_idx: usize, parts| {
-            self.pools[pool_idx]
+            store.pools[pool_idx]
                 .get_disks_by_key(object)
                 .complete_multipart_upload_with_store(
                     bucket,
@@ -1432,8 +1577,13 @@ impl ECStore {
                     upload_id,
                     parts,
                     opts,
-                    Some((self.as_ref(), uses_multipool_commit)),
+                    Some((store, uses_multipool_commit)),
                 )
+                .inspect(move |result| {
+                    if let Err(err) = result {
+                        store.forget_pool_space_after_write_error(pool_idx, object, err);
+                    }
+                })
                 .boxed()
         };
         let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
@@ -1599,7 +1749,8 @@ impl ECStore {
                             .await
                     },
                 )
-                .await;
+                .await
+                .inspect_err(|err| self.forget_pool_space_after_write_error(target_pool_idx, object, err));
             drop(publication_guard);
             transition_opts.no_lock = request_opts.no_lock;
             let result =

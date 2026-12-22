@@ -160,7 +160,6 @@ impl LegacyReplicaRepairEvidence {
             && is_sha256_checksum(&self.body_sha256)
             && self.source.well_formed()
             && self.target.well_formed()
-            && self.source.version_id == self.target.version_id
             && super::replication_etags_match(Some(&self.source.etag), Some(&self.target.etag))
             && valid_record_id(&self.target_receipt_id)
             && self.target_receipt_id == self.source_target_receipt_id
@@ -340,7 +339,7 @@ mod tests {
     async fn audited_replica_evidence_checks_full_body_length_sha256_and_crc32() {
         let original = b"historical complete payload";
         let version = Uuid::new_v4();
-        let snapshot = |bucket: &str, user_metadata| LegacyReplicaVersionSnapshot {
+        let snapshot = |bucket: &str, version, user_metadata| LegacyReplicaVersionSnapshot {
             bucket: bucket.to_owned(),
             bucket_incarnation_id: Uuid::new_v4(),
             version_id: version,
@@ -354,8 +353,8 @@ mod tests {
         let mut evidence = LegacyReplicaRepairEvidence {
             key: "object".to_owned(),
             source_release: "1.0.0-beta.11".to_owned(),
-            source: snapshot("source", BTreeMap::new()),
-            target: snapshot("target", BTreeMap::from([("crc32".to_owned(), checksum.encoded.clone())])),
+            source: snapshot("source", version, BTreeMap::new()),
+            target: snapshot("target", Uuid::new_v4(), BTreeMap::from([("crc32".to_owned(), checksum.encoded.clone())])),
             body_size: i64::try_from(original.len()).expect("fixture length fits"),
             body_sha256: hex(Sha256::digest(original)),
             source_target_receipt_id: "receipt".to_owned(),

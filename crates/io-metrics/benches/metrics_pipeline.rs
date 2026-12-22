@@ -80,6 +80,37 @@ fn bench_s3_http_outcomes(c: &mut Criterion) {
     });
 }
 
+fn bench_s3_http_dispatch_timing(c: &mut Criterion) {
+    use rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation;
+
+    rustfs_io_metrics::set_metrics_enabled(true);
+    c.bench_function("s3_http_entry_to_dispatch", |b| {
+        b.iter_custom(|iterations| {
+            let mut remaining = iterations;
+            let mut elapsed = Duration::ZERO;
+            while remaining > 0 {
+                let chunk = remaining.min(128);
+                let recorder = DebuggingRecorder::new();
+                metrics::with_local_recorder(&recorder, || {
+                    let mut warmup = S3HttpRequestGuard::new("POST");
+                    warmup.in_scope(|| observe_s3_http_operation(S3Operation::CompleteMultipartUpload));
+                    warmup.response(200);
+                    let started = Instant::now();
+                    for _ in 0..chunk {
+                        let mut request = S3HttpRequestGuard::new(black_box("POST"));
+                        request.in_scope(|| observe_s3_http_operation(black_box(S3Operation::CompleteMultipartUpload)));
+                        request.response(black_box(200));
+                    }
+                    elapsed += started.elapsed();
+                });
+                remaining -= chunk;
+            }
+            elapsed
+        });
+    });
+    rustfs_io_metrics::set_metrics_enabled(false);
+}
+
 fn bench_update_concurrent_requests(c: &mut Criterion) {
     let metrics = PerformanceMetrics::new();
 
@@ -110,6 +141,7 @@ criterion_group!(
     benches,
     bench_record_get_object_timeout_operation_start,
     bench_s3_http_outcomes,
+    bench_s3_http_dispatch_timing,
     bench_update_concurrent_requests,
     bench_metrics_collector_record_io_operation,
     bench_local_batch_attribution

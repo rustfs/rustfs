@@ -333,6 +333,8 @@ impl RustFSServer {
             runtime_owner: Some(runtime_owner),
             table_rename_recovery: Some(started.table_rename_recovery),
             vector_maintenance: Some(started.vector_maintenance),
+            #[cfg(feature = "swift")]
+            swift_expiration_worker: Some(started.swift_expiration_worker),
         }
     }
 }
@@ -356,6 +358,8 @@ pub struct RustFSServer {
     runtime_owner: Option<EmbeddedRuntimeOwner>,
     table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
     vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
+    #[cfg(feature = "swift")]
+    swift_expiration_worker: Option<rustfs_protocols::swift::expiration_worker::GlobalExpirationWorkerHandle>,
 }
 
 impl RustFSServer {
@@ -407,8 +411,12 @@ impl RustFSServer {
             &mut self.shutdown_handle,
             &mut self.temp_dir,
             Some(runtime_owner),
-            self.table_rename_recovery.take(),
-            self.vector_maintenance.take(),
+            crate::startup_shutdown::EmbeddedShutdownWorkers {
+                table_rename_recovery: self.table_rename_recovery.take(),
+                vector_maintenance: self.vector_maintenance.take(),
+                #[cfg(feature = "swift")]
+                swift_expiration_worker: self.swift_expiration_worker.take(),
+            },
         )
         .await;
     }
@@ -427,8 +435,12 @@ impl Drop for RustFSServer {
             &mut self.shutdown_handle,
             &mut self.temp_dir,
             Some(runtime_owner),
-            self.table_rename_recovery.take(),
-            self.vector_maintenance.take(),
+            crate::startup_shutdown::EmbeddedShutdownWorkers {
+                table_rename_recovery: self.table_rename_recovery.take(),
+                vector_maintenance: self.vector_maintenance.take(),
+                #[cfg(feature = "swift")]
+                swift_expiration_worker: self.swift_expiration_worker.take(),
+            },
         );
     }
 }

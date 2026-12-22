@@ -42,7 +42,7 @@ pub(super) fn tier_stats_template(tier_names: &[String]) -> HashMap<String, Tier
 
 fn ensure_scanner_node_operation_active(cancellation: Option<&CancellationToken>) -> Result<()> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return Err(StorageError::other("Scanner operation cancelled"));
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Scanner operation cancelled").into());
     }
     Ok(())
 }
@@ -71,6 +71,9 @@ impl ScannerIODisk for Disk {
                 Err(e) if DiskError::is_err_object_not_found(e) || DiskError::is_err_version_not_found(e) => {
                     (ScannerMetadataReadOutcome::NotFound, 0)
                 }
+                Err(DiskError::Io(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    (ScannerMetadataReadOutcome::Cancelled, 0)
+                }
                 Err(_) => (ScannerMetadataReadOutcome::Error, 0),
             };
             read.finish(outcome, bytes);
@@ -92,7 +95,10 @@ impl ScannerIODisk for Disk {
             }
             Err(e) => {
                 let e = StorageError::from(e);
-                if is_scanner_source_unavailable(&e) || matches!(e, StorageError::FileCorrupt) {
+                if is_scanner_source_unavailable(&e)
+                    || matches!(e, StorageError::FileCorrupt)
+                    || matches!(&e, StorageError::Io(err) if err.kind() == std::io::ErrorKind::Interrupted)
+                {
                     return Err(e);
                 }
                 return Err(scanner_metadata_transient_error(
@@ -106,10 +112,10 @@ impl ScannerIODisk for Disk {
         item.transform_meta_dir();
         let object_path = item.object_path();
 
-        let meta = FileMeta::load(&data).map_err(|_| StorageError::FileCorrupt)?;
-        let fivs = meta
-            .get_file_info_versions(item.bucket.as_str(), object_path.as_str(), false)
-            .map_err(|_| StorageError::FileCorrupt)?;
+        // An unsupported format is a failed observation. Only corruption
+        // identified by the metadata reader should enter the repair queue.
+        let (meta, _) = FileMeta::load_with_borrowed_inline_data(&data)?;
+        let fivs = meta.get_file_info_versions(item.bucket.as_str(), object_path.as_str(), false)?;
 
         // Single versioning lookup per object, shared with `apply_actions`
         // (which used to query it a second time). On failure keep the
@@ -213,6 +219,7 @@ impl ScannerIODisk for Disk {
             prefix_scan_scope,
             checkpoint_tx,
             local_stop,
+            set_drive_count,
         } = options;
         let local_stop = local_stop.unwrap_or_default();
         let retirement = self.local_retirement_token();
@@ -262,18 +269,27 @@ impl ScannerIODisk for Disk {
                     OffsetDateTime::now_utc(),
                 ));
 
-        if replication_config.has_active_rules("", true)
-            && let Ok(targets) = BucketTargetSys::get().list_bucket_targets(&cache.info.name).await
-        {
-            cache.info.replication = Some(Arc::new(ReplicationConfig::new(Some(replication_config), Some(targets))));
-        }
+        // Persisted usage caches are not an authority for replication or
+        // object-lock policy either. Assign the current snapshot on every run so
+        // a removed or disabled configuration clears the stale cached value.
+        cache.info.replication = if replication_config.has_active_rules("", true) {
+            match BucketTargetSys::get().list_bucket_targets(&cache.info.name).await {
+                Ok(targets) => Some(Arc::new(ReplicationConfig::new(Some(replication_config), Some(targets)))),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
 
-        if let Ok((object_lock_config, _)) =
-            crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_object_lock_config(&cache.info.name)).await
-            && object_lock_config_enabled(&object_lock_config)
+        cache.info.object_lock = match crate::storage_api::ecstore_with_background_disk_io(
+            ctx.clone(),
+            get_object_lock_config(&cache.info.name),
+        )
+        .await
         {
-            cache.info.object_lock = Some(Arc::new(object_lock_config));
-        }
+            Ok((object_lock_config, _)) if object_lock_config_enabled(&object_lock_config) => Some(Arc::new(object_lock_config)),
+            _ => None,
+        };
 
         // Prefix reuse never crosses semantic maintenance boundaries. A
         // lifecycle, replication, Object Lock, or erasure health walk can
@@ -289,10 +305,11 @@ impl ScannerIODisk for Disk {
         .flatten();
 
         let result = crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), async {
-            let scan = scan_data_folder_scoped(
+            let scan = scan_data_folder_scoped_with_set_width(
                 ctx.clone(),
                 budget,
                 set_disks,
+                set_drive_count,
                 self.clone(),
                 cache,
                 updates,

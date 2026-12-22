@@ -1,3 +1,4 @@
+use super::delete_timing::{Barrier as DeleteBarrier, Queued, Worker};
 use super::*;
 use crate::disk::{
     DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryCursor, DeleteRecoveryDigest, DeleteRecoveryInspection,
@@ -1223,6 +1224,31 @@ pub(super) fn missing_marker_preserves_child_prefix(journal: &DeleteRecoveryJour
             .all(|request| request.deleted && request.version_id.is_some_and(|id| !id.is_nil()))
 }
 
+// After restoring markers, rollback removes and syncs the backup and
+// target before retiring PREPARED. Recognize only that exact set of IDs.
+// This permits inspection, not settlement: replay still needs the successor
+// decision and the creation quorum for every marker.
+fn published_marker_rollback(journal: &DeleteRecoveryJournal, current: &FileMeta) -> bool {
+    if !(2..=1000).contains(&journal.requests.len())
+        || current.versions.len() != journal.requests.len()
+        || !journal.data_dirs.is_empty()
+        || journal.bucket_incarnation.is_none_or(|id| id.is_nil())
+        || !journal.original_versions.iter().any(|v| !v.deleted)
+    {
+        return false;
+    }
+    let mut ids = HashSet::with_capacity(journal.requests.len());
+    for r in &journal.requests {
+        if r.deleted || r.mark_deleted || r.tier_free_version() || !r.version_id.is_some_and(|id| !id.is_nil() && ids.insert(id))
+        {
+            return false;
+        }
+    }
+    current.versions.iter().all(|v| {
+        v.header.version_type == rustfs_filemeta::VersionType::Delete && v.header.version_id.is_some_and(|id| ids.remove(&id))
+    })
+}
+
 enum RecoveryDataDirectory {
     Journal,
     Original,
@@ -1235,6 +1261,26 @@ pub(super) fn inspection_with_markers_bounded(
     object: &str,
     transaction: Uuid,
     budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+) -> Result<(DeleteRecoveryInspection, bool)> {
+    inspection_with_discard_projection(root, volume, object, transaction, budget, None)
+}
+
+/// A legacy fingerprint includes sibling directory entries. Derive each later
+/// fingerprint from the original snapshot, subtracting only the roots that
+/// earlier, independently authorized plans will remove on this same disk.
+#[derive(Default)]
+struct LegacyDiscardProjection {
+    removed: HashSet<String>,
+    checks: Vec<(Uuid, DeleteRecoveryDigest)>,
+}
+
+fn inspection_with_discard_projection(
+    root: &Path,
+    volume: &str,
+    object: &str,
+    transaction: Uuid,
+    budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    mut projection: Option<&mut LegacyDiscardProjection>,
 ) -> Result<(DeleteRecoveryInspection, bool)> {
     let rollback = root.join(transaction.to_string());
     let before = regular_metadata_bytes(&rollback.join(STORAGE_FORMAT_FILE_BACKUP))?;
@@ -1295,6 +1341,7 @@ pub(super) fn inspection_with_markers_bounded(
             && before.is_none()
             && target.is_none()
             && current_digest == journal.as_ref().and_then(|j| j.target_digest));
+    let current_meta = current.as_deref().map(FileMeta::load).transpose()?;
     if let Some(journal) = &journal {
         if (!finished
             && journal.target_digest != target_digest
@@ -1302,7 +1349,10 @@ pub(super) fn inspection_with_markers_bounded(
                 && !committed
                 && before.is_none()
                 && journal.original_digest.is_some()
-                && current_digest == journal.original_digest))
+                && (current_digest == journal.original_digest
+                    || current_meta
+                        .as_ref()
+                        .is_some_and(|meta| published_marker_rollback(journal, meta)))))
             || target_digest.is_some_and(|hash| journal.target_digest != Some(hash))
             || backup_digest.is_some_and(|hash| journal.original_digest != Some(hash))
         {
@@ -1312,7 +1362,6 @@ pub(super) fn inspection_with_markers_bounded(
             FileMeta::load(bytes)?;
         }
     }
-    let current_meta = current.as_deref().map(FileMeta::load).transpose()?;
     let before_meta = before.as_deref().map(FileMeta::load).transpose()?;
     // A live reference identifies this key's directory but cannot authorize a
     // staged shard. Journal provenance also detects overlap with a later generation.
@@ -1440,6 +1489,18 @@ pub(super) fn inspection_with_markers_bounded(
         }
     }
     descriptions.sort_unstable();
+    if let Some(projection) = projection.as_deref_mut() {
+        let mut expected = fingerprint.clone();
+        let remaining = descriptions
+            .iter()
+            .filter(|(name, _, _)| {
+                let top = name.split_once('/').map_or(name.as_str(), |(top, _)| top);
+                !projection.removed.contains(top)
+            })
+            .collect::<Vec<_>>();
+        expected.update(serde_json::to_vec(&remaining)?);
+        projection.checks.push((transaction, expected.finalize().into()));
+    }
     fingerprint.update(serde_json::to_vec(&descriptions)?);
     let mut rollback_data_complete = false;
     let mut commit_data_safe = false;
@@ -1546,12 +1607,34 @@ pub(super) fn inspection_with_markers_bounded(
                 .is_some_and(|referenced| !referenced.contains(&transaction))
         }
         DeleteRecoveryState::LegacyAmbiguous | DeleteRecoveryState::NewPrepared => {
-            explicit_delete_plan_bounded(root, transaction, before_meta.as_ref(), journal.as_ref(), current.is_none(), budget)?
-                .is_some()
+            let plan = explicit_delete_plan_bounded(
+                root,
+                transaction,
+                before_meta.as_ref(),
+                journal.as_ref(),
+                current.is_none(),
+                budget,
+            )?;
+            if let (Some(plan), Some(projection)) = (&plan, projection) {
+                if !projection.removed.insert(transaction.to_string()) {
+                    return Err(DiskError::FileCorrupt);
+                }
+                // Only whole top-level data directories selected by the plan may
+                // disappear. Staged directories lie inside the rollback root.
+                for dir in &plan.data_dirs {
+                    if dir.parent() == Some(root) && dir != &rollback {
+                        let name = dir.file_name().and_then(|name| name.to_str()).ok_or(DiskError::InvalidPath)?;
+                        if !projection.removed.insert(name.to_owned()) {
+                            return Err(DiskError::FileCorrupt);
+                        }
+                    }
+                }
+            }
+            plan.is_some()
         }
         _ => false,
     };
-    let inspection = DeleteRecoveryInspection {
+    let mut inspection = DeleteRecoveryInspection {
         protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
         id: DeleteTransactionId {
             object: object.to_owned(),
@@ -1576,7 +1659,33 @@ pub(super) fn inspection_with_markers_bounded(
             .unwrap_or_default(),
         fingerprint: fingerprint.finalize().into(),
     };
+    inspection.commit_data_safe |= can_finish_below_markers(&inspection);
     Ok((inspection, has_physical_data_dirs_or_markers))
+}
+
+// Rolling back a later purge can put a marker above an adopted delete's
+// original metadata. Only an exact source suffix permits reapplying that
+// decision without replacing the newly restored markers with the old TARGET.
+fn can_finish_below_markers(copy: &DeleteRecoveryInspection) -> bool {
+    if copy.state != DeleteRecoveryState::QuorumCommitted {
+        return false;
+    }
+    let Some(j) = &copy.journal else { return false };
+    let [request] = j.requests.as_slice() else { return false };
+    let id = request.version_id.unwrap_or_default();
+    if request.deleted
+        || request.mark_deleted
+        || request.tier_free_version()
+        || j.deleted_versions != [id]
+        || !j.original_versions.iter().any(|v| v.version_id.unwrap_or_default() == id)
+        || copy.current_versions.len() <= j.original_versions.len()
+        || !copy.current_versions.ends_with(&j.original_versions)
+    {
+        return false;
+    }
+    copy.current_versions[..copy.current_versions.len() - j.original_versions.len()]
+        .iter()
+        .all(|v| v.deleted && v.version_id.is_some_and(|marker| !marker.is_nil() && marker != id))
 }
 
 pub(super) enum PreopenedDeleteDir {
@@ -1729,12 +1838,17 @@ fn read_child_regular_bytes(
     std::fs::read(fallback_path)
 }
 
-fn stage_recovery_file(root: &Path, bytes: &[u8], sync: bool) -> std::io::Result<tempfile::NamedTempFile> {
-    std::fs::create_dir_all(root)?;
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
+fn stage_recovery_file(root: &Path, bytes: &[u8], sync: bool, io: &Worker) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut file = match tempfile::NamedTempFile::new_in(root) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            std::fs::create_dir_all(root)?;
+            tempfile::NamedTempFile::new_in(root)?
+        }
+        result => result?,
+    };
     std::io::Write::write_all(file.as_file_mut(), bytes)?;
     if sync && !bytes.is_empty() {
-        file.as_file().sync_data()?;
+        io.barrier(DeleteBarrier::File, || file.as_file().sync_data())?;
     }
     Ok(file)
 }
@@ -2872,6 +2986,21 @@ impl LocalDisk {
             original_versions,
             predecessors,
         };
+        // A split marker has no data reference. Journal only the exact
+        // residual part admitted with it, on both preparation and replay.
+        if let Some(dir) = journal.split_marker_dir() {
+            if !journal.data_dirs.is_empty()
+                || authority.is_some_and(|a| !a.matches_split_peer(&journal.original_versions) || a.data_dirs != [dir])
+            {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+            match self.list_dir("", volume, &format!("{object}/{dir}"), 2).await {
+                Ok(entries) if entries == ["part.1"] => journal.data_dirs.push(dir),
+                Err(DiskError::FileNotFound) => {}
+                Ok(_) => return Err(DiskError::OutdatedXLMeta),
+                Err(error) => return Err(error),
+            }
+        }
         if let Some(authority) = authority {
             if authority.volume != volume
                 || authority.object != object
@@ -2880,7 +3009,11 @@ impl LocalDisk {
             {
                 return Err(DiskError::OutdatedXLMeta);
             }
-            journal.original_versions.clone_from(&authority.original_versions);
+            // An admitted split has two distinct physical originals. Retain
+            // the one paired with this disk's immutable backup digest.
+            if !authority.matches_split_peer(&journal.original_versions) {
+                journal.original_versions.clone_from(&authority.original_versions);
+            }
             journal.deleted_versions.clone_from(&authority.deleted_versions);
         }
         drop(plan);
@@ -2902,6 +3035,7 @@ impl LocalDisk {
                 &request.action,
                 DeleteRecoveryAction::PublishCommit
                     | DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
                     | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
             ),
             receipt_published: std::sync::atomic::AtomicBool::new(false),
@@ -2932,6 +3066,24 @@ impl LocalDisk {
         })
     }
 
+    /// Read the format through the owning disk's pinned mount, bypassing cached IDs.
+    pub(in crate::disk) async fn delete_residue_disk_id(&self, expected: Option<Uuid>) -> Result<Uuid> {
+        let bytes = self.read_format_json().await?;
+        let format = FormatV3::try_from(bytes.as_slice()).map_err(|_| DiskError::CorruptedBackend)?;
+        let id = format.erasure.this;
+        let (set, slot) = format.find_disk_index_by_disk_id(id)?;
+        if id.is_nil()
+            || usize::try_from(self.endpoint.set_idx).ok() != Some(set)
+            || usize::try_from(self.endpoint.disk_idx).ok() != Some(slot)
+        {
+            return Err(DiskError::InconsistentDisk);
+        }
+        if expected.is_some_and(|expected| expected != id) {
+            return Err(DiskError::OutdatedXLMeta);
+        }
+        Ok(id)
+    }
+
     pub(crate) async fn delete_recovery_settle(
         &self,
         volume: &str,
@@ -2946,12 +3098,134 @@ impl LocalDisk {
         if !safe_path(object, false) || transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
+        if matches!(&action, DeleteRecoveryAction::DiscardLegacyGroupOnDisk { .. })
+            && !action.valid_residue_target(transaction, recovery_operation_scope().is_some())
+        {
+            return Err(DiskError::InvalidPath);
+        }
         let object_path = self.get_object_path(volume, object)?;
+        // Keep the metadata lease, then the volume reader, through every group member.
         let metadata_owner = os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?;
         let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
+        if let DeleteRecoveryAction::DiscardLegacyGroupOnDisk { disk_id, siblings } = action {
+            let requests = std::iter::once((transaction, expected_fingerprint)).chain(siblings).collect();
+            return Box::pin(self.discard_legacy_group_owned(volume, object, disk_id, requests, owner)).await;
+        }
         self.delete_recovery_settle_owned(volume, object, transaction, expected_fingerprint, action, owner)
             .await
+    }
+
+    pub(in crate::disk) async fn probe_legacy_discard_group(
+        &self,
+        volume: &str,
+        request: super::super::BoundedDeleteRecoverySettlement,
+    ) -> Result<u32> {
+        let disk_id = request.residue_group_disk_id().ok_or(DiskError::InvalidPath)?;
+        let DeleteRecoveryAction::DiscardLegacyGroupOnDisk { siblings, .. } = request.action else {
+            return Err(DiskError::InvalidPath);
+        };
+        self.reject_multipart_delete_recovery_mutation(volume, &request.object)?;
+        if !safe_path(&request.object, false) {
+            return Err(DiskError::InvalidPath);
+        }
+        let path = self.get_object_path(volume, &request.object)?;
+        let requests = std::iter::once((request.transaction, request.expected_fingerprint))
+            .chain(siblings)
+            .collect();
+        let budget = Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(request.max_entries));
+        // A probe must never hand over a logged delete or acquire the mutation lease.
+        let observation = os::acquire_metadata_observation_lease(&path).await;
+        self.preflight_legacy_group(volume, &request.object, disk_id, requests, Some(observation.clone()), Arc::clone(&budget))
+            .await?;
+        observation.validate_delete_observation(request.transaction, false)?;
+        self.delete_residue_disk_id(Some(disk_id)).await?;
+        Ok(request.max_entries - budget.remaining())
+    }
+
+    async fn preflight_legacy_group(
+        &self,
+        volume: &str,
+        object: &str,
+        disk_id: Uuid,
+        requests: Vec<(Uuid, DeleteRecoveryDigest)>,
+        owner: Option<Arc<dyn Send + Sync>>,
+        budget: Arc<crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> Result<Vec<(Uuid, DeleteRecoveryDigest)>> {
+        self.delete_residue_disk_id(Some(disk_id)).await?;
+        let root = self.io_get_object_path(volume, object)?;
+        for (transaction, _) in &requests {
+            self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
+        }
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
+        let bucket = volume.to_owned();
+        let key = object.to_owned();
+        // Preflight every original fingerprint before the first mutation. The
+        // scheduled checks never adopt evidence read after a sibling was deleted.
+        os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+            Ok((|| -> Result<_> {
+                let mut projection = LegacyDiscardProjection::default();
+                let initial = budget.remaining();
+                for (transaction, original) in requests {
+                    let (state, _) = inspection_with_discard_projection(
+                        &root,
+                        &bucket,
+                        &key,
+                        transaction,
+                        Some(&budget),
+                        Some(&mut projection),
+                    )?;
+                    if state.fingerprint != original
+                        || state.state != DeleteRecoveryState::LegacyAmbiguous
+                        || !state.explicit_delete_safe
+                        || state.current_digest.is_some()
+                        || state.journal.is_some()
+                    {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                }
+                // Leave room for the single-copy checks, planning and terminal
+                // inspections before starting any work that may change the disk.
+                let remaining = budget.remaining();
+                if remaining < (initial - remaining).saturating_mul(3) {
+                    return Err(DiskError::DeleteRecoveryWorkLimit);
+                }
+                Ok(projection.checks)
+            })())
+        })
+        .await
+        .map_err(to_file_error)?
+    }
+
+    async fn discard_legacy_group_owned(
+        &self,
+        volume: &str,
+        object: &str,
+        disk_id: Uuid,
+        requests: Vec<(Uuid, DeleteRecoveryDigest)>,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<DeleteRecoveryInspection> {
+        let scope = recovery_operation_scope().ok_or(DiskError::MethodNotAllowed)?;
+        let primary = requests.first().ok_or(DiskError::InvalidPath)?.0;
+        let checks = self
+            .preflight_legacy_group(volume, object, disk_id, requests, owner.clone(), Arc::clone(&scope.budget))
+            .await?;
+        for (transaction, expected) in checks {
+            let state = self
+                .delete_recovery_settle_owned(
+                    volume,
+                    object,
+                    transaction,
+                    expected,
+                    DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id },
+                    owner.clone(),
+                )
+                .await?;
+            if state.state != DeleteRecoveryState::Absent || state.current_digest.is_some() {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+        }
+        self.delete_recovery_inspect_owned(volume, object, primary, owner).await
     }
 
     pub(super) async fn rollback_prepared_delete(
@@ -2984,6 +3258,9 @@ impl LocalDisk {
     ) -> Result<DeleteRecoveryInspection> {
         let owner = self.usage_watch_binding.owner(volume, owner);
         self.reject_multipart_delete_recovery_mutation(volume, object)?;
+        if let DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id } = action {
+            self.delete_residue_disk_id(Some(disk_id)).await?;
+        }
         if let Ok(root) = self.io_get_object_path(volume, object) {
             let tx_dir = root.join(transaction.to_string());
             let _ = take_prepared_delete_receipt(&tx_dir);
@@ -3066,11 +3343,20 @@ impl LocalDisk {
             self.delete_recovery_barrier(volume, object, transaction, "DECISION").await?;
             return self.delete_recovery_inspect_owned(volume, object, transaction, owner).await;
         }
-        if let DeleteRecoveryAction::AdoptCommit { authority } = &action {
+        if let DeleteRecoveryAction::AdoptCommit { authority } | DeleteRecoveryAction::AdoptMarkerAfterPurge { authority, .. } =
+            &action
+        {
             if authority.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
                 || authority.volume != volume
                 || authority.object != object
                 || authority.transaction != transaction
+            {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+            if let DeleteRecoveryAction::AdoptMarkerAfterPurge { purge, .. } = &action
+                && (observed.state != DeleteRecoveryState::Absent
+                    || observed.current_digest.is_none()
+                    || !crate::disk::matches_purged_source(authority, purge, &observed.current_versions))
             {
                 return Err(DiskError::OutdatedXLMeta);
             }
@@ -3129,7 +3415,9 @@ impl LocalDisk {
                 self.delete_recovery_barrier(volume, object, transaction, "DECISION").await?;
                 return self.delete_recovery_inspect_owned(volume, object, transaction, owner).await;
             }
-            if !authority.matches_adoption_source(&observed.current_versions) {
+            if matches!(action, DeleteRecoveryAction::AdoptCommit { .. })
+                && !authority.matches_adoption_source(&observed.current_versions)
+            {
                 return Err(DiskError::OutdatedXLMeta);
             }
             let root = self.io_get_object_path(volume, object)?;
@@ -3210,12 +3498,20 @@ impl LocalDisk {
                 return Ok(observed);
             }
         }
-        if action == DeleteRecoveryAction::DiscardLegacy {
-            let superseded_write_backup = observed.journal.is_none() && observed.commit_data_safe;
+        if matches!(
+            action,
+            DeleteRecoveryAction::DiscardLegacy | DeleteRecoveryAction::DiscardLegacyOnDisk { .. }
+        ) {
+            // A superseded write backup is only reclaimable by internal recovery.
+            let superseded_write_backup =
+                action == DeleteRecoveryAction::DiscardLegacy && observed.journal.is_none() && observed.commit_data_safe;
             if observed.state != DeleteRecoveryState::LegacyAmbiguous
                 || !(observed.explicit_delete_safe || superseded_write_backup)
             {
                 return Err(DiskError::FileCorrupt);
+            }
+            if let DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id } = action {
+                self.delete_residue_disk_id(Some(disk_id)).await?;
             }
             let root = self.io_get_object_path(volume, object)?;
             let rollback = root.join(transaction.to_string());
@@ -3386,7 +3682,9 @@ impl LocalDisk {
                     return Ok(inspected);
                 }
             }
-            DeleteRecoveryAction::FinishCommit => {
+            DeleteRecoveryAction::FinishCommit
+            | DeleteRecoveryAction::FinishReplacedMarker { .. }
+            | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
                 if !matches!(observed.state, DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished)
                     || !observed.commit_data_safe
                 {
@@ -3395,13 +3693,125 @@ impl LocalDisk {
                 if observed.state == DeleteRecoveryState::CommitFinished {
                     return Ok(observed);
                 }
+                let mut replacement_target = None;
+                if matches!(action, DeleteRecoveryAction::FinishCommit) && can_finish_below_markers(&observed) {
+                    let bytes = self.read_all(volume, &format!("{object}/{STORAGE_FORMAT_FILE}")).await?;
+                    if Some(digest(&bytes)) != observed.current_digest {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                    let mut merged = FileMeta::load(&bytes)?;
+                    let dirs = merged.delete_versions(&journal.requests)?;
+                    let id = journal.deleted_versions[0];
+                    let mut retained = observed
+                        .current_versions
+                        .iter()
+                        .filter(|v| v.version_id.unwrap_or_default() != id);
+                    if !dirs.into_iter().flatten().eq(journal.data_dirs.iter().copied()) {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                    for v in &merged.versions {
+                        if retained.next() != Some(&generation(v.into_fileinfo(volume, object, true)?)?) {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                    }
+                    if retained.next().is_some() {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                    replacement_target = Some(Some(Bytes::from(merged.marshal_msg()?)));
+                } else if !matches!(action, DeleteRecoveryAction::FinishCommit) {
+                    // Never replay TARGET over a later purge even when the
+                    // live metadata happens to equal the original again.
+                    let incarnation = journal
+                        .bucket_incarnation
+                        .filter(|id| !id.is_nil())
+                        .ok_or(DiskError::OutdatedXLMeta)?;
+                    let marker = crate::disk::marker_identity(journal, incarnation).ok_or(DiskError::OutdatedXLMeta)?;
+                    if let DeleteRecoveryAction::FinishReplacedMarker { successor } = &action {
+                        if !marker.version_id.unwrap_or_default().is_nil()
+                            || successor.deleted
+                            || !successor.version_id.unwrap_or_default().is_nil()
+                            || !matches!((successor.mod_time, marker.mod_time), (Some(next), Some(old)) if next > old)
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                    } else if let DeleteRecoveryAction::FinishSupersededMarker { purge } = &action {
+                        if purge.protocol_version != journal.protocol_version
+                            || purge.transaction.is_nil()
+                            || purge.transaction == transaction
+                            || purge.volume != volume
+                            || purge.object != object
+                            || purge.bucket_incarnation != Some(incarnation)
+                            || journal.predecessors.contains(&purge.transaction)
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let removed = crate::disk::superseded_marker_generation(purge, transaction, &marker)
+                            .ok_or(DiskError::OutdatedXLMeta)?;
+                        if removed != &marker {
+                            // Never accept a modified remote proof against a
+                            // different generation recorded by this drive.
+                            let local = self
+                                .delete_recovery_inspect_owned(volume, object, purge.transaction, owner.clone())
+                                .await?;
+                            if local.state != DeleteRecoveryState::Absent
+                                && local.journal.as_ref().is_none_or(|j| {
+                                    crate::disk::superseded_marker_generation(j, transaction, &marker) != Some(removed)
+                                })
+                            {
+                                return Err(DiskError::OutdatedXLMeta);
+                            }
+                        }
+                    }
+                    if journal.deleted_versions == [Uuid::nil()]
+                        && observed.current_digest.is_some()
+                        && observed.current_digest == journal.original_digest
+                    {
+                        // Adoption recorded the replacement but never published
+                        // it. Apply both decisions in memory before reclaiming
+                        // the old object's data. Never expose the purged marker.
+                        if !journal.matches_adoption_source(&observed.current_versions) {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let target = self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?;
+                        if Some(digest(&target)) != journal.target_digest {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let mut final_meta = FileMeta::load(&target)?;
+                        let mut versions = final_meta
+                            .versions
+                            .iter()
+                            .filter(|v| v.header.version_id.unwrap_or_default().is_nil());
+                        let local = versions.next().ok_or(DiskError::OutdatedXLMeta)?;
+                        if versions.next().is_some() || generation(local.into_fileinfo(volume, object, true)?)? != marker {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        final_meta.delete_versions(&[FileInfo {
+                            name: object.to_owned(),
+                            ..Default::default()
+                        }])?;
+                        replacement_target = Some(if final_meta.versions.is_empty() {
+                            None
+                        } else {
+                            Some(Bytes::from(final_meta.marshal_msg()?))
+                        });
+                    }
+                }
                 for dir in journal.data_dirs.iter().filter(|_| has_data_dir_work) {
                     self.reserve_version_delete_with_namespace_owner(volume, object, *dir, transaction, owner.clone())
                         .await?;
                 }
-                if observed.current_digest == journal.original_digest {
-                    if journal.target_digest.is_some() {
-                        let target = self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?;
+                if replacement_target.is_some()
+                    || (matches!(action, DeleteRecoveryAction::FinishCommit)
+                        && observed.current_digest == journal.original_digest)
+                {
+                    let target = match replacement_target {
+                        Some(combined) => combined,
+                        None if journal.target_digest.is_some() => {
+                            Some(self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?)
+                        }
+                        None => None,
+                    };
+                    if let Some(target) = target {
                         self.write_all_meta_with_namespace_owner(
                             volume,
                             &format!("{object}/{STORAGE_FORMAT_FILE}"),
@@ -3516,10 +3926,90 @@ impl LocalDisk {
                     return Ok(inspected);
                 }
             }
-            DeleteRecoveryAction::FinalizeCommit => {
-                if observed.state != DeleteRecoveryState::CommitFinished {
-                    return Err(DiskError::DiskOngoingReq);
-                }
+            DeleteRecoveryAction::FinalizeCommit | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. } => {
+                let retire = if let DeleteRecoveryAction::RollbackMarkersAfterPurge { successor, markers } = &action {
+                    Box::pin(async {
+                        // Verify the local successor before publishing anything. Never
+                        // copy xl.meta.bkp: it contains an already purged payload.
+                        let decision = self
+                            .delete_recovery_inspect_owned(volume, object, *successor, owner.clone())
+                            .await?;
+                        let purge = decision.journal.as_ref().ok_or(DiskError::OutdatedXLMeta)?;
+                        if observed.state != DeleteRecoveryState::NewPrepared
+                            || decision.state != DeleteRecoveryState::CommitFinished
+                            || !decision.commit_data_safe
+                            || !purge.predecessors.contains(&transaction)
+                            || purge.bucket_incarnation.is_none_or(|id| id.is_nil())
+                            || purge.bucket_incarnation != journal.bucket_incarnation
+                            || purge.target_digest.is_some()
+                            || !journal.data_dirs.is_empty()
+                            || markers.len() != journal.requests.len()
+                            || markers.len() < 2
+                            || markers.len() > 1000
+                            || observed.current_digest != decision.current_digest
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let mut meta = FileMeta::new();
+                        for marker in markers {
+                            let id = marker.version_id.filter(|v| !v.is_nil()).ok_or(DiskError::OutdatedXLMeta)?;
+                            if !marker.is_canonical_delete_marker()
+                                || !marker.mark_deleted
+                                || marker.tier_free_version()
+                                || marker
+                                    .delete_marker_incarnation()
+                                    .is_some_and(|id| Some(id) != journal.bucket_incarnation)
+                                || purge.deleted_versions.contains(&id)
+                                || !journal
+                                    .requests
+                                    .iter()
+                                    .any(|r| r.version_id == Some(id) && !r.deleted && !r.mark_deleted && !r.tier_free_version())
+                                || meta.delete_version(marker)?.is_some()
+                            {
+                                return Err(DiskError::OutdatedXLMeta);
+                            }
+                        }
+                        let restored = meta
+                            .versions
+                            .iter()
+                            .map(|v| generation(v.into_fileinfo(volume, object, true)?))
+                            .collect::<Result<Vec<_>>>()?;
+                        if restored.len() != markers.len()
+                            || restored.iter().any(|v| !v.deleted)
+                            || !journal.original_versions.iter().all(|v| {
+                                crate::disk::purges_generation(purge, v)
+                                    || (restored.contains(v) && crate::disk::purges_generation(journal, v))
+                            })
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        if observed.current_digest.is_none() {
+                            if observed.backup_digest.is_none() || observed.backup_digest != journal.original_digest {
+                                return Err(DiskError::OutdatedXLMeta);
+                            }
+                            self.write_all_meta_with_namespace_owner(
+                                volume,
+                                &format!("{object}/{STORAGE_FORMAT_FILE}"),
+                                Bytes::from(meta.marshal_msg()?),
+                                true,
+                                owner.clone(),
+                            )
+                            .await?;
+                        } else if observed.current_versions != restored {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        Ok::<_, DiskError>(())
+                    })
+                    .await?;
+                    // Keep the preparation until backup removal is durable. A retry
+                    // after publication recognizes exactly the same marker list.
+                    PREPARED
+                } else {
+                    if observed.state != DeleteRecoveryState::CommitFinished {
+                        return Err(DiskError::DiskOngoingReq);
+                    }
+                    DELETE_QUORUM_COMMITTED_FILE
+                };
                 let bucket_path = self.io_get_bucket_path(volume)?;
                 let mut file_leases = Vec::with_capacity(5);
                 for name in [
@@ -3529,11 +4019,14 @@ impl LocalDisk {
                     PREPARED,
                     FINISHED,
                 ] {
+                    if name == retire {
+                        continue;
+                    }
                     let path = rollback.join(name);
                     let lease = os::acquire_namespace_mutation_lease_with_owner(&path, owner.clone()).await;
                     file_leases.push((name, path, lease));
                 }
-                let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
+                let receipt_path = rollback.join(retire);
                 let receipt_lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, owner.clone()).await;
                 let prune_paths: Vec<_> = rollback
                     .ancestors()
@@ -3569,7 +4062,7 @@ impl LocalDisk {
                     }
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &receipt_path);
-                    // The receipt remains authoritative until proof removal is
+                    // The decision or preparation remains authoritative until proof removal is
                     // durable and the pinned directory still owns this path.
                     #[cfg(target_os = "linux")]
                     if let Some(fd) = &rollback_fd
@@ -3577,7 +4070,7 @@ impl LocalDisk {
                     {
                         return Err(DiskError::OutdatedXLMeta.into());
                     }
-                    unlink_child_file(rollback_fd.as_ref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path)?;
+                    unlink_child_file(rollback_fd.as_ref(), retire, &receipt_path)?;
                     drop(rollback_fd);
                     for (dir_path, _) in &prune_dirs {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
@@ -3717,10 +4210,16 @@ impl LocalDisk {
                     .await?;
                 }
             }
-            DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. } => {
+            DeleteRecoveryAction::AdoptCommit { .. }
+            | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+            | DeleteRecoveryAction::AdoptHistoricalMarker { .. } => {
                 return Err(DiskError::MethodNotAllowed);
             }
-            DeleteRecoveryAction::DiscardLegacy => return Err(DiskError::MethodNotAllowed),
+            DeleteRecoveryAction::DiscardLegacy
+            | DeleteRecoveryAction::DiscardLegacyOnDisk { .. }
+            | DeleteRecoveryAction::DiscardLegacyGroupOnDisk { .. } => {
+                return Err(DiskError::MethodNotAllowed);
+            }
         }
         self.delete_recovery_inspect_owned(volume, object, transaction, owner).await
     }
@@ -3739,7 +4238,7 @@ impl LocalDisk {
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<()>> {
-        self.try_fused_recoverable_delete_version_with_paths(volume, object, fi, opts, transaction, owner, None)
+        self.try_fused_recoverable_delete_version_with_paths(volume, object, fi, opts, transaction, owner, None, 1)
             .await
     }
 
@@ -3753,8 +4252,11 @@ impl LocalDisk {
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
         prevalidated_paths: Option<PrevalidatedDeleteContext>,
+        batch_width: usize,
     ) -> Result<Option<()>> {
         if !opts.recoverable_delete
+            || (fi.data_dir.is_some()
+                && rustfs_utils::http::metadata_compat::contains_key_str(&fi.metadata, crate::disk::SPLIT_DELETE_PROOF))
             || opts.undo_write
             || opts.expected_delete_marker.is_some()
             || pool_meta_native::is_object(&self.root, volume, object)
@@ -3786,7 +4288,8 @@ impl LocalDisk {
             }
         };
         let xl_path = path_join(&[file_path.as_path(), Path::new(STORAGE_FORMAT_FILE)]);
-        let destination = file_path.join(transaction.to_string());
+        let tx_name = transaction.to_string();
+        let destination = file_path.join(&tx_name);
         let staging_root = if cfg!(target_os = "linux") {
             self.io_root().join(RUSTFS_META_TMP_BUCKET)
         } else {
@@ -3801,15 +4304,19 @@ impl LocalDisk {
 
         let recovery_scope = recovery_operation_scope();
         let reserve = self.delete_reserve.clone();
-        let delete_log = self.delete_log.clone().filter(|_| sync);
-        let log_root = self.io_root().to_path_buf();
-        let log_lock = metadata_lock.clone();
+        let delete_log = self
+            .delete_log
+            .as_ref()
+            .filter(|_| sync)
+            .map(|log| (Arc::clone(log), self.io_root().to_path_buf()));
         type FusedStage1Outcome = Option<(Option<Uuid>, PathBuf, PreparedDeleteReceiptEntry)>;
         let publication_root = self.publication_root.clone();
+        let queued = Queued::capture();
         let res = os::run_blocking_namespace_operation_with_sync(
             lease,
             sync,
             move || -> std::io::Result<Result<FusedStage1Outcome>> {
+                let io = queued.start();
                 let _publication_root = publication_root;
                 #[cfg(unix)]
                 let file_path_dir = match preopened_dir {
@@ -3986,31 +4493,30 @@ impl LocalDisk {
                     } else {
                         None
                     };
-                    let mut prepared_to_sync = None;
-                    for (name, bytes) in [(TARGET, target.as_deref()), (PREPARED, Some(journal_raw.as_slice()))] {
-                        let Some(bytes) = bytes else {
-                            continue;
-                        };
+                    // Dirty both private files before the first data barrier so
+                    // the filesystem can write them back together. TARGET must
+                    // still be durable before either the log intent or activation.
+                    let write = |name: &str, bytes: &[u8]| -> std::io::Result<_> {
                         let file = create_and_write_child_file_in_dir(rollback_dir_fd.as_deref(), name, &staged_dir, bytes)?;
-                        if sync && !bytes.is_empty() {
-                            if name == TARGET {
-                                // The surviving head must be durable before publication in either protocol.
-                                file.sync_data()?;
-                            } else {
-                                prepared_to_sync = Some(file);
-                            }
-                        }
+                        Ok((sync && !bytes.is_empty()).then_some(file))
+                    };
+                    let target_to_sync = match target.as_deref() {
+                        Some(bytes) => write(TARGET, bytes)?,
+                        None => None,
+                    };
+                    let prepared_to_sync = write(PREPARED, &journal_raw)?;
+                    if let Some(file) = target_to_sync {
+                        io.barrier(DeleteBarrier::File, || file.sync_data())?;
                     }
                     #[cfg(test)]
                     preparation_io_fault::run(&destination)?;
                     Ok((staged, rollback_dir_fd, [backup_to_sync, prepared_to_sync]))
                 };
                 let private_stage = reserve.retry_after_enospc(&create_private_stage)?;
-                let tx_name = transaction.to_string();
                 // Occupied or unscanned transaction directories use the legacy protocol.
                 // Writes to private staging do not publish a transaction.
                 let logged = match delete_log.as_ref().filter(|_| destination_missing) {
-                    Some(log) => match (bucket_path.strip_prefix(&log_root), file_path.strip_prefix(&log_root)) {
+                    Some((log, log_root)) => match (bucket_path.strip_prefix(log_root), file_path.strip_prefix(log_root)) {
                         (Ok(bucket_dir), Ok(object_dir)) => {
                             let intent = delete_log::Intent {
                                 transaction,
@@ -4021,9 +4527,11 @@ impl LocalDisk {
                                 original: &buf,
                                 target: target.as_deref(),
                             };
-                            match log.log_intent(&intent, &log_lock)? {
+                            match log.log_intent(&intent, &metadata_lock)? {
                                 Some(lsn) => {
-                                    log.wait(lsn)?;
+                                    // Independent preparations may share the sync. Each key still
+                                    // waits for its own durable INTENT before changing the namespace.
+                                    io.barrier(DeleteBarrier::Log, || log.wait_for_batch(lsn, batch_width))?;
                                     Some((log, object_dir))
                                 }
                                 None => None,
@@ -4046,9 +4554,9 @@ impl LocalDisk {
                         #[cfg(test)]
                         preparation_io_fault::run(&destination.join(PREPARED))?;
                         for file in files.into_iter().flatten() {
-                            file.sync_data()?;
+                            io.barrier(DeleteBarrier::File, || file.sync_data())?;
                         }
-                        os::fsync_directory_handle_std(staged.path(), dir.as_deref())?;
+                        io.sync_dir(staged.path(), dir.as_deref())?;
                         Ok((staged, dir))
                     })?
                 } else {
@@ -4082,12 +4590,18 @@ impl LocalDisk {
                         return Err(err);
                     }
                     directory_published = true;
-                    let old_data_path = old_dir
-                        .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
-                        .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
-                    if barrier && let Err(err) = os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref()) {
-                        let _ = std::fs::remove_dir_all(&destination);
-                        return Err(err);
+                    let old_data_path = match (old_dir, old_data_dir_state) {
+                        (None, _) | (_, Some(false)) => None,
+                        (Some(uuid), exists) => {
+                            let name = uuid.to_string();
+                            let path = file_path.join(&name);
+                            exists.unwrap_or_else(|| path.is_dir()).then_some((name, path))
+                        }
+                    };
+                    if barrier {
+                        // The rename is visible even if its sync fails. Keep the
+                        // prepared journal and backup for rollback in that case.
+                        io.sync_dir(&file_path, file_path_dir.as_deref())?;
                     }
                     #[cfg(all(test, unix))]
                     fused_prepare_checkpoint::run(&file_path);
@@ -4101,8 +4615,8 @@ impl LocalDisk {
                             let marker =
                                 create_and_write_child_file_in_dir(old_dir_file.as_ref(), &reserved_name, &old_path, &[])?;
                             if barrier {
-                                marker.sync_all()?;
-                                os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?;
+                                io.barrier(DeleteBarrier::File, || marker.sync_all())?;
+                                io.sync_dir(&old_path, old_dir_file.as_ref())?;
                             }
                             Ok(())
                         });
@@ -4139,7 +4653,7 @@ impl LocalDisk {
                         } else {
                             (|| -> std::io::Result<()> {
                                 let staged_xl =
-                                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync))?;
+                                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync, &io))?;
                                 reserve.retry_after_enospc(|| {
                                     rename_into_dir_fd(staged_xl.path(), file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
                                 })
@@ -4167,13 +4681,13 @@ impl LocalDisk {
                         return Err(err);
                     }
                     if barrier {
-                        os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
+                        io.sync_dir(&file_path, file_path_dir.as_deref())?;
                     }
                     let had_old_data_dir = reserved_data_path.is_some();
                     if let Some((old_path, reserved_name, old_dir_file)) = reserved_data_path {
                         let recovery_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                         match rename_in_same_dir_fd_in_dir(old_dir_file.as_ref(), &reserved_name, &recovery_name, &old_path) {
-                            Ok(()) if barrier => os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?,
+                            Ok(()) if barrier => io.sync_dir(&old_path, old_dir_file.as_ref())?,
                             Ok(()) => {}
                             Err(err) if err.kind() == ErrorKind::NotFound => {}
                             Err(err) => return Err(err),
@@ -4269,7 +4783,7 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<(DeleteRecoveryJournal, bool, bool)>> {
         Ok(self
-            .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, None)
+            .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, None, 1)
             .await?
             .map(|(journal, sole, satisfied, _state)| (journal, sole, satisfied)))
     }
@@ -4281,15 +4795,16 @@ impl LocalDisk {
         transaction: Uuid,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        batch_width: usize,
     ) -> Result<Option<(DeleteRecoveryJournal, bool, bool, Option<LocalPublishedDeleteState>)>> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         if transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
+        let mut tx_buf = Uuid::encode_buffer();
+        let tx_name: &str = transaction.hyphenated().encode_lower(&mut tx_buf);
         let rollback_open_path = if volume != RUSTFS_META_MULTIPART_BUCKET {
-            self.io_get_object_open_path(volume, object)
-                .ok()
-                .map(|p| p.join(transaction.to_string()))
+            self.io_get_object_open_path(volume, object).ok().map(|p| p.join(tx_name))
         } else {
             None
         };
@@ -4340,7 +4855,11 @@ impl LocalDisk {
         .await?;
         let volume_guard = volume_lock.clone().read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
-        let rollback = root.join(transaction.to_string());
+        // The receipt cache normalizes aliases. Only reuse the lookup buffer
+        // when it names the same root as the validated entry.
+        let rollback = rollback_open_path
+            .filter(|path| path.parent() == Some(root.as_path()))
+            .unwrap_or_else(|| root.join(tx_name));
         let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
         let receipt_namespace_lock = os::lookup_namespace_mutation_lock(&receipt_path);
@@ -4362,10 +4881,12 @@ impl LocalDisk {
             });
         type PublishDeleteFastReturn = (DeleteRecoveryJournal, bool, bool, Option<(PathBuf, PublishedDeleteReceiptEntry)>);
         let publication_root = self.publication_root.clone();
+        let queued = Queued::capture();
         let res = os::run_blocking_namespace_operation_with_sync(
             lease,
             sync,
             move || -> std::io::Result<Result<Option<PublishDeleteFastReturn>>> {
+                let io = queued.start();
                 let _publication_root = publication_root;
                 if let Some((
                     journal_raw,
@@ -4400,11 +4921,7 @@ impl LocalDisk {
                     } else {
                         false
                     };
-                    if linked {
-                        if barrier {
-                            os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?;
-                        }
-                    } else {
+                    if !linked {
                         let tmp_receipt = staging_root.join(format!("receipt-{}.tmp", Uuid::new_v4()));
                         let receipt_bytes = format_commit_receipt_bytes(&journal_raw, false);
                         let write_res = (|| -> std::io::Result<()> {
@@ -4412,7 +4929,7 @@ impl LocalDisk {
                                 let mut file = std::fs::File::create(&tmp_receipt)?;
                                 std::io::Write::write_all(&mut file, &receipt_bytes)?;
                                 if barrier && !receipt_bytes.is_empty() {
-                                    file.sync_data()?;
+                                    io.barrier(DeleteBarrier::File, || file.sync_data())?;
                                 }
                                 #[cfg(test)]
                                 preparation_io_fault::run(&receipt_path)?;
@@ -4427,9 +4944,6 @@ impl LocalDisk {
                                     &receipt_path,
                                 )
                             })?;
-                            if barrier {
-                                os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?;
-                            }
                             Ok(())
                         })();
                         if let Err(err) = write_res {
@@ -4437,12 +4951,15 @@ impl LocalDisk {
                             return Err(err);
                         }
                     }
+                    if barrier {
+                        io.sync_dir(&rollback, rollback_dir_fd.as_deref())?;
+                    }
                     if let Some((log, relative)) = logged {
                         // The receipt's barrier: COMMIT is durable before the
                         // disk reports the receipt as published.
                         match log.log_commit(transaction, &relative)? {
-                            Some(lsn) => log.wait(lsn)?,
-                            None => os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?,
+                            Some(lsn) => io.barrier(DeleteBarrier::Log, || log.wait_for_batch(lsn, batch_width))?,
+                            None => io.sync_dir(&rollback, rollback_dir_fd.as_deref())?,
                         }
                     }
                     let published_entry = bucket_path.map(|bucket_path| {
@@ -4526,17 +5043,17 @@ impl LocalDisk {
                     }
                 }
                 let receipt = CommitReceipt {
-                    journal: journal.clone(),
+                    journal,
                     finished: false,
                 };
                 let receipt_bytes = serde_json::to_vec(&receipt).map_err(std::io::Error::other)?;
-                let staged = reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, sync))?;
+                let staged = reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, sync, &io))?;
                 os::record_native_publication(&receipt_path);
                 reserve.retry_after_enospc(|| std::fs::rename(staged.path(), &receipt_path))?;
                 if sync {
-                    os::fsync_dir_std(&rollback)?;
+                    io.sync_dir(&rollback, None)?;
                 }
-                Ok(Ok(Some((journal, sole_transaction, target_satisfied, None))))
+                Ok(Ok(Some((receipt.journal, sole_transaction, target_satisfied, None))))
             },
         )
         .await
@@ -4595,14 +5112,13 @@ impl LocalDisk {
         if transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
+        let tx_name = transaction.to_string();
         let direct_entry = published_state.as_mut().and_then(|s| s.entry.take());
         let cached_published = match direct_entry {
             Some(entry) => Some(entry),
             None => {
                 let rollback_open_path = if volume != RUSTFS_META_MULTIPART_BUCKET {
-                    self.io_get_object_open_path(volume, object)
-                        .ok()
-                        .map(|p| p.join(transaction.to_string()))
+                    self.io_get_object_open_path(volume, object).ok().map(|p| p.join(&tx_name))
                 } else {
                     None
                 };
@@ -4668,7 +5184,7 @@ impl LocalDisk {
                 .await?;
         let volume_guard = volume_lock.read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
-        let rollback = root.join(transaction.to_string());
+        let rollback = root.join(&tx_name);
         let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
         // A committed logged delete needs no cleanup barriers: until the
@@ -4699,7 +5215,11 @@ impl LocalDisk {
             claims.push(claim);
         }
 
-        let data_dirs = journal.data_dirs.clone();
+        let data_dirs = if cached_had_old_data_dir == Some(false) {
+            Vec::new()
+        } else {
+            journal.data_dirs.clone()
+        };
         let has_original = journal.original_digest.is_some();
         let has_target = journal.target_digest.is_some();
         let journal_for_receipt = cached_journal_raw.is_none().then(|| journal.clone());
@@ -4708,16 +5228,6 @@ impl LocalDisk {
         let lease =
             os::acquire_namespace_mutation_lease_with_lock_and_queue(&receipt_namespace_lock, self.blocking_queue.clone(), owner)
                 .await;
-        let prune_paths: Vec<_> = if has_target {
-            vec![rollback.clone()]
-        } else {
-            rollback
-                .ancestors()
-                .take_while(|dir| *dir != bucket_path.as_path() && dir.starts_with(&bucket_path))
-                .map(Path::to_path_buf)
-                .collect()
-        };
-
         let reserve = self.delete_reserve.clone();
         let publication_root = self.publication_root.clone();
         let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<()> {
@@ -4735,8 +5245,8 @@ impl LocalDisk {
                         serde_json::to_vec(&receipt).map_err(std::io::Error::other)?
                     }
                 };
-                let staged_receipt =
-                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, barrier))?;
+                let staged_receipt = reserve
+                    .retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, barrier, &Worker::default()))?;
                 os::record_native_publication(&receipt_path);
                 reserve.retry_after_enospc(|| std::fs::rename(staged_receipt.path(), &receipt_path))?;
                 if barrier {
@@ -4746,7 +5256,7 @@ impl LocalDisk {
             };
             let mut had_physical_data_dirs = false;
             let fast_cleanup = cached_journal_raw.is_some();
-            if cached_had_old_data_dir != Some(false) {
+            if !data_dirs.is_empty() {
                 let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
@@ -4897,11 +5407,14 @@ impl LocalDisk {
                 }
                 return Err(err);
             }
-            let tx_name = transaction.to_string();
-            for (idx, dir_path) in prune_paths.iter().enumerate() {
+            // Walk borrowed paths only as far as the first nonempty prefix.
+            for dir_path in rollback
+                .ancestors()
+                .take_while(|dir| *dir != bucket_path.as_path() && dir.starts_with(&bucket_path))
+            {
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, dir_path);
-                let rmdir_res = if idx == 0 && *dir_path == rollback {
+                let rmdir_res = if dir_path == rollback {
                     let r = rmdir_child_dir(file_path_dir.as_deref(), &tx_name, dir_path);
                     drop(file_path_dir.take());
                     r
@@ -4915,10 +5428,13 @@ impl LocalDisk {
                     }
                     if !is_benign_object_rmdir_error(&err) {
                         return Err(std::io::Error::other(FileAccessDeniedWithContext {
-                            path: dir_path.clone(),
+                            path: dir_path.to_path_buf(),
                             source: err,
                         }));
                     }
+                }
+                if has_target {
+                    break;
                 }
             }
             // A cancelled async waiter cannot strand the completed cleanup
@@ -4960,50 +5476,38 @@ impl LocalDisk {
         let concurrency = prepared_delete_batch_concurrency(items.iter().map(|item| item.object.as_str()));
         let mut results: Vec<Option<PreparedDeletePublishEntry>> = (0..items.len()).map(|_| None).collect();
         let mut work_limit_exceeded = false;
-        let outcomes: Vec<_> = if concurrency > 1 {
-            futures::stream::iter((0..items.len()).map(|idx: usize| {
-                let item = &items[idx];
-                let namespace_owner = namespace_owner.clone();
-                let work_budget = work_budget.clone();
-                async move {
-                    let res = self
-                        .try_publish_prepared_delete_local_with_budget(
-                            volume,
-                            &item.object,
-                            item.transaction,
-                            namespace_owner,
-                            work_budget,
-                        )
-                        .await;
-                    (idx, res)
-                }
-            }))
-            .buffer_unordered(concurrency)
-            .collect()
-            .await
-        } else {
-            let mut sequential = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                let res = self
+        // Put completed receipts straight into their original slots. A limit
+        // of one retains alias ordering. Always drain the batch on errors.
+        let mut invalid_path = false;
+        let mut publications = futures::stream::iter((0..items.len()).map(|idx| {
+            let item = &items[idx];
+            let owner = namespace_owner.clone();
+            let budget = work_budget.clone();
+            async move {
+                let outcome = self
                     .try_publish_prepared_delete_local_with_budget(
                         volume,
                         &item.object,
                         item.transaction,
-                        namespace_owner.clone(),
-                        work_budget.clone(),
+                        owner,
+                        budget,
+                        concurrency.min(items.len()),
                     )
                     .await;
-                sequential.push((idx, res));
+                (idx, outcome)
             }
-            sequential
-        };
-        for (idx, outcome) in outcomes {
+        }))
+        .buffer_unordered(concurrency);
+        while let Some((idx, outcome)) = publications.next().await {
             match outcome {
                 Ok(entry) => results[idx] = entry,
-                Err(DiskError::InvalidPath) => return Err(DiskError::InvalidPath),
+                Err(DiskError::InvalidPath) => invalid_path = true,
                 Err(DiskError::DeleteRecoveryWorkLimit) => work_limit_exceeded = true,
                 Err(_) => {}
             }
+        }
+        if invalid_path {
+            return Err(DiskError::InvalidPath);
         }
         Ok(PreparedDeleteBatchPublishOutcome {
             results,
@@ -6009,7 +6513,7 @@ mod tests {
             "missing-version",
             "delete-evidence",
         ] {
-            let (_temp, disk, _, _) = fixture().await;
+            let (_temp, mut disk, _, _) = fixture().await;
             let root = disk.io_get_object_path("recovery", "object").expect("object path");
             let transaction = Uuid::new_v4();
             let id = if shape == "versioned" { Uuid::new_v4() } else { Uuid::nil() };
@@ -6100,6 +6604,20 @@ mod tests {
                 "{shape}: the residue stays discoverable until the set decides"
             );
 
+            if shape == "superseded" {
+                let disk_id = format_delete_residue_fixture(&mut disk).await;
+                let rejected = disk
+                    .settle_delete_transaction(
+                        "recovery",
+                        "object",
+                        transaction,
+                        state.fingerprint,
+                        DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id },
+                    )
+                    .await;
+                assert!(matches!(rejected, Err(DiskError::FileCorrupt)));
+                assert_eq!(fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP)).await.unwrap(), backup_bytes);
+            }
             let discarded = disk
                 .settle_delete_transaction(
                     "recovery",
@@ -6612,11 +7130,39 @@ mod tests {
         }
     }
 
+    // Native publication history and pending delete failpoints outlive individual fixtures.
+    // Run tests that need an empty registry without resetting the state of other tests.
+    #[cfg(unix)]
+    fn ran_in_fresh_process(test: &str) -> bool {
+        const CHILD: &str = "RUSTFS_TEST_DELETE_RECOVERY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg(format!("disk::local::delete_recovery::tests::{test}"))
+            .arg("--test-threads=1")
+            .env(CHILD, "1")
+            .output()
+            .expect("run delete recovery test in a fresh process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{test} must run exactly once: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn delete_recovery_existing_activation_records_native_publication_before_rename() {
         use crate::disk::os::prepared_publication_test_hooks as hooks;
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        if ran_in_fresh_process("delete_recovery_existing_activation_records_native_publication_before_rename") {
+            return;
+        }
 
         let _mode = durability_mode_override::set(DurabilityMode::Strict);
         let (_temp, disk, _, original) = fixture().await;
@@ -6699,6 +7245,60 @@ mod tests {
             .expect("retry can settle failed activation");
         assert_eq!(restored.state, DeleteRecoveryState::Absent);
         assert_eq!(fs::read(root.join(STORAGE_FORMAT_FILE)).await.expect("settled head"), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_delete_publish_directory_sync_failure_cannot_return_a_receipt() {
+        for mode in [DurabilityMode::Strict, DurabilityMode::FileSync] {
+            let _mode = durability_mode_override::set(mode);
+            let (_temp, disk, _, original) = fixture().await;
+            let tx = Uuid::new_v4();
+            let root = disk.io_get_object_path("recovery", "object").expect("object path");
+            let rollback = root.join(tx.to_string());
+            let errors = disk
+                .delete_versions_recoverable(
+                    "recovery",
+                    vec![FileInfoVersions {
+                        name: "object".to_owned(),
+                        versions: vec![request()],
+                        ..Default::default()
+                    }],
+                    DeleteOptions {
+                        old_data_dir: Some(tx),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert_eq!(errors, [None]);
+            os::fsync_dir_recorder::set_failure(&rollback, ErrorKind::Other);
+            let items = [crate::disk::PreparedDeleteBatchItem {
+                object: "object".to_owned(),
+                transaction: tx,
+            }];
+            let outcome = disk
+                .try_publish_prepared_delete_batch_local_with_budget("recovery", &items, None, None)
+                .await
+                .expect("return the per-key failure");
+            assert!(
+                os::fsync_dir_recorder::take_failure(&rollback).is_none(),
+                "receipt barrier must run in {mode:?}"
+            );
+            assert!(outcome.results[0].is_none(), "a visible receipt is not a durable vote");
+            assert!(take_published_delete_receipt(&rollback).is_none());
+            assert!(rollback.join(PREPARED).is_file());
+            assert_eq!(
+                fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP))
+                    .await
+                    .expect("rollback evidence"),
+                original
+            );
+            let retry = disk
+                .try_publish_prepared_delete_batch_local_with_budget("recovery", &items, None, None)
+                .await
+                .expect("uncached retry");
+            assert!(retry.results[0].is_some(), "retry must publish after the barrier succeeds");
+        }
     }
 
     #[cfg(unix)]
@@ -6973,6 +7573,28 @@ mod tests {
             "planned target must match the unchanged mutation loop"
         );
         inspected
+    }
+
+    #[tokio::test]
+    async fn batch_delete_publish_drains_later_receipts_after_invalid_input() {
+        let (_temp, disk, _, _) = fixture().await;
+        let tx = Uuid::new_v4();
+        let _prepared = apply(&disk, tx).await;
+        // Repeated names force serial execution. The invalid first item must
+        // not cancel the already admitted publication of the second one.
+        let items = [Uuid::nil(), tx].map(|transaction| crate::disk::PreparedDeleteBatchItem {
+            object: "object".to_owned(),
+            transaction,
+        });
+        let result = disk
+            .try_publish_prepared_delete_batch_local_with_budget("recovery", &items, None, None)
+            .await;
+        assert!(matches!(result, Err(DiskError::InvalidPath)));
+        let root = disk.io_get_object_path("recovery", "object").expect("object path");
+        let receipt = fs::read(root.join(tx.to_string()).join(DELETE_QUORUM_COMMITTED_FILE))
+            .await
+            .expect("second receipt");
+        assert_eq!(parse_commit_receipt(&receipt).expect("valid receipt").journal.transaction, tx);
     }
 
     #[tokio::test]
@@ -7605,6 +8227,203 @@ mod tests {
         }
     }
 
+    async fn format_delete_residue_fixture(disk: &mut LocalDisk) -> Uuid {
+        disk.endpoint.set_idx = 0;
+        disk.endpoint.disk_idx = 0;
+        let mut format = FormatV3::new(1, 1);
+        format.erasure.this = format.erasure.sets[0][0];
+        fs::create_dir_all(disk.io_format_path.parent().expect("format directory"))
+            .await
+            .unwrap();
+        fs::write(&disk.io_format_path, format.to_json().expect("disk format"))
+            .await
+            .unwrap();
+        format.erasure.this
+    }
+
+    #[tokio::test]
+    async fn delete_residue_group_projects_only_unambiguous_external_data_directories() {
+        for shared in [false, true] {
+            let (_temp, mut disk, _, inline) = fixture().await;
+            let disk_id = format_delete_residue_fixture(&mut disk).await;
+            let first = Uuid::from_u128(1);
+            let second = Uuid::from_u128(2);
+            let data_id = Uuid::new_v4();
+            let external = test_meta(test_file_info("object", Uuid::nil(), Some(data_id), None));
+            let root = legacy_fixture(&disk, &external, first).await;
+            let sibling = root.join(second.to_string());
+            fs::create_dir(&sibling).await.unwrap();
+            fs::write(sibling.join(STORAGE_FORMAT_FILE_BACKUP), if shared { &external } else { &inline })
+                .await
+                .unwrap();
+            let selected = root.join(data_id.to_string());
+            let unrelated = root.join(Uuid::new_v4().to_string());
+            for dir in [&selected, &unrelated] {
+                fs::create_dir(dir).await.unwrap();
+                fs::write(dir.join("part.1"), b"x").await.unwrap();
+            }
+            let head = disk.inspect_delete_transaction("recovery", "object", first).await.unwrap();
+            let tail = disk.inspect_delete_transaction("recovery", "object", second).await.unwrap();
+            assert!(head.explicit_delete_safe && tail.explicit_delete_safe);
+            let request = crate::disk::BoundedDeleteRecoverySettlement {
+                object: "object".to_owned(),
+                transaction: first,
+                expected_fingerprint: head.fingerprint,
+                action: DeleteRecoveryAction::DiscardLegacyGroupOnDisk {
+                    disk_id,
+                    siblings: vec![(second, tail.fingerprint)],
+                },
+                max_entries: 65536,
+            };
+            let preview = disk.probe_legacy_discard_group("recovery", request.clone()).await;
+            assert_eq!(fs::read(selected.join("part.1")).await.unwrap(), b"x");
+            let result = disk.settle_delete_transaction_bounded("recovery", request, None).await;
+            if shared {
+                assert!(matches!(preview, Err(DiskError::FileCorrupt)));
+                assert!(matches!(result, Err(DiskError::FileCorrupt)));
+                assert_eq!(fs::read(selected.join("part.1")).await.unwrap(), b"x");
+            } else {
+                assert!(preview.expect("unique owners can be previewed") > 0);
+                result.expect("unique data ownership");
+                assert!(!selected.exists());
+            }
+            assert_eq!(fs::read(unrelated.join("part.1")).await.unwrap(), b"x");
+            for tx in [first, second] {
+                assert_eq!(root.join(tx.to_string()).join(STORAGE_FORMAT_FILE_BACKUP).exists(), shared);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_residue_group_preflights_all_members_and_rejects_unbound_or_stale_work() {
+        let (_temp, mut disk, _, original) = fixture().await;
+        let disk_id = format_delete_residue_fixture(&mut disk).await;
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let root = legacy_fixture(&disk, &original, first).await;
+        let sibling = root.join(second.to_string());
+        fs::create_dir(&sibling).await.unwrap();
+        fs::write(sibling.join(STORAGE_FORMAT_FILE_BACKUP), &original).await.unwrap();
+        let head = disk.inspect_delete_transaction("recovery", "object", first).await.unwrap();
+        let tail = disk.inspect_delete_transaction("recovery", "object", second).await.unwrap();
+        assert!(head.explicit_delete_safe && tail.explicit_delete_safe);
+        let request = |disk_id, siblings, max_entries| crate::disk::BoundedDeleteRecoverySettlement {
+            object: "object".to_owned(),
+            transaction: first,
+            expected_fingerprint: head.fingerprint,
+            action: DeleteRecoveryAction::DiscardLegacyGroupOnDisk { disk_id, siblings },
+            max_entries,
+        };
+        let valid = || request(disk_id, vec![(second, tail.fingerprint)], 65536);
+        let unbounded = disk
+            .settle_delete_transaction("recovery", "object", first, head.fingerprint, valid().action)
+            .await;
+        assert!(matches!(unbounded, Err(DiskError::InvalidPath)));
+        for siblings in [
+            vec![],
+            vec![(first, head.fingerprint)],
+            vec![(Uuid::nil(), tail.fingerprint)],
+            vec![(second, tail.fingerprint); 2],
+            (2_u128..258).map(|id| (Uuid::from_u128(id), tail.fingerprint)).collect(),
+        ] {
+            let result = disk
+                .settle_delete_transaction_bounded("recovery", request(disk_id, siblings, 65536), None)
+                .await;
+            assert!(matches!(result, Err(DiskError::InvalidPath)));
+        }
+        let mut stale = tail.fingerprint;
+        stale[0] ^= 1;
+        for refused in [
+            request(Uuid::new_v4(), vec![(second, tail.fingerprint)], 65536),
+            request(disk_id, vec![(second, stale)], 65536),
+            request(disk_id, vec![(second, tail.fingerprint), (Uuid::from_u128(3), [0; 32])], 65536),
+        ] {
+            let result = disk.settle_delete_transaction_bounded("recovery", refused, None).await;
+            assert!(matches!(result, Err(DiskError::OutdatedXLMeta)));
+        }
+        let limited = request(disk_id, vec![(second, tail.fingerprint)], 1);
+        assert!(matches!(
+            disk.probe_legacy_discard_group("recovery", limited.clone()).await,
+            Err(DiskError::DeleteRecoveryWorkLimit)
+        ));
+        assert!(matches!(
+            disk.settle_delete_transaction_bounded("recovery", limited, None).await,
+            Err(DiskError::DeleteRecoveryWorkLimit)
+        ));
+        let extra = root.join(Uuid::from_u128(3).to_string());
+        fs::create_dir(&extra).await.unwrap();
+        fs::write(extra.join(STORAGE_FORMAT_FILE_BACKUP), &original).await.unwrap();
+        assert!(matches!(
+            disk.settle_delete_transaction_bounded("recovery", valid(), None).await,
+            Err(DiskError::OutdatedXLMeta)
+        ));
+        for id in [first, second, Uuid::from_u128(3)] {
+            assert_eq!(
+                fs::read(root.join(id.to_string()).join(STORAGE_FORMAT_FILE_BACKUP))
+                    .await
+                    .unwrap(),
+                original
+            );
+        }
+        fs::remove_dir_all(extra).await.unwrap();
+        let reply = disk
+            .settle_delete_transaction_bounded("recovery", valid(), None)
+            .await
+            .expect("complete group");
+        assert!(reply.visited > 0 && reply.visited <= 65536);
+        assert!(!root.join(first.to_string()).exists());
+        assert!(!sibling.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_residue_discard_rechecks_format_and_fingerprint_before_mutation() {
+        let (_temp, mut disk, _info, original) = fixture().await;
+        let previous = format_delete_residue_fixture(&mut disk).await;
+        let transaction = Uuid::new_v4();
+        let root = legacy_fixture(&disk, &original, transaction).await;
+        let rollback = root.join(transaction.to_string());
+        fs::write(rollback.join(DELETE_QUORUM_COMMITTED_FILE), []).await.unwrap();
+        let state = disk
+            .inspect_delete_transaction("recovery", "object", transaction)
+            .await
+            .unwrap();
+        assert!(state.explicit_delete_safe);
+        assert_eq!(disk.delete_residue_disk_id(None).await.unwrap(), previous);
+        let current = format_delete_residue_fixture(&mut disk).await;
+        let mut stale = state.fingerprint;
+        stale[0] ^= 1;
+        for (disk_id, fingerprint) in [
+            (previous, state.fingerprint),
+            (Uuid::nil(), state.fingerprint),
+            (current, stale),
+        ] {
+            let rejected = disk
+                .settle_delete_transaction(
+                    "recovery",
+                    "object",
+                    transaction,
+                    fingerprint,
+                    DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id },
+                )
+                .await;
+            assert!(matches!(rejected, Err(DiskError::OutdatedXLMeta)));
+            assert_eq!(fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP)).await.unwrap(), original);
+            assert!(rollback.join(DELETE_QUORUM_COMMITTED_FILE).is_file());
+        }
+        let cleared = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                state.fingerprint,
+                DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id: current },
+            )
+            .await
+            .expect("current disk and fingerprint");
+        assert_eq!(cleared.state, DeleteRecoveryState::Absent);
+        assert!(!rollback.exists());
+    }
+
     #[tokio::test]
     async fn delete_recovery_explicit_legacy_discard_accepts_old_empty_receipt() {
         let (_temp, disk, _info, original) = fixture().await;
@@ -7683,6 +8502,9 @@ mod tests {
         use rustfs_heal_contracts::heal_channel::HealOpts;
 
         let (_dirs, store) = isolated_store_over_temp_disks().await;
+        // Only the explicit recovery below should own the rename hook and advance the generation.
+        store.background_cancel_token().expect("fixture background token").cancel();
+        tokio::task::yield_now().await;
         init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         let bucket = "recover-owned-timeout";
         store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
@@ -8287,7 +9109,12 @@ mod tests {
                     fs::remove_file(data.join(&old)).await.expect("replace marker");
                     fs::create_dir(data.join(&old)).await.expect("marker is not a regular file");
                 }
-                "child" => fs::create_dir(data.join("child")).await.expect("UUID-prefix descendant"),
+                "child" => {
+                    fs::create_dir(data.join("child")).await.expect("UUID-prefix descendant");
+                    fs::write(data.join("child").join(STORAGE_FORMAT_FILE), b"descendant metadata")
+                        .await
+                        .expect("descendant object");
+                }
                 "metadata" => fs::write(data.join(STORAGE_FORMAT_FILE), b"child metadata")
                     .await
                     .expect("UUID-prefix object"),
@@ -8312,6 +9139,28 @@ mod tests {
                 "shape={shape}"
             );
             assert!(data.join(old).exists(), "reservation survives failed preflight");
+            if shape != "no-proof" {
+                assert!(
+                    data.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"))
+                        .is_file(),
+                    "current proof survives failed preflight: {shape}"
+                );
+            }
+            match shape {
+                "child" => assert_eq!(
+                    fs::read(data.join("child").join(STORAGE_FORMAT_FILE))
+                        .await
+                        .expect("descendant survives"),
+                    b"descendant metadata"
+                ),
+                "metadata" => assert_eq!(
+                    fs::read(data.join(STORAGE_FORMAT_FILE))
+                        .await
+                        .expect("prefix object survives"),
+                    b"child metadata"
+                ),
+                _ => {}
+            }
         }
     }
 
@@ -10750,6 +11599,55 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn delete_log_independent_batch_prepares_both_keys_in_one_durable_extent() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (temp, mut disk, _, original) = fixture().await;
+        // The test deadline is shorter than the collection timeout. Only the
+        // actual two-key width can close this group without waiting for a timer.
+        disk.delete_log =
+            super::super::delete_log::DeleteLog::open_with(disk.io_root(), true, 1 << 20, Duration::from_secs(10), None)
+                .expect("open delete log");
+        let second = temp.path().join("recovery/second");
+        fs::create_dir(&second).await.expect("second key");
+        fs::write(second.join(STORAGE_FORMAT_FILE), original)
+            .await
+            .expect("second metadata");
+        let transaction = Uuid::new_v4();
+        let keys = ["object", "second"];
+        let groups = keys
+            .into_iter()
+            .map(|name| FileInfoVersions {
+                name: name.to_owned(),
+                versions: vec![FileInfo {
+                    name: name.to_owned(),
+                    ..request()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let options = DeleteOptions {
+            recoverable_delete: true,
+            old_data_dir: Some(transaction),
+            ..Default::default()
+        };
+        let errors = tokio::time::timeout(
+            Duration::from_secs(5),
+            disk.delete_versions_with_namespace_owner("recovery", groups, options, None),
+        )
+        .await
+        .expect("both intents close the group");
+        assert_eq!(errors, vec![None, None]);
+        let log = disk.delete_log.as_ref().expect("enabled log");
+        assert_eq!(log.syncs_for_test(), 2, "one record and one extent sync");
+        for key in keys {
+            let relative = Path::new("recovery").join(key);
+            assert_eq!(log.state(transaction, &relative), Some(false));
+            assert!(!temp.path().join(relative).join(STORAGE_FORMAT_FILE).exists());
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn delete_log_replay_waits_for_disk_slot_validation() {
@@ -10890,6 +11788,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn delete_log_prepare_failure_leaves_only_owned_recovery_evidence() {
+        if ran_in_fresh_process("delete_log_prepare_failure_leaves_only_owned_recovery_evidence") {
+            return;
+        }
+
         let _mode = durability_mode_override::set(DurabilityMode::Strict);
         for fail_after_publication in [false, true] {
             let (temp, disk, info, root, data_dir, original) = logged_delete_fixture(true).await;
@@ -12124,7 +13026,7 @@ mod tests {
             Some(())
         );
         let (journal1, sole1, satisfied1, state1) = disk
-            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx1, None, None)
+            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx1, None, None, 1)
             .await
             .expect("publish tx1")
             .expect("tx1 satisfied");
@@ -12163,7 +13065,7 @@ mod tests {
             Some(())
         );
         let (journal2, sole2, satisfied2, state2) = disk
-            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx2, None, None)
+            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx2, None, None, 1)
             .await
             .expect("publish tx2")
             .expect("tx2 satisfied");
@@ -12205,18 +13107,37 @@ mod tests {
             ..Default::default()
         };
         let tx = Uuid::new_v4();
-        let keys = ["batch/k0", "batch/k1", "batch/k2", "batch/k3"];
+        let keys = ["batch/empty/k0", "batch/keep/k1", "batch/keep/k2", "batch/empty/k3"];
+        let sibling = disk.io_get_object_path("recovery", "batch/keep/live").expect("live sibling");
+        fs::create_dir_all(&sibling).await.expect("create live sibling");
+        fs::write(sibling.join(STORAGE_FORMAT_FILE), &bytes)
+            .await
+            .expect("seed live sibling");
+        let mut groups = Vec::new();
         for key in keys {
             let root = disk.io_get_object_path("recovery", key).expect("object path");
             fs::create_dir_all(&root).await.expect("create object dir");
             fs::write(root.join(STORAGE_FORMAT_FILE), &bytes).await.expect("seed xl.meta");
-            assert_eq!(
-                disk.try_fused_recoverable_delete_version("recovery", key, &info, &opts, tx, None)
-                    .await
-                    .expect("prepare batch key"),
-                Some(())
-            );
+            groups.push(FileInfoVersions {
+                name: key.to_owned(),
+                versions: vec![FileInfo {
+                    name: key.to_owned(),
+                    ..request()
+                }],
+                ..Default::default()
+            });
         }
+        let errors = disk
+            .delete_versions_recoverable(
+                "recovery",
+                groups,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(errors, vec![None; keys.len()]);
 
         let pub_items: Vec<_> = keys
             .iter()
@@ -12232,6 +13153,7 @@ mod tests {
             .expect("batch publish");
         assert!(!pub_outcome.work_limit_exceeded);
         assert_eq!(pub_outcome.results.len(), keys.len());
+        assert_eq!(budget.remaining(), 1024, "prepared receipts must avoid rescanning every key");
 
         let mut finish_items = Vec::with_capacity(keys.len());
         let mut states = Vec::with_capacity(keys.len());
@@ -12257,6 +13179,9 @@ mod tests {
             .expect("batch finalize");
         assert!(!fin_outcome.work_limit_exceeded);
         assert_eq!(fin_outcome.results, vec![true; keys.len()]);
+        let empty_prefix = disk.io_get_object_path("recovery", "batch/empty").expect("pruned prefix");
+        assert!(!fs::try_exists(empty_prefix).await.expect("inspect empty prefix"));
+        assert_eq!(fs::read(sibling.join(STORAGE_FORMAT_FILE)).await.expect("read live sibling"), bytes);
 
         // Verify uncached directory scan enforces DeleteRecoveryWorkBudget and sets work_limit_exceeded.
         let uncached_key = "batch/uncached";

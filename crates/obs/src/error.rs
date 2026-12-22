@@ -60,16 +60,42 @@ pub enum TelemetryError {
     BuildMetricExporter(String),
     #[error("Log exporter build failed: {0}")]
     BuildLogExporter(String),
-    #[error("RUSTFS_OBS_TLS_CA_FILE must be an absolute path")]
+    #[error("RUSTFS_OBS_TLS_CA_FILE (or OTEL_EXPORTER_OTLP_CERTIFICATE) must be an absolute path")]
     OtlpTlsCaPathNotAbsolute,
-    #[error("Failed to read RUSTFS_OBS_TLS_CA_FILE")]
+    #[error("Failed to read RUSTFS_OBS_TLS_CA_FILE (or OTEL_EXPORTER_OTLP_CERTIFICATE)")]
     OtlpTlsCaRead(#[source] std::io::Error),
-    #[error("RUSTFS_OBS_TLS_CA_FILE does not contain a PEM certificate")]
+    #[error("RUSTFS_OBS_TLS_CA_FILE (or OTEL_EXPORTER_OTLP_CERTIFICATE) does not contain a PEM certificate")]
     OtlpTlsCaEmpty,
-    #[error("RUSTFS_OBS_TLS_CA_FILE does not contain a valid PEM certificate")]
+    #[error("RUSTFS_OBS_TLS_CA_FILE (or OTEL_EXPORTER_OTLP_CERTIFICATE) does not contain a valid PEM certificate")]
     OtlpTlsCaInvalid,
-    #[error("Failed to parse RUSTFS_OBS_TLS_CA_FILE as a PEM certificate bundle")]
+    #[error("Failed to parse RUSTFS_OBS_TLS_CA_FILE (or OTEL_EXPORTER_OTLP_CERTIFICATE) as a PEM certificate bundle")]
     OtlpTlsCaParse(#[source] reqwest::Error),
+    #[error("RUSTFS_OBS_TLS_CLIENT_CERT_FILE (or OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE) must be an absolute path")]
+    OtlpTlsClientCertPathNotAbsolute,
+    #[error("Failed to read RUSTFS_OBS_TLS_CLIENT_CERT_FILE (or OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE)")]
+    OtlpTlsClientCertRead(#[source] std::io::Error),
+    #[error("RUSTFS_OBS_TLS_CLIENT_CERT_FILE (or OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE) does not contain a PEM certificate")]
+    OtlpTlsClientCertEmpty,
+    #[error(
+        "RUSTFS_OBS_TLS_CLIENT_CERT_FILE (or OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE) does not contain a valid PEM certificate"
+    )]
+    OtlpTlsClientCertInvalid,
+    #[error(
+        "Failed to parse RUSTFS_OBS_TLS_CLIENT_CERT_FILE (or OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE) as a PEM certificate bundle"
+    )]
+    OtlpTlsClientCertParse(#[source] reqwest::Error),
+    #[error("RUSTFS_OBS_TLS_CLIENT_KEY_FILE (or OTEL_EXPORTER_OTLP_CLIENT_KEY) must be an absolute path")]
+    OtlpTlsClientKeyPathNotAbsolute,
+    #[error("Failed to read RUSTFS_OBS_TLS_CLIENT_KEY_FILE (or OTEL_EXPORTER_OTLP_CLIENT_KEY)")]
+    OtlpTlsClientKeyRead(#[source] std::io::Error),
+    #[error("RUSTFS_OBS_TLS_CLIENT_KEY_FILE (or OTEL_EXPORTER_OTLP_CLIENT_KEY) does not contain a PEM private key")]
+    OtlpTlsClientKeyEmpty,
+    #[error(
+        "RUSTFS_OBS_TLS_CLIENT_CERT_FILE and RUSTFS_OBS_TLS_CLIENT_KEY_FILE (or OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE and OTEL_EXPORTER_OTLP_CLIENT_KEY) must be configured together"
+    )]
+    OtlpTlsClientIdentityIncomplete,
+    #[error("Failed to parse the OTLP TLS client certificate and key as a PEM identity")]
+    OtlpTlsClientIdentityParse(#[source] reqwest::Error),
     #[error("Failed to build OTLP HTTP client")]
     BuildOtlpHttpClient(#[source] reqwest::Error),
     #[error("Install metrics recorder failed: {0}")]

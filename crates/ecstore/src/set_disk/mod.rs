@@ -1242,6 +1242,8 @@ mod core;
 #[cfg(test)]
 pub(crate) use core::io_primitives::disk_call_counters;
 #[cfg(test)]
+pub(crate) use core::io_primitives::rename_fault_injection;
+#[cfg(test)]
 pub(crate) use core::io_primitives::{ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, rename_fanout_barrier};
 pub(crate) use core::read_budget;
 mod ctx;
@@ -1264,7 +1266,18 @@ pub(crate) use ops::hermetic_set_disks_isolated;
 #[cfg(test)]
 pub(crate) use ops::multipart::NewMultipartUploadCommitObservation;
 #[cfg(feature = "fuzzing")]
+pub use ops::multipart::fuzz_evaluate_list_parts_quorum;
+#[cfg(feature = "fuzzing")]
 pub use ops::multipart::multipart_object_checksum_record;
+#[cfg(test)]
+pub(crate) use ops::object::replication_writeback_metadata;
+
+/// Exercise the production historical-delete decoder on a single backup.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_historical_delete_backup(raw: &[u8]) -> bool {
+    ops::delete_recovery::historical_null_version(raw, "bucket", "key", Uuid::nil())
+        .is_some_and(|info| !info.deleted && info.inline_data())
+}
 
 /// Resolve a synthetic metadata fanout with the production set quorum reducer.
 ///

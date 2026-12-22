@@ -318,6 +318,7 @@ impl ECStore {
                 .as_ref()
                 .and_then(|signal| attach_rebalance_run_signal_test_fence(rebalance_id.as_ref(), signal));
 
+            use crate::core::pools::MovementExpiry;
             let mut rebalanced: usize = 0;
             let mut expired: usize = 0;
             let mut cleanup_preflight_allowed_missing = Vec::new();
@@ -329,11 +330,11 @@ impl ECStore {
                 // A tier free version is not an object version: lifecycle rules and
                 // the delete-marker policy do not apply to it.
                 let tier_free_version = version.tier_free_version();
-                let expired_by_lifecycle = if tier_free_version {
-                    false
+                let expiry = if tier_free_version {
+                    MovementExpiry::Keep
                 } else {
-                    run_guard.ensure_held("rebalance lifecycle mutation")?;
-                    let lifecycle_result = crate::core::pools::should_skip_lifecycle_for_data_movement(
+                    run_guard.ensure_held("rebalance lifecycle evaluation")?;
+                    let lifecycle_result = crate::core::pools::evaluate_data_movement_expiry(
                         self.clone(),
                         &bucket,
                         version,
@@ -344,11 +345,15 @@ impl ECStore {
                         lock_lost_signal.clone(),
                     )
                     .await;
+                    #[cfg(test)]
+                    if matches!(lifecycle_result, Ok(MovementExpiry::DeferToTarget)) {
+                        crate::core::pools::pause_lifecycle_data_movement_mutation(&bucket, &version.name).await;
+                    }
                     ensure_rebalance_entry_active(&cancel)?;
-                    run_guard.ensure_held("rebalance lifecycle mutation")?;
+                    run_guard.ensure_held("rebalance lifecycle evaluation")?;
                     lifecycle_result?
                 };
-                if expired_by_lifecycle {
+                if expiry == MovementExpiry::Expired {
                     expired += 1;
                     // The lifecycle expiry above physically deleted this version from the source set.
                     // Record its identity so the source-cleanup preflight tolerates its absence,
@@ -369,7 +374,9 @@ impl ECStore {
                 }
 
                 let remaining_versions = object_versions - expired;
+                // A deferred expiry is not a deletion. Even a lone marker must reach the target.
                 if !tier_free_version
+                    && expiry != MovementExpiry::DeferToTarget
                     && should_skip_rebalance_delete_marker(
                         version,
                         remaining_versions,
@@ -1151,6 +1158,7 @@ mod tests {
 
     fn expired_delete_marker_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2271,6 +2279,246 @@ mod tests {
         });
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_lone_marker() {
+        run_large_stack_async_test("rebalance-expired-marker", || run_expired_marker_case(MarkerCase::Lone));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_history() {
+        run_large_stack_async_test("rebalance-expired-history", || run_expired_marker_case(MarkerCase::History));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_null_marker() {
+        run_large_stack_async_test("rebalance-null-marker", || run_expired_marker_case(MarkerCase::Suspended));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_delete_all_marker() {
+        run_large_stack_async_test("rebalance-delete-all-marker", || run_expired_marker_case(MarkerCase::DeleteAll));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MarkerCase {
+        Lone,
+        History,
+        Suspended,
+        DeleteAll,
+    }
+
+    // A single-node erasure deployment has no distributed lock-loss signal.
+    async fn assert_deferred_without_signal(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        object: &str,
+        lifecycle: &PersistedLifecycleConfiguration,
+    ) {
+        let source_set = store.pools[0].get_disks_by_key(object);
+        let versions = source_set
+            .load_file_info_versions_exact(bucket, object)
+            .await
+            .unwrap()
+            .unwrap();
+        let decision = crate::core::pools::evaluate_data_movement_expiry(
+            Arc::clone(store),
+            bucket,
+            &versions.versions[0],
+            Some(lifecycle),
+            None,
+            true,
+            &crate::bucket::lifecycle::bucket_lifecycle_audit::LcEventSrc::Rebal,
+            None,
+        )
+        .await
+        .expect("evaluate without a distributed signal");
+        assert!(decision == crate::core::pools::MovementExpiry::DeferToTarget);
+    }
+
+    async fn run_expired_marker_case(case: MarkerCase) {
+        const REBALANCE_ID: &str = "rebalance-expired-marker-expiry";
+        let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let bucket = "rebalance-expired-marker";
+        let object = "expired.bin";
+        // An active run blocks the data-usage publication bucket creation needs.
+        Box::pin(store.make_bucket(
+            bucket,
+            &MakeBucketOptions {
+                versioning_enabled: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket incarnation");
+        let mut lifecycle = expired_delete_marker_lifecycle();
+        if case == MarkerCase::DeleteAll {
+            lifecycle.rules[0].expiration = None;
+            lifecycle.rules[0].del_marker_expiration =
+                Some(rustfs_gateway_types::persistence::PersistedDelMarkerExpiration { days: Some(1) });
+        }
+        let mut history_rule = lifecycle.rules[0].clone();
+        history_rule.id = Some("expire-history".to_owned());
+        history_rule.expiration = None;
+        history_rule.noncurrent_version_expiration =
+            Some(rustfs_gateway_types::persistence::PersistedNoncurrentVersionExpiration {
+                noncurrent_days: Some(1),
+                newer_noncurrent_versions: None,
+            });
+        lifecycle.rules.push(history_rule);
+        crate::bucket::metadata_sys::update_in(
+            &store.ctx,
+            bucket,
+            crate::bucket::metadata::BUCKET_LIFECYCLE_CONFIG,
+            crate::bucket::utils::serialize(&lifecycle).unwrap(),
+        )
+        .await
+        .expect("persist marker expiry rule");
+        let source_set = store.pools[0].get_disks_by_key(object);
+        let history = if case == MarkerCase::History {
+            Some(
+                Box::pin(source_set.put_object(
+                    bucket,
+                    object,
+                    &mut PutObjReader::from_vec(b"backup".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(10)),
+                        expected_bucket_incarnation_id: Some(incarnation),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("seed noncurrent version"),
+            )
+        } else {
+            None
+        };
+        let suspended = case == MarkerCase::Suspended;
+        let suspend = || async {
+            crate::bucket::metadata_sys::update_in(
+                &store.ctx,
+                bucket,
+                crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .expect("suspend versioning");
+        };
+        if suspended {
+            suspend().await;
+        }
+        source_set
+            .delete_object(
+                bucket,
+                object,
+                ObjectOptions {
+                    versioned: !suspended,
+                    version_suspended: suspended,
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(5)),
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write delete marker");
+        let marker_id = source_set
+            .load_file_info_versions_exact(bucket, object)
+            .await
+            .unwrap()
+            .unwrap()
+            .versions
+            .into_iter()
+            .find(|v| v.deleted)
+            .unwrap()
+            .version_id;
+        assert_eq!(marker_id.is_none(), suspended);
+        if !suspended {
+            suspend().await;
+        }
+        let rebalance_meta = active_rebalance_meta(REBALANCE_ID);
+        rebalance_meta
+            .save(Arc::clone(&store.pools[0]))
+            .await
+            .expect("persist the active rebalance run");
+        *store.rebalance_meta.write().await = Some(rebalance_meta);
+        if case == MarkerCase::DeleteAll {
+            assert_deferred_without_signal(&store, bucket, object, &lifecycle).await;
+        }
+        let entry = metacache_entry_from_source(&source_set, bucket, object).await;
+
+        let lock_timeout = crate::set_disk::get_lock_acquire_timeout();
+        let outcome = tokio::time::timeout(
+            lock_timeout,
+            Box::pin(Arc::clone(&store).rebalance_entry(
+                RebalanceEntryTarget {
+                    bucket: bucket.to_string(),
+                    pool_index: 0,
+                },
+                entry,
+                Arc::clone(&source_set),
+                Arc::new(RebalanceBucketConfigs {
+                    bucket_incarnation_id: Some(incarnation),
+                    lifecycle_config: Some(lifecycle),
+                    ..Default::default()
+                }),
+                Arc::from(REBALANCE_ID),
+                CancellationToken::new(),
+            )),
+        )
+        .await
+        .expect("the entry must not wait out the bucket lifecycle lock timeout")
+        .expect("rebalance entry");
+        assert_eq!(outcome, RebalanceEntryOutcome::Completed);
+        assert!(
+            source_set
+                .load_file_info_versions_exact(bucket, object)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let target = store.pools[1].get_disks_by_key(object);
+        let moved = target
+            .load_file_info_versions_exact(bucket, object)
+            .await
+            .unwrap()
+            .expect("marker must move to target");
+        if let Some(original) = history {
+            let copy = moved
+                .versions
+                .iter()
+                .find(|v| v.version_id == original.version_id)
+                .expect("history must remain readable until expiry");
+            assert_eq!(copy.size, 6);
+            let mut reader = store.pools[1]
+                .get_object_reader(
+                    bucket,
+                    object,
+                    None,
+                    HeaderMap::new(),
+                    &ObjectOptions {
+                        versioned: true,
+                        version_id: original.version_id.map(|version| version.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the moved version should be readable");
+            let mut body = Vec::new();
+            reader.stream.read_to_end(&mut body).await.expect("drain the moved version");
+            assert_eq!(body, b"backup");
+            assert_eq!(moved.versions.len(), 2);
+        } else {
+            assert_eq!(moved.versions.len(), 1);
+        }
+        assert!(moved.versions[0].deleted);
+        assert_eq!(moved.versions[0].version_id, marker_id);
+    }
+
     /// An `ExpiredObjectAllVersions` expiry is a prefix delete that takes the
     /// bucket lifecycle write lock, while the entry holds that lock for read
     /// through its bucket incarnation fence. Applied inline, it waited out the
@@ -2321,6 +2569,7 @@ mod tests {
         .await
         .expect("seed the expired source version");
         let lifecycle = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -2339,6 +2588,7 @@ mod tests {
                 transitions: None,
             }],
         };
+        assert_deferred_without_signal(&store, bucket, object, &lifecycle).await;
         let entry = metacache_entry_from_source(&source_set, bucket, object).await;
 
         let lock_timeout = crate::set_disk::get_lock_acquire_timeout();
@@ -3371,6 +3621,7 @@ mod tests {
     /// A rule that expires every noncurrent version at once.
     fn noncurrent_expire_all_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3968,10 +4219,10 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn real_rebalance_run_fence_loss_blocks_lifecycle_mutation_dispatch() {
-        const REBALANCE_ID: &str = "rebalance-lifecycle-mutation-fence";
+    async fn real_rebalance_run_fence_loss_after_expiry_deferral_blocks_marker_move() {
+        const REBALANCE_ID: &str = "rebalance-expiry-deferral-fence";
         let bucket = crate::disk::RUSTFS_META_BUCKET;
-        let object = "rebalance-lifecycle-mutation-fence-object";
+        let object = "rebalance-expiry-deferral-fence-object";
         let (_temp_dirs, store, _unused_store) =
             crate::services::rebalance::test_two_pool_stores(Some(active_rebalance_meta(REBALANCE_ID))).await;
         prepare_rebalance_test_volumes(store.as_ref()).await;
@@ -4013,7 +4264,16 @@ mod tests {
                 .await
                 .expect("source metadata lookup should succeed")
                 .is_some(),
-            "lost run fence must preserve the source before lifecycle mutation"
+            "lost run fence must preserve the deferred source marker"
+        );
+        assert!(
+            store.pools[1]
+                .get_disks_by_key(object)
+                .load_file_info_versions_exact(bucket, object)
+                .await
+                .expect("target metadata lookup should succeed")
+                .is_none(),
+            "a stale run must not publish the deferred marker"
         );
     }
 

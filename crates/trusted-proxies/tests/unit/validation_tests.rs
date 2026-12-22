@@ -34,6 +34,16 @@ fn test_x_forwarded_for_validation() {
 }
 
 #[test]
+fn test_validate_x_forwarded_for_accepts_ipv6() {
+    // X-Forwarded-For carries IPv6 addresses without brackets.
+    assert!(ValidationUtils::validate_x_forwarded_for("2001:db8::1"));
+    assert!(ValidationUtils::validate_x_forwarded_for("203.0.113.195, 2001:db8::1"));
+    assert!(ValidationUtils::validate_x_forwarded_for("[2001:db8::1]:8080"));
+    assert!(ValidationUtils::validate_x_forwarded_for("203.0.113.195:8080"));
+    assert!(!ValidationUtils::validate_x_forwarded_for("2001:db8::zz"));
+}
+
+#[test]
 fn test_forwarded_header_validation() {
     assert!(ValidationUtils::validate_forwarded_header("for=192.0.2.60"));
     assert!(!ValidationUtils::validate_forwarded_header("invalid"));

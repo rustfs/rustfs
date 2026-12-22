@@ -25,6 +25,19 @@ pub(super) const MAX_CHECKPOINT_RELOAD_ATTEMPTS: u32 = 3;
 
 pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
 
+/// Returns `true` when `observation` was produced by THIS turn's complete EOF walk
+/// in the current `(leader_epoch, want_cycle)` and downgraded only due to live
+/// concurrent mutations. Requiring `recorded_this_turn` ensures a same-cycle Turn-2
+/// failure cannot be excused by a stale Turn-1 observation (`rustfs/rustfs#10641`).
+pub(super) fn current_cycle_observation_excuses_failure_debt(
+    observation: Option<&crate::data_usage_define::DataUsageBucketObservation>,
+    recorded_this_turn: bool,
+    leader_epoch: u64,
+    want_cycle: u64,
+) -> bool {
+    recorded_this_turn && observation.is_some_and(|obs| obs.completed_epoch == leader_epoch && obs.completed_cycle == want_cycle)
+}
+
 pub(super) async fn collect_completed_bucket_results(
     ctx: CancellationToken,
     mut cache: DataUsageCache,
@@ -432,6 +445,8 @@ impl ScannerIOCache for SetDisks {
             digest: scan_plan_digest,
             bucket_coverage_digest,
             checkpoint_coverage_digest,
+            checkpoint_coverage_tracks_all_producers,
+            local_activity_dirty_usage_generation,
             completed_checkpoint_cycle_floor,
             requires_full_scan,
             service_cohort,
@@ -452,7 +467,6 @@ impl ScannerIOCache for SetDisks {
         let structural_scan_plan_digest = scan_plan_digest;
         let scan_plan_digest = scanner_bucket_work_digest(scan_plan_digest, scan_mode, requires_full_scan);
         let bucket_work_digest = scanner_bucket_work_digest(bucket_coverage_digest, scan_mode, requires_full_scan);
-        let bucket_checkpoint_work_digest = scanner_bucket_work_digest(checkpoint_coverage_digest, scan_mode, requires_full_scan);
         let usage_watch_cohort = service_cohort.as_ref().map(|cohort| {
             cohort
                 .lock()
@@ -1297,6 +1311,11 @@ impl ScannerIOCache for SetDisks {
                         }
                     };
                     let bucket_dirty_generation = dirty_usage_buckets_clone.get(&bucket.name).copied();
+                    let reuse_dirty_generation = distributed_bucket_reuse_dirty_generation(
+                        bucket_dirty_generation,
+                        checkpoint_coverage_tracks_all_producers,
+                        local_activity_dirty_usage_generation,
+                    );
                     let watch_store = usage_watch_store_clone.clone().filter(|store| {
                         store.pools.get(source.pool_index)
                             .and_then(|pool| pool.disk_set.get(source.set_index))
@@ -1311,9 +1330,11 @@ impl ScannerIOCache for SetDisks {
                     } else {
                         None
                     };
-                    let checkpoint_work_digest = bucket_usage_watch.as_ref().map_or(bucket_checkpoint_work_digest, |proof| {
-                        scanner_bucket_work_digest(proof.structure, scan_mode, requires_full_scan)
-                    });
+                    let checkpoint_work_digest = scanner_bucket_checkpoint_work_digest(
+                        bucket_usage_watch.as_ref().map_or(checkpoint_coverage_digest, |proof| proof.structure),
+                        scan_mode,
+                        prefix_scan_scope.as_ref(),
+                    );
                     let reuse_work_digest = bucket_usage_watch.as_ref().map_or(bucket_work_digest, |proof| {
                         let mut hash = Sha256::new();
                         hash.update(b"scanner-usage-watch-reuse-v1");
@@ -1326,11 +1347,25 @@ impl ScannerIOCache for SetDisks {
                     let bucket_plans = ScannerBucketPlanDigests::from_work_plans(
                         reuse_work_digest,
                         scanner_single_bucket_coverage_digest(&bucket, source, checkpoint_identity, checkpoint_work_digest),
-                        bucket_dirty_generation,
-                        bucket_usage_watch.is_some(),
+                        reuse_dirty_generation,
+                        checkpoint_coverage_tracks_all_producers || bucket_usage_watch.is_some(),
                     );
                     let bucket_scan_plan_digest = bucket_plans.reuse;
                     let bucket_checkpoint_plan_digest = bucket_plans.coverage;
+                    debug!(
+                        target: "rustfs::scanner::io",
+                        event = EVENT_SCANNER_DISK_BUCKET_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_IO,
+                        state = "bucket_checkpoint_plan",
+                        bucket = %bucket.name,
+                        cycle = want_cycle,
+                        leader_epoch,
+                        coverage = ?bucket_checkpoint_plan_digest,
+                        requires_full_scan,
+                        watch_available = bucket_usage_watch.is_some(),
+                        "Scanner planned bucket checkpoint coverage"
+                    );
 
                     if let Some(capabilities) = remote_capabilities {
                         let request_sequence = slot.remote_session_sequence;
@@ -1432,6 +1467,16 @@ impl ScannerIOCache for SetDisks {
                                     work_guard.mark_service_interrupted();
                                 }
                                 if let Some(observation) = observation {
+                                    // Remote workers emit `observation` in `DurableProgress` only when
+                                    // this exact turn recorded a fresh completed observation.
+                                    if current_cycle_observation_excuses_failure_debt(
+                                        Some(&observation),
+                                        true,
+                                        leader_epoch,
+                                        want_cycle,
+                                    ) {
+                                        work_guard.mark_service_interrupted();
+                                    }
                                     record_completed_usage_watch(&usage_watch_completions_clone, source, &bucket.name, bucket_usage_watch.as_ref()).await;
                                     bucket_observations_clone.lock().await.insert(bucket.name.clone(), *observation);
                                 }
@@ -1877,6 +1922,7 @@ impl ScannerIOCache for SetDisks {
                             prefix_scan_scope,
                             checkpoint_tx: Some(checkpoint_tx),
                             local_stop: Some(local_stop.clone()),
+                            set_drive_count: Some(store_clone_clone.set_drive_count),
                         },
                     ));
                     tokio::pin!(scan);
@@ -1950,7 +1996,7 @@ impl ScannerIOCache for SetDisks {
                                         leader_epoch,
                                     },
                                     cache_name.as_str(),
-                                    &checkpoint,
+                                    &Arc::new(checkpoint),
                                     &mut revisions,
                                 )
                                 .await
@@ -2245,6 +2291,7 @@ impl ScannerIOCache for SetDisks {
                         record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                         break;
                     }
+                    let cache = Arc::new(cache);
                     if partial {
                         let done_save = Metrics::time(Metric::SaveUsage);
                         let shutdown_checkpoint_save = owner_ctx_clone.is_cancelled()
@@ -2256,16 +2303,16 @@ impl ScannerIOCache for SetDisks {
                         {
                             false
                         } else {
-                            let save_fut = Box::pin(pace_scanner_cache_save_for_foreground(
+                            let save_fut = pace_scanner_cache_save_for_foreground(
                                 &owner_ctx_clone,
-                                cache.save_with_revisions_for_epoch(
+                                cache.save_final_checkpoint_for_epoch(
                                     store_clone_clone.clone(),
                                     cache_name.as_str(),
                                     &revisions,
                                     expected_publication_epoch_clone,
                                     CancellationToken::new(),
                                 ),
-                            ));
+                            );
                             let save_result = if shutdown_checkpoint_save {
                                 match tokio::time::timeout_at(bucket_budget.shutdown_deadline(), save_fut).await {
                                     Ok(result) => result,
@@ -2326,10 +2373,23 @@ impl ScannerIOCache for SetDisks {
                         if partial_saved {
                             log_saved_partial_bucket_cache(&cache, &cache_name);
                             if let Some(observation) = cache.completed_bucket_observation() {
-                                record_completed_usage_watch(
-                                    &usage_watch_completions_clone, source, &bucket.name,
-                                    cache.info.scan_usage_watch.as_ref().or(bucket_usage_watch.as_ref()),
-                                ).await;
+                                if current_cycle_observation_excuses_failure_debt(
+                                    Some(observation),
+                                    cache.info.scan_observation_recorded_this_turn,
+                                    leader_epoch,
+                                    want_cycle,
+                                ) {
+                                    work_guard.mark_service_interrupted();
+                                }
+                                if cache.info.scan_observation_recorded_this_turn {
+                                    record_completed_usage_watch(
+                                        &usage_watch_completions_clone,
+                                        source,
+                                        &bucket.name,
+                                        cache.info.scan_usage_watch.as_ref().or(bucket_usage_watch.as_ref()),
+                                    )
+                                    .await;
+                                }
                                 bucket_observations_clone.lock().await.insert(bucket.name.clone(), observation.clone());
                             }
                         }
@@ -2412,7 +2472,7 @@ impl ScannerIOCache for SetDisks {
                     let done_save = Metrics::time(Metric::SaveUsage);
                     if let Err(e) = pace_scanner_cache_save_for_foreground(
                         &owner_ctx_clone,
-                        cache.save_with_revisions_for_epoch(
+                        cache.save_final_checkpoint_for_epoch(
                             store_clone_clone.clone(),
                             &cache_name,
                             &revisions,

@@ -14,7 +14,7 @@
 
 use crate::data_usage_define::clone_cache_value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::FileType;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, Once};
@@ -616,6 +616,20 @@ fn force_compact_limit_for_sweep(interrupted: bool) -> usize {
     }
 }
 
+fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
+    info.scan_mutation_origin = None;
+    info.scan_resume_after = None;
+    info.scan_checkpoint = None;
+    info.scan_raw_enumeration_cursor = None;
+    info.scan_raw_enumeration_page_index = None;
+    info.scan_raw_enumeration_path_page_indexes.clear();
+    info.scan_directory_work.clear();
+    info.scan_directory_source = None;
+    info.scan_source_trees.clear();
+    info.scan_coverage_receipt = None;
+    info.scan_coverage_measured_at = None;
+}
+
 fn set_scan_checkpoint(cache: &mut DataUsageCache, reason: DataUsageScanCheckpointReason) {
     let resume_after = clone_cache_value(&cache.info.scan_resume_after).or_else(|| {
         cache
@@ -841,6 +855,19 @@ impl ScannerBucketPrefixScanScope {
     fn contains(&self, entry: &str) -> bool {
         self.selected_top_level_entries.contains(entry)
     }
+
+    pub(crate) fn checkpoint_digest(&self, coverage: crate::DataUsageScanPlanDigest) -> crate::DataUsageScanPlanDigest {
+        let mut entries = self.selected_top_level_entries.iter().collect::<Vec<_>>();
+        entries.sort_unstable();
+        let mut hash = Sha256::new();
+        hash.update(b"scanner-checkpoint-prefix-scope-v1");
+        hash.update(coverage.0);
+        for entry in entries {
+            hash.update((entry.len() as u64).to_be_bytes());
+            hash.update(entry.as_bytes());
+        }
+        crate::DataUsageScanPlanDigest(hash.finalize().into())
+    }
 }
 
 /// Folder scanner for scanning directory structures
@@ -889,8 +916,10 @@ pub struct FolderScanner {
 
     failed_object_ttl_secs: u64,
     failed_objects_max: usize,
+    failed_by_age: Option<BTreeSet<(u64, String)>>,
     failed_object_paths_seen: HashSet<String>,
     resolved_failed_object_paths: HashSet<String>,
+    orphan_erasure_paths_seen: HashSet<String>,
 
     sleeper: DynamicSleeper,
     pacing_debt: PacingDebt,
@@ -898,6 +927,7 @@ pub struct FolderScanner {
     // should_heal: Arc<dyn Fn() -> bool + Send + Sync>,
     disks: Vec<Arc<Disk>>,
     disks_quorum: usize,
+    set_drive_count: Option<usize>,
 
     usage_updates: Option<ScannerUsageUpdates>,
     checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
@@ -925,6 +955,7 @@ pub struct FolderScanner {
     tier_registry: TierRegistrySnapshot,
     pending_heals_changed: bool,
     coverage_frontier: Option<String>,
+    circular_root: bool,
     resume_frontier: Option<String>,
     resume_failed_paths: Vec<String>,
     coverage_gap: bool,
@@ -943,6 +974,19 @@ pub struct FolderScanner {
     partial_heal_discovery_observer: Option<mpsc::UnboundedSender<(usize, usize)>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MissingErasureMetadataDisposition {
+    RepairableDebt,
+    ProvenUnhealableOrphan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawEntryAccounting {
+    Untracked,
+    Replay,
+    Admitted,
+}
+
 struct RawEnumerationProgress {
     parent: String,
     last_entry: Option<String>,
@@ -957,8 +1001,11 @@ impl RawEnumerationProgress {
         let mut digest = Sha256::new();
         update_raw_enumeration_digest(&mut digest, b"parent", parent.as_bytes());
         let page_index = page_index
-            .or_else(|| RawEnumerationPageIndex::new(parent, SCANNER_RAW_ENUMERATION_PAGE_ENTRY_LIMIT).ok())
-            .and_then(|index| RawEnumerationPageWriter::new(index).ok());
+            .and_then(|index| RawEnumerationPageWriter::new(index).ok())
+            .or_else(|| {
+                let empty = RawEnumerationPageIndex::new(parent, SCANNER_RAW_ENUMERATION_PAGE_ENTRY_LIMIT).ok()?;
+                RawEnumerationPageWriter::new(empty).ok()
+            });
         Self {
             parent: parent.to_string(),
             last_entry: None,
@@ -989,17 +1036,30 @@ impl RawEnumerationProgress {
         })
     }
 
+    #[cfg(test)]
     fn record_entry(&mut self, entry: &str) {
+        self.record_entry_with_stream(entry, false);
+    }
+
+    fn record_entry_with_stream(&mut self, entry: &str, continues_stream: bool) -> RawEntryAccounting {
         if let Some((index, _)) = self.sealed_pages.take() {
             *self = Self::new(&self.parent, Some(index));
         }
         update_raw_enumeration_digest(&mut self.digest, b"entry", entry.as_bytes());
         self.last_entry = Some(entry.to_string());
         self.entries_seen = self.entries_seen.saturating_add(1);
-        if let Some(index) = &mut self.page_index
-            && index.record_entry(entry).is_err()
-        {
+        let Some(writer) = &mut self.page_index else {
+            return RawEntryAccounting::Untracked;
+        };
+        let replay = writer.is_replay(entry, continues_stream);
+        if writer.record_entry(entry).is_err() {
             self.page_index = None;
+            return RawEntryAccounting::Untracked;
+        }
+        if replay {
+            RawEntryAccounting::Replay
+        } else {
+            RawEntryAccounting::Admitted
         }
     }
 
@@ -1283,7 +1343,13 @@ impl FolderScanner {
 
         self.resolved_failed_object_paths.remove(path);
         let now = self.current_unix_secs();
-        self.new_cache.info.failed_objects.insert(path.to_string(), now);
+        let previous = self.new_cache.info.failed_objects.insert(path.to_owned(), now);
+        if let Some(by_age) = &mut self.failed_by_age {
+            if let Some(previous) = previous {
+                by_age.remove(&(previous, path.to_owned()));
+            }
+            by_age.insert((now, path.to_owned()));
+        }
 
         let max_entries = self.failed_objects_max;
         if max_entries > 0 && self.new_cache.info.failed_objects.len() > max_entries {
@@ -1309,6 +1375,7 @@ impl FolderScanner {
     }
 
     fn reconcile_failed_objects_after_full_scan(&mut self) {
+        self.failed_by_age = None;
         self.new_cache
             .info
             .failed_objects
@@ -1326,6 +1393,11 @@ impl FolderScanner {
 
         let seen = &self.failed_object_paths_seen;
         self.new_cache.info.failed_objects.retain(|path, _| seen.contains(path));
+        let orphan_seen = &self.orphan_erasure_paths_seen;
+        self.new_cache
+            .info
+            .orphan_erasure_objects
+            .retain(|path, _| orphan_seen.contains(path));
     }
 
     /// Drop stale `size_reconciliation` entries whose objects no longer exist
@@ -1360,7 +1432,7 @@ impl FolderScanner {
 
     fn prune_failed_objects_cache(&mut self) {
         let ttl = self.failed_object_ttl_secs;
-        if ttl == 0 {
+        if ttl == 0 || self.new_cache.info.failed_objects.is_empty() {
             return;
         }
 
@@ -1371,26 +1443,20 @@ impl FolderScanner {
     fn prune_failed_objects(&mut self, now: u64, ttl: u64) {
         let max_entries = self.failed_objects_max;
         let failed = &mut self.new_cache.info.failed_objects;
-        if failed.is_empty() {
-            return;
-        }
-
-        failed.retain(|_, ts| now.saturating_sub(*ts) < ttl);
-
-        if max_entries == 0 {
-            return;
-        }
-
-        if failed.len() <= max_entries {
-            return;
-        }
-
-        let mut entries: Vec<(String, u64)> = failed.iter().map(|(k, v)| (clone_cache_value(k), *v)).collect();
-        entries.sort_by(|(k1, ts1), (k2, ts2)| ts1.cmp(ts2).then_with(|| k1.cmp(k2)));
-
-        let remove_count = failed.len().saturating_sub(max_entries);
-        for (key, _) in entries.into_iter().take(remove_count) {
-            failed.remove(&key);
+        // Build once on the first prune after loading a bucket. Directory visits
+        // then inspect only the oldest failure, even during a long repair backlog.
+        let by_age = self
+            .failed_by_age
+            .get_or_insert_with(|| failed.iter().map(|(path, &ts)| (ts, path.clone())).collect());
+        while by_age
+            .first()
+            .is_some_and(|(ts, _)| now.saturating_sub(*ts) >= ttl || (max_entries != 0 && failed.len() > max_entries))
+        {
+            if let Some((_, path)) = by_age.pop_first() {
+                failed.remove(&path);
+                self.failed_object_paths_seen.remove(&path);
+                self.resolved_failed_object_paths.remove(&path);
+            }
         }
     }
 
@@ -1454,6 +1520,11 @@ impl FolderScanner {
     }
 
     fn record_scan_resume_hint_with(&mut self, folder: &str, copy: impl Fn(&str) -> String) {
+        if self.circular_root {
+            // A key in the suffix does not cover all names before it. Version
+            // two directory receipts are the only resume authority for this walk.
+            return;
+        }
         self.new_cache.info.scan_resume_after = Some(copy(folder));
         let checkpoint = DataUsageScanCheckpoint::new(copy(folder), DataUsageScanCheckpointReason::Unknown);
         global_metrics().record_scanner_checkpoint_set(
@@ -1465,6 +1536,9 @@ impl FolderScanner {
     }
 
     fn record_completed_child(&mut self, folder: &str) {
+        if self.circular_root {
+            return;
+        }
         if self.old_cache.info.scan_progress.is_some()
             && !self.coverage_gap
             && !self
@@ -1566,16 +1640,19 @@ impl FolderScanner {
         }
     }
 
-    /// Records one raw entry. Returns whether a durable index holds it, which
-    /// is what makes stopping at this entry recoverable.
     #[cfg(test)]
-    fn record_raw_enumeration_entry(&mut self, parent: &str, entry: &str) -> bool {
+    fn record_raw_enumeration_entry(&mut self, parent: &str, entry: &str) -> RawEntryAccounting {
         self.record_raw_enumeration_entry_with_stream(parent, entry, false)
     }
 
-    fn record_raw_enumeration_entry_with_stream(&mut self, parent: &str, entry: &str, continues_stream: bool) -> bool {
+    fn record_raw_enumeration_entry_with_stream(
+        &mut self,
+        parent: &str,
+        entry: &str,
+        continues_stream: bool,
+    ) -> RawEntryAccounting {
         if self.old_cache.info.scan_progress.is_none() {
-            return false;
+            return RawEntryAccounting::Untracked;
         }
         if let Some(position) = self
             .raw_enumeration_progress
@@ -1584,44 +1661,21 @@ impl FolderScanner {
         {
             self.raw_enumeration_progress.truncate(position + 1);
         } else {
-            let page_index = self.raw_enumeration_page_index_for_parent(parent).map(clone_cache_value);
+            let page_index = self
+                .old_cache
+                .raw_enumeration_page_index_for_parent(parent)
+                .map(clone_cache_value);
             let mut progress = RawEnumerationProgress::new(parent, page_index);
             if continues_stream && let Some(writer) = &mut progress.page_index {
                 writer.continue_native_stream();
             }
             self.raw_enumeration_progress.push(progress);
         }
-        self.raw_enumeration_progress.last_mut().is_some_and(|progress| {
-            progress.record_entry(entry);
-            progress.page_index.is_some()
-        })
-    }
-
-    fn raw_enumeration_page_index_for_parent(&self, parent: &str) -> Option<&RawEnumerationPageIndex> {
-        self.old_cache.validated_raw_enumeration_page_index_for_parent(parent)
-    }
-
-    fn raw_enumeration_committed_entry_oracle(&self, parent: &str) -> HashSet<String> {
-        let Some(index) = self.raw_enumeration_page_index_for_parent(parent) else {
-            return HashSet::new();
-        };
-        let generation_matches_parent = match index.status() {
-            crate::raw_page_index::RawEnumerationPageOwnerStatus::Building {
-                generation,
-                parent: index_parent,
-                ..
-            }
-            | crate::raw_page_index::RawEnumerationPageOwnerStatus::Ready {
-                generation,
-                parent: index_parent,
-                ..
-            } => generation > 0 && index_parent == parent,
-            crate::raw_page_index::RawEnumerationPageOwnerStatus::Unsupported => false,
-        };
-        if !generation_matches_parent {
-            return HashSet::new();
-        }
-        index.committed_entries().unwrap_or_default().into_iter().collect()
+        self.raw_enumeration_progress
+            .last_mut()
+            .map_or(RawEntryAccounting::Untracked, |progress| {
+                progress.record_entry_with_stream(entry, continues_stream)
+            })
     }
 
     fn finish_raw_enumeration_parent(&mut self, parent: &str) {
@@ -1657,11 +1711,19 @@ impl FolderScanner {
     }
 
     fn saved_directories(&self) -> Vec<DirectoryCheckpoint> {
+        let downgraded = self.new_cache.info.scan_progress != self.old_cache.info.scan_progress;
         let mut snapshots: Vec<_> = self
             .directory_checkpoints
             .values()
             .flat_map(HashMap::values)
             .filter_map(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .filter_map(|checkpoint| {
+                if downgraded {
+                    checkpoint.downgrade_after_mutation(&self.old_cache.info)
+                } else {
+                    Some(checkpoint)
+                }
+            })
             .collect();
         snapshots.sort_by(|left, right| (left.parent(), left.endpoint()).cmp(&(right.parent(), right.endpoint())));
         snapshots
@@ -2104,6 +2166,225 @@ impl FolderScanner {
         }
     }
 
+    fn erasure_metadata_paths_for_folder(&self, folder: &CachedFolder) -> Vec<String> {
+        let mut paths = Vec::with_capacity(self.disks.len().saturating_add(1));
+        paths.push(path_join_buf(&[&self.root, &folder.name, STORAGE_FORMAT_FILE]));
+        for disk in std::iter::once(&self.local_disk).chain(self.disks.iter()) {
+            let disk_path = disk.path();
+            let disk_root = disk_path.to_string_lossy();
+            let candidate = path_join_buf(&[disk_root.as_ref(), &folder.name, STORAGE_FORMAT_FILE]);
+            if !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
+        }
+        paths
+    }
+
+    pub(super) fn orphan_observed_past_grace_across_roots(
+        &self,
+        candidate_paths: &[String],
+        now_secs: u64,
+        grace_secs: u64,
+    ) -> bool {
+        candidate_paths.iter().any(|path| {
+            self.old_cache.info.orphan_erasure_objects.contains_key(path)
+                || self
+                    .old_cache
+                    .info
+                    .failed_objects
+                    .get(path)
+                    .is_some_and(|&first_seen| now_secs.saturating_sub(first_seen) >= grace_secs)
+        })
+    }
+
+    pub(super) async fn classify_missing_erasure_metadata(
+        &self,
+        ctx: &CancellationToken,
+        folder: &CachedFolder,
+    ) -> Result<MissingErasureMetadataDisposition, ScannerError> {
+        /// Minimum age an erasure object directory without `xl.meta` must reach
+        /// before it can be certified as an unhealable orphan, protecting in-flight
+        /// `LocalDisk::rename_data_inner` windows where `<data_dir>` is renamed
+        /// into `<bucket>/<object>/` shortly before `xl.meta` is committed.
+        const ORPHAN_INFLIGHT_RENAME_GRACE: Duration = Duration::from_secs(30);
+
+        let (bucket, object) = path2_bucket_object_with_base_path(&self.root, &folder.name);
+        if bucket.is_empty() || object.is_empty() {
+            return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+        }
+        let meta_rel = path_join_buf(&[&object, STORAGE_FORMAT_FILE]);
+        let candidate_paths = self.erasure_metadata_paths_for_folder(folder);
+
+        // 1. Verify full configured set membership before concluding no peer holds `xl.meta`.
+        // `DriveMembershipSnapshot::from_optional_disks` omits offline `None` slots, so an
+        // offline drive shrinks `self.disks.len()` and MUST fail closed to `RepairableDebt`.
+        let endpoint_of = |disk: &Arc<Disk>| crate::storage_api::owner::EcstoreDiskAPI::endpoint(disk.as_ref()).to_string();
+        let peers = match self.set_drive_count {
+            Some(1) => Vec::new(),
+            Some(expected) if expected > 1 => {
+                if self.disks.len() != expected {
+                    return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+                }
+                let local_endpoint = endpoint_of(&self.local_disk);
+                let peers: Vec<_> = self
+                    .disks
+                    .iter()
+                    .filter(|disk| !Arc::ptr_eq(disk, &self.local_disk) && endpoint_of(disk) != local_endpoint)
+                    .cloned()
+                    .collect();
+                if peers.len().saturating_add(1) != expected {
+                    return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+                }
+                peers
+            }
+            Some(_) => return Ok(MissingErasureMetadataDisposition::RepairableDebt),
+            None => {
+                if !self.is_erasure_mode
+                    && (self.disks.is_empty() || (self.disks.len() == 1 && Arc::ptr_eq(&self.disks[0], &self.local_disk)))
+                {
+                    Vec::new()
+                } else {
+                    // Without explicit configured `set_drive_count`, never assume `self.disks`
+                    // represents full set membership in erasure mode: an offline drive omitted
+                    // from `DriveMembershipSnapshot` could hold the surviving `xl.meta`.
+                    return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+                }
+            }
+        };
+
+        // 2. Guard against transient in-flight `rename_data_inner` windows where `<data_dir>`
+        // was just moved into `<bucket>/<object>/` and `xl.meta` has not been renamed yet.
+        let past_inflight_grace = if self.local_disk.is_local() {
+            let object_dir = self.local_disk.path().join(&bucket).join(&object);
+            match tokio::fs::metadata(&object_dir).await {
+                Ok(meta) => meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age >= ORPHAN_INFLIGHT_RENAME_GRACE),
+                Err(_) => false,
+            }
+        } else {
+            self.orphan_observed_past_grace_across_roots(
+                &candidate_paths,
+                self.current_unix_secs(),
+                ORPHAN_INFLIGHT_RENAME_GRACE.as_secs(),
+            )
+        };
+        if !past_inflight_grace {
+            return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+        }
+
+        // 3. Unanimously verify every peer drive in the set also reports `ObjectNotFound`.
+        for batch in peers.chunks(4) {
+            if ctx.is_cancelled() {
+                return Err(ScannerError::Other("Operation cancelled".to_string()));
+            }
+            let probes = batch.iter().map(|disk| {
+                let disk = disk.clone();
+                let bucket_ref = bucket.clone();
+                let meta_ref = meta_rel.clone();
+                let probe_ctx = ctx.clone();
+                async move {
+                    crate::storage_api::ecstore_with_background_disk_io(probe_ctx, async move {
+                        disk.read_metadata(&bucket_ref, &meta_ref).await
+                    })
+                    .await
+                }
+            });
+            for res in futures::future::join_all(probes).await {
+                match res {
+                    Err(err) if DiskError::is_err_object_not_found(&err) => continue,
+                    _ => return Ok(MissingErasureMetadataDisposition::RepairableDebt),
+                }
+            }
+        }
+
+        // 4. Re-check local `xl.meta` after the grace window and peer probes to catch any
+        // concurrent write that committed `xl.meta` between directory listing and classification.
+        if ctx.is_cancelled() {
+            return Err(ScannerError::Other("Operation cancelled".to_string()));
+        }
+        let local_recheck = crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), async {
+            self.local_disk.read_metadata(&bucket, &meta_rel).await
+        })
+        .await;
+        match local_recheck {
+            Err(err) if DiskError::is_err_object_not_found(&err) => Ok(MissingErasureMetadataDisposition::ProvenUnhealableOrphan),
+            _ => Ok(MissingErasureMetadataDisposition::RepairableDebt),
+        }
+    }
+
+    pub(super) fn record_unhealable_orphan_erasure_data(&mut self, folder: &CachedFolder) {
+        let metadata_paths = self.erasure_metadata_paths_for_folder(folder);
+        let metadata_path = metadata_paths[0].clone();
+        // Clear any prior repairable-debt entries recorded on this disk OR any
+        // peer disk in the erasure set while this orphan was within the in-flight
+        // rename grace window (or on a prior remote walk) so resumed, prefix-scoped,
+        // and mixed-coverage scans across disk switches never deadlock on 24h
+        // `failed_objects` debt when `reconcile_failed_objects_after_full_scan`
+        // returns early.
+        for path in &metadata_paths {
+            if let Some(previous_ts) = self.new_cache.info.failed_objects.remove(path)
+                && let Some(by_age) = &mut self.failed_by_age
+            {
+                by_age.remove(&(previous_ts, path.clone()));
+            }
+            self.failed_object_paths_seen.remove(path);
+            self.resolved_failed_object_paths.insert(path.clone());
+        }
+        let (bucket, object) = path2_bucket_object_with_base_path(&self.root, &folder.name);
+        if !bucket.is_empty() && !object.is_empty() {
+            let before_pending = self.new_cache.info.pending_heals.len();
+            self.new_cache.info.pending_heals.retain(|entry| {
+                !(entry.kind == PendingScannerHealKind::Object
+                    && entry.bucket == bucket
+                    && entry.object.as_deref() == Some(object.as_str()))
+            });
+            if self.new_cache.info.pending_heals.len() != before_pending {
+                self.pending_heals_changed = true;
+            }
+        }
+        let now = self.current_unix_secs();
+        let mut is_new = !self.new_cache.info.orphan_erasure_objects.contains_key(&metadata_path);
+        for path in &metadata_paths {
+            if path != &metadata_path && self.new_cache.info.orphan_erasure_objects.remove(path).is_some() {
+                is_new = false;
+            }
+        }
+        if is_new
+            && self.failed_objects_max > 0
+            && self.new_cache.info.orphan_erasure_objects.len() >= self.failed_objects_max
+            && let Some(evict_key) = self
+                .new_cache
+                .info
+                .orphan_erasure_objects
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.new_cache.info.orphan_erasure_objects.remove(&evict_key);
+        }
+        self.new_cache.info.orphan_erasure_objects.insert(metadata_path.clone(), now);
+        self.orphan_erasure_paths_seen.insert(metadata_path.clone());
+        if is_new {
+            metrics::counter!("rustfs_scanner_orphan_erasure_data_total").increment(1);
+            let orphan_count = self.new_cache.info.orphan_erasure_objects.len();
+            if should_log_failed_object(orphan_count) {
+                warn!(
+                    target: "rustfs::scanner::folder",
+                    event = EVENT_SCANNER_FOLDER_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_FOLDER,
+                    path = %metadata_path,
+                    orphan_erasure_objects = orphan_count,
+                    state = "orphan_erasure_data_unhealable",
+                    "Scanner recorded unhealable orphan erasure payload without xl.meta"
+                );
+            }
+        }
+    }
+
     async fn record_missing_erasure_metadata(
         &mut self,
         folder: &CachedFolder,
@@ -2132,7 +2413,7 @@ impl FolderScanner {
             }
         }
 
-        if !retry_suppressed {
+        if !retry_suppressed && (self.is_erasure_mode || self.disks.len() > 1) {
             let (bucket, object) = path2_bucket_object_with_base_path(&self.root, &folder.name);
             if !bucket.is_empty() && !object.is_empty() {
                 self.send_required_scanner_heal_request(
@@ -2160,7 +2441,8 @@ impl FolderScanner {
             && self.old_cache.info.scan_identity.is_some()
             && self.old_cache.info.scan_progress.is_some()
         {
-            let source = wait_for_scanner_io(&ctx, directory_cursor::physical_source(&self.local_disk)).await??;
+            let source =
+                wait_for_scanner_io(&ctx, directory_cursor::physical_source(&self.local_disk, &self.old_cache.info)).await??;
             self.old_cache.info.scan_directory_source = Some(source.clone());
             self.new_cache.info.scan_directory_source = Some(source);
         }
@@ -2245,12 +2527,7 @@ impl FolderScanner {
         };
         let active_object_lock = self.old_cache.info.object_lock.clone();
 
-        if mode != FolderScanMode::Namespace {
-            // A candidate may be object payload rather than a namespace.
-            wait_for_scanner_io(&ctx, self.sleeper.admit_disk_io(1, 0)).await?;
-        } else {
-            wait_for_scanner_io(&ctx, self.sleeper.sleep_folder_paced(&mut self.pacing_debt)).await?;
-        }
+        wait_for_scanner_io(&ctx, self.sleeper.admit_disk_io(1, 0)).await?;
 
         let mut queued_folders: Vec<QueuedFolder> = Vec::new();
         let mut found_object_metadata = false;
@@ -2304,23 +2581,31 @@ impl FolderScanner {
                 .or_default()
                 .clone()
         });
-        let mut dir_reader = match wait_for_scanner_io(
+        // Measure after resource admission. A parked directory may open entirely
+        // from memory; its pacing cost follows the work actually performed.
+        let mut open_elapsed = Duration::ZERO;
+        let opened = wait_for_scanner_io(
             &ctx,
-            run_scanner_node_operation(
-                self.node_admission.as_ref(),
-                &ctx,
-                ScannerDirectory::open_for_disk(
+            run_scanner_node_operation(self.node_admission.as_ref(), &ctx, async {
+                let started = self.sleeper.runtime().now_instant();
+                let opened = ScannerDirectory::open_for_disk(
                     &self.local_disk,
                     &dir_path,
                     &folder.name,
                     directory_scope,
                     self.budget.clone(),
                     saved,
-                ),
-            ),
+                )
+                .await;
+                open_elapsed = self.sleeper.runtime().elapsed(started);
+                opened
+            }),
         )
-        .await??
-        {
+        .await??;
+        if mode == FolderScanMode::Namespace {
+            wait_for_scanner_io(&ctx, self.sleeper.pace_directory(&mut self.pacing_debt, open_elapsed)).await?;
+        }
+        let mut dir_reader = match opened {
             Ok(dir_reader) => Some(dir_reader),
             Err(e)
                 if folder.parent.is_some()
@@ -2362,7 +2647,7 @@ impl FolderScanner {
         let continues_stream = dir_reader.as_ref().is_some_and(ScannerDirectory::continues_stream);
         // A sealed work queue only emits the two classification markers;
         // it never needs the raw-name membership table again.
-        let raw_enumeration_committed_entries = if dir_reader.as_ref().is_some_and(ScannerDirectory::finished_listing) {
+        if dir_reader.as_ref().is_some_and(ScannerDirectory::finished_listing) {
             // A later quantum can stop in a child. Its durable proof
             // still needs every ancestor's prior immutable pages, even
             // though this cursor need not enumerate those names again.
@@ -2377,12 +2662,7 @@ impl FolderScanner {
             {
                 self.raw_enumeration_progress.push(progress);
             }
-            HashSet::new()
-        } else {
-            self.raw_enumeration_committed_entry_oracle(&folder.name)
-        };
-        let raw_replay_floor = u64::try_from(raw_enumeration_committed_entries.len()).unwrap_or(u64::MAX);
-        let mut raw_entries_observed = 0_u64;
+        }
         let mut raw_entries_charged = 0_u64;
 
         let mut candidate_unclassified = mode != FolderScanMode::Namespace;
@@ -2482,7 +2762,7 @@ impl FolderScanner {
                         if !self.budget.try_start_directory() {
                             return Err(ScannerError::Other("Operation cancelled".to_string()));
                         }
-                        wait_for_scanner_io(&ctx, self.sleeper.sleep_folder_preset()).await?;
+                        wait_for_scanner_io(&ctx, self.sleeper.pace_directory(&mut self.pacing_debt, open_elapsed)).await?;
                     }
                 }
                 let Some(entry) = deferred_metadata.take() else { break };
@@ -2496,11 +2776,9 @@ impl FolderScanner {
                 // A restored index appends one pending name per entry past
                 // its old size, so charging only that tail keeps each
                 // budget unit durable even if the listing order changed.
-                raw_entries_observed = raw_entries_observed.saturating_add(1);
-                let raw_entry_is_new = (continues_stream || raw_entries_observed > raw_replay_floor)
-                    && !raw_enumeration_committed_entries.contains(&file_name);
+                let accounting = self.record_raw_enumeration_entry_with_stream(&folder.name, &file_name, continues_stream);
                 #[cfg(test)]
-                if raw_entry_is_new {
+                if accounting != RawEntryAccounting::Replay {
                     tests::enumeration_restart::observe_raw_entry(&dir_path, &entry.file_name(), &self.budget);
                 }
                 // Physical discovery is progress even when a changed directory
@@ -2514,12 +2792,10 @@ impl FolderScanner {
                     pending_entry_progress = 0;
                     last_entry_progress = self.sleeper.runtime().now_instant();
                 }
-                let raw_entry_is_durable =
-                    self.record_raw_enumeration_entry_with_stream(&folder.name, &file_name, continues_stream);
                 // Object metadata and the entries behind it are charged to
                 // the object budget; this one covers listing work.
                 let object_entry = file_name == STORAGE_FORMAT_FILE || deferred_metadata.is_some();
-                if raw_entry_is_new && raw_entry_is_durable && !object_entry {
+                if accounting == RawEntryAccounting::Admitted && !object_entry {
                     raw_entries_charged = raw_entries_charged.saturating_add(1);
                     let name_bytes = u64::try_from(file_name.len()).unwrap_or(u64::MAX);
                     if !self.budget.try_charge_raw_entry(name_bytes, raw_entries_charged) {
@@ -2816,14 +3092,14 @@ impl FolderScanner {
             })
             .await?;
             let work_started = self.sleeper.runtime().now_instant();
-            if self.node_admission.is_some()
-                && ctx.is_cancelled()
-                && !matches!(&size_result, Err(error) if is_scanner_source_unavailable(error))
-            {
+            if ctx.is_cancelled() && !matches!(&size_result, Err(error) if is_scanner_source_unavailable(error)) {
                 return Err(ScannerError::Other("Operation cancelled".to_string()));
             }
             let sz = match size_result {
                 Ok(sz) => sz,
+                Err(StorageError::Io(e)) if e.kind() == ErrorKind::Interrupted => {
+                    return Err(ScannerError::ResourceDeferred);
+                }
                 Err(e) => {
                     let failure_action = classify_get_size_failure(&item, &e);
                     if failure_action == GetSizeFailureAction::AbandonSource {
@@ -2975,11 +3251,14 @@ impl FolderScanner {
             }
         }
         self.budget.record_entries_visited(pending_entry_progress);
+        #[cfg(test)]
+        let forced_unfinished = tests::fair_prefix_quantum::take_forced_unfinished_listing(&folder.name);
+        #[cfg(not(test))]
+        let forced_unfinished = false;
         // A directory with queued children keeps its index until they end:
         // a restart replays this listing to reach the unfinished child.
-        if indexed && dir_reader.as_ref().is_some_and(|reader| !reader.finished_listing()) {
-            return Err(ScannerError::Io(std::io::Error::new(
-                ErrorKind::Interrupted,
+        if (indexed && dir_reader.as_ref().is_some_and(|reader| !reader.finished_listing())) || forced_unfinished {
+            return Err(ScannerError::Io(directory_cursor::directory_changed_io_error(
                 "scanner directory changed before listing completed",
             )));
         }
@@ -3133,11 +3412,48 @@ impl FolderScanner {
     ) -> Result<bool, ScannerError> {
         let folder = &frame.folder;
         if let Some(reader) = &mut listing.dir_reader {
-            wait_for_scanner_io(
+            #[cfg(test)]
+            tests::fair_prefix_quantum::run_before_verify_current_hook(&folder.name);
+            match wait_for_scanner_io(
                 ctx,
                 run_scanner_node_operation(self.node_admission.as_ref(), ctx, reader.verify_current()),
             )
-            .await???;
+            .await??
+            {
+                Ok(()) => {}
+                Err(err) if directory_cursor::is_directory_changed_io_error(&err) => {
+                    debug!(
+                        target: "rustfs::scanner::folder",
+                        event = EVENT_SCANNER_FOLDER_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_FOLDER,
+                        state = "dir_changed_during_traversal_observed",
+                        folder = %folder.name,
+                        "Scanner directory changed after enumeration"
+                    );
+                    // Bind the downgrade to the existing plan before a parent acknowledges
+                    // this child. Older readers also reject a mixed sweep for certification.
+                    let Some(progress) = self.old_cache.info.scan_progress else {
+                        return Err(ScannerError::Io(err));
+                    };
+                    let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
+                    if self.new_cache.info.scan_progress != Some(downgraded) {
+                        self.new_cache.info.scan_progress = Some(downgraded);
+                        self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
+                        self.new_cache.info.scan_source_trees = std::mem::take(&mut self.new_cache.info.scan_source_trees)
+                            .into_iter()
+                            .filter_map(|(source, tree)| {
+                                Arc::unwrap_or_clone(tree)
+                                    .downgrade_after_mutation(&self.old_cache.info)
+                                    .map(|tree| (source, Arc::new(tree)))
+                            })
+                            .collect();
+                    }
+                    listing.abandoned_children.clear();
+                    return Ok(false);
+                }
+                Err(err) => return Err(ScannerError::Io(err)),
+            }
         }
 
         // Scan for healing
@@ -3276,6 +3592,38 @@ pub(crate) async fn scan_data_folder_scoped(
     budget: Arc<ScannerCycleBudget>,
     disks: Vec<Arc<Disk>>,
     local_disk: Arc<Disk>,
+    cache: DataUsageCache,
+    updates: Option<mpsc::Sender<DataUsageEntry>>,
+    scan_mode: HealScanMode,
+    sleeper: DynamicSleeper,
+    prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
+    checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
+    local_stop: Option<Arc<crate::scanner_io::ScannerLocalStop>>,
+) -> Result<DataUsageCache, ScannerError> {
+    scan_data_folder_scoped_with_set_width(
+        ctx,
+        budget,
+        disks,
+        None,
+        local_disk,
+        cache,
+        updates,
+        scan_mode,
+        sleeper,
+        prefix_scan_scope,
+        checkpoint_tx,
+        local_stop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scan_data_folder_scoped_with_set_width(
+    ctx: CancellationToken,
+    budget: Arc<ScannerCycleBudget>,
+    disks: Vec<Arc<Disk>>,
+    set_drive_count: Option<usize>,
+    local_disk: Arc<Disk>,
     mut cache: DataUsageCache,
     updates: Option<mpsc::Sender<DataUsageEntry>>,
     scan_mode: HealScanMode,
@@ -3296,7 +3644,7 @@ pub(crate) async fn scan_data_folder_scoped(
     if cache.info.scan_progress.is_some() && cache.info.scan_identity.is_some() {
         use crate::storage_api::owner::EcstoreDiskAPI;
         let endpoint = local_disk.endpoint().to_string();
-        let source = match wait_for_scanner_io(&ctx, directory_cursor::physical_source(&local_disk)).await {
+        let source = match wait_for_scanner_io(&ctx, directory_cursor::physical_source(&local_disk, &cache.info)).await {
             Ok(source) => source?,
             Err(_) if local_stop.as_ref().is_some_and(|stop| stop.reason().is_some()) => {
                 // The drive can retire before the first directory is read. Keep the
@@ -3314,6 +3662,14 @@ pub(crate) async fn scan_data_folder_scoped(
 
     // Get disk path
     let base_path = local_disk.path().to_string_lossy().to_string();
+
+    #[cfg(test)]
+    let sleeper = if budget.unpaced_for_tests {
+        DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest)
+            .for_disk_with_budget_for_tests(&local_disk.path(), Default::default())
+    } else {
+        sleeper
+    };
 
     let (update_current_path, close_disk) = current_path_updater(&base_path, &cache.info.name).await;
     let mut close_disk_guard = CloseDiskGuard::new(close_disk);
@@ -3338,7 +3694,12 @@ pub(crate) async fn scan_data_folder_scoped(
     cache.fold_retired_tiers(&tier_registry.names);
     cache.info.tier_registry_generation = Some(tier_registry.generation);
 
-    let resume_frontier = cache.validated_scan_frontier().map(clone_cache_value);
+    let circular_root = cache.info.scan_directory_work.iter().any(DirectoryCheckpoint::is_circular);
+    let resume_frontier = if circular_root {
+        None
+    } else {
+        cache.validated_scan_frontier().map(clone_cache_value)
+    };
     // `scan_checkpoint_used` means a durable position was adopted, not that a
     // receipt proved the whole prefix. Directory work and cursor-only resumes
     // still continue this bucket, so they must be visible to operators.
@@ -3364,10 +3725,11 @@ pub(crate) async fn scan_data_folder_scoped(
     let next_cycle = cache.info.next_cycle;
     let resume_position_on_entry = cache.has_scan_position();
     let had_scan_checkpoint = cache.info.scan_checkpoint.is_some();
-    let new_cache = DataUsageCache {
+    let mut new_cache = DataUsageCache {
         info: clone_cache_value(&cache.info),
         ..Default::default()
     };
+    new_cache.info.scan_observation_recorded_this_turn = false;
     let usage_updates = updates.map(|sender| ScannerUsageUpdates::new(sender, bucket_name.clone()));
     let resume_failed_paths = if resume_frontier.is_some() {
         failed_scan_paths(&cache)
@@ -3398,13 +3760,16 @@ pub(crate) async fn scan_data_folder_scoped(
         prefix_scan_scope,
         failed_object_ttl_secs: failed_object_ttl,
         failed_objects_max,
+        failed_by_age: None,
         failed_object_paths_seen: HashSet::new(),
         resolved_failed_object_paths: HashSet::new(),
+        orphan_erasure_paths_seen: HashSet::new(),
         sleeper,
         pacing_debt: PacingDebt::default(),
         node_admission: crate::workload_admission::scanner_node_admission(),
         disks,
         disks_quorum,
+        set_drive_count,
         usage_updates,
         checkpoint_tx,
         checkpoint_ancestors: Vec::new(),
@@ -3425,6 +3790,7 @@ pub(crate) async fn scan_data_folder_scoped(
         tier_registry,
         pending_heals_changed: false,
         coverage_frontier: clone_cache_value(&resume_frontier),
+        circular_root,
         resume_frontier,
         resume_failed_paths,
         coverage_gap: false,
@@ -3522,16 +3888,7 @@ pub(crate) async fn scan_data_folder_scoped(
                 new_cache.info.scan_plan_digest = None;
             }
             let had_scan_checkpoint = had_scan_checkpoint || new_cache.info.scan_checkpoint.is_some();
-            new_cache.info.scan_resume_after = None;
-            new_cache.info.scan_checkpoint = None;
-            new_cache.info.scan_raw_enumeration_cursor = None;
-            new_cache.info.scan_raw_enumeration_page_index = None;
-            new_cache.info.scan_raw_enumeration_path_page_indexes.clear();
-            new_cache.info.scan_directory_work.clear();
-            new_cache.info.scan_directory_source = None;
-            new_cache.info.scan_source_trees.clear();
-            new_cache.info.scan_coverage_receipt = None;
-            new_cache.info.scan_coverage_measured_at = None;
+            clear_sweep_position(&mut new_cache.info);
             if had_scan_checkpoint {
                 global_metrics().record_scanner_checkpoint_cleared();
             }
@@ -3563,6 +3920,23 @@ pub(crate) async fn scan_data_folder_scoped(
             } else {
                 Ok(std::mem::take(new_cache))
             }
+        }
+        Err(ScannerError::Io(err)) if directory_cursor::is_directory_changed_io_error(&err) => {
+            directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+            let mut partial_cache = scanner.old_cache;
+            if partial_cache.cache.is_empty() {
+                partial_cache
+                    .cache
+                    .insert(hash_path(&bucket_name).0, DataUsageEntry::default());
+            }
+            partial_cache.info.last_update = Some(SystemTime::now());
+            partial_cache.info.next_cycle = next_cycle;
+            partial_cache.info.snapshot_complete = false;
+            partial_cache.info.scan_plan_digest = None;
+            clear_sweep_position(&mut partial_cache.info);
+            partial_cache.info.scan_observation_recorded_this_turn = false;
+            close_disk_guard.close().await;
+            Err(ScannerError::PartialCache(Box::new(partial_cache)))
         }
         Err(e @ ScannerError::SourceUnavailable(_)) => {
             // A fault is not a budget interruption. Leave the last durable checkpoint untouched.
@@ -3840,13 +4214,16 @@ mod size_reconciliation_reconcile_tests {
             prefix_scan_scope: None,
             failed_object_ttl_secs: u64::MAX,
             failed_objects_max: usize::MAX,
+            failed_by_age: None,
             failed_object_paths_seen: HashSet::new(),
             resolved_failed_object_paths: HashSet::new(),
+            orphan_erasure_paths_seen: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
             pacing_debt: PacingDebt::default(),
             node_admission: None,
             disks: Vec::new(),
             disks_quorum: 0,
+            set_drive_count: None,
             notification_bucket_incarnation: None,
             usage_updates: None,
             checkpoint_tx: None,
@@ -3871,6 +4248,7 @@ mod size_reconciliation_reconcile_tests {
             },
             pending_heals_changed: false,
             coverage_frontier: None,
+            circular_root: false,
             resume_frontier: None,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,

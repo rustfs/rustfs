@@ -84,6 +84,7 @@ impl CatalogManagedCandidateReader for CandidateReader {
         let io = control.acquire_io().await.map_err(budget_error)?;
         let result = reader.read_managed_candidate(bucket, metadata, size, lifecycle).await?;
         drop(io);
+        control.record_io_read(result.as_ref().map_or(0, |object| object.data.len() as u64));
         if let Some(object) = &result {
             let retained = control
                 .reserve_memory(u64::try_from(object.data.capacity()).unwrap_or(u64::MAX))
@@ -124,6 +125,11 @@ impl IndexRequest<'_> {
             if resource.vector_bucket() != Some(bucket) {
                 return Err(denied());
             }
+            self.owner
+                .buckets()
+                .verify_committed_vector_bucket_directory_handle(bucket)
+                .await
+                .map_err(bucket_error)?;
             let snapshot = self
                 .owner
                 .buckets()
@@ -169,6 +175,14 @@ impl VectorRequestAccess for IndexRequest<'_> {
         self.index
     }
 
+    fn schedule_text_build(&self, entry: &crate::table_catalog::VectorCatalogEntry, checkpoint: (Uuid, u64)) {
+        self.owner.server.text_build_requests.submit(entry, checkpoint);
+    }
+
+    fn schedule_deleted_index(&self, entry: &crate::table_catalog::VectorCatalogEntry) {
+        self.owner.server.text_build_requests.submit_deleted_index(entry);
+    }
+
     fn pagination_principal(&self) -> Result<[u8; 32], VectorServiceError> {
         Ok(self.authorization.verified.pagination_principal()?)
     }
@@ -186,7 +200,7 @@ impl VectorRequestAccess for IndexRequest<'_> {
             Arc::new(
                 self.owner
                     .buckets()
-                    .acquire_bucket_handle_guard(self.bucket())
+                    .acquire_active_vector_bucket_guard(self.bucket())
                     .await
                     .map_err(bucket_error)?,
             )
@@ -206,7 +220,7 @@ impl VectorRequestAccess for IndexRequest<'_> {
         let lifecycle = self
             .owner
             .buckets()
-            .acquire_bucket_handle_guard(bucket)
+            .acquire_active_vector_bucket_guard(bucket)
             .await
             .map_err(bucket_error)?;
         let snapshot = self

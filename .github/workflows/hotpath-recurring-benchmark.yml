@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Daily hotpath-cloud benchmarks on main (rustfs/rustfs#9849). Each run is
-# compared with the previous one; regressions are reported, not failed.
+# Daily hotpath-cloud benchmarks on main (rustfs/rustfs#9849). Each compiler
+# version has its own baseline. Branch dispatches retain local reports in CI.
 
 name: hotpath-cloud recurring benchmark
 
@@ -60,7 +60,7 @@ jobs:
       HOTPATH_BENCHMARK: ${{ matrix.benchmark }}
       HOTPATH_OUTPUT_FORMAT: json
       HOTPATH_CRITERION_ITERATIONS: ${{ matrix.iterations }}
-      RUSTUP_TOOLCHAIN: "1.99.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -72,12 +72,13 @@ jobs:
         run: |
           set -euo pipefail
           cpu=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n1 | tr -d ',')
-          echo "HOTPATH_USER_METADATA=runner=Linux-X64,cpu=${cpu},image=${ImageOS}-${ImageVersion},toolchain=1.99.0,profile=hotpath,valgrind=3.22.0" >> "$GITHUB_ENV"
+          echo "HOTPATH_BENCHMARK=${HOTPATH_BENCHMARK}-rust-${RUSTUP_TOOLCHAIN}" >> "$GITHUB_ENV"
+          echo "HOTPATH_USER_METADATA=runner=Linux-X64,cpu=${cpu},image=${ImageOS}-${ImageVersion},toolchain=${RUSTUP_TOOLCHAIN},profile=hotpath,valgrind=3.22.0" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # master
         with:
-          toolchain: "1.99.0"
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - name: Install pinned Valgrind
         run: |
@@ -109,11 +110,11 @@ jobs:
           set -euo pipefail
           "$BIN" --bench --test --exact "$BENCH_ID"
 
-      - name: Run benchmark under Callgrind and upload the merged report
+      - name: Run benchmark under Callgrind and validate the merged report
         env:
           BIN: ${{ steps.build.outputs.bin }}
           BENCH_ID: ${{ matrix.id }}
-          HOTPATH_UPLOAD: fail-on-error
+          HOTPATH_UPLOAD: ${{ github.ref == 'refs/heads/main' && 'fail-on-error' || '0' }}
           HOTPATH_UPLOAD_RESPONSE_PATH: ${{ runner.temp }}/upload.json
           HOTPATH_OUTPUT_PATH: ${{ runner.temp }}/merged.json
           HOTPATH_MERGE_REPORT: ${{ runner.temp }}/native.json
@@ -123,13 +124,25 @@ jobs:
           valgrind -q --tool=callgrind --instr-atstart=no \
             --callgrind-out-file="$HOTPATH_CALLGRIND_OUT_FILE" \
             "$BIN" --bench --test --exact "$BENCH_ID"
-          test -s "$HOTPATH_UPLOAD_RESPONSE_PATH"
+          if [[ "$HOTPATH_UPLOAD" == 'fail-on-error' ]]; then
+            test -s "$HOTPATH_UPLOAD_RESPONSE_PATH"
+          else
+            test ! -e "$HOTPATH_UPLOAD_RESPONSE_PATH"
+          fi
           jq -e --arg id "$BENCH_ID" \
             '.meta.run == "merged" and (.functions_icount.data | length > 0) and (.functions_timing.data | length > 0) and .meta.criterion.benchmark == $id' \
             "$HOTPATH_OUTPUT_PATH" > /dev/null
 
+      - name: Retain the branch validation report
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hotpath-${{ matrix.benchmark }}
+          path: ${{ runner.temp }}/merged.json
+          if-no-files-found: error
+
       - name: Print the verdict
-        if: always()
+        if: always() && github.ref == 'refs/heads/main'
         env:
           UPLOAD_RESPONSE: ${{ runner.temp }}/upload.json
         run: |

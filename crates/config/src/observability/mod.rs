@@ -33,6 +33,16 @@ pub const ENV_OBS_ENDPOINT_LOGS_TIMEOUT_MILLIS: &str = "RUSTFS_OBS_ENDPOINT_LOGS
 /// Absolute path to a PEM bundle whose certificates are added to the system
 /// trust roots used by OTLP/HTTP exporters.
 pub const ENV_OBS_TLS_CA_FILE: &str = "RUSTFS_OBS_TLS_CA_FILE";
+/// Standard OpenTelemetry fallback for [`ENV_OBS_TLS_CA_FILE`].
+pub const ENV_OTEL_EXPORTER_OTLP_CERTIFICATE: &str = "OTEL_EXPORTER_OTLP_CERTIFICATE";
+/// Absolute path to a PEM client certificate presented for OTLP/HTTP mutual TLS.
+pub const ENV_OBS_TLS_CLIENT_CERT_FILE: &str = "RUSTFS_OBS_TLS_CLIENT_CERT_FILE";
+/// Standard OpenTelemetry fallback for [`ENV_OBS_TLS_CLIENT_CERT_FILE`].
+pub const ENV_OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE: &str = "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE";
+/// Absolute path to the PEM private key matching [`ENV_OBS_TLS_CLIENT_CERT_FILE`].
+pub const ENV_OBS_TLS_CLIENT_KEY_FILE: &str = "RUSTFS_OBS_TLS_CLIENT_KEY_FILE";
+/// Standard OpenTelemetry fallback for [`ENV_OBS_TLS_CLIENT_KEY_FILE`].
+pub const ENV_OTEL_EXPORTER_OTLP_CLIENT_KEY: &str = "OTEL_EXPORTER_OTLP_CLIENT_KEY";
 pub const ENV_OBS_PROFILING_ENDPOINT: &str = "RUSTFS_OBS_PROFILING_ENDPOINT";
 pub const ENV_OBS_USE_STDOUT: &str = "RUSTFS_OBS_USE_STDOUT";
 pub const ENV_OBS_SAMPLE_RATIO: &str = "RUSTFS_OBS_SAMPLE_RATIO";

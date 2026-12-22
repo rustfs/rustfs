@@ -56,6 +56,7 @@ pub(crate) struct DefaultVectorUsecase {
     limits: ManifestIoLimits,
     max_write_attempts: NonZeroUsize,
     numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
+    diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
 }
 
 pub(crate) struct AuthorizedVectorRequest {
@@ -88,7 +89,13 @@ impl DefaultVectorUsecase {
             limits,
             max_write_attempts,
             numeric_proof_cache: app.vector_numeric_proof_cache(),
+            diagnostics: app.vector_diagnostics(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagnostics(&self) -> &Arc<crate::table_catalog::VectorDiagnostics> {
+        &self.diagnostics
     }
 
     fn buckets(&self) -> DefaultBucketUsecase {
@@ -217,7 +224,7 @@ impl DefaultVectorUsecase {
         async move {
             let request = verified.request();
             let bucket_name = handle.public_name().as_str();
-            let guard = match usecase.acquire_bucket_handle_guard(handle).await {
+            let guard = match usecase.acquire_active_vector_bucket_guard(handle).await {
                 Ok(guard) => guard,
                 Err(error) => {
                     let mapped = bucket_error(error);
@@ -277,22 +284,31 @@ impl DefaultVectorUsecase {
             let reader = Arc::new(dataset::CandidateReader::default());
             let mut catalog = None;
             let mut resource = None;
+            let initialize_directory = async {
+                let app = self.server.installed_app_context().ok_or_else(unavailable)?;
+                maintenance::ensure_directory_initialized(&app)
+                    .await
+                    .map_err(|_| unavailable())
+            };
             let bucket = match &target {
                 RequestTarget::Service => {
                     verified
                         .authorize_with_envelope(envelope, request, &VectorTarget::Service)
                         .await?;
+                    initialize_directory.await?;
                     None
                 }
                 RequestTarget::NewBucket(public_name) => {
                     verified
                         .authorize_with_envelope(envelope, request, &VectorTarget::NewBucket { public_name })
                         .await?;
+                    initialize_directory.await?;
                     None
                 }
                 RequestTarget::Bucket(name)
                 | RequestTarget::NewIndex { bucket: name, .. }
                 | RequestTarget::Index { bucket: name, .. } => {
+                    initialize_directory.await?;
                     let usecase = self.buckets();
                     let handle = match usecase
                         .resolve_bucket_handle(
@@ -337,6 +353,13 @@ impl DefaultVectorUsecase {
                                 }
                             };
                             let guard = operation.lifecycle_guard().map_err(catalog_error)?;
+                            if let Err(error) = usecase.verify_committed_vector_bucket_directory_handle(&handle).await {
+                                let mapped = bucket_error(error);
+                                if mapped.code() == ErrorCode::NotFound {
+                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                }
+                                return Err(mapped);
+                            }
                             let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
                                 Ok(snapshot) => snapshot,
                                 Err(error) => {
@@ -365,7 +388,7 @@ impl DefaultVectorUsecase {
                             catalog = Some(store);
                         }
                         RequestTarget::Bucket(_) | RequestTarget::NewIndex { .. } => {
-                            let guard = match usecase.acquire_bucket_handle_guard(&handle).await {
+                            let guard = match usecase.acquire_active_vector_bucket_guard(&handle).await {
                                 Ok(guard) => guard,
                                 Err(error) => {
                                     let mapped = bucket_error(error);
@@ -483,6 +506,7 @@ impl DefaultVectorUsecase {
                         };
                         let execution = VectorService::new(catalog, self.limits, self.max_write_attempts)
                             .with_numeric_proof_cache(self.numeric_proof_cache.clone())
+                            .with_diagnostics(self.diagnostics.clone())
                             .execute(&context)
                             .await;
                         #[cfg(test)]
@@ -499,12 +523,7 @@ impl DefaultVectorUsecase {
                             );
                         }
                         match execution.map_err(|error| service_error_for_operation(operation, error))? {
-                            VectorExecution::Complete(response) => {
-                                if matches!(response, Response::UpdateMetadataConfiguration(_)) {
-                                    self.server.notify_text_build();
-                                }
-                                Ok(response)
-                            }
+                            VectorExecution::Complete(response) => Ok(response),
                             VectorExecution::QueryVectors(prepared) => Ok(Response::QueryVectors(
                                 prepared
                                     .into_output()
@@ -720,6 +739,9 @@ fn bucket_error(error: crate::app::bucket_usecase::BucketResolveError) -> Protoc
         E::MissingIdentity => ProtocolError::new(ErrorCode::NotFound, "Vector bucket does not exist"),
         E::CapabilityUnavailable => unavailable(),
         E::Storage(error) => {
+            if crate::storage_api::error::is_unreadable_config_error(&error) {
+                return ProtocolError::new(ErrorCode::InternalServer, "Vector operation failed");
+            }
             if let crate::app::storage_api::vector_usecase::StorageError::Io(context) = &error
                 && let Some(catalog) = context
                     .get_ref()
@@ -816,6 +838,9 @@ fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolErr
         }
         VectorServiceError::Dataset(crate::vector::lance::DatasetError::DuplicateInputKey { position }) => {
             ProtocolError::validation(format!("vectors[{position}].key"), "duplicate vector key in request batch")
+        }
+        VectorServiceError::Dataset(crate::vector::lance::DatasetError::TextSearchRequiresNewIndex) => {
+            ProtocolError::validation("add.textSearchConfigurations", "Full-text search requires recreating this legacy index")
         }
         VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidQueryLimit) => {
             ProtocolError::validation("topK", "query topK exceeds supported bounds")

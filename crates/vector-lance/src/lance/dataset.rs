@@ -26,6 +26,7 @@ use lance::{
         },
         arrow_schema::{ArrowError, DataType, Field},
         datafusion::{
+            arrow::compute::concat_batches,
             logical_expr::Expr,
             prelude::{col, lit},
         },
@@ -35,6 +36,7 @@ use lance::{
 use lance_file::version::LanceFileVersion;
 use lance_table::io::commit::CommitHandler;
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 
 use crate::{
     filter::ValidatedFilter,
@@ -42,18 +44,47 @@ use crate::{
         MAX_FILTERABLE_METADATA_BYTES, MAX_TOTAL_METADATA_BYTES, VectorDistanceMetric, VectorInputError,
         validate_metadata_entries, validate_vector,
     },
+    table_catalog::VECTOR_MAINTENANCE_MAX_BATCH_BYTES,
 };
 
 use super::{
     LanceManifestError, VectorIndexManifestSpec,
     files::KEY_BTREE_INDEX_NAME,
     filter::filter_expr,
-    schema::{FILTER_METADATA_COLUMN, KEY_COLUMN, PAYLOAD_METADATA_COLUMN, VECTOR_COLUMN, arrow_vector_schema},
+    schema::{
+        FILTER_METADATA_COLUMN, KEY_COLUMN, PAYLOAD_METADATA_COLUMN, TEXT_TERMS_COLUMN, VECTOR_COLUMN, arrow_vector_schema,
+    },
 };
 
-const ANN_MIN_ROWS: u64 = 1_024;
-const KEY_BTREE_MIN_ROWS: u64 = 10_000;
-const IVF_SQ_MIN_ROWS: u64 = 25_000;
+pub(super) const ANN_MIN_ROWS: u64 = 1_024;
+pub(super) const KEY_BTREE_MIN_ROWS: u64 = 10_000;
+pub(super) const IVF_SQ_MIN_ROWS: u64 = 25_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorSearchObservation {
+    pub index_state: crate::table_catalog::VectorQueryIndexState,
+    pub ann_index_kind: Option<crate::table_catalog::VectorIndexKind>,
+    pub index_built: bool,
+    pub index_used: bool,
+    pub fallback_reason: crate::table_catalog::VectorQueryFallbackReason,
+    pub rows_read: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnnProofResolution {
+    NoIndex {
+        build_eligible: bool,
+        eligible_kind: Option<crate::table_catalog::VectorIndexKind>,
+    },
+    Ready {
+        partitions: usize,
+        kind: crate::table_catalog::VectorIndexKind,
+    },
+    Fallback {
+        kind: crate::table_catalog::VectorIndexKind,
+        reason: crate::table_catalog::VectorQueryFallbackReason,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorRecord {
@@ -136,6 +167,8 @@ pub enum DatasetError {
     Manifest(#[from] LanceManifestError),
     #[error("Lance Dataset contains an invalid {column} value")]
     InvalidColumn { column: &'static str },
+    #[error("text search requires an index created with a text terms column")]
+    TextSearchRequiresNewIndex,
     #[error("Lance Dataset row offset exceeds the engine limit")]
     InvalidOffset,
     #[error("Lance Dataset query limit exceeds 10000")]
@@ -156,9 +189,13 @@ impl DatasetError {
 }
 
 pub fn validate_record_keys(records: &[VectorRecord]) -> Result<(), DatasetError> {
+    validate_unique_keys(records.iter().map(|record| record.key.as_str()))
+}
+
+fn validate_unique_keys<'a>(values: impl Iterator<Item = &'a str>) -> Result<(), DatasetError> {
     let mut keys = BTreeSet::new();
-    for (position, record) in records.iter().enumerate() {
-        if !keys.insert(record.key.as_str()) {
+    for (position, key) in values.enumerate() {
+        if !keys.insert(key) {
             return Err(DatasetError::DuplicateInputKey { position });
         }
     }
@@ -253,10 +290,20 @@ type VectorBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, Dataset
 
 pub(super) fn put(
     dataset: Arc<Dataset>,
-    batch: RecordBatch,
+    mut batch: RecordBatch,
     handler: Arc<dyn CommitHandler>,
 ) -> BoxFuture<'static, Result<Dataset, DatasetError>> {
     Box::pin(async move {
+        // Match the validated base so older readers can reopen new fragments on rollback.
+        if dataset.schema().field(TEXT_TERMS_COLUMN).is_none() {
+            let terms = batch.schema().index_of(TEXT_TERMS_COLUMN)?;
+            if batch.column(terms).null_count() != batch.num_rows() {
+                return Err(DatasetError::InvalidColumn {
+                    column: TEXT_TERMS_COLUMN,
+                });
+            }
+            batch.remove_column(terms);
+        }
         let uncommitted = MergeInsertBuilder::try_new(dataset.clone(), vec![KEY_COLUMN.to_string()])?
             .when_matched(WhenMatched::UpdateAll)
             .when_not_matched(WhenNotMatched::InsertAll)
@@ -317,20 +364,74 @@ pub(super) async fn commit_search(
     Ok(())
 }
 
+pub(super) const TEXT_BUILD_MAX_ROWS: usize = 4096;
+const TEXT_BUILD_MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
+// Bound transient JSON expansion independently of the amount committed. A
+// single legal row fits even when its metadata is split across both columns.
+const TEXT_BUILD_DECODE_BYTES: usize = 256 * 1024;
+const TEXT_BUILD_SCAN_ROWS: usize = 128;
+
+/// Select a prefix at the current scan position. Unselected rows stay in the
+/// old fragments and are visible to the next worker, including after restart.
+fn text_build_prefix(batch: &RecordBatch, start: usize, remaining: usize) -> Result<(usize, usize), DatasetError> {
+    let limit = remaining.min(TEXT_BUILD_DECODE_BYTES);
+    let mut bytes = 0usize;
+    let mut rows = 0;
+    for row in start..batch.num_rows() {
+        let mut next = bytes;
+        for column in [FILTER_METADATA_COLUMN, PAYLOAD_METADATA_COLUMN] {
+            let array = batch.column_by_name(column).ok_or(DatasetError::InvalidColumn { column })?;
+            if let Some(value) = array_json_bytes(array, row, column)? {
+                next = next.checked_add(value.len()).ok_or(DatasetError::InvalidOffset)?;
+            }
+        }
+        if next > limit {
+            break;
+        }
+        bytes = next;
+        rows += 1;
+    }
+    Ok((rows, bytes))
+}
+
+fn encode_text_chunk(batch: &RecordBatch, index: &VectorIndexManifestSpec) -> Result<RecordBatch, DatasetError> {
+    let projection = VectorProjection {
+        data: true,
+        metadata: true,
+    };
+    let records = decode_records(batch, projection)?
+        .into_iter()
+        .map(|record| {
+            Ok(VectorRecord {
+                key: record.key,
+                data: record.data.ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?,
+                metadata: record.metadata,
+            })
+        })
+        .collect::<Result<Vec<_>, DatasetError>>()?;
+    record_batch(&records, index)
+}
+
 /// Rewrite only live rows from fragments that predate the build. RewriteRows
 /// allocates new fragment IDs, so a concurrent put or delete can only reduce
 /// the remaining population. Compaction is excluded until activation.
-pub(super) async fn text_build_batch(dataset: &Dataset, max_fragment_id: u64) -> Result<Vec<VectorRecord>, DatasetError> {
+pub(super) async fn text_build_batch(
+    dataset: &Dataset,
+    max_fragment_id: u64,
+    index: &VectorIndexManifestSpec,
+    deadline: Instant,
+    check_admission: impl Fn() -> Result<(), LanceManifestError>,
+) -> Result<Option<RecordBatch>, DatasetError> {
     let fragments = dataset
         .manifest()
         .fragments
         .iter()
         .filter(|fragment| fragment.id <= max_fragment_id)
-        .take(32)
+        .take(TEXT_BUILD_MAX_ROWS)
         .cloned()
         .collect::<Vec<_>>();
     if fragments.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let projection = VectorProjection {
         data: true,
@@ -342,50 +443,88 @@ pub(super) async fn text_build_batch(dataset: &Dataset, max_fragment_id: u64) ->
         .project(&projection.columns())?
         .scan_in_order(true)
         .use_scalar_index(false)
-        .batch_size(32)
-        .batch_size_bytes(2 * 1024 * 1024)
+        .batch_size(TEXT_BUILD_SCAN_ROWS)
+        .batch_size_bytes(512 * 1024)
         .batch_readahead(1)
         .fragment_readahead(1)
         .io_buffer_size(8 * 1024 * 1024)
-        .limit(Some(32), None)?;
-    let batch = scanner.try_into_batch().await?;
-    if batch.num_rows() == 0 {
-        return Err(LanceManifestError::CorruptManifest {
-            reason: "pending text fragments contain no live rows",
-        }
-        .into());
-    }
-    // Large non-filterable JSON arrays can expand substantially when decoded.
-    // Leave the remaining source rows for the next committed batch.
-    let mut metadata_bytes = 0usize;
-    let mut rows = 0;
-    for row in 0..batch.num_rows() {
-        for column in [FILTER_METADATA_COLUMN, PAYLOAD_METADATA_COLUMN] {
-            let array = batch.column_by_name(column).ok_or(DatasetError::InvalidColumn { column })?;
-            if let Some(bytes) = array_json_bytes(array, row, column)? {
-                metadata_bytes = metadata_bytes.saturating_add(bytes.len());
-            }
-        }
-        if metadata_bytes > 1024 * 1024 {
+        .limit(Some(i64::try_from(TEXT_BUILD_MAX_ROWS).map_err(|_| DatasetError::InvalidOffset)?), None)?;
+    let mut stream = scanner.try_into_stream().await?;
+    let mut chunks = Vec::new();
+    let mut remaining = TEXT_BUILD_MAX_METADATA_BYTES;
+    let mut encoded_bytes = 0u64;
+    // Always admit the first chunk for progress on slow storage. The deadline
+    // stops admission of more rows, never an in-flight Catalog publication.
+    'scan: while chunks.is_empty() || Instant::now() < deadline {
+        check_admission()?;
+        let Some(batch) = stream.try_next().await? else {
             break;
+        };
+        let mut start = 0;
+        while start < batch.num_rows() {
+            check_admission()?;
+            if !chunks.is_empty() && Instant::now() >= deadline {
+                break 'scan;
+            }
+            let (rows, bytes) = text_build_prefix(&batch, start, remaining)?;
+            if rows == 0 {
+                if chunks.is_empty() {
+                    return Err(DatasetError::InvalidColumn {
+                        column: PAYLOAD_METADATA_COLUMN,
+                    });
+                }
+                break 'scan;
+            }
+            let source = batch.slice(start, rows);
+            let spec = index.clone();
+            let chunk = tokio::task::spawn_blocking(move || encode_text_chunk(&source, &spec))
+                .await
+                .map_err(|source| LanceManifestError::Storage {
+                    operation: "compute historical text terms",
+                    source: Box::new(source),
+                })??;
+            // Include the encoded terms and the actual vector and metadata
+            // buffers. A chunk that would overflow remains entirely pending.
+            let next = encoded_bytes
+                .checked_add(chunk.get_array_memory_size() as u64)
+                .ok_or(DatasetError::InvalidOffset)?;
+            if next > VECTOR_MAINTENANCE_MAX_BATCH_BYTES {
+                if chunks.is_empty() {
+                    return Err(crate::table_catalog::VectorMaintenanceBudgetError::Exceeded {
+                        requested_bytes: next,
+                        limit_bytes: VECTOR_MAINTENANCE_MAX_BATCH_BYTES,
+                    }
+                    .into());
+                }
+                break 'scan;
+            }
+            encoded_bytes = next;
+            remaining -= bytes;
+            chunks.push(chunk);
+            start += rows;
         }
-        rows += 1;
     }
-    if rows == 0 {
-        return Err(DatasetError::InvalidColumn {
-            column: PAYLOAD_METADATA_COLUMN,
-        });
+    drop(stream);
+    check_admission()?;
+    if chunks.len() == 1 {
+        return Ok(chunks.pop());
     }
-    decode_records(&batch.slice(0, rows), projection)?
-        .into_iter()
-        .map(|record| {
-            Ok(VectorRecord {
-                key: record.key,
-                data: record.data.ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?,
-                metadata: record.metadata,
-            })
-        })
-        .collect()
+    let batch = tokio::task::spawn_blocking(move || {
+        let first = chunks.first().ok_or(LanceManifestError::CorruptManifest {
+            reason: "pending text fragments contain no live rows",
+        })?;
+        let batch = concat_batches(&first.schema(), &chunks)?;
+        // Reject duplicate keys spanning chunks before the merge.
+        let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
+        validate_unique_keys((0..keys.len()).map(|i| keys.value(i)))?;
+        Ok::<_, DatasetError>(batch)
+    })
+    .await
+    .map_err(|source| LanceManifestError::Storage {
+        operation: "combine historical text terms",
+        source: Box::new(source),
+    })??;
+    Ok(Some(batch))
 }
 
 fn commit_builder(dataset: Arc<Dataset>, handler: Arc<dyn CommitHandler>) -> CommitBuilder<'static> {
@@ -406,18 +545,39 @@ pub(super) fn get<'a>(
     projection: VectorProjection,
 ) -> BoxFuture<'a, Result<Vec<ProjectedVector>, DatasetError>> {
     Box::pin(async move {
-        let use_key_index = dataset
+        get_with_observation(dataset, keys, projection)
+            .await
+            .map(|(records, _)| records)
+    })
+}
+
+pub(super) fn get_with_observation<'a>(
+    dataset: &'a Dataset,
+    keys: &'a [String],
+    projection: VectorProjection,
+) -> BoxFuture<'a, Result<(Vec<ProjectedVector>, bool), DatasetError>> {
+    Box::pin(async move {
+        if keys.is_empty() || dataset.count_rows(None).await? == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let has_live_key_index = dataset
             .load_indices()
             .await?
             .iter()
-            .any(|index| index.name == KEY_BTREE_INDEX_NAME);
+            .any(|index| index.name == KEY_BTREE_INDEX_NAME && index_covers_live_fragments(dataset, index));
         let mut scanner = dataset.scan();
         scanner
             .project(&projection.columns())?
-            .use_scalar_index(use_key_index)
+            .use_scalar_index(has_live_key_index)
             .filter_expr(key_filter(keys));
-        let batch = scanner.try_into_batch().await?;
-        decode_records(&batch, projection)
+        let (plan, mut stream) = execute_scanner_with_plan(&scanner, None).await?;
+        let mut records = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            records.extend(decode_records(&batch, projection)?);
+        }
+        drop(stream);
+        let used_key_index = has_live_key_index && plan_uses_scalar_index(plan.as_ref());
+        Ok((records, used_key_index))
     })
 }
 
@@ -496,6 +656,7 @@ pub(super) async fn list_batch(
     decode_records(&batch, projection)
 }
 
+#[cfg(test)]
 pub(super) fn query_matches<'a>(
     dataset: &'a Dataset,
     query: &'a [f32],
@@ -503,9 +664,37 @@ pub(super) fn query_matches<'a>(
     top_k: NonZeroUsize,
     filter: Option<ValidatedFilter>,
     ann_partitions: Option<usize>,
-    #[cfg(test)] ann_completed: &'a std::sync::atomic::AtomicUsize,
+    ann_completed: &'a std::sync::atomic::AtomicUsize,
 ) -> BoxFuture<'a, Result<Vec<QueryMatch>, DatasetError>> {
+    let ann_proof = match ann_partitions {
+        Some(partitions) => AnnProofResolution::Ready {
+            partitions,
+            kind: crate::table_catalog::VectorIndexKind::IvfFlat,
+        },
+        None => AnnProofResolution::NoIndex {
+            build_eligible: false,
+            eligible_kind: None,
+        },
+    };
     Box::pin(async move {
+        query_matches_with_observation(dataset, query, index, top_k, filter, ann_proof, ann_completed)
+            .await
+            .map(|(matches, _)| matches)
+    })
+}
+
+pub(super) fn query_matches_with_observation<'a>(
+    dataset: &'a Dataset,
+    query: &'a [f32],
+    index: &'a VectorIndexManifestSpec,
+    top_k: NonZeroUsize,
+    filter: Option<ValidatedFilter>,
+    ann_proof: AnnProofResolution,
+    #[cfg(test)] ann_completed: &'a std::sync::atomic::AtomicUsize,
+) -> BoxFuture<'a, Result<(Vec<QueryMatch>, VectorSearchObservation), DatasetError>> {
+    Box::pin(async move {
+        use crate::table_catalog::{VectorQueryFallbackReason, VectorQueryIndexState};
+
         validate_vector(query, index.dimension, index.distance_metric)?;
         if top_k.get() > 10_000 {
             return Err(DatasetError::InvalidQueryLimit);
@@ -516,13 +705,64 @@ pub(super) fn query_matches<'a>(
             0.0
         };
 
-        if let Some(partitions) = ann_partitions.filter(|_| numeric_vector_eligible(query, index.distance_metric))
-            && let Some(matches) = ann_query_matches(dataset, query, index, top_k, filter.clone(), partitions).await?
-        {
-            #[cfg(test)]
-            ann_completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Ok(matches);
-        }
+        let mut rows_read: u64 = 0;
+        let (index_state, ann_index_kind, index_built, fallback_reason) = match ann_proof {
+            AnnProofResolution::NoIndex {
+                build_eligible,
+                eligible_kind,
+            } => (
+                if build_eligible {
+                    VectorQueryIndexState::BuildEligible
+                } else {
+                    VectorQueryIndexState::NotEligible
+                },
+                eligible_kind,
+                false,
+                VectorQueryFallbackReason::None,
+            ),
+            AnnProofResolution::Fallback { kind, reason } => {
+                (VectorQueryIndexState::BuildCompletedUnused, Some(kind), true, reason)
+            }
+            AnnProofResolution::Ready { partitions, kind } => {
+                if !numeric_vector_eligible(query, index.distance_metric) {
+                    (
+                        VectorQueryIndexState::BuildCompletedUnused,
+                        Some(kind),
+                        true,
+                        VectorQueryFallbackReason::QueryNumericIneligible,
+                    )
+                } else {
+                    match ann_query_matches(dataset, query, index, top_k, filter.clone(), partitions).await? {
+                        AnnExecutionOutcome::Hit {
+                            matches,
+                            rows_read: ann_rows,
+                        } => {
+                            #[cfg(test)]
+                            ann_completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return Ok((
+                                matches,
+                                VectorSearchObservation {
+                                    index_state: VectorQueryIndexState::QueryUsedIndex,
+                                    ann_index_kind: Some(kind),
+                                    index_built: true,
+                                    index_used: true,
+                                    fallback_reason: VectorQueryFallbackReason::None,
+                                    rows_read: ann_rows,
+                                },
+                            ));
+                        }
+                        AnnExecutionOutcome::Fallback {
+                            reason,
+                            rows_read: probe_rows,
+                        } => {
+                            rows_read = rows_read.saturating_add(probe_rows);
+                            (VectorQueryIndexState::BuildCompletedUnused, Some(kind), true, reason)
+                        }
+                    }
+                }
+            }
+        };
+
         let mut scanner = dataset.scan();
         scanner
             .project(&[KEY_COLUMN, VECTOR_COLUMN])?
@@ -538,9 +778,11 @@ pub(super) fn query_matches<'a>(
         if let Some(filter) = filter {
             scanner.filter_expr(filter_expr(filter));
         }
-        let mut stream = scanner.try_into_stream().await?;
+        let (plan, mut stream) = execute_scanner_with_plan(&scanner, Some(256)).await?;
         let mut matches = BinaryHeap::<RankedQueryMatch>::with_capacity(top_k.get());
+        let mut yielded_rows: u64 = 0;
         while let Some(batch) = stream.try_next().await? {
+            yielded_rows = yielded_rows.saturating_add(batch.num_rows() as u64);
             let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
             let row_ids = required_array::<UInt64Array>(&batch, "_rowid")?;
             let vectors = required_array::<FixedSizeListArray>(&batch, VECTOR_COLUMN)?;
@@ -570,7 +812,20 @@ pub(super) fn query_matches<'a>(
             }
             tokio::task::yield_now().await;
         }
-        Ok(matches.into_sorted_vec().into_iter().map(|value| value.0).collect())
+        drop(stream);
+        rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()).max(yielded_rows));
+        let results = matches.into_sorted_vec().into_iter().map(|value| value.0).collect();
+        Ok((
+            results,
+            VectorSearchObservation {
+                index_state,
+                ann_index_kind,
+                index_built,
+                index_used: false,
+                fallback_reason,
+                rows_read,
+            },
+        ))
     })
 }
 
@@ -606,6 +861,83 @@ pub(super) fn take_rows<'a>(
         let batch = dataset.take_rows(row_ids, projection_request).await?;
         decode_records(&batch, projection)
     })
+}
+
+/// Build and execute a Lance `Scanner` physical plan while retaining the root `ExecutionPlan`
+/// handle so [`plan_dataset_rows_read`] can read operator-level row counters even when a filter
+/// discards rows before output or a caller stops consuming the stream early.
+pub(super) async fn execute_scanner_with_plan(
+    scanner: &lance::dataset::scanner::Scanner,
+    batch_size: Option<usize>,
+) -> Result<
+    (
+        Arc<dyn lance::deps::datafusion::physical_plan::ExecutionPlan>,
+        lance::dataset::scanner::DatasetRecordBatchStream,
+    ),
+    DatasetError,
+> {
+    let plan = scanner.create_plan().await?;
+    let stream = lance_datafusion::exec::execute_plan(
+        plan.clone(),
+        lance_datafusion::exec::LanceExecutionOptions {
+            batch_size,
+            ..Default::default()
+        },
+    )?;
+    Ok((plan, lance::dataset::scanner::DatasetRecordBatchStream::new(stream)))
+}
+
+/// Count base dataset rows examined by a Lance `Scanner` physical plan without double-counting
+/// late column materialization (`FilteredReadExec` / `TakeExec`) on top of an already-counted
+/// dataset scan subtree.
+///
+/// - Leaf/source dataset scans (`FilteredReadExec` / `OrderedIndexScanExec` via `"rows_scanned"`,
+///   and `LanceScanExec` / `LancePushdownScanExec` via `output_rows`) report all live dataset rows
+///   read from fragments, including rows later rejected by a metadata filter predicate.
+/// - Disjoint branches (e.g. `UnionExec` combining ANN indexed candidates + unindexed delta
+///   fragments, or `ANNSubIndexExec` combining IVF partitions + a `FilteredRowIds` prefilter scan)
+///   are summed across children.
+/// - Parent column-take operators (`FilteredReadExec` / `TakeExec`) only materialize remaining
+///   projected columns for a subset of rows emitted by their child subtree (`own <= children` when
+///   the child scanned dataset rows, or `children == 0` when the child searched only an auxiliary
+///   index such as unfiltered `ANNSubIndexExec`), so `children_rows.max(own_dataset_rows)` counts
+///   each examined dataset row once per scan pass.
+pub(super) fn index_covers_live_fragments(dataset: &Dataset, index_metadata: &lance_table::format::IndexMetadata) -> bool {
+    let Some(covered) = index_metadata.fragment_bitmap.as_ref() else {
+        return false;
+    };
+    dataset.get_fragments().into_iter().any(|fragment| {
+        fragment.metadata().num_rows() != Some(0) && u32::try_from(fragment.id()).is_ok_and(|id| covered.contains(id))
+    })
+}
+
+pub(super) fn plan_uses_ann_index(node: &dyn lance::deps::datafusion::physical_plan::ExecutionPlan) -> bool {
+    matches!(node.name(), "ANNSubIndexExec" | "ANNIVFPartitionExec" | "ANNIvfBatchExec")
+        || node.children().iter().any(|child| plan_uses_ann_index(child.as_ref()))
+}
+
+pub(super) fn plan_uses_scalar_index(node: &dyn lance::deps::datafusion::physical_plan::ExecutionPlan) -> bool {
+    matches!(node.name(), "ScalarIndexExec" | "MaterializeIndexExec")
+        || node.children().iter().any(|child| plan_uses_scalar_index(child.as_ref()))
+}
+
+pub(super) fn plan_dataset_rows_read(node: &dyn lance::deps::datafusion::physical_plan::ExecutionPlan) -> u64 {
+    let children_rows = node
+        .children()
+        .iter()
+        .fold(0_u64, |acc, child| acc.saturating_add(plan_dataset_rows_read(child.as_ref())));
+    let own_dataset_rows = match node.name() {
+        "FilteredReadExec" | "OrderedIndexScanExec" => node
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("rows_scanned"))
+            .map_or(0, |value| u64::try_from(value.as_usize()).unwrap_or(u64::MAX)),
+        "LanceScanExec" | "LancePushdownScanExec" | "TakeExec" => node
+            .metrics()
+            .and_then(|metrics| metrics.output_rows())
+            .map_or(0, |rows| u64::try_from(rows).unwrap_or(u64::MAX)),
+        _ => 0,
+    };
+    children_rows.max(own_dataset_rows)
 }
 
 pub(super) fn column_array<'a, T: Array + 'static>(batch: &'a RecordBatch, column: &'static str) -> Result<&'a T, DatasetError> {
@@ -808,13 +1140,22 @@ pub(super) fn numeric_eligibility_unindexed<'a>(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AdaptiveIndexPlan {
-    index_type: lance_index::IndexType,
-    partitions: usize,
-    build_key_btree: bool,
+pub(super) struct AdaptiveIndexPlan {
+    pub(super) index_type: lance_index::IndexType,
+    pub(super) partitions: usize,
+    pub(super) build_key_btree: bool,
 }
 
-fn plan_adaptive_index(rows: u64) -> Result<Option<AdaptiveIndexPlan>, DatasetError> {
+impl AdaptiveIndexPlan {
+    pub(super) const fn vector_index_kind(self) -> crate::table_catalog::VectorIndexKind {
+        match self.index_type {
+            lance_index::IndexType::IvfSq => crate::table_catalog::VectorIndexKind::IvfSq,
+            _ => crate::table_catalog::VectorIndexKind::IvfFlat,
+        }
+    }
+}
+
+pub(super) fn plan_adaptive_index(rows: u64) -> Result<Option<AdaptiveIndexPlan>, DatasetError> {
     if rows < ANN_MIN_ROWS {
         return Ok(None);
     }
@@ -874,7 +1215,7 @@ impl lance_index::progress::IndexBuildProgress for MaintenanceIndexProgress {
     async fn stage_complete(&self, _: &str) -> lance_core::Result<()> {
         self.0
             .check_admission()
-            .map_err(|error| lance_core::Error::invalid_input(error.to_string()))
+            .map_err(|error| lance_core::Error::wrapped(Box::new(DatasetError::Budget(error))))
     }
 }
 
@@ -906,6 +1247,7 @@ fn index_needs_refresh<'a>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn build_ann<'a>(
     dataset: Arc<Dataset>,
     index: &'a VectorIndexManifestSpec,
@@ -913,6 +1255,22 @@ pub(super) fn build_ann<'a>(
     control: &'a crate::table_catalog::VectorMaintenanceControl,
 ) -> BoxFuture<'a, Result<Option<Dataset>, DatasetError>> {
     Box::pin(async move {
+        build_ann_with_kinds(dataset, index, handler, control)
+            .await
+            .map(|opt| opt.map(|(ds, _)| ds))
+    })
+}
+
+pub(super) type BuiltAnnOutcome = Option<(Dataset, Vec<crate::table_catalog::VectorIndexKind>)>;
+
+pub(super) fn build_ann_with_kinds<'a>(
+    dataset: Arc<Dataset>,
+    index: &'a VectorIndexManifestSpec,
+    handler: Arc<dyn CommitHandler>,
+    control: &'a crate::table_catalog::VectorMaintenanceControl,
+) -> BoxFuture<'a, Result<BuiltAnnOutcome, DatasetError>> {
+    Box::pin(async move {
+        use crate::table_catalog::{VectorIndexBuildEligibility, VectorIndexKind};
         use lance::index::{CreateIndexBuilder, vector::VectorIndexParams};
         use lance_index::{
             IndexType,
@@ -923,18 +1281,49 @@ pub(super) fn build_ann<'a>(
         control.check_admission()?;
         let rows = u64::try_from(dataset.count_rows(None).await?).map_err(|_| DatasetError::InvalidOffset)?;
         let Some(plan) = plan_adaptive_index(rows)? else {
+            control.record_index_build_eligibility(VectorIndexKind::IvfFlat, VectorIndexBuildEligibility::BelowThreshold);
             return Ok(None);
         };
+        let target_ann_kind = plan.vector_index_kind();
         let old_indices = dataset.load_indices().await?;
         let refresh_threshold = ANN_MIN_ROWS.max(rows.div_ceil(5));
-        let build_keys =
-            plan.build_key_btree && index_needs_refresh(&dataset, &old_indices, KEY_BTREE_INDEX_NAME, refresh_threshold).await?;
-        let build_vectors = index_needs_refresh(&dataset, &old_indices, super::files::ANN_INDEX_NAME, refresh_threshold).await?
-            && numeric_eligibility(&dataset, index, Some(control)).await?.is_some();
+        let build_vectors =
+            if !index_needs_refresh(&dataset, &old_indices, super::files::ANN_INDEX_NAME, refresh_threshold).await? {
+                control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::AlreadyCovered);
+                false
+            } else if numeric_eligibility(&dataset, index, Some(control)).await?.is_none() {
+                control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::NumericIneligible);
+                false
+            } else {
+                control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::Eligible);
+                true
+            };
+        let build_keys = if plan.build_key_btree {
+            if index_needs_refresh(&dataset, &old_indices, KEY_BTREE_INDEX_NAME, refresh_threshold).await? {
+                if !build_vectors {
+                    control.record_index_build_eligibility(VectorIndexKind::KeyBtree, VectorIndexBuildEligibility::Eligible);
+                } else {
+                    crate::table_catalog::record_vector_index_build_eligibility(
+                        VectorIndexKind::KeyBtree,
+                        VectorIndexBuildEligibility::Eligible,
+                    );
+                }
+                true
+            } else {
+                crate::table_catalog::record_vector_index_build_eligibility(
+                    VectorIndexKind::KeyBtree,
+                    VectorIndexBuildEligibility::AlreadyCovered,
+                );
+                false
+            }
+        } else {
+            false
+        };
         if !build_vectors && !build_keys {
             return Ok(None);
         }
         let mut new_indices = Vec::with_capacity(2);
+        let mut built_kinds = Vec::with_capacity(2);
         if build_vectors {
             #[cfg(any(test, feature = "test-support"))]
             crate::fault_test::ann_input_opened(
@@ -970,6 +1359,7 @@ pub(super) fn build_ann<'a>(
                 .await?;
             control.check_admission()?;
             new_indices.push(ann_metadata);
+            built_kinds.push(target_ann_kind);
         }
         if build_keys {
             let mut key_working = dataset.as_ref().clone();
@@ -983,6 +1373,7 @@ pub(super) fn build_ann<'a>(
                     .await?;
             control.check_admission()?;
             new_indices.push(btree_metadata);
+            built_kinds.push(VectorIndexKind::KeyBtree);
         }
         let removed_indices = old_indices
             .iter()
@@ -997,8 +1388,20 @@ pub(super) fn build_ann<'a>(
             },
         )
         .build();
-        Ok(Some(commit_builder(dataset, handler).execute(transaction).await?))
+        let committed = commit_builder(dataset, handler).execute(transaction).await?;
+        Ok(Some((committed, built_kinds)))
     })
+}
+
+enum AnnExecutionOutcome {
+    Hit {
+        matches: Vec<QueryMatch>,
+        rows_read: u64,
+    },
+    Fallback {
+        reason: crate::table_catalog::VectorQueryFallbackReason,
+        rows_read: u64,
+    },
 }
 
 fn ann_query_matches<'a>(
@@ -1008,8 +1411,10 @@ fn ann_query_matches<'a>(
     top_k: NonZeroUsize,
     filter: Option<ValidatedFilter>,
     partitions: usize,
-) -> BoxFuture<'a, Result<Option<Vec<QueryMatch>>, DatasetError>> {
+) -> BoxFuture<'a, Result<AnnExecutionOutcome, DatasetError>> {
     Box::pin(async move {
+        use crate::table_catalog::VectorQueryFallbackReason;
+
         let rows = dataset.count_rows(None).await?;
         let base_candidate_k = top_k.get().checked_mul(4).ok_or(DatasetError::InvalidQueryLimit)?;
         let candidate_k = if partitions > 64 {
@@ -1018,8 +1423,12 @@ fn ann_query_matches<'a>(
             base_candidate_k.min(rows)
         };
         if candidate_k == 0 {
-            return Ok(Some(Vec::new()));
+            return Ok(AnnExecutionOutcome::Fallback {
+                reason: VectorQueryFallbackReason::IndexUncovered,
+                rows_read: 0,
+            });
         }
+        let mut rows_read: u64 = 0;
         let probe_schedule = build_probe_schedule(partitions);
         for &probes in &probe_schedule {
             let mut scanner = dataset.scan();
@@ -1042,21 +1451,38 @@ fn ann_query_matches<'a>(
             if let Some(filter) = filter.clone() {
                 scanner.filter_expr(filter_expr(filter));
             }
-            let mut stream = scanner.try_into_stream().await?;
+            let (plan, mut stream) = execute_scanner_with_plan(&scanner, None).await?;
+            if !plan_uses_ann_index(plan.as_ref()) {
+                drop(stream);
+                rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()));
+                return Ok(AnnExecutionOutcome::Fallback {
+                    reason: VectorQueryFallbackReason::IndexUncovered,
+                    rows_read,
+                });
+            }
             let mut candidates = Vec::with_capacity(candidate_k);
             let mut ids = BTreeSet::new();
+            let mut yielded_rows: u64 = 0;
             while let Some(batch) = stream.try_next().await? {
+                yielded_rows = yielded_rows.saturating_add(batch.num_rows() as u64);
                 let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
                 let row_ids = required_array::<UInt64Array>(&batch, "_rowid")?;
                 let distances = required_array::<Float32Array>(&batch, "_distance")?;
                 for row in 0..batch.num_rows() {
                     let distance = distances.value(row);
                     if !distance.is_finite() || !ids.insert(row_ids.value(row)) || candidates.len() == candidate_k {
-                        return Ok(None);
+                        drop(stream);
+                        rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()).max(yielded_rows));
+                        return Ok(AnnExecutionOutcome::Fallback {
+                            reason: VectorQueryFallbackReason::AnnCandidateInvalid,
+                            rows_read,
+                        });
                     }
                     candidates.push((row_ids.value(row), keys.value(row).to_owned(), distance));
                 }
             }
+            drop(stream);
+            rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()).max(yielded_rows));
             if candidates.len() < top_k.get() {
                 continue;
             }
@@ -1067,7 +1493,10 @@ fn ann_query_matches<'a>(
                     .last()
                     .is_some_and(|last| candidates[candidates.len() - 2].2 == last.2)
             {
-                return Ok(None);
+                return Ok(AnnExecutionOutcome::Fallback {
+                    reason: VectorQueryFallbackReason::CandidateBoundaryTie,
+                    rows_read,
+                });
             }
             let query_norm = query.iter().map(|value| f64::from(*value).powi(2)).sum::<f64>().sqrt();
             let mut matches = BinaryHeap::<RankedQueryMatch>::with_capacity(top_k.get());
@@ -1087,15 +1516,25 @@ fn ann_query_matches<'a>(
                     },
                 )
                 .await?;
+                rows_read = rows_read.saturating_add(originals.len() as u64);
                 if originals.len() != chunk.len() {
-                    return Ok(None);
+                    return Ok(AnnExecutionOutcome::Fallback {
+                        reason: VectorQueryFallbackReason::RerankVerificationFailed,
+                        rows_read,
+                    });
                 }
                 for (original, (row_id, key, _)) in originals.into_iter().zip(chunk) {
                     let Some(vector) = original.data else {
-                        return Ok(None);
+                        return Ok(AnnExecutionOutcome::Fallback {
+                            reason: VectorQueryFallbackReason::RerankVerificationFailed,
+                            rows_read,
+                        });
                     };
                     if &original.key != key || !numeric_vector_eligible(&vector, index.distance_metric) {
-                        return Ok(None);
+                        return Ok(AnnExecutionOutcome::Fallback {
+                            reason: VectorQueryFallbackReason::RerankVerificationFailed,
+                            rows_read,
+                        });
                     }
                     let candidate = RankedQueryMatch(QueryMatch {
                         key: original.key,
@@ -1111,9 +1550,15 @@ fn ann_query_matches<'a>(
                     }
                 }
             }
-            return Ok(Some(matches.into_sorted_vec().into_iter().map(|value| value.0).collect()));
+            return Ok(AnnExecutionOutcome::Hit {
+                matches: matches.into_sorted_vec().into_iter().map(|value| value.0).collect(),
+                rows_read,
+            });
         }
-        Ok(None)
+        Ok(AnnExecutionOutcome::Fallback {
+            reason: VectorQueryFallbackReason::InsufficientCandidates,
+            rows_read,
+        })
     })
 }
 
@@ -1152,6 +1597,97 @@ mod unit_tests {
             non_filterable_metadata_keys: non_filterable.iter().map(|key| (*key).to_owned()).collect(),
             encryption_descriptor_sha256: CatalogContentSha256::digest(b"test-encryption"),
         }
+    }
+
+    async fn text_source(
+        spec: &mut VectorIndexManifestSpec,
+        count: usize,
+        metadata: Option<Map<String, Value>>,
+    ) -> (tempfile::TempDir, Dataset) {
+        use lance::deps::arrow_array::RecordBatchIterator;
+
+        let rows = (0..count)
+            .map(|i| VectorRecord {
+                key: format!("source-{i}"),
+                data: vec![i as f32; spec.dimension.get() as usize],
+                metadata: metadata.clone(),
+            })
+            .collect::<Vec<_>>();
+        let batch = record_batch(&rows, spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let params = lance::dataset::WriteParams {
+            max_rows_per_file: 500,
+            max_rows_per_group: 500,
+            ..Default::default()
+        };
+        let dataset = Dataset::write(reader, dir.path().join("source.lance").to_str().unwrap(), Some(params))
+            .await
+            .unwrap();
+        spec.search.fields.insert("body".into(), None);
+        (dir, dataset)
+    }
+
+    async fn read_text_batch(dataset: &Dataset, spec: &VectorIndexManifestSpec) -> RecordBatch {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        text_build_batch(dataset, u64::MAX, spec, deadline, || Ok(()))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn text_build_aggregates_small_rows_across_fragments_and_yields_at_deadline() {
+        let mut spec = test_spec(&["body"]);
+        let metadata = json!({"body":"Amber", "category":"garden"}).as_object().cloned();
+        let (_dir, dataset) = text_source(&mut spec, TEXT_BUILD_MAX_ROWS + 1, metadata.clone()).await;
+        assert!(dataset.manifest().fragments.len() > 1);
+        let batch = read_text_batch(&dataset, &spec).await;
+        assert_eq!(batch.num_rows(), TEXT_BUILD_MAX_ROWS);
+        let last = TEXT_BUILD_MAX_ROWS - 1;
+        let expected = VectorRecord {
+            key: format!("source-{last}"),
+            data: vec![last as f32; 3],
+            metadata,
+        };
+        assert_eq!(batch.slice(last, 1), record_batch(&[expected], &spec).unwrap());
+
+        let partial = text_build_batch(&dataset, u64::MAX, &spec, Instant::now(), || Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((1..=TEXT_BUILD_SCAN_ROWS).contains(&partial.num_rows()));
+        assert_eq!(partial, batch.slice(0, partial.num_rows()));
+    }
+
+    #[tokio::test]
+    async fn text_build_limits_combined_filter_and_payload_bytes() {
+        let mut spec = test_spec(&["blob"]);
+        // 120 payloads fit by themselves. Including the filter column leaves
+        // the last row pending for the next publication.
+        let payload_len = TEXT_BUILD_MAX_METADATA_BYTES / 120;
+        let blob = "x".repeat(payload_len - r#"{"blob":""}"#.len());
+        let metadata = json!({"body":"fern", "blob":blob}).as_object().cloned();
+        let (filter, payload) = split_record_metadata(metadata.as_ref(), &spec.non_filterable_metadata_keys).unwrap();
+        let per_row = filter.unwrap().len() + payload.unwrap().len();
+        let expected = TEXT_BUILD_MAX_METADATA_BYTES / per_row;
+        assert_eq!(expected, 119);
+        let (_dir, dataset) = text_source(&mut spec, expected + 1, metadata).await;
+        let batch = read_text_batch(&dataset, &spec).await;
+        assert_eq!(batch.num_rows(), expected);
+        assert!(batch.get_array_memory_size() as u64 <= VECTOR_MAINTENANCE_MAX_BATCH_BYTES);
+    }
+
+    #[tokio::test]
+    async fn text_build_bounds_arrow_memory_for_high_dimensional_vectors() {
+        let mut spec = test_spec(&[]);
+        spec.dimension = NonZeroU32::new(4096).unwrap();
+        let (_dir, dataset) = text_source(&mut spec, 1024, None).await;
+        let batch = read_text_batch(&dataset, &spec).await;
+        // The vectors alone would fill 16 MiB, excluding offsets, keys and terms.
+        assert!((TEXT_BUILD_SCAN_ROWS..1024).contains(&batch.num_rows()));
+        assert!(batch.get_array_memory_size() as u64 <= VECTOR_MAINTENANCE_MAX_BATCH_BYTES);
     }
 
     #[tokio::test]
@@ -1354,5 +1890,615 @@ mod unit_tests {
         assert_eq!(build_probe_schedule(4), vec![4]);
         assert_eq!(build_probe_schedule(32), vec![8, 32]);
         assert_eq!(build_probe_schedule(1_000), vec![8, 32, 128]);
+        assert_eq!(small.vector_index_kind(), crate::table_catalog::VectorIndexKind::IvfFlat);
+        assert_eq!(sq_start.vector_index_kind(), crate::table_catalog::VectorIndexKind::IvfSq);
+    }
+
+    #[tokio::test]
+    async fn query_matches_observation_distinguishes_ann_hit_boundary_tie_and_insufficient_candidates() {
+        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState};
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use lance::index::{CreateIndexBuilder, vector::VectorIndexParams};
+        use lance_index::{IndexType, vector::ivf::builder::IvfBuildParams};
+        use std::sync::atomic::AtomicUsize;
+
+        let spec = test_spec(&[]);
+        // 32 rows: 10 identical distance-1 vectors create an exact tie at candidate_k = top_k(2) * 4 = 8!
+        let rows: Vec<_> = (0..32)
+            .map(|i| {
+                let x = if i < 10 { 1.0 } else { 10.0 + (i as f32) };
+                let group = if i == 0 { "singleton" } else { "common" };
+                VectorRecord {
+                    key: format!("row-{i:02}"),
+                    data: vec![x, 0.0, 0.0],
+                    metadata: json!({ "group": group }).as_object().cloned(),
+                }
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = Dataset::write(reader, dir.path().join("obs.lance").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_flat_params(
+            "l2".try_into().unwrap(),
+            IvfBuildParams {
+                max_iters: 4,
+                sample_rate: 4,
+                ..IvfBuildParams::new(2)
+            },
+        );
+        CreateIndexBuilder::new(&mut dataset, &[VECTOR_COLUMN], IndexType::IvfFlat, &params)
+            .name(super::super::files::ANN_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .await
+            .unwrap();
+
+        let ann_completed = AtomicUsize::new(0);
+
+        // 1. Boundary tie at candidate_k = 8 (top_k = 2) -> CandidateBoundaryTie fallback to exact scan!
+        let (tie_matches, tie_obs) = query_matches_with_observation(
+            &dataset,
+            &[0.0, 0.0, 0.0],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            None,
+            AnnProofResolution::Ready {
+                partitions: 2,
+                kind: VectorIndexKind::IvfFlat,
+            },
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tie_matches.len(), 2);
+        assert_eq!(tie_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert!(tie_obs.index_built && !tie_obs.index_used);
+        assert_eq!(tie_obs.fallback_reason, VectorQueryFallbackReason::CandidateBoundaryTie);
+        assert_eq!(tie_obs.rows_read, 40, "8 ANN probe candidate rows + 32 fallback exact-scan rows");
+
+        // 2. Selective filter leaving only 1 row when top_k = 2 -> InsufficientCandidates fallback!
+        let filter = ValidatedFilter::parse(&json!({ "group": "singleton" }), &spec.non_filterable_metadata_keys).unwrap();
+        let (filtered_matches, filtered_obs) = query_matches_with_observation(
+            &dataset,
+            &[0.0, 0.0, 0.0],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            Some(filter),
+            AnnProofResolution::Ready {
+                partitions: 2,
+                kind: VectorIndexKind::IvfFlat,
+            },
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered_matches.len(), 1);
+        assert_eq!(filtered_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(filtered_obs.fallback_reason, VectorQueryFallbackReason::InsufficientCandidates);
+        assert_eq!(filtered_obs.rows_read, 64, "32 ANN prefilter scan rows + 32 fallback exact-scan rows");
+
+        // 3. Distinct nearest neighbors (query near row-31 = [41.0, 0.0, 0.0], top_k = 2) -> ANN Hit!
+        let (hit_matches, hit_obs) = query_matches_with_observation(
+            &dataset,
+            &[41.0, 0.0, 0.0],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            None,
+            AnnProofResolution::Ready {
+                partitions: 2,
+                kind: VectorIndexKind::IvfFlat,
+            },
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit_matches.len(), 2);
+        assert_eq!(hit_matches[0].key, "row-31");
+        assert_eq!(hit_obs.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert!(hit_obs.index_built && hit_obs.index_used);
+        assert_eq!(hit_obs.fallback_reason, VectorQueryFallbackReason::None);
+        assert_eq!(hit_obs.rows_read, 16, "8 ANN candidate key rows + 8 exact-rerank take_rows");
+        assert_eq!(ann_completed.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 4. InvalidIndexPartitions proof fallback -> BuildCompletedUnused + InvalidIndexPartitions!
+        let (_, invalid_part_obs) = query_matches_with_observation(
+            &dataset,
+            &[41.0, 0.0, 0.0],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            None,
+            AnnProofResolution::Fallback {
+                kind: VectorIndexKind::IvfFlat,
+                reason: VectorQueryFallbackReason::InvalidIndexPartitions,
+            },
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid_part_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(invalid_part_obs.fallback_reason, VectorQueryFallbackReason::InvalidIndexPartitions);
+        assert_eq!(invalid_part_obs.rows_read, 32, "pre-probe fallback runs only the 32-row exact scan");
+    }
+
+    #[tokio::test]
+    async fn exact_ann_and_text_scans_count_examined_storage_rows_under_selective_and_zero_match_filters() {
+        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState};
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use lance::index::{CreateIndexBuilder, vector::VectorIndexParams};
+        use lance_index::{IndexType, vector::ivf::builder::IvfBuildParams};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut spec = test_spec(&[]);
+        spec.search.fields.insert("body".to_owned(), Some("en".to_owned()));
+
+        let rows: Vec<_> = (0..32)
+            .map(|i| {
+                let category = if i < 2 { "rare" } else { "common" };
+                VectorRecord {
+                    key: format!("row-{i:02}"),
+                    data: vec![(i + 1) as f32, 0.25, 0.5],
+                    metadata: Some(
+                        json!({
+                            "category": category,
+                            "body": format!("aurora Borealis expedition sample {i}"),
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    ),
+                }
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = Dataset::write(reader, dir.path().join("filter_rows_read.lance").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_flat_params(
+            "l2".try_into().unwrap(),
+            IvfBuildParams {
+                max_iters: 4,
+                sample_rate: 4,
+                ..IvfBuildParams::new(2)
+            },
+        );
+        CreateIndexBuilder::new(&mut dataset, &[VECTOR_COLUMN], IndexType::IvfFlat, &params)
+            .name(super::super::files::ANN_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .await
+            .unwrap();
+
+        let ann_completed = AtomicUsize::new(0);
+        let no_index = AnnProofResolution::NoIndex {
+            build_eligible: false,
+            eligible_kind: None,
+        };
+        let ann_ready = AnnProofResolution::Ready {
+            partitions: 2,
+            kind: VectorIndexKind::IvfFlat,
+        };
+        let selective_filter =
+            ValidatedFilter::parse(&json!({ "category": "rare" }), &spec.non_filterable_metadata_keys).unwrap();
+        let zero_match_filter =
+            ValidatedFilter::parse(&json!({ "category": "nonexistent" }), &spec.non_filterable_metadata_keys).unwrap();
+
+        // 1. ExactScan: unfiltered, selective filter (2 of 32), and zero-match filter (0 of 32) all examine 32 storage rows.
+        let (unfiltered_matches, unfiltered_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(5).unwrap(),
+            None,
+            no_index,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unfiltered_matches.len(), 5);
+        assert_eq!(unfiltered_obs.rows_read, 32);
+
+        let (selective_matches, selective_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(5).unwrap(),
+            Some(selective_filter.clone()),
+            no_index,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selective_matches.len(), 2);
+        assert_eq!(
+            selective_obs.rows_read, 32,
+            "selective-filter exact scan must report all 32 storage rows examined to evaluate the predicate"
+        );
+
+        let (zero_matches, zero_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(5).unwrap(),
+            Some(zero_match_filter.clone()),
+            no_index,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert!(zero_matches.is_empty());
+        assert_eq!(
+            zero_obs.rows_read, 32,
+            "zero-match exact scan must report all 32 storage rows examined even when 0 rows pass the filter"
+        );
+
+        // 2. ANN: selective filter (top_k = 2, 2 matches -> Hit: 32 prefilter rows + 2 exact rerank take_rows = 34)
+        //    and zero-match filter (top_k = 2, 0 matches -> InsufficientCandidates fallback: 32 prefilter + 32 exact scan = 64).
+        let (ann_sel_matches, ann_sel_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            Some(selective_filter.clone()),
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ann_sel_matches.len(), 2);
+        assert_eq!(ann_sel_obs.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert!(ann_sel_obs.index_used);
+        assert_eq!(ann_sel_obs.rows_read, 34, "32 prefilter scan rows + 2 exact-rerank take_rows");
+
+        let (ann_zero_matches, ann_zero_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            Some(zero_match_filter.clone()),
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert!(ann_zero_matches.is_empty());
+        assert_eq!(ann_zero_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert!(!ann_zero_obs.index_used);
+        assert_eq!(ann_zero_obs.fallback_reason, VectorQueryFallbackReason::InsufficientCandidates);
+        assert_eq!(ann_zero_obs.rows_read, 64, "32 ANN prefilter scan rows + 32 fallback exact-scan rows");
+
+        // 3. FullText BM25: corpus stats pass (32 rows) + filtered scoring pass (32 rows) = 64 under selective & zero-match filters.
+        let (ft_sel_matches, ft_sel_rows) = super::super::text::search_with_rows_read(
+            &dataset,
+            &spec.search,
+            &[("body", "aurora")],
+            NonZeroUsize::new(5).unwrap(),
+            Some(selective_filter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ft_sel_matches.len(), 2);
+        assert_eq!(ft_sel_rows, 64);
+
+        let (ft_zero_matches, ft_zero_rows) = super::super::text::search_with_rows_read(
+            &dataset,
+            &spec.search,
+            &[("body", "aurora")],
+            NonZeroUsize::new(5).unwrap(),
+            Some(zero_match_filter),
+        )
+        .await
+        .unwrap();
+        assert!(ft_zero_matches.is_empty());
+        assert_eq!(ft_zero_rows, 64);
+    }
+
+    #[tokio::test]
+    async fn build_ann_with_kinds_emits_key_btree_eligibility_once_when_vectors_skipped() {
+        use crate::table_catalog::{
+            METRIC_VECTOR_INDEX_BUILD_ELIGIBILITY_TOTAL, VectorIndexBuildEligibility, VectorIndexKind, VectorMaintenanceBudgets,
+            VectorMaintenanceControl, VectorMaintenanceRuntimeConfig,
+        };
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let mut spec = test_spec(&[]);
+        spec.distance_metric = VectorDistanceMetric::Cosine;
+
+        // 10,000 rows (>= KEY_BTREE_MIN_ROWS) where row 0 is subnormal (norm^2 < 1e-30),
+        // making cosine ANN numeric-ineligible (`!build_vectors`) while `build_keys` is true.
+        let rows: Vec<_> = (0..KEY_BTREE_MIN_ROWS)
+            .map(|i| VectorRecord {
+                key: format!("key-{i:05}"),
+                data: if i == 0 {
+                    vec![1e-20, 0.0, 0.0]
+                } else {
+                    vec![1.0, (i % 17) as f32 * 0.01, 0.25]
+                },
+                metadata: None,
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let dataset = Dataset::write(reader, dir.path().join("btree_only.lance").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let handler = dataset.commit_handler().clone();
+
+        let budgets = VectorMaintenanceBudgets::new(&VectorMaintenanceRuntimeConfig::default(), None).unwrap();
+        let control = VectorMaintenanceControl::new(
+            CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            budgets.clone(),
+        );
+
+        let (committed, built_kinds) = build_ann_with_kinds(Arc::new(dataset), &spec, handler.clone(), &control)
+            .await
+            .unwrap()
+            .expect("key_btree build must execute when >= 10,000 rows even if cosine ANN is skipped");
+        assert_eq!(built_kinds, vec![VectorIndexKind::KeyBtree]);
+        assert_eq!(
+            control.telemetry().snapshot().index_eligibility,
+            Some((VectorIndexKind::KeyBtree, VectorIndexBuildEligibility::Eligible)),
+            "control diagnostic telemetry must record KeyBtree Eligible when !build_vectors && build_keys"
+        );
+
+        let counter_delta =
+            |entries: &[(metrics_util::CompositeKey, Option<_>, Option<_>, DebugValue)], index_kind: &str, status: &str| -> u64 {
+                entries
+                    .iter()
+                    .find_map(|(ck, _, _, val)| {
+                        if ck.key().name() != METRIC_VECTOR_INDEX_BUILD_ELIGIBILITY_TOTAL {
+                            return None;
+                        }
+                        let labels: Vec<(&str, &str)> = ck.key().labels().map(|l| (l.key(), l.value())).collect();
+                        if labels.contains(&("index_kind", index_kind))
+                            && labels.contains(&("status", status))
+                            && let DebugValue::Counter(v) = val
+                        {
+                            return Some(*v);
+                        }
+                        None
+                    })
+                    .unwrap_or(0)
+            };
+
+        let first_pass_metrics = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            counter_delta(&first_pass_metrics, "key_btree", "eligible"),
+            1,
+            "key_btree eligible counter must increment exactly once (no double-count)"
+        );
+        assert_eq!(counter_delta(&first_pass_metrics, "ivf_flat", "numeric_ineligible"), 1);
+
+        // Second pass: key_btree is now covered (`!build_vectors && !build_keys`).
+        let control_2 = VectorMaintenanceControl::new(
+            CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            budgets,
+        );
+        let second_outcome = build_ann_with_kinds(Arc::new(committed), &spec, handler, &control_2)
+            .await
+            .unwrap();
+        assert!(second_outcome.is_none());
+        assert_eq!(
+            control_2.telemetry().snapshot().index_eligibility,
+            Some((VectorIndexKind::IvfFlat, VectorIndexBuildEligibility::NumericIneligible))
+        );
+        let second_pass_metrics = snapshotter.snapshot().into_vec();
+        assert_eq!(counter_delta(&second_pass_metrics, "key_btree", "eligible"), 0);
+        assert_eq!(counter_delta(&second_pass_metrics, "key_btree", "already_covered"), 1);
+        assert_eq!(counter_delta(&second_pass_metrics, "ivf_flat", "numeric_ineligible"), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_disjoint_and_empty_ann_and_key_btree_indexes_never_report_index_used() {
+        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState};
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use lance::index::{CreateIndexBuilder, vector::VectorIndexParams};
+        use lance_index::{IndexType, scalar::ScalarIndexParams, vector::ivf::builder::IvfBuildParams};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let mut spec = test_spec(&[]);
+        let rows: Vec<_> = (0..64)
+            .map(|i| VectorRecord {
+                key: format!("vec-{i:03}"),
+                data: vec![(i + 1) as f32, 0.5, 0.25],
+                metadata: Some(
+                    json!({ "body": format!("backfill document {i}") })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = Dataset::write(reader, dir.path().join("stale_indices.lance").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let handler = dataset.commit_handler().clone();
+
+        let ann_params = VectorIndexParams::with_ivf_flat_params(
+            "l2".try_into().unwrap(),
+            IvfBuildParams {
+                max_iters: 4,
+                sample_rate: 4,
+                ..IvfBuildParams::new(2)
+            },
+        );
+        CreateIndexBuilder::new(&mut dataset, &[VECTOR_COLUMN], IndexType::IvfFlat, &ann_params)
+            .name(super::super::files::ANN_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .await
+            .unwrap();
+        CreateIndexBuilder::new(&mut dataset, &[KEY_COLUMN], IndexType::BTree, &ScalarIndexParams::default())
+            .name(KEY_BTREE_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .await
+            .unwrap();
+
+        let indices = dataset.load_indices().await.unwrap();
+        assert!(
+            indices
+                .iter()
+                .any(|idx| idx.name == super::super::files::ANN_INDEX_NAME && index_covers_live_fragments(&dataset, idx))
+        );
+        assert!(
+            indices
+                .iter()
+                .any(|idx| idx.name == KEY_BTREE_INDEX_NAME && index_covers_live_fragments(&dataset, idx))
+        );
+
+        // 1. Live covered snapshot: KeyBtree uses ScalarIndexExec, empty keys returns false, ANN uses ANNSubIndexExec/ANNIVFPartitionExec.
+        let proj = VectorProjection {
+            data: true,
+            metadata: false,
+        };
+        let (empty_get, empty_key_used) = get_with_observation(&dataset, &[], proj).await.unwrap();
+        assert!(empty_get.is_empty());
+        assert!(!empty_key_used, "empty key lookup must never report key index used");
+
+        let lookup_keys = vec!["vec-017".to_owned()];
+        let (live_get, live_key_used) = get_with_observation(&dataset, &lookup_keys, proj).await.unwrap();
+        assert_eq!(live_get.len(), 1);
+        assert_eq!(live_get[0].key, "vec-017");
+        assert!(live_key_used, "live covered KeyBtree lookup must execute ScalarIndexExec");
+
+        let ann_completed = AtomicUsize::new(0);
+        let ann_ready = AnnProofResolution::Ready {
+            partitions: 2,
+            kind: VectorIndexKind::IvfFlat,
+        };
+        let (live_matches, live_obs) = query_matches_with_observation(
+            &dataset,
+            &[64.0, 0.5, 0.25],
+            &spec,
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_matches.len(), 3);
+        assert_eq!(live_matches[0].key, "vec-063");
+        assert!(live_obs.index_used);
+        assert_eq!(live_obs.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(ann_completed.load(Ordering::SeqCst), 1);
+
+        // 2. Rewrite all live fragments via TextBuild backfill (`text_build_batch` + `put`) so `fragment_bitmap`
+        //    on both ANN and KeyBtree becomes completely disjoint from `dataset.get_fragments()`.
+        spec.search.fields.insert("body".to_owned(), Some("en".to_owned()));
+        let max_frag_id = dataset.manifest().max_fragment_id().unwrap_or(0);
+        let text_batch = text_build_batch(&dataset, max_frag_id, &spec, Instant::now() + Duration::from_secs(30), || Ok(()))
+            .await
+            .unwrap()
+            .expect("text_build_batch must produce rewrite batch for all 64 rows");
+        let rewritten = put(Arc::new(dataset), text_batch, handler.clone()).await.unwrap();
+
+        let stale_indices = rewritten.load_indices().await.unwrap();
+        assert!(
+            stale_indices
+                .iter()
+                .any(|idx| idx.name == super::super::files::ANN_INDEX_NAME),
+            "stale ANN index metadata still exists before rebuild"
+        );
+        assert!(
+            stale_indices.iter().any(|idx| idx.name == KEY_BTREE_INDEX_NAME),
+            "stale KeyBtree index metadata still exists before rebuild"
+        );
+        assert!(
+            !stale_indices.iter().any(|idx| index_covers_live_fragments(&rewritten, idx)),
+            "all live fragments were rewritten so neither index covers any live fragment"
+        );
+
+        let (rewritten_get, rewritten_key_used) = get_with_observation(&rewritten, &lookup_keys, proj).await.unwrap();
+        assert_eq!(rewritten_get.len(), 1);
+        assert_eq!(rewritten_get[0].key, "vec-017");
+        assert!(
+            !rewritten_key_used,
+            "disjoint KeyBtree fragment_bitmap must report key_index_used = false"
+        );
+
+        // Even if `AnnProofResolution::Ready` is passed directly into `query_matches_with_observation`,
+        // `ann_query_matches` inspects the physical `ExecutionPlan` (catching Lance's flat `KNNVectorDistanceExec`
+        // fallback without `ANNSubIndexExec`/`ANNIVFPartitionExec`) and refuses to report `index_used = true`!
+        let (stale_matches, stale_obs) = query_matches_with_observation(
+            &rewritten,
+            &[64.0, 0.5, 0.25],
+            &spec,
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale_matches.len(), 3);
+        assert_eq!(stale_matches[0].key, "vec-063");
+        assert!(!stale_obs.index_used, "stale non-covering ANN index must report index_used = false");
+        assert!(stale_obs.index_built);
+        assert_eq!(stale_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(stale_obs.fallback_reason, VectorQueryFallbackReason::IndexUncovered);
+        assert_eq!(
+            ann_completed.load(Ordering::SeqCst),
+            1,
+            "ann_completed must not increment on flat brute-force fallback"
+        );
+
+        // 3. Delete all rows (`candidate_k == 0` while index metadata remains on the manifest):
+        //    both QueryVectors and GetVectors must report `index_used = false`.
+        let all_keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+        let emptied = delete(Arc::new(rewritten), &all_keys, handler)
+            .await
+            .unwrap()
+            .expect("deleting all 64 rows must commit an empty dataset");
+        assert_eq!(emptied.count_rows(None).await.unwrap(), 0);
+        assert!(!emptied.load_indices().await.unwrap().is_empty());
+
+        let (empty_matches, empty_obs) = query_matches_with_observation(
+            &emptied,
+            &[64.0, 0.5, 0.25],
+            &spec,
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert!(empty_matches.is_empty());
+        assert!(
+            !empty_obs.index_used,
+            "empty dataset with candidate_k == 0 must never report index_used = true"
+        );
+        assert!(empty_obs.index_built);
+        assert_eq!(empty_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(empty_obs.fallback_reason, VectorQueryFallbackReason::IndexUncovered);
+        assert_eq!(empty_obs.rows_read, 0);
+
+        let (emptied_get, emptied_key_used) = get_with_observation(&emptied, &lookup_keys, proj).await.unwrap();
+        assert!(emptied_get.is_empty());
+        assert!(!emptied_key_used);
     }
 }

@@ -112,13 +112,13 @@ static DELETE_BUCKET_EMPTY_SCAN_BARRIER: StdMutex<Option<Arc<DeleteBucketEmptySc
 static HEAL_BUCKET_PRE_MUTATION_BARRIER: StdMutex<Option<Arc<DeleteBucketEmptyScanBarrier>>> = StdMutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum HealBucketOperation {
+pub(crate) enum HealBucketOperation {
     Make,
     Delete,
 }
 
 #[cfg(test)]
-struct HealBucketOperationFailure {
+pub(crate) struct HealBucketOperationFailure {
     bucket: String,
     disk_index: usize,
     operation: HealBucketOperation,
@@ -135,7 +135,7 @@ fn heal_bucket_operation_failures() -> &'static StdMutex<HashMap<HealBucketOpera
 
 #[cfg(test)]
 impl HealBucketOperationFailure {
-    fn install(bucket: &str, disk_index: usize, operation: HealBucketOperation, error: Error) -> Self {
+    pub(crate) fn install(bucket: &str, disk_index: usize, operation: HealBucketOperation, error: Error) -> Self {
         let key = (bucket.to_string(), disk_index, operation);
         let previous = heal_bucket_operation_failures()
             .lock()
@@ -184,7 +184,7 @@ pub(crate) fn install_delete_bucket_empty_scan_barrier() -> Arc<DeleteBucketEmpt
 }
 
 #[cfg(test)]
-fn install_heal_bucket_pre_mutation_barrier() -> Arc<DeleteBucketEmptyScanBarrier> {
+pub(crate) fn install_heal_bucket_pre_mutation_barrier() -> Arc<DeleteBucketEmptyScanBarrier> {
     let barrier = Arc::new(DeleteBucketEmptyScanBarrier::default());
     *HEAL_BUCKET_PRE_MUTATION_BARRIER
         .lock()
@@ -224,6 +224,7 @@ pub struct ScannerBucketListing {
     pub buckets: Vec<BucketInfo>,
     pub set_buckets: Vec<ScannerSetBucketListing>,
     pub topology_complete: bool,
+    pub divergent_buckets: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -344,31 +345,49 @@ struct HealBucketRpcEnvelope {
     options: HealOpts,
     #[serde(rename = "fencedPools", default)]
     fenced_pools: Vec<usize>,
+    /// The coordinator holds the distributed bucket lifecycle writer for this
+    /// incarnation-bound heal. A peer that does not know the field refuses the
+    /// envelope instead of queueing for the lifecycle lock behind that writer.
+    #[serde(rename = "lifecycleWriter", default, skip_serializing_if = "std::ops::Not::not")]
+    lifecycle_writer: bool,
 }
 
-pub fn encode_heal_bucket_rpc_options(opts: HealOpts, fenced_pools: &[usize]) -> Result<String> {
-    if fenced_pools.is_empty() {
+pub fn encode_heal_bucket_rpc_options(opts: HealOpts, fenced_pools: &[usize], lifecycle_writer: bool) -> Result<String> {
+    if fenced_pools.is_empty() && !lifecycle_writer {
         return serde_json::to_string(&opts).map_err(Into::into);
     }
 
     serde_json::to_string(&HealBucketRpcEnvelope {
         options: opts,
         fenced_pools: fenced_pools.to_vec(),
+        lifecycle_writer,
     })
     .map_err(Into::into)
 }
 
-pub fn decode_heal_bucket_rpc_options(payload: &str) -> Result<(HealOpts, Vec<usize>)> {
+/// Decode the options, fenced pools and lifecycle-writer flag of a bucket heal RPC.
+pub fn decode_heal_bucket_rpc_options(payload: &str) -> Result<(HealOpts, Vec<usize>, bool)> {
     match serde_json::from_str::<HealBucketRpcEnvelope>(payload) {
-        Ok(envelope) => Ok((envelope.options, envelope.fenced_pools)),
+        Ok(envelope) => Ok((envelope.options, envelope.fenced_pools, envelope.lifecycle_writer)),
         Err(envelope_err) => serde_json::from_str::<HealOpts>(payload)
-            .map(|options| (options, Vec::new()))
+            .map(|options| (options, Vec::new(), false))
             .map_err(|legacy_err| {
                 Error::other(format!(
                     "decode heal bucket RPC options failed: envelope={envelope_err}; legacy={legacy_err}"
                 ))
             }),
     }
+}
+
+/// The incarnation and lifecycle-writer flag a bucket heal RPC carries from the
+/// caller's bucket heal scope: empty and `false` outside one.
+pub(crate) fn heal_bucket_rpc_scope(bucket: &str) -> (bytes::Bytes, bool) {
+    crate::store::bucket_heal_scope(bucket).map_or((bytes::Bytes::new(), false), |scope| {
+        (
+            bytes::Bytes::copy_from_slice(scope.incarnation.as_bytes()),
+            scope.holds_lifecycle_writer(),
+        )
+    })
 }
 
 #[async_trait]
@@ -436,6 +455,20 @@ impl S3PeerSys {
     }
 }
 
+/// Heal mode resolved from one existence probe of a bucket across all peers.
+#[derive(Debug, Clone, Copy)]
+pub struct HealBucketProbe {
+    opts: HealOpts,
+    all_pools_have_participants: bool,
+}
+
+impl HealBucketProbe {
+    /// Whether the heal resolved to remove the bucket volumes.
+    pub fn removes_volumes(&self) -> bool {
+        self.opts.remove
+    }
+}
+
 impl S3PeerSys {
     pub fn heal_bucket<'a>(&'a self, bucket: &'a str, opts: &'a HealOpts) -> BoxFuture<'a, Result<HealResultItem>> {
         Box::pin(async move { self.heal_bucket_with_fence(bucket, opts, &[]).await })
@@ -450,13 +483,23 @@ impl S3PeerSys {
         Box::pin(async move { self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, false).await })
     }
 
+    /// Dispatch a bucket heal from a coordinator that holds the movement gate.
+    /// `probe` reuses a mode the caller already resolved with
+    /// [`S3PeerSys::probe_heal_bucket`]; `None` probes here.
     pub fn heal_bucket_with_fence_from_movement_guarded_coordinator<'a>(
         &'a self,
         bucket: &'a str,
         opts: &'a HealOpts,
         fenced_pools: &'a [usize],
+        probe: Option<HealBucketProbe>,
     ) -> BoxFuture<'a, Result<HealResultItem>> {
-        Box::pin(async move { self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, true).await })
+        Box::pin(async move {
+            let probe = match probe {
+                Some(probe) => probe,
+                None => self.probe_heal_bucket(bucket, opts).await?,
+            };
+            self.dispatch_heal_bucket(bucket, probe, fenced_pools, true).await
+        })
     }
 
     fn heal_bucket_with_fence_inner<'a>(
@@ -467,10 +510,20 @@ impl S3PeerSys {
         movement_guard_held: bool,
     ) -> BoxFuture<'a, Result<HealResultItem>> {
         Box::pin(async move {
+            let probe = self.probe_heal_bucket(bucket, opts).await?;
+            self.dispatch_heal_bucket(bucket, probe, fenced_pools, movement_guard_held)
+                .await
+        })
+    }
+
+    /// Ask every peer whether the bucket exists and resolve the heal mode: a
+    /// heal without `recreate` removes the bucket volumes only when every pool
+    /// reports the bucket missing, and recreates them otherwise.
+    pub fn probe_heal_bucket<'a>(&'a self, bucket: &'a str, opts: &'a HealOpts) -> BoxFuture<'a, Result<HealBucketProbe>> {
+        Box::pin(async move {
             let mut opts = *opts;
             let mut futures = Vec::with_capacity(self.clients.len());
             for client in self.clients.iter() {
-                // client_clon
                 futures.push(async move { (client.get_bucket_info(bucket, &BucketOptions::default()).await).err() });
             }
             let errs = join_all(futures).await;
@@ -484,6 +537,25 @@ impl S3PeerSys {
             }
 
             resolve_heal_bucket_mode(&mut opts, &pool_errs)?;
+            Ok(HealBucketProbe {
+                opts,
+                all_pools_have_participants,
+            })
+        })
+    }
+
+    fn dispatch_heal_bucket<'a>(
+        &'a self,
+        bucket: &'a str,
+        probe: HealBucketProbe,
+        fenced_pools: &'a [usize],
+        movement_guard_held: bool,
+    ) -> BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move {
+            let HealBucketProbe {
+                opts,
+                all_pools_have_participants,
+            } = probe;
 
             let mut futures = Vec::new();
             let heal_bucket_results = Arc::new(RwLock::new(vec![HealResultItem::default(); self.clients.len()]));
@@ -626,11 +698,15 @@ impl S3PeerSys {
 
             let mut result_map: HashMap<&String, BucketInfo> = HashMap::new();
             let mut topology_complete = true;
+            let mut all_peers_responded = true;
+            let mut divergent_buckets = BTreeSet::new();
             for i in 0..self.pools_count {
                 let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
                 let quorum = pool_write_quorum(per_pool_errs.len());
-                topology_complete &=
+                let pool_responsive =
                     !per_pool_errs.is_empty() && per_pool_errs.iter().all(|participant_error| participant_error.is_none());
+                all_peers_responded &= pool_responsive;
+                topology_complete &= pool_responsive;
 
                 if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
                     tracing::error!("list_bucket per_pool_errs: {per_pool_errs:?}");
@@ -660,7 +736,14 @@ impl S3PeerSys {
                         }
                     }
                 }
-                topology_complete &= bucket_map.values().all(|count| *count >= quorum);
+                for (name, count) in &bucket_map {
+                    if *count < quorum {
+                        topology_complete = false;
+                        if pool_responsive {
+                            divergent_buckets.insert((*name).clone());
+                        }
+                    }
+                }
                 // TODO(backlog): integrate MRF backlog stats into scanner bucket listing
             }
 
@@ -672,6 +755,11 @@ impl S3PeerSys {
                 buckets,
                 set_buckets: Vec::new(),
                 topology_complete,
+                divergent_buckets: if all_peers_responded {
+                    divergent_buckets.into_iter().collect()
+                } else {
+                    Vec::new()
+                },
             })
         })
     }
@@ -1430,12 +1518,11 @@ impl PeerS3Client for RemotePeerS3Client {
     async fn heal_bucket_with_fence(&self, bucket: &str, opts: &HealOpts, fenced_pools: &[usize]) -> Result<HealResultItem> {
         self.execute_with_timeout(
             || async {
-                let options = encode_heal_bucket_rpc_options(*opts, fenced_pools)?;
+                let (bucket_incarnation_id, lifecycle_writer) = heal_bucket_rpc_scope(bucket);
+                let options = encode_heal_bucket_rpc_options(*opts, fenced_pools, lifecycle_writer)?;
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(HealBucketRequest {
-                    bucket_incarnation_id: crate::store::bucket_heal_scope(bucket)
-                        .map(|scope| scope.incarnation.as_bytes().to_vec().into())
-                        .unwrap_or_default(),
+                    bucket_incarnation_id,
                     bucket: bucket.to_string(),
                     options,
                 });
@@ -3112,27 +3199,57 @@ mod tests {
             pool: Some(2),
             ..Default::default()
         };
-        let encoded = encode_heal_bucket_rpc_options(opts, &[1, 2]).expect("encode bucket-heal RPC envelope");
+        let encoded = encode_heal_bucket_rpc_options(opts, &[1, 2], false).expect("encode bucket-heal RPC envelope");
 
         assert!(
             serde_json::from_str::<HealOpts>(&encoded).is_err(),
             "an old peer must reject the nested request instead of ignoring its dispatch fence"
         );
-        let (decoded, fenced_pools) =
+        let (decoded, fenced_pools, lifecycle_writer) =
             decode_heal_bucket_rpc_options(&encoded).expect("new peer should decode bucket-heal RPC envelope");
+        assert!(!lifecycle_writer);
         assert!(decoded.recreate);
         assert_eq!(decoded.pool, Some(2));
         assert_eq!(fenced_pools, vec![1, 2]);
 
-        let legacy = encode_heal_bucket_rpc_options(opts, &[]).expect("encode legacy HealOpts for an unfenced heal");
+        let legacy = encode_heal_bucket_rpc_options(opts, &[], false).expect("encode legacy HealOpts for an unfenced heal");
         let old_peer_opts = serde_json::from_str::<HealOpts>(&legacy).expect("old peer should decode an unfenced heal request");
         assert!(old_peer_opts.recreate);
         assert_eq!(old_peer_opts.pool, Some(2));
 
-        let (decoded, fenced_pools) = decode_heal_bucket_rpc_options(&legacy).expect("new peer should accept a legacy request");
+        let (decoded, fenced_pools, lifecycle_writer) =
+            decode_heal_bucket_rpc_options(&legacy).expect("new peer should accept a legacy request");
         assert!(decoded.recreate);
         assert_eq!(decoded.pool, Some(2));
         assert!(fenced_pools.is_empty());
+        assert!(!lifecycle_writer);
+    }
+
+    #[test]
+    fn heal_bucket_rpc_lifecycle_writer_fails_closed_on_peers_without_the_field() {
+        // The envelope as peers before the lifecycle-writer field decode it.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct PreviousEnvelope {
+            options: HealOpts,
+            #[serde(rename = "fencedPools", default)]
+            fenced_pools: Vec<usize>,
+        }
+        let opts = HealOpts {
+            remove: true,
+            ..Default::default()
+        };
+        let encoded = encode_heal_bucket_rpc_options(opts, &[], true).expect("encode a lifecycle-writer bucket heal");
+        assert!(
+            serde_json::from_str::<PreviousEnvelope>(&encoded).is_err() && serde_json::from_str::<HealOpts>(&encoded).is_err(),
+            "a peer that cannot honour the coordinator's lifecycle writer must refuse the request: {encoded}"
+        );
+        let (decoded, fenced_pools, lifecycle_writer) =
+            decode_heal_bucket_rpc_options(&encoded).expect("new peer should decode the lifecycle-writer flag");
+        assert!(decoded.remove);
+        assert!(fenced_pools.is_empty());
+        assert!(lifecycle_writer);
     }
 
     #[tokio::test]

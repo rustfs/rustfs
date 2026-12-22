@@ -904,6 +904,63 @@ impl SetDisks {
         Ok(removed)
     }
 
+    /// A failed exact null-version lookup can also mean a different version
+    /// exists. Read latest on *every* drive under the object lock. Only a
+    /// consistent minority on sources can be omitted from this replacement.
+    /// This is neither a deletion proof nor permission to remove a shard.
+    pub(crate) async fn replacement_iam_remnant(&self, object: &str, targets: &[String]) -> disk::error::Result<bool> {
+        use crate::set_disk::core::metadata_quorum::metadata_early_stop_candidate_matches;
+
+        let bucket = disk::RUSTFS_META_BUCKET;
+        let guard = self
+            .acquire_heal_object_lock(bucket, object, "", HealObjectLockKind::Read, "replacement_iam_remnant")
+            .await?;
+        let disks = self.get_disks_internal().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) || targets.is_empty() {
+            return Ok(false);
+        }
+        let read = Self::read_metadata(&disks, "", bucket, object, "", false, true, false).await?;
+        for target in targets {
+            let Some(index) = self.set_endpoints.iter().position(|ep| ep.display_name() == target.as_str()) else {
+                return Ok(false);
+            };
+            if !matches!(
+                read.slots.get(index).and_then(|slot| slot.result.as_ref()),
+                Some(Err(DiskError::FileNotFound))
+            ) {
+                return Ok(false);
+            }
+        }
+        let mut candidate = None;
+        let mut copies = 0;
+        for slot in &read.slots {
+            let info = match &slot.result {
+                Some(Err(DiskError::FileNotFound)) => continue,
+                Some(Ok(info))
+                    if info.has_valid_erasure_geometry()
+                        && info.erasure.data_blocks.checked_add(info.erasure.parity_blocks) == Some(disks.len())
+                        && !info.deleted
+                        && !info.is_remote()
+                        && !info.versioned
+                        && info.version_id.is_none_or(|id| id.is_nil())
+                        && info.num_versions <= 1 =>
+                {
+                    info
+                }
+                _ => return Ok(false),
+            };
+            copies += 1;
+            if copies >= info.erasure.data_blocks.min(disks.len().div_ceil(2))
+                || candidate
+                    .replace(info)
+                    .is_some_and(|previous| !metadata_early_stop_candidate_matches(previous, info))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(copies > 0 && !guard.is_lock_lost())
+    }
+
     /// Read back one healed version from every explicitly admitted replacement
     /// target. This is intentionally separate from the normal heal result: a
     /// successful result describes the transaction attempt, while automatic
@@ -5008,10 +5065,9 @@ impl SetDisks {
                         repair_marker_source: true,
                         discard_superseded_write_backups: true,
                         transaction_guard: transaction_guard.clone(),
-                        namespace_owner: (!opts.dry_run).then(|| {
+                        deferred_lock_owner: (!opts.dry_run).then(|| {
                             Arc::new((
                                 scope.clone(),
-                                self.ctx.begin_namespace_commit_for_bucket(bucket),
                                 _write_lock_guard.clone(),
                                 transaction_guard.clone(),
                             )) as Arc<dyn Send + Sync>
@@ -5320,11 +5376,7 @@ impl SetDisks {
                 crate::set_disk::DeleteRecoveryContext {
                     discard_superseded_write_backups: true,
                     transaction_guard: Some(transaction_guard),
-                    namespace_owner: Some(Arc::new((
-                        scope.clone(),
-                        self.ctx.begin_namespace_commit_for_bucket(bucket),
-                        namespace_owner,
-                    ))),
+                    deferred_lock_owner: Some(Arc::new((scope.clone(), namespace_owner))),
                     ..crate::set_disk::DeleteRecoveryContext::new(Some(scope.incarnation), &|| {
                         scope.check().is_ok() && can_commit()
                     })

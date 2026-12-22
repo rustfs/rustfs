@@ -49,6 +49,18 @@ impl ReplicationMetadataStore {
         metadata_sys::get_replication_config(bucket).await
     }
 
+    /// The ARNs of the bucket's persisted replication targets, read from the
+    /// bucket metadata (loaded from disk when not cached) rather than the
+    /// target client cache, which can be empty while targets sync. No
+    /// persisted targets reads as an empty set.
+    pub(crate) async fn persisted_bucket_target_arns(bucket: &str) -> Result<std::collections::HashSet<String>> {
+        match metadata_sys::get_bucket_targets_config(bucket).await {
+            Ok(targets) => Ok(targets.targets.into_iter().map(|target| target.arn).collect()),
+            Err(Error::ConfigNotFound) => Ok(std::collections::HashSet::new()),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) async fn optional_replication_config(bucket: &str) -> Result<Option<PersistedReplicationConfiguration>> {
         let config = match Self::replication_config(bucket).await {
             Ok((config, _)) => Some(config),

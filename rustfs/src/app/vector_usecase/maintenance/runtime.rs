@@ -39,7 +39,14 @@ pub(crate) fn spawn(
             }
         };
         let config = app.server_config().get().unwrap_or_default();
-        let result = admitted_runtime(app, server, config, node_admission, &cancellation).await;
+        let enabled = super::super::s3vectors_enabled_from_env();
+        if enabled {
+            run_directory_pass(&app, &cancellation).await;
+        }
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        let result = admitted_runtime(app.clone(), server, config, node_admission, &cancellation).await;
         let mut worker = match result {
             Ok(Some(worker)) => worker,
             Ok(None) => return Ok(()),
@@ -54,7 +61,24 @@ pub(crate) fn spawn(
         };
         // The outer task keeps the original owner until every admitted operation joins.
         // Its caller retains the original shutdown deadline when this takes longer.
-        match worker.join_result().await {
+        let period = crate::table_catalog::DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE;
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = worker.join_result() => break result,
+                _ = cancellation.cancelled() => break worker.join_result().await,
+                _ = interval.tick(), if enabled => {
+                    tokio::select! {
+                        biased;
+                        result = worker.join_result() => break result,
+                        () = run_directory_pass(&app, &cancellation) => {}
+                    }
+                }
+            }
+        };
+        match result {
             Some(Ok(())) => Ok(()),
             Some(Err(error)) => {
                 tracing::error!(
@@ -80,8 +104,10 @@ fn admitted_runtime<'a>(
 ) -> BoxFuture<'a, Result<Option<CatalogBackgroundTask>, VectorMaintenanceExecutionError>> {
     async move {
         let mut config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
-        if super::super::s3vectors_enabled_from_env() || config.enabled {
-            config.text_build_notify = Some(server.text_build_notify.clone());
+        let s3vectors_enabled = super::super::s3vectors_enabled_from_env();
+        if s3vectors_enabled || config.enabled {
+            config.text_build_requests = Some(server.text_build_requests.clone());
+            config.diagnostics = Some(app.vector_diagnostics());
         } else {
             return Ok(None);
         }
@@ -91,7 +117,90 @@ fn admitted_runtime<'a>(
     .boxed()
 }
 
-async fn execution_context(
+/// Requests and the background worker share the startup barrier. A failed
+/// migration leaves it open for retry, so an old bucket cannot be shadowed.
+pub(crate) fn ensure_directory_initialized(
+    app: &Arc<AppContext>,
+) -> BoxFuture<'_, Result<(), crate::app::bucket_usecase::BucketResolveError>> {
+    Box::pin(async move {
+        let runtime = app.vector_bucket_directory_runtime();
+        runtime
+            .startup
+            .get_or_try_init(|| async {
+                let single_node_restart = app.object_store().instance_endpoints().is_some_and(|pools| {
+                    !pools.as_ref().is_empty()
+                        && pools
+                            .as_ref()
+                            .iter()
+                            .all(|pool| pool.endpoints.as_ref().iter().all(|endpoint| endpoint.is_local))
+                });
+                let region = directory_region(app);
+                let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
+                let imported = usecase
+                    .import_legacy_vector_buckets(&crate::app::storage_api::managed::AccountNamespaceId::empty(), &region)
+                    .await;
+                recover_directory(app, single_node_restart).await;
+                imported
+            })
+            .await?;
+        Ok(())
+    })
+}
+
+fn directory_region(app: &AppContext) -> String {
+    app.region()
+        .get()
+        .map(|region| region.to_string())
+        .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned())
+}
+
+pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppContext>, cancellation: &CancellationToken) {
+    if cancellation.is_cancelled() {
+        return;
+    }
+    if app.vector_bucket_directory_runtime().startup.initialized() {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {}
+            () = recover_directory(app, false) => {}
+        }
+    } else {
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return,
+            result = ensure_directory_initialized(app) => result,
+        };
+        if let Err(error) = result {
+            tracing::warn!(
+                event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
+                component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
+                error = %error,
+                "Vector bucket directory initialization failed"
+            );
+        }
+    }
+}
+
+async fn recover_directory(app: &Arc<AppContext>, single_node_restart: bool) {
+    let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
+    if let Err(error) = usecase
+        .recover_vector_bucket_directory(
+            &crate::app::storage_api::managed::AccountNamespaceId::empty(),
+            &directory_region(app),
+            single_node_restart,
+        )
+        .await
+    {
+        tracing::warn!(
+            event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
+            component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
+            error = %error,
+            "Vector bucket directory recovery incomplete"
+        );
+    }
+}
+
+pub(crate) async fn execution_context(
     app: Arc<AppContext>,
     config: &VectorMaintenanceRuntimeConfig,
 ) -> Result<
@@ -140,7 +249,9 @@ pub(crate) async fn run_text_build_batch(
     entry: &crate::table_catalog::VectorCatalogEntry,
 ) -> Result<crate::table_catalog::VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> {
     use crate::table_catalog::*;
-    let config = VectorMaintenanceRuntimeConfig::default();
+    let mut config = VectorMaintenanceRuntimeConfig::default();
+    let diagnostics = app.vector_diagnostics();
+    config.diagnostics = Some(diagnostics.clone());
     let (_, context) = execution_context(app, &config).await?;
     let Some(checkpoint) = context
         .source
@@ -156,7 +267,8 @@ pub(crate) async fn run_text_build_batch(
         CancellationToken::new(),
         tokio::time::Instant::now() + config.execution_admission_budget,
         VectorMaintenanceBudgets::new(&config, None)?,
-    );
+    )
+    .with_diagnostics(diagnostics);
     execute_vector_text_build((*catalog).clone(), resource, checkpoint, policy, worker, context, control).await
 }
 
@@ -200,5 +312,85 @@ mod tests {
                 })
             },
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn run_directory_pass_aborts_promptly_when_cancelled_mid_pass() {
+        use crate::app::bucket_usecase::{LegacyVectorBucketImportHookGuard, legacy_vector_storage_bucket_id};
+        use crate::app::gating_test_env::isolated_multi_pool_ecstore;
+        use crate::app::storage_api::managed::{
+            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, make_managed_bucket,
+        };
+        use crate::app::storage_api::test::contract::bucket::MakeBucketOptions;
+
+        temp_env::with_vars([(rustfs_config::ENV_S3VECTORS_ENABLE, Some("true"))], || {
+            crate::app::gating_test_env::run_large_stack_test("vector-directory-pass-cancel", || async {
+                let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+                let (_temp_dir, _paths, store) = isolated_multi_pool_ecstore().await;
+                let app = Arc::new(AppContext::new(store.clone(), ambient.iam(), ambient.kms()));
+                let region = directory_region(&app);
+                let account = AccountNamespaceId::empty();
+                let public_name = BucketPublicName::try_new("cancel-mid-import".to_owned()).unwrap();
+                let storage_id = legacy_vector_storage_bucket_id(&account, &region, &public_name).unwrap();
+                let legacy_handle = BucketHandle::try_from_parts(
+                    BucketKind::Vector,
+                    account,
+                    region,
+                    public_name,
+                    storage_id.clone(),
+                    BucketIncarnation::try_new(uuid::Uuid::new_v4()).unwrap(),
+                )
+                .unwrap();
+                make_managed_bucket(&store, &legacy_handle, &[], &[], &MakeBucketOptions::default())
+                    .await
+                    .unwrap();
+
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+                let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+                let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
+                let never_rx = Arc::new(tokio::sync::Mutex::new(Some(never_rx)));
+                let target_id = storage_id.as_str().to_owned();
+                let _hook = LegacyVectorBucketImportHookGuard::install(move |observed| {
+                    let tx = if observed == target_id {
+                        entered_tx.lock().unwrap().take()
+                    } else {
+                        None
+                    };
+                    let never_rx = Arc::clone(&never_rx);
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                            if let Some(rx) = never_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                        }
+                    }
+                });
+
+                let shutdown = CancellationToken::new();
+                let pass_app = app.clone();
+                let pass_cancel = shutdown.clone();
+                let pass_task = tokio::spawn(async move {
+                    run_directory_pass(&pass_app, &pass_cancel).await;
+                });
+
+                tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+                    .await
+                    .expect("run_directory_pass reaches legacy import hook")
+                    .expect("hook entered");
+                assert!(!pass_task.is_finished(), "pass must still be blocked inside import hook");
+
+                shutdown.cancel();
+                tokio::time::timeout(std::time::Duration::from_secs(2), pass_task)
+                    .await
+                    .expect("cancelled run_directory_pass exits promptly without waiting for blocked import")
+                    .expect("pass task joined cleanly");
+                assert!(
+                    !app.vector_bucket_directory_runtime().startup.initialized(),
+                    "cancelled startup pass must leave OnceCell uninitialized"
+                );
+            })
+        });
     }
 }

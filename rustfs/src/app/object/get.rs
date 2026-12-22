@@ -385,6 +385,18 @@ struct GetObjectPreparedRead {
     rdma_sink: Option<super::cuobject::StagingSinkHandle>,
 }
 
+/// Request values computed before `prepare_get_object_read_execution` picks the cached path.
+struct CachedGetObjectReadState {
+    read_start: std::time::Instant,
+    read_stage_start: Option<std::time::Instant>,
+    store_headers: HeaderMap,
+    read_principal: Option<SseKmsPrincipal>,
+    cache_adapter: Arc<ObjectDataCacheAdapter>,
+    conditional: bool,
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    rdma_token: Option<super::cuobject::RdmaToken>,
+}
+
 struct GetObjectStrategyContext {
     #[allow(dead_code, reason = "written but never read back (backlog#1823)")]
     io_strategy: concurrency::IoStrategy,
@@ -3458,7 +3470,12 @@ impl DefaultObjectUsecase {
     }
 
     #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_rdma_sink_for_object(
+        envelope: &RequestEnvelope,
+        input: &GetObjectFields,
+        part_number: Option<usize>,
+        conditional: bool,
         bucket: &str,
         key: &str,
         rdma_token: Option<&super::cuobject::RdmaToken>,
@@ -3472,8 +3489,19 @@ impl DefaultObjectUsecase {
         let Some(token) = rdma_token else {
             return Ok((None, None));
         };
+        // Reject any invalid part number, replication delete marker, or invalid
+        // SSE-C header combination BEFORE `into_reader()` can spawn producers
+        // that perform one-sided RDMA writes into the client's buffer.
+        if !conditional {
+            Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, info).await?;
+        }
+        validate_sse_headers_for_read(&info.user_defined, envelope.headers())?;
         Self::ensure_rdma_token_fits_object(Some(token), rs, opts, info)?;
-        if info.is_compressed() || info.is_encrypted() {
+        let zero_range = rs
+            .as_ref()
+            .and_then(|spec| spec.get_offset_length(info.size).ok())
+            .is_some_and(|(_, len)| len == 0);
+        if info.is_compressed() || info.is_encrypted() || info.inlined || info.size == 0 || zero_range {
             return Ok((None, None));
         }
         let handle = super::cuobject::StagingSinkHandle::new(bucket, key, token).await?;
@@ -3553,11 +3581,23 @@ impl DefaultObjectUsecase {
                 Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
             }
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-            let (sink, rdma_sink) =
-                Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info()).await?;
+            let (sink, rdma_sink) = Self::prepare_rdma_sink_for_object(
+                envelope,
+                input,
+                part_number,
+                conditional,
+                bucket,
+                key,
+                rdma_token.as_ref(),
+                &rs,
+                opts,
+                prepared.object_info(),
+            )
+            .await?;
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
             let prepared = prepared.with_sink(sink);
-            let reader = track_object_read_setup(
+            let range_size = rs.as_ref().and_then(|_| prepared.object_info().get_actual_size().ok());
+            let reader = match track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
                     envelope,
@@ -3569,8 +3609,18 @@ impl DefaultObjectUsecase {
                 ),
             )
             .await
-            .map_err(map_get_object_reader_error)?;
-            let read_setup = Self::finish_get_object_read(
+            .map_err(map_get_object_reader_error)
+            {
+                Ok(reader) => reader,
+                Err(error) => {
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    if let Some(handle) = rdma_sink {
+                        handle.abort().await;
+                    }
+                    return Err(with_unsatisfied_range_size(error.into(), range_size));
+                }
+            };
+            let read_setup = match Self::finish_get_object_read(
                 envelope,
                 input,
                 manager,
@@ -3583,7 +3633,17 @@ impl DefaultObjectUsecase {
                 true,
                 read_principal.as_ref(),
             )
-            .await?;
+            .await
+            {
+                Ok(setup) => setup,
+                Err(error) => {
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    if let Some(handle) = rdma_sink {
+                        handle.abort().await;
+                    }
+                    return Err(error);
+                }
+            };
             return Ok(GetObjectPreparedRead {
                 io_planning,
                 read_setup,
@@ -3591,6 +3651,62 @@ impl DefaultObjectUsecase {
                 rdma_sink,
             });
         }
+        // The opt-in body cache path keeps much more state across its awaits. Box it so the default
+        // uncached GET future, which every request moves and boxes, does not carry that state's size.
+        Box::pin(self.prepare_cached_get_object_read_execution(
+            envelope,
+            input,
+            manager,
+            store,
+            wrapper,
+            timeout_config,
+            bucket,
+            key,
+            rs,
+            opts,
+            part_number,
+            object_traffic_health,
+            CachedGetObjectReadState {
+                read_start,
+                read_stage_start,
+                store_headers,
+                read_principal,
+                cache_adapter,
+                conditional,
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                rdma_token,
+            },
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_cached_get_object_read_execution(
+        &self,
+        envelope: &RequestEnvelope,
+        input: &GetObjectFields,
+        manager: &'static ConcurrencyManager,
+        store: Arc<ECStore>,
+        wrapper: &RequestTimeoutWrapper,
+        timeout_config: &GetObjectTimeoutPolicy,
+        bucket: &str,
+        key: &str,
+        rs: Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        part_number: Option<usize>,
+        object_traffic_health: Option<Arc<ObjectTrafficHealth>>,
+        state: CachedGetObjectReadState,
+    ) -> S3Result<GetObjectPreparedRead> {
+        let CachedGetObjectReadState {
+            read_start,
+            read_stage_start,
+            store_headers,
+            read_principal,
+            cache_adapter,
+            conditional,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_token,
+        } = state;
 
         // Preserve the legacy metadata-fanout bound without making followers
         // hold a body-transfer permit while they wait on the cold-fill session.
@@ -3962,13 +4078,24 @@ impl DefaultObjectUsecase {
                 .ok_or_else(|| s3_error!(InternalError, "prepared metadata admission is unavailable"))?;
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
             let prepared = {
-                let (sink, handle) =
-                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
-                        .await?;
+                let (sink, handle) = Self::prepare_rdma_sink_for_object(
+                    envelope,
+                    input,
+                    part_number,
+                    conditional,
+                    bucket,
+                    key,
+                    rdma_token.as_ref(),
+                    &rs,
+                    opts,
+                    prepared.object_info(),
+                )
+                .await?;
                 rdma_sink = handle;
                 prepared.with_sink(sink)
             };
-            let reader = track_object_read_setup(
+            let range_size = rs.as_ref().and_then(|_| prepared.object_info().get_actual_size().ok());
+            let reader = match track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
                     envelope,
@@ -3980,7 +4107,17 @@ impl DefaultObjectUsecase {
                 ),
             )
             .await
-            .map_err(map_get_object_reader_error)?;
+            .map_err(map_get_object_reader_error)
+            {
+                Ok(reader) => reader,
+                Err(error) => {
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    if let Some(handle) = rdma_sink {
+                        handle.abort().await;
+                    }
+                    return Err(with_unsatisfied_range_size(error.into(), range_size));
+                }
+            };
             (io_planning, reader)
         } else {
             let io_planning = Self::acquire_get_object_io_planning(
@@ -4010,13 +4147,24 @@ impl DefaultObjectUsecase {
             }
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
             let prepared = {
-                let (sink, handle) =
-                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
-                        .await?;
+                let (sink, handle) = Self::prepare_rdma_sink_for_object(
+                    envelope,
+                    input,
+                    part_number,
+                    conditional,
+                    bucket,
+                    key,
+                    rdma_token.as_ref(),
+                    &rs,
+                    opts,
+                    prepared.object_info(),
+                )
+                .await?;
                 rdma_sink = handle;
                 prepared.with_sink(sink)
             };
-            let reader = track_object_read_setup(
+            let range_size = rs.as_ref().and_then(|_| prepared.object_info().get_actual_size().ok());
+            let reader = match track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
                     envelope,
@@ -4028,10 +4176,20 @@ impl DefaultObjectUsecase {
                 ),
             )
             .await
-            .map_err(map_get_object_reader_error)?;
+            .map_err(map_get_object_reader_error)
+            {
+                Ok(reader) => reader,
+                Err(error) => {
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    if let Some(handle) = rdma_sink {
+                        handle.abort().await;
+                    }
+                    return Err(with_unsatisfied_range_size(error.into(), range_size));
+                }
+            };
             (io_planning, reader)
         };
-        let read_setup = Self::finish_get_object_read(
+        let read_setup = match Self::finish_get_object_read(
             envelope,
             input,
             manager,
@@ -4044,7 +4202,17 @@ impl DefaultObjectUsecase {
             cache_fill_allowed,
             read_principal.as_ref(),
         )
-        .await?;
+        .await
+        {
+            Ok(setup) => setup,
+            Err(error) => {
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                if let Some(handle) = rdma_sink {
+                    handle.abort().await;
+                }
+                return Err(error);
+            }
+        };
         // The buffered body has completed storage reads. Release admission
         // before output planning so downstream response work cannot occupy a
         // disk slot; streaming bodies retain the permit below until EOF/drop.
@@ -4141,7 +4309,7 @@ impl DefaultObjectUsecase {
         let mut content_length = info.get_actual_size().map_err(ApiError::from)?;
         let (resume_range_start, resume_range_end, content_range) = if let Some(rs) = &rs {
             let total_size = content_length;
-            let (start, length) = rs.get_offset_length(total_size).map_err(ApiError::from)?;
+            let (start, length) = read_range_offsets(rs, total_size)?;
             content_length = length;
             let start = start as i64;
             // Inclusive end of the committed body; may precede `start` when a
@@ -4939,7 +5107,11 @@ impl DefaultObjectUsecase {
                     Some(handle) if handle.was_used() => {
                         super::cuobject::finish_get_through_sink(final_stream, response_content_length, handle).await
                     }
-                    _ => {
+                    unused => {
+                        // Drop any unused pre-reserved sink handle immediately so its
+                        // staging chunks, fan-out permits and active-GET counter are
+                        // returned to the pool before `serve_get_over_rdma` reserves chunks.
+                        drop(unused);
                         super::cuobject::serve_get_over_rdma(
                             final_stream,
                             buffered_body,
@@ -5045,16 +5217,13 @@ impl DefaultObjectUsecase {
             (None, None, None)
         };
 
-        let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let metadata = collect_object_metadata_btree(&info.user_defined);
-        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
         let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
         let replication_check = replication_request_authorized(envelope)
             && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
         let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, replication_check).await?;
-        let output = GetObjectOutputFacts {
+        let mut output = GetObjectOutputFacts {
             body: Some(body),
             etag: response_etag.as_deref().map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
@@ -5069,7 +5238,6 @@ impl DefaultObjectUsecase {
                 content_disposition,
                 content_range,
                 parts_count,
-                metadata,
                 website_redirect_location: has_amz_meta
                     .then(|| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
                     .flatten(),
@@ -5092,6 +5260,9 @@ impl DefaultObjectUsecase {
             },
         };
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_OUTPUT_STRUCT_BUILD, output_struct_start);
+        let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
+        output.dto.metadata = collect_object_metadata_btree(info.user_defined);
+        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
 
         Ok(GetObjectOutputContext {
             output,

@@ -44,6 +44,7 @@ script-tests: ## Run shell script tests
 	./scripts/test_internode_msgpack_peer_canary_runner.sh
 	./scripts/test_object_batch_bench_enhanced.sh
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_performance_workloads.py
+	$(RUSTFS_PYTHON_BIN) -m unittest scripts.test_legacy_replica_batch
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_warp_raw_quality.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_inline_docker_lab.py
 	./scripts/test_package_service_scripts.sh
@@ -68,7 +69,9 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/security/check_rejection_mutants.py --self-test
 	./scripts/test_python_bin.sh
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_doc_paths.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_cloud_compute_skill.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_kms_format_versions.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test/test_s3vectors_dual_compat.py
 	./scripts/check_embedded_secrets.sh --self-test
 	./scripts/check_s3s_footprint.sh --self-test
 	./scripts/test_check_test_count_ratchet.sh

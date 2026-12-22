@@ -245,13 +245,14 @@ pub(crate) mod server {
             };
             pub(crate) use crate::storage::storage_api::access_consumer::{
                 AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
-                DenialAuditor, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard,
-                PostObjectPolicyHeaders, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil,
-                RequestedObjectLockRetention, RequestedObjectTags, TableDataPlaneListAccess, TableDataPlanePublicationGuards,
-                authorize_replication_only_put_headers, authorize_request, authorize_staged_multipart_part,
-                authorize_write_etag_condition, destination_version_id, has_write_offset_bytes_header, load_bucket_generation,
-                missing_req_info_error, set_requested_object_lock_retain_until, table_data_plane_content_mutation,
-                versioned_read_action, versioned_tagging_action,
+                DenialAuditor, MultipartSseConditions, MultipartSseOperation, ObjectTagConditions, OdmReadGenerationGuard,
+                PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders, RequestedCopySource, RequestedObjectLegalHold,
+                RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags, TableDataPlaneListAccess,
+                TableDataPlanePublicationGuards, authorize_replication_only_put_headers, authorize_request,
+                authorize_staged_multipart_part, authorize_write_etag_condition, destination_version_id,
+                has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error,
+                set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_read_action,
+                versioned_tagging_action,
             };
 
             #[cfg(test)]
@@ -487,8 +488,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::managed::ManagedObjectOperation;
         #[cfg(all(test, unix))]
         pub(crate) use crate::storage::storage_api::managed::{
-            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ManagedTableId,
-            make_managed_bucket,
+            AccountNamespaceId, BucketHandle, BucketKind, BucketPublicName, ManagedTableId, make_managed_bucket,
         };
         #[cfg(all(test, unix))]
         pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;

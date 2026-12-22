@@ -251,6 +251,8 @@ mod test_support;
 mod veeam_sosapi;
 
 pub(crate) use self::copy::open_prepared_copy_reader;
+#[cfg(not(test))]
+pub(crate) use self::delete::reject_bypass_governance_on_engine_bucket;
 #[cfg(test)]
 pub(crate) use self::delete::*;
 pub(crate) use self::extract::*;
@@ -383,6 +385,28 @@ impl DefaultObjectUsecase {
             .or_else(current_app_context)
             .map(|context| context.buffer_config().get().base_config.default_unknown)
             .unwrap_or_else(|| RustFSBufferConfig::default().base_config.default_unknown)
+    }
+
+    async fn recover_quota_before_copy_locks(&self, bucket: &str) -> rustfs_s3_types::S3Result<()> {
+        if let Some(metadata_sys) = self.bucket_metadata_sys()
+            && let Err(err) = QuotaChecker::new(metadata_sys).recover_quota_before_copy(bucket).await
+        {
+            map_quota_check_outcome(bucket, Err(err))?;
+        }
+        Ok(())
+    }
+
+    async fn check_bucket_quota_at_write_ingress(
+        &self,
+        bucket: &str,
+        op: QuotaOperation,
+        size: u64,
+    ) -> rustfs_s3_types::S3Result<Option<QuotaCheckResult>> {
+        let Some(metadata_sys) = self.bucket_metadata_sys() else {
+            return Ok(None);
+        };
+        let checker = QuotaChecker::new(metadata_sys);
+        map_quota_check_outcome(bucket, checker.check_quota_at_write_ingress(bucket, op, size).await).map(Some)
     }
 
     async fn check_bucket_quota(

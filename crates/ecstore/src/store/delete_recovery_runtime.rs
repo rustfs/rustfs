@@ -1879,19 +1879,20 @@ mod tests {
         let mut pass = RecoveryPass::default();
         pass.run(&store, &CancellationToken::new()).await;
         assert_eq!(pass.scans.len(), 4, "one pass cannot consume all bucket pages");
-        let remaining: Vec<_> = pass
-            .scans
-            .iter()
-            .map(|scan| scan.buckets.as_ref().expect("initialized disk").len())
-            .collect();
-        assert!(
-            remaining.iter().all(|count| *count == 8),
-            "each disk receives one page fairly after volume discovery"
-        );
+        assert!(pass.deferred.is_empty());
+        for scan in &pass.scans {
+            let buckets = scan.buckets.as_ref().expect("initialized disk");
+            // A slow page stays at the front until a later pass polls it again.
+            let active = usize::from(scan.front_bucket().is_some_and(BucketScan::has_progress));
+            let mut untouched = buckets.iter().skip(active);
+            assert_eq!(untouched.len(), 8, "each disk starts exactly one bucket after volume discovery");
+            assert!(untouched.all(|bucket| !bucket.has_progress()));
+        }
         for _ in 0..8 {
             pass.run(&store, &CancellationToken::new()).await;
         }
         assert!(pass.scans.is_empty());
+        assert!(pass.deferred.is_empty());
         assert!(store.ctx.delete_recovery_hints().rescan().is_none());
     }
     #[tokio::test]
@@ -2860,6 +2861,12 @@ mod tests {
         use crate::disk::DeleteRecoveryState;
         let bucket = "runtime-legacy-ambiguous-9669";
         let (dirs, store, disks) = fixture(bucket).await;
+        let original_time = disks[0]
+            .read_version("", bucket, "object", "", &crate::disk::ReadOptions::default())
+            .await
+            .expect("read original source")
+            .mod_time
+            .expect("original source modification time");
         let tx_a = prepare(&store, &disks, bucket).await;
         for disk in &disks {
             publish_one(disk, bucket, tx_a).await;
@@ -2873,11 +2880,20 @@ mod tests {
                 .expect("finish tx_a");
             assert_eq!(finished.state, DeleteRecoveryState::CommitFinished);
         }
-        // Seed a separate unjournaled newer xl.meta.bkp on disk 0 (conflicting_history).
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // The backup must be newer than the deleted version. Drain the PUT
+        // before reading disk 0, which may finish after write quorum.
         let mut newer = PutObjReader::from_vec(vec![9u8; 4096]);
         store
-            .put_object(bucket, "newer-backup-src", &mut newer, &ObjectOptions::default())
+            .put_object(
+                bucket,
+                "newer-backup-src",
+                &mut newer,
+                &ObjectOptions {
+                    mod_time: Some(original_time + Duration::from_secs(1)),
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("put newer backup source");
         let backup_bytes = std::fs::read(dirs[0].path().join(bucket).join("newer-backup-src").join(STORAGE_FORMAT_FILE))

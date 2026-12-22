@@ -573,6 +573,7 @@ impl DefaultObjectUsecase {
         let Some(store) = self.object_store() else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
+        self.recover_quota_before_copy_locks(&bucket).boxed().await?;
         let (
             source_bucket_lifecycle_guard,
             current_source_incarnation_id,
@@ -2868,22 +2869,42 @@ mod tests {
             .expect_err("hoisted if-none-match matching ETag must return 412");
         assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
 
-        // 3. Hoisted x-amz-copy-source-if-modified-since in the future fails with 412.
+        // 3. Hoisted wildcard ETag conditions compare against the existing source.
+        let mut match_star_headers = HeaderMap::new();
+        match_star_headers.insert("x-amz-copy-source-if-match", HeaderValue::from_static("*"));
+        usecase
+            .execute_copy_object_owned(
+                copy_envelope(match_star_headers),
+                copy_input(&bucket, source_key, "allowed-if-match-star.txt", None),
+            )
+            .await
+            .expect("wildcard if-match must match the existing source");
+        let mut none_match_star_headers = HeaderMap::new();
+        none_match_star_headers.insert("x-amz-copy-source-if-none-match", HeaderValue::from_static("*"));
+        let err = usecase
+            .execute_copy_object_owned(
+                copy_envelope(none_match_star_headers),
+                copy_input(&bucket, source_key, "blocked-if-none-match-star.txt", None),
+            )
+            .await
+            .expect_err("wildcard if-none-match must match the existing source");
+        assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+
+        // 4. A future x-amz-copy-source-if-modified-since is ignored.
         let mut future_mod_headers = HeaderMap::new();
         future_mod_headers.insert(
             "x-amz-copy-source-if-modified-since",
             HeaderValue::from_static("Wed, 01 Jan 2098 00:00:00 GMT"),
         );
-        let err = usecase
+        usecase
             .execute_copy_object_owned(
                 copy_envelope(future_mod_headers),
-                copy_input(&bucket, source_key, "blocked-if-modified.txt", None),
+                copy_input(&bucket, source_key, "allowed-if-modified.txt", None),
             )
             .await
-            .expect_err("hoisted future if-modified-since must return 412");
-        assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+            .expect("future if-modified-since must be ignored");
 
-        // 4. Hoisted x-amz-copy-source-if-unmodified-since in the past fails with 412.
+        // 5. Hoisted x-amz-copy-source-if-unmodified-since in the past fails with 412.
         let mut past_unmod_headers = HeaderMap::new();
         past_unmod_headers.insert(
             "x-amz-copy-source-if-unmodified-since",
@@ -2898,7 +2919,7 @@ mod tests {
             .expect_err("hoisted past if-unmodified-since must return 412");
         assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
 
-        // 5. Hoisted matching x-amz-copy-source-if-match + x-amz-checksum-algorithm succeeds and echoes checksum.
+        // 6. Hoisted matching x-amz-copy-source-if-match + x-amz-checksum-algorithm succeeds and echoes checksum.
         let mut matching_headers = HeaderMap::new();
         matching_headers.insert(
             "x-amz-copy-source-if-match",

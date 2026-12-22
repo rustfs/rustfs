@@ -167,6 +167,8 @@ async fn collector_reports_received_incomplete_cache_only_for_non_budget_partial
     assert!(budget_elapsed);
     assert!(collector_events(&events).is_empty(), "budget partials do not use this event");
 
+    // The saved walk must resume against a new coverage generation.
+    record_dirty_usage_bucket("fresh-bucket");
     let ((second, snapshot, budget_elapsed), events) = capture_cycle(run_cycle(&store, 2, None, false)).await;
     assert_eq!(second.status, ScannerCycleStatus::Incomplete);
     assert!(!budget_elapsed);

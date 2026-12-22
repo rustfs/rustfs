@@ -91,6 +91,80 @@ class WireTests(unittest.TestCase):
             self.assertNotIn(private, json.dumps(replay.diffs))
             self.assertNotIn(private, json.dumps(replay.accepted_diffs))
 
+    def test_checksum_type_drift_stays_red_and_never_discloses_values(self):
+        date = "Tue, 24 Nov 2026 00:00:00 GMT"
+        replay = wire.WireReplay(9000, 9001, parsedate_to_datetime(date))
+        replay.case = "ceph-case"
+        replay.operation = "PutObject"
+        checksum = [("X-Amz-Checksum-Crc32", "private-value")]
+        kind = [("X-Amz-Checksum-Type", "FULL_OBJECT")]
+        for before, after, changes in (
+            (checksum, checksum + kind, {"candidate_added": ["x-amz-checksum-type"]}),
+            (kind, [], {"candidate_missing": ["x-amz-checksum-type"]}),
+            (kind, [("X-Amz-Checksum-Type", "private-value")], {"values_changed": ["x-amz-checksum-type"]}),
+            (checksum, kind + [("X-Amz-Checksum-Private", "private-value")],
+             {"candidate_added": ["x-amz-checksum-*", "x-amz-checksum-type"], "candidate_missing": ["x-amz-checksum-crc32"]}),
+        ):
+            self._compare(replay, date, before, after)
+            self.assertTrue(replay.diffs)
+            self.assertEqual(replay.diffs[-1]["header_differences"], changes)
+        self.assertEqual(len(replay.diffs), 4)
+        self.assertEqual(replay.accepted_diffs, [])
+        self.assertNotIn("private", json.dumps(replay.diffs).lower())
+        self.assertNotIn("FULL_OBJECT", json.dumps(replay.diffs))
+
+    def test_listing_checksum_additions_are_diagnostic_only(self):
+        date = "Tue, 24 Nov 2026 00:00:00 GMT"
+        replay = wire.WireReplay(9000, 9001, parsedate_to_datetime(date))
+        replay.case = "ceph-case"
+        before = (b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                  b'<Contents><Key>private</Key><Size>1</Size></Contents><Contents><Key>b</Key></Contents></ListBucketResult>')
+        checksums = b'<ChecksumAlgorithm>CRC32</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType>'
+        after = before.replace(b'<Size>', checksums + b'<Size>')
+        for op in ("ListObjects", "ListObjectsV2"):
+            replay.operation = op
+            self._compare(replay, date, [], [], method="GET", ref_body=before, cand_body=after)
+            self.assertTrue(replay.diffs)
+            self.assertEqual(replay.diffs[-1]["fields"], ["body"])
+            self.assertEqual(replay.diffs[-1].get("body_differences"),
+                             {"candidate_added": ["ChecksumAlgorithm", "ChecksumType"]})
+        for left, right in (
+            (after, before),
+            (after, after.replace(b'CRC32', b'SHA256')),
+            (before, after.replace(b'<Key>b', b'<Key>other')),
+            (before, after.replace(b'<Size>1', b'<Size>2')),
+            (before, after.replace(b'<ChecksumType>', b'<ChecksumType xmlns="urn:other">')),
+            (before, after.replace(b'</ChecksumType>', b'</ChecksumType>private-tail')),
+            (before, after.replace(b'</ChecksumType>', b'<Other/></ChecksumType>')),
+            (before, b'not XML'),
+        ):
+            self._compare(replay, date, [], [], method="GET", ref_body=left, cand_body=right)
+            self.assertNotIn("body_differences", replay.diffs[-1])
+        self.assertEqual(len(replay.diffs), 10)
+        self.assertEqual(replay.accepted_diffs, [])
+        for value in ("private", "CRC32", "FULL_OBJECT"):
+            self.assertNotIn(value, json.dumps(replay.diffs))
+
+    def test_listing_owner_is_reported_without_its_identity_or_other_changes(self):
+        date = "Tue, 24 Nov 2026 00:00:00 GMT"
+        replay = wire.WireReplay(9000, 9001, parsedate_to_datetime(date))
+        replay.case = "ceph-case"
+        replay.operation = "ListObjects"
+        before = b"<ListBucketResult><Contents><Key>a</Key></Contents></ListBucketResult>"
+        owner = b"<Owner><DisplayName>private-name</DisplayName><ID>private-id</ID></Owner>"
+        after = before.replace(b"</Contents>", b"<ChecksumType>FULL_OBJECT</ChecksumType>" + owner + b"</Contents>")
+        self._compare(replay, date, [], [], method="GET", ref_body=before, cand_body=after)
+        self.assertTrue(replay.diffs)
+        self.assertEqual(replay.diffs[-1].get("body_differences"), {"candidate_added": ["ChecksumType", "Owner"]})
+        for left, right in (
+            (after, after.replace(b'private-id', b'other-id')),
+            (before, after.replace(b'</Contents>', b'<PrivateField/></Contents>')),
+            (before, after.replace(b'<Key>a', b'<Key>b')),
+        ):
+            self._compare(replay, date, [], [], method="GET", ref_body=left, cand_body=right)
+            self.assertNotIn("body_differences", replay.diffs[-1])
+        self.assertNotIn("private", json.dumps(replay.diffs).lower())
+
     def test_create_bucket_location_accepted_change_path_and_virtual_host(self):
         date = "Tue, 24 Nov 2026 00:00:00 GMT"
         frozen = parsedate_to_datetime(date)

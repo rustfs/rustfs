@@ -18,7 +18,7 @@ use crate::disk::error::DiskError;
 use crate::disk::error::Result;
 use crate::disk::error_conv::to_file_error;
 use futures::TryStreamExt;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustfs_utils::path::SLASH_SEPARATOR;
 use slab::Slab;
 use std::{
@@ -716,6 +716,35 @@ pub(crate) fn fsync_directory_handle_std(dir: &Path, opened: Option<&std::fs::Fi
     }
     #[cfg(not(unix))]
     let _ = (dir, opened);
+    Ok(())
+}
+
+/// Fsync every directory in a pinned directory guard from the deepest component
+/// up to the existing base, making each newly created child entry durable.
+#[cfg(unix)]
+pub(crate) fn fsync_directory_guard_std(guard: &ExistingBaseDirectoryGuard, dir_path: &Path, base_dir: &Path) -> io::Result<()> {
+    use std::os::fd::AsFd;
+    let relative = existing_base_directory_suffix(dir_path, base_dir)?;
+    let mut paths = Vec::with_capacity(guard.len());
+    let mut current = base_dir.to_path_buf();
+    paths.push(current.clone());
+    for component in relative.components() {
+        match component {
+            Component::Normal(component) => {
+                current.push(component);
+                paths.push(current.clone());
+            }
+            Component::CurDir => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory guard path")),
+        }
+    }
+    if guard.len() != paths.len() {
+        return Err(io::Error::other("directory guard path mismatch"));
+    }
+    for (directory, path) in guard.iter().zip(paths.iter()).rev() {
+        let opened = std::fs::File::from(directory.as_fd().try_clone_to_owned()?);
+        fsync_directory_handle_std(path, Some(&opened))?;
+    }
     Ok(())
 }
 
@@ -2839,11 +2868,18 @@ pub(crate) fn disk_file_sync_limiter(root: &Path) -> Arc<Semaphore> {
 // on the same drive do not thrash Tokio's `BlockingPool` (`futex_wake`/`futex_wait`),
 // while allowing concurrent fsync callers to enter the kernel simultaneously and
 // coalesce in the filesystem journal (`jbd2`/`xfs` group commit).
-const MAX_NAMESPACE_WORKERS_PER_DISK: usize = 1;
+// Only mutations holding a path lease may overlap. Raw foreground operations
+// include in-place writes and retain their single worker.
+const MAX_NAMESPACE_WORKERS_PER_DISK: usize = 4;
 pub(crate) const MAX_FSYNC_WORKERS_PER_DISK: usize = 8;
 pub(crate) const MAX_METADATA_READ_WORKERS_PER_DISK: usize = 8;
 // Return busy workers to the shared pool so other disks can acquire a slot.
 const MAX_BLOCKING_JOBS_PER_WORKER: usize = 64;
+const MAX_METADATA_READ_JOBS_PER_WORKER: usize = 512;
+#[cfg(not(test))]
+const METADATA_READ_IDLE_WAIT: Duration = Duration::from_millis(2);
+#[cfg(test)]
+const METADATA_READ_IDLE_WAIT: Duration = Duration::from_micros(200);
 const WORKER_IDLE_SPIN_ITERS: usize = 256;
 const FSYNC_IDLE_YIELD_ITERS: usize = 2;
 const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
@@ -2932,6 +2968,7 @@ enum DiskBlockingLane {
     Isolated,
     Fsync,
     MetadataRead,
+    LeasedMutation,
 }
 
 impl DiskBlockingLane {
@@ -2942,6 +2979,7 @@ impl DiskBlockingLane {
             Self::Isolated => 1,
             Self::Fsync => 2,
             Self::MetadataRead => 3,
+            Self::LeasedMutation => 4,
         }
     }
 }
@@ -2949,10 +2987,11 @@ impl DiskBlockingLane {
 #[derive(Default)]
 struct DiskBlockingQueueState {
     jobs: VecDeque<Box<dyn FnOnce() + Send>>,
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     submitted_jobs: usize,
     active_workers: usize,
     idle_workers: usize,
+    waiting_workers: usize,
     #[cfg(any(test, feature = "test-util"))]
     paused_workers: usize,
 }
@@ -2960,12 +2999,13 @@ struct DiskBlockingQueueState {
 #[derive(Default)]
 struct DiskBlockingQueueLane {
     state: Mutex<DiskBlockingQueueState>,
+    notify: Condvar,
     // Advisory only: jobs and worker retirement are always checked under state.
     ready: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct DiskBlockingQueue {
-    lanes: [DiskBlockingQueueLane; 4],
+    lanes: [DiskBlockingQueueLane; 5],
     fsync_worker_policy: FsyncWorkerPolicy,
     #[cfg(test)]
     before_idle_spin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -3059,7 +3099,8 @@ impl DiskBlockingQueue {
     #[inline]
     fn lane_max_workers(&self, lane: DiskBlockingLane) -> usize {
         match lane {
-            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => MAX_NAMESPACE_WORKERS_PER_DISK,
+            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => 1,
+            DiskBlockingLane::LeasedMutation => MAX_NAMESPACE_WORKERS_PER_DISK,
             DiskBlockingLane::Fsync => self.fsync_worker_policy.max_workers,
             DiskBlockingLane::MetadataRead => MAX_METADATA_READ_WORKERS_PER_DISK,
         }
@@ -3079,30 +3120,41 @@ impl DiskBlockingQueue {
     }
 
     fn enqueue_on_lane(self: &Arc<Self>, lane: DiskBlockingLane, job: Box<dyn FnOnce() + Send>) {
-        let should_spawn = {
+        let (should_spawn, should_notify) = {
             let mut state = self.lane(lane).state.lock();
             state.jobs.push_back(job);
-            #[cfg(all(test, unix))]
+            #[cfg(test)]
             {
                 state.submitted_jobs += 1;
             }
             self.lane(lane).ready.store(true, std::sync::atomic::Ordering::Relaxed);
-            if state.jobs.len() > state.idle_workers && state.active_workers < self.effective_max_workers(lane, &state) {
-                state.active_workers += 1;
-                state.idle_workers += 1;
-                true
-            } else {
-                false
-            }
+            let should_notify = state.waiting_workers > 0;
+            let should_spawn =
+                if state.jobs.len() > state.idle_workers && state.active_workers < self.effective_max_workers(lane, &state) {
+                    state.active_workers += 1;
+                    state.idle_workers += 1;
+                    true
+                } else {
+                    false
+                };
+            (should_spawn, should_notify)
         };
+        if should_notify {
+            self.lane(lane).notify.notify_one();
+        }
         if should_spawn {
             Self::spawn_worker(Arc::clone(self), lane);
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn submitted_jobs_for_test(&self) -> usize {
         self.lanes.iter().map(|lane| lane.state.lock().submitted_jobs).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fsync_workers_for_test(&self) -> usize {
+        self.lane_max_workers(DiskBlockingLane::Fsync)
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -3154,7 +3206,14 @@ impl DiskBlockingQueue {
             CURRENT_DISK_BLOCKING_QUEUE.with(|slot| {
                 *slot.borrow_mut() = Some((Arc::clone(&queue), lane));
             });
-            let mut remaining_jobs = MAX_BLOCKING_JOBS_PER_WORKER;
+            let mut remaining_jobs = match lane {
+                DiskBlockingLane::MetadataRead => MAX_METADATA_READ_JOBS_PER_WORKER,
+                // Share one disk batch across workers before yielding to other disks.
+                DiskBlockingLane::LeasedMutation => MAX_BLOCKING_JOBS_PER_WORKER / MAX_NAMESPACE_WORKERS_PER_DISK,
+                DiskBlockingLane::Foreground | DiskBlockingLane::Isolated | DiskBlockingLane::Fsync => {
+                    MAX_BLOCKING_JOBS_PER_WORKER
+                }
+            };
             let mut idle_polled = false;
             let mut counted_idle = true;
             loop {
@@ -3165,13 +3224,38 @@ impl DiskBlockingQueue {
                         counted_idle = false;
                     }
                     guard.state = DiskBlockingWorkerState::Running;
-                    if state.active_workers > queue.effective_max_workers(lane, &state) || (idle_polled && state.jobs.is_empty())
+                    if state.active_workers > queue.effective_max_workers(lane, &state)
+                        || (lane != DiskBlockingLane::MetadataRead && idle_polled && state.jobs.is_empty())
                     {
                         state.active_workers = state.active_workers.saturating_sub(1);
                         guard.state = DiskBlockingWorkerState::Retired;
                         return;
                     }
-                    let job = state.jobs.pop_front();
+                    let mut job = state.jobs.pop_front();
+                    if job.is_none() && lane == DiskBlockingLane::MetadataRead && (idle_polled || state.idle_workers > 0) {
+                        let deadline = Instant::now() + METADATA_READ_IDLE_WAIT;
+                        loop {
+                            state.idle_workers += 1;
+                            state.waiting_workers += 1;
+                            let wait_result = queue.lane(lane).notify.wait_until(&mut state, deadline);
+                            state.waiting_workers = state.waiting_workers.saturating_sub(1);
+                            state.idle_workers = state.idle_workers.saturating_sub(1);
+                            if state.active_workers > queue.effective_max_workers(lane, &state) {
+                                state.active_workers = state.active_workers.saturating_sub(1);
+                                guard.state = DiskBlockingWorkerState::Retired;
+                                return;
+                            }
+                            if let Some(next_job) = state.jobs.pop_front() {
+                                job = Some(next_job);
+                                break;
+                            }
+                            if wait_result.timed_out() {
+                                state.active_workers = state.active_workers.saturating_sub(1);
+                                guard.state = DiskBlockingWorkerState::Retired;
+                                return;
+                            }
+                        }
+                    }
                     queue
                         .lane(lane)
                         .ready
@@ -3332,7 +3416,7 @@ impl DiskBlockingQueue {
         match lane {
             DiskBlockingLane::Fsync => ("disk_fsync_worker_dispatch_wait", "disk_fsync_worker_execute"),
             DiskBlockingLane::MetadataRead => ("disk_metadata_read_worker_dispatch_wait", "disk_metadata_read_worker_execute"),
-            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => {
+            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated | DiskBlockingLane::LeasedMutation => {
                 ("disk_namespace_worker_dispatch_wait", "disk_namespace_worker_execute")
             }
         }
@@ -6182,11 +6266,21 @@ pub(crate) async fn run_cancellable_blocking_namespace_operation<T: Send + 'stat
     operation: impl FnOnce(&dyn Fn() -> bool) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     let queue = Arc::clone(&lease.blocking_queue);
+    let lane = if is_isolated_io_thread() {
+        DiskBlockingLane::Isolated
+    } else {
+        DiskBlockingLane::LeasedMutation
+    };
     queue
-        .run_cancellable(move |is_cancelled| {
-            let _lease = lease;
-            operation(is_cancelled)
-        })
+        .run_on_lane(
+            lane,
+            "blocking namespace operation failed",
+            ("disk_namespace_worker_dispatch_wait", "disk_namespace_worker_execute"),
+            move |is_cancelled| {
+                let _lease = lease;
+                operation(is_cancelled)
+            },
+        )
         .await
 }
 
@@ -6890,6 +6984,17 @@ impl PublicationRoot {
         }
         #[cfg(not(target_os = "linux"))]
         std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path)
+    }
+
+    pub(crate) fn open_append(&self, path: &Path) -> io::Result<std::fs::File> {
+        record_native_publication(path);
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Mode, OFlags};
+            self.open_relative(path, OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY, Mode::from_raw_mode(0o666))
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
     }
 
     pub(crate) fn create_truncate_with_parent(&self, path: &Path) -> io::Result<(std::fs::File, Option<std::fs::File>)> {
@@ -8230,6 +8335,17 @@ fn read_windows_relative_file(file_path: &Path, parent_guard: &ExistingBaseDirec
     Ok(Some(data))
 }
 
+#[cfg(any(unix, windows))]
+pub(crate) fn lock_conditional_file(lock: &std::fs::File) -> io::Result<()> {
+    lock.try_lock().map_err(|error| {
+        let error = match error {
+            std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(error) => error,
+        };
+        DiskError::conditional_file_not_committed(error)
+    })
+}
+
 #[cfg(windows)]
 pub(crate) fn compare_and_update_control_file(
     file_path: &Path,
@@ -8248,12 +8364,13 @@ pub(crate) fn compare_and_update_control_file(
         },
     };
 
+    let not_committed = DiskError::conditional_file_not_committed;
     let parent = file_path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "conditional file has no parent"))?;
-    let parent_guard = lock_windows_directory_tree(parent, publication_root)?;
+        .ok_or_else(|| not_committed(io::Error::new(io::ErrorKind::InvalidInput, "conditional file has no parent")))?;
+    let parent_guard = lock_windows_directory_tree(parent, publication_root).map_err(not_committed)?;
     let lock = open_windows_relative(
-        parent_guard.last_handle()?,
+        parent_guard.last_handle().map_err(not_committed)?,
         std::ffi::OsStr::new(".rustfs-cas.lock"),
         SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -8261,13 +8378,10 @@ pub(crate) fn compare_and_update_control_file(
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         FILE_ATTRIBUTE_NORMAL,
         true,
-    )?;
-    validate_windows_owned_file(&lock)?;
-    match lock.as_file().try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
-        Err(std::fs::TryLockError::Error(err)) => return Err(err),
-    }
+    )
+    .map_err(not_committed)?;
+    validate_windows_owned_file(&lock).map_err(not_committed)?;
+    lock_conditional_file(lock.as_file())?;
 
     let current = read_windows_relative_file(file_path, &parent_guard)?;
     let matches = match (&current, expected) {
@@ -14594,11 +14708,11 @@ mod tests {
     async fn resource_native_dispatch_retains_each_unit_after_caller_cancellation() {
         use crate::disk::io_admission::{test_resource_units, with_optional_resource_unit};
 
-        let mut retained = Vec::new();
         for physical_count in [1, 2] {
             for lane in [
                 None,
                 Some(DiskBlockingLane::Foreground),
+                Some(DiskBlockingLane::LeasedMutation),
                 Some(DiskBlockingLane::Isolated),
                 Some(DiskBlockingLane::Fsync),
                 Some(DiskBlockingLane::MetadataRead),
@@ -14631,7 +14745,7 @@ mod tests {
                 started_rx.await.expect("native operation started");
                 worker.abort();
                 assert!(worker.await.expect_err("caller cancelled").is_cancelled());
-                retained.push(gates.iter().map(|gate| gate.snapshot().active).collect::<Vec<_>>());
+                let retained = gates.iter().map(|gate| gate.snapshot().active).collect::<Vec<_>>();
                 // Drain native work before assertions, including in the negative control.
                 release_tx.send(()).expect("release native operation");
                 finished_rx.await.expect("native operation finished");
@@ -14642,24 +14756,9 @@ mod tests {
                 })
                 .await
                 .expect("native completion returns the unit");
+                assert_eq!(retained, vec![1; physical_count], "native dispatch must retain every producer unit");
             }
         }
-        assert_eq!(
-            retained,
-            [
-                vec![1],
-                vec![1],
-                vec![1],
-                vec![1],
-                vec![1],
-                vec![1, 1],
-                vec![1, 1],
-                vec![1, 1],
-                vec![1, 1],
-                vec![1, 1]
-            ],
-            "native dispatch and all queue lanes must retain their own producer's units"
-        );
     }
 
     #[tokio::test]
@@ -14810,6 +14909,12 @@ mod tests {
 
     #[tokio::test]
     async fn disk_blocking_queue_yields_to_other_disks_in_shared_pool() {
+        for lane in [DiskBlockingLane::Foreground, DiskBlockingLane::LeasedMutation] {
+            assert_hot_lane_yields_to_other_disks(lane).await;
+        }
+    }
+
+    async fn assert_hot_lane_yields_to_other_disks(lane: DiskBlockingLane) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -14818,7 +14923,7 @@ mod tests {
             .build()
             .expect("constrained blocking pool");
         let result = runtime
-            .spawn(async {
+            .spawn(async move {
                 let hot = DiskBlockingQueue::new();
                 let cold = DiskBlockingQueue::new();
                 let completed = Arc::new(AtomicUsize::new(0));
@@ -14826,7 +14931,7 @@ mod tests {
                 let (release_tx, release_rx) = oneshot::channel();
                 let first_completed = Arc::clone(&completed);
                 hot.enqueue_on_lane(
-                    DiskBlockingLane::Foreground,
+                    lane,
                     Box::new(move || {
                         let _ = started_tx.send(());
                         let _ = release_rx.blocking_recv();
@@ -14840,7 +14945,7 @@ mod tests {
                     let completed = Arc::clone(&completed);
                     let done = if index == 255 { done_tx.take() } else { None };
                     hot.enqueue_on_lane(
-                        DiskBlockingLane::Foreground,
+                        lane,
                         Box::new(move || {
                             completed.fetch_add(1, Ordering::Relaxed);
                             if let Some(done) = done {
@@ -14921,8 +15026,9 @@ mod tests {
             temp_env::with_var(ENV_FSYNC_WORKERS_PER_DISK, input, || {
                 let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy::from_env());
                 assert_eq!(queue.lane_max_workers(DiskBlockingLane::Fsync), expected, "input={input:?}");
-                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Foreground), MAX_NAMESPACE_WORKERS_PER_DISK);
-                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Isolated), MAX_NAMESPACE_WORKERS_PER_DISK);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Foreground), 1);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Isolated), 1);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::LeasedMutation), MAX_NAMESPACE_WORKERS_PER_DISK);
                 assert_eq!(queue.lane_max_workers(DiskBlockingLane::MetadataRead), MAX_METADATA_READ_WORKERS_PER_DISK);
             });
         }
@@ -14936,6 +15042,7 @@ mod tests {
                 DiskBlockingLane::Foreground,
                 DiskBlockingLane::Fsync,
                 DiskBlockingLane::MetadataRead,
+                DiskBlockingLane::LeasedMutation,
             ] {
                 let queue = DiskBlockingQueue::with_fsync_worker_policy(policy);
                 let completed = Arc::new(AtomicUsize::new(0));
@@ -14997,6 +15104,7 @@ mod tests {
             DiskBlockingLane::Isolated,
             DiskBlockingLane::Fsync,
             DiskBlockingLane::MetadataRead,
+            DiskBlockingLane::LeasedMutation,
         ] {
             for fail in [false, true] {
                 let queue = DiskBlockingQueue::new();
@@ -15449,6 +15557,36 @@ mod tests {
         fg_handle.await.expect("foreground join").expect("foreground ok");
     }
 
+    #[tokio::test]
+    async fn disjoint_namespace_mutations_progress_after_waiter_cancellation() {
+        let queue = DiskBlockingQueue::new();
+        let path = Path::new("namespace-cancellation/bucket-a/key");
+        let lease = acquire_namespace_mutation_lease_with_queue(path, queue.clone(), None).await;
+        let (started, entered) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let waiter = tokio::spawn(run_blocking_namespace_operation(lease, move || {
+            let _ = started.send(());
+            let _ = blocked.blocking_recv();
+            Ok(())
+        }));
+        entered.await.expect("first mutation entered");
+        waiter.abort();
+        assert!(waiter.await.expect_err("waiter cancelled").is_cancelled());
+        let mut retry = std::pin::pin!(acquire_namespace_mutation_lease_with_queue(path, queue.clone(), None));
+        assert!(futures::FutureExt::now_or_never(&mut retry).is_none());
+        let other =
+            acquire_namespace_mutation_lease_with_queue(Path::new("namespace-cancellation/bucket-b/key"), queue, None).await;
+        tokio::time::timeout(Duration::from_secs(5), run_blocking_namespace_operation(other, || Ok(())))
+            .await
+            .expect("a different bucket must progress on the same disk")
+            .expect("independent mutation");
+        assert!(futures::FutureExt::now_or_never(&mut retry).is_none());
+        release.send(()).expect("release first mutation");
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .expect("same path released");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disk_blocking_queue_bounds_concurrency_and_recovers_from_panic() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15467,7 +15605,8 @@ mod tests {
             let entered = Arc::clone(&entered);
             let barrier = Arc::clone(&barrier);
             handles.push(tokio::spawn(async move {
-                q.run(move || {
+                let lane = DiskBlockingLane::LeasedMutation;
+                q.run_on_lane(lane, "leased mutation", DiskBlockingQueue::test_stages_for_lane(lane), move |_| {
                     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_seen.fetch_max(cur, Ordering::SeqCst);
                     if entered.fetch_add(1, Ordering::SeqCst) < MAX_NAMESPACE_WORKERS_PER_DISK {
@@ -15496,8 +15635,8 @@ mod tests {
             }
         }
         assert!(
-            max_seen.load(Ordering::SeqCst) <= MAX_NAMESPACE_WORKERS_PER_DISK,
-            "active workers exceeded MAX_NAMESPACE_WORKERS_PER_DISK"
+            max_seen.load(Ordering::SeqCst) == MAX_NAMESPACE_WORKERS_PER_DISK,
+            "leased mutations must reach the worker limit without exceeding it"
         );
 
         // Verify Foreground and Fsync lanes execute independently without blocking each other.
@@ -15764,6 +15903,22 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+fn fresh_native_test_root(parent: &Path) -> PathBuf {
+    // History outlives a TempDir. Keep reused inodes allocated under the
+    // fixture parent so the next directory gets a different identity.
+    let mut index = 0;
+    loop {
+        let root = parent.join(format!("root-{index}"));
+        std::fs::create_dir(&root).expect("create native test root");
+        let identity = native_root_identity(&root).expect("native root identity");
+        if !NATIVE_PUBLICATION_HISTORY.lock().roots.contains_key(&identity) {
+            return root;
+        }
+        index += 1;
+    }
+}
+
+#[cfg(all(test, unix))]
 mod native_creation_history_tests {
     use super::*;
 
@@ -15777,8 +15932,8 @@ mod native_creation_history_tests {
 
     impl NativeFixture {
         fn new() -> Self {
-            let temp = tempfile::tempdir().expect("native root");
-            let root = std::fs::canonicalize(temp.path()).expect("canonical root");
+            let temp = tempfile::tempdir().expect("native parent");
+            let root = fresh_native_test_root(&std::fs::canonicalize(temp.path()).expect("canonical parent"));
             let registration = register_native_publication_root(&root, &root).expect("native registration");
             let backend = Arc::new(super::super::local::StdBackend::new(root.clone()));
             Self {
@@ -16064,8 +16219,7 @@ mod native_creation_history_tests {
     #[test]
     fn physical_alias_reuse_is_unknown_and_backend_identity_is_real() {
         let temp = tempfile::tempdir().expect("alias parent");
-        let root = temp.path().join("root");
-        std::fs::create_dir(&root).expect("first physical root");
+        let root = fresh_native_test_root(temp.path());
         let old = register_native_publication_root(&root, &root).expect("first registration");
         let backend: Arc<dyn super::super::local::LocalIoBackend> = Arc::new(super::super::local::StdBackend::new(root.clone()));
         let id = uuid::Uuid::new_v4();
@@ -16095,12 +16249,12 @@ mod fd_relative_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let temp = tempfile::tempdir().expect("temporary disk");
-        let root = PublicationRoot::new(temp.path()).expect("pinned root");
+        let path = fresh_native_test_root(temp.path());
+        let root = PublicationRoot::new(&path).expect("pinned root");
         let io_path = root.io_path().to_path_buf();
         let proc_alias: PathBuf = io_path.components().collect();
-        let reg = register_native_publication_root(temp.path(), &io_path).expect("register root");
-        let backend: Arc<dyn super::super::local::LocalIoBackend> =
-            Arc::new(super::super::local::StdBackend::new(temp.path().to_path_buf()));
+        let reg = register_native_publication_root(&path, &io_path).expect("register root");
+        let backend: Arc<dyn super::super::local::LocalIoBackend> = Arc::new(super::super::local::StdBackend::new(path));
         let disk_id = uuid::Uuid::new_v4();
 
         let bucket_a = format!("proc-fast-a-{}", uuid::Uuid::new_v4());
@@ -16159,9 +16313,10 @@ mod fd_relative_tests {
         drop(stat_guard);
         assert!(!validate_native_creation_witnesses(std::slice::from_ref(&witness_b)));
 
-        // Dropping the last strong owner of the root directory fd retires the live proc entry and falls back to stat.
+        // Retire the last strong reference but keep the fd reserved. Otherwise
+        // a concurrent root can claim the same proc alias before the assertion.
         assert!(NATIVE_PUBLICATION_HISTORY.lock().live_proc_roots.contains_key(&proc_alias));
-        drop(root);
+        let _directory = Arc::try_unwrap(root.directory).expect("sole directory owner");
         let stat_hits_hook = Arc::clone(&stat_hits);
         let _stat_guard = prepared_publication_test_hooks::install_at(
             prepared_publication_test_hooks::Stage::NativeRootIdentity,
@@ -16272,6 +16427,7 @@ mod fd_relative_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(dst_dir_fsync_group_commit)]
     async fn guarded_publication_reuses_parents_and_syncs_without_changing_bytes() {
         for grouped in [false, true] {
             let _grouping = set_dst_dir_fsync_group_commit_for_test(grouped);

@@ -1,0 +1,5 @@
+# botocore commit: d35cf0069c50e5234db964ba441221409cfa79f9
+# source: botocore/data/s3vectors/2025-07-15
+47663274604de42e4b2b04eb04b39a12619b6e537a5ca1754f82ec2efb9c1f52  paginators-1.json
+eb22111e9221148699c84b95fa2dbd97c8bb2c6c15bd9edcba6401b22785a842  paginators-1.sdk-extras.json
+5e8b6fce5eefeb6073a2251db79d0362b8ff49f22a6fe96d4d2d48095e5b083e  service-2.json

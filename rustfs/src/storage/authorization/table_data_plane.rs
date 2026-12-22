@@ -266,6 +266,7 @@ pub(crate) fn table_data_plane_admin_action(action: Action) -> Option<AdminActio
     match action {
         Action::S3Action(
             S3Action::GetObjectAction
+            | S3Action::GetIncompleteUploadAction
             | S3Action::GetObjectAclAction
             | S3Action::GetObjectVersionAction
             | S3Action::GetObjectAttributesAction

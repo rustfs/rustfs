@@ -1459,6 +1459,233 @@ async fn execute_delete_objects_rejects_bucket_recreated_before_publication_admi
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn bypass_governance_header_requires_an_object_lock_bucket() {
+    use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    if current_app_context().is_none() {
+        crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+    }
+    for (lock_enabled, header, expect_unlocked) in [
+        (false, "true", true),
+        (false, "false", true),
+        (true, "true", false),
+        (true, "false", false),
+    ] {
+        let bucket = format!("bypass-governance-{}-{}", header, Uuid::new_v4().simple());
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    lock_enabled,
+                    versioning_enabled: lock_enabled,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create bypass-governance bucket");
+        for key in ["single", "batch"] {
+            let mut reader = PutObjReader::from_vec(b"payload".to_vec());
+            store
+                .put_object(&bucket, key, &mut reader, &ObjectOptions::default())
+                .await
+                .expect("seed bypass-governance object");
+        }
+
+        let mut single_req = method_only_delete_envelope(Method::DELETE);
+        single_req
+            .headers_mut()
+            .insert("x-amz-bypass-governance-retention", HeaderValue::from_str(header).expect("header value"));
+        single_req.install_req_info(crate::storage::req_info::ReqInfo {
+            cred: Some(rustfs_credentials::Credentials::default()),
+            is_owner: true,
+            ..Default::default()
+        });
+        let single = DefaultObjectUsecase::from_global()
+            .execute_delete_object_fields(single_req, bucket.clone(), "single".to_owned(), None)
+            .await;
+        if expect_unlocked {
+            let err = single.expect_err("bypass header on a non-lock bucket must fail");
+            assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+            assert_eq!(
+                err.message(),
+                Some("x-amz-bypass-governance-retention is only applicable to Object Lock enabled buckets.")
+            );
+        } else {
+            single.expect("bypass header on an Object Lock bucket must succeed");
+        }
+
+        let batch_input = DeleteBatchInput {
+            bucket: bucket.clone(),
+            objects: vec![DeleteBatchEntry {
+                key: "batch".to_owned(),
+                ..Default::default()
+            }],
+            quiet: None,
+        };
+        let mut batch_req = method_only_delete_envelope(Method::POST);
+        batch_req
+            .headers_mut()
+            .insert("x-amz-bypass-governance-retention", HeaderValue::from_str(header).expect("header value"));
+        batch_req.install_req_info(crate::storage::req_info::ReqInfo {
+            cred: Some(rustfs_credentials::Credentials::default()),
+            is_owner: true,
+            ..Default::default()
+        });
+        let batch = DefaultObjectUsecase::from_global()
+            .execute_delete_objects(batch_req, batch_input)
+            .await;
+        if expect_unlocked {
+            let err = batch.expect_err("bypass header on a non-lock bucket must fail");
+            assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+            assert_eq!(
+                err.message(),
+                Some("x-amz-bypass-governance-retention is only applicable to Object Lock enabled buckets.")
+            );
+        } else {
+            batch.expect("bypass header on an Object Lock bucket must succeed");
+        }
+
+        if expect_unlocked {
+            for key in ["single", "batch"] {
+                store
+                    .get_object_info(&bucket, key, &ObjectOptions::default())
+                    .await
+                    .expect("rejected bypass delete must leave the object in place");
+            }
+            store
+                .delete_bucket(
+                    &bucket,
+                    &DeleteBucketOptions {
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("clean up bypass-governance bucket");
+        } else {
+            let listed = store
+                .clone()
+                .list_object_versions(&bucket, "", None, None, None, 1000)
+                .await
+                .expect("list bypass-governance versions");
+            for object in listed.objects {
+                let version_id = Some(object.version_id.unwrap_or_default().to_string());
+                store
+                    .delete_object(
+                        &bucket,
+                        &object.name,
+                        ObjectOptions {
+                            versioned: true,
+                            version_id,
+                            object_lock_delete: Some(StorageObjectLockDeleteOptions { bypass_governance: true }),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("delete bypass-governance version");
+            }
+            store
+                .delete_bucket(&bucket, &DeleteBucketOptions::default())
+                .await
+                .expect("clean up Object Lock bypass-governance bucket");
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn empty_bypass_governance_header_is_absent_on_non_lock_buckets() {
+    use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    if current_app_context().is_none() {
+        crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+    }
+    let bucket = format!("bypass-governance-empty-{}", Uuid::new_v4().simple());
+    store
+        .make_bucket(
+            &bucket,
+            &MakeBucketOptions {
+                lock_enabled: false,
+                versioning_enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create non-lock bucket");
+    for key in ["single", "batch"] {
+        let mut reader = PutObjReader::from_vec(b"payload".to_vec());
+        store
+            .put_object(&bucket, key, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("seed non-lock object");
+    }
+
+    let mut single_req = method_only_delete_envelope(Method::DELETE);
+    single_req
+        .headers_mut()
+        .insert("x-amz-bypass-governance-retention", HeaderValue::from_static(""));
+    single_req.install_req_info(crate::storage::req_info::ReqInfo {
+        cred: Some(rustfs_credentials::Credentials::default()),
+        is_owner: true,
+        ..Default::default()
+    });
+    DefaultObjectUsecase::from_global()
+        .execute_delete_object_fields(single_req, bucket.clone(), "single".to_owned(), None)
+        .await
+        .expect("a lone empty bypass header is decoded as absent on a non-lock bucket");
+    assert!(
+        store
+            .get_object_info(&bucket, "single", &ObjectOptions::default())
+            .await
+            .is_err(),
+        "delete with an empty bypass header must still delete the object"
+    );
+
+    let batch_input = DeleteBatchInput {
+        bucket: bucket.clone(),
+        objects: vec![DeleteBatchEntry {
+            key: "batch".to_owned(),
+            ..Default::default()
+        }],
+        quiet: None,
+    };
+    let mut batch_req = method_only_delete_envelope(Method::POST);
+    batch_req
+        .headers_mut()
+        .insert("x-amz-bypass-governance-retention", HeaderValue::from_static(""));
+    batch_req.install_req_info(crate::storage::req_info::ReqInfo {
+        cred: Some(rustfs_credentials::Credentials::default()),
+        is_owner: true,
+        ..Default::default()
+    });
+    DefaultObjectUsecase::from_global()
+        .execute_delete_objects(batch_req, batch_input)
+        .await
+        .expect("a lone empty bypass header is decoded as absent for DeleteObjects on a non-lock bucket");
+    assert!(
+        store
+            .get_object_info(&bucket, "batch", &ObjectOptions::default())
+            .await
+            .is_err(),
+        "batch delete with an empty bypass header must still delete the object"
+    );
+
+    store
+        .delete_bucket(
+            &bucket,
+            &DeleteBucketOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clean up non-lock bucket");
+}
+
+#[tokio::test]
 async fn execute_delete_object_allows_non_force_request_without_req_info_until_store_lookup() {
     let err = DefaultObjectUsecase::without_context()
         .execute_delete_object_fields(
@@ -2559,14 +2786,22 @@ fn delete_objects_pre_stat_kept_for_object_lock_buckets() {
 }
 
 #[test]
-fn delete_objects_pre_stat_kept_for_explicit_version_deletes() {
+fn delete_objects_pre_stat_skips_unconditional_explicit_versions_only() {
     let opts = ObjectOptions {
         version_id: Some(Uuid::new_v4().to_string()),
         versioned: true,
         version_suspended: false,
         ..Default::default()
     };
+    assert!(can_skip_delete_objects_pre_stat(false, &opts, false, false));
+    assert!(!can_skip_delete_objects_pre_stat(true, &opts, false, false));
     assert!(!can_skip_delete_objects_pre_stat(false, &opts, true, false));
+    assert!(!can_skip_delete_objects_pre_stat(false, &opts, false, true));
+    let conditional = ObjectOptions {
+        http_preconditions: Some(Default::default()),
+        ..opts
+    };
+    assert!(!can_skip_delete_objects_pre_stat(false, &conditional, false, false));
 }
 
 #[test]

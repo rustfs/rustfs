@@ -717,6 +717,45 @@ mod tests {
     ];
 
     #[test]
+    fn mrf_file_round_trips_pending_replication_status_writeback() {
+        use crate::filemeta::{PendingReplicationStatusWriteback, ReplicationGenerationSnapshot, ReplicationStatusType};
+
+        let version_id = Uuid::new_v4();
+        let arn = "arn:target-a".to_string();
+        let entry = MrfReplicateEntry {
+            bucket: "bucket-a".to_string(),
+            object: "object-a".to_string(),
+            version_id: Some(version_id),
+            retry_count: 1,
+            op: MrfOpKind::Object,
+            target_arns: vec![arn.clone()],
+            pending_replication_status_writeback: Some(PendingReplicationStatusWriteback {
+                replication_generation: ReplicationGenerationSnapshot {
+                    timestamp: Some("2026-12-18T00:00:00Z".to_string()),
+                    mutation_id: Some(Uuid::new_v4().to_string()),
+                    payload_fingerprint: Some([3_u8; 32]),
+                    invalid: false,
+                },
+                replication_status_internal: Some(format!("{arn}=COMPLETED;")),
+                expected_target_statuses: HashMap::from([(arn.clone(), ReplicationStatusType::Pending)]),
+                expected_resync_stamps: HashMap::from([(arn.clone(), Some("old-stamp".to_string()))]),
+                expected_target_version_ledger: HashMap::from([(arn.clone(), None)]),
+                expected_expired_retention_rejections: HashMap::from([(arn.clone(), None)]),
+                target_version_ledger: vec![(arn.clone(), "target-assigned".to_string())],
+                resync_stamps: vec![(arn.clone(), "2026-12-18T00:00:00Z;run-1".to_string())],
+                expired_retention_rejections: vec![(arn.clone(), "2026-12-19T00:00:00Z".to_string())],
+                target_statuses: HashMap::from([(arn, ReplicationStatusType::Completed)]),
+                replication_status: ReplicationStatusType::Completed,
+            }),
+            ..Default::default()
+        };
+
+        let encoded = encode_mrf_file(std::slice::from_ref(&entry)).expect("mrf file should encode");
+        let decoded = decode_mrf_file(&encoded).expect("mrf file should decode");
+        assert_eq!(decoded, vec![entry]);
+    }
+
+    #[test]
     fn mrf_file_round_trips_object_metadata_and_delete_entries() {
         let obj_vid = Uuid::new_v4();
         let del_vid = Uuid::new_v4();
@@ -738,6 +777,16 @@ mod tests {
                 target_delete_marker_version_ids: HashMap::new(),
                 target_delete_marker_version_ids_corrupt: false,
                 target_arns: vec!["arn:target-a".to_string()],
+                pending_replication_status_writeback: None,
+                carried_target_statuses: HashMap::new(),
+                carried_target_version_ledger: Vec::new(),
+                carried_resync_stamps: Vec::new(),
+                carried_expired_retention_rejections: Vec::new(),
+                carried_expected_target_statuses: HashMap::new(),
+                carried_expected_resync_stamps: HashMap::new(),
+                carried_expected_target_version_ledger: HashMap::new(),
+                carried_expected_expired_retention_rejections: HashMap::new(),
+                carried_replication_generation: None,
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -756,6 +805,16 @@ mod tests {
                 target_delete_marker_version_ids: HashMap::new(),
                 target_delete_marker_version_ids_corrupt: false,
                 target_arns: vec!["arn:target-a".to_string(), "arn:target-b".to_string()],
+                pending_replication_status_writeback: None,
+                carried_target_statuses: HashMap::new(),
+                carried_target_version_ledger: Vec::new(),
+                carried_resync_stamps: Vec::new(),
+                carried_expired_retention_rejections: Vec::new(),
+                carried_expected_target_statuses: HashMap::new(),
+                carried_expected_resync_stamps: HashMap::new(),
+                carried_expected_target_version_ledger: HashMap::new(),
+                carried_expected_expired_retention_rejections: HashMap::new(),
+                carried_replication_generation: None,
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -777,6 +836,16 @@ mod tests {
                 ]),
                 target_delete_marker_version_ids_corrupt: false,
                 target_arns: vec!["arn:target-a".to_string()],
+                pending_replication_status_writeback: None,
+                carried_target_statuses: HashMap::new(),
+                carried_target_version_ledger: Vec::new(),
+                carried_resync_stamps: Vec::new(),
+                carried_expired_retention_rejections: Vec::new(),
+                carried_expected_target_statuses: HashMap::new(),
+                carried_expected_resync_stamps: HashMap::new(),
+                carried_expected_target_version_ledger: HashMap::new(),
+                carried_expected_expired_retention_rejections: HashMap::new(),
+                carried_replication_generation: None,
             },
         ];
 

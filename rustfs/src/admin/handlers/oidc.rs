@@ -132,15 +132,20 @@ fn callback_federation_error(error: FederationError) -> S3Error {
 
 fn config_service_error(error: oidc_config::OidcAdminConfigError) -> S3Error {
     use oidc_config::OidcAdminConfigError;
-    let code = match &error {
-        OidcAdminConfigError::Config(rustfs_iam::oidc::OidcConfigError::EnvironmentManaged) => S3ErrorCode::AccessDenied,
-        OidcAdminConfigError::Config(_) | OidcAdminConfigError::Validation(_) => S3ErrorCode::InvalidRequest,
-        OidcAdminConfigError::StorageUnavailable
-        | OidcAdminConfigError::Load(_)
-        | OidcAdminConfigError::Save(_)
-        | OidcAdminConfigError::Task(_) => S3ErrorCode::InternalError,
-    };
-    S3Error::with_message(code, error.to_string())
+    match error {
+        OidcAdminConfigError::Mutation(error) => error.into_s3_error(),
+        error => {
+            let code = match &error {
+                OidcAdminConfigError::Config(rustfs_iam::oidc::OidcConfigError::EnvironmentManaged) => S3ErrorCode::AccessDenied,
+                OidcAdminConfigError::Config(_) | OidcAdminConfigError::Validation(_) => S3ErrorCode::InvalidRequest,
+                OidcAdminConfigError::StorageUnavailable | OidcAdminConfigError::Load(_) | OidcAdminConfigError::Task(_) => {
+                    S3ErrorCode::InternalError
+                }
+                OidcAdminConfigError::Mutation(_) => unreachable!("mutation error is returned above"),
+            };
+            S3Error::with_message(code, error.to_string())
+        }
+    }
 }
 
 /// Validate that a provider ID contains only safe characters (alphanumeric, underscore, hyphen).
@@ -241,6 +246,8 @@ struct OidcConfigView {
     claim_prefix: String,
     role_policy: String,
     groups_claim: String,
+    allowed_groups: Vec<String>,
+    allowed_groups_claim: String,
     roles_claim: String,
     email_claim: String,
     username_claim: String,
@@ -312,6 +319,8 @@ impl Operation for GetOidcConfigHandler {
                 claim_prefix: provider.config.claim_prefix.clone(),
                 role_policy: provider.config.role_policy.clone(),
                 groups_claim: provider.config.groups_claim.clone(),
+                allowed_groups: provider.config.allowed_groups.clone(),
+                allowed_groups_claim: provider.config.allowed_groups_claim.clone(),
                 roles_claim: provider.config.roles_claim.clone(),
                 email_claim: provider.config.email_claim.clone(),
                 username_claim: provider.config.username_claim,
@@ -471,16 +480,10 @@ impl Operation for OidcAuthorizeHandler {
         let state = extract_authorize_state(&auth_url)?;
         let state_cookie = build_oidc_state_cookie(&state, &redirect_uri, OIDC_STATE_COOKIE_MAX_AGE_SECS)?;
 
-        // Return 302 redirect
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::LOCATION,
-            auth_url
-                .parse()
-                .map_err(|_| s3_error!(InternalError, "failed to construct authorization URL"))?,
-        );
-        headers.insert(http::header::SET_COOKIE, state_cookie);
-        Ok(AdminResponse::with_headers(StatusCode::FOUND, Body::empty(), headers))
+        let location = auth_url
+            .parse()
+            .map_err(|_| s3_error!(InternalError, "failed to construct authorization URL"))?;
+        Ok(AdminResponse::oidc_redirect(location, state_cookie))
     }
 }
 
@@ -618,16 +621,10 @@ impl Operation for OidcCallbackHandler {
             Some(login.logout_token.as_str()),
         )?;
 
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::LOCATION,
-            console_redirect
-                .parse()
-                .map_err(|_| s3_error!(InternalError, "failed to construct console redirect URL"))?,
-        );
-        // The state is consumed; clear the browser cookie that carried it.
-        headers.insert(http::header::SET_COOKIE, build_oidc_state_cookie("", &redirect_uri, 0)?);
-        Ok(AdminResponse::with_headers(StatusCode::FOUND, Body::empty(), headers))
+        let location = console_redirect
+            .parse()
+            .map_err(|_| s3_error!(InternalError, "failed to construct console redirect URL"))?;
+        Ok(AdminResponse::oidc_redirect(location, build_oidc_state_cookie("", &redirect_uri, 0)?))
     }
 }
 
@@ -2277,11 +2274,12 @@ mod tests {
                     None,
                     None,
                 );
-                let (auth_status, auth_headers, _) = OidcAuthorizeHandler {}
+                let auth_response = OidcAuthorizeHandler {}
                     .call(auth_req, auth_matched.params)
                     .await
-                    .expect("authorize should succeed")
-                    .into_parts();
+                    .expect("authorize should succeed");
+                assert!(auth_response.oidc_state_cookie().is_some());
+                let (auth_status, auth_headers, _) = auth_response.into_parts();
                 assert_eq!(auth_status, StatusCode::FOUND);
                 let location = auth_headers
                     .get(http::header::LOCATION)
@@ -2342,11 +2340,12 @@ mod tests {
                 .header("host", "localhost:9000")
                 .header("cookie", &format!("{OIDC_STATE_COOKIE}={state}"))
                 .build();
-                let (cb_status, cb_headers, _) = OidcCallbackHandler {}
+                let cb_response = OidcCallbackHandler {}
                     .call(ok_req, cb_matched.params)
                     .await
-                    .expect("callback with matching cookie should succeed")
-                    .into_parts();
+                    .expect("callback with matching cookie should succeed");
+                assert!(cb_response.oidc_state_cookie().is_some());
+                let (cb_status, cb_headers, _) = cb_response.into_parts();
                 assert_eq!(cb_status, StatusCode::FOUND);
                 let console_location = cb_headers
                     .get(http::header::LOCATION)

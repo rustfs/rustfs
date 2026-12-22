@@ -1610,6 +1610,92 @@ mod decommission_lock_order_tests {
 
     #[test]
     #[serial_test::serial]
+    fn decommission_gate_pause_persists_contention_and_resumes_without_a_failed_copy() {
+        run_large_stack_async_test("decommission-gate-pause", || async {
+            let (_temp_dirs, store, bucket) = new_stale_target_store("gate-pause").await;
+            let object = "pending.bin";
+            let body = b"preserve the deferred entry";
+            put_source_object(&store, &bucket, object, body.to_vec()).await;
+            start_over_budget_routine_decommission(&store, &bucket, 0).await;
+
+            // Inject the exhausted gate result before any target write on both passes.
+            // This exercises the real replay without waiting on the lock's retry budget.
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let fault = DecommissionTestFaultGuard::install_with_error(
+                Arc::new({
+                    let bucket = bucket.clone();
+                    move |stage, b, key, _, _| stage == "exact_versions_read" && b == bucket && key == object
+                }),
+                Some(Arc::new({
+                    let attempts = Arc::clone(&attempts);
+                    move |_, b, key| {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        data_movement::data_movement_stage_error_for_test(
+                            "decommission_object",
+                            "put_object",
+                            b,
+                            key,
+                            decommission_target_gate_busy_error(1),
+                        )
+                    }
+                })),
+            );
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                run_routine_to_a_deferral_pause(&store, 1, "decommission_capacity_gate_busy"),
+            )
+            .await
+            .expect("gate contention must pause the worker");
+            drop(fault);
+            assert_eq!(attempts.load(Ordering::Relaxed), 2, "the entry must be replayed once");
+
+            reload_persisted_pool_meta(&store).await;
+            let paused = decommission_info(&*store.pool_meta.read().await);
+            let reason = paused.capacity_blocked_reason.as_deref().expect("persist the pause reason");
+            assert!(!reason.contains("minimum free drive threshold"), "{reason}");
+            assert!(
+                reason.contains("decommission_capacity_gate_busy") && reason.contains("target pool 1"),
+                "{reason}"
+            );
+            assert!(reason.contains(&bucket) && reason.contains("1 deferred entries remaining"), "{reason}");
+            assert_eq!(store.ctx.decommission_pause(0).expect("watchdog pause").reason, reason);
+            assert!(!paused.complete && !paused.failed && !paused.canceled);
+            assert!(paused.queued_buckets.contains(&bucket));
+            assert_eq!((paused.items_decommission_failed, paused.bytes_failed), (0, 0));
+            assert!(
+                paused
+                    .capacity_reservation
+                    .expect("retain the reservation")
+                    .released_at
+                    .is_none()
+            );
+            assert_eq!(exact_versions(&store, 0, &bucket, object).await.len(), 1);
+            assert_key_not_yet_migrated(&store, &bucket, object).await;
+
+            tokio::time::timeout(Duration::from_secs(60), run_resumed_decommission_routine(&store))
+                .await
+                .expect("the deferred entry must migrate when the gate is available");
+            reload_persisted_pool_meta(&store).await;
+            let done = decommission_info(&*store.pool_meta.read().await);
+            assert!(done.complete && !done.failed && !done.canceled && done.capacity_blocked_reason.is_none());
+            assert_eq!(done.items_decommission_failed, 0);
+            assert!(exact_versions(&store, 0, &bucket, object).await.is_empty());
+            let mut reader = store
+                .get_object_reader(&bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
+                .await
+                .expect("read the migrated object");
+            let mut migrated = Vec::new();
+            reader
+                .stream
+                .read_to_end(&mut migrated)
+                .await
+                .expect("drain the migrated object");
+            assert_eq!(migrated, body.as_slice());
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn decommission_pause_names_a_stale_selection_over_a_later_busy_gate() {
         run_large_stack_async_test("decommission-deferral-cause-priority", || async {
             let (_temp_dirs, store, bucket) = new_stale_target_store("deferral-cause-priority").await;
@@ -6360,6 +6446,66 @@ mod decommission_lock_order_tests {
 
     #[test]
     #[serial_test::serial]
+    fn decommission_multipart_blocked_persists_failure_after_moving_ordinary_objects() {
+        run_large_stack_async_test("decommission-multipart-blocked", || async {
+            let (_temp_dirs, store, peer) =
+                crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+            let bucket = test_bucket("multipart-blocked");
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create the source bucket");
+            let body = b"ordinary object";
+            put_source_object(&store, &bucket, "ordinary.bin", body.to_vec()).await;
+            let opts = ObjectOptions {
+                expected_bucket_incarnation_id: Some(
+                    store.bucket_incarnation_id(&bucket).await.expect("load bucket incarnation"),
+                ),
+                ..Default::default()
+            };
+            let pending = new_multipart_upload(&store, 0, &bucket, "pending.bin", opts.clone())
+                .await
+                .expect("leave an unresolved upload on the source");
+            start_routine_decommission_with_capacity(&store, &bucket, multipart_null_version_capacity(), 0).await;
+            tokio::time::timeout(Duration::from_secs(90), run_resumed_decommission_routine(&store))
+                .await
+                .expect("the worker must finish even though the upload remains open");
+
+            assert!(store.decommission_cancelers.read().await[0].is_none());
+            reload_persisted_pool_meta(&peer).await;
+            let persisted = peer.pool_meta.read().await;
+            let info = decommission_info(&persisted);
+            assert!(info.failed && !info.canceled && !info.complete && info.start_time.is_none());
+            assert!(persisted.return_resumable_pools().is_empty(), "a restart must skip the failed pool");
+            drop(persisted);
+            assert!(info.decommissioned_buckets.contains(&bucket) && info.queued_buckets.is_empty());
+            assert_eq!(info.items_decommission_failed, 0, "the open upload is not a failed copy");
+            let reservation = info.capacity_reservation.expect("retain the released reservation");
+            assert!(reservation.released_at.is_some());
+            assert_eq!(reservation.release_reason.as_deref(), Some("failed"));
+
+            assert!(exact_versions(&store, 0, &bucket, "ordinary.bin").await.is_empty());
+            let mut reader = store.pools[1]
+                .get_object_reader(&bucket, "ordinary.bin", None, HeaderMap::new(), &ObjectOptions::default())
+                .await
+                .expect("the ordinary object must reach the target before the final check");
+            let mut migrated = Vec::new();
+            reader
+                .stream
+                .read_to_end(&mut migrated)
+                .await
+                .expect("read the migrated object");
+            assert_eq!(migrated, body.as_slice());
+            let opts = multipart_options(&store, &bucket, opts).await;
+            store.pools[0]
+                .get_multipart_info(&bucket, "pending.bin", &pending.upload_id, &opts)
+                .await
+                .expect("retirement must preserve the pending upload for the operator");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn decommission_canceled_last_multipart_copy_replays_without_failed_progress() {
         run_large_stack_current_thread_async_test("canceled-last-multipart-copy", || async {
             let (_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
@@ -11081,6 +11227,11 @@ mod decommission_lock_order_tests {
         });
         barrier.wait_until_owner_paused().await;
 
+        // The external worker checks the pause once, immediately after
+        // signalling the commit phase. Arm it before spawning that worker.
+        if pause_restore_tail {
+            barrier.pause_external_object_commit_phase();
+        }
         let ordinary_launched_at = std::time::Instant::now();
         let mut ordinary_mutation = tokio::spawn({
             let ordinary_store = Arc::clone(&other_store);
@@ -11201,9 +11352,6 @@ mod decommission_lock_order_tests {
                 | ExternalObjectMutation::CompleteMultipart
                 | ExternalObjectMutation::Copy
         ) {
-            if pause_restore_tail {
-                barrier.pause_external_object_commit_phase();
-            }
             barrier.wait_until_external_object_commit_phase_started().await;
         } else {
             barrier.wait_until_external_capacity_released().await;

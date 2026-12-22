@@ -30,6 +30,7 @@ jobs:
     environment: release-linux-acceptance
     outputs:
       manifest: ${{ steps.accept.outputs.manifest }}
+      desktop_required: ${{ steps.accept.outputs.desktop_required }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
@@ -45,6 +46,7 @@ jobs:
         run: python3 scripts/release/pipeline.py complete-prepare --run-id "$CANDIDATE_RUN" --digest "$MANIFEST_SHA" --report "$REPORT" --directory linux
   desktop:
     needs: acceptance
+    if: needs.acceptance.outputs.desktop_required == 'true'
     uses: ./.github/workflows/build.yml
     with:
       candidate_manifest: ${{ needs.acceptance.outputs.manifest }}
@@ -66,13 +68,27 @@ jobs:
       candidate_manifest: ${{ needs.acceptance.outputs.manifest }}
   seal:
     needs: [acceptance, desktop, packages, images, chart]
+    # A skipped dependency normally skips this job. Only a prerelease may omit desktop.
+    if: >-
+      ${{ !cancelled() && needs.acceptance.result == 'success' &&
+          needs.packages.result == 'success' && needs.images.result == 'success' && needs.chart.result == 'success' &&
+          ((needs.acceptance.outputs.desktop_required == 'true' && needs.desktop.result == 'success') ||
+           (needs.acceptance.outputs.desktop_required == 'false' && needs.desktop.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install pinned Cosign
+        run: |
+          bash scripts/release/install_cosign.sh "$RUNNER_TEMP/cosign"
+          echo "COSIGN_BIN=$RUNNER_TEMP/cosign" >> "$GITHUB_ENV"
       - name: Verify every deliverable and seal the candidate
         id: seal
         env:

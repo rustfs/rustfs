@@ -17,7 +17,7 @@
 use super::bucket_configs::StatusCapture;
 use super::{
     GATEWAY, MatrixRow, NO_POLICY_USER, Outcome, USER_SECRET_KEY, anonymous_client, create_bucket_in_the_store,
-    create_user_without_a_policy, outcome, refusal, s3_client, with_stack,
+    create_user_without_a_policy, outcome, refusal, s3_client, with_environment, with_stack,
 };
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata as _;
@@ -191,7 +191,7 @@ async fn restore_admits_once_and_renews_in_place(server: RustFSServer) {
         .send()
         .await
         .expect("restore admission");
-    assert_eq!(status.take(), Some(200));
+    assert_eq!(status.take(), Some(202));
     assert_eq!(admitted.request_charged().map(|value| value.as_str()), Some("requester"));
     assert_eq!(admitted.restore_output_path(), None);
     get_barrier.wait_until_paused().await;
@@ -669,6 +669,11 @@ async fn select_parity(server: RustFSServer) {
     for (name, sse) in [(SELECT_FIXTURE_KEY, false), ("encrypted.csv", true)] {
         let headers = if sse { request_headers.as_slice() } else { &[] };
         let (parts, body) = select_wire(&server, name, SELECT_REQUEST, headers, root).await;
+        assert_eq!(parts.headers.get_all(http::header::CONTENT_TYPE).iter().count(), 1);
+        assert_eq!(
+            parts.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/vnd.amazon.event-stream")
+        );
         assert_eq!(parts.status, 200);
         assert_eq!(
             parts
@@ -692,6 +697,11 @@ async fn select_parity(server: RustFSServer) {
     }
 
     let (parts, body) = select_wire(&server, "large.csv", SELECT_REQUEST, &[], root).await;
+    assert_eq!(parts.headers.get_all(http::header::CONTENT_TYPE).iter().count(), 1);
+    assert_eq!(
+        parts.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/vnd.amazon.event-stream")
+    );
     assert_eq!(parts.status, 200);
     assert!(assert_select_event(&body, "OverMaxRecordSize", b"").is_empty());
 
@@ -709,6 +719,10 @@ async fn select_parity(server: RustFSServer) {
         (SELECT_FIXTURE_KEY, SELECT_REQUEST, (NO_POLICY_USER, USER_SECRET_KEY), 403, "AccessDenied"),
     ] {
         let (parts, body) = select_wire(&server, name, xml, &[], caller).await;
+        assert_ne!(
+            parts.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/vnd.amazon.event-stream")
+        );
         assert_eq!(parts.status, status, "{code}: {}", String::from_utf8_lossy(&body));
         let body = std::str::from_utf8(&body).expect("Select error XML");
         assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
@@ -718,7 +732,8 @@ async fn select_parity(server: RustFSServer) {
 
 #[test]
 fn gateway_select_preserves_the_event_sequence_and_denies_unauthorized_reads() {
-    with_stack(GATEWAY, select_parity);
+    // This HTTP fixture exercises SSE-C after transport admission.
+    with_environment(vec![("RUSTFS_SSE_C_REQUIRE_TLS", Some("false"))], select_parity);
 }
 
 async fn delete_objects_checks_each_key_and_preserves_quiet_errors(server: RustFSServer) {

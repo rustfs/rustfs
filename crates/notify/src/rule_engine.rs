@@ -63,6 +63,7 @@ struct CachedBucketRules {
 struct RefreshAttempt {
     completed: Notify,
     succeeded: AtomicBool,
+    finished: AtomicBool,
 }
 
 impl RefreshAttempt {
@@ -70,7 +71,26 @@ impl RefreshAttempt {
         Self {
             completed: Notify::new(),
             succeeded: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
         }
+    }
+
+    fn finish(&self, succeeded: bool) {
+        self.succeeded.store(succeeded, Ordering::Release);
+        self.finished.store(true, Ordering::Release);
+        self.completed.notify_waiters();
+    }
+
+    async fn wait(&self) -> bool {
+        let notified = self.completed.notified();
+        tokio::pin!(notified);
+        // Register before checking the completion flag so a finish racing after
+        // the check wakes this waiter instead of being lost by notify_waiters.
+        notified.as_mut().enable();
+        if !self.finished.load(Ordering::Acquire) {
+            notified.await;
+        }
+        self.succeeded.load(Ordering::Acquire)
     }
 }
 
@@ -363,12 +383,10 @@ impl NotifyRuleEngine {
         };
 
         if !owner {
-            attempt.completed.notified().await;
-            return attempt.succeeded.load(Ordering::Acquire);
+            return attempt.wait().await;
         }
 
         let succeeded = crate::storage_api::bucket_metadata::refresh_notify_bucket_metadata(store, bucket).await;
-        attempt.succeeded.store(succeeded, Ordering::Release);
         {
             let mut in_flight = state.in_flight.lock().await;
             if in_flight.as_ref().is_some_and(|current| Arc::ptr_eq(current, &attempt)) {
@@ -378,7 +396,7 @@ impl NotifyRuleEngine {
                 *state.requested_incarnation.lock().unwrap_or_else(|err| err.into_inner()) = None;
             }
         }
-        attempt.completed.notify_waiters();
+        attempt.finish(succeeded);
         if let Some(snapshot) = self.bucket_rules_map.get(&bucket.to_owned()).await {
             snapshot.refresh_requested.store(false, Ordering::Release);
         }
@@ -467,6 +485,26 @@ mod tests {
                 .await
                 .contains(&new_target)
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_waiter_observes_completion_that_raced_with_notify_waiters() {
+        use super::RefreshAttempt;
+        use std::time::Duration;
+
+        let completed = RefreshAttempt::new();
+        completed.finish(true);
+        let result = tokio::time::timeout(Duration::from_secs(1), completed.wait())
+            .await
+            .expect("a waiter must not miss a completion that finished before it awaited");
+        assert!(result, "completed success must be returned");
+
+        let failed = RefreshAttempt::new();
+        failed.finish(false);
+        let result = tokio::time::timeout(Duration::from_secs(1), failed.wait())
+            .await
+            .expect("a failed completion must also wake late waiters");
+        assert!(!result, "completed failure must be returned");
     }
 
     fn metadata(target: &str) -> Arc<BucketMetadata> {

@@ -15,6 +15,7 @@
 use super::*;
 use futures::FutureExt as _;
 use rustfs_lifecycle::parse_lifecycle_date;
+use rustfs_policy::policy::BucketPolicy;
 use rustfs_s3_types::s3_error;
 
 pub const SITE_REPLICATION_PEER_BUCKET_OPS_PATH: &str = "/rustfs/admin/v3/site-replication/peer/bucket-ops";
@@ -116,25 +117,21 @@ pub fn append_bootstrap_bucket_item(
     Ok(())
 }
 
+fn compatible_bucket_policy(mut policy: Value) -> Value {
+    BucketPolicy::normalize_cors_actions(&mut policy);
+    policy
+}
+
 pub fn append_bootstrap_bucket_items(
     plan: &mut SiteReplicationBootstrapPlan,
     bucket: &SRBucketInfo,
     replicate_ilm_expiry: bool,
 ) -> S3Result<()> {
-    append_bootstrap_bucket_item(
-        &mut plan.bucket_items,
-        bucket,
-        "policy",
-        bucket.policy.clone().map(|value| value.to_string()),
-        bucket.policy_updated_at,
-        |item, value| {
-            item.policy =
-                Some(serde_json::from_str(&value).map_err(|e| {
-                    s3_error!(InvalidRequest, "invalid bucket policy for bootstrap bucket `{}`: {e}", item.bucket)
-                })?);
-            Ok(())
-        },
-    )?;
+    if let Some(policy) = &bucket.policy {
+        let mut item = bootstrap_bucket_meta_item(bucket, "policy", bucket.policy_updated_at);
+        item.policy = Some(compatible_bucket_policy(policy.clone()));
+        plan.bucket_items.push(item);
+    }
     append_bootstrap_bucket_item(
         &mut plan.bucket_items,
         bucket,
@@ -1060,6 +1057,7 @@ pub fn encode_bucket_meta_wire_value(value: Option<String>) -> Option<String> {
 }
 
 pub fn encode_bucket_meta_wire_item(mut item: SRBucketMeta) -> SRBucketMeta {
+    item.policy = item.policy.map(compatible_bucket_policy);
     item.versioning = encode_bucket_meta_wire_value(item.versioning);
     item.tags = encode_bucket_meta_wire_value(item.tags);
     item.object_lock_config = encode_bucket_meta_wire_value(item.object_lock_config);
@@ -1092,7 +1090,9 @@ fn populate_sr_bucket_info_from_metadata<'a>(
     metadata: &'a BucketMetadataSnapshot,
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
-        entry.policy = raw_config_to_string(&metadata.policy_config_json).and_then(|raw| serde_json::from_str(&raw).ok());
+        entry.policy = raw_config_to_string(&metadata.policy_config_json)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .map(compatible_bucket_policy);
         entry.versioning = raw_config_to_base64(&metadata.versioning_config_xml);
         entry.tags = raw_config_to_base64(&metadata.tagging_config_xml);
         entry.object_lock_config = raw_config_to_base64(&metadata.object_lock_config_xml);
@@ -1185,7 +1185,15 @@ pub fn build_sr_info<'a>(
     })
 }
 
+/// The canonical origin of a bucket target. An explicit `http://`/`https://`
+/// prefix on `endpoint` (a target stored before endpoints were normalized to
+/// `host[:port]`) decides the scheme, as it does for the target's client;
+/// otherwise `secure` does.
 pub fn bucket_target_endpoint_parts(secure: bool, endpoint: &str) -> String {
+    let endpoint = endpoint.trim();
+    if crate::identity::has_http_scheme(endpoint) {
+        return canonical_endpoint(endpoint);
+    }
     let scheme = if secure { "https" } else { "http" };
     canonical_endpoint(&format!("{scheme}://{endpoint}"))
 }
@@ -1254,9 +1262,12 @@ pub fn site_replication_bucket_target_for_peer(
     let host_str = parsed.host_str().ok_or_else(|| {
         S3Error::with_message(S3ErrorCode::InvalidRequest, format!("peer endpoint missing host: {}", peer.endpoint))
     })?;
-    let port = parsed.port_or_known_default().ok_or_else(|| {
-        S3Error::with_message(S3ErrorCode::InvalidRequest, format!("peer endpoint missing port: {}", peer.endpoint))
-    })?;
+    // `Url::port` is `None` for a scheme-default port; keep it implicit so the signed host
+    // matches the Host/:authority the client sends.
+    let endpoint = match parsed.port() {
+        Some(port) => format!("{host_str}:{port}"),
+        None => host_str.to_string(),
+    };
     let region = host
         .current_region()
         .filter(|region| !region.is_empty())
@@ -1273,7 +1284,7 @@ pub fn site_replication_bucket_target_for_peer(
 
     Ok(Some(SiteBucketTarget {
         source_bucket: bucket.to_string(),
-        endpoint: format!("{host_str}:{port}"),
+        endpoint,
         credentials: Some(SiteTargetCredentials {
             access_key: state.service_account_access_key.clone(),
             secret_key: service_account_secret_key.to_string(),
@@ -1458,6 +1469,7 @@ pub fn lifecycle_expiry_subset_xml(raw: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let subset = PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         rules,
         expiry_updated_at,
     };

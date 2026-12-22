@@ -728,6 +728,172 @@ where
     resolve_scanner_bucket_scan_scope(store, distributed, resolution).await
 }
 
+// A peer can be absent during the first inventory and available a moment
+// later. Establish a complete inventory before paying for a full walk. A
+// persistently degraded set still gets its original, non-certifying work.
+async fn settle_bucket_listing<F, Fut>(
+    initial: crate::storage_api::ScannerBucketListing,
+    ctx: &CancellationToken,
+    remaining: Option<Duration>,
+    mut read: F,
+) -> crate::storage_api::ScannerBucketListing
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<crate::storage_api::ScannerBucketListing>>,
+{
+    if initial.topology_complete {
+        return initial;
+    }
+    // The storage monitor attaches missing startup drives after five seconds,
+    // then reconnects every fifteen seconds. Leave most of a short cycle
+    // available for the healthy buckets even if a drive stays offline.
+    let max_wait = Duration::from_secs(24);
+    let wait = remaining.map_or(max_wait, |left| max_wait.min(left / 4));
+    let probe = async {
+        for delay in [1, 5, 15] {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            if let Some(listing) = read().await
+                && listing.topology_complete
+            {
+                return Some(listing);
+            }
+        }
+        None
+    };
+    tokio::select! {
+        biased;
+        _ = ctx.cancelled() => initial,
+        result = tokio::time::timeout(wait, probe) => result.ok().flatten().unwrap_or(initial),
+    }
+}
+
+const MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE: usize = 8;
+const DIVERGENT_BUCKET_HEAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+// A degraded bucket deletion or creation can leave a minority bucket directory
+// on < write_quorum drives even when every drive is online and healthy. That
+// persistent divergence marks `topology_complete = false` on every cycle and
+// blocks scanner certification indefinitely unless healed. Invoke a bounded,
+// fail-closed `heal_bucket` pass only after `settle_bucket_listing` confirms
+// the divergence is persistent, then re-read the inventory once.
+async fn heal_divergent_scanner_buckets<H, HFut, R, RFut>(
+    initial: crate::storage_api::ScannerBucketListing,
+    want_cycle: u64,
+    ctx: &CancellationToken,
+    mut heal: H,
+    mut relist: R,
+) -> crate::storage_api::ScannerBucketListing
+where
+    H: FnMut(String) -> HFut,
+    HFut: std::future::Future<Output = crate::storage_api::EcstoreResultType<bool>>,
+    R: FnMut() -> RFut,
+    RFut: std::future::Future<Output = Option<crate::storage_api::ScannerBucketListing>>,
+{
+    if initial.topology_complete || initial.divergent_buckets.is_empty() || ctx.is_cancelled() {
+        return initial;
+    }
+
+    let total = initial.divergent_buckets.len();
+    let window = total.min(MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE);
+    let start = usize::try_from(want_cycle)
+        .unwrap_or(0)
+        .wrapping_mul(MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE)
+        % total;
+
+    warn!(
+        target: "rustfs::scanner::io",
+        event = EVENT_SCANNER_SET_STATE,
+        component = LOG_COMPONENT_SCANNER,
+        subsystem = LOG_SUBSYSTEM_IO,
+        state = "divergent_bucket_inventory_heal",
+        divergent_count = total,
+        window_start = start,
+        window_len = window,
+        divergent_buckets = ?initial.divergent_buckets,
+        "Scanner detected persistent minority divergent bucket volumes; running bounded bucket heal"
+    );
+
+    let mut healed_any = false;
+    for bucket in initial.divergent_buckets.iter().cycle().skip(start).take(window) {
+        if ctx.is_cancelled() {
+            break;
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => break,
+            res = tokio::time::timeout(DIVERGENT_BUCKET_HEAL_TIMEOUT, heal(bucket.clone())) => res,
+        };
+        match outcome {
+            Ok(Ok(true)) => {
+                healed_any = true;
+                tracing::info!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_healed",
+                    bucket = %bucket,
+                    "Scanner completed bounded heal for divergent bucket volume"
+                );
+            }
+            Ok(Ok(false)) => {
+                debug!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_heal_unchanged",
+                    bucket = %bucket,
+                    "Scanner bounded heal made no drive-state change for divergent bucket volume"
+                );
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_heal_failed",
+                    bucket = %bucket,
+                    error = %err,
+                    "Scanner bounded heal for divergent bucket volume failed"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_heal_timed_out",
+                    bucket = %bucket,
+                    timeout_secs = DIVERGENT_BUCKET_HEAL_TIMEOUT.as_secs(),
+                    "Scanner bounded heal for divergent bucket volume timed out"
+                );
+            }
+        }
+    }
+
+    if healed_any && !ctx.is_cancelled() {
+        let refreshed = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => None,
+            res = relist() => res,
+        };
+        // Accept an incomplete relist only if it still observes the non-empty
+        // divergence set shrinking; an offline drive during relist can return
+        // `topology_complete = false` with an empty `divergent_buckets` vec.
+        if let Some(refreshed) = refreshed
+            && (refreshed.topology_complete
+                || (!refreshed.divergent_buckets.is_empty()
+                    && refreshed.divergent_buckets.len() < initial.divergent_buckets.len()))
+        {
+            return refreshed;
+        }
+    }
+    initial
+}
+
 fn degraded_post_walk_activity_status(publication_blocked: bool) -> (ScannerCycleActivityStatus, Vec<(String, String, u64)>) {
     let status = if publication_blocked {
         ScannerCycleActivityStatus::Changed
@@ -741,6 +907,60 @@ pub(crate) async fn nsscanner_with_storage_status_scoped<S>(store: &S, request: 
 where
     S: ScannerStorage,
 {
+    nsscanner_with_storage_authority(store, request, false).await
+}
+
+pub(crate) async fn nsscanner_checkpoint_only<S>(
+    store: &S,
+    ctx: CancellationToken,
+    budget: Arc<ScannerCycleBudget>,
+    want_cycle: u64,
+    leader_epoch: u64,
+    scan_mode: HealScanMode,
+) -> Result<ScannerCycleResult>
+where
+    S: ScannerStorage,
+{
+    let (updates, _receiver) = mpsc::channel(1);
+    nsscanner_with_storage_authority(
+        store,
+        ScannerCycleRequest {
+            owner_ctx: ctx,
+            ctx: budget.token(),
+            budget,
+            updates,
+            want_cycle,
+            leader_epoch,
+            scan_mode,
+            scan_scope: ScannerBucketScanScope::default(),
+            persisted_usage_baseline: None,
+            completed_bucket_baseline: Err(()),
+            observed_usage_candidate: None,
+            requires_full_scan: true,
+            service_cohort: None,
+            #[cfg(test)]
+            resolved_scope_observer: None,
+            #[cfg(test)]
+            post_walk_hook: None,
+            #[cfg(test)]
+            post_walk_gate: None,
+            #[cfg(test)]
+            peer_observations: None,
+        },
+        true,
+    )
+    .await
+}
+
+async fn nsscanner_with_storage_authority<S>(
+    store: &S,
+    request: ScannerCycleRequest,
+    checkpoint_only: bool,
+) -> Result<ScannerCycleResult>
+where
+    S: ScannerStorage,
+{
+    let walk_started_at = SystemTime::now();
     let ScannerCycleRequest {
         owner_ctx,
         ctx,
@@ -815,7 +1035,7 @@ where
     let (activity_before, baseline_activity_verified) = match scanner_activity_preflight(
         probe_scanner_cycle_activity(
             store,
-            distributed,
+            distributed && !checkpoint_only,
             #[cfg(test)]
             peer_observations.as_ref(),
         )
@@ -901,11 +1121,36 @@ where
             ));
         }
     };
+    let activity_verified = baseline_activity_verified && !checkpoint_only;
     let dirty_usage_cutoff = dirty_usage_listing_cutoff();
-    let bucket_listing = store.list_bucket_for_scanner(&BucketOptions::default()).await?;
+    let listing_options = BucketOptions::default();
+    let bucket_listing = store.list_bucket_for_scanner(&listing_options).await?;
+    let bucket_listing = if activity_verified && (distributed || !bucket_listing.divergent_buckets.is_empty()) {
+        settle_bucket_listing(bucket_listing, &child_token, budget.remaining_config().max_duration, || async {
+            store.list_bucket_for_scanner(&listing_options).await.ok()
+        })
+        .await
+    } else {
+        bucket_listing
+    };
+    let bucket_listing = if !bucket_listing.topology_complete && !bucket_listing.divergent_buckets.is_empty() && activity_verified
+    {
+        heal_divergent_scanner_buckets(
+            bucket_listing,
+            want_cycle,
+            &child_token,
+            |bucket| async move { store.heal_divergent_bucket_for_scanner(&bucket).await },
+            || async { store.list_bucket_for_scanner(&listing_options).await.ok() },
+        )
+        .await
+    } else {
+        bucket_listing
+    };
     #[cfg(test)]
     run_bucket_listing_window_hook_for_tests();
-    let mut bucket_plan_complete = bucket_listing.topology_complete;
+    let listing_topology_complete = bucket_listing.topology_complete;
+    let listing_divergent_buckets = bucket_listing.divergent_buckets;
+    let mut bucket_plan_complete = listing_topology_complete;
     let all_buckets = Arc::new(bucket_listing.buckets);
     let set_disks = store.all_set_disks();
     let expected_sources = Arc::new(
@@ -930,7 +1175,7 @@ where
             .refresh(&buckets_by_source);
     }
     let full_scan_required = requires_full_scan || scan_mode == HealScanMode::Deep;
-    let scope_eligible = baseline_activity_verified && !full_scan_required && scan_scope.is_default();
+    let scope_eligible = activity_verified && !full_scan_required && scan_scope.is_default();
     let mut remote_start = if distributed && scope_eligible && !all_buckets.is_empty() {
         observe_remote_dirty_usage_window(
             store,
@@ -962,23 +1207,39 @@ where
     let activity_before = remote_start
         .as_ref()
         .map_or(activity_before, ScannerRemoteDirtyUsageWindow::activity_for_walk);
+    // A cursor may be adopted across authority changes. Root and prefix
+    // coverage from an unverified walk must be revalidated before publication.
+    let coverage_digest = |digest: [u8; 32]| {
+        if activity_verified {
+            return digest;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"scanner-unverified-coverage-v1");
+        hasher.update(digest);
+        hasher.finalize().into()
+    };
     let structural_scan_plan_digest = scanner_bucket_plan_digest(
         &all_buckets,
-        crate::scanner::scanner_activity_structural_digest(&activity_before, &local_node),
+        coverage_digest(crate::scanner::scanner_activity_structural_digest(&activity_before, &local_node)),
     );
     let scan_plan_digest = scanner_bucket_work_digest(structural_scan_plan_digest, scan_mode, requires_full_scan);
     let activity_digest = crate::scanner::scanner_activity_snapshot_digest(&activity_before);
     let bucket_coverage_digest = scanner_bucket_plan_digest(
         &all_buckets,
-        crate::scanner::scanner_activity_bucket_reuse_digest(&activity_before, &local_node),
+        coverage_digest(crate::scanner::scanner_activity_bucket_reuse_digest(&activity_before, &local_node)),
     );
     // A bucket checkpoint must survive unrelated inventory changes.
-    let checkpoint_coverage_digest =
-        DataUsageScanPlanDigest(crate::scanner::scanner_activity_coverage_digest(&activity_before, &local_node));
+    let checkpoint_coverage_digest = DataUsageScanPlanDigest(coverage_digest(crate::scanner::scanner_activity_coverage_digest(
+        &activity_before,
+        &local_node,
+    )));
     let completed_checkpoint_cycle_floor =
         completed_checkpoint_cycle_floor(persisted_usage_baseline.as_deref(), &expected_sources, want_cycle, leader_epoch);
-    let execution_digest =
-        scanner_bucket_work_digest(scanner_bucket_plan_digest(&all_buckets, activity_digest), scan_mode, requires_full_scan);
+    let execution_digest = scanner_bucket_work_digest(
+        scanner_bucket_plan_digest(&all_buckets, coverage_digest(activity_digest)),
+        scan_mode,
+        requires_full_scan,
+    );
     let dirty_usage_snapshot = Arc::new(snapshot_dirty_usage_buckets_after_listing(&all_buckets, dirty_usage_cutoff));
     let baseline_proof = ScannerCacheBaselineProof {
         authoritative_data: persisted_usage_baseline.as_ref(),
@@ -998,7 +1259,7 @@ where
             activity_before: &activity_before,
             dirty_usage_snapshot: &dirty_usage_snapshot,
             all_buckets: &all_buckets,
-            requires_full_scan: full_scan_required || !baseline_activity_verified,
+            requires_full_scan: full_scan_required || !activity_verified,
             #[cfg(test)]
             test_peer_snapshots: peer_observations.as_ref().map(|peers| (peers.dirty_usage)()),
             #[cfg(test)]
@@ -1059,15 +1320,8 @@ where
                 .with_publication_epoch(publication_epoch));
         }
         let publication_blocked = store.scanner_data_usage_publication_blocked().await;
-        if !baseline_activity_verified {
-            let reason = if publication_blocked {
-                ScannerCycleDeferReason::DataMovement
-            } else {
-                ScannerCycleDeferReason::ActivityBaselineUnavailable
-            };
-            return Ok(
-                ScannerCycleResult::new(ScannerCycleStatus::Deferred(reason), None).with_publication_epoch(publication_epoch)
-            );
+        if !activity_verified {
+            return Ok(unverified_activity_cycle(publication_blocked).with_publication_epoch(publication_epoch));
         }
         let activity_after = probe_scanner_cycle_activity(
             store,
@@ -1172,10 +1426,13 @@ where
     let set_scan_limit = scanner_budgeted_concurrency_limit(dispatch_limit, serial_progress_accounting);
     let site_repl_audited = begin_cycle_site_replication_audit(&all_buckets, &child_token).await;
     let bucket_failures = ScannerBucketFailureState::default();
-    let usage_watch_store = if baseline_activity_verified {
-        store.scanner_usage_watch_store_handle().await
-    } else {
+    let usage_watch_store = if !activity_verified
+        || rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
+            && crate::scanner::scanner_activity_allows_read_only_handoff(&activity_before)
+    {
         None
+    } else {
+        store.scanner_usage_watch_store_handle().await
     };
     // A later turn may complete one source's partial bucket; another source's
     // unresolved bucket must still veto complete coverage.
@@ -1297,6 +1554,11 @@ where
                 digest: structural_scan_plan_digest,
                 bucket_coverage_digest,
                 checkpoint_coverage_digest,
+                checkpoint_coverage_tracks_all_producers: activity_verified
+                    && local_node != crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE,
+                local_activity_dirty_usage_generation: crate::scanner::scanner_activity_local_dirty_usage_generation(
+                    &activity_before,
+                ),
                 completed_checkpoint_cycle_floor,
                 requires_full_scan,
                 service_cohort: service_cohort.clone(),
@@ -1514,6 +1776,19 @@ where
     // Check the movement barrier before sampling either edge. The two RPC
     // windows are single observations; publication never waits for silence.
     let publication_blocked = store.scanner_data_usage_publication_blocked().await;
+    // A degraded walk can report a complete observation, but a mixed or
+    // partial checkpoint still needs a fresh sweep before reporting usage.
+    if checkpoint_only
+        || (!baseline_activity_verified && (!completed_all_sets || bucket_scan_status != ScannerBucketScanStatus::Complete))
+    {
+        result?;
+        return Ok(unverified_activity_cycle(publication_blocked)
+            .with_publication_epoch(publication_epoch)
+            .with_partial_bucket_progress(partial_bucket_progress)
+            .with_failed_dirty_usage(has_set_failure || !failed_buckets.is_empty())
+            .with_pending_maintenance_work(pending_maintenance_work)
+            .with_required_cycle_floor(required_cycle_floor));
+    }
     let remote_certification_attempted = remote_start.is_some();
     let (remote_certification, activity_status, remote_publication_lease_targets) = if !baseline_activity_verified {
         let (activity_status, remote_publication_lease_targets) = degraded_post_walk_activity_status(publication_blocked);
@@ -1694,6 +1969,8 @@ where
             expected_sources = expected_sources.len(),
             collector_slots = results.len(),
             bucket_plan_complete,
+            listing_topology_complete,
+            listing_divergent_buckets = ?listing_divergent_buckets,
             scan_scope_matches,
             completed_candidate_present = completed_usage.is_some(),
             structurally_complete_snapshot,
@@ -1981,8 +2258,32 @@ where
             .await?;
         true
     } else if !owner_ctx.is_cancelled()
-        && let Some((data_usage_info, _)) = observational_usage
+        && let Some((mut data_usage_info, _)) = observational_usage
     {
+        // One process owns the request-side usage overlay and its clock in this mode.
+        // Its pre-walk writes may yield to a new, unshaded bucket observation. Any
+        // later write still wins. This carries no quota or dirty-ACK authority.
+        if !distributed
+            && result.is_ok()
+            && bucket_plan_complete
+            && scan_scope_matches
+            && !publication_blocked
+            && dirty_usage_status == DirtyUsageSnapshotStatus::Current
+            && activity_status == ScannerCycleActivityStatus::Unchanged
+        {
+            for (bucket, observation) in &mut data_usage_info.usage_snapshot_bucket_observations {
+                if !uncertified_buckets.contains(bucket)
+                    && observation.completed_at >= walk_started_at
+                    && observation.sources.iter().all(|source| {
+                        (source.scanner_epoch, source.scanner_cycle) == (leader_epoch, want_cycle)
+                            && source.started_plan == source.requested_plan
+                    })
+                    && peer_certification::bucket_completed_in_all_sources(bucket, &expected_sources, &completions).is_some()
+                {
+                    observation.local_walk_started_at = Some(walk_started_at);
+                }
+            }
+        }
         super::io_cache::pace_scanner_cache_save_for_foreground(
             &child_token,
             publish_observational_snapshot(&updates, data_usage_info),
@@ -2062,11 +2363,138 @@ fn classify_tier_registry_change(
     }
 }
 
+fn unverified_activity_cycle(publication_blocked: bool) -> ScannerCycleResult {
+    let reason = if publication_blocked {
+        ScannerCycleDeferReason::DataMovement
+    } else {
+        ScannerCycleDeferReason::ActivityBaselineUnavailable
+    };
+    ScannerCycleResult::new(ScannerCycleStatus::Deferred(reason), None)
+}
+
 #[cfg(test)]
 mod collector_summary_tests {
     use super::*;
 
     const PLAN: DataUsageScanPlanDigest = DataUsageScanPlanDigest([4; 32]);
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn scanner_checkpoint_resumes_without_peer_activity_or_usage_publication() {
+        use crate::data_usage_define::{DATA_USAGE_BLOOM_NAME_PATH, DATA_USAGE_CACHE_NAME};
+        use crate::storage_api::scan::{BucketOperations as _, MakeBucketOptions, ObjectIO as _};
+        use crate::{ScannerObjectOptions, ScannerPutObjReader};
+
+        const BUCKET: &str = "degraded-bucket";
+        let (_dir, store) = super::super::tests::setup_local_scanner_store(1, 1).await;
+        clear_dirty_usage_buckets_for_tests();
+        store
+            .make_bucket(BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        for key in ["prefix-1/object", "prefix-2/object", "prefix-3/object"] {
+            let mut object = ScannerPutObjReader::from_vec(vec![7; 32]);
+            store
+                .put_object(BUCKET, key, &mut object, &ScannerObjectOptions::default())
+                .await
+                .expect("put object");
+        }
+        super::super::tests::wait_for_namespace_commit_tails(&store).await;
+        record_dirty_usage_bucket(BUCKET);
+
+        let persist_fence = |epoch| {
+            crate::save_config(
+                store.clone(),
+                &DATA_USAGE_BLOOM_NAME_PATH,
+                crate::scanner::encode_scanner_cycle_fence_for_test(1, epoch),
+            )
+        };
+        let request =
+            |owner_ctx, budget: Arc<ScannerCycleBudget>, updates, leader_epoch, peer_observations| ScannerCycleRequest {
+                owner_ctx,
+                ctx: budget.token(),
+                budget,
+                updates,
+                want_cycle: 1,
+                leader_epoch,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: None,
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations,
+            };
+        persist_fence(4).await.expect("persist incumbent fence");
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(
+            &owner,
+            ScannerCycleBudgetConfig {
+                max_objects: Some(1),
+                ..Default::default()
+            },
+        );
+        budget.use_production_drain_grace_for_tests();
+        let (updates, _receiver) = mpsc::channel(1);
+        nsscanner_with_storage_status_scoped(store.as_ref(), request(owner, budget, updates, 4, None))
+            .await
+            .expect("incumbent must leave a checkpoint");
+        let mut cache = DataUsageCache::default();
+        cache
+            .load(store.pools[0].disk_set[0].clone(), &format!("{BUCKET}/{DATA_USAGE_CACHE_NAME}"))
+            .await
+            .expect("read the durable checkpoint");
+        assert!(cache.has_scan_position());
+        assert_eq!(cache.info.leader_epoch, 4);
+
+        persist_fence(5).await.expect("persist successor fence");
+        let before = global_metrics().report().await;
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new(&owner, ScannerCycleBudgetConfig::default());
+        let (updates, mut receiver) = mpsc::channel(1);
+        let peers = ScannerCyclePeerObservations {
+            activity: Arc::new(|| {
+                BTreeMap::from([(
+                    crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE.to_owned(),
+                    crate::scanner::scanner_node_activity_for_tests("unverified-peer", 1, 1, false),
+                )])
+            }),
+            dirty_usage: Arc::new(Vec::new),
+            scoped_ack_capable: true,
+        };
+        let result = nsscanner_with_storage_status_scoped(store.as_ref(), request(owner, budget, updates, 5, Some(peers)))
+            .await
+            .expect("checkpoint-only cycle");
+
+        let after = global_metrics().report().await;
+        assert!(after.versions_scanned > before.versions_scanned);
+        assert!(after.scan_checkpoint_used > before.scan_checkpoint_used);
+        assert_eq!(
+            result.status,
+            ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable)
+        );
+        assert!(!result.has_usage_update());
+        assert!(receiver.try_recv().is_err());
+        assert!(result.remote_publication_lease_targets().is_empty());
+        assert!(result.usage_watch_proofs().is_empty());
+        assert!(!result.has_dirty_usage_to_acknowledge());
+        assert!(result.clear_verified_usage().is_empty());
+        assert!(dirty_usage_buckets_pending());
+
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new(&owner, ScannerCycleBudgetConfig::default());
+        let forced = nsscanner_checkpoint_only(store.as_ref(), owner, budget, 1, 5, HealScanMode::Normal)
+            .await
+            .expect("checkpoint-only work without the usage floor");
+        assert!(!forced.has_usage_update());
+        assert!(!forced.has_dirty_usage_to_acknowledge());
+        assert!(dirty_usage_buckets_pending());
+        clear_dirty_usage_buckets_for_tests();
+    }
 
     fn complete(source: DataUsageCacheSource) -> DataUsageCache {
         DataUsageCache {
@@ -2325,5 +2753,182 @@ mod collector_summary_tests {
         assert_eq!(observed.objects_total_count, 1);
         assert_eq!(observed.objects_total_size, 32);
         clear_dirty_usage_buckets_for_tests();
+    }
+}
+
+#[cfg(test)]
+mod inventory_settle_tests {
+    use super::*;
+    use crate::storage_api::ScannerBucketListing;
+
+    fn listing(name: &str, topology_complete: bool) -> ScannerBucketListing {
+        ScannerBucketListing {
+            buckets: vec![BucketInfo {
+                name: name.into(),
+                ..Default::default()
+            }],
+            set_buckets: Vec::new(),
+            topology_complete,
+            divergent_buckets: Vec::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heal_divergent_scanner_buckets_heals_bounded_and_refreshes_complete_listing() {
+        let token = CancellationToken::new();
+        let healthy = listing("healthy", true);
+        let unchanged = heal_divergent_scanner_buckets(
+            healthy,
+            1,
+            &token,
+            |_| async { panic!("healthy listing must never invoke bucket heal") },
+            || async { panic!("healthy listing must never re-list") },
+        )
+        .await;
+        assert!(unchanged.topology_complete);
+
+        let mut initial = listing("live", false);
+        initial.divergent_buckets = (0..12).map(|idx| format!("remnant-{idx}")).collect();
+        let mut healed = Vec::new();
+        let mut relists = 0usize;
+        let recovered = heal_divergent_scanner_buckets(
+            initial,
+            0,
+            &token,
+            |bucket| {
+                healed.push(bucket);
+                std::future::ready(Ok(true))
+            },
+            || {
+                relists += 1;
+                std::future::ready(Some(listing("live", true)))
+            },
+        )
+        .await;
+        assert!(recovered.topology_complete);
+        assert_eq!(healed.len(), MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE);
+        assert_eq!(relists, 1);
+
+        // Unchanged heals (e.g. VolumeNotEmpty preserving a non-empty bucket) must not relist,
+        // and advancing `want_cycle` must rotate past the first 8 remnants so later buckets never starve.
+        let mut rotated_initial = listing("live", false);
+        rotated_initial.divergent_buckets = (0..12).map(|idx| format!("remnant-{idx:02}")).collect();
+        let mut cycle0_healed = Vec::new();
+        let mut cycle0_relists = 0usize;
+        let unchanged_cycle0 = heal_divergent_scanner_buckets(
+            rotated_initial.clone(),
+            0,
+            &token,
+            |bucket| {
+                cycle0_healed.push(bucket);
+                std::future::ready(Ok(false))
+            },
+            || {
+                cycle0_relists += 1;
+                std::future::ready(Some(listing("live", true)))
+            },
+        )
+        .await;
+        assert!(!unchanged_cycle0.topology_complete);
+        assert_eq!(cycle0_relists, 0, "no-op VolumeNotEmpty heals must skip relist");
+        assert_eq!(cycle0_healed.first().map(String::as_str), Some("remnant-00"));
+
+        let mut cycle1_healed = Vec::new();
+        let _ = heal_divergent_scanner_buckets(
+            rotated_initial,
+            1,
+            &token,
+            |bucket| {
+                cycle1_healed.push(bucket);
+                std::future::ready(Ok(false))
+            },
+            || std::future::ready(None),
+        )
+        .await;
+        assert!(
+            cycle1_healed.iter().any(|b| b == "remnant-08") && cycle1_healed.iter().any(|b| b == "remnant-11"),
+            "next cycle must rotate past the first 8 remnants so later healable buckets are not starved: {cycle1_healed:?}"
+        );
+
+        // An incomplete relist whose `divergent_buckets` dropped to empty (e.g., an offline drive
+        // interrupted relist) must be rejected instead of masking the known divergence.
+        let mut offline_relist_initial = listing("live", false);
+        offline_relist_initial.divergent_buckets = vec!["remnant-a".to_string(), "remnant-b".to_string()];
+        let kept_after_offline_relist = heal_divergent_scanner_buckets(
+            offline_relist_initial,
+            0,
+            &token,
+            |_| std::future::ready(Ok(true)),
+            || std::future::ready(Some(listing("live", false))),
+        )
+        .await;
+        assert!(!kept_after_offline_relist.topology_complete);
+        assert_eq!(
+            kept_after_offline_relist.divergent_buckets,
+            vec!["remnant-a".to_string(), "remnant-b".to_string()],
+            "degraded relist with empty divergent_buckets must not overwrite known divergent inventory"
+        );
+
+        let mut failed_initial = listing("live", false);
+        failed_initial.divergent_buckets = vec!["remnant-err".to_string()];
+        let mut relist_called = false;
+        let kept = heal_divergent_scanner_buckets(
+            failed_initial,
+            0,
+            &token,
+            |_| std::future::ready(Err(crate::storage_api::EcstoreErrorType::other("heal refused"))),
+            || {
+                relist_called = true;
+                std::future::ready(Some(listing("live", true)))
+            },
+        )
+        .await;
+        assert!(!kept.topology_complete);
+        assert!(!relist_called);
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mut cancelled_initial = listing("live", false);
+        cancelled_initial.divergent_buckets = vec!["remnant-cancel".to_string()];
+        let kept_cancelled = heal_divergent_scanner_buckets(
+            cancelled_initial,
+            0,
+            &cancelled,
+            |_| async { panic!("cancelled token must not invoke heal") },
+            || async { panic!("cancelled token must not re-list") },
+        )
+        .await;
+        assert!(!kept_cancelled.topology_complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_inventory_replaces_a_transient_partial_only_with_a_complete_read() {
+        let token = CancellationToken::new();
+        let mut probes = 0;
+        let start = tokio::time::Instant::now();
+        let full = settle_bucket_listing(listing("old", false), &token, None, || {
+            probes += 1;
+            std::future::ready(Some(listing("new", probes == 2)))
+        })
+        .await;
+        assert!(full.topology_complete);
+        assert_eq!(full.buckets[0].name, "new");
+        assert_eq!(probes, 2);
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        let baseline = tokio::time::Instant::now();
+        let partial =
+            settle_bucket_listing(listing("available", false), &token, Some(Duration::from_secs(8)), std::future::pending).await;
+        assert!(!partial.topology_complete);
+        assert_eq!(partial.buckets[0].name, "available");
+        assert_eq!(baseline.elapsed(), Duration::from_secs(2));
+        token.cancel();
+        let initial =
+            settle_bucket_listing(listing("known", false), &token, None, || async { panic!("cancelled probe executed") }).await;
+        assert_eq!(initial.buckets[0].name, "known");
+        let full = settle_bucket_listing(listing("healthy", true), &CancellationToken::new(), None, || async {
+            panic!("complete inventory was probed twice")
+        })
+        .await;
+        assert!(full.topology_complete);
     }
 }

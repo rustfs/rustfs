@@ -443,13 +443,15 @@ async fn recovery_stops_on_issuer_validation_failure() {
 #[tokio::test]
 async fn recovery_logs_failure_reasons_without_repeating_warnings() {
     use std::io::{Read, Seek};
+    use tracing::instrument::WithSubscriber;
 
-    for (explicit, status, expected_kind) in [
+    let cases = [
         (false, 503, "http_status"),
         (true, 503, "http_status"),
         (true, 0, "request"),
         (true, 1, "timeout"),
-    ] {
+    ];
+    futures::future::join_all(cases.map(|(explicit, status, expected_kind)| async move {
         let idp = RecoveryIdp::start("logging", false, explicit).await;
         let sys = initialize(&[&idp]).await;
         let requests = idp.requests.load(Ordering::SeqCst);
@@ -461,7 +463,8 @@ async fn recovery_logs_failure_reasons_without_repeating_warnings() {
             .with_max_level(tracing::Level::WARN)
             .with_writer(output.try_clone().expect("clone captured log file"))
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        // These cases share a runtime thread. Install each log capture only while polling its recovery.
+        let dispatch = tracing::Dispatch::new(subscriber);
         tracing::callsite::rebuild_interest_cache();
         tokio::time::timeout(Duration::from_secs(25), async {
             tokio::join!(sys.recover_failed_providers(), async {
@@ -476,6 +479,7 @@ async fn recovery_logs_failure_reasons_without_repeating_warnings() {
                 idp.discovery_status.store(200, Ordering::SeqCst);
             });
         })
+        .with_subscriber(dispatch)
         .await
         .expect("recover after recording failure diagnostics");
         output.rewind().expect("rewind captured log file");
@@ -489,5 +493,6 @@ async fn recovery_logs_failure_reasons_without_repeating_warnings() {
         }
         assert!(logs.contains("provider_id=logging"), "{logs}");
         assert!(logs.contains("suppressed=0"), "{logs}");
-    }
+    }))
+    .await;
 }

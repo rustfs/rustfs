@@ -530,6 +530,7 @@ impl DefaultMultipartUsecase {
 
             let MultipartUploadResult {
                 upload_id,
+                version_id,
                 checksum_algo,
                 checksum_type,
                 effective_ec_block_size,
@@ -551,6 +552,7 @@ impl DefaultMultipartUsecase {
                 bucket,
                 key,
                 upload_id,
+                version_id: if opts.versioned { version_id } else { None },
                 // `x-amz-server-side-encryption` names a managed algorithm; an SSE-C
                 // upload answers with its customer-key headers only.
                 server_side_encryption: effective_sse.filter(|_| sse_customer_algorithm.is_none()),

@@ -76,7 +76,7 @@ impl Operation for ListenNotification {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ListenNotificationFilter {
     bucket: Option<String>,
-    event_mask: u64,
+    event_mask: u128,
     prefix: Option<String>,
     suffix: Option<String>,
 }
@@ -148,7 +148,7 @@ fn validate_listen_notification_query(uri: &Uri) -> S3Result<()> {
 }
 
 fn parse_listen_notification_filter(uri: &Uri, bucket: Option<&str>) -> S3Result<ListenNotificationFilter> {
-    let mut event_mask = 0_u64;
+    let mut event_mask = 0_u128;
     for event in query_values_exact(uri, "events") {
         event_mask |= EventName::parse(&event)
             .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "invalid event in events query parameter"))?

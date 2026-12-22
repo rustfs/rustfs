@@ -1081,7 +1081,7 @@ async fn scan_and_persist_local_bucket_with_store(
         && cache.info.scan_plan_digest == Some(scan_plan_digest)
         && checkpoint_plan_digest.is_some()
         && cache.info.scan_coverage_digest == checkpoint_plan_digest
-        && cache.info.next_cycle < next_cycle
+        && cache.info.next_cycle <= next_cycle
     {
         let baseline = read_config(store.clone(), crate::DATA_USAGE_OBJ_NAME_PATH.as_str())
             .await
@@ -1215,6 +1215,7 @@ async fn scan_and_persist_local_bucket_with_store(
                 prefix_scan_scope: None,
                 checkpoint_tx: Some(checkpoint_tx),
                 local_stop: None,
+                set_drive_count: Some(set.set_drive_count),
             },
         ),
     );
@@ -1303,7 +1304,7 @@ async fn scan_and_persist_local_bucket_with_store(
                         leader_epoch,
                     },
                     &cache_name,
-                    &checkpoint,
+                    &Arc::new(checkpoint),
                     &mut revisions,
                 )
                 .await
@@ -1410,13 +1411,9 @@ async fn scan_and_persist_local_bucket_with_store(
     // budget-exhaustion `ctx` token) so budget-exhausted partial scans can
     // still persist checkpoints while disconnect or server shutdown aborts
     // persistence immediately instead of stalling graceful HTTP drain.
-    let save_future = Box::pin(cache.save_with_revisions_for_epoch(
-        set.clone(),
-        &cache_name,
-        &revisions,
-        expected_publication_epoch,
-        abort.clone(),
-    ));
+    let cache = Arc::new(cache);
+    let save_future =
+        cache.save_final_checkpoint_for_epoch(set.clone(), &cache_name, &revisions, expected_publication_epoch, abort.clone());
     let save_result = tokio::select! {
         biased;
         _ = abort.cancelled() => Err(StorageError::Io(IoError::new(
@@ -1486,7 +1483,7 @@ async fn scan_and_persist_local_bucket_with_store(
                         .as_ref()
                         .is_some_and(|before| cache.durable_scan_progress().advanced_from(before)),
                     resource_deferred: cache.info.scan_resource_deferred,
-                    observation: supports_complete_observation
+                    observation: (supports_complete_observation && cache.info.scan_observation_recorded_this_turn)
                         .then(|| cache.completed_bucket_observation().cloned().map(Box::new))
                         .flatten(),
                 })));
@@ -1622,9 +1619,9 @@ pub(crate) async fn scan_remote_bucket(
                         )));
                     }
                     Ok(Err(err)) if err.is_internode_http_status(429) => {
-                        return Err(RemoteScannerFailure::retry_bucket(StorageError::other(format!(
-                            "remote namespace scanner worker rejected zero-progress work: {err}"
-                        ))));
+                        // A previous coordinator can still be closing this disk's walk.
+                        // Leave its checkpoint available for the next turn at this endpoint.
+                        return Ok(RemoteScannerOutcome::Partial);
                     }
                     Ok(Err(err)) => {
                         budget.cancel_after_unreported_remote_progress();

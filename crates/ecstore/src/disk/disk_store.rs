@@ -2378,13 +2378,27 @@ impl LocalDiskWrapper {
         .await
     }
 
-    async fn discover_raw_delete_transactions_page(
+    pub(super) async fn probe_delete_residue_disk(&self, expected: Option<Uuid>) -> Result<Uuid> {
+        self.track_disk_health_with_op_and_timeout_action(
+            "probe_delete_residue_disk",
+            || self.disk.delete_residue_disk_id(expected),
+            get_max_timeout_duration(),
+            TimeoutHealthAction::IgnoreFailure,
+        )
+        .await
+    }
+
+    pub(super) async fn discover_raw_delete_transactions_page(
         &self,
         volume: &str,
         cursor: Option<super::DeleteRecoveryCursor>,
         limit: u32,
+        expected: Option<Uuid>,
     ) -> Result<super::DeleteRecoveryPage> {
         self.check_scanner_handle()?;
+        if expected.is_some() {
+            self.probe_delete_residue_disk(expected).await?;
+        }
         let reservation = self.disk.reserve_public_delete_discovery(volume, cursor, limit)?;
         let cancel = current_disk_io_context().map_or_else(CancellationToken::new, |context| context.cancellation.child_token());
         let _cancel_on_drop = cancel.clone().drop_guard();
@@ -2457,12 +2471,28 @@ impl LocalDiskWrapper {
             )),
         )
         .await??;
+        // Keep the reservation alive across the last await. Cancellation or an
+        // identity change must leave an undelivered continuation replayable.
+        if expected.is_some() {
+            self.probe_delete_residue_disk(expected).await?;
+        }
         page.finish()
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn metadata_path_too_long(&self, bucket: &str, key: &str) -> bool {
         self.disk.metadata_path_too_long(bucket, key)
+    }
+
+    pub(crate) async fn precheck_delete_heads(&self, bucket: &str, objects: &[&str]) -> Result<Vec<bool>> {
+        self.track_disk_health_with_op_timeout_action_and_mutation_with_io_permit(
+            "precheck_delete_heads",
+            |permit| self.disk.precheck_delete_heads(bucket, objects, permit),
+            get_drive_metadata_timeout(),
+            TimeoutHealthAction::MarkFailure,
+            DiskMetricMutation::None,
+        )
+        .await
     }
 
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
@@ -3072,10 +3102,15 @@ impl LocalDiskWrapper {
         let started = Instant::now();
 
         // Execute the operation
-        let result = self
+        let prepare = opts.recoverable_delete && !opts.undo_write;
+        let work = self
             .disk
-            .delete_versions_with_namespace_owner(volume, versions, opts, namespace_owner)
-            .await;
+            .delete_versions_with_namespace_owner(volume, versions, opts, namespace_owner);
+        let result = if prepare {
+            self.disk.observe_delete_batch("prepare", version_count, work).await
+        } else {
+            work.await
+        };
         self.metrics.record_operation_latency("delete_versions", started.elapsed());
         self.record_batch_delete_error_metrics(&result);
 
@@ -3230,7 +3265,14 @@ impl LocalDiskWrapper {
             || {
                 async {
                     self.disk
-                        .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, work_budget)
+                        .try_publish_prepared_delete_local_with_budget(
+                            volume,
+                            object,
+                            transaction,
+                            namespace_owner,
+                            work_budget,
+                            1,
+                        )
                         .await
                 }
                 .boxed()
@@ -3287,9 +3329,13 @@ impl LocalDiskWrapper {
             DiskMetricMutation::Delete,
             || {
                 async {
-                    self.disk
-                        .try_publish_prepared_delete_batch_local_with_budget(volume, items, namespace_owner, work_budget)
-                        .await
+                    let work = self.disk.try_publish_prepared_delete_batch_local_with_budget(
+                        volume,
+                        items,
+                        namespace_owner,
+                        work_budget,
+                    );
+                    self.disk.observe_delete_batch("publish", items.len(), work).await
                 }
                 .boxed()
             },
@@ -3799,7 +3845,7 @@ impl DiskAPI for LocalDiskWrapper {
         limit: u32,
     ) -> Result<crate::disk::DeleteRecoveryPage> {
         if object.is_none() {
-            return self.discover_raw_delete_transactions_page(volume, cursor, limit).await;
+            return self.discover_raw_delete_transactions_page(volume, cursor, limit, None).await;
         }
         self.track_disk_health_with_op(
             "discover_delete_transactions",
@@ -4489,6 +4535,16 @@ impl DiskAPI for LocalDiskWrapper {
         Ok(Box::new(SlowDiskWriter::new(writer, self.endpoint())))
     }
 
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        self.track_disk_health_mutation(
+            "append_file_synced",
+            DiskMetricMutation::Write,
+            || async { self.disk.append_file_synced(volume, path, data).await },
+            get_max_timeout_duration(),
+        )
+        .await
+    }
+
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<crate::disk::FileWriter> {
         let writer = self
             .track_disk_health_mutation(
@@ -4676,13 +4732,29 @@ impl DiskAPI for LocalDiskWrapper {
         expected: Option<Bytes>,
         replacement: Option<Bytes>,
     ) -> Result<crate::disk::ConditionalFileUpdate> {
-        self.track_disk_health_mutation(
-            "compare_and_update_file",
-            DiskMetricMutation::Write,
-            || async { self.disk.compare_and_update_file(volume, path, expected, replacement).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        let mut operation_started = false;
+        let result = self
+            .track_disk_health_mutation(
+                "compare_and_update_file",
+                DiskMetricMutation::Write,
+                || {
+                    operation_started = true;
+                    self.disk.compare_and_update_file(volume, path, expected, replacement)
+                },
+                get_max_timeout_duration(),
+            )
+            .await;
+
+        result.map_err(|error| {
+            // Rejections from resource admission, disk health and the stale
+            // ID check precede this closure. Once it runs, only the native CAS
+            // can prove that an error happened before publication.
+            if !operation_started && super::local::SCOPED_CONDITIONAL_FILE_UPDATE.try_with(|_| ()).is_ok() {
+                DiskError::Io(DiskError::conditional_file_not_committed(error.into()))
+            } else {
+                error
+            }
+        })
     }
 
     async fn read_all(&self, volume: &str, path: &str) -> Result<Bytes> {
@@ -5097,6 +5169,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_residue_cursor_replays_page_after_failed_identity_recheck() {
+        let (root, wrapper, id) = formatted_identity_probe_wrapper().await;
+        wrapper.make_volume("bucket").await.expect("create bucket");
+        for object in ["key-a", "key-b"] {
+            let tx_dir = root.path().join("bucket").join(object).join(Uuid::new_v4().to_string());
+            tokio::fs::create_dir_all(&tx_dir).await.expect("transaction directory");
+            tokio::fs::write(tx_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), b"legacy backup")
+                .await
+                .expect("backup");
+        }
+        let first = wrapper
+            .discover_raw_delete_transactions_page("bucket", None, 1, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(first.transactions.len(), 1);
+        let cursor = first.next.expect("a second page");
+        let path = root.path().join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE);
+        let original = tokio::fs::read(&path).await.unwrap();
+        let replacement_path = path.clone();
+        let disk = Arc::clone(&wrapper.disk);
+        wrapper.disk.install_format_probe_hook(true, move || {
+            disk.install_format_probe_hook(true, move || {
+                let mut other = FormatV3::new(1, 1);
+                other.erasure.this = other.erasure.sets[0][0];
+                std::fs::write(replacement_path, other.to_json().unwrap()).unwrap();
+            });
+        });
+        let rejected = wrapper
+            .discover_raw_delete_transactions_page("bucket", Some(cursor.clone()), 1, Some(id))
+            .await;
+        assert!(matches!(rejected, Err(DiskError::OutdatedXLMeta)));
+        tokio::fs::write(&path, original).await.unwrap();
+        let replay = wrapper
+            .discover_raw_delete_transactions_page("bucket", Some(cursor), 1, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(replay.transactions.len(), 1);
+        assert_ne!(replay.transactions[0].object, first.transactions[0].object);
+    }
+
+    #[tokio::test]
     async fn raw_delete_recovery_page_obeys_background_disk_admission() {
         let root = tempfile::tempdir().expect("disk root");
         let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
@@ -5283,19 +5396,23 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
             .expect("walk should reach the blocked output writer");
-        assert!(
-            !wrapper.background_io_active_for_tests(),
-            "filesystem read permits must be released before metacache output backpressure"
-        );
 
+        // The blocking reader can wake the writer before it drops the disk permit.
+        // Check that a real checkpoint can acquire it while output is still stalled.
         let checkpoint_permit = tokio::time::timeout(
             Duration::from_secs(1),
             crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit()),
         )
         .await
         .expect("checkpoint admission should progress while the scanner consumer is paused")
+        .expect("checkpoint admission should succeed")
         .expect("checkpoint should acquire the disk gate");
+        assert!(!walk.is_finished(), "the writer should still be stalled");
         drop(checkpoint_permit);
+        assert!(
+            !wrapper.background_io_active_for_tests(),
+            "a stalled writer must not retain disk admission"
+        );
         walk.abort();
         let _ = walk.await;
     }
@@ -6294,6 +6411,21 @@ mod tests {
                     .await;
                 assert!(matches!(result, Err(DiskError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock));
                 assert!(!polled.get(), "unavailable ownership cannot start native work");
+                let rejected = crate::disk::local::SCOPED_CONDITIONAL_FILE_UPDATE
+                    .scope(
+                        (),
+                        wrapper.compare_and_update_file(
+                            RUSTFS_META_BUCKET,
+                            ".heal-mrf-commit.1.bin",
+                            None,
+                            Some(Bytes::from_static(b"successor")),
+                        ),
+                    )
+                    .await
+                    .expect_err("resource rejection before conditional file publication");
+                assert!(matches!(rejected, DiskError::Io(ref error) if error.kind() == io::ErrorKind::WouldBlock));
+                assert!(rejected.is_conditional_file_not_committed());
+
                 let group = FileInfoVersions::default();
                 let plain = wrapper
                     .delete_versions("bucket", vec![group.clone(); 2], DeleteOptions::default())
@@ -6816,6 +6948,45 @@ mod tests {
                 "rejected mutation creates no recovery record"
             );
             assert_eq!(wrapper.metrics_snapshot().total_errors_availability, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_local_file_cas_marks_health_and_identity_rejections() {
+        const PATH: &str = ".heal-mrf-commit.1.bin";
+        for stale in [false, true] {
+            let dir = tempfile::tempdir().expect("local CAS fixture");
+            let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 fixture path")).expect("endpoint");
+            let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+            let wrapper = LocalDiskWrapper::new(Arc::clone(&disk), false);
+            let expected = if stale {
+                {
+                    let mut format_info = disk.format_info.write().await;
+                    format_info.id = Some(Uuid::new_v4());
+                    format_info.file_info = Some(tokio::fs::metadata(dir.path()).await.expect("fixture metadata"));
+                    format_info.last_check = Some(::time::OffsetDateTime::now_utc());
+                }
+                wrapper.set_disk_id_state(Some(Uuid::new_v4())).await;
+                DiskError::DiskNotFound
+            } else {
+                wrapper.health.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+                DiskError::FaultyDisk
+            };
+            let replacement = Bytes::from_static(b"successor");
+            let original = wrapper
+                .compare_and_update_file(RUSTFS_META_BUCKET, PATH, None, Some(replacement.clone()))
+                .await
+                .expect_err("ordinary CAS rejects the same unavailable disk");
+            assert_eq!(original, expected);
+            assert!(!original.is_conditional_file_not_committed());
+
+            let disk = crate::disk::Disk::Local(Box::new(wrapper));
+            let error = disk
+                .compare_and_update_local_file_while_waiting(RUSTFS_META_BUCKET, PATH, None, Some(replacement))
+                .await
+                .expect_err("checkpoint CAS is rejected before the operation starts");
+            assert!(error.is_conditional_file_not_committed(), "{error:?}");
+            assert!(!dir.path().join(RUSTFS_META_BUCKET).join(PATH).exists());
         }
     }
 
@@ -7511,6 +7682,29 @@ mod tests {
         assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Online);
         assert!(!health.is_faulty());
         assert!(health.offline_duration().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_delete_head_precheck_io_failure_cannot_recover_a_suspect_disk() {
+        let dir = tempfile::tempdir_in("/tmp").expect("short path for the Unix socket");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("drive path")).expect("local endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local drive"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        let object = dir.path().join("bucket/broken");
+        std::fs::create_dir_all(&object).expect("create object directory");
+        // A socket reliably fails a regular file open even when tests run as root.
+        let _socket = std::os::unix::net::UnixListener::bind(object.join("xl.meta")).expect("bind unreadable head");
+        assert!(!wrapper.health.mark_failure(&endpoint, "timeout"));
+        assert_eq!(wrapper.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let before = wrapper.health.completed_ops();
+        let error = wrapper
+            .precheck_delete_heads("bucket", &["missing", "broken"])
+            .await
+            .expect_err("a failed open must fail the entire probe");
+        assert!(matches!(error, DiskError::Io(_)), "unexpected probe error: {error:?}");
+        assert_eq!(wrapper.health.completed_ops(), before);
+        assert_eq!(wrapper.runtime_state(), RuntimeDriveHealthState::Suspect);
     }
 
     #[tokio::test]

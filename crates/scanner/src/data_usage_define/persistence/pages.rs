@@ -395,18 +395,29 @@ impl DataUsageCache {
     }
 }
 
-pub(super) async fn decode<S: ScannerObjectIO>(store: Arc<S>, load_name: &str, bytes: &[u8]) -> StorageResult<DataUsageCache> {
-    if !is_manifest(bytes) {
-        return DataUsageCache::unmarshal(bytes).map_err(|_| invalid("invalid scanner cache"));
+pub(super) async fn decode_inline(bytes: Vec<u8>) -> StorageResult<DataUsageCache> {
+    let large = bytes.len() > PAGE_MAX;
+    let decode = move || DataUsageCache::unmarshal(&bytes).map_err(|_| invalid("invalid scanner cache"));
+    if large { super::codec::run(decode).await } else { decode() }
+}
+
+pub(super) async fn decode<S: ScannerObjectIO>(store: Arc<S>, load_name: &str, bytes: Vec<u8>) -> StorageResult<DataUsageCache> {
+    if !is_manifest(&bytes) {
+        return decode_inline(bytes).await;
     }
     let name = load_name.strip_suffix(".bkp").unwrap_or(load_name);
     let bucket = bucket_cache_name(name)
         .and_then(|name| name.split_once('/'))
         .ok_or_else(|| invalid("misplaced scanner checkpoint"))?
         .0;
-    let head = read_envelope(bytes, bucket)?;
+    let (head, bytes) = if bytes.len() > PAGE_MAX {
+        let bucket = bucket.to_owned();
+        super::codec::run(move || Ok((read_envelope(&bytes, &bucket)?, bytes))).await?
+    } else {
+        (read_envelope(&bytes, bucket)?, bytes)
+    };
     let Some(manifest) = head.header.manifest() else {
-        return DataUsageCache::unmarshal(bytes).map_err(|_| invalid("invalid inline scanner checkpoint"));
+        return decode_inline(bytes).await;
     };
     let cache = restore::restore(store, load_name, manifest).await?;
     if cache.info.name != bucket
@@ -489,6 +500,7 @@ pub(super) fn eligible(cache: &DataUsageCache, name: &str) -> bool {
         && cache.info.name == name.split('/').next().unwrap_or("")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     cache: &DataUsageCache,
     store: Arc<S>,
@@ -497,6 +509,7 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     encoded: &EncodedPages,
     epoch: u64,
     damaged: bool,
+    verified_backup: Option<&VerifiedBackupPages>,
 ) -> StorageResult<(Bytes, RetiredBundles)> {
     let previous_header = previous_header(store.clone(), name, revision).await?;
     let previous = previous_header.as_ref().and_then(Header::manifest);
@@ -600,7 +613,9 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     manifest.bundle_bytes = bundle_bytes;
     manifest.bundle_commits = bundle_commits;
 
-    if let Err(error) = save::stage(store.clone(), name, revision, epoch, &manifest, &encoded.archive, &known).await {
+    if let Err(error) =
+        save::stage(store.clone(), name, revision, epoch, &manifest, &encoded.archive, &known, verified_backup).await
+    {
         // A corrupt XL header need not yield an ETag for a conditional repair.
         // Rebuild this backup under a fresh namespace; its old root stays visible
         // until the manifest CAS. Other I/O failures remain retryable in place.
@@ -613,7 +628,17 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
         reserve_candidate().await?;
         manifest.bundle_bytes = live_bytes;
         manifest.bundle_commits = 1;
-        save::stage(store.clone(), name, revision, epoch, &manifest, &encoded.archive, &HashSet::new()).await?;
+        save::stage(
+            store.clone(),
+            name,
+            revision,
+            epoch,
+            &manifest,
+            &encoded.archive,
+            &HashSet::new(),
+            verified_backup,
+        )
+        .await?;
     }
     let header = Header {
         body: Payload::Pages(manifest),
@@ -757,5 +782,77 @@ mod progress_input_tests {
             assert_eq!((totals.objects, totals.size), (count, count * 11));
             assert_eq!(recovered.cache.len(), cache.cache.len());
         }
+    }
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_usage_cache_pages(data: &[u8]) {
+    if data.len() > PAGE_MAX * 2 {
+        return;
+    }
+
+    // 1. Exercise production `pagesV1` manifest framing, envelope decoding, and header validation.
+    if is_manifest(data) {
+        if let Ok(envelope) = read_envelope(data, "bucket") {
+            assert!(envelope.header.is_valid());
+            if let Some(manifest) = envelope.header.manifest() {
+                assert!(!manifest.bundle.is_nil());
+                assert!(manifest.length > 0 && manifest.level <= 9);
+                assert_ne!(Some(manifest.bundle), envelope.header.retired);
+                assert_ne!(Some(manifest.bundle), envelope.header.abandoned);
+            }
+        }
+        if let Ok(raw_envelope) = rmp_serde::from_slice::<PageEnvelope>(data) {
+            let valid = raw_envelope.header.is_valid();
+            let bucket_name = raw_envelope.info.name.clone();
+            let checked = read_envelope(data, &bucket_name);
+            assert_eq!(checked.is_ok(), valid);
+        }
+        if let Ok(header) = rmp_serde::from_slice::<Header>(&data[PREFIX.len()..]) {
+            let _ = header.is_valid();
+            let _ = header.retired_bundles();
+        }
+    }
+
+    // 2. Exercise production `DataUsageCache::unmarshal` + `pages::encode` (CDC chunker & Merkle tree).
+    if let Ok(cache) = DataUsageCache::unmarshal(data)
+        && cache.cache.len() <= 256
+        && cache.info.name.len() <= 256
+        && let Ok(encoded) = encode(&cache)
+    {
+        assert_eq!(encoded.root.length, encoded.archive.length);
+        assert!(encoded.root.level <= 9);
+        for (key, bytes) in &encoded.archive.blocks {
+            assert!(bytes.len() <= PAGE_MAX);
+            assert_eq!(digest(bytes), *key);
+        }
+        if let Some(inline) = &encoded.inline {
+            let round_tripped = DataUsageCache::unmarshal(inline).expect("inline encoded cache must decode");
+            assert_eq!(round_tripped.cache.len(), cache.cache.len());
+        }
+    }
+
+    // 3. Exercise production `VerifiedBackupPages` membership tracking.
+    if data.len() >= 48 {
+        let bundle = uuid::Uuid::from_bytes(data[..16].try_into().expect("16-byte uuid slice"));
+        let key: Digest = data[16..48].try_into().expect("32-byte digest slice");
+        let verified = VerifiedBackupPages::default();
+        assert!(!verified.contains(bundle, &key));
+        verified.record(bundle, key);
+        assert!(verified.contains(bundle, &key));
+    }
+
+    // 4. Exercise production `DataUsageEntry::ordered_encoding` determinism and merge monotonicity.
+    if let Ok(entry) = rmp_serde::from_slice::<DataUsageEntry>(data)
+        && entry.children.len() <= 256
+    {
+        if let Ok(encoded_a) = rmp_serde::to_vec(&entry.ordered_encoding())
+            && let Ok(encoded_b) = rmp_serde::to_vec(&entry.ordered_encoding())
+        {
+            assert_eq!(encoded_a, encoded_b, "ordered DataUsageEntry encoding must be deterministic");
+        }
+        let mut merged = DataUsageEntry::default();
+        merged.merge(&entry);
+        assert!(merged.failed_objects >= entry.failed_objects);
     }
 }

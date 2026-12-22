@@ -90,6 +90,8 @@ pub struct ScannerCycleBudget {
     source_turn_admissions: std::sync::Mutex<Vec<usize>>,
     #[cfg(test)]
     production_drain_grace: AtomicBool,
+    #[cfg(test)]
+    pub(crate) unpaced_for_tests: bool,
     token: CancellationToken,
     stop: Arc<OnceLock<ScannerCycleBudgetStop>>,
     started_at: ScannerInstant,
@@ -206,6 +208,8 @@ impl ScannerCycleBudget {
             .as_ref()
             .map_or_else(|| Arc::new(RemoteScanProgress::default()), |budget| budget.remote_scan_progress());
         Arc::new(Self {
+            #[cfg(test)]
+            unpaced_for_tests: cycle_budget.as_ref().is_some_and(|parent| parent.unpaced_for_tests),
             parent: cycle_budget,
             source_turn,
             durable_turn_progress: AtomicBool::new(false),

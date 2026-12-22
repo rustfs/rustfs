@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! S3 Vectors wire types. Query and text search shapes follow botocore model d28159a14c35553d13ce1009327e382eea981cf2.
+//! S3 Vectors wire types. Query and text search shapes follow botocore model d35cf0069c50e5234db964ba441221409cfa79f9.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
