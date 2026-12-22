@@ -17,6 +17,7 @@ mod dataset;
 mod files;
 mod filter;
 mod initial;
+pub mod inverted;
 mod manifest;
 mod object_store;
 mod schema;
@@ -32,6 +33,11 @@ pub use dataset::{
     DatasetError, ProjectedVector, QueryMatch, VectorProjection, VectorRecord, VectorSearchObservation, validate_record_keys,
 };
 pub use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
+pub use inverted::{
+    DeletionFileKind, FieldCorpusBm25Stats, FieldInvertedConfiguration, FragmentBm25Stats, FragmentDeletionState,
+    FragmentInvertedHeader, FragmentInvertedIndex, InvertedArtifactRef, InvertedGroundTruthReport, InvertedIndexManifest,
+    InvertedPosting, InvertedScoredRow, InvertedTermEntry, RowFieldLength, SnapshotInvertedIndex,
+};
 pub use object_store::ManagedObjectIoSnapshot;
 #[cfg(any(test, feature = "test-support"))]
 pub use schema::VectorDistanceMetric;

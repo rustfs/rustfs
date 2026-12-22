@@ -140,6 +140,8 @@ pub(super) struct LanceManifestDescriptorV1 {
     pub(super) numeric_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) ann_partitions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) inverted_index: Option<super::inverted::coverage::InvertedDescriptorSummaryV1>,
 }
 
 impl LanceManifestDescriptorV1 {
@@ -213,6 +215,27 @@ impl LanceManifestDescriptorV1 {
             });
         }
         decoded.binding.search.validate()?;
+        if let Some(inverted) = &decoded.inverted_index {
+            if inverted.next_config_version == 0
+                || inverted.fields.len() != decoded.binding.search.fields.len()
+                || inverted.fields.iter().any(|(name, summary)| {
+                    !decoded.binding.search.fields.contains_key(name)
+                        || summary.config_version == 0
+                        || summary.config_version >= inverted.next_config_version
+                        || summary.building != decoded.binding.search.is_building(name)
+                        || summary.covered_fragments > summary.total_fragments
+                        || (!summary.building && summary.covered_fragments != summary.total_fragments)
+                })
+            {
+                return Err(LanceManifestError::CorruptManifest {
+                    reason: "descriptor inverted index summary is inconsistent with search configuration",
+                });
+            }
+        } else if !decoded.binding.search.fields.is_empty() {
+            return Err(LanceManifestError::ReferenceMismatch {
+                reason: "descriptor omits inverted index summary for configured search fields",
+            });
+        }
         if decoded.binding.search.build.as_ref().is_some_and(|build| {
             decoded
                 .manifest_version
@@ -271,6 +294,7 @@ impl LanceManifestDescriptorV1 {
             || self.writer_feature_flags != manifest.writer_feature_flags
             || (self.descriptor_version == 1 && validated.requires_v2())
             || (self.ann_partitions.is_some() && !has_ann)
+            || self.inverted_index != validated.inverted_descriptor_summary(&self.binding.search)?
         {
             return Err(LanceManifestError::ReferenceMismatch {
                 reason: "descriptor flags or version differ from the stored manifest",
@@ -280,7 +304,7 @@ impl LanceManifestDescriptorV1 {
     }
 }
 
-fn deserialize_sha256<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(super) fn deserialize_sha256<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     if value.len() != 64
         || !value
@@ -316,11 +340,25 @@ pub(super) fn manifest_metadata(
     resource: &CatalogResourceIdentity,
     index: &VectorIndexManifestSpec,
 ) -> Result<HashMap<String, String>, LanceManifestError> {
-    Ok([(
+    // Keep the initial empty manifest (`version == 1`) limited to a single `table_metadata` key so
+    // `prost::encoding::hash_map` produces byte-identical `.manifest` buffers across independent
+    // `plan_initial_manifest` and `prepare_reserved_initial_manifest` calls regardless of `RandomState`.
+    manifest_metadata_with_inverted(resource, index, None)
+}
+
+pub(super) fn manifest_metadata_with_inverted(
+    resource: &CatalogResourceIdentity,
+    index: &VectorIndexManifestSpec,
+    inverted: Option<&super::inverted::InvertedIndexManifest>,
+) -> Result<HashMap<String, String>, LanceManifestError> {
+    let mut metadata = HashMap::from([(
         VECTOR_BINDING_KEY.to_string(),
         serde_json::to_string(&VectorManifestBindingV1::new(resource, index)?)?,
-    )]
-    .into())
+    )]);
+    if let Some(inverted) = inverted {
+        metadata.insert(super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY.to_string(), inverted.encode_json()?);
+    }
+    Ok(metadata)
 }
 
 pub(super) fn validate_manifest_path(
@@ -375,6 +413,7 @@ pub(super) struct ValidatedLanceManifest {
     bound_reference: Option<CatalogMetadataRef>,
     transaction: Option<lance_table::format::pb::Transaction>,
     indices: Vec<IndexMetadata>,
+    inverted: Option<super::inverted::InvertedIndexManifest>,
     format_version: u16,
     numeric_eligible: Option<bool>,
     ann_partitions: Option<u32>,
@@ -432,8 +471,24 @@ impl ValidatedLanceManifest {
                     reason: "text build exceeds the allocated fragment range",
                 });
             }
-            super::files::manifest_objects(validated.manifest(), resource)?;
+            let data_objs = super::files::manifest_objects(validated.manifest(), resource)?;
             super::files::validate_indices(&validated.indices, validated.manifest(), index)?;
+            let index_objs = super::files::index_references(&validated.indices, resource)?;
+            let inverted = super::inverted::InvertedIndexManifest::decode_from_manifest(
+                validated.manifest(),
+                Some(resource),
+                Some(&index.search),
+            )?;
+            let inverted_objs = super::files::inverted_references(inverted.as_ref(), validated.manifest(), resource)?;
+            let mut seen_keys = std::collections::BTreeSet::new();
+            for obj in data_objs.iter().chain(&index_objs).chain(&inverted_objs) {
+                if !seen_keys.insert(obj.key.as_str()) {
+                    return Err(LanceManifestError::ReferenceMismatch {
+                        reason: "manifest references duplicate object paths across data or index sections",
+                    });
+                }
+            }
+            validated.inverted = inverted;
             validated.bound_reference = Some(reference.clone());
             Ok(validated)
         })
@@ -484,6 +539,7 @@ impl ValidatedLanceManifest {
             metadata: reference.into(),
             numeric_eligible: self.numeric_eligible,
             ann_partitions: self.ann_partitions,
+            inverted_index: self.inverted_descriptor_summary(&index.search)?,
         };
         Ok(CatalogFormatDescriptor::try_new(
             1,
@@ -575,11 +631,24 @@ impl ValidatedLanceManifest {
                 });
             }
             schema::validate_schema(&manifest.schema, dimension, bound_search)?;
-            if &manifest.table_metadata != expected_metadata {
+            let inverted_key = super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY;
+            let metadata_matches = expected_metadata
+                .iter()
+                .all(|(key, value)| key == inverted_key || manifest.table_metadata.get(key) == Some(value))
+                && manifest
+                    .table_metadata
+                    .keys()
+                    .all(|key| expected_metadata.contains_key(key) || (bound_search.is_some() && key == inverted_key));
+            if !metadata_matches {
                 return Err(LanceManifestError::ResourceMismatch {
                     reason: "table metadata differs from the expected resource and index configuration",
                 });
             }
+            let inverted = if bound_search.is_some() || manifest.table_metadata.contains_key(inverted_key) {
+                super::inverted::InvertedIndexManifest::decode_from_manifest(&manifest, None, bound_search)?
+            } else {
+                None
+            };
             for position in [manifest.index_section, manifest.transaction_section].into_iter().flatten() {
                 validate_section(&bytes, position, manifest_offset)?;
             }
@@ -633,6 +702,7 @@ impl ValidatedLanceManifest {
                 bound_reference: None,
                 transaction,
                 indices,
+                inverted,
                 format_version,
                 numeric_eligible: None,
                 ann_partitions: None,
@@ -650,6 +720,37 @@ impl ValidatedLanceManifest {
 
     pub(super) fn indices(&self) -> &[IndexMetadata] {
         &self.indices
+    }
+
+    pub(super) fn inverted(&self) -> Option<&super::inverted::InvertedIndexManifest> {
+        self.inverted.as_ref()
+    }
+
+    pub(super) fn inverted_descriptor_summary(
+        &self,
+        search: &super::SearchConfiguration,
+    ) -> Result<Option<super::inverted::coverage::InvertedDescriptorSummaryV1>, LanceManifestError> {
+        let Some(inverted) = &self.inverted else {
+            return Ok(None);
+        };
+        let synthesized;
+        let raw = match self
+            .manifest
+            .table_metadata
+            .get(super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY)
+        {
+            Some(raw) => raw.as_str(),
+            None if self.manifest.fragments.is_empty() && search.build.is_none() => {
+                synthesized = inverted.encode_json()?;
+                synthesized.as_str()
+            }
+            None => {
+                return Err(LanceManifestError::CorruptManifest {
+                    reason: "validated inverted manifest metadata key is absent",
+                });
+            }
+        };
+        Ok(Some(inverted.descriptor_summary(raw, search, &self.manifest.fragments)?))
     }
 
     pub(super) fn transaction(&self) -> Option<&lance_table::format::pb::Transaction> {

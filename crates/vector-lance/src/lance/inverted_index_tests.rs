@@ -1,0 +1,1019 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit and integration tests for full-text inverted index construction, coverage transitions,
+//! analyzer parity, unpublished candidate isolation, and multi-batch TextBuild recovery.
+
+use super::*;
+use crate::lance::inverted::{FieldCorpusBm25Stats, SnapshotInvertedIndex, rank_inverted_matches_with_keys};
+use crate::lance::{SearchConfiguration, VectorProjection, VectorRecord};
+use crate::table_catalog::{
+    CatalogCommitId, CatalogContentSha256, CatalogFormat, CatalogName, CatalogObjectKey, CatalogResourceIdentity, Namespace,
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+fn meta_record(key: &str, v: [f32; 3], meta: serde_json::Value) -> VectorRecord {
+    VectorRecord {
+        key: key.to_owned(),
+        data: v.to_vec(),
+        metadata: Some(meta.as_object().expect("metadata JSON object").clone()),
+    }
+}
+
+async fn current_index_spec(
+    fixture: &CatalogFixture,
+    access: &crate::storage_api::vector::ManagedObjectAccess,
+) -> super::super::VectorIndexManifestSpec {
+    let (adapter, _) = reopen_maintenance_adapter(fixture).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    adapter.open_current(access, &resource).await.unwrap().info().index.clone()
+}
+
+/// Extract a canonical per-field map `key -> (field_len, BTreeMap<term, tf>)` across all live rows
+/// in `snapshot` from its persisted `SnapshotInvertedIndex` so two independent indexes over the
+/// same logical live dataset can be compared regardless of physical fragment partitioning.
+async fn extract_logical_corpus_view(
+    snapshot: &super::super::DatasetSnapshot<crate::table_catalog::test_support::TestCatalogObjectBackend>,
+    inverted: &SnapshotInvertedIndex,
+) -> BTreeMap<String, (FieldCorpusBm25Stats, BTreeMap<String, (u32, BTreeMap<String, u32>)>)> {
+    let mut all_row_ids = BTreeSet::new();
+    for (&(_, frag_id), artifact) in &inverted.fragments {
+        for entry in &artifact.doc_lengths {
+            all_row_ids.insert((frag_id << 32) | u64::from(entry.row_offset));
+        }
+    }
+    let row_id_list: Vec<u64> = all_row_ids.into_iter().collect();
+    let hydrated = snapshot
+        .take_rows(
+            &row_id_list,
+            VectorProjection {
+                data: false,
+                metadata: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hydrated.len(), row_id_list.len());
+    let key_by_row_id: BTreeMap<u64, String> = row_id_list.into_iter().zip(hydrated.into_iter().map(|p| p.key)).collect();
+
+    let mut out = BTreeMap::new();
+    for field_name in inverted.manifest.fields.keys() {
+        let mut stats = inverted
+            .corpus_bm25_stats(field_name)
+            .expect("corpus stats for configured field");
+        stats.covered_fragments = 0;
+        stats.config_version = 0;
+        let mut docs: BTreeMap<String, (u32, BTreeMap<String, u32>)> = BTreeMap::new();
+        for (&(ref f, frag_id), artifact) in &inverted.fragments {
+            if f != field_name {
+                continue;
+            }
+            let mut tf_by_offset: BTreeMap<u32, BTreeMap<String, u32>> = BTreeMap::new();
+            for term_entry in &artifact.terms {
+                for posting in &term_entry.postings {
+                    assert!(
+                        tf_by_offset
+                            .entry(posting.row_offset)
+                            .or_default()
+                            .insert(term_entry.term.clone(), posting.tf)
+                            .is_none(),
+                        "duplicate posting for term {} at offset {}",
+                        term_entry.term,
+                        posting.row_offset
+                    );
+                }
+            }
+            for len_entry in &artifact.doc_lengths {
+                let row_id = (frag_id << 32) | u64::from(len_entry.row_offset);
+                let key = key_by_row_id
+                    .get(&row_id)
+                    .unwrap_or_else(|| panic!("missing live row key for row_id {row_id}"))
+                    .clone();
+                let terms = tf_by_offset.remove(&len_entry.row_offset).unwrap_or_default();
+                let sum_tf: u32 = terms.values().copied().sum();
+                assert_eq!(sum_tf, len_entry.field_len);
+                assert!(
+                    docs.insert(key.clone(), (len_entry.field_len, terms)).is_none(),
+                    "duplicate live key {key} across inverted fragments for field {field_name}"
+                );
+            }
+            assert!(tf_by_offset.is_empty(), "postings found without doc_lengths entry");
+        }
+        out.insert(field_name.clone(), (stats, docs));
+    }
+    out
+}
+
+#[tokio::test]
+async fn inverted_index_shared_analyzer_parity_all_languages_cjk_arrays_and_bm25_scores() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (fixture, _, access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+        let resource =
+            CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+
+        // Configure 10 full-text fields spanning raw unicode, European stemmers/stopwords, CJK, and non-filterable `private`.
+        let configured_fields: BTreeMap<String, Option<String>> = [
+            ("raw", None),
+            ("private", Some("en")),
+            ("lang_de", Some("de")),
+            ("lang_es", Some("es")),
+            ("lang_fr", Some("fr")),
+            ("lang_it", Some("it")),
+            ("lang_nl", Some("nl")),
+            ("lang_pt", Some("pt")),
+            ("lang_zh", Some("zh")),
+            ("lang_ja_ko", Some("ja")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.map(str::to_owned)))
+        .collect();
+
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 110_001).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let updated = adapter
+                .update_metadata_configuration(&access, req, configured_fields.clone())
+                .await
+                .unwrap();
+            assert!(updated.build.is_none(), "empty index activates all 10 fields immediately");
+        }
+
+        // Also validate `ko` separately after testing the first 10 fields, or test all 10 here first.
+        let overlong_token = "x".repeat(256);
+        let max_valid_token = "y".repeat(255);
+        let frag0_rows = vec![
+            meta_record(
+                "doc-1",
+                [1.0, 0.0, 0.0],
+                json!({
+                    "raw": format!("Alpha-Beta {overlong_token} {max_valid_token}"),
+                    "private": ["The foxes are running quickly", "running bright"],
+                    "lang_de": "Die Häuser und Bäume laufen",
+                    "lang_es": "Los gatos corriendo rápidamente",
+                    "lang_fr": "Les chevaux couraient dans les jardins",
+                    "lang_it": "I ragazzi correvano nei giardini",
+                    "lang_nl": "De kinderen liepen door de straten",
+                    "lang_pt": "Os gatos corriam pelos jardins",
+                    "lang_zh": "中文全文检索与向量混合排序测试",
+                    "lang_ja_ko": "日本語の全文検索インデックスと形態素解析"
+                }),
+            ),
+            meta_record(
+                "doc-2",
+                [0.0, 1.0, 0.0],
+                json!({
+                    "raw": "alpha",
+                    "private": "the lazy dog and bright fox",
+                    "lang_de": "Ein Haus am Baum",
+                    "lang_es": "Un gato corre",
+                    "lang_fr": "Un jardin fleuri",
+                    "lang_it": "Un giardino verde",
+                    "lang_nl": "Een straat in de stad",
+                    "lang_pt": "Um jardim bonito",
+                    "lang_zh": ["全文检索", "倒排索引文件校验"],
+                    "lang_ja_ko": "全文検索とベクトル検索の統合"
+                }),
+            ),
+        ];
+        let frag1_rows = vec![
+            meta_record(
+                "doc-3",
+                [0.0, 0.0, 1.0],
+                json!({
+                    // Non-string, empty string, and missing fields must produce 0 tokens without error.
+                    "raw": 42,
+                    "private": "",
+                    "lang_zh": [],
+                    "lang_ja_ko": true
+                }),
+            ),
+            meta_record(
+                "doc-4",
+                [1.0, 1.0, 0.0],
+                json!({
+                    "raw": ["BETA", "alpha"],
+                    "private": "running foxes running",
+                    "lang_zh": "向量数据库全文检索",
+                    "lang_ja_ko": "インデックス構築"
+                }),
+            ),
+        ];
+
+        for (offset, batch) in [frag0_rows, frag1_rows].into_iter().enumerate() {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 110_010 + offset as u128).await;
+            req.parts.operation = "put-vectors".into();
+            adapter.put_vectors(&access, req, &batch).await.unwrap();
+        }
+
+        let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+        let snapshot = adapter.open_current(&access, &resource).await.unwrap();
+        let report = snapshot
+            .verify_inverted_index_against_ground_truth()
+            .await
+            .expect("inverted index matches ground truth");
+        assert_eq!(report.field_stats["raw"].covered_fragments, 2);
+        assert_eq!(report.active_fields.len(), 10);
+        assert!(report.building_fields.is_empty());
+        assert_eq!(report.verified_artifacts, 20);
+
+        let inverted = snapshot.read_inverted_index().await.unwrap().unwrap();
+        // Overlong (>255 byte) token must be excluded while 255-byte token is indexed.
+        let raw_stats = inverted.corpus_bm25_stats("raw").unwrap();
+        assert!(!raw_stats.doc_frequencies.contains_key(&overlong_token));
+        assert_eq!(raw_stats.doc_frequencies.get(&max_valid_token), Some(&1));
+
+        // Verify bit/float-exact BM25 score and ranking parity against `DatasetSnapshot::text_matches`!
+        let queries_to_verify: &[Vec<(&str, &str)>] = &[
+            vec![("raw", "ALPHA")],
+            vec![("raw", &max_valid_token)],
+            vec![("raw", &overlong_token)],
+            vec![("private", "Run Fox")],
+            vec![("lang_de", "Häuser")],
+            vec![("lang_es", "corriendo")],
+            vec![("lang_fr", "jardins")],
+            vec![("lang_it", "giardini")],
+            vec![("lang_nl", "straten")],
+            vec![("lang_pt", "jardins")],
+            vec![("lang_zh", "全文检索")],
+            vec![("lang_ja_ko", "全文検索 インデックス")],
+            vec![("private", "running"), ("lang_zh", "向量"), ("raw", "beta")],
+        ];
+
+        for query in queries_to_verify {
+            let expected = snapshot
+                .text_matches(query, NonZeroUsize::new(10).unwrap(), None)
+                .await
+                .unwrap();
+            let scored = inverted.score_bm25_rows(query, NonZeroUsize::new(1024).unwrap()).unwrap();
+            let row_ids: Vec<u64> = scored.iter().map(|s| s.row_id).collect();
+            let hydrated = snapshot
+                .take_rows(
+                    &row_ids,
+                    VectorProjection {
+                        data: false,
+                        metadata: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let keys_by_row: BTreeMap<u64, String> = row_ids.into_iter().zip(hydrated.into_iter().map(|r| r.key)).collect();
+            let actual = rank_inverted_matches_with_keys(scored, &keys_by_row, NonZeroUsize::new(10).unwrap()).unwrap();
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "result count mismatch for query {query:?}: actual={actual:?}, expected={expected:?}"
+            );
+            for (act, exp) in actual.iter().zip(expected.iter()) {
+                assert_eq!(act.key, exp.key, "key rank mismatch for query {query:?}");
+                assert_eq!(act.row_id, exp.row_id, "row_id mismatch for query {query:?}");
+                assert_eq!(act.scores.len(), exp.scores.len());
+                for ((ak, av), (ek, ev)) in act.scores.iter().zip(exp.scores.iter()) {
+                    assert_eq!(ak, ek);
+                    assert!(
+                        (av - ev).abs() <= 1e-6,
+                        "BM25 score mismatch on {ak} for {}: actual={av}, expected={ev}",
+                        act.key
+                    );
+                }
+            }
+        }
+
+        // Also verify Korean (`ko`) analyzer parity by deleting `lang_nl` then adding `lang_ko`.
+        let mut ko_fields = configured_fields;
+        ko_fields.remove("lang_nl");
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 110_029).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let removed = adapter
+                .update_metadata_configuration(&access, req, ko_fields.clone())
+                .await
+                .unwrap();
+            assert!(removed.build.is_none(), "field removal alone never enters BUILDING");
+        }
+        ko_fields.insert("lang_ko".into(), Some("ko".into()));
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 110_030).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let search = adapter.update_metadata_configuration(&access, req, ko_fields).await.unwrap();
+            assert!(search.build.is_some());
+        }
+        // Complete `TextBuild` for `lang_ko` and insert Korean documents.
+        loop {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            if snap.info().index.search.build.is_none() {
+                break;
+            }
+            let mut req =
+                maintenance_request(&fixture, &access, &snap.info().index, 110_040 + snap.info().manifest_version as u128).await;
+            req.parts.operation = "text-build".into();
+            adapter.build_text_batch(snap, req).await.unwrap();
+        }
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 110_060).await;
+            req.parts.operation = "put-vectors".into();
+            adapter
+                .put_vectors(
+                    &access,
+                    req,
+                    &[meta_record(
+                        "doc-ko",
+                        [0.5, 0.5, 0.5],
+                        json!({"lang_ko": "한국어 전문 검색 역색인 테스트"}),
+                    )],
+                )
+                .await
+                .unwrap();
+        }
+        let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+        let ko_snap = adapter.open_current(&access, &resource).await.unwrap();
+        ko_snap.verify_inverted_index_against_ground_truth().await.unwrap();
+        let ko_expected = ko_snap
+            .text_matches(&[("lang_ko", "역색인")], NonZeroUsize::new(5).unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(ko_expected.len(), 1);
+        assert_eq!(ko_expected[0].key, "doc-ko");
+        let ko_inv = ko_snap.read_inverted_index().await.unwrap().unwrap();
+        let ko_scored = ko_inv
+            .score_bm25_rows(&[("lang_ko", "역색인")], NonZeroUsize::new(5).unwrap())
+            .unwrap();
+        assert_eq!(ko_scored.len(), 1);
+        assert_eq!(ko_scored[0].row_id, ko_expected[0].row_id);
+    })
+    .await
+    .expect("analyzer parity test timed out");
+}
+
+#[tokio::test]
+async fn inverted_index_fragment_coverage_across_put_overwrite_delete_compaction_and_gc_closure() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (fixture, _, access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+        let resource =
+            CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+
+        let fields: BTreeMap<String, Option<String>> =
+            [("title".to_owned(), None), ("private".to_owned(), Some("en".to_owned()))]
+                .into_iter()
+                .collect();
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 120_001).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            adapter.update_metadata_configuration(&access, req, fields).await.unwrap();
+        }
+
+        // Write 3 separate fragments: f0 (2 rows), f1 (2 rows), f2 (3 rows).
+        let batches = [
+            vec![
+                meta_record("f0-a", [1.0, 0.0, 0.0], json!({"title": "mercury", "private": "orbiting sun"})),
+                meta_record("f0-b", [1.0, 1.0, 0.0], json!({"title": "venus", "private": "cloudy sky"})),
+            ],
+            vec![
+                meta_record("f1-a", [0.0, 1.0, 0.0], json!({"title": "earth", "private": "running rivers"})),
+                meta_record("f1-b", [0.0, 1.0, 1.0], json!({"title": "mars", "private": "red canyon"})),
+            ],
+            vec![
+                meta_record("f2-a", [0.0, 0.0, 1.0], json!({"title": "jupiter", "private": "giant storm"})),
+                meta_record("f2-b", [1.0, 0.0, 1.0], json!({"title": "saturn", "private": "icy rings"})),
+                meta_record("f2-c", [1.0, 1.0, 1.0], json!({"title": "uranus", "private": "tilted axis"})),
+            ],
+        ];
+        for (i, batch) in batches.into_iter().enumerate() {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 120_010 + i as u128).await;
+            req.parts.operation = "put-vectors".into();
+            adapter.put_vectors(&access, req, &batch).await.unwrap();
+        }
+
+        let initial_artifacts = {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            snap.verify_inverted_index_against_ground_truth().await.unwrap();
+            let inv = snap.inverted_manifest().unwrap().unwrap();
+            assert_eq!(inv.artifacts.len(), 6);
+            inv.artifacts
+                .into_iter()
+                .map(|a| ((a.field_name, a.fragment_id), a.artifact_id))
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        // 1. Append new fragment f3 without touching f0..f2 -> f0..f2 artifact UUIDs must be reused verbatim!
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 120_020).await;
+            req.parts.operation = "put-vectors".into();
+            adapter
+                .put_vectors(
+                    &access,
+                    req,
+                    &[meta_record(
+                        "f3-a",
+                        [2.0, 0.0, 0.0],
+                        json!({"title": "neptune", "private": "deep blue"}),
+                    )],
+                )
+                .await
+                .unwrap();
+        }
+        let after_append = {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            snap.verify_inverted_index_against_ground_truth().await.unwrap();
+            let inv = snap.inverted_manifest().unwrap().unwrap();
+            assert_eq!(inv.artifacts.len(), 8);
+            for ((field, frag), old_id) in &initial_artifacts {
+                assert_eq!(
+                    inv.artifact_for(field, *frag).unwrap().artifact_id,
+                    *old_id,
+                    "untouched fragment {frag} field {field} must reuse its existing artifact"
+                );
+            }
+            inv
+        };
+
+        // 2. Same-key overwrite on `f1-a` -> f1 gets a deletion vector and rebuilt inverted artifact; f0, f2, f3 reused!
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 120_021).await;
+            req.parts.operation = "put-vectors".into();
+            adapter
+                .put_vectors(
+                    &access,
+                    req,
+                    &[meta_record(
+                        "f1-a",
+                        [0.0, 2.0, 0.0],
+                        json!({"title": "terra", "private": "oceans and forests"}),
+                    )],
+                )
+                .await
+                .unwrap();
+        }
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            snap.verify_inverted_index_against_ground_truth().await.unwrap();
+            let inv = snap.inverted_manifest().unwrap().unwrap();
+            for field in ["title", "private"] {
+                let f1_art = inv.artifact_for(field, 1).unwrap();
+                assert_ne!(f1_art.artifact_id, after_append.artifact_for(field, 1).unwrap().artifact_id);
+                assert_eq!(f1_art.deletion.unwrap().num_deleted_rows, 1);
+                assert_eq!(f1_art.live_rows, 1);
+                for untouched in [0_u64, 2, 3] {
+                    assert_eq!(
+                        inv.artifact_for(field, untouched).unwrap().artifact_id,
+                        after_append.artifact_for(field, untouched).unwrap().artifact_id
+                    );
+                }
+            }
+            // Old overwritten term "earth" must be completely absent from corpus stats.
+            let loaded = snap.read_inverted_index().await.unwrap().unwrap();
+            assert!(
+                !loaded
+                    .corpus_bm25_stats("title")
+                    .unwrap()
+                    .doc_frequencies
+                    .contains_key("earth")
+            );
+            assert_eq!(loaded.corpus_bm25_stats("title").unwrap().doc_frequencies.get("terra"), Some(&1));
+        }
+
+        // 3. Partial DeleteVectors (`f2-b`) + full-fragment DeleteVectors (`f0-a`, `f0-b`)!
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 120_022).await;
+            req.parts.operation = "delete-vectors".into();
+            adapter
+                .delete_vectors(&access, req, &["f2-b".into(), "f0-a".into(), "f0-b".into()])
+                .await
+                .unwrap();
+        }
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            snap.verify_inverted_index_against_ground_truth().await.unwrap();
+            let inv = snap.inverted_manifest().unwrap().unwrap();
+            assert!(
+                inv.artifact_for("title", 0).is_none() && inv.artifact_for("private", 0).is_none(),
+                "fully deleted fragment 0 must have its inverted artifacts retired"
+            );
+            let f2_title = inv.artifact_for("title", 2).unwrap();
+            assert_eq!(f2_title.live_rows, 2);
+            assert_eq!(f2_title.deletion.unwrap().num_deleted_rows, 1);
+        }
+
+        // 4. Two-stage Lance Compaction (`ReserveFragments` + `Rewrite`) + `prepare_exact_catalog_candidate` recovery check!
+        let authorizer = Arc::new(TestPublicationAdmission {
+            resource: resource.clone(),
+            pause_at: usize::MAX,
+            allowed: std::sync::atomic::AtomicBool::new(true),
+            candidates: tokio::sync::Mutex::new(Vec::new()),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let (comp_adapter, comp_access) = reopen_maintenance_adapter(&fixture).await;
+        let control = maintenance_control();
+        let comp_adapter = comp_adapter
+            .with_maintenance_publication_authorizer(authorizer)
+            .unwrap()
+            .with_maintenance_control(control.clone())
+            .unwrap();
+        let index = current_index_spec(&fixture, &comp_access).await;
+        let reserved_recovery_req = maintenance_request(&fixture, &comp_access, &index, 120_030).await;
+        let comp_req = maintenance_request(&fixture, &comp_access, &index, 120_030).await;
+        let base = comp_adapter.maintenance_base(&comp_access, &comp_req).await.unwrap();
+        assert!(base.dataset.get_fragments().len() >= 3);
+        let task = super::super::commit::plan_bounded_compaction_task(&base.dataset)
+            .await
+            .unwrap()
+            .expect("small fragments eligible for compaction");
+        let rewrite_res = task.execute(&base.dataset).await.unwrap();
+        let expected_fragments = rewrite_res.new_fragments.len() as u32;
+        let handler = comp_adapter.compaction_handler(
+            comp_req,
+            CatalogCommitId::try_new(uuid::Uuid::from_u128(120_031).to_string()).unwrap(),
+            expected_fragments,
+            control,
+        );
+        let pause = handler.pause_after_reserve();
+        let mut working = comp_adapter
+            .open_for_compaction(base.info().manifest_version, handler.clone())
+            .await
+            .unwrap();
+        let compaction_opts = super::super::dataset::compaction_options();
+        let mut commit_fut = Box::pin(lance::dataset::optimize::commit_compaction(
+            &mut working,
+            vec![rewrite_res],
+            Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
+            &compaction_opts,
+        ));
+        tokio::select! {
+            res = &mut commit_fut => panic!("compaction bypassed reserve pause: {res:?}"),
+            _ = pause.entered.notified() => {}
+        }
+        let mut rewrite_recovery_req = maintenance_request(&fixture, &comp_access, &index, 120_031).await;
+        rewrite_recovery_req.parts.operation = "rewrite".into();
+        pause.release.notify_one();
+        commit_fut.await.unwrap();
+        drop(working);
+        drop(base);
+        drop(comp_adapter);
+
+        let head_after_compact = fixture
+            .store
+            .read_catalog_head(
+                access.bucket(),
+                &Namespace::parse("indexes").unwrap(),
+                &CatalogName::parse("service-index").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (restarted, restarted_access) = reopen_maintenance_adapter(&fixture).await;
+        restarted
+            .prepare_exact_catalog_candidate(
+                reserved_recovery_req,
+                rewrite_recovery_req.parts.expected_head.metadata().unwrap(),
+                rewrite_recovery_req.parts.expected_head.format_descriptor().unwrap(),
+            )
+            .await
+            .expect("exact reserve-fragments candidate recovery with inverted index");
+        restarted
+            .prepare_exact_catalog_candidate(
+                rewrite_recovery_req,
+                head_after_compact.metadata(),
+                head_after_compact.format_descriptor(),
+            )
+            .await
+            .expect("exact rewrite candidate recovery with inverted index");
+
+        let compacted_snap = restarted.open_current(&restarted_access, &resource).await.unwrap();
+        assert_eq!(compacted_snap.dataset.get_fragments().len(), 1);
+        let report = compacted_snap.verify_inverted_index_against_ground_truth().await.unwrap();
+        assert_eq!(report.field_stats["title"].covered_fragments, 1);
+        assert_eq!(report.verified_artifacts, 2);
+
+        // Verify GC reference closure for the compacted manifest root alone (`collect_history_references` on latest version)
+        // includes the live `.rfts` files and excludes superseded pre-compaction `.rfts` files.
+        let latest_version = {
+            let (guard, _) = fixture
+                .store
+                .begin_vector_operation(
+                    access.bucket(),
+                    &Namespace::parse("indexes").unwrap(),
+                    &CatalogName::parse("service-index").unwrap(),
+                )
+                .await
+                .unwrap();
+            let history = fixture
+                .store
+                .read_vector_maintenance_history_with_guard(&guard)
+                .await
+                .unwrap();
+            history.into_iter().next().expect("latest committed version")
+        };
+        assert_eq!(latest_version.metadata(), head_after_compact.metadata());
+        let single_root_refs = restarted.collect_history_references(vec![latest_version]).await.unwrap();
+        let referenced_keys: BTreeSet<&str> = single_root_refs.iter().map(|r| r.object_key().as_str()).collect();
+        let live_inv = compacted_snap.inverted_manifest().unwrap().unwrap();
+        for art in &live_inv.artifacts {
+            let key = art.object_key(&resource).unwrap();
+            assert!(
+                referenced_keys.contains(key.as_str()),
+                "live inverted artifact {key:?} missing from GC closure"
+            );
+        }
+        for old_id in initial_artifacts.values() {
+            let old_key = format!("{}_indices/{old_id}/inverted.rfts", resource.dataset_prefix());
+            assert!(
+                !referenced_keys.contains(old_key.as_str()),
+                "retired pre-compaction inverted artifact {old_key} must not be retained by compacted head"
+            );
+        }
+    })
+    .await
+    .expect("fragment coverage lifecycle test timed out");
+}
+
+#[tokio::test]
+async fn inverted_index_unpublished_candidates_invisible_and_tampered_artifact_fails_closed() {
+    use lance::dataset::write::DeleteBuilder;
+    use lance_table::format::{ManifestBuildConfig, pb};
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (fixture, _, access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+        let resource =
+            CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+        let bucket_id = resource.storage_bucket_id().to_string();
+
+        let fields: BTreeMap<String, Option<String>> = [("title".to_owned(), Some("en".to_owned()))].into_iter().collect();
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 130_001).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            adapter.update_metadata_configuration(&access, req, fields).await.unwrap();
+        }
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 130_002).await;
+            req.parts.operation = "put-vectors".into();
+            adapter
+                .put_vectors(
+                    &access,
+                    req,
+                    &[
+                        meta_record("k1", [1.0, 0.0, 0.0], json!({"title": "committed alpha"})),
+                        meta_record("k2", [0.0, 1.0, 0.0], json!({"title": "committed beta"})),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        let committed_rfts_before: BTreeSet<String> = {
+            let state = fixture.backend.state.lock().await;
+            state
+                .objects
+                .keys()
+                .filter(|(b, k)| b == &bucket_id && k.ends_with("/inverted.rfts"))
+                .map(|(_, k)| k.clone())
+                .collect()
+        };
+        assert_eq!(committed_rfts_before.len(), 1);
+
+        // Stage an UNPUBLISHED candidate (delete `k2`) via `prepare_candidate_manifest_for_test` without committing to Catalog!
+        let prepared_uncommitted = {
+            let (stager, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 130_003).await;
+            req.parts.operation = "delete-vectors".into();
+            let base = stager.write_base(&access, &req).await.unwrap();
+            let uncommitted_del = DeleteBuilder::new(base.dataset.clone(), "key = 'k2'")
+                .conflict_retries(0)
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            assert_eq!(uncommitted_del.num_deleted_rows, 1);
+            let tx_pb = pb::Transaction::try_from(&uncommitted_del.transaction).unwrap();
+            let build_cfg = ManifestBuildConfig::default().with_timestamp_nanos(0);
+            let (mut candidate_manifest, candidate_indices) = uncommitted_del
+                .transaction
+                .build_manifest(Some(base.dataset.manifest()), Vec::new(), "", &build_cfg)
+                .unwrap();
+            candidate_manifest.version = base.info().manifest_version + 1;
+            stager
+                .prepare_candidate_manifest_for_test(
+                    &req,
+                    &mut candidate_manifest,
+                    (!candidate_indices.is_empty()).then_some(candidate_indices),
+                    Some(lance_table::format::Transaction::from(tx_pb)),
+                )
+                .await
+                .unwrap()
+        };
+
+        // Confirm the unpublished `.rfts` file physically exists in object storage.
+        let unpublished_rfts_keys: Vec<String> = {
+            let state = fixture.backend.state.lock().await;
+            state
+                .objects
+                .keys()
+                .filter(|(b, k)| b == &bucket_id && k.ends_with("/inverted.rfts") && !committed_rfts_before.contains(k))
+                .map(|(_, k)| k.clone())
+                .collect()
+        };
+        assert_eq!(unpublished_rfts_keys.len(), 1, "staged candidate wrote one unpublished .rfts");
+        let unpublished_key = CatalogObjectKey::try_new(unpublished_rfts_keys[0].clone()).unwrap();
+
+        // 1. A fresh reader opening the committed Catalog head MUST NOT see the unpublished artifact
+        // in `inverted_manifest()` AND `try_read_bound_auxiliary_object` MUST reject reading it!
+        {
+            let (reader, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = reader.open_current(&access, &resource).await.unwrap();
+            let inv = snap.inverted_manifest().unwrap().unwrap();
+            assert_eq!(inv.artifacts.len(), 1);
+            assert!(committed_rfts_before.contains(inv.artifacts[0].object_key(&resource).unwrap().as_str()));
+
+            let denied = snap.try_read_bound_auxiliary_object(&unpublished_key).await.unwrap_err();
+            assert!(
+                matches!(denied, LanceManifestError::ReferenceMismatch { .. }),
+                "unpublished .rfts must be invisible and rejected by ManagedObjectStore binding, got {denied:?}"
+            );
+
+            // Candidate GC reference collection DOES protect the unpublished `.rfts` while the candidate log is active.
+            let candidate_closure = reader
+                .collect_candidate_references(prepared_uncommitted.candidate_metadata(), prepared_uncommitted.format_descriptor())
+                .await
+                .unwrap();
+            assert!(
+                candidate_closure.iter().any(|r| r.object_key() == &unpublished_key),
+                "unresolved candidate closure must include the candidate's .rfts object"
+            );
+        }
+
+        // 2. Corrupt 1 bit inside the committed `.rfts` body (preserving revision/size so object HEAD passes)
+        // and verify `read_inverted_index()` fails closed with `DigestMismatch`!
+        let committed_rfts_key = committed_rfts_before.into_iter().next().unwrap();
+        {
+            let mut state = fixture.backend.state.lock().await;
+            let stored = state
+                .objects
+                .get_mut(&(bucket_id.clone(), committed_rfts_key.clone()))
+                .expect("committed .rfts in backend");
+            let mid = stored.data.len() / 2;
+            stored.data[mid] ^= 0x01;
+        }
+        {
+            let (reader, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = reader.open_current(&access, &resource).await.unwrap();
+            let err = snap.read_inverted_index().await.unwrap_err();
+            assert!(
+                matches!(err, super::super::DatasetError::Manifest(LanceManifestError::DigestMismatch)),
+                "1-bit corruption in persisted .rfts must fail closed with DigestMismatch, got {err:?}"
+            );
+        }
+    })
+    .await
+    .expect("unpublished isolation & tamper test timed out");
+}
+
+#[tokio::test]
+async fn inverted_index_multi_batch_text_build_concurrent_mutations_and_duplicate_worker_idempotency() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        // Primary index starts WITHOUT full-text fields, accumulates 4,500 rows across 3 fragments (> 4,096 row batch bound),
+        // then activates `UpdateMetadataConfiguration` and runs multi-batch `TextBuild` concurrently with inserts,
+        // same-key overwrites, deletes, and a duplicate competing batch worker!
+        let (fixture, _, access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+        let resource =
+            CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+
+        let make_row = |i: usize, rev: &str| -> VectorRecord {
+            meta_record(
+                &format!("row-{i:04}"),
+                [(i % 17) as f32, ((i / 17) % 17) as f32, 1.0],
+                json!({
+                    "title": format!("section-{} {rev} topic-{}", i % 11, i % 7),
+                    "private": [
+                        format!("running experiment {} revision {rev}", i % 23),
+                        format!("中文索引段落{}", i % 13)
+                    ]
+                }),
+            )
+        };
+
+        let mut expected_live: BTreeMap<String, VectorRecord> = BTreeMap::new();
+        for chunk_idx in 0..3_usize {
+            let start = chunk_idx * 1500;
+            let rows: Vec<VectorRecord> = (start..start + 1500).map(|i| make_row(i, "v0")).collect();
+            for r in &rows {
+                expected_live.insert(r.key.clone(), r.clone());
+            }
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 140_001 + chunk_idx as u128).await;
+            req.parts.operation = "put-vectors".into();
+            adapter.put_vectors(&access, req, &rows).await.unwrap();
+        }
+
+        // Enable 2 full-text fields (`title` raw, `private` `en`) -> must enter `BUILDING` (`max_fragment_id == 2`).
+        let target_fields: BTreeMap<String, Option<String>> =
+            [("title".to_owned(), None), ("private".to_owned(), Some("en".to_owned()))]
+                .into_iter()
+                .collect();
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 140_010).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let search: SearchConfiguration = adapter
+                .update_metadata_configuration(&access, req, target_fields.clone())
+                .await
+                .unwrap();
+            let build = search.build.expect("4,500 existing rows must enter BUILDING");
+            assert_eq!(build.completed_batches, 0);
+            assert_eq!(build.max_fragment_id, 2);
+        }
+
+        // Batch 1 + duplicate competing worker racing against the exact same base head!
+        {
+            let (worker_1, _) = reopen_maintenance_adapter(&fixture).await;
+            let (worker_dup, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap_1 = worker_1.open_current(&access, &resource).await.unwrap();
+            let snap_dup = worker_dup.open_current(&access, &resource).await.unwrap();
+            let mut req_1 = maintenance_request(&fixture, &access, &snap_1.info().index, 140_020).await;
+            req_1.parts.operation = "text-build".into();
+            let mut req_dup = maintenance_request(&fixture, &access, &snap_dup.info().index, 140_021).await;
+            req_dup.parts.operation = "text-build".into();
+
+            // Worker 1 commits batch 1 (`completed_batches: 0 -> 1`).
+            worker_1.build_text_batch(snap_1, req_1).await.unwrap();
+            // Competing duplicate worker attempting to commit the same batch against stale head must fail CAS cleanly!
+            let dup_err = worker_dup.build_text_batch(snap_dup, req_dup).await.unwrap_err();
+            assert!(
+                dup_err.is_definite_conflict(),
+                "competing duplicate TextBuild batch must fail CAS with definite conflict, got {dup_err:?}"
+            );
+        }
+
+        // Verify index is STILL `BUILDING` after batch 1 (4,096 of 4,500 rows processed) and concurrent foreground
+        // mutations happen mid-build:
+        // - Overwrite rows in already-backfilled range (`row-0010`, `row-1800`) and not-yet-backfilled range (`row-4300`)
+        // - Insert brand-new rows (`row-5000..row-5020`)
+        // - Delete rows from both ranges (`row-0020`, `row-2000`, `row-4350`)
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            let build = snap.info().index.search.build.as_ref().expect("still BUILDING after batch 1");
+            assert_eq!(build.completed_batches, 1);
+
+            let mut mutations = vec![
+                make_row(10, "v1-overwritten"),
+                make_row(1800, "v1-overwritten"),
+                make_row(4300, "v1-overwritten"),
+            ];
+            for new_id in 5000..5020_usize {
+                mutations.push(make_row(new_id, "v1-inserted"));
+            }
+            for r in &mutations {
+                expected_live.insert(r.key.clone(), r.clone());
+            }
+            let mut put_req = maintenance_request(&fixture, &access, &snap.info().index, 140_030).await;
+            put_req.parts.operation = "put-vectors".into();
+            adapter.put_vectors(&access, put_req, &mutations).await.unwrap();
+        }
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut del_req = maintenance_request(&fixture, &access, &index, 140_031).await;
+            del_req.parts.operation = "delete-vectors".into();
+            let del_keys = vec!["row-0020".to_owned(), "row-2000".to_owned(), "row-4350".to_owned()];
+            for k in &del_keys {
+                expected_live.remove(k);
+            }
+            adapter.delete_vectors(&access, del_req, &del_keys).await.unwrap();
+        }
+
+        // Drive remaining `TextBuild` batches until `ACTIVE` (`build.is_none()`).
+        let mut batches_run = 1_usize;
+        loop {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            if snap.info().index.search.build.is_none() {
+                break;
+            }
+            assert!(batches_run < 16, "TextBuild must converge in bounded batches");
+            let mut req = maintenance_request(&fixture, &access, &snap.info().index, 140_100 + batches_run as u128).await;
+            req.parts.operation = "text-build".into();
+            adapter.build_text_batch(snap, req).await.unwrap();
+            batches_run += 1;
+        }
+        assert!(batches_run >= 3, "4,500 rows must take at least 2 rewrite batches + activation");
+
+        // Verify the recovered/backfilled inverted index against ground truth on its own dataset FIRST.
+        let (final_adapter, _) = reopen_maintenance_adapter(&fixture).await;
+        let final_snap = final_adapter.open_current(&access, &resource).await.unwrap();
+        assert_eq!(final_snap.dataset.count_rows(None).await.unwrap(), expected_live.len());
+        let report = final_snap.verify_inverted_index_against_ground_truth().await.unwrap();
+        assert_eq!(report.active_fields, vec!["private".to_owned(), "title".to_owned()]);
+        assert!(report.building_fields.is_empty());
+        let final_inverted = final_snap.read_inverted_index().await.unwrap().unwrap();
+        let actual_corpus = extract_logical_corpus_view(&final_snap, &final_inverted).await;
+
+        // Build a brand-new reference index FROM SCRATCH with `target_fields` configured before any writes,
+        // ingesting the exact `expected_live` vectors cleanly, and compare field-by-field!
+        let (ref_fixture, _, ref_access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+        let ref_resource =
+            CatalogResourceIdentity::try_new(ref_access.bucket().clone(), ref_access.table_id().clone(), CatalogFormat::Lance)
+                .unwrap();
+        {
+            let (ref_adapter, _) = reopen_maintenance_adapter(&ref_fixture).await;
+            let ref_index = current_index_spec(&ref_fixture, &ref_access).await;
+            let mut req = maintenance_request(&ref_fixture, &ref_access, &ref_index, 150_001).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let s = ref_adapter
+                .update_metadata_configuration(&ref_access, req, target_fields)
+                .await
+                .unwrap();
+            assert!(s.build.is_none());
+        }
+        let fresh_rows: Vec<VectorRecord> = expected_live.values().cloned().collect();
+        for (chunk_i, chunk) in fresh_rows.chunks(500).enumerate() {
+            let (ref_adapter, _) = reopen_maintenance_adapter(&ref_fixture).await;
+            let ref_index = current_index_spec(&ref_fixture, &ref_access).await;
+            let mut req = maintenance_request(&ref_fixture, &ref_access, &ref_index, 150_010 + chunk_i as u128).await;
+            req.parts.operation = "put-vectors".into();
+            ref_adapter.put_vectors(&ref_access, req, chunk).await.unwrap();
+        }
+        let (ref_adapter, _) = reopen_maintenance_adapter(&ref_fixture).await;
+        let ref_snap = ref_adapter.open_current(&ref_access, &ref_resource).await.unwrap();
+        ref_snap.verify_inverted_index_against_ground_truth().await.unwrap();
+        let ref_inverted = ref_snap.read_inverted_index().await.unwrap().unwrap();
+        let expected_corpus = extract_logical_corpus_view(&ref_snap, &ref_inverted).await;
+
+        assert_eq!(
+            actual_corpus, expected_corpus,
+            "multi-batch TextBuild + concurrent mutations + duplicate retry must match fresh scratch build bit-for-bit"
+        );
+        let _ = CatalogContentSha256::digest;
+    })
+    .await
+    .expect("multi-batch TextBuild test timed out");
+}
+
+#[tokio::test]
+async fn initial_manifest_plan_is_byte_deterministic_with_multiple_fulltext_fields() {
+    let (_fixture, _adapter, access) = maintenance_adapter(super::super::VectorDistanceMetric::Cosine, 4).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = crate::lance::VectorIndexManifestSpec {
+        schema_version: 1,
+        dimension: std::num::NonZeroU32::new(4).unwrap(),
+        distance_metric: super::super::VectorDistanceMetric::Cosine,
+        search: SearchConfiguration {
+            mode: crate::lance::VectorIndexMode::Enhanced,
+            fields: BTreeMap::from([
+                ("alpha".to_owned(), Some("en".to_owned())),
+                ("beta".to_owned(), Some("zh".to_owned())),
+                ("gamma".to_owned(), None),
+            ]),
+            build: None,
+        },
+        non_filterable_metadata_keys: BTreeSet::new(),
+        encryption_descriptor_sha256: CatalogContentSha256::digest(b"sse-none"),
+    };
+    let commit_id = CatalogCommitId::try_new(uuid::Uuid::from_u128(0x9999_aaaa_bbbb_cccc).to_string()).unwrap();
+    let expected = crate::lance::plan_initial_manifest(&resource, &index, &commit_id)
+        .await
+        .unwrap();
+    for _ in 0..32 {
+        let candidate = crate::lance::plan_initial_manifest(&resource, &index, &commit_id)
+            .await
+            .unwrap();
+        candidate
+            .verify_reserved_reference(&expected.reference)
+            .expect("plan_initial_manifest must produce identical reserved reference");
+        assert_eq!(candidate.bytes, expected.bytes, "plan_initial_manifest must be 100% byte-deterministic");
+    }
+}

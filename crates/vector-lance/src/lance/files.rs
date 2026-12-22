@@ -15,6 +15,7 @@ use super::{LanceManifestError, VectorIndexManifestSpec};
 
 pub(super) const ANN_INDEX_NAME: &str = "rustfs_vector_ann";
 pub(super) const KEY_BTREE_INDEX_NAME: &str = "rustfs_vector_key_btree";
+pub(super) const INVERTED_INDEX_FILE_NAME: &str = "inverted.rfts";
 
 pub(super) fn classify_ann_index_kind(index: &IndexMetadata) -> crate::table_catalog::VectorIndexKind {
     use lance_index::pb::vector_index_details::Compression;
@@ -425,6 +426,40 @@ pub(super) fn index_references(
         references.extend(index_objects(index, Some(resource))?);
         Ok(references)
     })
+}
+
+pub(super) fn inverted_references(
+    inverted: Option<&super::inverted::InvertedIndexManifest>,
+    manifest: &Manifest,
+    resource: &CatalogResourceIdentity,
+) -> Result<Vec<ManifestObjectReference>, LanceManifestError> {
+    let Some(inverted) = inverted else {
+        return Ok(Vec::new());
+    };
+    inverted.validate(Some(resource), None, &manifest.fragments)?;
+    let mut paths = BTreeSet::new();
+    let mut references = Vec::with_capacity(inverted.artifacts.len());
+    for artifact in &inverted.artifacts {
+        if !is_safe_index_file_name(INVERTED_INDEX_FILE_NAME) {
+            return Err(LanceManifestError::ReferenceMismatch {
+                reason: "inverted artifact file name is invalid",
+            });
+        }
+        let expected_size = NonZeroU64::new(artifact.size_bytes).ok_or(LanceManifestError::ReferenceMismatch {
+            reason: "inverted artifact file size must be positive",
+        })?;
+        let key = artifact.object_key(resource)?;
+        if !paths.insert(key.as_str().to_owned()) {
+            return Err(LanceManifestError::ReferenceMismatch {
+                reason: "inverted artifact file path appears more than once",
+            });
+        }
+        references.push(ManifestObjectReference {
+            key,
+            expected_size: Some(expected_size),
+        });
+    }
+    Ok(references)
 }
 
 pub(super) fn is_maintenance_transaction(transaction: &pb::Transaction) -> bool {

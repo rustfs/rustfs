@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "inverted_index_tests.rs"]
+mod inverted_index_tests;
 #[path = "sdk_candidate_tests.rs"]
 mod sdk_candidate_tests;
 

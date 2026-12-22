@@ -183,7 +183,8 @@ impl DatasetError {
     pub fn is_definite_conflict(&self) -> bool {
         matches!(
             self,
-            Self::Manifest(LanceManifestError::ExpectedHeadConflict) | Self::Engine(lance_core::Error::CommitConflict { .. })
+            Self::Manifest(LanceManifestError::ExpectedHeadConflict)
+                | Self::Engine(lance_core::Error::CommitConflict { .. } | lance_core::Error::RetryableCommitConflict { .. })
         )
     }
 }
@@ -426,7 +427,7 @@ pub(super) async fn text_build_batch(
         .manifest()
         .fragments
         .iter()
-        .filter(|fragment| fragment.id <= max_fragment_id)
+        .filter(|fragment| fragment.id <= max_fragment_id && fragment.num_rows() != Some(0))
         .take(TEXT_BUILD_MAX_ROWS)
         .cloned()
         .collect::<Vec<_>>();
@@ -506,6 +507,9 @@ pub(super) async fn text_build_batch(
     }
     drop(stream);
     check_admission()?;
+    if chunks.is_empty() {
+        return Ok(None);
+    }
     if chunks.len() == 1 {
         return Ok(chunks.pop());
     }
@@ -1025,7 +1029,7 @@ fn array_json_bytes<'a>(values: &'a ArrayRef, row: usize, column: &'static str) 
     }
 }
 
-fn decode_record_metadata(
+pub(super) fn decode_record_metadata(
     filter_col: &ArrayRef,
     payload_col: &ArrayRef,
     row: usize,

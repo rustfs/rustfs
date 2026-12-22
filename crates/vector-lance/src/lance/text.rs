@@ -24,10 +24,10 @@ use super::{
 };
 use crate::filter::ValidatedFilter;
 
-type Frequencies = BTreeMap<String, u32>;
+pub(super) type Frequencies = BTreeMap<String, u32>;
 type DocumentTerms = BTreeMap<String, Frequencies>;
 
-fn analyzer(code: Option<&str>) -> Result<TextAnalyzer, DatasetError> {
+pub(super) fn analyzer(code: Option<&str>) -> Result<TextAnalyzer, DatasetError> {
     let mut builder = TextAnalyzer::builder(IcuTokenizer::default().into_streaming())
         .filter(RemoveLongFilter::limit(256))
         .filter(LowerCaser)
@@ -61,10 +61,22 @@ fn analyzer(code: Option<&str>) -> Result<TextAnalyzer, DatasetError> {
     Ok(builder.filter(Stemmer::new(language)).build())
 }
 
-fn count_terms(analyzer: &mut TextAnalyzer, text: &str, counts: &mut Frequencies) {
+pub(super) fn count_terms(analyzer: &mut TextAnalyzer, text: &str, counts: &mut Frequencies) {
     let mut stream = analyzer.token_stream(text);
     while stream.advance() {
         *counts.entry(stream.token().text.clone()).or_default() += 1;
+    }
+}
+
+pub(super) fn extract_field_terms(analyzer: &mut TextAnalyzer, value: Option<&Value>, counts: &mut Frequencies) {
+    match value {
+        Some(Value::String(text)) => count_terms(analyzer, text, counts),
+        Some(Value::Array(items)) => {
+            for text in items.iter().filter_map(Value::as_str) {
+                count_terms(analyzer, text, counts);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -79,15 +91,7 @@ pub(super) fn index_batch(records: &[VectorRecord], config: &SearchConfiguration
         let mut document = DocumentTerms::new();
         for (key, analyzer) in &mut analyzers {
             let mut counts = Frequencies::new();
-            match record.metadata.as_ref().and_then(|m| m.get(*key)) {
-                Some(Value::String(text)) => count_terms(analyzer, text, &mut counts),
-                Some(Value::Array(items)) => {
-                    for text in items.iter().filter_map(Value::as_str) {
-                        count_terms(analyzer, text, &mut counts);
-                    }
-                }
-                _ => continue,
-            }
+            extract_field_terms(analyzer, record.metadata.as_ref().and_then(|m| m.get(*key)), &mut counts);
             if !counts.is_empty() {
                 document.insert((*key).clone(), counts);
             }
@@ -109,6 +113,21 @@ pub struct TextMatch {
     total: f64,
 }
 
+impl TextMatch {
+    pub(super) fn from_parts(key: String, row_id: u64, scores: BTreeMap<String, f32>, total: f64) -> Self {
+        Self {
+            key,
+            row_id,
+            scores,
+            total,
+        }
+    }
+
+    pub fn total_score(&self) -> f64 {
+        self.total
+    }
+}
+
 // Keep the least relevant candidate at the heap root, breaking ties by key.
 impl Ord for TextMatch {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -127,7 +146,7 @@ impl PartialEq for TextMatch {
 }
 impl Eq for TextMatch {}
 
-fn field_length(counts: &Frequencies) -> Result<u32, DatasetError> {
+pub(super) fn field_length(counts: &Frequencies) -> Result<u32, DatasetError> {
     counts
         .values()
         .try_fold(0_u32, |n, count| n.checked_add(*count))
