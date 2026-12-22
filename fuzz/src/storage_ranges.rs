@@ -17,6 +17,7 @@ use ecstore_disk::DiskError;
 use ecstore_erasure::{BitrotReader, BitrotWriter, Erasure};
 use rustfs_ecstore::api::disk as ecstore_disk;
 use rustfs_ecstore::api::erasure as ecstore_erasure;
+use rustfs_ecstore::fuzz_exports::fuzz_read_object_with_codec_streaming;
 use rustfs_filemeta::{FileInfo, ObjectPartInfo};
 use rustfs_storage_api::HTTPRangeSpec;
 use rustfs_utils::{HashAlgorithm, get_env_bool};
@@ -201,7 +202,7 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
         // them from the range geometry being checked.
         let position = u64::try_from(block_positions[offset / block_size]).expect("bounded shard file offset");
         let shards: Vec<_> = streams.into_iter().map(Bytes::from).collect();
-        let readers = |shards: &[Bytes], missing: u16| {
+        let readers = |shards: &[Bytes], missing: u16, start: u64| {
             shards
                 .iter()
                 .enumerate()
@@ -210,7 +211,7 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
                         return None;
                     }
                     let mut cursor = Cursor::new(shard.clone());
-                    cursor.set_position(position);
+                    cursor.set_position(start);
                     Some(BitrotReader::new(cursor, shard_size, hash.clone(), false))
                 })
                 .collect()
@@ -218,7 +219,7 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
 
         let mut output = Vec::new();
         let (written, error) = erasure
-            .decode(&mut output, readers(&shards, missing), offset, length, payload.len())
+            .decode(&mut output, readers(&shards, missing, position), offset, length, payload.len())
             .await;
         if requires_surplus && missing & data_mask != 0 && missing.count_ones() == parity_count {
             assert_eq!(error.expect("reconstruction needs a surplus source").kind(), io::ErrorKind::InvalidData);
@@ -238,7 +239,7 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
         let below_quorum = (1u16 << (parity_shards + 1)) - 1;
         output.clear();
         let (written, error) = erasure
-            .decode(&mut output, readers(&shards, below_quorum), offset, length, payload.len())
+            .decode(&mut output, readers(&shards, below_quorum, position), offset, length, payload.len())
             .await;
         assert_read_quorum(error);
         assert_eq!(written, 0, "range decode reported bytes below quorum");
@@ -258,7 +259,7 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
 
             output.clear();
             let (written, error) = erasure
-                .decode(&mut output, readers(&damaged, parity_mask), offset, length, payload.len())
+                .decode(&mut output, readers(&damaged, parity_mask, position), offset, length, payload.len())
                 .await;
             assert_read_quorum(error);
             assert_eq!(written, next_stripe_offset - offset);
@@ -267,6 +268,36 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
                 payload[offset..next_stripe_offset],
                 "only the authenticated prefix may be emitted"
             );
+        }
+
+        // The GET codec-streaming reader serves whole objects from offset 0.
+        // It must return the stored bytes for both in-flight modes and for each
+        // decode engine whose code matches the format (the rustfs engine
+        // implements only the modern code), including layouts whose shards
+        // carry padding.
+        let engines: &[bool] = if legacy { &[false] } else { &[false, true] };
+        for &rustfs_engine in engines {
+            for single_inflight in [true, false] {
+                let object = fuzz_read_object_with_codec_streaming(
+                    readers(&shards, missing, 0),
+                    erasure.clone(),
+                    payload.len(),
+                    rustfs_engine,
+                    single_inflight,
+                )
+                .await;
+                match object {
+                    Ok(object) => assert_eq!(
+                        object, payload,
+                        "codec-streaming GET differs from original object bytes: layout={layout}, legacy={legacy}, \
+                         missing={missing:#018b}, rustfs_engine={rustfs_engine}, single_inflight={single_inflight}"
+                    ),
+                    Err(error) => panic!(
+                        "recoverable codec-streaming GET failed: layout={layout}, legacy={legacy}, missing={missing:#018b}, \
+                         rustfs_engine={rustfs_engine}, single_inflight={single_inflight}, {error:?}"
+                    ),
+                }
+            }
         }
     });
 }

@@ -25,6 +25,7 @@ pub(in crate::scanner_folder) mod deep_compacted;
 mod memory_budget;
 mod periodic_snapshot;
 mod segment_observation;
+mod stale_policy_cache;
 
 const CACHE_NAME: &str = "bucket/checkpoint-fixture.bin";
 const STATIC_OBJECTS: u64 = 24;
