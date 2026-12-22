@@ -304,6 +304,27 @@ where
         )
     }
 
+    /// Starts replay workers for targets whose queue stores are already open.
+    /// Used to restore the previous runtime generation after it was quiesced
+    /// when the replacement generation cannot activate any target.
+    #[doc(hidden)]
+    pub fn try_activate_existing_targets(&self, targets: Vec<SharedTarget<E>>) -> (RuntimeActivation<E>, PreparedActivation<E>) {
+        self.try_activate_prepared(OpenedActivation { targets })
+    }
+
+    /// Wraps a compatibility activation's targets as a prepared activation so
+    /// callers can open stores off the async runtime and commit in the ordered
+    /// handoff. Any replay workers on the compatibility activation must already
+    /// be stopped by the caller.
+    #[doc(hidden)]
+    pub fn into_prepared_compat_activation(&self, activation: RuntimeActivation<E>) -> PreparedActivation<E> {
+        PreparedActivation {
+            failures: Vec::new(),
+            rejected_targets: Vec::new(),
+            targets: activation.targets,
+        }
+    }
+
     #[doc(hidden)]
     pub async fn prepare_dormant_compat_activation(
         &self,
@@ -355,6 +376,15 @@ where
     pub async fn close_prepared(&self, prepared: PreparedActivation<E>) -> Result<(), TargetError> {
         let mut runtime = TargetRuntimeManager::new();
         for target in prepared.targets.into_iter().chain(prepared.rejected_targets) {
+            runtime.add_arc(target);
+        }
+        let mut replay_workers = ReplayWorkerManager::new();
+        self.shutdown(&mut runtime, &mut replay_workers).await
+    }
+
+    pub async fn close_opened(&self, opened: OpenedActivation<E>) -> Result<(), TargetError> {
+        let mut runtime = TargetRuntimeManager::new();
+        for target in opened.targets {
             runtime.add_arc(target);
         }
         let mut replay_workers = ReplayWorkerManager::new();

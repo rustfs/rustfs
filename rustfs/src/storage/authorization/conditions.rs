@@ -546,6 +546,7 @@ fn retain_internal_object_authorization_conditions(
             "CurrentTime"
                 | "EpochTime"
                 | "SecureTransport"
+                | "MultiFactorAuthPresent"
                 | "SourceIp"
                 | "UserAgent"
                 | "Referer"

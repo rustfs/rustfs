@@ -636,6 +636,7 @@ mod event;
 mod health;
 mod lock;
 mod metrics;
+mod read_version_stream;
 
 pub struct NodeService {
     local_peer: LocalPeerS3Client,

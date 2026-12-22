@@ -199,8 +199,14 @@ fn post_checksum_headers_inner(
             Ok(None)
         };
     };
-    if value.is_empty() || value.contains('-') || algorithm.is_some_and(|value| !value.eq_ignore_ascii_case(expected_algorithm)) {
-        return Err(invalid());
+    if value.is_empty() || value.contains('-') {
+        return Err(s3_error!(InvalidDigest, "Invalid POST checksum value"));
+    }
+    if algorithm.is_some_and(|value| !value.eq_ignore_ascii_case(expected_algorithm)) {
+        return Err(s3_error!(
+            BadDigest,
+            "The declared POST checksum algorithm does not match the checksum field"
+        ));
     }
     for header in ["x-amz-checksum-algorithm", "x-amz-sdk-checksum-algorithm"] {
         if let Some(value) = headers.get(header)
@@ -208,14 +214,17 @@ fn post_checksum_headers_inner(
                 .to_str()
                 .is_ok_and(|value| value.eq_ignore_ascii_case(expected_algorithm))
         {
-            return Err(invalid());
+            return Err(s3_error!(
+                BadDigest,
+                "The declared POST checksum algorithm does not match the checksum field"
+            ));
         }
     }
     let value = HeaderValue::from_str(value).map_err(|_| invalid())?;
     let mut validation = HeaderMap::new();
     validation.insert(name, value.clone());
     if !matches!(rustfs_rio::get_content_checksum(&validation), Ok(Some(_))) {
-        return Err(invalid());
+        return Err(s3_error!(InvalidDigest, "Invalid POST checksum value"));
     }
     Ok(form.map(|_| {
         let mut projected = HeaderMap::new();
@@ -375,7 +384,12 @@ mod tests {
             let mut conflict = wire.clone();
             conflict.insert(name, HeaderValue::from_str(value).expect("test header"));
             let error = post_checksum_headers(&request(conflict, HeaderMap::new()), &fields).expect_err("conflicting checksum");
-            assert_eq!(error.code(), &S3ErrorCode::InvalidRequest, "{name}");
+            let expected = if name == "x-amz-checksum-algorithm" {
+                S3ErrorCode::BadDigest
+            } else {
+                S3ErrorCode::InvalidRequest
+            };
+            assert_eq!(error.code(), &expected, "{name}");
         }
 
         let mut mismatch = wire;
@@ -383,7 +397,7 @@ mod tests {
         mismatch.insert("x-amz-checksum-algorithm", HeaderValue::from_static("SHA256"));
         let error = post_checksum_headers(&request(mismatch, HeaderMap::new()), &PostObjectFields::default())
             .expect_err("wire algorithm cannot hide a different checksum");
-        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(error.code(), &S3ErrorCode::BadDigest);
     }
 
     #[test]

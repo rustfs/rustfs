@@ -58,7 +58,7 @@ use rustfs_gateway_dialect_rustfs_admin::ops::{
     get_replication_metrics_v2::GetReplicationMetricsV2, get_replication_reset_status::GetReplicationResetStatus,
     invoke_object_lambda::InvokeObjectLambda, listen_bucket_notification::ListenBucketNotification,
     listen_notification::ListenNotification, post_v3_speedtest_client_devnull::PostV3SpeedtestClientDevnull,
-    reset_bucket_replication::ResetBucketReplication,
+    reset_bucket_replication::ResetBucketReplication, sts_form_post::StsFormPost,
 };
 use rustfs_gateway_dialect_rustfs_admin::{
     AdminOperation as DialectAdminOperation, AdminResponse as WireResponse, CLAIMS, OVERLAY, TABLE_CATALOG_PREFIXES, admin,
@@ -209,8 +209,9 @@ impl Operation for StsForm {
 
 impl OperationCodec for StsForm {
     const REQUEST_BODY: RequestBodyMode = RequestBodyMode::Full;
-    fn decode(_request: &MetaView<'_>, body: RequestBody) -> Result<Bytes, CodecError> {
-        admin::buffered(body)
+    fn decode(request: &MetaView<'_>, body: RequestBody) -> Result<Bytes, CodecError> {
+        // Bind the action to the verified authentication location before dispatch (ADR-0044).
+        StsFormPost::decode(request, body)
     }
     fn encode(output: WireResponse, _request: &MetaView<'_>, status: u16) -> Result<EncodedResponse, CodecError> {
         admin::encode(output, status)

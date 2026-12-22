@@ -219,6 +219,7 @@ impl ScannerIODisk for Disk {
             prefix_scan_scope,
             checkpoint_tx,
             local_stop,
+            set_drive_count,
         } = options;
         let local_stop = local_stop.unwrap_or_default();
         let retirement = self.local_retirement_token();
@@ -268,18 +269,27 @@ impl ScannerIODisk for Disk {
                     OffsetDateTime::now_utc(),
                 ));
 
-        if replication_config.has_active_rules("", true)
-            && let Ok(targets) = BucketTargetSys::get().list_bucket_targets(&cache.info.name).await
-        {
-            cache.info.replication = Some(Arc::new(ReplicationConfig::new(Some(replication_config), Some(targets))));
-        }
+        // Persisted usage caches are not an authority for replication or
+        // object-lock policy either. Assign the current snapshot on every run so
+        // a removed or disabled configuration clears the stale cached value.
+        cache.info.replication = if replication_config.has_active_rules("", true) {
+            match BucketTargetSys::get().list_bucket_targets(&cache.info.name).await {
+                Ok(targets) => Some(Arc::new(ReplicationConfig::new(Some(replication_config), Some(targets)))),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
 
-        if let Ok((object_lock_config, _)) =
-            crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_object_lock_config(&cache.info.name)).await
-            && object_lock_config_enabled(&object_lock_config)
+        cache.info.object_lock = match crate::storage_api::ecstore_with_background_disk_io(
+            ctx.clone(),
+            get_object_lock_config(&cache.info.name),
+        )
+        .await
         {
-            cache.info.object_lock = Some(Arc::new(object_lock_config));
-        }
+            Ok((object_lock_config, _)) if object_lock_config_enabled(&object_lock_config) => Some(Arc::new(object_lock_config)),
+            _ => None,
+        };
 
         // Prefix reuse never crosses semantic maintenance boundaries. A
         // lifecycle, replication, Object Lock, or erasure health walk can
@@ -295,10 +305,11 @@ impl ScannerIODisk for Disk {
         .flatten();
 
         let result = crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), async {
-            let scan = scan_data_folder_scoped(
+            let scan = scan_data_folder_scoped_with_set_width(
                 ctx.clone(),
                 budget,
                 set_disks,
+                set_drive_count,
                 self.clone(),
                 cache,
                 updates,
