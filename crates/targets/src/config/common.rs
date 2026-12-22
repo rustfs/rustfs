@@ -25,7 +25,7 @@ use rustfs_config::{
     PULSAR_TOPIC, PULSAR_USERNAME,
 };
 use rustfs_utils::egress::{
-    ENV_OUTBOUND_ALLOW_ORIGINS, OutboundPolicy, OutboundPolicyError, target_endpoint_origin, target_url_origin,
+    ENV_OUTBOUND_ALLOW_ORIGINS, OutboundPolicy, OutboundPolicyError, target_endpoint_origin, target_url_origin_with_default_port,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -262,10 +262,17 @@ fn allow_target_origin_hint(base: String, origin: Option<String>, validate: impl
 }
 
 /// Formats a non-HTTP target outbound-policy rejection with the same exact-origin hint as HTTP targets.
-pub(super) fn format_outbound_target_url_error(field_label: &str, value: &Url, err: &OutboundPolicyError) -> String {
+pub(super) fn format_outbound_target_url_error_with_default_port(
+    field_label: &str,
+    value: &Url,
+    default_port: Option<u16>,
+    err: &OutboundPolicyError,
+) -> String {
     let base = format!("{field_label} is not allowed: {err}");
-    let origin = target_url_origin(value);
-    allow_target_origin_hint(base, origin, |allowlisted| allowlisted.validate_target_url(value).is_ok())
+    let origin = target_url_origin_with_default_port(value, default_port);
+    allow_target_origin_hint(base, origin, |allowlisted| {
+        allowlisted.validate_target_url_with_default_port(value, default_port).is_ok()
+    })
 }
 
 pub(super) fn format_outbound_target_endpoint_error(
@@ -282,10 +289,17 @@ pub(super) fn format_outbound_target_endpoint_error(
     })
 }
 
-fn validate_target_outbound_url_with_policy(policy: &OutboundPolicy, value: &Url, field_label: &str) -> Result<(), TargetError> {
+fn validate_target_outbound_url_with_policy(
+    policy: &OutboundPolicy,
+    value: &Url,
+    default_port: Option<u16>,
+    field_label: &str,
+) -> Result<(), TargetError> {
     policy
-        .validate_target_url(value)
-        .map_err(|err| TargetError::Configuration(format_outbound_target_url_error(field_label, value, &err)))
+        .validate_target_url_with_default_port(value, default_port)
+        .map_err(|err| {
+            TargetError::Configuration(format_outbound_target_url_error_with_default_port(field_label, value, default_port, &err))
+        })
 }
 
 /// Validate a non-HTTP target URL against the literal outbound host policy.
@@ -294,9 +308,19 @@ fn validate_target_outbound_url_with_policy(policy: &OutboundPolicy, value: &Url
 /// writes all share this check so restricted private-network literals require an exact
 /// origin entry in [`ENV_OUTBOUND_ALLOW_ORIGINS`].
 pub fn validate_target_outbound_url(value: &Url, field_label: &str) -> Result<(), TargetError> {
+    validate_target_outbound_url_with_default_port(value, None, field_label)
+}
+
+/// Validate a non-HTTP target URL whose scheme has a protocol-specific default port
+/// (`tls://` is 8883 for MQTT and 4222 for NATS).
+pub fn validate_target_outbound_url_with_default_port(
+    value: &Url,
+    default_port: Option<u16>,
+    field_label: &str,
+) -> Result<(), TargetError> {
     let policy =
         OutboundPolicy::from_env_cached().map_err(|err| TargetError::Configuration(format!("invalid outbound policy: {err}")))?;
-    validate_target_outbound_url_with_policy(policy, value, field_label)
+    validate_target_outbound_url_with_policy(policy, value, default_port, field_label)
 }
 
 fn validate_target_outbound_endpoint_with_policy(

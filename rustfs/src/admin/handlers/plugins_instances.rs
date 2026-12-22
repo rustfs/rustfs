@@ -1517,6 +1517,8 @@ mod tests {
         }
     }
 
+    // SAFETY: The test only sets the allowlist in an isolated child that re-executes
+    // this test before any outbound policy is cached; the parent initializes no policy.
     #[tokio::test]
     #[allow(unsafe_code)]
     async fn plugin_update_never_sends_preserved_credentials_to_a_changed_destination() {

@@ -30,10 +30,13 @@ use rustfs_targets::{
     config::{
         TargetPluginInstanceCompatDescriptor, TargetPluginInstanceRecord, build_amqp_args, build_kafka_args, build_mysql_args,
         build_nats_args, build_postgres_args, build_pulsar_args, build_redis_args, format_outbound_http_url_error,
-        try_normalize_target_plugin_instances, validate_redis_config, validate_target_outbound_url,
+        try_normalize_target_plugin_instances, validate_redis_config, validate_target_outbound_url_with_default_port,
     },
     manifest::builtin_target_manifest,
-    target::{TargetType, mqtt::MQTTTlsConfig},
+    target::{
+        TargetType,
+        mqtt::{MQTTTlsConfig, outbound_default_port as mqtt_outbound_default_port},
+    },
 };
 use rustfs_utils::egress::OutboundPolicy;
 use serde::Serialize;
@@ -729,8 +732,8 @@ fn collect_endpoint_snapshot(specs: &[AdminTargetSpec], route_prefix: &str, conf
 /// Broker-style protocols do not integrate the full HTTP(S) outbound policy or
 /// DNS resolver; loopback, private, link-local, unspecified, translation, and
 /// metadata literals are still rejected before any connectivity probe.
-fn validate_non_http_outbound_url(url: &Url, field_label: &str) -> S3Result<()> {
-    validate_target_outbound_url(url, field_label).map_err(|err| match err {
+fn validate_non_http_outbound_url(url: &Url, default_port: Option<u16>, field_label: &str) -> S3Result<()> {
+    validate_target_outbound_url_with_default_port(url, default_port, field_label).map_err(|err| match err {
         TargetError::Configuration(message) => s3_error!(InvalidArgument, "{}", message),
         other => s3_error!(InvalidArgument, "{} is not allowed: {}", field_label, other),
     })
@@ -799,7 +802,7 @@ fn validate_mqtt_request(kv_map: &HashMap<String, String>) -> BoxFuture<'_, S3Re
         let parsed_broker = Url::parse(endpoint).map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
         rustfs_targets::target::mqtt::validate_mqtt_broker_url(&parsed_broker, &tls)
             .map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
-        validate_non_http_outbound_url(&parsed_broker, "broker URL")?;
+        validate_non_http_outbound_url(&parsed_broker, mqtt_outbound_default_port(parsed_broker.scheme()), "broker URL")?;
         check_mqtt_broker_available_with_tls(parsed_broker.as_str(), topic, username, password, &tls)
             .await
             .map_err(|e| match e {
@@ -1111,9 +1114,9 @@ mod non_http_target_egress_tests {
     #[test]
     fn host_only_endpoints_parse_with_default_scheme_for_guard() {
         let url = Url::parse("kafka://127.0.0.1:9092").expect("host:port parses");
-        assert!(validate_non_http_outbound_url(&url, "broker").is_err());
+        assert!(validate_non_http_outbound_url(&url, None, "broker").is_err());
         let public = Url::parse("kafka://broker.example.com:9092").expect("host:port parses");
-        assert!(validate_non_http_outbound_url(&public, "broker").is_ok());
+        assert!(validate_non_http_outbound_url(&public, None, "broker").is_ok());
     }
 }
 

@@ -148,6 +148,14 @@ impl NATSArgs {
     }
 }
 
+/// Effective default port for outbound-policy origin matching on a NATS server URL.
+pub fn outbound_default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "nats" | "tls" => Some(4222),
+        _ => None,
+    }
+}
+
 pub fn validate_nats_address(address: &str) -> Result<async_nats::ServerAddr, TargetError> {
     let server = async_nats::ServerAddr::from_str(address)
         .map_err(|e| TargetError::Configuration(format!("Invalid NATS address: {e}")))?;

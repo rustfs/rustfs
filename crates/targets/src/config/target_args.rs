@@ -15,16 +15,16 @@
 use super::common::{
     parse_jetstream_ack_timeout_secs, parse_jetstream_enable, parse_target_bool, parse_target_endpoint_url, parse_url,
     queue_dir_or_default, validate_nats_server_config, validate_outbound_http_url, validate_pulsar_broker_config,
-    validate_target_outbound_endpoint, validate_target_outbound_url,
+    validate_target_outbound_endpoint, validate_target_outbound_url, validate_target_outbound_url_with_default_port,
 };
 use crate::error::TargetError;
 use crate::target::{
     TargetType,
     amqp::AMQPArgs,
     kafka::{KAFKA_SASL_PLAIN, KafkaArgs},
-    mqtt::{MQTTArgs, MQTTTlsConfig, validate_mqtt_broker_url},
+    mqtt::{MQTTArgs, MQTTTlsConfig, outbound_default_port as mqtt_outbound_default_port, validate_mqtt_broker_url},
     mysql::{MySqlArgs, MySqlDsn},
-    nats::{NATSArgs, validate_nats_address},
+    nats::{NATSArgs, outbound_default_port as nats_outbound_default_port, validate_nats_address},
     postgres::{PostgresArgs, PostgresDsn, parse_postgres_format},
     pulsar::{PulsarArgs, validate_pulsar_broker},
     redis::{RedisArgs, RedisTlsConfig, validate_redis_url},
@@ -239,7 +239,7 @@ pub fn build_mqtt_args(config: &KVS, default_queue_dir: &str, target_type: Targe
             .unwrap_or(DEFAULT_LIMIT),
         target_type,
     };
-    validate_target_outbound_url(&args.broker, "broker URL")?;
+    validate_target_outbound_url_with_default_port(&args.broker, mqtt_outbound_default_port(args.broker.scheme()), "broker URL")?;
     Ok(args)
 }
 
@@ -286,7 +286,7 @@ pub fn validate_mqtt_config(config: &KVS) -> Result<(), TargetError> {
         }
     }
 
-    validate_target_outbound_url(&url, "broker URL")
+    validate_target_outbound_url_with_default_port(&url, mqtt_outbound_default_port(url.scheme()), "broker URL")
 }
 
 pub fn build_nats_args(config: &KVS, default_queue_dir: &str, target_type: TargetType) -> Result<NATSArgs, TargetError> {
@@ -325,7 +325,7 @@ pub fn build_nats_args(config: &KVS, default_queue_dir: &str, target_type: Targe
     };
     args.validate()?;
     let nats_url = parse_target_endpoint_url(&args.address, "nats", "NATS address")?;
-    validate_target_outbound_url(&nats_url, "NATS address")?;
+    validate_target_outbound_url_with_default_port(&nats_url, nats_outbound_default_port(nats_url.scheme()), "NATS address")?;
     Ok(args)
 }
 
@@ -336,7 +336,7 @@ pub fn validate_nats_config(config: &KVS, default_queue_dir: &str) -> Result<(),
     let server = validate_nats_address(&address)?;
     validate_nats_server_config(&server, config, default_queue_dir)?;
     let nats_url = parse_target_endpoint_url(&address, "nats", "NATS address")?;
-    validate_target_outbound_url(&nats_url, "NATS address")
+    validate_target_outbound_url_with_default_port(&nats_url, nats_outbound_default_port(nats_url.scheme()), "NATS address")
 }
 
 pub fn build_pulsar_args(config: &KVS, default_queue_dir: &str, target_type: TargetType) -> Result<PulsarArgs, TargetError> {
@@ -444,8 +444,14 @@ pub fn build_redis_args(
             .and_then(|v| v.parse::<usize>().ok()),
         target_type,
     };
-    validate_target_outbound_url(&args.url, "Redis URL")?;
+    if !is_redis_unix_socket_url(&args.url) {
+        validate_target_outbound_url(&args.url, "Redis URL")?;
+    }
     Ok(args)
+}
+
+fn is_redis_unix_socket_url(url: &url::Url) -> bool {
+    matches!(url.scheme(), "unix" | "redis+unix" | "valkey+unix")
 }
 
 pub fn build_postgres_args(config: &KVS, default_queue_dir: &str, target_type: TargetType) -> Result<PostgresArgs, TargetError> {
