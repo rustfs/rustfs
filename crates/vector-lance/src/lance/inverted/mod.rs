@@ -13,7 +13,7 @@ pub use coverage::{FieldInvertedConfiguration, InvertedArtifactRef, InvertedInde
 pub use format::{
     DeletionFileKind, FragmentBm25Stats, FragmentDeletionState, FragmentInvertedHeader, FragmentInvertedIndex,
     INVERTED_ARTIFACT_FORMAT_VERSION, INVERTED_ARTIFACT_MAGIC, InvertedPosting, InvertedTermEntry, MAX_INVERTED_ARTIFACT_BYTES,
-    RowFieldLength,
+    MAX_TERM_BYTES, RowFieldLength,
 };
 
 use std::{
@@ -76,6 +76,11 @@ impl SnapshotInvertedIndex {
             .iter()
             .filter_map(|((name, _), index)| (name == field_name).then_some(index))
             .collect()
+    }
+
+    /// Return the sorted IDs of `fragments` that do not have a persisted inverted index artifact for `field_name`.
+    pub fn uncovered_fragment_ids(&self, field_name: &str, fragments: &[lance_table::format::Fragment]) -> Vec<u64> {
+        self.manifest.uncovered_fragment_ids(field_name, fragments)
     }
 
     /// Aggregate exact corpus-wide BM25 statistics for `field_name` across all covered fragments.

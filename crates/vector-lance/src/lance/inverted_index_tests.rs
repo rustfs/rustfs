@@ -1017,3 +1017,463 @@ async fn initial_manifest_plan_is_byte_deterministic_with_multiple_fulltext_fiel
         assert_eq!(candidate.bytes, expected.bytes, "plan_initial_manifest must be 100% byte-deterministic");
     }
 }
+
+#[tokio::test]
+async fn unicode_lowercase_utf8_byte_expansion_indexes_backfills_and_scores_cleanly() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (fixture, adapter, access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+        let resource =
+            CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+
+        // Enable `title` first, then later backfill `notes` via `TextBuild` to exercise both write and backfill paths.
+        {
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 160_001).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            adapter
+                .update_metadata_configuration(&access, req, BTreeMap::from([("title".to_owned(), Some("en".to_owned()))]))
+                .await
+                .unwrap();
+        }
+
+        // `'İ'` (U+0130, 2 UTF-8 bytes) lowercases to `"i\u{307}"` (3 UTF-8 bytes): 100 chars = 200 bytes < 256 limit -> 300 bytes!
+        // `'Ⱥ'` (U+023A, 2 UTF-8 bytes) lowercases to `'ⱥ'` (U+2C65, 3 UTF-8 bytes): 127 chars = 254 bytes < 256 limit -> 381 bytes!
+        let dotted_i_100 = "İ".repeat(100);
+        let stroke_a_127 = "Ⱥ".repeat(127);
+        assert_eq!(dotted_i_100.len(), 200);
+        assert_eq!(dotted_i_100.to_lowercase().len(), 300);
+        assert_eq!(stroke_a_127.len(), 254);
+        assert_eq!(stroke_a_127.to_lowercase().len(), 381);
+
+        let rows = vec![
+            meta_record(
+                "u-1",
+                [1.0, 0.0, 0.0],
+                json!({
+                    "title": format!("prefix {dotted_i_100} suffix"),
+                    "notes": format!("backfill {stroke_a_127}")
+                }),
+            ),
+            meta_record(
+                "u-2",
+                [0.0, 1.0, 0.0],
+                json!({
+                    "title": format!("{stroke_a_127} normal"),
+                    "notes": dotted_i_100
+                }),
+            ),
+        ];
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 160_002).await;
+            req.parts.operation = "put-vectors".into();
+            adapter.put_vectors(&access, req, &rows).await.unwrap();
+        }
+
+        // Backfill `notes` via `UpdateMetadataConfiguration` + `TextBuild`.
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 160_003).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let s = adapter
+                .update_metadata_configuration(
+                    &access,
+                    req,
+                    BTreeMap::from([("notes".to_owned(), None), ("title".to_owned(), Some("en".to_owned()))]),
+                )
+                .await
+                .unwrap();
+            assert!(s.is_building("notes"));
+        }
+        for step in 0..4_u128 {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = adapter.open_current(&access, &resource).await.unwrap();
+            if snap.info().index.search.build.is_none() {
+                break;
+            }
+            let authorizer = Arc::new(TestPublicationAdmission {
+                resource: resource.clone(),
+                pause_at: usize::MAX,
+                allowed: std::sync::atomic::AtomicBool::new(true),
+                candidates: tokio::sync::Mutex::new(Vec::new()),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let (worker, worker_access) = reopen_maintenance_adapter(&fixture).await;
+            let worker = worker
+                .with_maintenance_publication_authorizer(authorizer)
+                .unwrap()
+                .with_maintenance_control(maintenance_control())
+                .unwrap();
+            let index = current_index_spec(&fixture, &worker_access).await;
+            let mut req = maintenance_request(&fixture, &worker_access, &index, 160_010 + step).await;
+            req.parts.operation = "text-build".into();
+            let base = worker.maintenance_base(&worker_access, &req).await.unwrap();
+            worker.build_text_batch(base, req).await.unwrap();
+        }
+
+        let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+        let snap = adapter.open_current(&access, &resource).await.unwrap();
+        assert!(snap.info().index.search.build.is_none());
+        snap.verify_inverted_index_against_ground_truth()
+            .await
+            .expect("expanded Unicode terms must match ground truth");
+
+        let inverted = snap.read_inverted_index().await.unwrap().unwrap();
+        let top_k = NonZeroUsize::new(10).unwrap();
+        for q in [
+            vec![("title", dotted_i_100.as_str())],
+            vec![("title", stroke_a_127.as_str())],
+            vec![("notes", dotted_i_100.as_str())],
+            vec![("notes", stroke_a_127.as_str())],
+        ] {
+            let expected_matches = snap.text_matches(&q, top_k, None).await.unwrap();
+            assert_eq!(expected_matches.len(), 1);
+            let scored = inverted.score_bm25_rows(&q, top_k).unwrap();
+            assert_eq!(scored.len(), 1);
+            let row_ids: Vec<u64> = scored.iter().map(|r| r.row_id).collect();
+            let hydrated = snap
+                .take_rows(
+                    &row_ids,
+                    VectorProjection {
+                        data: false,
+                        metadata: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let keys: BTreeMap<u64, String> = row_ids.into_iter().zip(hydrated.into_iter().map(|v| v.key)).collect();
+            let actual_matches = rank_inverted_matches_with_keys(scored, &keys, top_k).unwrap();
+            assert_eq!(actual_matches, expected_matches);
+        }
+    })
+    .await
+    .expect("unicode lowercase expansion test timed out");
+}
+
+#[tokio::test]
+async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_and_gc() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        // Use dimension=4 and 1,024 rows so ANN IVF `Operation::CreateIndex` is eligible on the legacy populated base!
+        let (fixture, adapter, access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 4).await;
+        let resource =
+            CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+        let ns = Namespace::parse("indexes").unwrap();
+        let cat_name = CatalogName::parse("service-index").unwrap();
+
+        // 1. Configure `title` on the empty index and ingest 1,040 rows across TWO fragments (`frag0`, `frag1`).
+        {
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 170_001).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            adapter
+                .update_metadata_configuration(&access, req, BTreeMap::from([("title".to_owned(), Some("en".to_owned()))]))
+                .await
+                .unwrap();
+        }
+        let initial_rows: Vec<VectorRecord> = (0..1_040_usize)
+            .map(|i| VectorRecord {
+                key: format!("leg-{i:04}"),
+                data: vec![(i % 32) as f32 + 1.0, ((i / 32) % 32) as f32 + 1.0, 0.5, 1.0],
+                metadata: Some(
+                    json!({"title": format!("legacy document {i} amber")})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            })
+            .collect();
+        for (chunk_idx, chunk) in initial_rows.chunks(520).enumerate() {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 170_002 + chunk_idx as u128).await;
+            req.parts.operation = "put-vectors".into();
+            adapter.put_vectors(&access, req, chunk).await.unwrap();
+        }
+
+        // 2. Synthesize & commit an authentic pre-PR06 populated 2-fragment full-text manifest (`v5`):
+        //    - `.manifest` has NO `rustfs.vector.inverted.v1` key in `table_metadata` (only `VECTOR_BINDING_KEY`).
+        //    - `CatalogFormatDescriptor` JSON has NO `inverted_index` field (`inverted_index: None`).
+        {
+            let v4_head = fixture
+                .store
+                .read_catalog_head(access.bucket(), &ns, &cat_name)
+                .await
+                .unwrap();
+            let v4_index = current_index_spec(&fixture, &access).await;
+            let req = maintenance_request(&fixture, &access, &v4_index, 170_010).await;
+            let (prep_adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let v4_obj = prep_adapter
+                .managed_store_for_test()
+                .read_exact(v4_head.metadata())
+                .await
+                .unwrap();
+            let v4_validated = super::super::manifest::ValidatedLanceManifest::read_bound(
+                v4_obj.into_bytes(),
+                v4_head.metadata(),
+                &resource,
+                &v4_index,
+                4,
+                16 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+            let mut legacy_manifest = v4_validated.manifest().clone();
+            assert_eq!(legacy_manifest.fragments.len(), 2);
+            assert!(
+                legacy_manifest
+                    .table_metadata
+                    .remove(crate::lance::inverted::coverage::VECTOR_INVERTED_INDEX_KEY)
+                    .is_some(),
+                "strip PR06 inverted metadata key to simulate pre-PR06 manifest"
+            );
+            legacy_manifest.version = 5;
+            let inline_tx = if legacy_manifest.transaction_file.is_none() {
+                v4_validated
+                    .transaction()
+                    .cloned()
+                    .map(lance_table::format::Transaction::from)
+            } else {
+                None
+            };
+            let legacy_descriptor = prep_adapter
+                .commit_raw_manifest_for_test(&req, &mut legacy_manifest, inline_tx)
+                .await
+                .unwrap();
+            let desc_json: serde_json::Value = serde_json::from_slice(legacy_descriptor.payload()).unwrap();
+            assert!(
+                desc_json.get("inverted_index").is_none(),
+                "legacy descriptor must omit inverted_index: {desc_json}"
+            );
+        }
+        let v5_head = fixture
+            .store
+            .read_catalog_head(access.bucket(), &ns, &cat_name)
+            .await
+            .unwrap();
+        assert_eq!(v5_head.generation().get(), 5);
+
+        // 3. Cold reopen on pre-PR06 populated full-text index: reads, full-text scan, and GC reference walk succeed!
+        {
+            let (reopened, _) = reopen_maintenance_adapter(&fixture).await;
+            let snap = reopened.open_current(&access, &resource).await.unwrap();
+            assert_eq!(snap.info().manifest_version, 5);
+            assert!(snap.inverted_manifest().unwrap().is_none());
+            assert!(snap.read_inverted_index().await.unwrap().is_none());
+            let got = snap
+                .get(
+                    &["leg-0000".to_owned()],
+                    VectorProjection {
+                        data: false,
+                        metadata: true,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 1);
+            let ft = snap
+                .text_matches(&[("title", "amber")], NonZeroUsize::new(5).unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(ft.len(), 5);
+        }
+
+        // 4. `Operation::CreateIndex` (ANN IVF build) directly on the legacy 2-fragment base (`base.inverted() == None`):
+        //    must succeed without synchronously backfilling `frag0` or `frag1` (`covered_fragments == 0 < total_fragments == 2`)!
+        {
+            let authorizer = Arc::new(TestPublicationAdmission {
+                resource: resource.clone(),
+                pause_at: usize::MAX,
+                allowed: std::sync::atomic::AtomicBool::new(true),
+                candidates: tokio::sync::Mutex::new(Vec::new()),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let (ann_adapter, ann_access) = reopen_maintenance_adapter(&fixture).await;
+            let control = maintenance_control();
+            let ann_adapter = ann_adapter
+                .with_maintenance_publication_authorizer(authorizer)
+                .unwrap()
+                .with_maintenance_control(control.clone())
+                .unwrap();
+            let index = current_index_spec(&fixture, &ann_access).await;
+            let ann_req = maintenance_request(&fixture, &ann_access, &index, 170_011).await;
+            let base = ann_adapter.maintenance_base(&ann_access, &ann_req).await.unwrap();
+            let handler = Arc::new(ann_adapter.handler(Some(ann_req)));
+            let built = super::super::dataset::build_ann(base.dataset.clone(), &index, handler.clone(), &control)
+                .await
+                .unwrap()
+                .expect("ANN IVF built on legacy 1040-row full-text index");
+            let indexed = ann_adapter.committed_snapshot(built, &handler).unwrap();
+            let inv = indexed.inverted_manifest().unwrap().expect("materialized inverted manifest");
+            assert!(
+                inv.artifacts.is_empty(),
+                "ANN CreateIndex must not synchronously backfill legacy fragments"
+            );
+            assert_eq!(inv.uncovered_fragment_ids("title", &indexed.dataset.manifest().fragments), vec![0, 1]);
+            let vec_matches = indexed
+                .query_matches(&initial_rows[7].data, NonZeroUsize::new(3).unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(vec_matches[0].key, "leg-0007");
+        }
+
+        // 5. Foreground `PutVectors` (appending `frag2` and `frag3`) + `DeleteVectors` (deleting 1 row from legacy `frag0` and 1 from `frag2`):
+        //    must produce valid partial coverage (`[0, 1]` uncovered, `[2, 3]` covered and updated on delete)!
+        {
+            let frag2_rows = vec![
+                VectorRecord {
+                    key: "new-0".into(),
+                    data: vec![9.0, 9.0, 1.0, 1.0],
+                    metadata: Some(json!({"title": "fresh shard quartz"}).as_object().unwrap().clone()),
+                },
+                VectorRecord {
+                    key: "new-1".into(),
+                    data: vec![8.0, 9.0, 1.0, 1.0],
+                    metadata: Some(json!({"title": "fresh shard emerald"}).as_object().unwrap().clone()),
+                },
+            ];
+            let frag3_rows = vec![VectorRecord {
+                key: "new-2".into(),
+                data: vec![7.0, 9.0, 1.0, 1.0],
+                metadata: Some(json!({"title": "fresh shard topaz"}).as_object().unwrap().clone()),
+            }];
+            for (idx, rows) in [frag2_rows, frag3_rows].into_iter().enumerate() {
+                let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+                let index = current_index_spec(&fixture, &access).await;
+                let mut put_req = maintenance_request(&fixture, &access, &index, 170_012 + idx as u128).await;
+                put_req.parts.operation = "put-vectors".into();
+                adapter.put_vectors(&access, put_req, &rows).await.unwrap();
+            }
+
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut del_req = maintenance_request(&fixture, &access, &index, 170_015).await;
+            del_req.parts.operation = "delete-vectors".into();
+            adapter
+                .delete_vectors(&access, del_req, &["leg-0001".to_owned(), "new-1".to_owned()])
+                .await
+                .unwrap();
+
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let partial_snap = adapter.open_current(&access, &resource).await.unwrap();
+            let partial_inv = partial_snap.read_inverted_index().await.unwrap().unwrap();
+            assert_eq!(partial_inv.total_dataset_fragments, 4);
+            assert_eq!(
+                partial_inv.uncovered_fragment_ids("title", &partial_snap.dataset.manifest().fragments),
+                vec![0, 1],
+                "legacy frag0 and frag1 must remain uncovered across foreground PutVectors and DeleteVectors"
+            );
+            let stats = partial_inv.corpus_bm25_stats("title").unwrap();
+            assert_eq!(stats.covered_fragments, 2);
+            assert_eq!(stats.live_rows, 2);
+            assert_eq!(stats.num_docs, 2);
+        }
+
+        // 6. Run bounded two-stage Compaction passes (`ReserveFragments` + `Rewrite`) across both the ANN-indexed
+        //    legacy pair `[frag0, frag1]` and the unindexed pair `[frag2, frag3]` -> achieves 100% full coverage!
+        for pass in 0..4_u128 {
+            let authorizer = Arc::new(TestPublicationAdmission {
+                resource: resource.clone(),
+                pause_at: usize::MAX,
+                allowed: std::sync::atomic::AtomicBool::new(true),
+                candidates: tokio::sync::Mutex::new(Vec::new()),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let (comp_adapter, comp_access) = reopen_maintenance_adapter(&fixture).await;
+            let control = maintenance_control();
+            let comp_adapter = comp_adapter
+                .with_maintenance_publication_authorizer(authorizer)
+                .unwrap()
+                .with_maintenance_control(control.clone())
+                .unwrap();
+            let index = current_index_spec(&fixture, &comp_access).await;
+            let comp_req = maintenance_request(&fixture, &comp_access, &index, 170_020 + pass * 2).await;
+            let base = comp_adapter.maintenance_base(&comp_access, &comp_req).await.unwrap();
+            let Some(task) = super::super::commit::plan_bounded_compaction_task(&base.dataset)
+                .await
+                .unwrap()
+            else {
+                break;
+            };
+            let rewrite_res = task.execute(&base.dataset).await.unwrap();
+            let expected_fragments = rewrite_res.new_fragments.len() as u32;
+            let handler = comp_adapter.compaction_handler(
+                comp_req,
+                CatalogCommitId::try_new(uuid::Uuid::from_u128(170_021 + pass * 2).to_string()).unwrap(),
+                expected_fragments,
+                control,
+            );
+            let mut working = comp_adapter
+                .open_for_compaction(base.info().manifest_version, handler)
+                .await
+                .unwrap();
+            let compaction_opts = super::super::dataset::compaction_options();
+            lance::dataset::optimize::commit_compaction(
+                &mut working,
+                vec![rewrite_res],
+                Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
+                &compaction_opts,
+            )
+            .await
+            .unwrap();
+        }
+
+        let (final_adapter, _) = reopen_maintenance_adapter(&fixture).await;
+        let final_snap = final_adapter.open_current(&access, &resource).await.unwrap();
+        assert_eq!(final_snap.dataset.count_rows(None).await.unwrap(), 1_041);
+        let final_report = final_snap
+            .verify_inverted_index_against_ground_truth()
+            .await
+            .expect("after compaction, upgraded index must achieve 100% ground-truth coverage");
+        assert_eq!(
+            final_report.field_stats["title"].covered_fragments,
+            final_snap.dataset.manifest().fragments.len()
+        );
+        let final_inv = final_snap.read_inverted_index().await.unwrap().unwrap();
+        assert!(
+            final_inv
+                .uncovered_fragment_ids("title", &final_snap.dataset.manifest().fragments)
+                .is_empty()
+        );
+
+        // 7. `HistoryGc` / `OrphanGc` reference collection succeeds across all historical versions
+        //    (including the pre-PR06 legacy v5 manifest, ANN v6, partial-coverage v7..v9, and compacted head)!
+        let history = {
+            let (guard, _) = fixture
+                .store
+                .begin_vector_operation(access.bucket(), &ns, &cat_name)
+                .await
+                .unwrap();
+            fixture
+                .store
+                .read_vector_maintenance_history_with_guard(&guard)
+                .await
+                .unwrap()
+        };
+        assert!(history.len() >= 10);
+        let all_history_refs = final_adapter.collect_history_references(history.clone()).await.unwrap();
+        let all_keys: BTreeSet<&str> = all_history_refs.iter().map(|r| r.object_key().as_str()).collect();
+        for art in &final_inv.manifest.artifacts {
+            let key = art.object_key(&resource).unwrap();
+            assert!(all_keys.contains(key.as_str()));
+        }
+        let latest_only_refs = final_adapter
+            .collect_history_references(vec![history.into_iter().next().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(
+            latest_only_refs
+                .iter()
+                .filter(|r| r.object_key().as_str().ends_with("/inverted.rfts"))
+                .count(),
+            final_snap.dataset.manifest().fragments.len(),
+            "compacted head GC closure must retain exact live .rfts artifacts"
+        );
+    })
+    .await
+    .expect("legacy pre-PR06 upgrade and partial coverage test timed out");
+}

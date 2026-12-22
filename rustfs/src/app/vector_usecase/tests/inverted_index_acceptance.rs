@@ -393,23 +393,32 @@ fn pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match() 
                         maintenance::run_text_build_batch(fixture.app.clone(), catalog.clone(), &post_mut_entry),
                         maintenance::run_text_build_batch(fixture.app.clone(), catalog.clone(), &post_mut_entry)
                     );
-                    let worker_outcomes = [w1.unwrap(), w2.unwrap()];
+                    let worker_outcomes = [w1, w2];
                     assert_eq!(
                         worker_outcomes
                             .iter()
-                            .filter(|r| matches!(r, VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)))
+                            .filter(|r| matches!(
+                                r,
+                                Ok(VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded))
+                            ))
                             .count(),
-                        1
+                        1,
+                        "exactly one competing TextBuild worker must publish the batch: {worker_outcomes:?}"
                     );
                     assert_eq!(
                         worker_outcomes
                             .iter()
                             .filter(|r| matches!(
                                 r,
-                                VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
+                                Ok(VectorMaintenanceWorkerResult::Skipped(
+                                    VectorMaintenanceNotEligible::ResourceChanged
+                                )) | Err(crate::table_catalog::VectorMaintenanceExecutionError::Catalog(
+                                    crate::table_catalog::TableCatalogStoreError::LockUnavailable { .. }
+                                ))
                             ))
                             .count(),
-                        1
+                        1,
+                        "losing competing TextBuild worker must be fenced out via ResourceChanged or text-build.lock: {worker_outcomes:?}"
                     );
 
                     // Simulate server restart: fresh `ServerContextSlot` with zero in-memory notifications recovers
@@ -1264,7 +1273,8 @@ fn pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_fi
             }
 
             let run_gc_kind = async |kind: VectorMaintenanceKind| {
-                for _ in 0..6 {
+                let mut idle_passes = 0_usize;
+                for _ in 0..24 {
                     let snap = catalog
                         .read_vector_maintenance_resource(
                             &resource_id,
@@ -1301,10 +1311,19 @@ fn pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_fi
                         .await
                         .unwrap()
                         .into_parts();
-                    for job in jobs
+                    let queued: Vec<_> = jobs
                         .into_iter()
                         .filter(|j| *j.job().kind() == kind && *j.job().state() == VectorMaintenanceJobState::Queued)
-                    {
+                        .collect();
+                    if queued.is_empty() {
+                        idle_passes += 1;
+                        if idle_passes >= 6 {
+                            break;
+                        }
+                        continue;
+                    }
+                    idle_passes = 0;
+                    for job in queued {
                         let out = execute_vector_maintenance_job(
                             (*catalog).clone(),
                             maint_resource.clone(),

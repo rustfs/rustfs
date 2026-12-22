@@ -262,34 +262,36 @@ impl InvertedIndexManifest {
     }
 
     /// Return all artifacts for `field_name` in ascending `fragment_id` order.
+    /// Return all artifact references for `field_name` in ascending `fragment_id` order.
     pub fn artifacts_for_field(&self, field_name: &str) -> Vec<&InvertedArtifactRef> {
         self.artifacts.iter().filter(|art| art.field_name == field_name).collect()
     }
 
+    /// Return the sorted IDs of `fragments` that do not yet have a persisted inverted artifact for `field_name`.
+    pub fn uncovered_fragment_ids(&self, field_name: &str, fragments: &[Fragment]) -> Vec<u64> {
+        let mut ids: Vec<u64> = fragments
+            .iter()
+            .map(|fragment| fragment.id)
+            .filter(|&fragment_id| self.artifact_for(field_name, fragment_id).is_none())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Decode and validate the optional `VECTOR_INVERTED_INDEX_KEY` entry from `Manifest`.
     ///
+    /// Legacy pre-PR06 manifests and initial empty `v1` manifests do not carry
+    /// `VECTOR_INVERTED_INDEX_KEY` and decode cleanly to `Ok(None)`.
+    ///
     /// # Errors
-    /// Returns [`LanceManifestError`] if the JSON is malformed, omits required coverage for active
-    /// or post-checkpoint fragments, or mismatches `resource`, `bound_search`, or `manifest.fragments`.
+    /// Returns [`LanceManifestError`] if the JSON is malformed or if any present artifact
+    /// mismatches `resource`, `bound_search`, or `manifest.fragments`.
     pub fn decode_from_manifest(
         manifest: &Manifest,
         resource: Option<&CatalogResourceIdentity>,
         bound_search: Option<&SearchConfiguration>,
     ) -> Result<Option<Self>, LanceManifestError> {
         let Some(raw) = manifest.table_metadata.get(VECTOR_INVERTED_INDEX_KEY) else {
-            if let Some(search) = bound_search
-                && !search.fields.is_empty()
-            {
-                if manifest.fragments.is_empty() && search.build.is_none() {
-                    return match resource {
-                        Some(resource) => Self::initial(resource, search),
-                        None => Ok(None),
-                    };
-                }
-                return Err(LanceManifestError::ResourceMismatch {
-                    reason: "full-text search configuration requires inverted index manifest metadata",
-                });
-            }
             return Ok(None);
         };
         let decoded: Self = serde_json::from_str(raw)?;
@@ -417,25 +419,6 @@ impl InvertedIndexManifest {
             }
         }
 
-        if let Some(search) = bound_search {
-            let max_building_fragment_id = search.build.as_ref().map(|build| build.max_fragment_id);
-            for field_name in search.fields.keys() {
-                let building = search.is_building(field_name);
-                for &fragment_id in fragment_states.keys() {
-                    let required = if building {
-                        max_building_fragment_id.is_some_and(|max_id| fragment_id > max_id)
-                    } else {
-                        true
-                    };
-                    if required && self.artifact_for(field_name, fragment_id).is_none() {
-                        return Err(LanceManifestError::ReferenceMismatch {
-                            reason: "configured full-text field is missing required fragment inverted coverage",
-                        });
-                    }
-                }
-            }
-        }
-
         Ok(())
     }
 }
@@ -472,9 +455,12 @@ pub(crate) struct PlannedInvertedCoverageTransition {
 /// - Assigns strictly increasing `config_version`s for newly added fields (including re-added fields).
 /// - Drops removed fields and all retired/deleted/compacted fragment coverage.
 /// - Reuses existing immutable `InvertedArtifactRef`s whenever `(field, config_version, fragment_id, physical_rows, deletion)`
-///   is unchanged, scheduling builds only for new or deletion-modified fragments.
+///   is unchanged, rebuilds previously covered fragments whose deletion vectors changed, and builds
+///   newly created fragments (`!base_fragment_ids.contains(&fragment.id)`) while leaving pre-existing
+///   uncovered legacy fragments untouched until compacted or backfilled.
 pub(crate) fn plan_inverted_coverage_transition(
     base: Option<&InvertedIndexManifest>,
+    base_fragments: &[Fragment],
     target_search: &SearchConfiguration,
     candidate_fragments: &[Fragment],
 ) -> Result<Option<PlannedInvertedCoverageTransition>, LanceManifestError> {
@@ -508,6 +494,7 @@ pub(crate) fn plan_inverted_coverage_transition(
         }
     }
 
+    let base_fragment_ids: BTreeSet<u64> = base_fragments.iter().map(|fragment| fragment.id).collect();
     let mut reused_artifacts = Vec::new();
     let mut pending_fragments = Vec::new();
     let max_building_fragment_id = target_search.build.as_ref().map(|build| build.max_fragment_id);
@@ -525,29 +512,31 @@ pub(crate) fn plan_inverted_coverage_transition(
 
         for (field_name, cfg) in &fields {
             let building = target_search.is_building(field_name);
-            let should_cover = if building {
-                max_building_fragment_id.is_some_and(|max_id| fragment.id > max_id)
-            } else {
-                true
-            };
-            if !should_cover {
+            if building && !max_building_fragment_id.is_some_and(|max_id| fragment.id > max_id) {
                 continue;
             }
-            if let Some(existing) = base
+            let prev_for_field_fragment = base
                 .and_then(|prev| prev.artifact_for(field_name, fragment.id))
-                .filter(|art| {
-                    art.field_config_version == cfg.config_version
-                        && art.physical_rows == physical_rows
-                        && art.deletion == deletion
-                })
-            {
-                reused_artifacts.push(existing.clone());
-            } else {
-                needed_fields.push(PendingFieldBuild {
-                    field_name: field_name.clone(),
-                    language: cfg.language.clone(),
-                    config_version: cfg.config_version,
-                });
+                .filter(|art| art.field_config_version == cfg.config_version);
+            match prev_for_field_fragment {
+                Some(existing) if existing.physical_rows == physical_rows && existing.deletion == deletion => {
+                    reused_artifacts.push(existing.clone());
+                }
+                Some(_stale_covered) => {
+                    needed_fields.push(PendingFieldBuild {
+                        field_name: field_name.clone(),
+                        language: cfg.language.clone(),
+                        config_version: cfg.config_version,
+                    });
+                }
+                None if !base_fragment_ids.contains(&fragment.id) => {
+                    needed_fields.push(PendingFieldBuild {
+                        field_name: field_name.clone(),
+                        language: cfg.language.clone(),
+                        config_version: cfg.config_version,
+                    });
+                }
+                None => {}
             }
         }
 
@@ -598,7 +587,7 @@ mod tests {
         let mut frag0 = Fragment::new(0);
         frag0.physical_rows = Some(10);
         let s1 = search_with(&[("body", Some("en")), ("title", None)], None);
-        let p1 = plan_inverted_coverage_transition(None, &s1, &[frag0.clone()])
+        let p1 = plan_inverted_coverage_transition(None, &[], &s1, std::slice::from_ref(&frag0))
             .expect("plan 1")
             .expect("some plan 1");
         assert_eq!(p1.fields["body"].config_version, 1);
@@ -647,7 +636,7 @@ mod tests {
 
         // Remove "body": "title" retains config_version 2 and reuses its artifact; "body" artifact retired.
         let s2 = search_with(&[("title", None)], None);
-        let p2 = plan_inverted_coverage_transition(Some(&base1), &s2, &[frag0.clone()])
+        let p2 = plan_inverted_coverage_transition(Some(&base1), std::slice::from_ref(&frag0), &s2, std::slice::from_ref(&frag0))
             .expect("plan 2")
             .expect("some plan 2");
         assert_eq!(p2.fields.len(), 1);
@@ -668,9 +657,10 @@ mod tests {
         // "body" MUST receive config_version 3 (never reusing 1), and only frag1 > 0 is built while BUILDING.
         let frag1 = Fragment { id: 1, ..frag0.clone() };
         let s3 = search_with(&[("body", Some("fr")), ("title", None)], Some((&["body"], 0)));
-        let p3 = plan_inverted_coverage_transition(Some(&base2), &s3, &[frag0, frag1])
-            .expect("plan 3")
-            .expect("some plan 3");
+        let p3 =
+            plan_inverted_coverage_transition(Some(&base2), std::slice::from_ref(&frag0), &s3, &[frag0.clone(), frag1.clone()])
+                .expect("plan 3")
+                .expect("some plan 3");
         assert_eq!(p3.fields["title"].config_version, 2);
         assert_eq!(p3.fields["body"].config_version, 3);
         assert_eq!(p3.next_config_version, 4);
@@ -678,5 +668,15 @@ mod tests {
         assert_eq!(p3.pending_fragments.len(), 1);
         assert_eq!(p3.pending_fragments[0].fragment.id, 1);
         assert_eq!(p3.pending_fragments[0].fields.len(), 2);
+
+        // Legacy populated base (`base == None`, `base_fragments == &[frag0]`) appending `frag1`:
+        // `frag0` stays uncovered while newly written `frag1` is scheduled for `.rfts` construction.
+        let p_legacy = plan_inverted_coverage_transition(None, std::slice::from_ref(&frag0), &s2, &[frag0.clone(), frag1])
+            .expect("legacy plan")
+            .expect("some legacy plan");
+        assert_eq!(p_legacy.fields["title"].config_version, 1);
+        assert!(p_legacy.reused_artifacts.is_empty());
+        assert_eq!(p_legacy.pending_fragments.len(), 1);
+        assert_eq!(p_legacy.pending_fragments[0].fragment.id, 1);
     }
 }

@@ -215,8 +215,8 @@ impl LanceManifestDescriptorV1 {
             });
         }
         decoded.binding.search.validate()?;
-        if let Some(inverted) = &decoded.inverted_index {
-            if inverted.next_config_version == 0
+        if let Some(inverted) = &decoded.inverted_index
+            && (inverted.next_config_version == 0
                 || inverted.fields.len() != decoded.binding.search.fields.len()
                 || inverted.fields.iter().any(|(name, summary)| {
                     !decoded.binding.search.fields.contains_key(name)
@@ -224,16 +224,10 @@ impl LanceManifestDescriptorV1 {
                         || summary.config_version >= inverted.next_config_version
                         || summary.building != decoded.binding.search.is_building(name)
                         || summary.covered_fragments > summary.total_fragments
-                        || (!summary.building && summary.covered_fragments != summary.total_fragments)
-                })
-            {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "descriptor inverted index summary is inconsistent with search configuration",
-                });
-            }
-        } else if !decoded.binding.search.fields.is_empty() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "descriptor omits inverted index summary for configured search fields",
+                }))
+        {
+            return Err(LanceManifestError::CorruptManifest {
+                reason: "descriptor inverted index summary is inconsistent with search configuration",
             });
         }
         if decoded.binding.search.build.as_ref().is_some_and(|build| {
@@ -733,23 +727,13 @@ impl ValidatedLanceManifest {
         let Some(inverted) = &self.inverted else {
             return Ok(None);
         };
-        let synthesized;
-        let raw = match self
+        let raw = self
             .manifest
             .table_metadata
             .get(super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY)
-        {
-            Some(raw) => raw.as_str(),
-            None if self.manifest.fragments.is_empty() && search.build.is_none() => {
-                synthesized = inverted.encode_json()?;
-                synthesized.as_str()
-            }
-            None => {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "validated inverted manifest metadata key is absent",
-                });
-            }
-        };
+            .ok_or(LanceManifestError::CorruptManifest {
+                reason: "validated inverted manifest metadata key is absent",
+            })?;
         Ok(Some(inverted.descriptor_summary(raw, search, &self.manifest.fragments)?))
     }
 

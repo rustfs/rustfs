@@ -21,7 +21,13 @@ pub const INVERTED_ARTIFACT_FORMAT_VERSION: u16 = 1;
 /// Maximum encoded size accepted when decoding a single fragment inverted index artifact.
 pub const MAX_INVERTED_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
-const MAX_TERM_BYTES: usize = 255;
+/// Maximum UTF-8 byte length of a single normalized term in an inverted index dictionary.
+///
+/// `lance::text::analyzer` applies `RemoveLongFilter::limit(256)` (`<= 255` UTF-8 bytes) before
+/// `LowerCaser` and language stemmers, and Unicode case folding can expand UTF-8 byte length up to
+/// 3x per character (for example `'İ'` 2 -> 3 bytes or `'ΐ'` 2 -> 6 bytes). `1024` bytes covers
+/// worst-case post-analyzer expansion while keeping dictionary entries tightly bounded within `u16`.
+pub const MAX_TERM_BYTES: usize = 1024;
 const FOOTER_SHA256_BYTES: usize = 32;
 
 /// Lance deletion file representation covered by an inverted index artifact.
@@ -724,6 +730,59 @@ mod tests {
         bad_unsorted.terms.swap(0, 1);
         bad_unsorted.total_tokens = 3;
         assert!(bad_unsorted.encode().is_err(), "mismatched total_tokens must fail validation");
+    }
+
+    #[test]
+    fn unicode_lowercase_byte_expansion_terms_roundtrip_and_oversized_rejected() {
+        // `'İ'` (U+0130: 2 bytes -> 3 bytes `"i\u{307}"`) and `'Ⱥ'` (U+023A: 2 bytes -> 3 bytes `'ⱥ'`)
+        // pass `< 256`-byte pre-lowercasing filters at 100..127 chars and expand to 300..381 UTF-8 bytes (> 255).
+        let expanded_300 = "İ".repeat(100).to_lowercase();
+        let expanded_381 = "Ⱥ".repeat(127).to_lowercase();
+        let max_exact = "x".repeat(MAX_TERM_BYTES);
+        assert_eq!(expanded_300.len(), 300);
+        assert_eq!(expanded_381.len(), 381);
+
+        let mut terms = vec![
+            InvertedTermEntry {
+                term: expanded_300,
+                doc_freq: 1,
+                postings: vec![InvertedPosting { row_offset: 0, tf: 1 }],
+            },
+            InvertedTermEntry {
+                term: max_exact,
+                doc_freq: 1,
+                postings: vec![InvertedPosting { row_offset: 0, tf: 1 }],
+            },
+            InvertedTermEntry {
+                term: expanded_381,
+                doc_freq: 1,
+                postings: vec![InvertedPosting { row_offset: 0, tf: 1 }],
+            },
+        ];
+        terms.sort_by(|a, b| a.term.as_bytes().cmp(b.term.as_bytes()));
+
+        let mut artifact = FragmentInvertedIndex {
+            header: sample_header(None),
+            live_rows: 4,
+            total_tokens: 3,
+            doc_lengths: vec![RowFieldLength {
+                row_offset: 0,
+                field_len: 3,
+            }],
+            terms,
+        };
+        let (encoded, sha) = artifact.encode().expect("expanded Unicode terms <= 1024 bytes must encode");
+        let decoded = FragmentInvertedIndex::decode(&encoded, Some(&sha)).expect("expanded Unicode terms must decode");
+        assert_eq!(decoded, artifact);
+
+        artifact.terms = vec![InvertedTermEntry {
+            term: "x".repeat(MAX_TERM_BYTES + 1),
+            doc_freq: 1,
+            postings: vec![InvertedPosting { row_offset: 0, tf: 1 }],
+        }];
+        artifact.total_tokens = 1;
+        artifact.doc_lengths[0].field_len = 1;
+        assert!(artifact.encode().is_err(), "terms > MAX_TERM_BYTES must still be rejected");
     }
 
     proptest! {
