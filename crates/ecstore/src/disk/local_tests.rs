@@ -12107,8 +12107,8 @@ async fn delete_generic_uuid_backup_directory_does_not_publish_quorum_receipt() 
         .await
         .expect("non-delete rollback backup");
     let receipt = directory.join(DELETE_QUORUM_COMMITTED_FILE);
-    let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
-    let _hook = hooks::install_at(hooks::Stage::Rename, &directory, move || {
+    let (receipt_tx, mut receipt_rx) = tokio::sync::oneshot::channel();
+    let _hook = hooks::install_at(hooks::Stage::Remove, &directory.join("part.1"), move || {
         let _ = receipt_tx.send(receipt.exists());
     });
     disk.delete(
@@ -12123,7 +12123,7 @@ async fn delete_generic_uuid_backup_directory_does_not_publish_quorum_receipt() 
     .await
     .expect("generic directory deletion");
     assert!(
-        !receipt_rx.await.expect("inspect directory before deletion"),
+        !receipt_rx.try_recv().expect("inspect the receipt before removing the part"),
         "ordinary UUID data is not a transaction"
     );
 }

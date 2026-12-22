@@ -419,6 +419,7 @@ fn is_rate_limit_exempt_path(path: &str) -> bool {
             | FAVICON_PATH
     ) || has_path_prefix(path, RPC_PREFIX)
         || has_path_prefix(path, TONIC_PREFIX)
+        || path == rustfs_protos::READ_STREAM_PATH
         || has_path_prefix(path, console_prefix())
 }
 
@@ -805,12 +806,14 @@ mod tests {
             "/favicon.ico",
             "/rustfs/rpc/anything",
             "/node_service.NodeService/Ping",
+            rustfs_protos::READ_STREAM_PATH,
             &format!("{}/index.html", console_prefix()),
         ] {
             assert!(is_rate_limit_exempt_path(path), "{path} must be exempt");
         }
         for path in [
             "/bucket/object",
+            "/node_service.ReadVersionService/ReadVersionStream/extra",
             "/",
             "/rustfs/admin/v3/info",
             "/minio/admin/v3/info",

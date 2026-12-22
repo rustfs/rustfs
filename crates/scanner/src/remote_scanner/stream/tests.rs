@@ -628,6 +628,7 @@ async fn remote_worker_rechecks_real_producers_before_persisting_complete_usage(
             prefix_scan_scope: None,
             checkpoint_tx: None,
             local_stop: None,
+            set_drive_count: Some(disks.len()),
         },
     )
     .await
@@ -645,6 +646,7 @@ async fn remote_worker_rechecks_real_producers_before_persisting_complete_usage(
     assert!(resumed_sweep);
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
+    let set_drive_count = Some(disks.len());
     let outcome = ScannerIODisk::nsscanner_disk(
         disk,
         budget.token(),
@@ -657,6 +659,7 @@ async fn remote_worker_rechecks_real_producers_before_persisting_complete_usage(
             prefix_scan_scope: None,
             checkpoint_tx: None,
             local_stop: None,
+            set_drive_count,
         },
     )
     .await
@@ -3057,6 +3060,7 @@ async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_sta
             prefix_scan_scope: None,
             checkpoint_tx: None,
             local_stop: None,
+            set_drive_count: Some(disks.len()),
         },
     )
     .await
@@ -3123,6 +3127,7 @@ async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_sta
             prefix_scan_scope: None,
             checkpoint_tx: None,
             local_stop: None,
+            set_drive_count: Some(disks.len()),
         },
     )
     .await
@@ -3171,6 +3176,7 @@ async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_sta
     assert!(resumed_3);
     let ctx_3 = CancellationToken::new();
     let budget_3 = ScannerCycleBudget::new(&ctx_3, ScannerCycleBudgetConfig::default());
+    let set_drive_count = Some(disks.len());
     let outcome_3 = ScannerIODisk::nsscanner_disk(
         disk,
         budget_3.token(),
@@ -3183,6 +3189,7 @@ async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_sta
             prefix_scan_scope: None,
             checkpoint_tx: None,
             local_stop: None,
+            set_drive_count,
         },
     )
     .await
