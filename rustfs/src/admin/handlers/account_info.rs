@@ -128,20 +128,23 @@ fn apply_usage_to_bucket_access_info(bucket_info: &mut rustfs_madmin::BucketAcce
     bucket_info.object_versions_histogram = Some(usage.object_versions_histogram.clone());
 }
 
+fn bucket_observed_usage_response(observed: &ObservedBucketUsage) -> Option<rustfs_madmin::BucketObservedUsage> {
+    Some(rustfs_madmin::BucketObservedUsage {
+        objects: observed.objects,
+        size: observed.size,
+        completed_at: observed.completed_at_millis()?,
+    })
+}
+
 fn snapshot_bucket_scan_progress(
     initial: Option<rustfs_data_usage::BucketScanProgress>,
-    measured: bool,
     observed: Option<&ObservedBucketUsage>,
 ) -> (Option<rustfs_data_usage::BucketScanProgress>, bool) {
+    if let Some(completed) = observed.and_then(ObservedBucketUsage::scan_progress) {
+        return (Some(completed), false);
+    }
     let initial_scan = initial.is_some();
-    let progress = initial.or_else(|| {
-        if measured {
-            observed.and_then(ObservedBucketUsage::scan_progress)
-        } else {
-            None
-        }
-    });
-    (progress, initial_scan)
+    (initial, initial_scan)
 }
 
 fn apply_snapshot_view_to_account_info(account_info: &mut rustfs_madmin::AccountInfo, view: AdminUsageSnapshot) {
@@ -153,13 +156,10 @@ fn apply_snapshot_view_to_account_info(account_info: &mut rustfs_madmin::Account
     } = view;
     account_info.usage_snapshot_converged = usage.usage_snapshot_converged;
     for bucket in &mut account_info.buckets {
-        let measured = usage.buckets_usage.contains_key(&bucket.name);
         apply_usage_to_bucket_access_info(bucket, usage.buckets_usage.get(&bucket.name));
-        let (scan_progress, initial_scan) = snapshot_bucket_scan_progress(
-            initial_scan_progress.remove(&bucket.name),
-            measured,
-            observed_buckets.get(&bucket.name),
-        );
+        let observed = observed_buckets.get(&bucket.name);
+        bucket.observed_usage = observed.and_then(bucket_observed_usage_response);
+        let (scan_progress, initial_scan) = snapshot_bucket_scan_progress(initial_scan_progress.remove(&bucket.name), observed);
         bucket.scan_progress = scan_progress.map(bucket_scan_progress_response);
         bucket.initial_scan = Some(initial_scan);
     }
@@ -597,12 +597,11 @@ mod tests {
         assert!(progress.converged);
         assert_eq!(progress.blocker, None);
 
-        let (progress, initial_scan) = snapshot_bucket_scan_progress(None, true, Some(&observed));
+        let (progress, initial_scan) = snapshot_bucket_scan_progress(None, Some(&observed));
         let progress = progress.expect("measured bucket keeps its observation separate from totals");
         assert_eq!(progress.stage, BucketScanStage::Completed);
         assert!(!initial_scan, "steady-state observations are not an initial scan");
-        assert!(snapshot_bucket_scan_progress(None, false, Some(&observed)).0.is_none());
-        assert!(snapshot_bucket_scan_progress(None, true, None).0.is_none());
+        assert!(snapshot_bucket_scan_progress(None, None).0.is_none());
 
         let initial = rustfs_data_usage::BucketScanProgress {
             stage: BucketScanStage::Scanning,
@@ -615,9 +614,14 @@ mod tests {
             converged: false,
             blocker: Some("runtime_budget".to_owned()),
         };
-        let (progress, initial_scan) = snapshot_bucket_scan_progress(Some(initial.clone()), false, Some(&observed));
-        assert_eq!(progress, Some(initial));
-        assert!(initial_scan);
+        let (progress, initial_scan) = snapshot_bucket_scan_progress(Some(initial.clone()), Some(&observed));
+        assert_eq!(
+            progress
+                .expect("completed full-source observation supersedes subsequent partial reset")
+                .stage,
+            BucketScanStage::Completed
+        );
+        assert!(!initial_scan);
 
         let epoch_observation = ObservedBucketUsage {
             objects: observed.objects,
@@ -627,6 +631,10 @@ mod tests {
             newest_source: observed.newest_source,
         };
         assert!(epoch_observation.scan_progress().is_none());
+        let (fallback_progress, fallback_initial_scan) =
+            snapshot_bucket_scan_progress(Some(initial.clone()), Some(&epoch_observation));
+        assert_eq!(fallback_progress, Some(initial));
+        assert!(fallback_initial_scan);
 
         let mut bucket = rustfs_madmin::BucketAccessInfo {
             name: "hot".to_owned(),
@@ -645,7 +653,7 @@ mod tests {
         });
         usage.mark_carried();
         apply_usage_to_bucket_access_info(&mut bucket, Some(&usage));
-        let (progress, initial_scan) = snapshot_bucket_scan_progress(None, true, Some(&observed));
+        let (progress, initial_scan) = snapshot_bucket_scan_progress(None, Some(&observed));
         bucket.scan_progress = progress.map(bucket_scan_progress_response);
         bucket.initial_scan = Some(initial_scan);
         let value = serde_json::to_value(&bucket).expect("serialize carried bucket with observed progress");
@@ -725,6 +733,9 @@ mod tests {
         assert_eq!(hot["usage_value_state"], "carried");
         assert_eq!(hot["usage_updated_at"], 30_000);
         assert_eq!(hot["initial_scan"], false);
+        assert_eq!(hot["observed_usage"]["objects"], 25);
+        assert_eq!(hot["observed_usage"]["size"], 250);
+        assert_eq!(hot["observed_usage"]["completed_at"], 40_000);
         assert_eq!(hot["scan_progress"]["stage"], "completed");
         assert_eq!(hot["scan_progress"]["updated_at"], 40_000);
         assert_eq!(
@@ -734,9 +745,100 @@ mod tests {
         let new = serde_json::to_value(&account.buckets[1]).expect("new bucket wire");
         assert!(new.get("objects").is_none());
         assert!(new.get("size").is_none());
+        assert!(new.get("observed_usage").is_none());
         assert_eq!(new["initial_scan"], true);
         assert_eq!(new["scan_progress"]["stage"], "scanning");
         assert_eq!(new["scan_progress"]["objects"], 7);
+    }
+
+    #[test]
+    fn accountinfo_snapshot_projects_unmeasured_continuous_write_bucket_and_shrinkage_matrix() {
+        let partial_reset = rustfs_data_usage::BucketScanProgress {
+            stage: BucketScanStage::Scanning,
+            updated_at: 90_000,
+            objects: Some(12),
+            size: Some(120),
+            sources_observed: 1,
+            sources_total: 2,
+            partial: true,
+            converged: false,
+            blocker: Some("runtime_budget".to_owned()),
+        };
+        let hot_observed = ObservedBucketUsage {
+            objects: 286_978,
+            size: 189_219_238_420,
+            completed_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(75),
+            sources: 2,
+            newest_source: (1, 4),
+        };
+        // Shrunk via DeleteObjects/ILM after an earlier carried certification of (500, 50_000).
+        let shrunk_observed = ObservedBucketUsage {
+            objects: 120,
+            size: 12_000,
+            completed_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20),
+            sources: 2,
+            newest_source: (2, 5),
+        };
+        let mut carried_before_delete = BucketUsageInfo {
+            objects_count: 500,
+            size: 50_000,
+            ..Default::default()
+        };
+        carried_before_delete.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 2,
+            cycle: 1,
+            certified_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(50),
+        });
+        carried_before_delete.mark_carried();
+
+        let view = AdminUsageSnapshot {
+            usage: rustfs_data_usage::DataUsageInfo {
+                usage_snapshot_converged: Some(false),
+                buckets_usage: HashMap::from([("shrunk".to_owned(), carried_before_delete)]),
+                ..Default::default()
+            },
+            snapshot_view: true,
+            observed_buckets: HashMap::from([("photos".to_owned(), hot_observed), ("shrunk".to_owned(), shrunk_observed)]),
+            // Even if a subsequent cycle reset left a partial checkpoint entry,
+            // `photos` must keep its verified completed observation and `initial_scan = false`.
+            initial_scan_progress: HashMap::from([("photos".to_owned(), partial_reset)]),
+            unmeasured_buckets: vec!["photos".to_owned(), "cold-unknown".to_owned()],
+        };
+        let mut account = rustfs_madmin::AccountInfo {
+            buckets: ["photos", "shrunk", "cold-unknown"]
+                .into_iter()
+                .map(|name| rustfs_madmin::BucketAccessInfo {
+                    name: name.to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        apply_snapshot_view_to_account_info(&mut account, view);
+
+        let photos = serde_json::to_value(&account.buckets[0]).unwrap();
+        assert!(photos.get("objects").is_none() && photos.get("size").is_none());
+        assert!(photos.get("usage_value_state").is_none());
+        assert_eq!(photos["initial_scan"], false);
+        assert_eq!(photos["observed_usage"]["objects"], 286_978_u64);
+        assert_eq!(photos["observed_usage"]["size"], 189_219_238_420_u64);
+        assert_eq!(photos["observed_usage"]["completed_at"], 75_000_u64);
+        assert_eq!(photos["scan_progress"]["stage"], "completed");
+        assert_eq!(photos["scan_progress"]["partial"], false);
+        assert_eq!(photos["scan_progress"]["converged"], true);
+
+        let shrunk = serde_json::to_value(&account.buckets[1]).unwrap();
+        assert_eq!((shrunk["objects"].as_u64(), shrunk["size"].as_u64()), (Some(500), Some(50_000)));
+        assert_eq!(shrunk["usage_value_state"], "carried");
+        assert_eq!(shrunk["observed_usage"]["objects"], 120_u64);
+        assert_eq!(shrunk["observed_usage"]["size"], 12_000_u64);
+        assert_eq!(shrunk["observed_usage"]["completed_at"], 20_000_u64);
+        assert_eq!(shrunk["initial_scan"], false);
+
+        let unknown = serde_json::to_value(&account.buckets[2]).unwrap();
+        assert!(unknown.get("objects").is_none() && unknown.get("observed_usage").is_none());
+        assert!(unknown.get("scan_progress").is_none());
+        assert_eq!(unknown["initial_scan"], false);
     }
 
     #[test]

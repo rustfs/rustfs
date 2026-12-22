@@ -122,14 +122,29 @@ fn check(root: &DataUsageInfo, expected: Option<(u64, u64)>) {
     let projected = snapshot.project_bucket_observations_for_admin(&ids);
     if let Some(totals) = totals {
         assert_eq!(projected, 1);
+        assert!(snapshot.is_complete_server_info_usage_snapshot());
+        let mut with_current_cold = snapshot.clone();
+        with_current_cold
+            .buckets_usage
+            .get_mut("cold")
+            .expect("cold bucket")
+            .bucket_incarnation = Some(ID.into());
+        let full_ids = HashMap::from([(HOT.into(), ID.into()), ("cold".into(), ID.into())]);
+        assert_eq!(with_current_cold.retain_current_bucket_usage_for_admin(&full_ids), 0);
+        assert!(with_current_cold.is_complete_server_info_usage_snapshot());
+        assert_eq!(with_current_cold.retain_current_bucket_usage_for_admin(&ids), 1);
+        assert!(!with_current_cold.is_complete_server_info_usage_snapshot());
+
         let response = reload(&snapshot);
         assert_eq!((response.objects_total_count, response.objects_total_size), totals);
         assert!(response.usage_snapshot_admin_projection);
         assert!(!response.is_completed_usage_baseline());
         assert!(!response.is_certified_buckets_snapshot());
+        assert!(!response.is_complete_server_info_usage_snapshot());
         assert_eq!(response.buckets_usage[HOT].usage_certification, None);
     } else {
         assert_eq!(projected, 0);
+        assert!(!snapshot.is_complete_server_info_usage_snapshot());
         assert_eq!(snapshot, before);
     }
 }

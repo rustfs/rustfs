@@ -2711,7 +2711,9 @@ where
             None
         }
     };
-    let (sender, receiver) = mpsc::channel::<DataUsageInfo>(1);
+    // Capacity 2 lets a mixed incomplete cycle queue its certified-bucket
+    // sidecar ahead of a best-effort companion observation without blocking.
+    let (sender, receiver) = mpsc::channel::<DataUsageInfo>(2);
 
     let done_cycle = Metrics::time(Metric::ScanCycle);
     let usage_watch_cohort = scheduling.service_cohort.as_ref().map(|cohort| {

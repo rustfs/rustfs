@@ -2253,9 +2253,26 @@ where
             )
             .await?
         }
-    } else if let Some(data_usage_info) = certified_buckets_update {
-        super::io_cache::pace_scanner_cache_save_for_foreground(&child_token, send_data_usage_update(&updates, data_usage_info))
-            .await?;
+    } else if let Some(certified_data_usage_info) = certified_buckets_update {
+        let certified_names: HashSet<String> = certified_data_usage_info.buckets_usage.keys().cloned().collect();
+        super::io_cache::pace_scanner_cache_save_for_foreground(
+            &child_token,
+            send_data_usage_update(&updates, certified_data_usage_info),
+        )
+        .await?;
+        if !owner_ctx.is_cancelled()
+            && let Some((observed_info, _)) = observational_usage
+            && observed_info
+                .usage_snapshot_bucket_observations
+                .keys()
+                .any(|bucket| !certified_names.contains(bucket))
+        {
+            let _ = super::io_cache::pace_scanner_cache_save_for_foreground(
+                &child_token,
+                publish_observational_snapshot(&updates, observed_info),
+            )
+            .await;
+        }
         true
     } else if !owner_ctx.is_cancelled()
         && let Some((mut data_usage_info, _)) = observational_usage

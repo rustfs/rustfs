@@ -331,24 +331,64 @@ async fn completes_wide_directory_across_multiple_deadlines_under_live_writes() 
     });
 
     // Wait for the multi-cycle sweep to cross >= 3 runtime deadlines and reach a
-    // completed observational snapshot (`observed_buckets`) despite continuous live writes.
+    // completed observational snapshot (`observed_buckets`) despite continuous live writes,
+    // verifying the User-Facing API Triad (`datausageinfo?view=snapshot`,
+    // `accountinfo?view=snapshot`, and `info`) never regresses to `initial_scan = true`
+    // or `"data usage snapshot unavailable"` across subsequent cycle resets (#10810).
     let observed_deadline = Instant::now() + Duration::from_secs(180);
-    let observed_partials = loop {
+    let (observed_partials, first_observed_count) = loop {
         let status: Status = admin(&env, "scanner/status").await?;
         let snapshot: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
         if let Some(observed_row) = snapshot["observed_buckets"].get(LIVE_BUCKET)
-            && observed_row["objects"]
-                .as_u64()
-                .is_some_and(|count| count >= u64::try_from(LIVE_WIDTH).unwrap_or(0))
+            && let Some(count) = observed_row["objects"].as_u64()
+            && count >= u64::try_from(LIVE_WIDTH).unwrap_or(0)
         {
             assert!(
                 snapshot["buckets_usage"].get(LIVE_BUCKET).is_none(),
                 "a sweep bridged by live writes must stay observed, never falsely certified: {snapshot}"
             );
+            assert!(
+                snapshot["initial_scan_progress"].get(LIVE_BUCKET).is_none(),
+                "completed full-source observation must clear initial_scan_progress: {snapshot}"
+            );
+            let account: serde_json::Value = admin(&env, "accountinfo?view=snapshot").await?;
+            let row = account["buckets"]
+                .as_array()
+                .and_then(|buckets| buckets.iter().find(|bucket| bucket["name"] == LIVE_BUCKET))
+                .ok_or("accountinfo omitted live bucket")?;
+            assert_eq!(row["initial_scan"], false, "accountinfo stayed on initial_scan after sweep: {row}");
+            assert_eq!(row["observed_usage"]["objects"], count, "accountinfo missing observed_usage: {row}");
+            assert!(
+                row["observed_usage"]["completed_at"].as_u64().is_some_and(|ts| ts > 0),
+                "accountinfo missing observed_usage.completed_at: {row}"
+            );
+            assert_eq!(row["scan_progress"]["stage"], "completed", "{row}");
+            assert_eq!(row["scan_progress"]["partial"], false, "{row}");
+            assert_eq!(row["scan_progress"]["converged"], true, "{row}");
+            assert!(row.get("objects").is_none() && row.get("size").is_none(), "{row}");
+
+            let server_info: serde_json::Value = admin(&env, "info").await?;
+            let info_body = server_info.get("info").unwrap_or(&server_info);
+            assert!(
+                info_body["objects"].get("error").is_none_or(serde_json::Value::is_null),
+                "admin/v3/info objects still unavailable after full-source sweep: {server_info}"
+            );
+            assert!(
+                info_body["usage"].get("error").is_none_or(serde_json::Value::is_null),
+                "admin/v3/info usage still unavailable after full-source sweep: {server_info}"
+            );
+            assert!(
+                info_body["objects"]["count"].as_u64().is_some_and(|total| total >= count),
+                "admin/v3/info object total did not reflect verified sweep: {server_info}"
+            );
+            assert!(
+                info_body["usage"]["size"].as_u64().is_some_and(|bytes| bytes > 0),
+                "admin/v3/info usage size did not reflect verified sweep: {server_info}"
+            );
             assert_eq!(status.metrics.cycle_max_duration_seconds, 2.0, "effective cycle budget");
             assert!(!status.disk_io_budget.is_empty(), "scanner never admitted disk I/O");
             assert!(status.disk_io_budget.iter().all(|disk| disk.iops == Some(160)), "effective disk budget");
-            break status.metrics.partial_cycles_runtime;
+            break (status.metrics.partial_cycles_runtime, count);
         }
         assert!(
             Instant::now() < observed_deadline,
@@ -356,6 +396,63 @@ async fn completes_wide_directory_across_multiple_deadlines_under_live_writes() 
         );
         sleep(Duration::from_millis(500)).await;
     };
+
+    // Keep continuous writes active across at least one subsequent runtime-bounded partial
+    // cycle reset to prove `accountinfo?view=snapshot` and `admin/v3/info` never revert to
+    // `initial_scan: true` ("Initial statistics · Partial") or `"data usage snapshot unavailable"`.
+    let reset_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status: Status = admin(&env, "scanner/status").await?;
+        let account: serde_json::Value = admin(&env, "accountinfo?view=snapshot").await?;
+        let row = account["buckets"]
+            .as_array()
+            .and_then(|buckets| buckets.iter().find(|bucket| bucket["name"] == LIVE_BUCKET))
+            .ok_or("accountinfo omitted live bucket during reset check")?;
+        if row["initial_scan"] != false {
+            let snapshot_now: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
+            let server_info_now: serde_json::Value = admin(&env, "info").await?;
+            let log_tail = tokio::fs::read_to_string(&server_log)
+                .await
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(80)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!(
+                "bucket regressed back to initial_scan during subsequent partial scan reset: row={row}\nsnapshot={snapshot_now}\ninfo={server_info_now}\nstatus={status:?}\nlog_tail=\n{log_tail}"
+            );
+        }
+        assert!(
+            row["observed_usage"]["objects"]
+                .as_u64()
+                .is_some_and(|count| count >= first_observed_count),
+            "observed_usage dropped to partial checkpoint counts during subsequent scan reset: {row}"
+        );
+        let server_info: serde_json::Value = admin(&env, "info").await?;
+        let info_body = server_info.get("info").unwrap_or(&server_info);
+        assert!(
+            info_body["objects"].get("error").is_none_or(serde_json::Value::is_null),
+            "admin/v3/info regressed to unavailable during subsequent scan reset: {server_info}"
+        );
+        assert!(
+            info_body["objects"]["count"]
+                .as_u64()
+                .is_some_and(|total| total >= first_observed_count),
+            "admin/v3/info object count regressed during subsequent scan reset: {server_info}"
+        );
+        if status.metrics.partial_cycles_runtime > observed_partials {
+            break;
+        }
+        assert!(
+            Instant::now() < reset_deadline,
+            "scanner did not cross a subsequent runtime deadline under continuous writes: {status:?}"
+        );
+        sleep(Duration::from_millis(400)).await;
+    }
 
     stop_writes.store(true, Ordering::Relaxed);
     writer.await??;

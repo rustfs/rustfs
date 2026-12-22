@@ -2069,8 +2069,7 @@ impl DataUsageCache {
     pub(crate) fn completed_bucket_observation(&self) -> Option<&DataUsageBucketObservation> {
         let observation = self.info.scan_bucket_observations.get(&self.info.name)?;
         (observation.matches(self.info.source?, self.info.scan_identity?)
-            && observation.completed_epoch <= self.info.leader_epoch
-            && observation.completed_cycle <= self.info.next_cycle)
+            && (observation.completed_epoch, observation.completed_cycle) <= (self.info.leader_epoch, self.info.next_cycle))
             .then_some(observation)
     }
 

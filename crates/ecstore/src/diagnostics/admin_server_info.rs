@@ -67,7 +67,7 @@ fn apply_data_usage_result(
     usage: &mut rustfs_madmin::Usage,
 ) {
     match result {
-        Ok(info) if info.is_complete_bucket_usage_snapshot() => {
+        Ok(info) if info.is_complete_server_info_usage_snapshot() => {
             buckets.count = info.buckets_count;
             objects.count = info.objects_total_count;
             versions.count = info.versions_total_count;
@@ -82,6 +82,42 @@ fn apply_data_usage_result(
             usage.error = Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string());
         }
     }
+}
+
+fn apply_namespace_verified_data_usage_result(
+    snapshot: Option<&rustfs_data_usage::DataUsageInfo>,
+    listing: &Result<ScannerBucketListing>,
+    buckets: &mut rustfs_madmin::Buckets,
+    objects: &mut rustfs_madmin::Objects,
+    versions: &mut rustfs_madmin::Versions,
+    delete_markers: &mut rustfs_madmin::DeleteMarkers,
+    usage: &mut rustfs_madmin::Usage,
+) {
+    let Ok(listing) = listing else {
+        return;
+    };
+    if !listing.topology_complete || !listing.divergent_buckets.is_empty() {
+        return;
+    }
+    let live_non_dot_buckets: HashSet<&str> = listing
+        .buckets
+        .iter()
+        .map(|bucket| bucket.name.as_str())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    let Some(info) = snapshot.filter(|info| info.covers_complete_bucket_namespace(&live_non_dot_buckets)) else {
+        return;
+    };
+    buckets.count = info.buckets_count;
+    buckets.error = None;
+    objects.count = info.objects_total_count;
+    objects.error = None;
+    versions.count = info.versions_total_count;
+    versions.error = None;
+    delete_markers.count = info.delete_markers_total_count;
+    delete_markers.error = None;
+    usage.size = info.objects_total_size;
+    usage.error = None;
 }
 
 fn apply_bucket_namespace_count(result: Result<ScannerBucketListing>, buckets: &mut rustfs_madmin::Buckets) {
@@ -325,11 +361,23 @@ pub async fn get_server_info_with_inventory(
             } else {
                 (load_snapshot.await, None)
             };
+            let snapshot_for_namespace = snapshot.as_ref().ok().cloned();
             apply_data_usage_result(snapshot, &mut buckets, &mut objects, &mut versions, &mut delete_markers, &mut usage);
             if buckets.error.is_some() {
                 let listing =
                     inventory::namespace_or_fallback(namespace, store.list_bucket_for_scanner(&namespace_options)).await;
-                apply_bucket_namespace_count(listing, &mut buckets);
+                apply_namespace_verified_data_usage_result(
+                    snapshot_for_namespace.as_ref(),
+                    &listing,
+                    &mut buckets,
+                    &mut objects,
+                    &mut versions,
+                    &mut delete_markers,
+                    &mut usage,
+                );
+                if buckets.error.is_some() {
+                    apply_bucket_namespace_count(listing, &mut buckets);
+                }
             }
 
             let backend_info = StorageAdminApi::backend_info(store.as_ref()).await;
@@ -785,10 +833,14 @@ mod tests {
     use crate::storage_api_contracts::bucket::BucketInfo;
     use rustfs_madmin::{Disk, ITEM_OFFLINE, ITEM_ONLINE, ITEM_UNKNOWN, ServerProperties};
 
+    use std::collections::HashMap;
+    use std::time::Duration;
+
     use super::{
         DATA_USAGE_ROOT, DATA_USAGE_UNAVAILABLE_ERROR, apply_bucket_namespace_count, apply_data_usage_result,
-        apply_erasure_set_usage, get_local_server_property, get_online_offline_disks_stats, get_server_info,
-        reconcile_servers_with_endpoint_topology, server_topology_completeness_report,
+        apply_erasure_set_usage, apply_namespace_verified_data_usage_result, get_local_server_property,
+        get_online_offline_disks_stats, get_server_info, reconcile_servers_with_endpoint_topology,
+        server_topology_completeness_report,
     };
 
     fn disk_with_state(endpoint: &str, state: &str) -> Disk {
@@ -1237,6 +1289,238 @@ mod tests {
 
         assert_eq!(buckets.count, 2);
         assert_eq!(buckets.error, None);
+    }
+
+    #[test]
+    fn server_info_accepts_complete_root_with_full_source_pending_bucket_observations() {
+        use rustfs_data_usage::{
+            BucketUsageCertification, BucketUsageInfo, DATA_USAGE_BUCKET_OBSERVATION_VERSION, DataUsageBucketObservation,
+            DataUsageBucketObservationSource, DataUsageInfo, DataUsageSnapshotSetState,
+        };
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+        let cold_id = "11111111-1111-4111-8111-111111111111".to_string();
+        let hot_id = "22222222-2222-4222-8222-222222222222".to_string();
+        let mut cold = BucketUsageInfo {
+            bucket_incarnation: Some(cold_id.clone()),
+            objects_count: 10,
+            versions_count: 10,
+            size: 100,
+            ..Default::default()
+        };
+        cold.certify(BucketUsageCertification {
+            epoch: 1,
+            cycle: 3,
+            certified_at: now,
+        });
+        let plan = [7_u8; 32];
+        let mut root = DataUsageInfo {
+            last_update: Some(now),
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(3),
+            usage_snapshot_complete: true,
+            usage_snapshot_converged: Some(false),
+            usage_snapshot_pending_buckets: vec!["hot".to_string()],
+            usage_snapshot_pending_bucket_count: 1,
+            buckets_count: 1,
+            buckets_usage: HashMap::from([("cold".to_string(), cold)]),
+            bucket_sizes: HashMap::from([("cold".to_string(), 100)]),
+            usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+                pool_index: 0,
+                set_index: 0,
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(3),
+                scan_plan_digest: Some(plan),
+                complete: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut hot_usage = BucketUsageInfo {
+            bucket_incarnation: Some(hot_id.clone()),
+            objects_count: 90,
+            versions_count: 92,
+            delete_markers_count: 2,
+            size: 900,
+            ..Default::default()
+        };
+        hot_usage.mark_observed();
+        root.usage_snapshot_bucket_observations.insert(
+            "hot".to_string(),
+            DataUsageBucketObservation {
+                version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+                usage: hot_usage,
+                snapshot_identity: root.snapshot_identity(),
+                completed_at: now,
+                local_walk_started_at: None,
+                sources: vec![DataUsageBucketObservationSource {
+                    pool_index: 0,
+                    set_index: 0,
+                    bucket_incarnation: hot_id.clone(),
+                    scanner_epoch: 1,
+                    scanner_cycle: 3,
+                    scan_plan_digest: plan,
+                    started_plan: [1; 32],
+                    requested_plan: plan,
+                    completed_at: now,
+                }],
+            },
+        );
+        root.calculate_totals();
+
+        let incarnations = HashMap::from([("cold".to_string(), cold_id.clone()), ("hot".to_string(), hot_id)]);
+        let mut projected = root.clone();
+        assert_eq!(projected.project_bucket_observations_for_admin(&incarnations), 1);
+        assert_eq!(projected.retain_current_bucket_usage_for_admin(&incarnations), 0);
+        assert!(projected.is_complete_server_info_usage_snapshot());
+
+        let mut buckets = rustfs_madmin::Buckets::default();
+        let mut objects = rustfs_madmin::Objects::default();
+        let mut versions = rustfs_madmin::Versions::default();
+        let mut delete_markers = rustfs_madmin::DeleteMarkers::default();
+        let mut usage = rustfs_madmin::Usage::default();
+        apply_data_usage_result(Ok(projected), &mut buckets, &mut objects, &mut versions, &mut delete_markers, &mut usage);
+        assert_eq!(
+            (buckets.error, objects.error, versions.error, delete_markers.error, usage.error),
+            (None, None, None, None, None)
+        );
+        assert_eq!(
+            (buckets.count, objects.count, versions.count, delete_markers.count, usage.size),
+            (2, 100, 102, 2, 1000)
+        );
+
+        // If `hot` was recreated with a new incarnation, namespace coverage is incomplete and fails closed.
+        let recreated = HashMap::from([
+            ("cold".to_string(), cold_id),
+            ("hot".to_string(), "33333333-3333-4333-8333-333333333333".to_string()),
+        ]);
+        let mut incomplete = root;
+        assert_eq!(incomplete.project_bucket_observations_for_admin(&recreated), 0);
+        assert!(!incomplete.is_complete_server_info_usage_snapshot());
+    }
+
+    #[test]
+    fn server_info_bootstrap_full_source_observations_require_complete_live_namespace_match() {
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+        let mut projected = rustfs_data_usage::DataUsageInfo {
+            last_update: Some(now),
+            buckets_count: 1,
+            objects_total_count: 250,
+            versions_total_count: 250,
+            objects_total_size: 4096,
+            buckets_usage: HashMap::from([(
+                "photos".to_string(),
+                rustfs_data_usage::BucketUsageInfo {
+                    objects_count: 250,
+                    versions_count: 250,
+                    size: 4096,
+                    bucket_incarnation: Some("11111111-1111-4111-8111-111111111111".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            usage_snapshot_partial: true,
+            usage_snapshot_admin_projection: true,
+            usage_snapshot_admin_full_source_buckets_only: true,
+            ..Default::default()
+        };
+
+        let mut buckets = rustfs_madmin::Buckets {
+            error: Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string()),
+            ..Default::default()
+        };
+        let mut objects = rustfs_madmin::Objects {
+            error: Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string()),
+            ..Default::default()
+        };
+        let mut versions = rustfs_madmin::Versions {
+            error: Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string()),
+            ..Default::default()
+        };
+        let mut delete_markers = rustfs_madmin::DeleteMarkers {
+            error: Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string()),
+            ..Default::default()
+        };
+        let mut usage = rustfs_madmin::Usage {
+            error: Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string()),
+            ..Default::default()
+        };
+
+        // Extra unmeasured bucket in live namespace must fail closed.
+        let two_buckets = Ok(crate::cluster::rpc::ScannerBucketListing {
+            buckets: vec![
+                BucketInfo {
+                    name: "photos".to_string(),
+                    ..Default::default()
+                },
+                BucketInfo {
+                    name: "unfinished".to_string(),
+                    ..Default::default()
+                },
+            ],
+            set_buckets: Vec::new(),
+            topology_complete: true,
+            divergent_buckets: Vec::new(),
+        });
+        apply_namespace_verified_data_usage_result(
+            Some(&projected),
+            &two_buckets,
+            &mut buckets,
+            &mut objects,
+            &mut versions,
+            &mut delete_markers,
+            &mut usage,
+        );
+        assert_eq!(objects.error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
+
+        // Exact 100% live namespace match succeeds once full-source proven.
+        let one_bucket = Ok(crate::cluster::rpc::ScannerBucketListing {
+            buckets: vec![
+                BucketInfo {
+                    name: ".rustfs.sys".to_string(),
+                    ..Default::default()
+                },
+                BucketInfo {
+                    name: "photos".to_string(),
+                    ..Default::default()
+                },
+            ],
+            set_buckets: Vec::new(),
+            topology_complete: true,
+            divergent_buckets: Vec::new(),
+        });
+        apply_namespace_verified_data_usage_result(
+            Some(&projected),
+            &one_bucket,
+            &mut buckets,
+            &mut objects,
+            &mut versions,
+            &mut delete_markers,
+            &mut usage,
+        );
+        assert_eq!(
+            (
+                buckets.error.as_deref(),
+                objects.error.as_deref(),
+                versions.error.as_deref(),
+                delete_markers.error.as_deref(),
+                usage.error.as_deref()
+            ),
+            (None, None, None, None, None)
+        );
+        assert_eq!((buckets.count, objects.count, usage.size), (1, 250, 4096));
+
+        // Partial-set projections without full-source proof never qualify.
+        projected.usage_snapshot_admin_full_source_buckets_only = false;
+        objects.error = Some(DATA_USAGE_UNAVAILABLE_ERROR.to_string());
+        apply_namespace_verified_data_usage_result(
+            Some(&projected),
+            &one_bucket,
+            &mut buckets,
+            &mut objects,
+            &mut versions,
+            &mut delete_markers,
+            &mut usage,
+        );
+        assert_eq!(objects.error.as_deref(), Some(DATA_USAGE_UNAVAILABLE_ERROR));
     }
 
     #[test]

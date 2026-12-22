@@ -224,11 +224,20 @@ impl DataUsageInfo {
                 total[3].checked_add(usage.delete_markers_count)?,
             ])
         });
+        let mut counter_overflow = false;
         let [size, objects, versions, markers] = totals.unwrap_or_else(|| {
+            counter_overflow = true;
             self.buckets_usage.clear();
             self.usage_snapshot_bucket_observations.clear();
             [0; 4]
         });
+        let removed = original_count.saturating_sub(self.buckets_usage.len());
+        if removed > 0 || counter_overflow {
+            self.usage_snapshot_admin_namespace_complete = false;
+        }
+        if counter_overflow {
+            self.usage_snapshot_admin_full_source_buckets_only = false;
+        }
         self.bucket_sizes = self
             .buckets_usage
             .iter()
@@ -246,7 +255,7 @@ impl DataUsageInfo {
         self.usage_snapshot_partial = true;
         self.usage_snapshot_converged = Some(false);
         self.usage_snapshot_admin_projection = true;
-        original_count.saturating_sub(self.buckets_usage.len())
+        removed
     }
 
     /// Yield observations bound to this root, its source coverage and a current storage-owned identity.
@@ -310,6 +319,13 @@ impl DataUsageInfo {
             .map(|(bucket, observation)| (bucket.clone(), observation.usage.clone()))
             .collect::<HashMap<_, _>>();
         if observations.is_empty() {
+            if !self
+                .usage_snapshot_pending_buckets
+                .iter()
+                .all(|bucket| self.buckets_usage.contains_key(bucket))
+            {
+                self.usage_snapshot_admin_namespace_complete = false;
+            }
             return 0;
         }
         let mut values = self
@@ -329,12 +345,21 @@ impl DataUsageInfo {
         let Some([size, objects, versions, markers]) = totals else {
             return 0;
         };
+        let was_complete_root = self.is_complete_bucket_usage_snapshot() || self.usage_snapshot_admin_namespace_complete;
         // A display projection keeps the identity of the persisted root behind it.
         if self.usage_snapshot_authoritative_baseline.is_none() && self.is_completed_usage_baseline() {
             self.usage_snapshot_authoritative_baseline = Some(self.snapshot_identity());
         }
         let projected = observations.len();
         self.buckets_usage.extend(observations);
+        let pending_count_consistent =
+            u64::try_from(self.usage_snapshot_pending_buckets.len()).ok() == Some(self.usage_snapshot_pending_bucket_count);
+        self.usage_snapshot_admin_namespace_complete = was_complete_root
+            && pending_count_consistent
+            && self
+                .usage_snapshot_pending_buckets
+                .iter()
+                .all(|bucket| self.buckets_usage.contains_key(bucket));
         self.bucket_sizes = self
             .buckets_usage
             .iter()

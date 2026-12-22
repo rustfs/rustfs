@@ -1407,8 +1407,8 @@ fn attach_bucket_observations(
             let contribution = result.info.scan_bucket_observations.get(bucket).filter(|observation| {
                 observation.matches(*source, observation.identity)
                     && observation.identity.tier_registry_generation == result.info.tier_registry_generation.unwrap_or_default()
-                    && observation.completed_epoch <= result.info.leader_epoch
-                    && observation.completed_cycle <= result.info.next_cycle
+                    && (observation.completed_epoch, observation.completed_cycle)
+                        <= (result.info.leader_epoch, result.info.next_cycle)
                     && result.info.scan_bucket_incarnations.get(bucket) == Some(&observation.identity.bucket_incarnation)
             });
             let (entry, id, epoch, cycle, completed_at, started, requested) = if let Some(observation) = contribution {

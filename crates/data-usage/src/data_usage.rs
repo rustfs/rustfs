@@ -628,6 +628,20 @@ pub struct DataUsageInfo {
     /// admitted as a quota/cache baseline, including after serialization.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_snapshot_admin_projection: bool,
+    /// Transient response-only proof that this admin projection started from a
+    /// complete authoritative root and retained full-source coverage for every
+    /// pending and current bucket. Never serialized or used for quota.
+    #[serde(skip)]
+    pub usage_snapshot_admin_namespace_complete: bool,
+    /// Transient response-only proof that every entry in `buckets_usage` came
+    /// from full-source verified provenance (never a partial-set sum or memory
+    /// overlay), allowing `admin/v3/info` to cross-check complete namespace listings.
+    #[serde(skip)]
+    pub usage_snapshot_admin_full_source_buckets_only: bool,
+    /// Transient response-only marker that bootstrap certified sidecar rows were
+    /// merged into a partial admin snapshot prior to companion projection.
+    #[serde(skip)]
+    pub usage_snapshot_admin_certified_overlay: bool,
     /// Buckets whose dirty-usage generation moved while this complete
     /// snapshot was being walked. Their `buckets_usage` values are the walk
     /// result, which the cycle could not certify as current; the next cycle
@@ -951,6 +965,28 @@ pub fn observed_data_usage_is_newer_than_identity(observed: &DataUsageInfo, auth
         && (observed.is_complete_bucket_usage_snapshot() || observed.is_valid_partial_snapshot())
         && observed.usage_snapshot_authoritative_baseline == Some(authoritative)
         && data_usage_identity_is_newer(observed.snapshot_identity(), authoritative)
+}
+
+/// Return whether a valid partial observational companion still carries
+/// full-source bucket observations across a pure leadership epoch fence of the
+/// same authoritative baseline (`last_update`, `scanner_cycle`, and
+/// `usage_snapshot_rebuild_generation` unchanged, with `old_epoch < new_epoch`).
+pub fn observed_has_fenced_baseline_bucket_observations(observed: &DataUsageInfo, current: &DataUsageInfo) -> bool {
+    let Some(previous) = observed.usage_snapshot_authoritative_baseline else {
+        return false;
+    };
+    let valid_current = current.has_usage_bootstrap_marker_shape() || current.is_completed_usage_baseline();
+    valid_current
+        && observed.usage_snapshot_rebuild_generation == current.usage_snapshot_rebuild_generation
+        && previous.last_update == current.last_update
+        && previous.scanner_cycle == current.scanner_cycle
+        && previous
+            .scanner_epoch
+            .zip(current.scanner_epoch)
+            .is_some_and(|(old, new)| old < new)
+        && !observed.usage_snapshot_bucket_observations.is_empty()
+        && observed.is_valid_partial_snapshot()
+        && observed_data_usage_is_newer_than_identity(observed, previous)
 }
 
 /// Metadata describing the status of a disk-level data usage snapshot.
@@ -2396,6 +2432,42 @@ impl DataUsageInfo {
             && self.usage_snapshot_complete
             && self.last_update.is_some()
             && u64::try_from(self.buckets_usage.len()).ok() == Some(self.buckets_count)
+    }
+
+    /// Whether `GET /rustfs/admin/v3/info` may report cluster-wide totals from
+    /// this snapshot without consulting a separate bucket listing.
+    ///
+    /// In addition to an authoritative complete snapshot, this accepts a
+    /// display-only admin projection derived from an authoritative complete root
+    /// whose `usage_snapshot_pending_buckets` are 100% covered by verified
+    /// full-source observations and current bucket incarnations.
+    pub fn is_complete_server_info_usage_snapshot(&self) -> bool {
+        let pending_covered = u64::try_from(self.usage_snapshot_pending_buckets.len()).ok()
+            == Some(self.usage_snapshot_pending_bucket_count)
+            && self
+                .usage_snapshot_pending_buckets
+                .iter()
+                .all(|bucket| self.buckets_usage.contains_key(bucket));
+        pending_covered
+            && (self.is_complete_bucket_usage_snapshot()
+                || (self.usage_snapshot_admin_projection
+                    && self.usage_snapshot_admin_namespace_complete
+                    && !self.usage_snapshot_bootstrap_pending
+                    && self.last_update.is_some()
+                    && u64::try_from(self.buckets_usage.len()).ok() == Some(self.buckets_count)))
+    }
+
+    /// Whether every bucket in a topology-complete live cluster namespace has
+    /// verified full-source, incarnation-matched coverage in this response.
+    pub fn covers_complete_bucket_namespace(&self, live_non_dot_buckets: &HashSet<&str>) -> bool {
+        self.is_complete_server_info_usage_snapshot()
+            || (self.usage_snapshot_admin_full_source_buckets_only
+                && self.last_update.is_some()
+                && u64::try_from(self.buckets_usage.len()).ok() == Some(self.buckets_count)
+                && self.buckets_usage.len() == live_non_dot_buckets.len()
+                && live_non_dot_buckets
+                    .iter()
+                    .all(|bucket| self.buckets_usage.contains_key(*bucket)))
     }
 
     /// Validate provenance before an observational view can be selected for

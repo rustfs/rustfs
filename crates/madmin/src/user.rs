@@ -414,6 +414,14 @@ pub struct AccountInfo {
     pub usage_snapshot_converged: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BucketObservedUsage {
+    pub objects: u64,
+    pub size: u64,
+    /// Unix milliseconds of the oldest contributing source completion.
+    pub completed_at: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct BucketAccessInfo {
     pub name: String,
@@ -424,6 +432,9 @@ pub struct BucketAccessInfo {
     /// Display-only accepted scan progress, never a replacement for total usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_progress: Option<BucketScanProgress>,
+    /// Display-only verified full-source observation, separate from certified totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_usage: Option<BucketObservedUsage>,
     /// Value provenance: certified, carried, observed or unknown. Preserve future labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_value_state: Option<String>,
@@ -1194,6 +1205,7 @@ mod tests {
             name: "test-bucket".to_string(),
             initial_scan: None,
             scan_progress: None,
+            observed_usage: None,
             usage_value_state: None,
             usage_updated_at: None,
             size: Some(6000000),
@@ -1432,5 +1444,32 @@ mod tests {
 
         let svc: SRSvcAccCreate = serde_json::from_str(payload).unwrap();
         assert_eq!(svc.expiration, Some(datetime!(9999-01-01 00:00:00 UTC)));
+    }
+
+    #[test]
+    fn test_bucket_access_info_observed_usage_wire_contract() {
+        let mut bucket = BucketAccessInfo {
+            name: "photos".to_string(),
+            ..Default::default()
+        };
+        let without = serde_json::to_value(&bucket).unwrap();
+        assert!(without.get("observed_usage").is_none());
+
+        bucket.observed_usage = Some(BucketObservedUsage {
+            objects: 286_978,
+            size: 189_219_238_420,
+            completed_at: 1_776_793_124_000,
+        });
+        let with = serde_json::to_value(&bucket).unwrap();
+        assert_eq!(
+            with["observed_usage"],
+            serde_json::json!({
+                "objects": 286_978_u64,
+                "size": 189_219_238_420_u64,
+                "completed_at": 1_776_793_124_000_u64,
+            })
+        );
+        let round_trip: BucketAccessInfo = serde_json::from_value(with).unwrap();
+        assert_eq!(round_trip.observed_usage, bucket.observed_usage);
     }
 }

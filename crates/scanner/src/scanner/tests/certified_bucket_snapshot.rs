@@ -243,3 +243,321 @@ async fn completed_bucket_snapshot_rejects_changed_baseline_without_writing_hist
         Err(EcstoreError::ConfigNotFound)
     ));
 }
+
+#[tokio::test]
+#[serial]
+async fn mixed_cycle_certified_sidecar_survives_companion_observation_failure_or_tight_lease() {
+    use rustfs_data_usage::{
+        DATA_USAGE_BUCKET_OBSERVATION_VERSION, DataUsageBucketObservation, DataUsageBucketObservationSource,
+        DataUsageSnapshotSetState,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (_directory, store, _primary, certified_candidate) = fixture().await;
+    let scanning_id = store
+        .bucket_incarnation_id_from_disk("scanning")
+        .await
+        .expect("scanning incarnation")
+        .to_string();
+    let plan = [9_u8; 32];
+    let obs_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(25);
+    let mut observed_candidate = DataUsageInfo {
+        last_update: Some(obs_time),
+        scanner_epoch: Some(9),
+        scanner_cycle: Some(2),
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: None,
+        usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+            pool_index: 0,
+            set_index: 0,
+            scanner_epoch: Some(9),
+            scanner_cycle: Some(2),
+            scan_plan_digest: Some(plan),
+            complete: false,
+            observation_only: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut scanning_usage = BucketUsageInfo {
+        bucket_incarnation: Some(scanning_id.clone()),
+        objects_count: 77,
+        size: 7700,
+        ..Default::default()
+    };
+    scanning_usage.mark_observed();
+    observed_candidate.usage_snapshot_bucket_observations.insert(
+        "scanning".into(),
+        DataUsageBucketObservation {
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: scanning_usage,
+            snapshot_identity: observed_candidate.snapshot_identity(),
+            completed_at: obs_time,
+            local_walk_started_at: None,
+            sources: vec![DataUsageBucketObservationSource {
+                pool_index: 0,
+                set_index: 0,
+                bucket_incarnation: scanning_id.clone(),
+                scanner_epoch: 9,
+                scanner_cycle: 2,
+                scan_plan_digest: plan,
+                started_plan: [1; 32],
+                requested_plan: plan,
+                completed_at: obs_time,
+            }],
+        },
+    );
+    assert!(observed_candidate.is_valid_partial_snapshot());
+
+    // Case 1: route probe defers on the second (companion) message AND invalid companion
+    // must NOT clobber the already-committed certified sidecar's `Saved` outcome.
+    let epoch = scanner_publication_epoch(store.clone()).await.expect("publication epoch");
+    let (sender, receiver) = mpsc::channel(2);
+    sender.send(certified_candidate.clone()).await.unwrap();
+    let mut malformed_companion = observed_candidate.clone();
+    malformed_companion.usage_snapshot_set_states.clear();
+    sender.send(malformed_companion).await.unwrap();
+    drop(sender);
+    let lease_safe = Arc::new(AtomicBool::new(true));
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_counter = Arc::clone(&probe_calls);
+    let result =
+        store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+            CancellationToken::new(),
+            store.clone(),
+            receiver,
+            Some(9),
+            None,
+            ScannerPublicationFence::new(Some(epoch), Some(std::time::Instant::now() + Duration::from_secs(10)), None)
+                .with_lease_release_flag(Arc::clone(&lease_safe)),
+            move || {
+                let call = probe_counter.fetch_add(1, Ordering::SeqCst);
+                async move { (call >= 2).then_some(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded) }
+            },
+        )
+        .await;
+    assert_eq!(result.outcome(), DataUsagePersistOutcome::Saved);
+    assert!(lease_safe.load(Ordering::Acquire));
+
+    // Case 2: tight lease (< 2s remaining) skips best-effort companion after a new certified cycle
+    // so lease headroom is preserved, while healthy lease headroom persists both sidecars.
+    let mut cycle3_certified = certified_candidate;
+    cycle3_certified.scanner_cycle = Some(3);
+    cycle3_certified
+        .buckets_usage
+        .get_mut("small")
+        .unwrap()
+        .usage_certification
+        .as_mut()
+        .unwrap()
+        .cycle = 3;
+    let mut cycle3_observed = observed_candidate;
+    cycle3_observed.scanner_cycle = Some(3);
+    cycle3_observed.usage_snapshot_set_states[0].scanner_cycle = Some(3);
+    let cycle3_identity = cycle3_observed.snapshot_identity();
+    let obs = cycle3_observed
+        .usage_snapshot_bucket_observations
+        .get_mut("scanning")
+        .unwrap();
+    obs.sources[0].scanner_cycle = 3;
+    obs.snapshot_identity = cycle3_identity;
+
+    let (sender, receiver) = mpsc::channel(2);
+    sender.send(cycle3_certified).await.unwrap();
+    sender.send(cycle3_observed).await.unwrap();
+    drop(sender);
+    let healthy_result =
+        store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+            CancellationToken::new(),
+            store.clone(),
+            receiver,
+            Some(9),
+            None,
+            ScannerPublicationFence::new(Some(epoch), Some(std::time::Instant::now() + Duration::from_secs(15)), None),
+            || async { None },
+        )
+        .await;
+    assert_eq!(healthy_result.outcome(), DataUsagePersistOutcome::Saved);
+
+    let view = crate::storage_api::ecstore_load_admin_usage_snapshot(
+        store.clone(),
+        &["large".into(), "small".into(), "scanning".into()],
+    )
+    .await
+    .expect("load combined snapshot view");
+    assert_eq!(view.usage.buckets_usage["large"].objects_count, 10);
+    assert_eq!(view.usage.buckets_usage["small"].objects_count, 3);
+    assert_eq!(view.observed_buckets["scanning"].objects, 77);
+    assert!(!view.initial_scan_progress.contains_key("scanning"));
+
+    // Case 3: epoch fencing (as happens after every runtime-bounded cycle timeout
+    // or restart) must retain a valid partial observed snapshot whose rebuild
+    // generation and pre-fence baseline match, while still deleting stale
+    // observed snapshots that lack valid full-source observations.
+    let persisted_observed: DataUsageInfo = serde_json::from_slice(
+        &read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("observed snapshot must exist before epoch fence"),
+    )
+    .expect("decode observed snapshot");
+    let baseline_before_fence: DataUsageInfo = serde_json::from_slice(
+        &read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("authoritative baseline must exist before epoch fence"),
+    )
+    .expect("decode authoritative baseline");
+    assert_eq!(
+        persisted_observed.usage_snapshot_rebuild_generation, baseline_before_fence.usage_snapshot_rebuild_generation,
+        "usage_store must propagate rebuild_generation onto observational snapshots"
+    );
+
+    fence_scanner_usage_epoch_with_expected_epoch(&CancellationToken::new(), store.clone(), 10, Some(epoch), true, || true)
+        .await
+        .expect("epoch fence across cycle timeout must succeed");
+    assert!(
+        read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str())
+            .await
+            .is_ok(),
+        "epoch fence must preserve valid partial observed bucket companion"
+    );
+    let view_after_fence =
+        crate::storage_api::ecstore_load_admin_usage_snapshot(store, &["large".into(), "small".into(), "scanning".into()])
+            .await
+            .expect("load combined snapshot view after epoch fence");
+    assert_eq!(view_after_fence.usage.buckets_usage["large"].objects_count, 10);
+    assert_eq!(view_after_fence.usage.buckets_usage["small"].objects_count, 3);
+    assert_eq!(
+        view_after_fence.observed_buckets["scanning"].objects, 77,
+        "observed bucket must survive leadership/timeout epoch fence without regressing to initial_scan"
+    );
+    assert!(!view_after_fence.initial_scan_progress.contains_key("scanning"));
+}
+
+#[tokio::test]
+#[serial]
+async fn bootstrap_observed_companion_propagates_rebuild_generation_and_survives_epoch_fence() {
+    use rustfs_data_usage::{
+        DATA_USAGE_BUCKET_OBSERVATION_VERSION, DataUsageBucketObservation, DataUsageBucketObservationSource,
+        DataUsageSnapshotSetState,
+    };
+
+    let (_directory, store, _, _) = fixture().await;
+    let scanning_id = store
+        .bucket_incarnation_id_from_disk("scanning")
+        .await
+        .expect("scanning incarnation")
+        .to_string();
+    let boot_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+    let rebuild_gen = uuid::Uuid::from_u128(0x10810).to_string();
+    let mut bootstrap = DataUsageInfo::bootstrap_marker(boot_time, Some(15));
+    bootstrap.usage_snapshot_initial_bootstrap = true;
+    bootstrap.usage_snapshot_initial_view_version = Some(1);
+    bootstrap.usage_snapshot_rebuild_generation = Some(rebuild_gen.clone());
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&bootstrap).expect("bootstrap encoding"),
+    )
+    .await
+    .expect("persist bootstrap marker");
+    crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
+
+    let plan = [5_u8; 32];
+    let obs_time = boot_time + Duration::from_secs(20);
+    let mut observed_candidate = DataUsageInfo {
+        last_update: Some(obs_time),
+        scanner_epoch: Some(15),
+        scanner_cycle: Some(7),
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: None,
+        usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+            pool_index: 0,
+            set_index: 0,
+            scanner_epoch: Some(15),
+            scanner_cycle: Some(7),
+            scan_plan_digest: Some(plan),
+            complete: false,
+            observation_only: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut scanning_usage = BucketUsageInfo {
+        bucket_incarnation: Some(scanning_id.clone()),
+        objects_count: 513,
+        size: 16_947,
+        ..Default::default()
+    };
+    scanning_usage.mark_observed();
+    observed_candidate.usage_snapshot_bucket_observations.insert(
+        "scanning".into(),
+        DataUsageBucketObservation {
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: scanning_usage,
+            snapshot_identity: observed_candidate.snapshot_identity(),
+            completed_at: obs_time,
+            local_walk_started_at: None,
+            sources: vec![DataUsageBucketObservationSource {
+                pool_index: 0,
+                set_index: 0,
+                bucket_incarnation: scanning_id,
+                scanner_epoch: 15,
+                scanner_cycle: 7,
+                scan_plan_digest: plan,
+                started_plan: [1; 32],
+                requested_plan: plan,
+                completed_at: obs_time,
+            }],
+        },
+    );
+
+    let epoch = scanner_publication_epoch(store.clone()).await.expect("publication epoch");
+    let (sender, receiver) = mpsc::channel(1);
+    sender.send(observed_candidate).await.unwrap();
+    drop(sender);
+    let saved =
+        store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+            CancellationToken::new(),
+            store.clone(),
+            receiver,
+            Some(15),
+            None,
+            ScannerPublicationFence::new(Some(epoch), None, None),
+            || async { None },
+        )
+        .await;
+    assert_eq!(saved.outcome(), DataUsagePersistOutcome::Saved);
+
+    let persisted_observed: DataUsageInfo = serde_json::from_slice(
+        &read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("observed snapshot must exist"),
+    )
+    .expect("decode observed snapshot");
+    assert_eq!(
+        persisted_observed.usage_snapshot_rebuild_generation.as_deref(),
+        Some(rebuild_gen.as_str()),
+        "observed snapshot must inherit bootstrap rebuild_generation"
+    );
+
+    // Fence epoch 15 -> 16 (simulating a runtime-bounded cycle timeout).
+    fence_scanner_usage_epoch_with_expected_epoch(&CancellationToken::new(), store.clone(), 16, Some(epoch), true, || true)
+        .await
+        .expect("bootstrap epoch fence should succeed");
+
+    let view = crate::storage_api::ecstore_load_admin_usage_snapshot(store.clone(), &["scanning".into()])
+        .await
+        .expect("load snapshot view after bootstrap fence");
+    assert_eq!(view.observed_buckets["scanning"].objects, 513);
+    assert!(!view.initial_scan_progress.contains_key("scanning"));
+
+    let admin = crate::storage_api::scanner_io::load_admin_data_usage_from_backend_cached(store)
+        .await
+        .expect("load admin data usage after bootstrap fence");
+    assert_eq!(admin.buckets_usage["scanning"].objects_count, 513);
+    assert!(admin.covers_complete_bucket_namespace(&std::collections::HashSet::from(["scanning"])));
+}

@@ -1108,3 +1108,300 @@ async fn stalled_admin_refresh_uses_only_a_still_valid_cached_generation() {
         .expect_err("a retired snapshot cannot be returned");
     assert!(matches!(err, Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn bootstrap_admin_merges_certified_buckets_with_companion_observations_and_blocks_partial_quota_backfill() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+    use rustfs_data_usage::{CertifiedBucketsScope, CertifiedBucketsSource};
+    use sha2::{Digest, Sha256};
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    for name in ["cold-a", "cold-b", "hot"] {
+        store
+            .make_bucket(name, &MakeBucketOptions::default())
+            .await
+            .expect("create bootstrap fixture bucket");
+    }
+    let cold_a_id = store.bucket_incarnation_id_from_disk("cold-a").await.unwrap().to_string();
+    let cold_b_id = store.bucket_incarnation_id_from_disk("cold-b").await.unwrap().to_string();
+    let hot_id = store.bucket_incarnation_id_from_disk("hot").await.unwrap().to_string();
+
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+    let mut bootstrap = DataUsageInfo::bootstrap_marker(start, Some(1));
+    bootstrap.usage_snapshot_initial_bootstrap = true;
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), serde_json::to_vec(&bootstrap).unwrap())
+        .await
+        .unwrap();
+
+    let set = store.all_set_disks().into_iter().next().expect("set disk");
+    let mut digest = Sha256::new();
+    digest.update(set.format.id.as_bytes());
+    for disk in &set.format.erasure.sets[set.set_index] {
+        digest.update(disk.as_bytes());
+    }
+    let layout: [u8; 32] = digest.finalize().into();
+
+    let mut cold_a = BucketUsageInfo {
+        bucket_incarnation: Some(cold_a_id.clone()),
+        objects_count: 4,
+        size: 40,
+        ..Default::default()
+    };
+    cold_a.certify(BucketUsageCertification {
+        epoch: 1,
+        cycle: 1,
+        certified_at: start + Duration::from_secs(5),
+    });
+    let mut cold_b = BucketUsageInfo {
+        bucket_incarnation: Some(cold_b_id.clone()),
+        objects_count: 6,
+        size: 60,
+        ..Default::default()
+    };
+    cold_b.certify(BucketUsageCertification {
+        epoch: 1,
+        cycle: 2,
+        certified_at: start + Duration::from_secs(15),
+    });
+    let mut certified = DataUsageInfo {
+        last_update: Some(start + Duration::from_secs(15)),
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(2),
+        usage_snapshot_partial: true,
+        usage_snapshot_converged: Some(false),
+        buckets_count: 2,
+        buckets_usage: HashMap::from([("cold-a".into(), cold_a), ("cold-b".into(), cold_b)]),
+        usage_snapshot_authoritative_baseline: Some(bootstrap.snapshot_identity()),
+        usage_snapshot_certified_buckets: Some(CertifiedBucketsScope {
+            version: 1,
+            baseline: bootstrap.snapshot_identity(),
+            baseline_initial_bootstrap: true,
+            baseline_bootstrap_pending: true,
+            baseline_rebuild_generation: None,
+            movement_generation: store.scanner_durable_data_movement_generation().await.unwrap(),
+            sources: vec![CertifiedBucketsSource {
+                pool_index: 0,
+                set_index: 0,
+                layout,
+            }],
+            bucket_incarnations: HashMap::from([
+                ("cold-a".into(), cold_a_id),
+                ("cold-b".into(), cold_b_id),
+                ("hot".into(), hot_id.clone()),
+            ]),
+        }),
+        ..Default::default()
+    };
+    assert!(certified.checked_calculate_totals());
+    save_config(
+        store.clone(),
+        &format!("buckets/{}", rustfs_data_usage::DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME),
+        serde_json::to_vec(&certified).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Companion observed snapshot carries a partial-set uncertified entry for cold-b (e.g. subset size 999)
+    // plus a full-source observation for hot (size 250). Neither may downgrade cold-b nor drop cold-a,
+    // and partial-set buckets_usage must never backfill degraded quota floors.
+    let plan = [3_u8; 32];
+    let obs_time = start + Duration::from_secs(20);
+    let mut observed = DataUsageInfo {
+        last_update: Some(obs_time),
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(2),
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(bootstrap.snapshot_identity()),
+        buckets_count: 1,
+        buckets_usage: HashMap::from([(
+            "cold-b".into(),
+            BucketUsageInfo {
+                objects_count: 99,
+                size: 999,
+                usage_value_state: Some(BucketUsageValueState::Observed),
+                ..Default::default()
+            },
+        )]),
+        bucket_sizes: HashMap::from([("cold-b".into(), 999)]),
+        usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+            pool_index: 0,
+            set_index: 0,
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(2),
+            scan_plan_digest: Some(plan),
+            complete: false,
+            observation_only: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut hot_usage = BucketUsageInfo {
+        bucket_incarnation: Some(hot_id.clone()),
+        objects_count: 25,
+        size: 250,
+        ..Default::default()
+    };
+    hot_usage.mark_observed();
+    observed.usage_snapshot_bucket_observations.insert(
+        "hot".into(),
+        DataUsageBucketObservation {
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: hot_usage,
+            snapshot_identity: observed.snapshot_identity(),
+            completed_at: obs_time,
+            local_walk_started_at: None,
+            sources: vec![DataUsageBucketObservationSource {
+                pool_index: 0,
+                set_index: 0,
+                bucket_incarnation: hot_id,
+                scanner_epoch: 1,
+                scanner_cycle: 2,
+                scan_plan_digest: plan,
+                started_plan: [1; 32],
+                requested_plan: plan,
+                completed_at: obs_time,
+            }],
+        },
+    );
+    observed.calculate_totals();
+
+    let mut degraded = HashMap::new();
+    backfill_degraded_baseline_from_observed(&mut degraded, &observed);
+    assert!(
+        degraded.is_empty(),
+        "partial-set observational snapshots must never backfill quota baselines"
+    );
+
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).unwrap(),
+    )
+    .await
+    .unwrap();
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+
+    let admin = load_admin_data_usage_from_backend_cached(store).await.unwrap();
+    assert!(admin.usage_snapshot_admin_projection);
+    assert_eq!(admin.buckets_usage["cold-a"].size, 40);
+    assert_eq!(admin.buckets_usage["cold-a"].usage_value_state, Some(BucketUsageValueState::Certified));
+    assert_eq!(admin.buckets_usage["cold-b"].size, 60);
+    assert_eq!(admin.buckets_usage["cold-b"].usage_value_state, Some(BucketUsageValueState::Certified));
+    assert_eq!(admin.buckets_usage["hot"].size, 250);
+    assert_eq!(admin.buckets_usage["hot"].usage_value_state, Some(BucketUsageValueState::Observed));
+    assert_eq!((admin.buckets_count, admin.objects_total_count, admin.objects_total_size), (3, 35, 350));
+    let live_names = HashSet::from(["cold-a", "cold-b", "hot"]);
+    assert!(admin.covers_complete_bucket_namespace(&live_names));
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+}
+
+#[test]
+fn fenced_completed_baseline_retains_certified_buckets_and_pre_fence_observations() {
+    let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let obs_time = base_time + Duration::from_secs(5);
+    let cold_id = uuid::Uuid::from_u128(0xC1).to_string();
+    let hot_id = uuid::Uuid::from_u128(0xD1).to_string();
+    let rebuild_gen = Some(uuid::Uuid::from_u128(0xE1).to_string());
+    let plan = [7_u8; 32];
+
+    let mut cold = BucketUsageInfo {
+        bucket_incarnation: Some(cold_id.clone()),
+        objects_count: 10,
+        size: 100,
+        ..Default::default()
+    };
+    cold.certify(BucketUsageCertification {
+        epoch: 2,
+        cycle: 4,
+        certified_at: base_time,
+    });
+    let pre_fence = DataUsageInfo {
+        last_update: Some(base_time),
+        scanner_epoch: Some(2),
+        scanner_cycle: Some(4),
+        usage_snapshot_complete: true,
+        usage_snapshot_converged: Some(true),
+        usage_snapshot_rebuild_generation: rebuild_gen.clone(),
+        buckets_count: 1,
+        buckets_usage: HashMap::from([("cold".into(), cold)]),
+        bucket_sizes: HashMap::from([("cold".into(), 100)]),
+        objects_total_count: 10,
+        objects_total_size: 100,
+        ..Default::default()
+    };
+    let mut fenced = pre_fence.clone();
+    fenced.scanner_epoch = Some(3);
+
+    let mut observed = DataUsageInfo {
+        last_update: Some(obs_time),
+        scanner_epoch: Some(2),
+        scanner_cycle: Some(5),
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(pre_fence.snapshot_identity()),
+        usage_snapshot_rebuild_generation: rebuild_gen,
+        usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+            pool_index: 0,
+            set_index: 0,
+            scanner_epoch: Some(2),
+            scanner_cycle: Some(5),
+            scan_plan_digest: Some(plan),
+            complete: false,
+            observation_only: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut hot_usage = BucketUsageInfo {
+        bucket_incarnation: Some(hot_id.clone()),
+        objects_count: 50,
+        size: 500,
+        ..Default::default()
+    };
+    hot_usage.mark_observed();
+    observed.usage_snapshot_bucket_observations.insert(
+        "hot".into(),
+        DataUsageBucketObservation {
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: hot_usage,
+            snapshot_identity: observed.snapshot_identity(),
+            completed_at: obs_time,
+            local_walk_started_at: None,
+            sources: vec![DataUsageBucketObservationSource {
+                pool_index: 0,
+                set_index: 0,
+                bucket_incarnation: hot_id.clone(),
+                scanner_epoch: 2,
+                scanner_cycle: 5,
+                scan_plan_digest: plan,
+                started_plan: [1; 32],
+                requested_plan: plan,
+                completed_at: obs_time,
+            }],
+        },
+    );
+
+    let (mut selected, authoritative_format) = select_admin_data_usage_snapshot(fenced.clone(), true, Some(observed.clone()));
+    assert!(authoritative_format);
+    assert!(selected.usage_snapshot_authoritative_baseline.is_none());
+    assert!(selected.usage_snapshot_admin_full_source_buckets_only);
+    let incarnations = HashMap::from([("cold".into(), cold_id), ("hot".into(), hot_id)]);
+    assert_eq!(selected.project_bucket_observations_for_admin(&incarnations), 1);
+    assert_eq!(selected.buckets_usage["cold"].size, 100);
+    assert_eq!(selected.buckets_usage["hot"].size, 500);
+    assert!(selected.covers_complete_bucket_namespace(&HashSet::from(["cold", "hot"])));
+
+    let mut mismatched_gen = fenced;
+    mismatched_gen.usage_snapshot_rebuild_generation = Some(uuid::Uuid::from_u128(0xFF).to_string());
+    let (rejected, _) = select_admin_data_usage_snapshot(mismatched_gen.clone(), true, Some(observed));
+    assert_eq!(rejected, mismatched_gen);
+}

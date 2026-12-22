@@ -1697,7 +1697,7 @@ fn load_data_usage_from_backend_with_baseline(store: Arc<ECStore>) -> BoxFuture<
 /// Fill quota-baseline gaps from an observed (nonconverged) snapshot without
 /// overriding any bucket the authoritative baseline already covers.
 fn backfill_degraded_baseline_from_observed(degraded_baseline: &mut HashMap<String, u64>, observed: &DataUsageInfo) {
-    if observed.usage_snapshot_admin_projection {
+    if observed.usage_snapshot_admin_projection || observed.usage_snapshot_partial {
         return;
     }
     for (bucket, usage) in &observed.buckets_usage {
@@ -1745,6 +1745,32 @@ fn load_observed_data_usage_snapshot(store: Arc<ECStore>) -> BoxFuture<'static, 
     })
 }
 
+fn observed_has_complete_set_coverage(observed: &DataUsageInfo) -> bool {
+    !observed.usage_snapshot_set_states.is_empty()
+        && observed
+            .usage_snapshot_set_states
+            .iter()
+            .all(|state| state.tombstone || (state.scanner_cycle.is_some() && !state.observation_only))
+}
+
+fn companion_only_partial_observation(observed: DataUsageInfo, retain_baseline: bool) -> DataUsageInfo {
+    DataUsageInfo {
+        last_update: observed.last_update,
+        scanner_epoch: observed.scanner_epoch,
+        scanner_cycle: observed.scanner_cycle,
+        usage_snapshot_authoritative_baseline: retain_baseline
+            .then_some(observed.usage_snapshot_authoritative_baseline)
+            .flatten(),
+        usage_snapshot_set_states: observed.usage_snapshot_set_states,
+        usage_snapshot_bucket_observations: observed.usage_snapshot_bucket_observations,
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_admin_full_source_buckets_only: true,
+        ..Default::default()
+    }
+}
+
 fn select_admin_data_usage_snapshot(
     mut authoritative: DataUsageInfo,
     authoritative_format: bool,
@@ -1757,7 +1783,7 @@ fn select_admin_data_usage_snapshot(
         authoritative.usage_snapshot_converged = Some(true);
     }
     match observed {
-        Some(observed)
+        Some(mut observed)
             if observed.usage_snapshot_partial
                 && authoritative.is_complete_bucket_usage_snapshot()
                 && observed_data_usage_is_newer(&observed, &authoritative) =>
@@ -1769,56 +1795,62 @@ fn select_admin_data_usage_snapshot(
             // Sets marked `observation_only` carry cycle/epoch provenance solely
             // for per-bucket companion observations and did not contribute to
             // `observed.buckets_usage`.
-            if authoritative_format
-                && observed
-                    .usage_snapshot_set_states
-                    .iter()
-                    .any(|state| !state.tombstone && (state.scanner_cycle.is_none() || state.observation_only))
-            {
-                return (authoritative, authoritative_format);
+            if authoritative_format && !observed_has_complete_set_coverage(&observed) {
+                if observed.usage_snapshot_bucket_observations.is_empty() {
+                    return (authoritative, authoritative_format);
+                }
+                observed.buckets_usage.clear();
+                observed.bucket_sizes.clear();
+                observed.buckets_count = 0;
+                let mut merged = merge_partial_observation_for_admin(authoritative, observed);
+                merged.usage_snapshot_admin_namespace_complete = true;
+                merged.usage_snapshot_admin_full_source_buckets_only = true;
+                return (merged, true);
             }
-            (merge_partial_observation_for_admin(authoritative, observed), true)
+            let mut merged = merge_partial_observation_for_admin(authoritative, observed);
+            if authoritative_format {
+                merged.usage_snapshot_admin_namespace_complete = merged
+                    .usage_snapshot_pending_buckets
+                    .iter()
+                    .all(|bucket| merged.buckets_usage.contains_key(bucket));
+                merged.usage_snapshot_admin_full_source_buckets_only = true;
+            }
+            (merged, true)
         }
-        Some(observed) if observed_data_usage_is_newer(&observed, &authoritative) => (observed, true),
-        Some(observed) if authoritative_format && has_observations_from_same_bootstrap(&observed, &authoritative) => {
-            // An election fenced the empty root. Return only the historical
-            // per-bucket proofs for the subsequent live-incarnation check.
-            // Leave the authoritative baseline unset: this response cannot
-            // supersede a request-side write using an old scan window.
-            (
-                DataUsageInfo {
-                    last_update: observed.last_update,
-                    scanner_epoch: observed.scanner_epoch,
-                    scanner_cycle: observed.scanner_cycle,
-                    usage_snapshot_set_states: observed.usage_snapshot_set_states,
-                    usage_snapshot_bucket_observations: observed.usage_snapshot_bucket_observations,
-                    usage_snapshot_partial: true,
-                    usage_snapshot_observational: true,
-                    usage_snapshot_converged: Some(false),
-                    ..Default::default()
-                },
-                true,
-            )
+        Some(observed) if observed_data_usage_is_newer(&observed, &authoritative) => {
+            if authoritative_format
+                && authoritative.has_usage_bootstrap_marker_shape()
+                && observed.usage_snapshot_partial
+                && !observed_has_complete_set_coverage(&observed)
+            {
+                return (companion_only_partial_observation(observed, true), true);
+            }
+            (observed, true)
+        }
+        Some(mut observed)
+            if authoritative_format
+                && rustfs_data_usage::observed_has_fenced_baseline_bucket_observations(&observed, &authoritative) =>
+        {
+            // A leadership or cycle-timeout epoch fence advanced `scanner_epoch`
+            // on the unchanged baseline. Preserve only verified full-source
+            // per-bucket observations for the subsequent live-incarnation check,
+            // and clear `usage_snapshot_authoritative_baseline` so pre-fence
+            // observations cannot supersede post-fence local writes.
+            if authoritative.has_usage_bootstrap_marker_shape() {
+                (companion_only_partial_observation(observed, false), true)
+            } else {
+                observed.buckets_usage.clear();
+                observed.bucket_sizes.clear();
+                observed.buckets_count = 0;
+                let mut merged = merge_partial_observation_for_admin(authoritative, observed);
+                merged.usage_snapshot_authoritative_baseline = None;
+                merged.usage_snapshot_admin_namespace_complete = true;
+                merged.usage_snapshot_admin_full_source_buckets_only = true;
+                (merged, true)
+            }
         }
         _ => (authoritative, authoritative_format),
     }
-}
-
-fn has_observations_from_same_bootstrap(observed: &DataUsageInfo, current: &DataUsageInfo) -> bool {
-    let Some(previous) = observed.usage_snapshot_authoritative_baseline else {
-        return false;
-    };
-    current.has_usage_bootstrap_marker_shape()
-        && observed.usage_snapshot_rebuild_generation == current.usage_snapshot_rebuild_generation
-        && previous.last_update == current.last_update
-        && previous.scanner_cycle.is_none()
-        && previous
-            .scanner_epoch
-            .zip(current.scanner_epoch)
-            .is_some_and(|(old, new)| old < new)
-        && !observed.usage_snapshot_bucket_observations.is_empty()
-        && observed.is_valid_partial_snapshot()
-        && observed_data_usage_is_newer_than_identity(observed, previous)
 }
 
 fn merge_partial_observation_for_admin(mut authoritative: DataUsageInfo, observed: DataUsageInfo) -> DataUsageInfo {
@@ -1854,6 +1886,39 @@ fn merge_partial_observation_for_admin(mut authoritative: DataUsageInfo, observe
     authoritative
 }
 
+fn merge_certified_buckets_into_partial_admin_view(
+    target: &mut DataUsageInfo,
+    certified_view: DataUsageInfo,
+) -> Result<(), Error> {
+    if certified_view.buckets_usage.is_empty() {
+        return Ok(());
+    }
+    for (bucket, value) in certified_view.buckets_usage {
+        let Some(next) = value.usage_certification else { continue };
+        let replace = target
+            .buckets_usage
+            .get(&bucket)
+            .is_none_or(|existing| match existing.usage_certification {
+                Some(old) => (next.epoch, next.cycle, next.certified_at) >= (old.epoch, old.cycle, old.certified_at),
+                None => true,
+            });
+        if replace {
+            target.buckets_usage.insert(bucket, value);
+        }
+    }
+    if !target.checked_calculate_totals() {
+        return Err(Error::other("bootstrap certified merge totals overflow"));
+    }
+    target.buckets_count = u64::try_from(target.buckets_usage.len()).map_err(Error::other)?;
+    target.bucket_sizes = target
+        .buckets_usage
+        .iter()
+        .map(|(name, bucket)| (name.clone(), bucket.size))
+        .collect();
+    target.usage_snapshot_admin_certified_overlay = true;
+    Ok(())
+}
+
 async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
     // Give both optional companions one deadline so a timeout cannot delay a
     // usable primary snapshot beyond the bounded admin refresh.
@@ -1864,18 +1929,47 @@ async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataU
     );
     let (authoritative, source) = authoritative?;
     let observed = observed.ok().and_then(Result::ok).flatten();
-    if observed.is_none()
-        && source.is_authoritative()
+    let bootstrap_certified = if source.is_authoritative()
         && authoritative.has_usage_bootstrap_marker_shape()
         && tokio::time::Instant::now() < companion_deadline
-        && let Ok(Ok(Some(certified))) =
-            tokio::time::timeout_at(companion_deadline, snapshot_view::load_certified_buckets(store, &authoritative)).await
     {
-        return snapshot_view::project_bootstrap_completed_buckets(authoritative, source, certified);
+        tokio::time::timeout_at(companion_deadline, snapshot_view::load_certified_buckets(store, &authoritative))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    } else {
+        None
+    };
+    if observed.is_none()
+        && let Some(certified) = bootstrap_certified
+    {
+        let mut view = snapshot_view::project_bootstrap_completed_buckets(authoritative, source, certified)?;
+        view.usage_snapshot_admin_full_source_buckets_only = true;
+        return Ok(view);
     }
     let (selected, selected_is_current_format) =
-        select_admin_data_usage_snapshot(authoritative, source.is_authoritative(), observed);
-    Ok(normalize_loaded_data_usage(selected, selected_is_current_format).await.0)
+        select_admin_data_usage_snapshot(authoritative.clone(), source.is_authoritative(), observed);
+    let preserve_namespace_complete = selected.usage_snapshot_admin_namespace_complete;
+    let full_source_before_normalize = selected_is_current_format
+        && (selected.is_complete_bucket_usage_snapshot()
+            || selected.usage_snapshot_admin_full_source_buckets_only
+            || (selected.is_valid_partial_snapshot()
+                && (observed_has_complete_set_coverage(&selected) || selected.buckets_usage.is_empty())));
+    let mut normalized = normalize_loaded_data_usage(selected, selected_is_current_format).await.0;
+    normalized.usage_snapshot_admin_namespace_complete = preserve_namespace_complete;
+    normalized.usage_snapshot_admin_full_source_buckets_only = full_source_before_normalize;
+    if let Some(certified) = bootstrap_certified {
+        let certified_view = snapshot_view::project_bootstrap_completed_buckets(authoritative, source, certified)?;
+        if normalized.is_valid_partial_snapshot() {
+            merge_certified_buckets_into_partial_admin_view(&mut normalized, certified_view)?;
+        } else if normalized.buckets_usage.is_empty() && normalized.usage_snapshot_bucket_observations.is_empty() {
+            let mut view = certified_view;
+            view.usage_snapshot_admin_full_source_buckets_only = true;
+            return Ok(view);
+        }
+    }
+    Ok(normalized)
 }
 
 async fn project_admin_data_usage_for_current_buckets(
@@ -1890,8 +1984,10 @@ async fn project_admin_data_usage_for_current_buckets(
         return DataUsageInfo::default();
     }
 
-    let overlay_authoritative =
-        with_memory_overlay && !response.usage_snapshot_admin_projection && !runtime_sources::setup_is_dist_erasure().await;
+    let overlay_authoritative = with_memory_overlay
+        && !response.usage_snapshot_admin_projection
+        && !response.usage_snapshot_admin_certified_overlay
+        && !runtime_sources::setup_is_dist_erasure().await;
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let mut buckets = response
         .buckets_usage
@@ -1920,11 +2016,16 @@ async fn project_admin_data_usage_for_current_buckets(
         HashMap::new()
     };
     response.project_bucket_observations_for_admin(&incarnations);
+    if response.usage_snapshot_admin_certified_overlay {
+        response.usage_snapshot_admin_projection = true;
+    }
     if apply_bucket_usage_memory_overlay_with_walks(&mut response, overlay_authoritative, &walk_starts).await {
         response.usage_snapshot_complete = false;
         response.usage_snapshot_partial = true;
         response.usage_snapshot_converged = Some(false);
         response.usage_snapshot_admin_projection = true;
+        response.usage_snapshot_admin_namespace_complete = false;
+        response.usage_snapshot_admin_full_source_buckets_only = false;
         response.replication_info.clear();
         response.tier_stats = None;
         response.unknown_tier_stats = None;

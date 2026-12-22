@@ -20,12 +20,18 @@ pub struct ObservedBucketUsage {
 }
 
 impl ObservedBucketUsage {
-    /// Show the verified observation as completed scan progress without replacing totals.
-    pub fn scan_progress(&self) -> Option<BucketScanProgress> {
-        let updated_at = u64::try_from(self.completed_at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
-        if updated_at == 0 || self.sources == 0 {
+    /// Non-zero Unix milliseconds of the oldest contributing source completion.
+    pub fn completed_at_millis(&self) -> Option<u64> {
+        if self.sources == 0 {
             return None;
         }
+        let updated_at = u64::try_from(self.completed_at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        (updated_at > 0).then_some(updated_at)
+    }
+
+    /// Show the verified observation as completed scan progress without replacing totals.
+    pub fn scan_progress(&self) -> Option<BucketScanProgress> {
+        let updated_at = self.completed_at_millis()?;
         Some(BucketScanProgress {
             stage: rustfs_data_usage::BucketScanStage::Completed,
             updated_at,
@@ -127,6 +133,7 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     if healthy {
         collect_observed_buckets(&raw, &incarnations, None, &mut observed_buckets);
     }
+    let raw_for_companion = healthy.then(|| raw.clone());
     let usage = project_completed_bucket_usage(raw, source, certified, &incarnations, buckets)?;
     initial_scan_progress.retain(|bucket, _| !usage.buckets_usage.contains_key(bucket));
     let mut unmeasured_buckets = buckets
@@ -145,20 +152,38 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     if healthy
         && !buckets.is_empty()
         && let Ok(Ok(Some(companion))) = tokio::time::timeout_at(deadline, load_observed_data_usage_snapshot(store.clone())).await
-        && companion.usage_snapshot_authoritative_baseline == Some(baseline)
     {
-        let missing = unmeasured_buckets
-            .iter()
-            .filter(|name| !incarnations.contains_key(*name) && companion.usage_snapshot_bucket_observations.contains_key(*name))
-            .cloned()
-            .collect();
-        incarnations.extend(current_admin_bucket_incarnations(store, missing, deadline).await);
-        collect_observed_buckets(&companion, &incarnations, Some(baseline), &mut observed_buckets);
+        let companion_baseline = if companion.usage_snapshot_authoritative_baseline == Some(baseline) {
+            Some(baseline)
+        } else if raw_for_companion.as_ref().is_some_and(|raw_baseline| {
+            rustfs_data_usage::observed_has_fenced_baseline_bucket_observations(&companion, raw_baseline)
+        }) {
+            companion.usage_snapshot_authoritative_baseline
+        } else {
+            None
+        };
+        if let Some(observed_against) = companion_baseline {
+            let missing = buckets
+                .iter()
+                .filter(|name| {
+                    !incarnations.contains_key(*name) && companion.usage_snapshot_bucket_observations.contains_key(*name)
+                })
+                .cloned()
+                .collect();
+            incarnations.extend(current_admin_bucket_incarnations(store, missing, deadline).await);
+            collect_observed_buckets(&companion, &incarnations, Some(observed_against), &mut observed_buckets);
+        }
     }
     observed_buckets.retain(|bucket, observed| {
         certifications
             .get(bucket)
             .is_none_or(|certificate| observed.newest_source > (certificate.epoch, certificate.cycle))
+    });
+    initial_scan_progress.retain(|bucket, _| {
+        !usage.buckets_usage.contains_key(bucket)
+            && !observed_buckets
+                .get(bucket)
+                .is_some_and(|observed| observed.completed_at_millis().is_some())
     });
     Ok(AdminUsageSnapshot {
         usage,

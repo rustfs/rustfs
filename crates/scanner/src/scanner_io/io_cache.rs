@@ -1886,6 +1886,7 @@ impl ScannerIOCache for SetDisks {
 
                     let resumed_watch_sweep = cache.has_scan_position();
                     let scan_position_before = cache.durable_scan_progress();
+                    let prior_bucket_observation = cache.completed_bucket_observation().cloned();
                     let local_stop = Arc::new(ScannerLocalStop::default());
                     #[cfg(test)]
                     super::tests::local_drive_recovery::before_attempt(&bucket.name, &disk).await;
@@ -2174,6 +2175,9 @@ impl ScannerIOCache for SetDisks {
                         Ok(scan_outcome) => scan_outcome,
                         Err(e) if bucket_budget.quantum_exhausted() || bucket_budget.source_turn_exhausted() => {
                             record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
+                            if let Some(observation) = prior_bucket_observation {
+                                bucket_observations_clone.lock().await.insert(bucket.name.clone(), observation);
+                            }
                             debug!(
                                 target: "rustfs::scanner::io",
                                 event = EVENT_SCANNER_DISK_BUCKET_STATE,

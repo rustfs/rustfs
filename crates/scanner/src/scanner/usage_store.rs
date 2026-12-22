@@ -827,10 +827,12 @@ where
         lease_release_safe,
         ack_expectation,
     } = publication_fence;
+    const COMPANION_OBSERVATION_LEASE_HEADROOM: Duration = Duration::from_secs(2);
     let ack_deadline = scanner_publication_scope_deadline(data_usage_persist_timeout(), remote_lease_deadline);
     let mut outcome = DataUsagePersistOutcome::NoUpdate;
     let mut proof = None;
     let mut observation = None;
+    let mut committed_non_observational = None;
     let mut next_baseline = initial_baseline;
 
     'updates: while let Some(mut data_usage_info) = receiver.recv().await {
@@ -840,6 +842,39 @@ where
         if ctx.is_cancelled() {
             break;
         }
+        let is_best_effort_companion = committed_non_observational.is_some()
+            && data_usage_info.usage_snapshot_observational
+            && data_usage_info.usage_snapshot_certified_buckets.is_none();
+        if is_best_effort_companion
+            && remote_lease_deadline.is_some_and(|deadline| {
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .is_none_or(|remaining| remaining <= COMPANION_OBSERVATION_LEASE_HEADROOM)
+            })
+        {
+            debug!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_PERSIST_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                path = %DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+                state = "skip_companion_observation_near_lease_expiry",
+                "Scanner skipped best-effort companion observation to preserve certified publication lease headroom"
+            );
+            break 'updates;
+        }
+        let effective_lease_deadline = if is_best_effort_companion {
+            remote_lease_deadline.and_then(|deadline| deadline.checked_sub(COMPANION_OBSERVATION_LEASE_HEADROOM))
+        } else {
+            remote_lease_deadline
+        };
+        let effective_persist_timeout = if is_best_effort_companion {
+            (data_usage_persist_timeout() / 2)
+                .max(Duration::from_millis(200))
+                .min(Duration::from_secs(5))
+        } else {
+            data_usage_persist_timeout()
+        };
         // Display projections contain companion values and must never become
         // quota baselines, persisted observations, or publication receipts.
         if data_usage_info.usage_snapshot_admin_projection {
@@ -849,7 +884,7 @@ where
         if let Some(leader_epoch) = leader_epoch {
             data_usage_info.scanner_epoch = Some(leader_epoch);
         }
-        if remote_lease_expired(remote_lease_deadline) {
+        if remote_lease_expired(effective_lease_deadline) {
             outcome = DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded);
             break 'updates;
         }
@@ -985,6 +1020,9 @@ where
                 }
             };
             data_usage_info.usage_snapshot_authoritative_baseline = Some(authoritative.snapshot_identity());
+            if !certified_buckets && data_usage_info.usage_snapshot_rebuild_generation.is_none() {
+                data_usage_info.usage_snapshot_rebuild_generation = authoritative.usage_snapshot_rebuild_generation;
+            }
         }
 
         if !data_usage_info.is_complete_bucket_usage_snapshot()
@@ -1271,7 +1309,7 @@ where
                 );
                 break DataUsagePersistOutcome::Deferred(reason);
             }
-            if remote_lease_expired(remote_lease_deadline) {
+            if remote_lease_expired(effective_lease_deadline) {
                 break DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded);
             }
 
@@ -1293,11 +1331,12 @@ where
                 .await;
             }
             let done_save = Metrics::time(Metric::SaveUsage);
+            let scope_deadline = scanner_publication_scope_deadline(effective_persist_timeout, effective_lease_deadline);
             let (save_result, commit_state) = {
                 let publication_scope = storeapi
                     .scanner_data_usage_publication_commit_scope_with_release_flag(
                         publication_epoch_for_save,
-                        scanner_publication_scope_deadline(data_usage_persist_timeout(), remote_lease_deadline),
+                        scope_deadline,
                         remote_lease_tokens.clone(),
                         Arc::clone(&lease_release_safe),
                     )
@@ -1313,11 +1352,11 @@ where
                 } else {
                     None
                 };
-                if remote_lease_expired(remote_lease_deadline) {
+                if remote_lease_expired(effective_lease_deadline) {
                     done_save();
                     break DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded);
                 }
-                let save_result = crate::workload_admission::pace_scanner_cache_save_for_foreground(
+                let paced_save = crate::workload_admission::pace_scanner_cache_save_for_foreground(
                     &ctx,
                     box_usage_store_future(|| {
                         crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
@@ -1330,8 +1369,14 @@ where
                             publication_scope.clone(),
                         )
                     }),
-                )
-                .await;
+                );
+                let save_result = if is_best_effort_companion && publication_scope.is_none() {
+                    tokio::time::timeout_at(scope_deadline, paced_save)
+                        .await
+                        .unwrap_or_else(|_| Err(EcstoreError::other("best-effort companion observation timed out")))
+                } else {
+                    paced_save.await
+                };
                 drop(legacy_publication_admission);
                 if let Some(scope) = publication_scope {
                     let state = scope.wait_for_completion().await;
@@ -1623,6 +1668,23 @@ where
                 observation = proof.as_ref().map(|_| usage_snapshot_observation(&data_usage_info));
             }
         }
+        if (!observational || certified_buckets)
+            && matches!(
+                outcome,
+                DataUsagePersistOutcome::Saved
+                    | DataUsagePersistOutcome::AlreadyDurable
+                    | DataUsagePersistOutcome::PriorCycleDurable
+                    | DataUsagePersistOutcome::Current
+            )
+        {
+            committed_non_observational = Some((outcome, proof.take(), observation.take()));
+        }
+    }
+
+    if let Some((committed_outcome, committed_proof, committed_observation)) = committed_non_observational {
+        outcome = committed_outcome;
+        proof = committed_proof;
+        observation = committed_observation;
     }
 
     if !matches!(

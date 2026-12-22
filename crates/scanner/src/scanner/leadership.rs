@@ -198,6 +198,7 @@ pub(super) async fn initialize_usage_baseline_bootstrap(
 
 async fn cleanup_stale_pre_fence_observed_usage_snapshot(
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    fenced_authoritative: &DataUsageInfo,
     claimed_epoch: u64,
     read_epoch: u64,
     owns_fence: &impl Fn() -> bool,
@@ -210,7 +211,9 @@ async fn cleanup_stale_pre_fence_observed_usage_snapshot(
     let Ok(observed) = serde_json::from_slice::<DataUsageInfo>(&observed_data) else {
         return;
     };
-    if observed.scanner_epoch.is_some_and(|epoch| epoch >= claimed_epoch) {
+    if observed.scanner_epoch.is_some_and(|epoch| epoch >= claimed_epoch)
+        || rustfs_data_usage::observed_has_fenced_baseline_bucket_observations(&observed, fenced_authoritative)
+    {
         return;
     }
     let Some(_publication_admission) = scanner_publication_admission_for_epoch(storeapi.clone(), read_epoch).await else {
@@ -256,12 +259,39 @@ async fn cleanup_stale_pre_fence_observed_usage_snapshot(
 
 async fn finalize_fenced_scanner_usage_epoch(
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    fenced_authoritative: &DataUsageInfo,
     claimed_epoch: u64,
     read_epoch: u64,
     owns_fence: &impl Fn() -> bool,
 ) {
-    cleanup_stale_pre_fence_observed_usage_snapshot(storeapi, claimed_epoch, read_epoch, owns_fence).await;
+    cleanup_stale_pre_fence_observed_usage_snapshot(storeapi, fenced_authoritative, claimed_epoch, read_epoch, owns_fence).await;
     invalidate_data_usage_snapshot_cache().await;
+}
+
+fn rewrap_fenced_usage_observations(usage: &mut DataUsageInfo, claimed_epoch: u64) {
+    // A validated pre-marker legacy baseline needs an explicit complete
+    // identity before acquiring an epoch. Otherwise the v2 reader would
+    // reject the fenced value on its next startup.
+    if !usage.usage_snapshot_bootstrap_pending {
+        usage.usage_snapshot_complete = true;
+    }
+    let valid_observations: std::collections::HashSet<String> = usage
+        .usage_snapshot_bucket_observations
+        .iter()
+        .filter_map(|(bucket, observation)| {
+            let incarnation = observation.usage.bucket_incarnation.as_deref()?;
+            observation.matches_snapshot(usage, incarnation).then(|| bucket.clone())
+        })
+        .collect();
+    usage.scanner_epoch = Some(claimed_epoch);
+    let fenced_identity = usage.snapshot_identity();
+    usage
+        .usage_snapshot_bucket_observations
+        .retain(|bucket, _| valid_observations.contains(bucket));
+    for observation in usage.usage_snapshot_bucket_observations.values_mut() {
+        observation.snapshot_identity = fenced_identity;
+        observation.local_walk_started_at = None;
+    }
 }
 
 pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
@@ -313,18 +343,12 @@ pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
                 )));
             }
             Some(epoch) if epoch == claimed_epoch => {
-                finalize_fenced_scanner_usage_epoch(storeapi, claimed_epoch, read_epoch, &owns_fence).await;
+                finalize_fenced_scanner_usage_epoch(storeapi, &usage, claimed_epoch, read_epoch, &owns_fence).await;
                 return Ok(());
             }
             Some(_) | None => {}
         }
-        // A validated pre-marker legacy baseline needs an explicit complete
-        // identity before acquiring an epoch. Otherwise the v2 reader would
-        // reject the fenced value on its next startup.
-        if !usage.usage_snapshot_bootstrap_pending {
-            usage.usage_snapshot_complete = true;
-        }
-        usage.scanner_epoch = Some(claimed_epoch);
+        rewrap_fenced_usage_observations(&mut usage, claimed_epoch);
         let data = serde_json::to_vec(&usage)
             .map_err(|err| ScannerError::Other(format!("failed to encode scanner usage epoch fence: {err}")))?;
 
@@ -349,7 +373,7 @@ pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
             .and_then(|object_info| object_info.etag.as_deref())
             .is_some_and(|etag| !etag.is_empty())
         {
-            finalize_fenced_scanner_usage_epoch(storeapi, claimed_epoch, read_epoch, &owns_fence).await;
+            finalize_fenced_scanner_usage_epoch(storeapi, &usage, claimed_epoch, read_epoch, &owns_fence).await;
             return Ok(());
         }
 
@@ -361,7 +385,7 @@ pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
                 decode_usage_snapshot_for_epoch_fence(&persisted, DATA_USAGE_OBJ_NAME_PATH.as_str(), allow_bootstrap_pending)?;
             match persisted.scanner_epoch {
                 Some(epoch) if epoch == claimed_epoch => {
-                    finalize_fenced_scanner_usage_epoch(storeapi, claimed_epoch, read_epoch, &owns_fence).await;
+                    finalize_fenced_scanner_usage_epoch(storeapi, &persisted, claimed_epoch, read_epoch, &owns_fence).await;
                     return Ok(());
                 }
                 Some(epoch) if epoch > claimed_epoch => {
@@ -677,4 +701,95 @@ pub(super) async fn record_scanner_leader_lock_lost(message: &'static str) {
         reason = message,
         "Scanner leader lock lost"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustfs_data_usage::{
+        BucketUsageCertification, BucketUsageInfo, DATA_USAGE_BUCKET_OBSERVATION_VERSION, DataUsageBucketObservation,
+        DataUsageBucketObservationSource, DataUsageSnapshotSetState,
+    };
+    use std::collections::HashMap;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn epoch_fence_rewraps_valid_bucket_observations_and_clears_local_walk_window() {
+        let completed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+        let walk_started_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let plan = [5_u8; 32];
+        let hot_id = "11111111-1111-4111-8111-111111111111".to_string();
+        let bad_id = "22222222-2222-4222-8222-222222222222".to_string();
+        let mut cold = BucketUsageInfo {
+            objects_count: 1,
+            size: 10,
+            ..Default::default()
+        };
+        cold.certify(BucketUsageCertification {
+            epoch: 3,
+            cycle: 7,
+            certified_at: completed_at,
+        });
+        let mut root = DataUsageInfo {
+            last_update: Some(completed_at),
+            scanner_epoch: Some(3),
+            scanner_cycle: Some(7),
+            usage_snapshot_complete: true,
+            usage_snapshot_converged: Some(false),
+            usage_snapshot_pending_buckets: vec!["hot".into(), "stale".into()],
+            usage_snapshot_pending_bucket_count: 2,
+            buckets_count: 1,
+            buckets_usage: HashMap::from([("cold".into(), cold)]),
+            bucket_sizes: HashMap::from([("cold".into(), 10)]),
+            usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+                pool_index: 0,
+                set_index: 0,
+                scanner_epoch: Some(3),
+                scanner_cycle: Some(7),
+                scan_plan_digest: Some(plan),
+                complete: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut hot_usage = BucketUsageInfo {
+            bucket_incarnation: Some(hot_id.clone()),
+            objects_count: 42,
+            size: 4200,
+            ..Default::default()
+        };
+        hot_usage.mark_observed();
+        let valid_obs = DataUsageBucketObservation {
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: hot_usage,
+            snapshot_identity: root.snapshot_identity(),
+            completed_at,
+            local_walk_started_at: Some(walk_started_at),
+            sources: vec![DataUsageBucketObservationSource {
+                pool_index: 0,
+                set_index: 0,
+                bucket_incarnation: hot_id.clone(),
+                scanner_epoch: 3,
+                scanner_cycle: 7,
+                scan_plan_digest: plan,
+                started_plan: plan,
+                requested_plan: plan,
+                completed_at,
+            }],
+        };
+        let mut stale_obs = valid_obs.clone();
+        stale_obs.usage.bucket_incarnation = Some(bad_id);
+        stale_obs.snapshot_identity.scanner_epoch = Some(2);
+        root.usage_snapshot_bucket_observations.insert("hot".into(), valid_obs);
+        root.usage_snapshot_bucket_observations.insert("stale".into(), stale_obs);
+
+        rewrap_fenced_usage_observations(&mut root, 4);
+
+        assert_eq!(root.scanner_epoch, Some(4));
+        assert!(!root.usage_snapshot_bucket_observations.contains_key("stale"));
+        let rewrapped = &root.usage_snapshot_bucket_observations["hot"];
+        assert_eq!(rewrapped.snapshot_identity, root.snapshot_identity());
+        assert_eq!(rewrapped.local_walk_started_at, None);
+        assert!(rewrapped.matches_snapshot(&root, &hot_id));
+    }
 }
