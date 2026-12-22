@@ -46,7 +46,7 @@ mod jetstream;
 mod publish_error;
 mod validation;
 
-use jetstream::{CachedJetStreamContext, drain_jetstream_context};
+use jetstream::{CachedJetStreamContext, clients_share_connection, drain_jetstream_context, retire_jetstream_context};
 use publish_error::{classify_nats_flush_error, classify_nats_publish_error};
 
 pub(crate) use jetstream::resolve_dedup_id;
@@ -233,6 +233,8 @@ pub async fn connect_nats(args: &NATSArgs) -> Result<async_nats::Client, TargetE
         .map_err(|e| TargetError::Network(format!("Failed to connect to NATS server: {e}")))
 }
 
+/// Lock order for the target's shared state: `client` -> `client_generation` -> `jetstream_context`.
+/// Every path that needs more than one of these locks acquires them in this order.
 pub struct NATSTarget<E>
 where
     E: PluginEvent,
@@ -240,6 +242,14 @@ where
     id: TargetID,
     args: NATSArgs,
     client: Arc<Mutex<Option<async_nats::Client>>>,
+    /// TLS generation of the client currently cached in `client` on the adapter-managed path. Kept
+    /// beside the client so a pre-publish rotation (applied before the coordinator publishes its
+    /// state) is not downgraded, and a stale cached client is replaced once the published generation
+    /// advances.
+    client_generation: Arc<Mutex<Option<TargetTlsGeneration>>>,
+    /// Set once close begins, retiring the target for adapter-managed re-seeding. A closed target
+    /// must not re-cache the draining client from the adapter's still-published material.
+    closed: Arc<AtomicBool>,
     /// Cached JetStream context, one per target shared across clones so a single acker and semaphore
     /// serve every clone. Read out under the lock before each publish await, never held across it.
     /// Carries the stream-validation verdict for the bound connection.
@@ -264,6 +274,8 @@ where
             id: self.id.clone(),
             args: self.args.clone(),
             client: Arc::clone(&self.client),
+            client_generation: Arc::clone(&self.client_generation),
+            closed: Arc::clone(&self.closed),
             jetstream_context: Arc::clone(&self.jetstream_context),
             tls_state: Arc::clone(&self.tls_state),
             tls_adapter: self.tls_adapter.clone(),
@@ -299,6 +311,8 @@ where
             id: target_id,
             args,
             client: Arc::new(Mutex::new(None)),
+            client_generation: Arc::new(Mutex::new(None)),
+            closed: Arc::new(AtomicBool::new(false)),
             jetstream_context: Arc::new(Mutex::new(None)),
             tls_state: Arc::new(parking_lot::Mutex::new(TargetTlsState::default())),
             tls_adapter: None,
@@ -310,19 +324,80 @@ where
     }
 
     async fn invalidate_cached_client_connection(&self) {
-        *self.client.lock().await = None;
+        let previous_context = {
+            let mut client_guard = self.client.lock().await;
+            let mut generation_guard = self.client_generation.lock().await;
+            let previous_context = self.jetstream_context.lock().await.take();
+            *client_guard = None;
+            *generation_guard = None;
+            previous_context
+        };
+        retire_jetstream_context(previous_context.map(|cached| cached.context));
+    }
+
+    /// Clears the cached client and its JetStream context only when the cached client shares the
+    /// connection that failed. A connectivity failure on an older in-flight client must not discard
+    /// a client installed by a concurrent rotation. Returns true when the cache was cleared.
+    async fn invalidate_cached_client_if_failed(&self, failed_client: &async_nats::Client) -> bool {
+        let (cleared, previous_context) = {
+            let mut client_guard = self.client.lock().await;
+            let mut generation_guard = self.client_generation.lock().await;
+            let failed_cached_client = client_guard
+                .as_ref()
+                .is_some_and(|cached| clients_share_connection(cached, failed_client));
+            if !failed_cached_client {
+                (false, None)
+            } else {
+                let previous_context = self.jetstream_context.lock().await.take();
+                *client_guard = None;
+                *generation_guard = None;
+                (true, previous_context)
+            }
+        };
+        retire_jetstream_context(previous_context.map(|cached| cached.context));
+        cleared
     }
 
     async fn get_or_connect(&self) -> Result<async_nats::Client, TargetError> {
-        // Adapter-managed path: use the material directly from the TLS reload adapter.
+        // Adapter-managed path: serve the client installed by the last rotation, refreshing it only
+        // when the coordinator publishes a newer generation than the cached one. Preserving a newer
+        // cached generation covers the window between apply_tls_material and the coordinator's
+        // publication store, so a stale published snapshot cannot downgrade the rotated client.
         if let Some(adapter) = &self.tls_adapter {
-            let client: async_nats::Client = (*adapter.current_material()).clone();
+            let (client, previous_context) = {
+                let mut client_guard = self.client.lock().await;
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(TargetError::NotConnected);
+                }
+                let published = adapter.runtime_state().current.load();
+                let published_generation = published.generation;
+                let published_client: async_nats::Client = (*published.material).clone();
+                drop(published);
 
-            // Ensure the client is also stored locally so that close() can drain it.
-            {
-                let mut guard = self.client.lock().await;
-                *guard = Some(client.clone());
-            }
+                let mut generation_guard = self.client_generation.lock().await;
+                let cached_generation = *generation_guard;
+                let cached_client = client_guard.as_ref().cloned();
+                if let Some(cached_client) = cached_client {
+                    let published_is_newer = cached_generation.is_none_or(|generation| published_generation > generation);
+                    if published_is_newer && !clients_share_connection(&cached_client, &published_client) {
+                        let previous_context = self.jetstream_context.lock().await.take();
+                        *client_guard = Some(published_client.clone());
+                        *generation_guard = Some(published_generation);
+                        (published_client, previous_context)
+                    } else {
+                        if published_is_newer {
+                            *generation_guard = Some(published_generation);
+                        }
+                        (cached_client, None)
+                    }
+                } else {
+                    let previous_context = self.jetstream_context.lock().await.take();
+                    *client_guard = Some(published_client.clone());
+                    *generation_guard = Some(published_generation);
+                    (published_client, previous_context)
+                }
+            };
+            retire_jetstream_context(previous_context.map(|cached| cached.context));
             return Ok(client);
         }
 
@@ -374,7 +449,7 @@ where
             self.tls_state.lock().refresh(next_fingerprint);
         }
 
-        drain_jetstream_context(previous_context.map(|cached| cached.context)).await;
+        retire_jetstream_context(previous_context.map(|cached| cached.context));
         Ok(shared)
     }
 
@@ -401,8 +476,10 @@ where
     }
 
     async fn send_body(&self, body: Vec<u8>) -> Result<(), TargetError> {
+        let mut failed_client: Option<async_nats::Client> = None;
         let result = with_delivery_deadline(NATS_CORE_DELIVERY_TIMEOUT, "NATS delivery", async {
             let client = self.get_or_connect().await?;
+            failed_client = Some(client.clone());
             client
                 .publish(self.args.subject.clone(), body.into())
                 .await
@@ -417,8 +494,13 @@ where
 
         if let Err(err) = result {
             if is_connectivity_error(&err) {
-                self.invalidate_cached_client_connection().await;
-                self.connected.store(false, Ordering::SeqCst);
+                let invalidated = match failed_client.as_ref() {
+                    Some(client) => self.invalidate_cached_client_if_failed(client).await,
+                    None => false,
+                };
+                if invalidated || failed_client.is_none() {
+                    self.connected.store(false, Ordering::SeqCst);
+                }
             }
             return Err(err);
         }
@@ -492,10 +574,18 @@ where
 
     async fn close(&self) -> Result<(), TargetError> {
         // Drain the cached context's in-flight acks before dropping it so the async-nats acker exits.
-        // Drain the context before the client, since the acker rides the client connection.
-        let context = {
-            let mut guard = self.jetstream_context.lock().await;
-            guard.take()
+        // Take the context and client under the module lock order so a concurrent context build
+        // cannot re-cache a context after close has cleared it. Mark the target closed while holding
+        // the client lock so the adapter path cannot re-seed the draining client from either side of
+        // the lock.
+        let (context, client) = {
+            let mut client_guard = self.client.lock().await;
+            self.closed.store(true, Ordering::Release);
+            let mut generation_guard = self.client_generation.lock().await;
+            let context = self.jetstream_context.lock().await.take();
+            let client = client_guard.take();
+            *generation_guard = None;
+            (context, client)
         };
         // Bound the drain by the ack timeout so an unresponsive broker cannot stall close. On elapse
         // the client drain below still runs.
@@ -505,11 +595,6 @@ where
         {
             warn!(target_id = %self.id, "Timed out draining JetStream acks on close, proceeding to close the client");
         }
-
-        let client = {
-            let mut guard = self.client.lock().await;
-            guard.take()
-        };
         self.tls_state.lock().reset();
         self.connected.store(false, Ordering::SeqCst);
         if let Some(client) = client {
@@ -624,12 +709,22 @@ where
 
     async fn apply_tls_material(
         &self,
-        _generation: TargetTlsGeneration,
+        generation: TargetTlsGeneration,
         material: Arc<Self::Material>,
         _mode: ReloadApplyMode,
     ) -> Result<(), TargetError> {
-        let mut guard = self.client.lock().await;
-        *guard = Some((*material).clone());
+        let previous_context = {
+            let mut guard = self.client.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TargetError::NotConnected);
+            }
+            let mut generation_guard = self.client_generation.lock().await;
+            let previous_context = self.jetstream_context.lock().await.take();
+            *guard = Some((*material).clone());
+            *generation_guard = Some(generation);
+            previous_context
+        };
+        retire_jetstream_context(previous_context.map(|cached| cached.context));
         Ok(())
     }
 
@@ -682,11 +777,21 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) async fn lazy_nats_client() -> async_nats::Client {
+        async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .expect("retry_on_initial_connect returns without a live server")
+    }
+
     pub(crate) fn nats_target(args: NATSArgs) -> NATSTarget<String> {
         NATSTarget::<String> {
             id: TargetID::new("test-target".to_string(), ChannelTargetType::Nats.as_str().to_string()),
             args,
             client: Arc::new(Mutex::new(None)),
+            client_generation: Arc::new(Mutex::new(None)),
+            closed: Arc::new(AtomicBool::new(false)),
             jetstream_context: Arc::new(Mutex::new(None)),
             tls_state: Arc::new(parking_lot::Mutex::new(TargetTlsState::default())),
             tls_adapter: None,
@@ -779,6 +884,8 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Target;
+    use crate::runtime::tls::{TargetTlsPublishedState, TargetTlsReloadCoordinator, config::TlsReloadOptions};
     use crate::target::REDACTED_SECRET;
     use crate::target::nats::test_support::*;
 
@@ -875,6 +982,575 @@ mod tests {
             !msg.contains("needs the websockets feature"),
             "async-nats must be built with the websockets feature enabled, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn invalidation_clears_the_cached_client_and_jetstream_context() {
+        let client = lazy_nats_client().await;
+        let target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        let context = async_nats::jetstream::new(client.clone());
+        *target.client.lock().await = Some(client);
+        *target.client_generation.lock().await = Some(TargetTlsGeneration(1));
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(context.clone()));
+
+        target.invalidate_cached_client_connection().await;
+
+        assert!(target.client.lock().await.is_none(), "the failed connection is dropped");
+        assert_eq!(
+            *target.client_generation.lock().await,
+            None,
+            "the generation bound to the dropped connection is cleared"
+        );
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "the context bound to the dropped connection is cleared"
+        );
+        tokio::time::timeout(Duration::from_secs(1), context.wait_for_acks())
+            .await
+            .expect("the cleared context was drained before invalidation returned");
+    }
+
+    #[tokio::test]
+    async fn tls_material_replacement_clears_and_rebinds_the_cached_jetstream_context() {
+        let target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        let fingerprint = build_target_tls_fingerprint("", "", "").await.expect("fingerprint builds");
+        target.tls_state.lock().refresh(fingerprint);
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        let old_context = async_nats::jetstream::new(old_client.clone());
+        *target.client.lock().await = Some(old_client);
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(old_context.clone()));
+
+        <NATSTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(new_client.clone()),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("apply succeeds");
+
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "the context bound to the old connection is cleared on rotation"
+        );
+        tokio::time::timeout(Duration::from_secs(1), old_context.wait_for_acks())
+            .await
+            .expect("the old context was drained during apply");
+        let stored_client = target.client.lock().await.clone().expect("the new client is cached");
+        assert!(
+            clients_share_connection(&stored_client, &new_client),
+            "the rotated material becomes the cached client"
+        );
+        assert_eq!(
+            *target.client_generation.lock().await,
+            Some(TargetTlsGeneration(2)),
+            "the applied generation is recorded beside the cached client"
+        );
+
+        let cached = target
+            .jetstream_context()
+            .await
+            .expect("the context rebuilds from the new client");
+        assert!(
+            clients_share_connection(&cached.context.client(), &new_client),
+            "the rebuilt context is bound to the rotated client"
+        );
+    }
+
+    #[tokio::test]
+    async fn jetstream_context_rebuilds_when_the_cached_client_changed() {
+        let target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        let fingerprint = build_target_tls_fingerprint("", "", "").await.expect("fingerprint builds");
+        target.tls_state.lock().refresh(fingerprint);
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        let old_context = async_nats::jetstream::new(old_client.clone());
+        *target.client.lock().await = Some(new_client.clone());
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(old_context.clone()));
+
+        let cached = target
+            .jetstream_context()
+            .await
+            .expect("a context builds for the current client");
+
+        assert!(
+            clients_share_connection(&cached.context.client(), &new_client),
+            "the cached context is rebound to the current client"
+        );
+        assert!(
+            !clients_share_connection(&cached.context.client(), &old_client),
+            "the stale context bound to the previous client is not returned"
+        );
+        tokio::time::timeout(Duration::from_secs(1), old_context.wait_for_acks())
+            .await
+            .expect("the stale context was drained when replaced");
+    }
+
+    #[tokio::test]
+    async fn concurrent_jetstream_context_build_cannot_evict_a_rotated_context() {
+        let target = Arc::new(nats_target(jetstream_args(TargetType::NotifyEvent)));
+        let fingerprint = build_target_tls_fingerprint("", "", "").await.expect("fingerprint builds");
+        target.tls_state.lock().refresh(fingerprint);
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        *target.client.lock().await = Some(old_client.clone());
+
+        // Hold the context lock so a context build that already obtained the old client waits on it.
+        let held_context = target.jetstream_context.lock().await;
+        let build_target = Arc::clone(&target);
+        let build = tokio::spawn(async move { build_target.jetstream_context().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if target.client.try_lock().is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a context build holds the client lock while waiting for the context lock");
+
+        let rotate_target = Arc::clone(&target);
+        let rotate_client = new_client.clone();
+        let rotate = tokio::spawn(async move {
+            <NATSTarget<String> as ReloadableTargetTls>::apply_tls_material(
+                &*rotate_target,
+                TargetTlsGeneration(2),
+                Arc::new(rotate_client),
+                ReloadApplyMode::Lazy,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            target.client.try_lock().is_err(),
+            "a context build holds the client lock while waiting for the context lock, so rotation serializes behind it"
+        );
+        drop(held_context);
+
+        let built = build.await.expect("build task joins").expect("context builds");
+        rotate.await.expect("rotation task joins").expect("rotation applies");
+        assert!(
+            clients_share_connection(&built.context.client(), &old_client),
+            "the build that started before rotation kept the client it read"
+        );
+        let cached_client = target.client.lock().await.clone().expect("a client is cached");
+        assert!(clients_share_connection(&cached_client, &new_client), "the rotated client stays cached");
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "rotation after the build clears the older context instead of it evicting the rotated state"
+        );
+        let rebuilt = target
+            .jetstream_context()
+            .await
+            .expect("the context rebuilds from the rotated client");
+        assert!(clients_share_connection(&rebuilt.context.client(), &new_client));
+    }
+
+    struct StaticNatsTlsTarget {
+        client: async_nats::Client,
+    }
+
+    #[async_trait]
+    impl ReloadableTargetTls for StaticNatsTlsTarget {
+        type Material = async_nats::Client;
+
+        fn tls_input_set(&self) -> TargetTlsInputSet {
+            TargetTlsInputSet {
+                ca_path: String::new(),
+                client_cert_path: String::new(),
+                client_key_path: String::new(),
+                target_label: "nats:adapter-race-test".to_string(),
+            }
+        }
+
+        async fn build_tls_material(&self) -> Result<Self::Material, TargetError> {
+            Ok(self.client.clone())
+        }
+
+        async fn apply_tls_material(
+            &self,
+            _generation: TargetTlsGeneration,
+            _material: Arc<Self::Material>,
+            _mode: ReloadApplyMode,
+        ) -> Result<(), TargetError> {
+            Ok(())
+        }
+
+        async fn validate_tls_files(&self) -> Result<(), TargetError> {
+            Ok(())
+        }
+    }
+
+    async fn register_static_nats_adapter(
+        coordinator: &TargetTlsReloadCoordinator,
+        client: async_nats::Client,
+    ) -> TlsReloadAdapter<async_nats::Client> {
+        TlsReloadAdapter::try_register(Arc::new(StaticNatsTlsTarget { client }), TlsReloadOptions::default(), coordinator)
+            .await
+            .expect("fake adapter target registers")
+    }
+
+    fn publish_adapter_generation(
+        adapter: &TlsReloadAdapter<async_nats::Client>,
+        generation: TargetTlsGeneration,
+        client: async_nats::Client,
+    ) {
+        let runtime_state = adapter.runtime_state();
+        let fingerprint = runtime_state.current.load().fingerprint.clone();
+        runtime_state.current.store(Arc::new(TargetTlsPublishedState {
+            generation,
+            fingerprint,
+            material: Arc::new(client),
+            loaded_at_unix_ms: 0,
+        }));
+    }
+
+    #[tokio::test]
+    async fn adapter_get_or_connect_never_overwrites_a_rotated_client_with_stale_material() {
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = register_static_nats_adapter(&coordinator, old_client.clone()).await;
+        let mut target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        target.tls_adapter = Some(adapter.clone());
+        *target.client.lock().await = Some(new_client.clone());
+        *target.client_generation.lock().await = Some(TargetTlsGeneration(2));
+        let new_context = async_nats::jetstream::new(new_client.clone());
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(new_context.clone()));
+
+        let served = target
+            .get_or_connect()
+            .await
+            .expect("adapter-managed checkout serves the cached client");
+        assert!(
+            clients_share_connection(&served, &new_client),
+            "checkout serves the rotated client instead of the previous published material"
+        );
+        let stored = target.client.lock().await.clone().expect("a client stays cached");
+        assert!(
+            clients_share_connection(&stored, &new_client),
+            "stale material must not overwrite the rotated client"
+        );
+        assert_eq!(*target.client_generation.lock().await, Some(TargetTlsGeneration(2)));
+        assert!(
+            target.jetstream_context.lock().await.is_some(),
+            "a warm checkout must not evict the cached JetStream context"
+        );
+        adapter.unregister(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_get_or_connect_refreshes_a_stale_client_when_the_published_generation_advances() {
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = register_static_nats_adapter(&coordinator, old_client.clone()).await;
+        let mut target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        target.tls_adapter = Some(adapter.clone());
+
+        let seeded = target.get_or_connect().await.expect("checkout seeds from published material");
+        assert!(clients_share_connection(&seeded, &old_client));
+        assert_eq!(*target.client_generation.lock().await, Some(TargetTlsGeneration(1)));
+        let old_context = target
+            .jetstream_context()
+            .await
+            .expect("the context builds for the seeded client");
+        assert!(clients_share_connection(&old_context.context.client(), &old_client));
+
+        publish_adapter_generation(&adapter, TargetTlsGeneration(2), new_client.clone());
+
+        let refreshed = target
+            .get_or_connect()
+            .await
+            .expect("checkout refreshes to the newer published generation");
+        assert!(
+            clients_share_connection(&refreshed, &new_client),
+            "an older cached client must not pin once the published generation advances"
+        );
+        assert_eq!(*target.client_generation.lock().await, Some(TargetTlsGeneration(2)));
+        let stored = target.client.lock().await.clone().expect("a client is cached");
+        assert!(clients_share_connection(&stored, &new_client));
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "the context bound to the stale client is retired on refresh"
+        );
+        tokio::time::timeout(Duration::from_secs(1), old_context.context.wait_for_acks())
+            .await
+            .expect("the retired context drains");
+        let rebuilt = target
+            .jetstream_context()
+            .await
+            .expect("the context rebuilds from the refreshed client");
+        assert!(clients_share_connection(&rebuilt.context.client(), &new_client));
+        adapter.unregister(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn adapter_get_or_connect_preserves_a_pre_publish_rotated_client() {
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = register_static_nats_adapter(&coordinator, old_client.clone()).await;
+        let mut target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        target.tls_adapter = Some(adapter.clone());
+        let seeded = target.get_or_connect().await.expect("checkout seeds from published material");
+        assert!(clients_share_connection(&seeded, &old_client));
+
+        <NATSTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(new_client.clone()),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect("rotation applies before publication");
+        let rotated_context = CachedJetStreamContext::new(async_nats::jetstream::new(new_client.clone()));
+        *target.jetstream_context.lock().await = Some(rotated_context);
+        assert_eq!(adapter.generation(), 1, "the coordinator has not published generation 2 yet");
+        assert_eq!(*target.client_generation.lock().await, Some(TargetTlsGeneration(2)));
+
+        let invalidated = target.invalidate_cached_client_if_failed(&old_client).await;
+        assert!(
+            !invalidated,
+            "a failure on the pre-rotation client must not clear the applied client before publication"
+        );
+
+        let served = target
+            .get_or_connect()
+            .await
+            .expect("checkout serves the pre-publish rotated client");
+        assert!(
+            clients_share_connection(&served, &new_client),
+            "the stale published snapshot must not downgrade the pre-publish client"
+        );
+        assert_eq!(*target.client_generation.lock().await, Some(TargetTlsGeneration(2)));
+        let stored = target.client.lock().await.clone().expect("a client is cached");
+        assert!(clients_share_connection(&stored, &new_client));
+        assert!(
+            target.jetstream_context.lock().await.is_some(),
+            "a pre-publish checkout keeps the context bound to the rotated client"
+        );
+
+        publish_adapter_generation(&adapter, TargetTlsGeneration(2), new_client.clone());
+        let after_publish = target.get_or_connect().await.expect("checkout after publication");
+        assert!(clients_share_connection(&after_publish, &new_client));
+        assert_eq!(*target.client_generation.lock().await, Some(TargetTlsGeneration(2)));
+        assert!(
+            target.jetstream_context.lock().await.is_some(),
+            "publishing the same generation keeps the warm rotated context"
+        );
+        adapter.unregister(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn failed_send_on_a_retired_client_preserves_the_rotated_client() {
+        let old_client = lazy_nats_client().await;
+        let new_client = lazy_nats_client().await;
+        let target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        let new_context = async_nats::jetstream::new(new_client.clone());
+        *target.client.lock().await = Some(new_client.clone());
+        *target.client_generation.lock().await = Some(TargetTlsGeneration(2));
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(new_context.clone()));
+
+        let invalidated = target.invalidate_cached_client_if_failed(&old_client).await;
+        assert!(!invalidated, "the failure of a retired connection must not clear the rotated cache");
+        let stored = target.client.lock().await.clone().expect("the rotated client stays cached");
+        assert!(clients_share_connection(&stored, &new_client));
+        assert_eq!(*target.client_generation.lock().await, Some(TargetTlsGeneration(2)));
+        let context = target
+            .jetstream_context
+            .lock()
+            .await
+            .clone()
+            .expect("the context bound to the rotated client stays cached");
+        assert!(clients_share_connection(&context.context.client(), &new_client));
+
+        let invalidated = target.invalidate_cached_client_if_failed(&new_client).await;
+        assert!(invalidated, "the failure of the cached connection clears the cache");
+        assert!(target.client.lock().await.is_none(), "the failed client is dropped");
+        assert_eq!(*target.client_generation.lock().await, None, "the retired generation is cleared");
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "the context bound to the failed client is cleared"
+        );
+        tokio::time::timeout(Duration::from_secs(1), new_context.wait_for_acks())
+            .await
+            .expect("the cleared context drains");
+    }
+
+    #[tokio::test]
+    async fn close_prevents_adapter_get_or_connect_from_reseeding_after_it_returns() {
+        let client = lazy_nats_client().await;
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = register_static_nats_adapter(&coordinator, client).await;
+        let mut target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        target.tls_adapter = Some(adapter.clone());
+
+        target.close().await.expect("close succeeds");
+        let err = target
+            .get_or_connect()
+            .await
+            .expect_err("a closed adapter target must not seed from adapter material");
+        assert!(
+            matches!(err, TargetError::NotConnected),
+            "the closed target reports NotConnected, got {err:?}"
+        );
+        assert!(target.client.lock().await.is_none(), "close leaves no client cached");
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "close leaves no JetStream context cached"
+        );
+
+        let replacement = lazy_nats_client().await;
+        let err = <NATSTarget<String> as ReloadableTargetTls>::apply_tls_material(
+            &target,
+            TargetTlsGeneration(2),
+            Arc::new(replacement),
+            ReloadApplyMode::Lazy,
+        )
+        .await
+        .expect_err("a closed adapter target rejects rotation material");
+        assert!(
+            matches!(err, TargetError::NotConnected),
+            "the closed target reports NotConnected, got {err:?}"
+        );
+        assert!(target.client.lock().await.is_none(), "rotation cannot cache a client after close");
+        adapter.unregister(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn close_prevents_adapter_get_or_connect_from_reseeding_the_draining_client() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let handshake = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept lazy client connection");
+            std::future::pending::<()>().await;
+        });
+        let old_client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect(format!("nats://{address}"))
+            .await
+            .expect("lazy client returns before the server handshake completes");
+        let old_context = async_nats::jetstream::new(old_client.clone());
+        let pending_ack = old_context
+            .publish("rustfs.events", "payload".into())
+            .await
+            .expect("the publish queues on the lazy connection");
+        drop(pending_ack);
+        tokio::time::timeout(Duration::from_millis(50), old_context.wait_for_acks())
+            .await
+            .expect_err("the dropped ack parks a permit until the acker timeout");
+
+        let coordinator = TargetTlsReloadCoordinator::new();
+        let adapter = register_static_nats_adapter(&coordinator, old_client.clone()).await;
+        let mut target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        target.tls_adapter = Some(adapter.clone());
+        let target = Arc::new(target);
+        *target.client.lock().await = Some(old_client);
+        *target.client_generation.lock().await = Some(TargetTlsGeneration(1));
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(old_context));
+
+        let close_target = Arc::clone(&target);
+        let close = tokio::spawn(async move { close_target.close().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if target.closed.load(Ordering::Acquire) && target.client.lock().await.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("close takes the cached client and starts draining");
+        assert!(!close.is_finished(), "close is waiting for the pending JetStream ack drain");
+
+        let err = target
+            .get_or_connect()
+            .await
+            .expect_err("a closing adapter target must not re-seed from adapter material");
+        assert!(
+            matches!(err, TargetError::NotConnected),
+            "the closed target reports NotConnected, got {err:?}"
+        );
+        assert!(target.client.lock().await.is_none(), "the draining client is not re-cached");
+        assert_eq!(*target.client_generation.lock().await, None, "the retired generation stays cleared");
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "no JetStream context is cached after close begins"
+        );
+        let err = target
+            .jetstream_context()
+            .await
+            .err()
+            .expect("a closing adapter target refuses a JetStream context");
+        assert!(
+            matches!(err, TargetError::NotConnected),
+            "the closed target reports NotConnected, got {err:?}"
+        );
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "no acker context spawns after close begins"
+        );
+
+        close.abort();
+        let _ = close.await;
+        handshake.abort();
+        adapter.unregister(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn rotation_does_not_wait_for_in_flight_jetstream_acks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let handshake = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept lazy client connection");
+            std::future::pending::<()>().await;
+        });
+        let old_client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect(format!("nats://{address}"))
+            .await
+            .expect("lazy client returns before the server handshake completes");
+        let old_context = async_nats::jetstream::new(old_client.clone());
+        let pending_ack = old_context
+            .publish("rustfs.events", "payload".into())
+            .await
+            .expect("the publish queues on the lazy connection");
+        drop(pending_ack);
+        tokio::time::timeout(Duration::from_millis(50), old_context.wait_for_acks())
+            .await
+            .expect_err("the dropped ack future parks a permit until the acker timeout");
+
+        let target = nats_target(jetstream_args(TargetType::NotifyEvent));
+        let fingerprint = build_target_tls_fingerprint("", "", "").await.expect("fingerprint builds");
+        target.tls_state.lock().refresh(fingerprint);
+        *target.client.lock().await = Some(old_client);
+        *target.jetstream_context.lock().await = Some(CachedJetStreamContext::new(old_context));
+        let new_client = lazy_nats_client().await;
+
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            <NATSTarget<String> as ReloadableTargetTls>::apply_tls_material(
+                &target,
+                TargetTlsGeneration(2),
+                Arc::new(new_client),
+                ReloadApplyMode::Lazy,
+            ),
+        )
+        .await
+        .expect("rotation returns without waiting for pending acks")
+        .expect("rotation applies");
+        assert!(
+            target.jetstream_context.lock().await.is_none(),
+            "the retired context is taken from the cache"
+        );
+        handshake.abort();
     }
 
     #[tokio::test]
