@@ -832,8 +832,50 @@ where
     let mut proof = None;
     let mut observation = None;
     let mut next_baseline = initial_baseline;
+    let mut committed_higher_priority: Option<DataUsagePublicationResult> = None;
+    let mut prev_was_higher_priority = false;
 
     'updates: while let Some(mut data_usage_info) = receiver.recv().await {
+        let is_best_effort_observation =
+            data_usage_info.usage_snapshot_observational && data_usage_info.usage_snapshot_certified_buckets.is_none();
+        if std::mem::take(&mut prev_was_higher_priority) {
+            if !matches!(
+                outcome,
+                DataUsagePersistOutcome::Saved
+                    | DataUsagePersistOutcome::AlreadyDurable
+                    | DataUsagePersistOutcome::PriorCycleDurable
+            ) {
+                observation = None;
+            }
+            committed_higher_priority = Some(DataUsagePublicationResult {
+                outcome,
+                proof: proof.take(),
+                observation: observation.take(),
+            });
+        }
+        // When a certified or authoritative update already ran in this drain, a
+        // trailing display-only observation is strictly best-effort: abort if
+        // the higher-priority write failed, or yield before consuming the
+        // remaining remote publication lease margin.
+        if !is_best_effort_observation {
+            committed_higher_priority = None;
+            prev_was_higher_priority = true;
+        } else if let Some(ref committed) = committed_higher_priority {
+            if !matches!(
+                committed.outcome(),
+                DataUsagePersistOutcome::Saved
+                    | DataUsagePersistOutcome::AlreadyDurable
+                    | DataUsagePersistOutcome::PriorCycleDurable
+                    | DataUsagePersistOutcome::Current
+            ) {
+                break 'updates;
+            }
+            if remote_lease_deadline.is_some_and(|deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now()) <= Duration::from_millis(250)
+            }) {
+                break 'updates;
+            }
+        }
         proof = None;
         observation = None;
         let _activity_guard = ScannerActivityGuard::new();
@@ -1623,6 +1665,10 @@ where
                 observation = proof.as_ref().map(|_| usage_snapshot_observation(&data_usage_info));
             }
         }
+    }
+
+    if let Some(committed) = committed_higher_priority {
+        return committed;
     }
 
     if !matches!(

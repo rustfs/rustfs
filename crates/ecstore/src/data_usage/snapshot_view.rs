@@ -122,7 +122,7 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     // Check initial eligibility on unfiltered durable history. A timed-out or
     // unauthorized identity must never turn an existing row into a first scan.
     let mut initial_scan_progress = if history_available && initial_snapshot_available(&raw, source) {
-        scan_progress::load_initial_bucket_scan_progress(store.clone(), buckets, &raw).await
+        scan_progress::load_initial_bucket_scan_progress(store.clone(), buckets, &raw, &incarnations).await
     } else {
         HashMap::new()
     };

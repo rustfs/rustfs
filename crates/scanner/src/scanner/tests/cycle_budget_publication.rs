@@ -1033,5 +1033,142 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
     assert_eq!(view.observed_buckets[hot].objects, 3);
     assert_eq!(view.observed_buckets[hot].size, 15);
     assert_eq!(view.unmeasured_buckets, vec![hot.to_string()]);
+
+    // Verify the mixed-cycle failure & lease-budget paths using the real
+    // primary, certified-buckets sidecar, and display-only observation payloads
+    // produced above: certified updates must retain priority under a tight
+    // publication lease, a post-certified route deferral, or an observation
+    // write error, while a certified write failure must never be masked by a
+    // trailing observation.
+    let primary_bytes = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .await
+        .expect("read primary baseline");
+    let primary_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBJ_NAME_PATH.as_str());
+    let certified_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH.as_str());
+    let observed_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str());
+
+    // Case 1: Tight publication lease headroom (< 250ms left after certified commit)
+    // commits the certified sidecar and skips the trailing best-effort observation
+    // before expiring the lease.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let tight_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), Some(tight_deadline), None),
+                || async { None },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
+        assert!(
+            !mem.objects.lock().await.contains_key(&observed_key),
+            "trailing best-effort observation must yield when lease headroom is nearly exhausted"
+        );
+    }
+
+    // Case 2: Route probe defers immediately after the certified sidecar commits.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let probe_mem = mem.clone();
+        let certified_key_probe = certified_key.clone();
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), None, None),
+                move || {
+                    let probe_mem = probe_mem.clone();
+                    let certified_key_probe = certified_key_probe.clone();
+                    async move {
+                        probe_mem
+                            .objects
+                            .lock()
+                            .await
+                            .contains_key(&certified_key_probe)
+                            .then_some(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded)
+                    }
+                },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+    }
+
+    // Case 3: Storage write failure on the best-effort observation preserves
+    // the already-committed certified sidecar and its Saved outcome.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
+        mem.fail_puts_from.lock().await.insert(observed_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), None, None),
+                || async { None },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+    }
+
+    // Case 4: Storage write failure on the certified sidecar stops draining and
+    // is never masked by the trailing best-effort observation.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes);
+        mem.revisions.lock().await.insert(primary_key, 1);
+        mem.fail_puts_from.lock().await.insert(certified_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified).await.expect("queue certified first");
+        tx.send(observed).await.expect("queue observation second");
+        drop(tx);
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), None, None),
+                || async { None },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Failed);
+        assert!(!mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+    }
+
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
 }
