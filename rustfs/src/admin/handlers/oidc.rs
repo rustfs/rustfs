@@ -1459,6 +1459,114 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn prefixed_oidc_callback_reverse_proxy_preserves_query_and_listener_scope() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_PREFIXED_CALLBACK_PROXY_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "prefixed_oidc_callback_reverse_proxy_preserves_query_and_listener_scope",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated prefixed OIDC callback reverse proxy test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::server::ApiPrefixLayer;
+        use crate::shared_types::NativeTlsTransport;
+        use rustfs_trusted_proxies::{TrustedProxy, TrustedProxyLayer};
+        use std::net::SocketAddr;
+        use tower::{ServiceBuilder, ServiceExt, service_fn};
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+        let trusted_peer = SocketAddr::from(([10, 0, 0, 5], 9000));
+        let trusted_proxy = TrustedProxyLayer::with_trusted_proxies(vec![TrustedProxy::Single(trusted_peer.ip())]);
+        let query = "code=code-1&state=state-1&redirect_after=%2Fdashboard";
+        let callback_path = "/rustfs/admin/v3/oidc/callback/default";
+        let prefixed_path = format!("/tools/rustfs/api{callback_path}");
+
+        for (is_console, request_path, expected_path, expected_callback_path) in [
+            (true, prefixed_path.as_str(), callback_path, prefixed_path.as_str()),
+            (false, callback_path, callback_path, callback_path),
+            (false, prefixed_path.as_str(), prefixed_path.as_str(), callback_path),
+        ] {
+            let inner = service_fn(move |request: http::Request<()>| async move {
+                let (parts, ()) = request.into_parts();
+                let path = parts.uri.path().to_string();
+                let query = parts.uri.query().unwrap_or_default().to_string();
+                let code = extract_query_param(&parts.uri, "code");
+                let state = extract_query_param(&parts.uri, "state");
+                let req = TestRequest::new(parts.method, parts.uri)
+                    .headers(parts.headers)
+                    .extensions(parts.extensions)
+                    .console_enabled(is_console)
+                    .build();
+                let cookie_matches = oidc_state_cookie_matches(req.headers(), "state-1");
+                let callback_uri = with_var(ENV_RUSTFS_BROWSER_REDIRECT_URL, None::<&str>, || {
+                    derive_callback_uri_with_redirect_policy(&req, "default", None)
+                })
+                .expect("callback URI should derive behind the reverse proxy");
+                let cookie = build_oidc_state_cookie("state-1", &callback_uri, 60).expect("state cookie");
+                let cookie_path = cookie
+                    .to_str()
+                    .expect("cookie text")
+                    .split(';')
+                    .find_map(|part| part.trim().strip_prefix("Path="))
+                    .unwrap_or_default()
+                    .to_string();
+                Ok::<_, std::convert::Infallible>(http::Response::new(format!(
+                    "{path}\n{query}\n{}\n{}\n{cookie_matches}\n{callback_uri}\n{cookie_path}",
+                    code.unwrap_or_default(),
+                    state.unwrap_or_default()
+                )))
+            });
+            let service = ServiceBuilder::new()
+                .layer(trusted_proxy.clone())
+                .option_layer(is_console.then_some(ApiPrefixLayer))
+                .service(inner);
+            let request = http::Request::get(format!("http://internal:9000{request_path}?{query}"))
+                .extension(trusted_peer)
+                .extension(NativeTlsTransport(false))
+                .header("host", "internal:9000")
+                .header("x-forwarded-host", "public.example")
+                .header("x-forwarded-proto", "https")
+                .header("cookie", "rustfs_oidc_state=state-1")
+                .body(())
+                .expect("callback request");
+            let response = service.oneshot(request).await.expect("callback response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body();
+            let fields = body.split('\n').collect::<Vec<_>>();
+            assert_eq!(fields.len(), 7, "{body}");
+            assert_eq!(fields[0], expected_path, "listener={is_console} request={request_path}");
+            assert_eq!(fields[1], query, "callback query must be preserved");
+            assert_eq!(fields[2], "code-1");
+            assert_eq!(fields[3], "state-1");
+            assert_eq!(fields[4], "true", "callback state cookie must match");
+            assert_eq!(
+                fields[5],
+                format!("https://public.example{expected_callback_path}"),
+                "listener={is_console} request={request_path}"
+            );
+            assert_eq!(
+                fields[6], expected_callback_path,
+                "state cookie path must match the listener's callback URL"
+            );
+        }
+    }
+
     #[test]
     fn test_derive_callback_uri_uses_browser_redirect_url() {
         let req = build_oidc_request("http://internal/rustfs/admin/v3/oidc/authorize/default", Some("internal:9000"), None);

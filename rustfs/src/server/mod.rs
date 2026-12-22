@@ -66,7 +66,7 @@ pub use http::start_http_server;
 #[cfg(test)]
 pub(crate) use http::{test_retire_http12_scope, test_retire_http12_scope_with_panicked_child};
 #[cfg(test)]
-pub(crate) use layer::ExternalRequestContextLayer;
+pub(crate) use layer::{ApiPrefixLayer, ExternalRequestContextLayer};
 pub use prefix::LOGO;
 pub use runtime::build_tokio_runtime;
 pub use service_state::SHUTDOWN_TIMEOUT;

@@ -154,7 +154,9 @@ fn inject_runtime_config(html: &str, api_prefix: &str) -> Option<String> {
             .then(|| html[after..].find('>').map(|end| after + end + 1))
             .flatten()
     })?;
-    let script = format!(r#"<script>globalThis.process={{env:{{NEXT_PUBLIC_API_PREFIX:"{api_prefix}"}}}}</script>"#);
+    let script = format!(
+        r#"<script>(function(){{var g=globalThis,p=g.process||{{}},e=p.env||{{}};e.NEXT_PUBLIC_API_PREFIX="{api_prefix}";p.env=e;g.process=p;}})()</script>"#
+    );
     Some(format!("{}{script}{}", &html[..head], &html[head..]))
 }
 
@@ -1488,8 +1490,7 @@ mod console_asset_prefix_tests {
         }
     }
 
-    const RUNTIME_CONFIG_SCRIPT: &str =
-        r#"<script>globalThis.process={env:{NEXT_PUBLIC_API_PREFIX:"/tools/rustfs/api"}}</script>"#;
+    const RUNTIME_CONFIG_SCRIPT: &str = r#"<script>(function(){var g=globalThis,p=g.process||{},e=p.env||{};e.NEXT_PUBLIC_API_PREFIX="/tools/rustfs/api";p.env=e;g.process=p;})()</script>"#;
 
     #[test]
     fn injects_console_api_prefix_as_first_head_child_once() {
@@ -1515,7 +1516,7 @@ mod console_asset_prefix_tests {
             assert_eq!(
                 std::str::from_utf8(&output)
                     .expect("UTF-8 HTML")
-                    .matches("globalThis.process")
+                    .matches("NEXT_PUBLIC_API_PREFIX")
                     .count(),
                 1
             );

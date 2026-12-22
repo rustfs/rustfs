@@ -97,22 +97,29 @@ pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
 
 fn redact_sensitive_uri_query_under(uri: &http::Uri, api_prefix: Option<&str>) -> String {
     let path = uri.path();
-    let matching_path = path_under_console_api_prefix(path, api_prefix);
     let Some(query) = uri.query() else {
         return uri.to_string();
     };
+    let raw_matching_path = path_under_console_api_prefix(path, api_prefix);
+    let decoded_matching_path = path.contains('%').then(|| {
+        let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        path_under_console_api_prefix(&decoded, api_prefix).to_string()
+    });
+    let matching_paths = || std::iter::once(raw_matching_path).chain(decoded_matching_path.as_deref());
+    let is_zip_download = matching_paths().any(is_object_zip_download_path);
+    let is_oidc_sensitive = matching_paths().any(is_oidc_sensitive_query_path);
 
     let mut redacted_token = false;
     let mut serializer = form_urlencoded::Serializer::new(String::new());
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-        let oidc_secret = is_oidc_sensitive_query_path(matching_path)
+        let oidc_secret = is_oidc_sensitive
             && ["code", "state", "logout_token"]
                 .iter()
                 .any(|sensitive| key.eq_ignore_ascii_case(sensitive));
         if ["X-Amz-Signature", "X-Amz-Security-Token", "Signature"]
             .iter()
             .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
-            || (key == "token" && is_object_zip_download_path(matching_path))
+            || (key == "token" && is_zip_download)
             || oidc_secret
         {
             redacted_token = true;
@@ -4283,12 +4290,45 @@ pub(in crate::server) mod tests {
                 "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
                 "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
             ),
+            (
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
         ] {
             let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
             let context = RequestLogContext::from_request(&request);
             let redacted = context.redacted_uri();
             assert_eq!(redacted, expected, "{uri}");
             assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_sensitive_uri_query_redacts_encoded_console_api_paths() {
+        for (uri, expected) in [
+            (
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
+                "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/bucket/%72ustfs/admin/v3/oidc/callback/default?code=visible-code",
+                "/tools/rustfs/api/bucket/%72ustfs/admin/v3/oidc/callback/default?code=visible-code",
+            ),
+        ] {
+            let uri: http::Uri = uri.parse().expect("uri");
+            assert_eq!(redact_sensitive_uri_query_under(&uri, Some("/tools/rustfs/api")), expected, "{uri}");
         }
     }
 
