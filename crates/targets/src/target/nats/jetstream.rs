@@ -56,6 +56,12 @@ impl CachedJetStreamContext {
     }
 }
 
+/// Whether two client handles share one underlying NATS connection. Clones share the connection's
+/// statistics handle, while separately connected clients own distinct ones.
+pub(crate) fn clients_share_connection(left: &async_nats::Client, right: &async_nats::Client) -> bool {
+    Arc::ptr_eq(&left.statistics(), &right.statistics())
+}
+
 impl<E> NATSTarget<E>
 where
     E: PluginEvent,
@@ -66,26 +72,34 @@ where
     pub(crate) async fn jetstream_context(&self) -> Result<CachedJetStreamContext, TargetError> {
         // get_or_connect runs before the cache read so a detected TLS rotation swaps in a fresh
         // context bound to the new client rather than one bound to the invalidated client.
-        let client = self.get_or_connect().await?;
-
-        {
-            let guard = self.jetstream_context.lock().await;
-            if let Some(cached) = guard.as_ref() {
-                return Ok(cached.clone());
-            }
-        }
-
+        self.get_or_connect().await?;
         let ack_timeout = self.ack_timeout();
 
-        // Build under the lock so concurrent first callers do not each spawn an acker. new and
-        // set_timeout are synchronous, so no await holds the lock.
-        let mut guard = self.jetstream_context.lock().await;
-        let cached = guard.get_or_insert_with(|| {
-            let mut context = jetstream::new(client);
+        // Acquire the client lock before the context lock, matching the rotation and invalidation
+        // lock order, and read the currently cached client under those locks. A caller that raced a
+        // concurrent rotation or close therefore cannot bind the cache to the stale client it got
+        // from get_or_connect, evict the rotated context, or re-cache a closed connection. new and
+        // set_timeout are synchronous, so no await holds either lock.
+        let (cached, retired_context) = {
+            let client_guard = self.client.lock().await;
+            let Some(client) = client_guard.as_ref() else {
+                return Err(TargetError::NotConnected);
+            };
+            let mut guard = self.jetstream_context.lock().await;
+            if let Some(existing) = guard.as_ref()
+                && clients_share_connection(&existing.context.client(), client)
+            {
+                return Ok(existing.clone());
+            }
+            let previous_context = guard.take();
+            let mut context = jetstream::new(client.clone());
             context.set_timeout(ack_timeout);
-            CachedJetStreamContext::new(context)
-        });
-        Ok(cached.clone())
+            let cached = CachedJetStreamContext::new(context);
+            *guard = Some(cached.clone());
+            (cached, previous_context)
+        };
+        retire_jetstream_context(retired_context.map(|cached| cached.context));
+        Ok(cached)
     }
 
     /// Returns the cached JetStream context after its configured stream has passed validation on the
@@ -262,6 +276,18 @@ pub(crate) async fn move_entry_to_failed_store(
 pub(crate) async fn drain_jetstream_context(context: Option<jetstream::Context>) {
     if let Some(context) = context {
         context.wait_for_acks().await;
+    }
+}
+
+/// Retires a replaced JetStream context without blocking the rotation, invalidation, or cache
+/// replacement path on its pending acknowledgements. The background drain keeps the context alive
+/// until its acker exits; wait_for_acks is bounded by the acker timeout once no caller can publish
+/// through the retired context. None is a no-op.
+pub(crate) fn retire_jetstream_context(context: Option<jetstream::Context>) {
+    if let Some(context) = context {
+        tokio::spawn(async move {
+            context.wait_for_acks().await;
+        });
     }
 }
 
