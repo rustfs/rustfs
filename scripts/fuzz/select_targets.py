@@ -66,6 +66,7 @@ ALL_TARGETS = (
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
     "fuzz_usage_cache_pages",
+    "fuzz_usage_observation",
     "heal_admission",
     "local_metadata",
     "notify_xml",
@@ -125,6 +126,10 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "rustfs/src/auth.rs",
     ),
     "fuzz_usage_cache_pages": ("crates/scanner/**", "crates/data-usage/**"),
+    "fuzz_usage_observation": (
+        "crates/data-usage/**", "crates/ecstore/src/data_usage/**", "crates/scanner/**",
+        "rustfs/src/admin/handlers/account_info.rs",
+    ),
     "heal_admission": (
         "crates/heal-contracts/**", "crates/heal/**", "crates/ecstore/src/set_disk/**",
         "crates/common/**",
@@ -434,6 +439,16 @@ class SelectTargetsTests(unittest.TestCase):
                 self.assertTrue(result["applicable"])
                 self.assertEqual(result["targets"], expected_targets)
                 self.assertTrue(result["run_mutants"])
+
+    def test_usage_observations_selected_for_publishers_and_readers(self) -> None:
+        for path in ("crates/data-usage/src/usage_observation.rs", "crates/scanner/src/scanner/leadership.rs",
+                     "crates/ecstore/src/data_usage/snapshot_view.rs", "rustfs/src/admin/handlers/account_info.rs"):
+            with self.subTest(path=path):
+                result = select_from_changed_files(
+                    event_name="pull_request", mode="smoke", max_total_time=60,
+                    registered=list(ALL_TARGETS), changed_files=[path],
+                )
+                self.assertIn("fuzz_usage_observation", result["targets"])
 
     def test_peer_snapshot_selects_its_fuzz_target(self) -> None:
         result = select_from_changed_files(

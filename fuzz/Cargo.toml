@@ -16,6 +16,7 @@ path = "src/lib.rs"
 [features]
 default = ["core", "s3-select"]
 core = [
+    "rustfs-data-usage",
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
     "dep:rustfs-heal",
@@ -46,6 +47,7 @@ libfuzzer-sys = "0.4"
 quick-xml = { version = "0.43.0", features = ["serialize", "serde-types", "encoding"] }
 rustfs-common = { path = "../crates/common" }
 rustfs-concurrency = { path = "../crates/concurrency" }
+rustfs-data-usage = { path = "../crates/data-usage", optional = true }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
 rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
@@ -346,6 +348,14 @@ bench = false
 [[bin]]
 name = "fuzz_http1_etag"
 path = "fuzz_targets/fuzz_http1_etag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_usage_observation"
+path = "fuzz_targets/fuzz_usage_observation.rs"
+required-features = ["rustfs-data-usage"]
 test = false
 doc = false
 bench = false
