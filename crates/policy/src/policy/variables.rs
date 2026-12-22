@@ -36,9 +36,14 @@ pub fn multi_factor_auth_present(claims: &HashMap<String, Value>) -> bool {
     if claims.contains_key("sa-policy") {
         return false;
     }
-    // Only a temporary STS session (parent plus expiry claims) can carry a verified factor;
-    // long-term credentials or a bare spoofed claim evaluate to false.
-    if !claims.contains_key("parent") || !claims.contains_key("exp") {
+    // Only a temporary STS session (non-empty string parent plus an unexpired RFC 7519
+    // NumericDate expiry) can carry a verified factor; long-term credentials, expired
+    // sessions, or a bare spoofed claim evaluate to false.
+    let has_parent = claims
+        .get("parent")
+        .and_then(Value::as_str)
+        .is_some_and(|parent| !parent.is_empty());
+    if !has_parent || !claims.get("exp").is_some_and(is_unexpired_numeric_date) {
         return false;
     }
     let is_oidc = claims.get("iss").and_then(Value::as_str) == Some("rustfs-oidc")
@@ -52,6 +57,22 @@ pub fn multi_factor_auth_present(claims: &HashMap<String, Value>) -> bool {
             .is_some_and(|subject| !subject.is_empty());
     let is_keystone = claims.get("auth_source").and_then(Value::as_str) == Some("keystone");
     !is_oidc && !is_keystone
+}
+
+/// Whether `value` is an RFC 7519 NumericDate (seconds since the Unix epoch, optionally
+/// fractional) that has not yet expired. Booleans and numeric strings are not dates.
+fn is_unexpired_numeric_date(value: &Value) -> bool {
+    let Value::Number(number) = value else {
+        return false;
+    };
+    let Some(expires_in) = number
+        .as_f64()
+        .filter(|seconds| seconds.is_finite())
+        .and_then(time::Duration::checked_seconds_f64)
+    else {
+        return false;
+    };
+    expires_in > OffsetDateTime::now_utc() - OffsetDateTime::UNIX_EPOCH
 }
 
 /// Context information for variable resolution
@@ -223,13 +244,8 @@ impl VariableResolver {
     }
 
     fn resolve_multi_factor_auth_present(&self) -> String {
-        if let Some(value) = self
-            .context
-            .conditions
-            .get("MultiFactorAuthPresent")
-            .and_then(|values| values.first())
-        {
-            return value.clone();
+        if let Some(values) = self.context.conditions.get("MultiFactorAuthPresent") {
+            return (values.first().map(String::as_str) == Some("true")).to_string();
         }
         self.context
             .claims
@@ -607,6 +623,141 @@ mod tests {
             "auth_source",
             Value::String("keystone".into())
         )])));
+    }
+
+    #[test]
+    fn multi_factor_auth_present_rejects_expired_and_malformed_session_claims() {
+        let claims_of = |pairs: &[(&str, Value)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect::<HashMap<String, Value>>()
+        };
+        let verified_session = |extra: &[(&str, Value)]| {
+            let mut claims = claims_of(&[
+                ("parent", Value::String("parent-user".into())),
+                ("exp", Value::Number(4_102_444_800u64.into())),
+                (MFA_VERIFIED_CLAIM, Value::Bool(true)),
+            ]);
+            for (name, value) in extra {
+                claims.insert((*name).to_owned(), value.clone());
+            }
+            claims
+        };
+        let numeric = |seconds: f64| Value::Number(serde_json::Number::from_f64(seconds).expect("finite numeric date"));
+
+        assert!(
+            !multi_factor_auth_present(&verified_session(&[("parent", Value::String(String::new()))])),
+            "an empty parent claim is not a temporary session"
+        );
+        for parent in [
+            Value::Null,
+            Value::Bool(true),
+            Value::Number(42.into()),
+            Value::Array(vec![Value::String("parent-user".into())]),
+        ] {
+            assert!(
+                !multi_factor_auth_present(&verified_session(&[("parent", parent.clone())])),
+                "non-string parent claim {parent:?} must not qualify"
+            );
+        }
+        assert!(
+            !multi_factor_auth_present(&verified_session(&[("exp", Value::Number(1u64.into()))])),
+            "an expired integer NumericDate must not qualify"
+        );
+        assert!(
+            !multi_factor_auth_present(&verified_session(&[("exp", numeric(1.5))])),
+            "an expired fractional NumericDate must not qualify"
+        );
+        assert!(
+            !multi_factor_auth_present(&verified_session(&[("exp", Value::Bool(true))])),
+            "a boolean exp is not a NumericDate, even though true is sometimes treated as 1"
+        );
+        for exp in [
+            Value::String("4102444800".into()),
+            Value::Null,
+            Value::Array(vec![Value::Number(4_102_444_800u64.into())]),
+        ] {
+            assert!(
+                !multi_factor_auth_present(&verified_session(&[("exp", exp.clone())])),
+                "malformed exp claim {exp:?} must not qualify"
+            );
+        }
+        assert!(
+            multi_factor_auth_present(&verified_session(&[("exp", numeric(4_102_444_800.5))])),
+            "a future fractional RFC 7519 NumericDate exp must qualify"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_multi_factor_auth_present_normalizes_condition_values() {
+        let claims = HashMap::from([
+            ("parent".to_string(), Value::String("parent-user".to_string())),
+            ("exp".to_string(), Value::Number(4_102_444_800u64.into())),
+            (MFA_VERIFIED_CLAIM.to_string(), Value::Bool(true)),
+        ]);
+        let resolver_with = |conditions: Option<Vec<&str>>, claims: Option<HashMap<String, Value>>| {
+            let mut context = VariableContext {
+                claims,
+                ..Default::default()
+            };
+            if let Some(values) = conditions {
+                context
+                    .conditions
+                    .insert("MultiFactorAuthPresent".to_string(), values.into_iter().map(str::to_owned).collect());
+            }
+            VariableResolver::new(context)
+        };
+
+        for (values, expected) in [
+            (vec![], "false"),
+            (vec!["true"], "true"),
+            (vec!["false"], "false"),
+            (vec!["TRUE"], "false"),
+            (vec![""], "false"),
+            (vec!["invalid"], "false"),
+            (vec!["true", "false"], "true"),
+            (vec!["false", "true"], "false"),
+        ] {
+            let resolver = resolver_with(Some(values.clone()), Some(claims.clone()));
+            assert_eq!(
+                resolver.resolve("aws:MultiFactorAuthPresent").await,
+                Some(expected.to_string()),
+                "condition values {values:?} must normalize canonically"
+            );
+        }
+
+        let resolver = resolver_with(Some(vec![]), Some(claims.clone()));
+        assert_eq!(
+            resolver.resolve("aws:MultiFactorAuthPresent").await,
+            Some("false".to_string()),
+            "an explicit empty condition slice must not fall back to verified claims"
+        );
+
+        let resolver = resolver_with(None, Some(claims.clone()));
+        assert_eq!(
+            resolver.resolve("aws:MultiFactorAuthPresent").await,
+            Some("true".to_string()),
+            "an absent condition key falls back to validated session claims"
+        );
+
+        let mut expired = claims.clone();
+        expired.insert("exp".to_string(), Value::Number(1u64.into()));
+        let resolver = resolver_with(None, Some(expired));
+        assert_eq!(
+            resolver.resolve("aws:MultiFactorAuthPresent").await,
+            Some("false".to_string()),
+            "fallback must reject an expired session claim"
+        );
+
+        let mut malformed_parent = claims;
+        malformed_parent.insert("parent".to_string(), Value::Number(42.into()));
+        let resolver = resolver_with(None, Some(malformed_parent));
+        assert_eq!(
+            resolver.resolve("aws:MultiFactorAuthPresent").await,
+            Some("false".to_string()),
+            "fallback must reject a non-string parent claim"
+        );
     }
 
     #[tokio::test]

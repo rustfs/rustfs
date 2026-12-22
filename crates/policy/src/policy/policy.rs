@@ -5289,11 +5289,33 @@ mod test {
             ("sa-policy".to_string(), json!("inherited-policy")),
         ]);
         let long_term = HashMap::from([("x-rustfs-mfa-verified".to_string(), json!(true))]);
+        let expired = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!(1u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
+        let malformed_exp = HashMap::from([
+            ("parent".to_string(), json!("alice")),
+            ("exp".to_string(), json!("4102444800")),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
+        let malformed_parent = HashMap::from([
+            ("parent".to_string(), json!("")),
+            ("exp".to_string(), json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), json!(true)),
+        ]);
 
         let mfa_policy = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"Bool":{"aws:MultiFactorAuthPresent":"true"}}}]}"#,
         )?;
-        for (claims, expected) in [(&verified, true), (&service_account, false), (&long_term, false)] {
+        for (claims, expected) in [
+            (&verified, true),
+            (&service_account, false),
+            (&long_term, false),
+            (&expired, false),
+            (&malformed_exp, false),
+            (&malformed_parent, false),
+        ] {
             let conditions = conditions_for(claims);
             let args = Args {
                 account: "alice",
@@ -5316,7 +5338,14 @@ mod test {
         let bucket_policy: BucketPolicy = serde_json::from_str(
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"BoolIfExists":{"aws:MultiFactorAuthPresent":"false"}}}]}"#,
         )?;
-        for (claims, expected) in [(&long_term, true), (&service_account, true), (&verified, false)] {
+        for (claims, expected) in [
+            (&long_term, true),
+            (&service_account, true),
+            (&expired, true),
+            (&malformed_exp, true),
+            (&malformed_parent, true),
+            (&verified, false),
+        ] {
             let conditions = conditions_for(claims);
             let args = BucketPolicyArgs {
                 account: "alice",
@@ -5331,6 +5360,62 @@ mod test {
                 bucket_policy.is_allowed(&args).await,
                 expected,
                 "BoolIfExists aws:MultiFactorAuthPresent == false matches non-MFA and service-account callers"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_factor_auth_present_condition_matches_normalized_variable_resolution() -> Result<()> {
+        use crate::policy::variables::{PolicyVariableResolver, VariableContext, VariableResolver};
+
+        let mfa_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"Bool":{"aws:MultiFactorAuthPresent":"true"}}}]}"#,
+        )?;
+        let claims = HashMap::from([
+            ("parent".to_string(), serde_json::json!("alice")),
+            ("exp".to_string(), serde_json::json!(4_102_444_800u64)),
+            ("x-rustfs-mfa-verified".to_string(), serde_json::json!(true)),
+        ]);
+
+        for (values, expected) in [
+            (vec![], false),
+            (vec!["true"], true),
+            (vec!["false"], false),
+            (vec!["TRUE"], false),
+            (vec![""], false),
+            (vec!["invalid"], false),
+        ] {
+            let conditions: HashMap<String, Vec<String>> = HashMap::from([(
+                "MultiFactorAuthPresent".to_string(),
+                values.iter().map(|value| (*value).to_string()).collect(),
+            )]);
+            let resolver = VariableResolver::new(VariableContext {
+                claims: Some(claims.clone()),
+                conditions: conditions.clone(),
+                ..Default::default()
+            });
+            let resolved = resolver
+                .resolve("aws:MultiFactorAuthPresent")
+                .await
+                .expect("aws:MultiFactorAuthPresent always resolves");
+            assert_eq!(resolved, expected.to_string(), "condition values {values:?} must resolve canonically");
+
+            let args = Args {
+                account: "alice",
+                groups: &None,
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "bucket",
+                conditions: &conditions,
+                is_owner: false,
+                object: "object",
+                claims: &claims,
+                deny_only: false,
+            };
+            assert_eq!(
+                mfa_policy.is_allowed(&args).await,
+                expected,
+                "Bool aws:MultiFactorAuthPresent == true must agree with variable resolution for {values:?}"
             );
         }
         Ok(())
