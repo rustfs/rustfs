@@ -2105,6 +2105,244 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_same_cont
     Ok(())
 }
 
+/// CopyObject with the default COPY directive builds the new version from the
+/// metadata of the version it copies. The version id a target assigned to
+/// that source version is its replica's address, not the copy's: carried
+/// over, the copy's first replication finds the older replica under it,
+/// matches its bytes and reports COMPLETED without uploading. Restoring an
+/// older generation onto the same key then never reaches the target, which
+/// keeps serving the newer one.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_copy_of_replicated_version_is_uploaded() -> TestResult {
+    init_logging();
+
+    let target = FakeS3Target::start().await?;
+    let target_bucket = "matrix-mint-own-copy-dst".to_string();
+    target.create_bucket(target_bucket.clone());
+    TargetMode::MintOwnVersionIds.apply(&target);
+    target.reject_foreign_version_ids(true);
+    target.stamp_own_upload_times(true);
+
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(&[
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        // The copy's own first replication is the only actor: a scanner
+        // re-drive must not be what delivers it.
+        ("RUSTFS_SCANNER_ENABLED", "false"),
+    ]);
+    let env = OdmTestEnv::start_with(OdmEnvOptions {
+        env: env_vars,
+        ..OdmEnvOptions::default()
+    })
+    .await?;
+    let source_env = &env.rustfs;
+
+    let source_bucket = "matrix-mint-own-copy-src";
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(source_env, source_bucket).await?;
+    let target_address = target.address();
+    let arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &target_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: &target_bucket,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    put_bucket_replication_with_delete_statuses(source_env, source_bucket, &arn, "Enabled", Some("Enabled")).await?;
+
+    let key = "copy/restored.bin";
+    let generations = [0x61_u8, 0x62];
+    let mut source_versions = Vec::new();
+    for fill in generations {
+        let put = source_client
+            .put_object()
+            .bucket(source_bucket)
+            .key(key)
+            .body(ByteStream::from(payload(4 * 1024, fill)))
+            .send()
+            .await?;
+        source_versions.push(put.version_id().ok_or("source PUT returned no version id")?.to_string());
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+            "COMPLETED"
+        );
+    }
+    let replicas = target.stored_versions(&target_bucket, key);
+    assert_eq!(
+        replicas.len(),
+        generations.len(),
+        "{key}: every generation must be replicated: {replicas:?}"
+    );
+    let target_client = fake_source_client(&target);
+    // The generation the target serves for a GET without a version id.
+    let current_generation = |key: &'static str| {
+        let target_client = &target_client;
+        let target_bucket = &target_bucket;
+        async move {
+            let body = target_client
+                .get_object()
+                .bucket(target_bucket)
+                .key(key)
+                .send()
+                .await?
+                .body
+                .collect()
+                .await?
+                .into_bytes();
+            Ok::<_, Box<dyn Error + Send + Sync>>(generations.into_iter().find(|fill| payload(4 * 1024, *fill) == body))
+        }
+    };
+    assert_eq!(current_generation(key).await?, Some(0x62));
+    let put_count = |key: &str| {
+        target
+            .requests()
+            .iter()
+            .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::PutObject)
+            .count()
+    };
+    assert_eq!(put_count(key), generations.len());
+
+    // Restore the older generation onto the same key.
+    let restored = source_client
+        .copy_object()
+        .bucket(source_bucket)
+        .key(key)
+        .copy_source(format!("{source_bucket}/{key}?versionId={}", source_versions[0]))
+        .send()
+        .await?;
+    let restored_version = restored
+        .version_id()
+        .ok_or("the restoring copy returned no version id")?
+        .to_string();
+    assert!(
+        !source_versions.contains(&restored_version),
+        "the restoring copy must create a new source version"
+    );
+    assert_eq!(
+        wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+        "COMPLETED"
+    );
+    let mut failures = Vec::new();
+    // COMPLETED is recorded after the upload, so the target is settled here.
+    let after_restore = target.stored_versions(&target_bucket, key);
+    if after_restore.len() != generations.len() + 1 {
+        failures.push(format!(
+            "{key}: the restored version is COMPLETED on the source but the target holds {} versions, expected {}: {after_restore:?}",
+            after_restore.len(),
+            generations.len() + 1
+        ));
+    }
+    if put_count(key) != generations.len() + 1 {
+        failures.push(format!(
+            "{key}: the restored version must be uploaded, the target saw {} PUTs",
+            put_count(key)
+        ));
+    }
+    let serving = current_generation(key).await?;
+    if serving != Some(0x61) {
+        failures.push(format!(
+            "{key}: the target must serve the restored generation 0x61, it serves {serving:?}"
+        ));
+    }
+    if !replicas.iter().all(|replica| after_restore.contains(replica)) {
+        failures.push(format!(
+            "{key}: the restore must not replace an earlier replica: {replicas:?} became {after_restore:?}"
+        ));
+    }
+
+    // The restored version owns its own replica: permanently deleting it
+    // removes that replica and no other. Addressed through an inherited
+    // record, the delete would remove the replica of the generation it was
+    // copied from, which the source still holds.
+    let journaled = target.requests().len();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(&restored_version)
+        .send()
+        .await?;
+    let purge = wait_until("the delete of the restored version to leave the earlier replicas", || async {
+        Ok(target
+            .requests()
+            .iter()
+            .skip(journaled)
+            .any(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::DeleteObject)
+            && target.stored_versions(&target_bucket, key) == replicas)
+    })
+    .await;
+    if let Err(err) = purge {
+        failures.push(format!(
+            "{key}: {err}: the target holds {:?}, expected {replicas:?}",
+            target.stored_versions(&target_bucket, key)
+        ));
+    }
+
+    // A copy onto another key is a new object as well. Nothing on the target
+    // carries a version of this key yet, so asking for one under an id the
+    // target assigned to the source key means the record travelled with the
+    // copy.
+    let other_key = "copy/elsewhere.bin";
+    let journaled = target.requests().len();
+    source_client
+        .copy_object()
+        .bucket(source_bucket)
+        .key(other_key)
+        .copy_source(format!("{source_bucket}/{key}?versionId={}", source_versions[1]))
+        .send()
+        .await?;
+    assert_eq!(
+        wait_for_terminal_replication_status(&source_client, source_bucket, other_key).await?,
+        "COMPLETED"
+    );
+    let inherited_lookups: Vec<_> = target
+        .requests()
+        .into_iter()
+        .skip(journaled)
+        .filter(|record| {
+            record.key.as_deref() == Some(other_key)
+                && record
+                    .version_id
+                    .as_ref()
+                    .is_some_and(|version_id| replicas.iter().any(|(replica, _)| replica == version_id))
+        })
+        .map(|record| (record.operation, record.version_id))
+        .collect();
+    if !inherited_lookups.is_empty() {
+        failures.push(format!(
+            "{other_key}: the copy was looked up under version ids the target assigned to {key}: {inherited_lookups:?}"
+        ));
+    }
+    let other_replicas = target.stored_versions(&target_bucket, other_key);
+    if other_replicas.len() != 1 || put_count(other_key) != 1 {
+        failures.push(format!(
+            "{other_key}: expected one uploaded replica, the target holds {other_replicas:?} after {} PUTs",
+            put_count(other_key)
+        ));
+    }
+    let serving = current_generation(other_key).await?;
+    if serving != Some(0x62) {
+        failures.push(format!(
+            "{other_key}: the target must serve the copied generation 0x62, it serves {serving:?}"
+        ));
+    }
+
+    target.shutdown().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 /// rustfs/backlog#2340 (pending purge lifecycle): a permanent delete whose
 /// replication keeps failing leaves the version in xl.meta as a PENDING purge,
 /// hidden from listings. Once the bucket's replication configuration is
