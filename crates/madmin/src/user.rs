@@ -318,10 +318,14 @@ pub struct UpdateServiceAccountReq {
 }
 
 impl UpdateServiceAccountReq {
+    /// Validate request fields that do not depend on the stored account.
+    ///
+    /// `new_expiration` is validated by the IAM store against the target's
+    /// existing expiration and the write timestamp, because resending an
+    /// elapsed expiration unchanged is allowed for metadata-only repairs.
     pub fn validate(&self) -> Result<(), String> {
         validate_service_account_name(self.new_name.as_deref())?;
-        validate_service_account_description(self.new_description.as_deref())?;
-        validate_service_account_expiration(self.new_expiration)
+        validate_service_account_description(self.new_description.as_deref())
     }
 }
 
@@ -390,11 +394,7 @@ fn validate_service_account_expiration(expiration: Option<OffsetDateTime>) -> Re
         return Ok(());
     };
 
-    if expiration.unix_timestamp() == 0 {
-        return Ok(());
-    }
-
-    if expiration < OffsetDateTime::now_utc() {
+    if expiration <= OffsetDateTime::now_utc() {
         return Err("the expiration time should be in the future".to_string());
     }
 
@@ -1047,6 +1047,29 @@ mod tests {
     }
 
     #[test]
+    fn test_add_service_account_req_validate_rejects_non_future_expiration() {
+        let req = |expiration| AddServiceAccountReq {
+            policy: None,
+            target_user: None,
+            access_key: String::new(),
+            secret_key: String::new(),
+            name: None,
+            description: None,
+            expiration: Some(expiration),
+            comment: None,
+        };
+
+        for expiration in [
+            OffsetDateTime::UNIX_EPOCH,
+            OffsetDateTime::now_utc() - time::Duration::seconds(1),
+            OffsetDateTime::now_utc(),
+        ] {
+            assert!(req(expiration).validate().is_err(), "creation must reject expiration {expiration}");
+        }
+        assert!(req(OffsetDateTime::now_utc() + time::Duration::minutes(5)).validate().is_ok());
+    }
+
+    #[test]
     fn test_add_service_account_req_validate_allows_generated_credentials() {
         let req = AddServiceAccountReq {
             policy: None,
@@ -1154,6 +1177,23 @@ mod tests {
 
         let result = req.validate();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_update_service_account_req_validate_defers_expiration_to_store() {
+        let req = UpdateServiceAccountReq {
+            new_policy: None,
+            new_secret_key: None,
+            new_status: None,
+            new_name: Some("renamed-service".to_string()),
+            new_description: None,
+            new_expiration: Some(OffsetDateTime::UNIX_EPOCH),
+        };
+
+        assert!(
+            req.validate().is_ok(),
+            "expiration rules depend on the stored account and are enforced by the IAM store"
+        );
     }
 
     #[test]
