@@ -34,6 +34,7 @@ pub mod multipart_index;
 pub mod multipart_source;
 pub mod os;
 mod usage_watch;
+pub(crate) mod version_placement;
 
 pub(crate) use io_admission::memory as background_memory;
 pub(crate) use io_admission::remote as remote_io_admission;
@@ -484,6 +485,116 @@ impl Disk {
         }
     }
 
+    /// Identify the physical participant that supports identity-bound legacy discard.
+    pub async fn probe_delete_residue_disk(&self, volume: &str) -> Result<Uuid> {
+        match self {
+            Self::Local(disk) => disk.probe_delete_residue_disk(None).await,
+            Self::Remote(disk) => disk.probe_delete_residue_disk(volume).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
+        }
+    }
+
+    /// Check the whole group without mutation. Settlement repeats this on the owning disk.
+    pub async fn probe_delete_residue_group_disk(
+        &self,
+        volume: &str,
+        request: BoundedDeleteRecoverySettlement,
+    ) -> Result<(Uuid, u32)> {
+        let disk_id = request.residue_group_disk_id().ok_or(DiskError::InvalidPath)?;
+        match self {
+            Self::Local(disk) => {
+                disk.track_disk_health_with_op(
+                    "probe_delete_residue_group",
+                    || async {
+                        disk.get_disk()
+                            .probe_legacy_discard_group(volume, request)
+                            .await
+                            .map(|visited| (disk_id, visited))
+                    },
+                    disk_store::get_max_timeout_duration(),
+                )
+                .await
+            }
+            Self::Remote(disk) => disk.probe_delete_residue_group_disk(volume, request).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
+        }
+    }
+
+    /// Enumerate one page on the same physical participant verified before and after traversal.
+    pub async fn list_delete_residue_on_disk(
+        &self,
+        volume: &str,
+        expected: Uuid,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        if expected.is_nil()
+            || cursor.as_ref().is_some_and(|cursor| cursor.token.is_nil())
+            || !(1..=MAX_DELETE_RESIDUE_PAGE_SIZE).contains(&limit)
+        {
+            return Err(Error::InvalidPath);
+        }
+        match self {
+            Self::Local(disk) => {
+                disk.discover_raw_delete_transactions_page(volume, cursor, limit, Some(expected))
+                    .await
+            }
+            Self::Remote(disk) => disk.list_delete_residue_on_disk(volume, expected, cursor, limit).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
+        }
+    }
+
+    /// Bound the physical disk identity to the same owner that performs a single
+    /// bounded discovery or inspection. An old peer cannot substitute an unbound reply.
+    pub async fn read_delete_residue_on_disk(
+        &self,
+        volume: &str,
+        object: &str,
+        disk_id: Uuid,
+        transaction: Option<Uuid>,
+        max_entries: u32,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        let maximum = if transaction.is_some() {
+            DELETE_RECOVERY_MAX_INSPECTION_ENTRIES
+        } else {
+            DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES
+        };
+        if object.is_empty()
+            || object.starts_with('/')
+            || disk_id.is_nil()
+            || transaction.is_some_and(|id| id.is_nil())
+            || !(1..=maximum).contains(&max_entries)
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        match self {
+            Self::Local(disk) => {
+                disk.probe_delete_residue_disk(Some(disk_id)).await?;
+                let reply = match transaction {
+                    Some(id) => disk
+                        .inspect_delete_transaction_bounded(volume, object, id, max_entries)
+                        .await
+                        .map(DeleteRecoveryRpcReply::InspectedBounded),
+                    None => disk
+                        .discover_delete_transactions_bounded(volume, object, max_entries)
+                        .await
+                        .map(DeleteRecoveryRpcReply::DiscoveredBounded),
+                }?;
+                disk.probe_delete_residue_disk(Some(disk_id)).await?;
+                Ok(reply)
+            }
+            Self::Remote(disk) => {
+                disk.read_delete_residue_on_disk(volume, object, disk_id, transaction, max_entries)
+                    .await
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::UnsupportedDisk),
+        }
+    }
+
     /// A read-only probe; the physical delete repeats the same leaf checks.
     pub async fn is_plain_orphan_data_dir(&self, volume: &str, path: &str) -> Result<bool> {
         match self {
@@ -694,7 +805,7 @@ impl Disk {
                     journal: journal.clone(),
                 };
                 let (mut results, work_limit_exceeded) = disk
-                    .try_finish_and_finalize_prepared_delete_batch(volume, &[item], work_budget.as_deref())
+                    .try_finish_and_finalize_prepared_delete_batch(volume, vec![item], work_budget.as_deref())
                     .await?;
                 if work_limit_exceeded && !results.first().copied().unwrap_or(false) {
                     return Err(DiskError::DeleteRecoveryWorkLimit);
@@ -744,14 +855,14 @@ impl Disk {
     pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
         &self,
         volume: &str,
-        items: &[FinishPreparedDeleteBatchItem],
+        items: Vec<FinishPreparedDeleteBatchItem>,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
         published_states: Vec<Option<local::delete_recovery::LocalPublishedDeleteState>>,
     ) -> Result<local::delete_recovery::PreparedDeleteBatchFinalizeOutcome> {
         match self {
             Self::Local(disk) => {
-                disk.try_finish_and_finalize_prepared_delete_batch(volume, items, namespace_owner, work_budget, published_states)
+                disk.try_finish_and_finalize_prepared_delete_batch(volume, &items, namespace_owner, work_budget, published_states)
                     .await
             }
             Self::Remote(disk) => {
@@ -858,7 +969,7 @@ impl Disk {
         let local_budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
         let states = (0..items.len()).map(|_| None).collect();
         let outcome = self
-            .try_finish_and_finalize_prepared_delete_batch(volume, &items, None, local_budget.clone(), states)
+            .try_finish_and_finalize_prepared_delete_batch(volume, items, None, local_budget.clone(), states)
             .await?;
         let visited = match (max_entries, local_budget) {
             (Some(limit), Some(budget)) => limit.saturating_sub(budget.remaining()),
@@ -1590,6 +1701,15 @@ impl DiskAPI for Disk {
             Disk::Remote(remote_disk) => remote_disk.append_file(volume, path).await,
             #[cfg(feature = "dst")]
             Disk::Sim(sim_disk) => sim_disk.append_file(volume, path).await,
+        }
+    }
+
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        match self {
+            Disk::Local(local_disk) => local_disk.append_file_synced(volume, path, data).await,
+            Disk::Remote(_) => Err(DiskError::MethodNotAllowed),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.append_file_synced(volume, path, data).await,
         }
     }
 
@@ -2568,6 +2688,11 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
     }
 
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter>;
+    /// Append bytes and make the appended range durable before returning.
+    /// Backends without a durable append primitive keep the fail-closed default.
+    async fn append_file_synced(&self, _volume: &str, _path: &str, _data: Bytes) -> Result<()> {
+        Err(DiskError::MethodNotAllowed)
+    }
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<FileWriter>;
     async fn create_file_with_cache_reclaim(
         &self,
@@ -3106,6 +3231,11 @@ pub struct WalkDirOptions {
     /// Include private directory-progress records for an internal recursive walk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub report_directory_progress: bool,
+
+    /// Local-only scan progress; never sent to peers or exposed as list entries.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub local_walk_progress: Option<tokio::sync::watch::Sender<()>>,
 }
 
 pub(crate) fn is_identifier_tree_component(value: &str) -> bool {
@@ -3355,7 +3485,80 @@ pub struct DeleteRecoveryJournal {
     pub predecessors: Vec<Uuid>,
 }
 
+pub(crate) const SPLIT_DELETE_PROOF: &str = "split-delete-proof";
+
+/// Bind the two exact generations admitted under the same namespace lock.
+/// The journal already persists the delete request on every prepared drive.
+pub(crate) fn split_delete_proof(live: &DeleteRecoveryVersionIdentity, marker: &DeleteRecoveryVersionIdentity) -> String {
+    format!(
+        "{}{}",
+        hex_simd::encode_to_string(live.metadata_digest, hex_simd::AsciiCase::Lower),
+        split_marker_binding(marker, live.data_dir.unwrap_or_default())
+    )
+}
+
+fn split_marker_binding(marker: &DeleteRecoveryVersionIdentity, dir: Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(marker.metadata_digest)
+        .chain_update(dir.as_bytes())
+        .finalize();
+    hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower)
+}
+
 impl DeleteRecoveryJournal {
+    pub(crate) fn split_marker_dir(&self) -> Option<Uuid> {
+        let ([request], [marker]) = (self.requests.as_slice(), self.original_versions.as_slice()) else {
+            return None;
+        };
+        let dir = request.data_dir.filter(|dir| !dir.is_nil() && *dir != self.transaction)?;
+        let proof = rustfs_utils::http::metadata_compat::get_consistent_str(&request.metadata, SPLIT_DELETE_PROOF)?;
+        (marker.deleted
+            && marker.version_id.is_none()
+            && request.version_id.is_none()
+            && !request.deleted
+            && !request.mark_deleted
+            && !request.tier_free_version()
+            && self.target_digest.is_none()
+            && self.deleted_versions == [Uuid::nil()]
+            && self.bucket_incarnation.is_some_and(|id| !id.is_nil())
+            && request.mod_time == marker.mod_time
+            && proof.len() == 128
+            && proof.ends_with(&split_marker_binding(marker, dir)))
+        .then_some(dir)
+    }
+
+    pub(crate) fn matches_split_peer(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
+        let ([request], [original], [other]) = (self.requests.as_slice(), self.original_versions.as_slice(), current) else {
+            return false;
+        };
+        if request.version_id.is_some()
+            || request.deleted
+            || request.mark_deleted
+            || request.tier_free_version()
+            || self.target_digest.is_some()
+            || self.deleted_versions != [Uuid::nil()]
+            || self.bucket_incarnation.is_none_or(|id| id.is_nil())
+            || original.deleted == other.deleted
+            || original.version_id.is_some()
+            || other.version_id.is_some()
+        {
+            return false;
+        }
+        let (live, marker) = if original.deleted {
+            (other, original)
+        } else {
+            (original, other)
+        };
+        live.data_dir.is_some()
+            && request.data_dir == live.data_dir
+            && request.mod_time == marker.mod_time
+            && marker.data_dir.is_none()
+            && live.mod_time.zip(marker.mod_time).is_some_and(|(a, b)| a < b)
+            && rustfs_utils::http::metadata_compat::get_consistent_str(&request.metadata, SPLIT_DELETE_PROOF)
+                .is_some_and(|proof| proof == split_delete_proof(live, marker))
+    }
+
     fn is_superseded_null_generation(local: &DeleteRecoveryVersionIdentity, original: &DeleteRecoveryVersionIdentity) -> bool {
         local.version_id.is_none_or(|id| id.is_nil())
             && original.version_id.is_none_or(|id| id.is_nil())
@@ -3367,11 +3570,29 @@ impl DeleteRecoveryJournal {
             )
     }
 
+    pub(crate) fn purges_null_marker(&self) -> bool {
+        self.bucket_incarnation.is_some_and(|id| !id.is_nil())
+            && (self.requests.len() > 1 || self.data_dirs.is_empty())
+            && self
+                .requests
+                .iter()
+                .all(|r| !r.deleted && !r.mark_deleted && !r.tier_free_version())
+            && self
+                .original_versions
+                .iter()
+                .any(|v| v.deleted && v.version_id.unwrap_or_default().is_nil() && purges_generation(self, v))
+    }
+
     /// Checks source generations only; the coordinator must supply a certified
     /// decision and the receiver must retain its namespace/incarnation fences.
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
         if self.requests.is_empty() {
             return false;
+        }
+        if self.requests.len() == 1
+            && rustfs_utils::http::metadata_compat::contains_key_str(&self.requests[0].metadata, SPLIT_DELETE_PROOF)
+        {
+            return self.original_digest.is_some() && (current == self.original_versions || self.matches_split_peer(current));
         }
         let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
         for version in &self.original_versions {
@@ -3383,7 +3604,13 @@ impl DeleteRecoveryJournal {
         }
         self.requests.iter().all(|request| {
             if request.deleted && request.mark_deleted {
-                return current.first() == self.original_versions.first();
+                // A matching head does not prove ownership of a buried null slot.
+                return current.first() == self.original_versions.first()
+                    && (request.version_id.is_some_and(|id| !id.is_nil())
+                        || current.iter().filter(|v| v.version_id.unwrap_or_default().is_nil()).eq(self
+                            .original_versions
+                            .iter()
+                            .filter(|v| v.version_id.unwrap_or_default().is_nil())));
             }
             let id = request.version_id.unwrap_or_default();
             let Some(original) = originals.get(&id) else {
@@ -3393,7 +3620,21 @@ impl DeleteRecoveryJournal {
                 Some(local) => {
                     local == original || (id.is_nil() && !request.deleted && Self::is_superseded_null_generation(local, original))
                 }
-                None => !id.is_nil(),
+                // A returning disk may have missed the marker but still
+                // hold other batch targets. Match every surviving version
+                // and let the other requests validate each present target.
+                None => {
+                    !id.is_nil()
+                        || (self.requests.len() > 1 && self.purges_null_marker() && {
+                            let retained = |v: &&DeleteRecoveryVersionIdentity| {
+                                !self.deleted_versions.contains(&v.version_id.unwrap_or_default())
+                            };
+                            current
+                                .iter()
+                                .filter(retained)
+                                .eq(self.original_versions.iter().filter(retained))
+                        })
+                }
             }
         })
     }
@@ -3510,6 +3751,9 @@ impl DeleteRecoveryJournal {
         {
             return false;
         }
+        if authority.matches_split_peer(&self.original_versions) {
+            return true;
+        }
         let sources: std::collections::HashMap<_, _> = self
             .original_versions
             .iter()
@@ -3608,6 +3852,144 @@ pub struct DeleteRecoveryInspection {
     pub fingerprint: DeleteRecoveryDigest,
 }
 
+// A null replacement can own data cleanup. Recognizing the marker
+// must never skip the local journal's directory settlement.
+pub(crate) fn marker_identity(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Option<DeleteRecoveryVersionIdentity> {
+    let [request] = authority.requests.as_slice() else {
+        return None;
+    };
+    let marker_id = request.version_id.unwrap_or_default();
+    if authority.bucket_incarnation != Some(incarnation)
+        || !request.deleted
+        || !request.mark_deleted
+        || request.tier_free_version()
+        || request.mod_time.is_none()
+        || authority
+            .original_versions
+            .iter()
+            .any(|version| !marker_id.is_nil() && version.version_id == Some(marker_id))
+    {
+        return None;
+    }
+    if !authority.data_dirs.is_empty() || !authority.deleted_versions.is_empty() {
+        let mut sources = authority
+            .original_versions
+            .iter()
+            .filter(|v| v.version_id.unwrap_or_default().is_nil());
+        let source = sources.next()?;
+        if !marker_id.is_nil()
+            || source.deleted
+            || sources.next().is_some()
+            || authority.deleted_versions != [Uuid::nil()]
+            || authority.data_dirs.iter().any(|dir| Some(*dir) != source.data_dir)
+        {
+            return None;
+        }
+    }
+    let mut marker_meta = rustfs_filemeta::FileMeta::new();
+    if !matches!(marker_meta.delete_version(request), Ok(None)) {
+        return None;
+    }
+    let [marker] = marker_meta.versions.as_slice() else {
+        return None;
+    };
+    let Ok(expected) = marker
+        .into_fileinfo(&authority.volume, &authority.object, true)
+        .map_err(DiskError::from)
+        .and_then(crate::disk::DeleteRecoveryVersionIdentity::from_file_info)
+    else {
+        return None;
+    };
+    Some(expected)
+}
+
+// A metadata update may change the digest without changing a versioned
+// marker's ID. The reused null slot also needs a timestamp or a causal edge.
+pub(crate) fn purged_marker_generation<'a>(
+    purge: &'a DeleteRecoveryJournal,
+    creation: Uuid,
+    marker: &DeleteRecoveryVersionIdentity,
+) -> Option<&'a DeleteRecoveryVersionIdentity> {
+    let id = marker.version_id.unwrap_or_default();
+    purge.original_versions.iter().find(|v| {
+        v.version_id.unwrap_or_default() == id
+            && if id.is_nil() {
+                (v.deleted && (v.mod_time == marker.mod_time || purge.predecessors.contains(&creation)))
+                    || matches!((v.mod_time, marker.mod_time), (Some(next), Some(previous)) if next > previous)
+            } else {
+                v.deleted
+            }
+            && purges_generation(purge, v)
+    })
+}
+
+// A committed null replacement also proves that the intervening PUT
+// displaced the earlier marker. It is not a purge for rollback purposes.
+pub(crate) fn superseded_marker_generation<'a>(
+    decision: &'a DeleteRecoveryJournal,
+    creation: Uuid,
+    marker: &DeleteRecoveryVersionIdentity,
+) -> Option<&'a DeleteRecoveryVersionIdentity> {
+    purged_marker_generation(decision, creation, marker).or_else(|| {
+        if !marker.version_id.unwrap_or_default().is_nil() || decision.deleted_versions != [Uuid::nil()] {
+            return None;
+        }
+        let replacement = marker_identity(decision, decision.bucket_incarnation?)?;
+        decision.original_versions.iter().find(|v| {
+            !v.deleted
+                && v.version_id.unwrap_or_default().is_nil()
+                && matches!((marker.mod_time, v.mod_time, replacement.mod_time),
+                    (Some(old), Some(put), Some(next)) if old < put && put < next)
+        })
+    })
+}
+
+// A certified marker can be applied to its exact surviving history when
+// a subsequent decision removed its source. Never restore the deleted bytes.
+pub(crate) fn matches_purged_source(
+    creation: &DeleteRecoveryJournal,
+    purge: &DeleteRecoveryJournal,
+    live: &[DeleteRecoveryVersionIdentity],
+) -> bool {
+    let Some(incarnation) = creation.bucket_incarnation.filter(|id| !id.is_nil()) else { return false };
+    let Some((source, survivors)) = creation.original_versions.split_first() else { return false };
+    source.version_id.is_some_and(|id| !id.is_nil())
+        && !source.deleted
+        && !live.is_empty()
+        && live == survivors
+        && creation.protocol_version == purge.protocol_version
+        && creation.volume == purge.volume
+        && creation.object == purge.object
+        && creation.bucket_incarnation == purge.bucket_incarnation
+        && creation.transaction != purge.transaction
+        && !purge.transaction.is_nil()
+        && !creation.predecessors.contains(&purge.transaction)
+        && purges_generation(purge, source)
+        && marker_identity(creation, incarnation).is_some_and(|marker| {
+            marker
+                .version_id
+                .is_some_and(|m| !m.is_nil() && !purge.deleted_versions.contains(&m))
+                && purge.original_versions.contains(&marker)
+        })
+}
+
+// Require an explicit purge of a unique generation, including in a batch.
+pub(crate) fn purges_generation(journal: &DeleteRecoveryJournal, marker: &DeleteRecoveryVersionIdentity) -> bool {
+    let id = marker.version_id.unwrap_or_default();
+    journal.deleted_versions.contains(&id)
+        && journal
+            .requests
+            .iter()
+            .any(|r| !r.deleted && !r.mark_deleted && !r.tier_free_version() && r.version_id.unwrap_or_default() == id)
+        && journal.original_versions.contains(marker)
+        && journal
+            .original_versions
+            .iter()
+            .filter(|v| v.version_id.unwrap_or_default() == id)
+            .count()
+            == 1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DeleteRecoveryAction {
     PublishCommit,
@@ -3618,10 +4000,55 @@ pub enum DeleteRecoveryAction {
     AdoptCommit {
         authority: Box<DeleteRecoveryJournal>,
     },
+    AdoptMarkerAfterPurge {
+        authority: Box<DeleteRecoveryJournal>,
+        purge: Box<DeleteRecoveryJournal>,
+    },
     AdoptHistoricalMarker {
         authority: Box<DeleteRecoveryJournal>,
         marker: DeleteRecoveryVersionIdentity,
     },
+    /// Record completion without writing TARGET after a certified purge.
+    FinishSupersededMarker {
+        purge: Box<DeleteRecoveryJournal>,
+    },
+    /// A later quorum PUT superseded a null marker before local publication.
+    FinishReplacedMarker {
+        successor: DeleteRecoveryVersionIdentity,
+    },
+    /// Restore only certified markers after a later purge removed the source.
+    RollbackMarkersAfterPurge {
+        successor: Uuid,
+        markers: Vec<FileInfo>,
+    },
+    /// An operator may discard only explicit-delete evidence on this physical disk.
+    DiscardLegacyOnDisk {
+        disk_id: Uuid,
+    },
+    /// All remaining copies on the same disk, in strictly increasing transaction order.
+    /// Only bounded settlement supports this action. Older peers must reject the variant.
+    DiscardLegacyGroupOnDisk {
+        disk_id: Uuid,
+        siblings: Vec<(Uuid, DeleteRecoveryDigest)>,
+    },
+}
+
+impl DeleteRecoveryAction {
+    pub fn valid_residue_target(&self, transaction: Uuid, bounded: bool) -> bool {
+        match self {
+            Self::DiscardLegacyOnDisk { disk_id } => !disk_id.is_nil(),
+            Self::DiscardLegacyGroupOnDisk { disk_id, siblings } => {
+                bounded
+                    && !disk_id.is_nil()
+                    && !transaction.is_nil()
+                    && (1..256).contains(&siblings.len())
+                    && std::iter::once(transaction)
+                        .chain(siblings.iter().map(|(id, _)| *id))
+                        .is_sorted_by(|a, b| a < b)
+            }
+            _ => true,
+        }
+    }
 }
 
 /// A complete inventory or a work-limit refusal. No public discovery cursor is allocated.
@@ -3640,6 +4067,7 @@ pub struct BoundedDeleteRecoveryDiscovery {
 /// folder prefix with this many UUID-named children per drive. The request
 /// budget (`DeleteRecoveryWorkBudget`) still bounds the total across keys.
 pub const DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES: u32 = 262_144;
+pub const MAX_DELETE_RESIDUE_PAGE_SIZE: u32 = 64;
 pub const DELETE_RECOVERY_MAX_INSPECTION_ENTRIES: u32 = 65536;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3650,6 +4078,19 @@ pub struct BoundedDeleteRecoverySettlement {
     pub expected_fingerprint: DeleteRecoveryDigest,
     pub action: DeleteRecoveryAction,
     pub max_entries: u32,
+}
+
+impl BoundedDeleteRecoverySettlement {
+    pub fn residue_group_disk_id(&self) -> Option<Uuid> {
+        let DeleteRecoveryAction::DiscardLegacyGroupOnDisk { disk_id, .. } = &self.action else {
+            return None;
+        };
+        (!self.object.is_empty()
+            && !self.object.starts_with('/')
+            && (1..=DELETE_RECOVERY_MAX_INSPECTION_ENTRIES).contains(&self.max_entries)
+            && self.action.valid_residue_target(self.transaction, true))
+        .then_some(*disk_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3758,9 +4199,28 @@ pub enum DeleteRecoveryRpcOperation {
         max_entries: Option<u32>,
     },
     InspectBucketEmpty,
+    /// Read-only, request-ordered probes with a separate discovery limit per key.
+    ProbeEmptyBoundedBatch {
+        objects: Vec<(String, u32)>,
+    },
+    ReadResidueOnDisk {
+        object: String,
+        disk_id: Uuid,
+        transaction: Option<Uuid>,
+        max_entries: u32,
+    },
+    ProbeLegacyDiscard,
+    ListResidueOnDisk {
+        disk_id: Uuid,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    },
+    ProbeLegacyDiscardGroup(BoundedDeleteRecoverySettlement),
 }
 
 impl DeleteRecoveryRpcOperation {
+    pub const MAX_EMPTY_PROBES: usize = crate::object_api::BULK_DELETE_SOURCE_READS;
+
     pub fn try_publish_prepared_batch(items: Vec<(String, Uuid)>, max_entries: Option<u32>) -> Self {
         Self::TryPublishPreparedBatch {
             items: items
@@ -3792,7 +4252,12 @@ impl DeleteRecoveryRpcOperation {
     pub fn max_wire_payload_bytes(&self) -> usize {
         match self {
             Self::SettleBounded(BoundedDeleteRecoverySettlement {
-                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
+                action:
+                    DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+                    | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. }
+                    | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             })
             | Self::ApplyVersion { .. }
@@ -3801,7 +4266,12 @@ impl DeleteRecoveryRpcOperation {
             | Self::TryPublishPreparedBatch { .. }
             | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
-                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
+                action:
+                    DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+                    | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. }
+                    | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             } => rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
             _ => rustfs_protos::DELETE_RECOVERY_MAX_CONTROL_PAYLOAD_BYTES,
@@ -3840,6 +4310,19 @@ pub enum DeleteRecoveryRpcReply {
     },
     BucketEmpty {
         empty: bool,
+    },
+    /// The requested key, charged entries and proof of complete, empty discovery.
+    ProbedEmptyBoundedBatch(Vec<(String, u32, bool)>),
+    LegacyDiscardDisk {
+        disk_id: Uuid,
+    },
+    ListedResidueOnDisk {
+        disk_id: Uuid,
+        page: DeleteRecoveryPage,
+    },
+    LegacyDiscardGroupDisk {
+        disk_id: Uuid,
+        visited: u32,
     },
 }
 
@@ -4501,6 +4984,7 @@ mod tests {
             stall_timeout_ms: Some(20_000),
             identifier_tree_leaf: None,
             report_directory_progress: false,
+            local_walk_progress: None,
         };
 
         assert_eq!(opts.bucket, "test-bucket");
@@ -4544,9 +5028,16 @@ mod tests {
         assert!(!decoded.report_directory_progress);
 
         options.report_directory_progress = true;
+        let (progress, _receiver) = tokio::sync::watch::channel(());
+        options.local_walk_progress = Some(progress);
         let wire = serde_json::to_value(&options).expect("opt-in walk options should serialize");
+        assert!(
+            wire.get("local_walk_progress").is_none(),
+            "local progress must not change the peer protocol"
+        );
         let decoded: WalkDirOptions = serde_json::from_value(wire).expect("opt-in walk options should deserialize");
         assert!(decoded.report_directory_progress);
+        assert!(decoded.local_walk_progress.is_none());
     }
 
     #[test]

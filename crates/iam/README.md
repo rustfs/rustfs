@@ -28,6 +28,12 @@
 - Multi-factor authentication support
 - Session management and token validation
 
+## Policy administration
+
+The `admin:CreatePolicy` permission grants write access to all custom policy documents. The `add-canned-policy` endpoint creates a new document or replaces an existing one. Replacing a policy changes permissions for every user and group attached to it, including the caller. Grant this permission only to trusted IAM administrators.
+
+Built-in policy names are reserved. Create a custom policy under a different name and explicitly attach it to the intended identities. Before upgrading, review any stored custom policies sharing a built-in name. The write guard does not rewrite existing documents.
+
 ## 📚 Documentation
 
 For comprehensive documentation, examples, and usage guides, please visit the main [RustFS repository](https://github.com/rustfs/rustfs).

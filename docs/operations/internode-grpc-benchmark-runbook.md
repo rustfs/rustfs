@@ -57,8 +57,8 @@ Run **before** at the baseline column and **after** at the enabled column, every
 | P0 stream window | `RUSTFS_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE` | `0` | unset (`DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE`) |
 | P0 conn window | `RUSTFS_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE` | `0` | unset (`DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE`) |
 | P0 msg limit | `RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE` | `4194304` (tonic default) | unset (RustFS default, see `rustfs/src/server/http.rs`) |
-| P1 isolation | `RUSTFS_INTERNODE_CHANNEL_ISOLATION` | `false` (default) | `true` |
-| P1 bulk pool | `RUSTFS_INTERNODE_BULK_CHANNELS` | unset | `2` |
+| P1 isolation | `RUSTFS_INTERNODE_CHANNEL_ISOLATION` | `false` (shared channel) | `true` (default) |
+| P1 bulk pool | `RUSTFS_INTERNODE_BULK_CHANNELS` | unset (unused) | `2` (default `4`) |
 | P2 msgpack-only | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED` | both `false` (default) | per the convergence runbook |
 | P2 inline-data renames | `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` | `false` (default), pinned in `before` and `rollback` | unset in `request-only`, `canary` and `after`. Enable separately only with confirmed connection affinity. Fleet confirmation takes precedence. |
 | P2 per-peer msgpack | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY` | both `false` (default), with `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false` | both `true`, fleet confirmation `false`, stable direct/affine peer connections only |
@@ -106,6 +106,8 @@ Group slots by `fanout_id` and use `trace_id` to join the request trace when ava
 
 These settings apply when `RUSTFS_INTERNODE_CHANNEL_ISOLATION=true` selects an isolated bulk cache key. Control and dedicated recovery channels use their existing transport settings. Defaults preserve the existing transport behavior.
 
+For a stock baseline, unset both P1 variables. RustFS isolates bulk traffic by default and uses four bulk channels per peer. The P1 driver compares a shared channel with two dedicated bulk channels per peer. To measure pool size alone, keep isolation enabled on both runs and change only `RUSTFS_INTERNODE_BULK_CHANNELS`.
+
 P1 phase files clear bulk-specific overrides so an isolation experiment inherits the same common RPC window policy on both legs. For a separate bulk-tuning experiment, apply the chosen override after the phase file and include it in the effective configuration record.
 
 | Environment variable | Default | Scope |
@@ -146,6 +148,7 @@ The [channel benchmark](../../crates/protos/examples/internode_channel_bench.rs)
 
 ```bash
 cargo build --release -p rustfs-protos --example internode_channel_bench
+env -u RUSTFS_INTERNODE_CHANNEL_ISOLATION -u RUSTFS_INTERNODE_BULK_CHANNELS target/release/examples/internode_channel_bench 16 256 262144 2
 RUSTFS_INTERNODE_CHANNEL_ISOLATION=false target/release/examples/internode_channel_bench 16 256 262144 2
 RUSTFS_INTERNODE_CHANNEL_ISOLATION=true RUSTFS_INTERNODE_BULK_CHANNELS=2 target/release/examples/internode_channel_bench 16 256 262144 2
 ```
@@ -163,6 +166,8 @@ Freeze a fresh main revision and candidate before rebuilding both binaries in se
 `ReadVersion` uses the control channel and already exports `read_version_request_encode`, `read_version_rpc_roundtrip` and `read_version_response_decode` under `rustfs_system_network_internode_operation_stage_duration_ms`; its server stages include `read_version_disk_read`. Metrics export enables these GET stages without the PUT-specific stage flag. The roundtrip timer starts after Channel acquisition, so it does not measure TLS cache or connection acquisition. Ordinary small-object GET can predominantly exercise this control method. Confirm the actual bulk methods, payloads and achieved control request rate before changing bulk settings.
 
 Normal GET aggregation requires `RUSTFS_GET_METADATA_READ_VERSION_COALESCE=auto|on`, which defaults off. Setting only `RUSTFS_METADATA_BATCH_READ` does not assemble GET batches. The remote batch gate resolves `RUSTFS_GET_METADATA_READ_VERSION_COALESCE` before `RUSTFS_METADATA_BATCH_READ`, then the legacy `RUSTFS_BATCH_METADATA_RPC`; `auto` can fall back on UNIMPLEMENTED, while `on` cannot. Restart after changing these cached gates and verify `rustfs_get_metadata_read_version_coalescer_total{event="attempted_batch"}` and `rustfs_remote_disk_batch_read_version_gate_total{mode,decision}`. Treat enabling aggregation as its own experiment because it changes the method distribution and adds the coalescing delay.
+
+Bulk deletes use the same setting precedence and default to `auto` for remote absence probes and eligible latest-version reads under the write lock. Requests share a batch only within the same bucket, drive and read mode. An explicit `off` disables this grouping without changing the lock or recovery checks. A peer that lacks batched recovery probes receives bounded single-key probes. Count both `ReadVersion` and `BatchReadVersion` calls and check per-key results when comparing mixed-version clusters.
 
 Table Catalog checks four legacy control objects together on distributed, single-pool deployments when all four keys share an erasure set. This explicit batch uses the same environment precedence, defaults to `auto` when unset and skips the GET aggregation delay. An explicit `off` disables the optimization. The server keeps the restore-state check separate and repeats the control checks after reading the catalog. A present key, incomplete evidence or an unsupported layout uses ordinary object lookups. Count both `ReadVersion` and `BatchReadVersion` completions for each S3 request. Each batch still reads the individual versions on the receiving disk.
 
@@ -287,3 +292,15 @@ target/bench/internode-transport/
 ## Rollback
 
 Every stage rolls back by restoring the baseline column and restarting. P2 rollback and its wire-format guarantees are in the [convergence runbook's rollback matrix](internode-msgpack-json-convergence-runbook.md#rollback-matrix); do not remove or reuse JSON proto fields as part of any benchmark stage.
+
+## Bidirectional GET experiment
+
+Use the [stream contract](../architecture/internode-bidirectional-rpc-streaming.md) and keep the historical transport tuning presets separate. Use isolated TLS peers with identical binaries, topology, cache warmup, inline policy, codec, HTTP/2 windows, drive budgets and load generators. Record effective settings after each restart. Leave both GET switches unset for A. Compare A against B with only `RUSTFS_GET_METADATA_READ_VERSION_COALESCE=auto`, then separately against C with only `RUSTFS_GET_READ_VERSION_STREAM=on`. Test `auto` against unsupported peers separately. Verify actual method coverage from counters and reject a candidate that only exercised fallback.
+
+Use `rustfs_read_version_stream_total` with events `opened`, `request`, `response`, `cancelled`, `late`, `protocol_error` and `closed`. Compare `rustfs_read_version_stream_fallback_total` by reason, `rustfs_read_version_stream_active`, `rustfs_read_version_stream_queue_seconds`, `rustfs_read_version_stream_queue_depth` and `rustfs_read_version_stream_inflight`. Queue and in-flight distributions sample admission and dispatch. The stream timer includes connection establishment and queue time. Split out fallback because it can add a separate unary sample.
+
+For queue pressure compare `node_wait`, `queue_wait`, `queue_admitted` and `busy` events with `rustfs_read_version_stream_rejected_total` in forced mode and `rustfs_read_version_stream_fallback_total` in auto mode. Measure counter deltas for read-repair admission and heal task starts on the same node and process generations. A zero activity gauge can miss short tasks. Run 4 KiB GET at concurrency 64 and 128 with healthy drives, then independently verify repair with a missing or corrupt shard. Keep the next measurement isolated from any outstanding repairs.
+
+Start with four nodes and four drives each. Measure random and hot GET, PUT and mixed traffic at 4 KiB, 32 KiB, 128 KiB and 1 MiB, concurrency 1, 16, 64 and 128. Include concurrency 256 for small objects and 4 MiB and 16 MiB controls. Capture inline hits, fanout, queue wait, stream requests, cancellations, fallback, disk read, rename and quorum times, CPU per success, memory, errors, throughput and p99 including control calls. Check versioned, encrypted, range and external-body reads, slow drives, reconnect, TLS rotation and shutdown separately from steady state.
+
+Qualify repeated baselines before A1/B1/B2/A2 and A1/C1/C2/A2. Discard attribution if A2 throughput differs from A1 by more than 5% or maintenance or resource isolation changes. For promotion seek at least 10% higher 32 KiB GET throughput at high concurrency, target 5% lower CPU per success, and reject more than 3% regression in GET p99, low-concurrency latency, PUT or large-object throughput. Require no new errors, control-plane starvation, integrity failures or unbounded resource growth. Compare directly against batching before considering a default change.

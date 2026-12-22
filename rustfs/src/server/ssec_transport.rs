@@ -20,13 +20,9 @@
 //! on the path — and the object is then unreadable without that same key, so
 //! the exposure is permanent for as long as the object lives.
 //!
-//! Refusing outright is the correct end state but not a safe default to adopt
-//! inside a release window: the project's own s3-tests and e2e lanes, and most
-//! staging deployments, speak plain HTTP. This release therefore reports:
-//! every SSE-C request on a plaintext transport increments
-//! `rustfs_ssec_plaintext_requests_total` and logs one warning per process, so
-//! an operator can see whether anything would break before the default flips.
-//! `RUSTFS_SSE_C_REQUIRE_TLS=true` opts a deployment into the rejection now.
+//! Plaintext SSE-C is refused by default. During a staged upgrade an operator
+//! can explicitly set RUSTFS_SSE_C_REQUIRE_TLS=false and monitor the plaintext
+//! request counter until all clients and proxies use TLS.
 //!
 //! The transport verdict is per connection, not per deployment: the layer is
 //! built with whether *this* listener terminates TLS, and additionally accepts
@@ -53,10 +49,10 @@ use tracing::warn;
 use crate::shared_types::NativeTlsTransport;
 use crate::storage_api::server::layer::request_context::RequestContext;
 
-/// Opt in to refusing SSE-C on a plaintext transport. Default `false` for this
-/// release; the reporting path runs either way.
+/// A temporary opt-out is available while a deployment migrates clients to TLS.
 pub(crate) const ENV_SSE_C_REQUIRE_TLS: &str = "RUSTFS_SSE_C_REQUIRE_TLS";
-pub(crate) const DEFAULT_SSE_C_REQUIRE_TLS: bool = false;
+pub(crate) const DEFAULT_SSE_C_REQUIRE_TLS: bool = true;
+const EVENT_SSEC_REQUEST_WITHOUT_TLS: &str = "ssec_request_without_tls";
 
 /// Counts SSE-C requests that arrived without TLS. A deployment planning to
 /// enable [`ENV_SSE_C_REQUIRE_TLS`] should see this at zero first.
@@ -137,13 +133,13 @@ fn warn_once_about_plaintext_ssec() {
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
         warn!(
-            event = "ssec_request_without_tls",
+            event = EVENT_SSEC_REQUEST_WITHOUT_TLS,
+            component = super::LOG_COMPONENT_SERVER,
+            subsystem = super::LOG_SUBSYSTEM_TRANSPORT,
+            state = "plaintext",
             require_tls = ENV_SSE_C_REQUIRE_TLS,
             metric = METRIC_SSEC_PLAINTEXT_REQUESTS_TOTAL,
-            "SSE-C requests are arriving without TLS, so the customer key crosses the network in \
-             cleartext. AWS S3 refuses these; RustFS will too in a later release. Terminate TLS on \
-             this listener or on a trusted proxy, then set RUSTFS_SSE_C_REQUIRE_TLS=true. Reported \
-             once per process; the counter carries the volume."
+            "SSE-C request arrived without TLS. Enable TLS on the listener or a trusted proxy."
         );
     });
 }

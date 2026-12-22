@@ -70,7 +70,7 @@ use tokio::time::{Duration, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument as _, debug, error, info, warn};
 use uuid::Uuid;
 
 #[cfg(feature = "e2e-test-hooks")]
@@ -219,7 +219,8 @@ static NODE_CAPABILITY_SERVER_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4
 // conditional transition-state repair and preserves its destination binding.
 // Normal object operations reuse the periodic topology capability probe.
 // v6 additionally understands sharded quota configuration and ledger writes.
-const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 6;
+// v7 makes named version placement immutable and checks the target before publication.
+const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 7;
 
 fn encode_heal_capability_response(
     topology_member: &str,
@@ -634,6 +635,7 @@ mod event;
 mod health;
 mod lock;
 mod metrics;
+mod read_version_stream;
 
 pub struct NodeService {
     local_peer: LocalPeerS3Client,
@@ -2559,6 +2561,11 @@ impl Node for NodeService {
 
     async fn load_policy(&self, request: Request<LoadPolicyRequest>) -> Result<Response<LoadPolicyResponse>, Status> {
         verify_node_mutation_body(&request, "load policy")?;
+        let span = tracing::debug_span!(target: "rustfs_diag_iam_policy", "load_policy_rpc",
+            request_id = request.metadata().get(rustfs_utils::http::headers::REQUEST_ID_HEADER)
+                .and_then(|id| id.to_str().ok()).unwrap_or_default(),
+            policy = %request.get_ref().policy_name);
+        debug!(target: "rustfs_diag_iam_policy", parent: &span, "LoadPolicy handler entered");
         let request = request.into_inner();
         let policy = request.policy_name;
         if policy.is_empty() {
@@ -2576,7 +2583,8 @@ impl Node for NodeService {
             }));
         };
 
-        let resp = iam_sys.load_policy(&policy).await;
+        let resp = iam_sys.load_policy(&policy).instrument(span.clone()).await;
+        debug!(target: "rustfs_diag_iam_policy", parent: &span, ok = resp.is_ok(), "LoadPolicy handler finished");
         if let Err(err) = resp {
             return Ok(Response::new(LoadPolicyResponse {
                 error_code: None,
@@ -8632,6 +8640,217 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_residue_inventory_rpc_binds_the_page_to_the_serving_disk() {
+        use crate::storage::storage_api::{DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply};
+        let fixture = target_rpc_fixture().await;
+        let set = fixture
+            .env
+            .ecstore
+            .all_set_disks()
+            .into_iter()
+            .next()
+            .expect("target erasure set");
+        let configured = set.disks.read().await.iter().find_map(Clone::clone).expect("configured disk");
+        let service = make_server_for_context(Some(fixture.context.clone()));
+        let endpoint = configured.endpoint().to_string();
+        let disk = service
+            .find_disk(&endpoint)
+            .await
+            .expect("RPC admission")
+            .expect("RPC target disk");
+        let id = disk
+            .get_disk_id()
+            .await
+            .expect("read fixture disk ID")
+            .expect("formatted disk");
+        let bucket = "residue-inventory-rpc";
+        disk.make_volume(bucket).await.expect("create fixture bucket");
+        let txn = Uuid::new_v4();
+        let record = format!("key/{}/reserve-delete-data.{txn}", Uuid::new_v4());
+        disk.write_all(bucket, &record, Bytes::new())
+            .await
+            .expect("seed a legacy reservation");
+
+        let request_for = |operation: DeleteRecoveryRpcOperation| {
+            let mut request = Request::new(RecoverDeleteTransactionRequest {
+                disk: endpoint.clone(),
+                volume: bucket.to_owned(),
+                protocol_version: 1,
+                operation: rmp_serde::to_vec_named(&operation)
+                    .expect("encode inventory operation")
+                    .into(),
+            });
+            let body =
+                rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref()).expect("canonical inventory");
+            set_tonic_canonical_body_digest(&mut request, &body).expect("inventory digest");
+            mark_v2_authenticated(&mut request);
+            request
+        };
+        let probe = service
+            .recover_delete_transaction(request_for(DeleteRecoveryRpcOperation::ProbeLegacyDiscard))
+            .await
+            .expect("signed capability probe")
+            .into_inner();
+        assert!(probe.success);
+        assert!(matches!(
+            rustfs_protos::decode_delete_recovery_payload(&probe.result).expect("decode capability"),
+            DeleteRecoveryRpcReply::LegacyDiscardDisk { disk_id } if disk_id == id
+        ));
+        let read = |disk_id, transaction, max_entries| {
+            request_for(DeleteRecoveryRpcOperation::ReadResidueOnDisk {
+                object: "key".to_owned(),
+                disk_id,
+                transaction,
+                max_entries,
+            })
+        };
+        for invalid in [
+            read(Uuid::nil(), None, 8),
+            read(id, Some(Uuid::nil()), 8),
+            read(id, None, 0),
+            read(id, None, u32::MAX),
+            read(id, Some(txn), u32::MAX),
+        ] {
+            let err = service
+                .recover_delete_transaction(invalid)
+                .await
+                .expect_err("invalid identity-bound lookup");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        for transaction in [None, Some(txn)] {
+            let denied = service
+                .recover_delete_transaction(read(Uuid::new_v4(), transaction, 128))
+                .await
+                .expect("mismatched serving disk")
+                .into_inner();
+            assert!(!denied.success && denied.error.is_some() && denied.result.is_empty());
+            let reply = service
+                .recover_delete_transaction(read(id, transaction, 128))
+                .await
+                .expect("identity-bound read")
+                .into_inner();
+            assert!(reply.success);
+            let result = rustfs_protos::decode_delete_recovery_payload(&reply.result).expect("decode identity-bound read");
+            match (transaction, result) {
+                (Some(expected), DeleteRecoveryRpcReply::InspectedBounded(page)) => {
+                    assert_eq!(page.inspection.id.transaction, expected);
+                    assert_eq!(page.inspection.id.object, "key");
+                }
+                (None, DeleteRecoveryRpcReply::DiscoveredBounded(page)) => {
+                    assert!(page.complete);
+                    assert_eq!(page.transactions.len(), 1);
+                    assert_eq!(page.transactions[0].transaction, txn);
+                }
+                _ => panic!("unexpected identity-bound read"),
+            }
+        }
+        for (disk_id, limit) in [(Uuid::new_v4(), 1), (id, 0), (id, 65)] {
+            let request = request_for(DeleteRecoveryRpcOperation::ListResidueOnDisk {
+                disk_id,
+                cursor: None,
+                limit,
+            });
+            let reply = service
+                .recover_delete_transaction(request)
+                .await
+                .expect("rejected inventory")
+                .into_inner();
+            assert!(!reply.success && reply.error.is_some() && reply.result.is_empty());
+        }
+        let second = Uuid::new_v4();
+        let other = format!("other/{}/reserve-delete-data.{second}", Uuid::new_v4());
+        disk.write_all(bucket, &other, Bytes::new()).await.expect("seed another key");
+        let mut cursor = None;
+        let mut entries = Vec::new();
+        for _ in 0..3 {
+            let request = request_for(DeleteRecoveryRpcOperation::ListResidueOnDisk {
+                disk_id: id,
+                cursor,
+                limit: 1,
+            });
+            let reply = service
+                .recover_delete_transaction(request)
+                .await
+                .expect("signed inventory response")
+                .into_inner();
+            assert!(reply.success);
+            let observation = rustfs_protos::decode_delete_recovery_payload(&reply.result).expect("decode identity-bound page");
+            let DeleteRecoveryRpcReply::ListedResidueOnDisk { disk_id: observed, page } = observation else {
+                panic!("expected a disk-bound inventory page");
+            };
+            assert_eq!(observed, id);
+            assert!(page.transactions.len() <= 1);
+            entries.extend(page.transactions.into_iter().map(|tx| (tx.object, tx.transaction)));
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none());
+        entries.sort();
+        assert_eq!(entries, [("key".to_owned(), txn), ("other".to_owned(), second)]);
+
+        use crate::storage::storage_api::{BoundedDeleteRecoverySettlement, DeleteRecoveryAction};
+        let first_id = Uuid::from_u128(1);
+        let second_id = Uuid::from_u128(2);
+        let receipt = |tx| format!("group/{tx}/delete-quorum-committed");
+        for tx in [first_id, second_id] {
+            disk.write_all(bucket, &receipt(tx), Bytes::new())
+                .await
+                .expect("legacy receipt");
+        }
+        let first = disk
+            .inspect_delete_transaction(bucket, "group", first_id)
+            .await
+            .expect("primary");
+        let second = disk
+            .inspect_delete_transaction(bucket, "group", second_id)
+            .await
+            .expect("sibling");
+        let group_probe = |sibling| {
+            request_for(DeleteRecoveryRpcOperation::ProbeLegacyDiscardGroup(BoundedDeleteRecoverySettlement {
+                object: "group".to_owned(),
+                transaction: first_id,
+                expected_fingerprint: first.fingerprint,
+                action: DeleteRecoveryAction::DiscardLegacyGroupOnDisk {
+                    disk_id: id,
+                    siblings: vec![(sibling, second.fingerprint)],
+                },
+                max_entries: 128,
+            }))
+        };
+        let err = service
+            .recover_delete_transaction(group_probe(first_id))
+            .await
+            .expect_err("duplicate group member");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let group = service
+            .recover_delete_transaction(group_probe(second_id))
+            .await
+            .expect("signed group preview")
+            .into_inner();
+        assert!(group.success);
+        assert!(matches!(
+            rustfs_protos::decode_delete_recovery_payload(&group.result).expect("decode group preview"),
+            DeleteRecoveryRpcReply::LegacyDiscardGroupDisk { disk_id, visited } if disk_id == id && (1..=128).contains(&visited)
+        ));
+        for tx in [first_id, second_id] {
+            assert!(
+                disk.read_all(bucket, &receipt(tx))
+                    .await
+                    .expect("preview keeps receipts")
+                    .is_empty()
+            );
+        }
+        assert!(
+            disk.read_all(bucket, &record)
+                .await
+                .expect("reservation is preserved")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn delete_recovery_exists_rpc_reports_exact_key_evidence_without_mutation() {
         use crate::storage::storage_api::{DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply};
         let fixture = target_rpc_fixture().await;
@@ -8655,6 +8874,49 @@ mod tests {
         disk.write_all(volume, &record, Bytes::from_static(b"unresolved recovery record"))
             .await
             .expect("write evidence");
+        let make_probe = |objects| {
+            let mut request = Request::new(RecoverDeleteTransactionRequest {
+                disk: configured.endpoint().to_string(),
+                volume: volume.to_owned(),
+                protocol_version: 1,
+                operation: rmp_serde::to_vec_named(&DeleteRecoveryRpcOperation::ProbeEmptyBoundedBatch { objects })
+                    .expect("encode empty probes")
+                    .into(),
+            });
+            let body =
+                rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref()).expect("canonical request");
+            set_tonic_canonical_body_digest(&mut request, &body).expect("probe digest");
+            mark_v2_authenticated(&mut request);
+            request
+        };
+        for invalid in [
+            vec![],
+            vec![("other".into(), 1); DeleteRecoveryRpcOperation::MAX_EMPTY_PROBES + 1],
+            vec![("other".into(), 0)],
+            vec![("other".into(), u32::MAX)],
+            vec![("/object".into(), 1)],
+        ] {
+            let err = service
+                .recover_delete_transaction(make_probe(invalid))
+                .await
+                .expect_err("invalid probe batch");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        let reply = service
+            .recover_delete_transaction(make_probe(vec![("object".into(), 8), ("other".into(), 8)]))
+            .await
+            .expect("bounded probes")
+            .into_inner();
+        assert!(reply.success);
+        let DeleteRecoveryRpcReply::ProbedEmptyBoundedBatch(rows) =
+            rustfs_protos::decode_delete_recovery_payload(&reply.result).expect("decode probes")
+        else {
+            panic!("unexpected probe reply")
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "object");
+        assert!(!rows[0].2, "unresolved evidence must prevent an absence proof");
+        assert_eq!(rows[1], ("other".into(), 0, true));
         for (object, expected) in [("object", true), ("other", false)] {
             let mut request = Request::new(RecoverDeleteTransactionRequest {
                 disk: configured.endpoint().to_string(),

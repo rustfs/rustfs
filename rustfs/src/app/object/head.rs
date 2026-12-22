@@ -521,7 +521,11 @@ impl DefaultObjectUsecase {
         mut req: RequestEnvelope,
         input: HeadObjectFields,
     ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
+        let span = tracing::debug_span!(target: "rustfs_diag_object_metadata", "head_object",
+            request_id = req.request_context().map(|ctx| ctx.request_id.as_str()).unwrap_or_default());
+        let execute_span = span.in_scope(|| tracing::debug_span!("execute_head_object_fields"));
         async move {
+            tracing::debug!(target: "rustfs_diag_object_metadata", "HeadObject handler entered");
             let helper = OperationHelper::audit_only_from_view(&req.audit_view(), S3Operation::HeadObject);
             let result = async move {
                 let HeadObjectFields {
@@ -723,7 +727,7 @@ impl DefaultObjectUsecase {
                 })?;
                 let content_range = if let Some(rs) = &rs {
                     let total_size = content_length;
-                    let (start, length) = rs.get_offset_length(total_size).map_err(ApiError::from)?;
+                    let (start, length) = read_range_offsets(rs, total_size)?;
                     content_length = length;
                     let start = start as i64;
                     Some(format!("bytes {}-{}/{}", start, start + length - 1, total_size))
@@ -948,7 +952,8 @@ impl DefaultObjectUsecase {
             complete_read(helper, &result, |_| None);
             result
         }
-        .instrument(tracing::debug_span!("execute_head_object_fields"))
+        .instrument(execute_span)
+        .instrument(span)
         .boxed()
     }
 }

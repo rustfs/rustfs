@@ -97,6 +97,7 @@ const UNROUTED: &[&str] = &[
     dto::GetObjectLegalHold::NAME,
     dto::GetObjectRetention::NAME,
     dto::GetObjectTagging::NAME,
+    dto::GetPart::NAME,
     dto::GetObjectTorrent::NAME,
     dto::ListMultipartUploads::NAME,
     dto::ListObjectVersions::NAME,
@@ -232,7 +233,12 @@ pub(super) async fn put_object(
 }
 
 /// DeleteObject on an engine-bound bucket.
-pub(super) async fn delete_object(bound: &BoundBucket, input: dto::DeleteObjectInput) -> S3Result<Resp<dto::DeleteObject>> {
+pub(super) async fn delete_object(
+    bound: &BoundBucket,
+    input: dto::DeleteObjectInput,
+    headers: &HeaderMap,
+) -> S3Result<Resp<dto::DeleteObject>> {
+    crate::app::object_usecase::reject_bypass_governance_on_engine_bucket(headers)?;
     dispatch::delete_object(bound, input.key.as_str(), input.version_id.as_deref()).await?;
     Ok(Resp::new(dto::DeleteObjectOutput::default()))
 }
@@ -656,6 +662,42 @@ mod tests {
         assert_eq!(
             code(call_operation(operation("gateway-call", r#"{"keys":"p1"}"#), &HeaderMap::new()).await),
             S3ErrorCode::InvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_object_rejects_bypass_governance_header_on_engine_bucket() {
+        let bound = bind_memory_bucket("gateway-delete-bypass").await;
+        put(&bound, "page", b"engine page").await;
+        let input = || dto::DeleteObjectInput {
+            bucket: bucket_name("gateway-delete-bypass"),
+            key: dto_values::stored_object_key("page").expect("key"),
+            ..Default::default()
+        };
+
+        let mut bypass_headers = HeaderMap::new();
+        bypass_headers.insert(rustfs_utils::http::AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE, HeaderValue::from_static("true"));
+        let error = delete_object(&bound, input(), &bypass_headers)
+            .await
+            .expect_err("bypass governance header must be rejected on an engine-bound bucket");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
+        assert!(
+            dispatch::head_object(&bound, "page", ObjectRead::default(), &HeaderMap::new())
+                .await
+                .is_ok(),
+            "rejected engine delete must leave the object in place"
+        );
+
+        let mut empty_headers = HeaderMap::new();
+        empty_headers.insert(rustfs_utils::http::AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE, HeaderValue::from_static(""));
+        delete_object(&bound, input(), &empty_headers)
+            .await
+            .expect("a lone empty bypass header is absent and does not block the delete");
+        assert!(
+            dispatch::head_object(&bound, "page", ObjectRead::default(), &HeaderMap::new())
+                .await
+                .is_err(),
+            "empty bypass header delete must remove the object"
         );
     }
 

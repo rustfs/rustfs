@@ -15,7 +15,7 @@
 use crate::data_usage_define::clone_cache_value;
 use crate::data_usage_define::{DATA_USAGE_CACHE_KEY_FORMAT, DataUsageCacheRevisions};
 use crate::scanner_budget::{ScannerCycleBudget, ScannerCycleBudgetConfig};
-use crate::scanner_folder::{ScannerBucketPrefixScanScope, ScannerItem, scan_data_folder_scoped};
+use crate::scanner_folder::{ScannerBucketPrefixScanScope, ScannerItem, scan_data_folder_scoped_with_set_width};
 use crate::sleeper::SCANNER_SLEEPER;
 use crate::{
     DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, DataUsageBucketServiceLedger, DataUsageCache, DataUsageCacheInfo,
@@ -1031,6 +1031,8 @@ pub struct ScannerBucketScanPlan {
     checkpoint_coverage_digest: DataUsageScanPlanDigest,
     /// Distributed coverage already includes the coordinator's producer generations.
     checkpoint_coverage_tracks_all_producers: bool,
+    /// Coordinator's local dirty-usage generation already bound into `bucket_coverage_digest`.
+    local_activity_dirty_usage_generation: Option<u64>,
     completed_checkpoint_cycle_floor: Option<ScannerPublicationFloor>,
     requires_full_scan: bool,
     service_cohort: Option<Arc<StdMutex<ScannerServiceCohort>>>,
@@ -1204,6 +1206,24 @@ fn scanner_bucket_cache_digest(
     hasher.update(scan_plan_digest.0);
     hasher.update(dirty_generation.to_be_bytes());
     DataUsageScanPlanDigest(hasher.finalize().into())
+}
+
+pub(crate) fn distributed_bucket_reuse_dirty_generation(
+    bucket_dirty_generation: Option<u64>,
+    checkpoint_coverage_tracks_all_producers: bool,
+    local_activity_dirty_usage_generation: Option<u64>,
+) -> Option<u64> {
+    if checkpoint_coverage_tracks_all_producers {
+        // Distributed `bucket_coverage_digest` already binds every producer's
+        // `dirty_usage_generation` in canonical host order. Only fold in a
+        // leader-local bucket dirty generation if it advanced after
+        // `activity_before` (or if the baseline generation is unavailable),
+        // so rotating leadership across quiet nodes does not discard
+        // unpublished completed pool/bucket snapshots.
+        bucket_dirty_generation.filter(|generation| local_activity_dirty_usage_generation.is_none_or(|seen| *generation > seen))
+    } else {
+        bucket_dirty_generation
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1849,6 +1869,8 @@ pub struct ScannerDiskScanOptions {
     pub checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
     /// Local interruption state shared with the coordinator; not part of RPC or cache formats.
     pub local_stop: Option<Arc<ScannerLocalStop>>,
+    /// Configured drive count of the owning erasure set, independent of transient offline slots.
+    pub set_drive_count: Option<usize>,
 }
 
 #[async_trait::async_trait]

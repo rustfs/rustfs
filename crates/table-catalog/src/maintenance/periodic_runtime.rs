@@ -115,8 +115,9 @@ where
         let mut next_discovery = Instant::now() + tick_delay(interval);
         let text_build_requests = scheduler.text_build_requests();
         let mut scan_text = text_build_requests.is_some();
+        let mut scan_catalog = true;
+        let mut paused_on_capacity = false;
         let mut degraded = false;
-        let mut recover_text = !scheduler.periodic_enabled() && scan_text;
         loop {
             if scheduler.has_fatal_failure() {
                 cancellation.cancel();
@@ -134,25 +135,34 @@ where
                     if scheduler.start_ready(&cancellation).await.is_err() {
                         observe_vector_pass(Err(()), &mut degraded);
                     }
+                    if text_build_requests
+                        .as_ref()
+                        .is_some_and(|requests| requests.take_overflow())
+                    {
+                        scan_text = text_build_requests.is_some();
+                        scan_catalog = true;
+                    }
+                    if paused_on_capacity {
+                        paused_on_capacity = false;
+                        scan_catalog = true;
+                    }
                 }
                 _ = tokio::time::sleep_until(next_discovery) => {
                     scan_text = text_build_requests.is_some();
-                    if scheduler.periodic_enabled() && server.has_installed_app_context() {
-                        let deadline = Instant::now() + pass_budget;
-                        let result = finish_owned_catalog_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
-                        observe_vector_pass(result.map_err(|_| ()), &mut degraded);
-                    }
-                    recover_text = !scheduler.periodic_enabled() && scan_text;
+                    scan_catalog = true;
                     next_discovery = Instant::now() + tick_delay(interval);
                 }
-                // Only startup and the periodic tick start a recovery sweep.
-                // Each bounded page yields to active workers and checkpoint discovery.
-                _ = tokio::task::yield_now(), if recover_text && !scan_text => {
-                    recover_text = false;
+                // Startup, periodic ticks, and post-overflow recovery run bounded Catalog sweeps.
+                // Each page yields to active workers and checkpoint discovery.
+                _ = tokio::task::yield_now(), if scan_catalog && !scan_text => {
+                    scan_catalog = false;
                     if server.has_installed_app_context() {
                         let deadline = Instant::now() + pass_budget;
-                        let result = finish_owned_catalog_pass(scheduler.run_discovery(&cancellation, deadline, false), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
-                        recover_text = result.as_ref().is_ok_and(|report| report.more_text_pages);
+                        let result = finish_owned_catalog_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
+                        if let Ok(report) = &result {
+                            scan_catalog = report.more_catalog_pages;
+                            paused_on_capacity |= report.paused_on_capacity;
+                        }
                         observe_vector_pass(result.map_err(|_| ()), &mut degraded);
                     }
                 }
@@ -171,7 +181,7 @@ where
                     }
                 }
                 // A submission can wake queued work even when the queue is full.
-                // Dispatch it without restarting discovery.
+                // Dispatch it without restarting discovery unless overflow just cleared with idle workers.
                 _ = async {
                     if let Some(requests) = &text_build_requests {
                         requests.ready.notified().await;
@@ -179,6 +189,14 @@ where
                 }, if text_build_requests.is_some() => {
                     if server.has_installed_app_context() && scheduler.start_ready(&cancellation).await.is_err() {
                         observe_vector_pass(Err(()), &mut degraded);
+                    }
+                    if !scheduler.has_in_flight()
+                        && text_build_requests
+                            .as_ref()
+                            .is_some_and(|requests| requests.take_overflow())
+                    {
+                        scan_text = text_build_requests.is_some();
+                        scan_catalog = true;
                     }
                 }
             }
@@ -277,8 +295,11 @@ mod vector_runtime_tests {
 
     struct Source {
         calls: AtomicUsize,
+        text_calls: AtomicUsize,
+        catalog_calls: AtomicUsize,
+        optimization_calls: AtomicUsize,
         admission_failures: AtomicUsize,
-        text_recovery_scanned: tokio::sync::Notify,
+        catalog_scanned: tokio::sync::Notify,
         text_checked: tokio::sync::Notify,
         pages: Mutex<VecDeque<VectorMaintenanceTargetPage>>,
         entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -288,8 +309,11 @@ mod vector_runtime_tests {
         fn new(pages: Vec<VectorMaintenanceTargetPage>) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
+                text_calls: AtomicUsize::new(0),
+                catalog_calls: AtomicUsize::new(0),
+                optimization_calls: AtomicUsize::new(0),
                 admission_failures: AtomicUsize::new(0),
-                text_recovery_scanned: tokio::sync::Notify::new(),
+                catalog_scanned: tokio::sync::Notify::new(),
                 text_checked: tokio::sync::Notify::new(),
                 pages: Mutex::new(pages.into()),
                 entered: Mutex::new(None),
@@ -320,24 +344,24 @@ mod vector_runtime_tests {
         ) -> TableCatalogStoreResult<()> {
             Ok(())
         }
-        async fn next_text_recovery_targets(
-            &self,
-            _: Option<&VectorMaintenanceDiscoveryCursor>,
-            _: std::num::NonZeroUsize,
-            _: &VectorMaintenanceDiscoveryBudget,
-        ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
-            self.text_recovery_scanned.notify_one();
-            Ok(page(false))
-        }
         async fn next_targets(
             &self,
             cursor: Option<&VectorMaintenanceDiscoveryCursor>,
             _: std::num::NonZeroUsize,
             budget: &VectorMaintenanceDiscoveryBudget,
         ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if call > 0 {
-                assert_eq!(cursor.is_some(), !budget.text_build_only());
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if budget.text_build_only() {
+                self.text_calls.fetch_add(1, Ordering::SeqCst);
+            } else {
+                let catalog_call = self.catalog_calls.fetch_add(1, Ordering::SeqCst);
+                if budget.include_optimizations() {
+                    self.optimization_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                if catalog_call > 0 && !self.pages.lock().unwrap().is_empty() {
+                    let _ = cursor;
+                }
+                self.catalog_scanned.notify_one();
             }
             let entered = self.entered.lock().unwrap().take();
             let release = self.release.lock().unwrap().take();
@@ -425,7 +449,7 @@ mod vector_runtime_tests {
     async fn vector_text_build_wakeups_leave_discovery_to_startup_and_recovery_ticks() {
         use futures::FutureExt;
 
-        let source = Source::new(vec![page(false), page(false)]);
+        let source = Source::new(vec![page(false), page(false), page(false), page(false)]);
         let requests = Arc::new(VectorTextBuildRequests::default());
         let scheduler = VectorMaintenanceScheduler::new(
             VectorMaintenanceRuntimeConfig {
@@ -448,17 +472,31 @@ mod vector_runtime_tests {
             Duration::from_secs(30),
             token.clone(),
         );
+        tokio::select! {
+            _ = source.catalog_scanned.notified() => {}
+            result = runtime.as_mut() => panic!("scheduler stopped during startup: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("startup did not run necessary catalog scan"),
+        }
         assert!(futures::poll!(runtime.as_mut()).is_pending());
-        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.text_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.catalog_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.optimization_calls.load(Ordering::SeqCst), 0);
         for _ in 0..3 {
             requests.ready.notify_one();
             assert!(futures::poll!(runtime.as_mut()).is_pending());
             assert!(requests.ready.notified().now_or_never().is_none());
-            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
         }
         tokio::time::advance(Duration::from_secs(331)).await;
+        tokio::select! {
+            _ = source.catalog_scanned.notified() => {}
+            result = runtime.as_mut() => panic!("scheduler stopped during periodic sweep: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("periodic tick did not run necessary catalog scan"),
+        }
         assert!(futures::poll!(runtime.as_mut()).is_pending());
-        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(source.text_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(source.catalog_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(source.optimization_calls.load(Ordering::SeqCst), 0);
         token.cancel();
         runtime.await.unwrap();
     }
@@ -488,10 +526,11 @@ mod vector_runtime_tests {
         );
         // Both startup scans check admission before the notification and its first retry.
         tokio::select! {
-            _ = source.text_recovery_scanned.notified() => {}
+            _ = source.catalog_scanned.notified() => {}
             result = runtime.as_mut() => panic!("scheduler stopped during startup: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("startup did not scan for interrupted text builds"),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("startup did not scan for interrupted work"),
         }
+        assert!(futures::poll!(runtime.as_mut()).is_pending());
         source.admission_failures.store(2, Ordering::SeqCst);
         let start = Instant::now();
         requests.submit(&entry, (Uuid::from_u128(1), 0));
@@ -503,7 +542,7 @@ mod vector_runtime_tests {
             _ = tokio::time::sleep(backoff * 3) => panic!("worker did not check the queued build after admission recovered"),
         }
         assert_eq!(start.elapsed(), backoff * 2);
-        assert_eq!(source.calls.load(Ordering::SeqCst), 1, "retry must not restart discovery");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2, "retry must not restart discovery");
         token.cancel();
         runtime.await.expect("drain text scheduler");
     }

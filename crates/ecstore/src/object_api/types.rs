@@ -22,6 +22,7 @@ use crate::storage_api_contracts::{
 };
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
@@ -381,6 +382,62 @@ impl HourlyExpiryTarget {
             && current.transitioned_object.tier == self.tier.tier
             && current.transitioned_object.name == self.tier.name
             && current.transitioned_object.version_id == self.tier.version_id
+    }
+}
+
+/// The object generation and Swift `X-Delete-At` value observed before an
+/// expiration deletion. Compared under the object write lock so same-ETag
+/// overwrites and metadata updates cannot delete a renewed object.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiftExpirationTarget {
+    version_id: Option<Uuid>,
+    data_dir: Option<Uuid>,
+    mod_time: Option<OffsetDateTime>,
+    etag: Option<String>,
+    expires_at: u64,
+}
+
+impl SwiftExpirationTarget {
+    pub fn new(
+        version_id: Option<Uuid>,
+        data_dir: Option<Uuid>,
+        mod_time: Option<OffsetDateTime>,
+        etag: Option<String>,
+        expires_at: u64,
+    ) -> Self {
+        Self {
+            version_id: version_id.filter(|id| !id.is_nil()),
+            data_dir,
+            mod_time,
+            etag,
+            expires_at,
+        }
+    }
+
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    pub fn version_id(&self) -> Option<Uuid> {
+        self.version_id
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    pub(crate) fn matches(&self, current: &ObjectInfo) -> bool {
+        !current.delete_marker
+            && current.version_id.filter(|id| !id.is_nil()) == self.version_id
+            && current.data_dir == self.data_dir
+            && current.mod_time == self.mod_time
+            && current.etag == self.etag
+            && current
+                .user_defined
+                .get("x-delete-at")
+                .and_then(|value| value.parse::<u64>().ok())
+                == Some(self.expires_at)
     }
 }
 
@@ -1358,6 +1415,10 @@ pub struct ObjectOptions {
     /// Object and matching attributes observed when current-version expiry was scheduled.
     #[doc(hidden)]
     pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
+    /// Swift expiration generation and `x-delete-at` observed before deletion.
+    /// Rechecked under the object write lock; never serialized or logged.
+    #[doc(hidden)]
+    pub swift_expiration_target: Option<Arc<SwiftExpirationTarget>>,
     #[doc(hidden)]
     pub lifecycle_delete_all_journal: Option<Arc<parking_lot::Mutex<LifecycleDeleteAllJournalState>>>,
     /// Whole-operation authorization created only by consuming a validated
@@ -1568,11 +1629,177 @@ pub struct ObjectOptions {
     pub decommission_capacity_admission: Option<Arc<crate::store::ECStore>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ReplicationWritebackStateExpectation {
+    /// Per-target replication statuses that were stored before the attempt.
+    pub(crate) target_statuses: HashMap<String, ReplicationStatusType>,
+    /// Pre-attempt resync stamp for each target whose stamp the writeback sets.
+    /// `None` means the stamp was absent.
+    pub(crate) resync_stamps: HashMap<String, Option<String>>,
+    /// Pre-attempt target version ledger value for each target whose ledger
+    /// the writeback sets. `None` means the ledger entry was absent.
+    pub(crate) target_version_ledger: HashMap<String, Option<String>>,
+    /// Pre-attempt expired-retention rejection value for each target whose
+    /// rejection the writeback sets. `None` means the entry was absent.
+    pub(crate) expired_retention_rejections: HashMap<String, Option<String>>,
+    /// The targets the bucket owes replication now, `None` when that is not
+    /// known (see [`merge_replication_target_statuses`]).
+    pub(crate) owed_targets: Option<HashSet<String>>,
+}
+
+/// What a writeback leaves on a version; see [`merge_replication_target_statuses`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MergedTargetStatuses {
+    /// The per-target statuses that the version records afterwards.
+    pub(crate) statuses: HashMap<String, ReplicationStatusType>,
+    /// The targets whose result is superseded (see
+    /// [`replication_result_superseded`]), whether or not they keep a status.
+    /// None of the stamps of such a result is written.
+    pub(crate) superseded: HashSet<String>,
+}
+
+/// A stamp that a replication result writes for a target beside its status:
+/// the resync stamp, the version id the target assigned, or the expired-
+/// retention rejection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReplicationStamp<'a> {
+    #[default]
+    Absent,
+    Value(&'a str),
+    /// The version's aliases disagree, or nothing says what the stamp was when
+    /// the attempt started. It never matches.
+    Unknown,
+}
+
+/// One value of a target as the version records it now, as it recorded it when
+/// the attempt started, and as the result writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplicationTargetValue<T> {
+    pub(crate) current: T,
+    pub(crate) expected: T,
+    pub(crate) result: T,
+}
+
+/// Whether the version records something for a target that is newer than the
+/// result an attempt is about to write for it.
+///
+/// That is the case when, for the target, the version records now
+///
+/// - a status that is neither the one it recorded when the attempt started nor
+///   the result's. A result without a status for the target expects the status
+///   to be unchanged. A status that is gone is not newer: the target was given
+///   up, and whether it gets one back is for [`merge_replication_target_statuses`]
+///   to decide.
+/// - for any stamp the result writes, a value that is neither the expected one
+///   nor the result's. A stamp that is gone is newer, and so is one whose
+///   current or expected value is unknown.
+///
+/// Stamps that the result does not write are not compared. A status and the
+/// stamps written with it belong together, so a superseded result writes none
+/// of its stamps for the target, whatever becomes of its status.
+pub(crate) fn replication_result_superseded<'a>(
+    status: ReplicationTargetValue<Option<&ReplicationStatusType>>,
+    written_stamps: impl IntoIterator<Item = ReplicationTargetValue<ReplicationStamp<'a>>>,
+) -> bool {
+    let newer_status = status
+        .current
+        .is_some_and(|current| Some(current) != status.expected && Some(current) != status.result);
+    newer_status
+        || written_stamps.into_iter().any(|stamp| {
+            let unchanged = stamp.current == stamp.expected && stamp.current != ReplicationStamp::Unknown;
+            let written = matches!(stamp.result, ReplicationStamp::Value(_)) && stamp.current == stamp.result;
+            !unchanged && !written
+        })
+}
+
+/// Merge the result of a replication attempt into the per-target statuses of
+/// the version.
+///
+/// `current` is what the version records now, `expected` what it recorded when
+/// the attempt started, `next` what the attempt wants to record, `stamps` the
+/// stamps it writes for each target, and `owed` the targets the bucket owes
+/// replication now, if that could be read. Every target is decided on its own,
+/// whatever becomes of the others:
+///
+/// - A target whose result is superseded (see [`replication_result_superseded`])
+///   keeps the status the version records, if any; a stamp alone settles
+///   nothing, so a target without a status is decided as below.
+/// - One that is known not to be owed is left out: it neither gets a result nor
+///   keeps its status.
+/// - in `current` and `next`: `next` is recorded.
+/// - in `current` only: the attempt left the target out because the bucket had
+///   given it up, or never knew it. Its rule may have been restored, so its
+///   status stays.
+/// - in `next` only: recorded, unless the version recorded the target when the
+///   attempt started. Then another writeback has given it up since, and only a
+///   target known to be owed again is put back.
+///
+/// The last status is never dropped: a version written back without one would
+/// look as if it had never been replicated. Where the targets that are not owed
+/// are the only ones with a status, they keep it and take their results.
+pub(crate) fn merge_replication_target_statuses<'a>(
+    current: &HashMap<String, ReplicationStatusType>,
+    expected: &HashMap<String, ReplicationStatusType>,
+    next: &HashMap<String, ReplicationStatusType>,
+    stamps: &HashMap<&str, Vec<ReplicationTargetValue<ReplicationStamp<'a>>>>,
+    owed: Option<&HashSet<String>>,
+) -> MergedTargetStatuses {
+    let given_up = |arn: &str| owed.is_some_and(|owed| !owed.contains(arn));
+    let superseded: HashSet<String> = next
+        .keys()
+        .map(String::as_str)
+        .chain(stamps.keys().copied())
+        .filter(|arn| {
+            let status = ReplicationTargetValue {
+                current: current.get(*arn),
+                expected: expected.get(*arn),
+                result: next.get(*arn),
+            };
+            replication_result_superseded(status, stamps.get(arn).into_iter().flatten().copied())
+        })
+        .map(str::to_owned)
+        .collect();
+    let settled: Vec<(&String, &ReplicationStatusType)> = current
+        .iter()
+        .map(|(arn, status)| match next.get(arn) {
+            Some(result) if !superseded.contains(arn) => (arn, result),
+            _ => (arn, status),
+        })
+        .collect();
+    let mut statuses: HashMap<String, ReplicationStatusType> = settled
+        .iter()
+        .filter(|(arn, _)| !given_up(arn))
+        .map(|(arn, status)| ((*arn).clone(), (*status).clone()))
+        .collect();
+    for (arn, result) in next {
+        if !given_up(arn)
+            && !current.contains_key(arn)
+            && (!expected.contains_key(arn) || owed.is_some_and(|owed| owed.contains(arn)))
+        {
+            statuses.insert(arn.clone(), result.clone());
+        }
+    }
+    if statuses.is_empty() {
+        statuses = settled
+            .into_iter()
+            .map(|(arn, status)| (arn.clone(), status.clone()))
+            .collect();
+    }
+    MergedTargetStatuses { statuses, superseded }
+}
+
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
 pub struct ReplicationStatusWritebackCondition {
     pub(crate) expected_generation: ReplicationGenerationSnapshot,
     pub(crate) mode: ReplicationStatusWritebackMode,
+    /// When set, the result for a target is superseded if a same-generation
+    /// commit changed its status or a stamp that it is about to overwrite, and
+    /// the writeback is rejected if nothing else of it is left to record. The
+    /// target statuses are those of exactly the targets `expected_generation`
+    /// covers.
+    pub(crate) expected_state: Option<ReplicationWritebackStateExpectation>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1655,6 +1882,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("delete_prefix_object", &self.delete_prefix_object)
             .field("version_id", &self.version_id.is_some())
             .field("lifecycle_delete_all", &self.lifecycle_delete_all.is_some())
+            .field("swift_expiration_target", &self.swift_expiration_target.is_some())
             .field("lifecycle_delete_all_journal", &self.lifecycle_delete_all_journal.is_some())
             .field("tier_delete_dispatch_authorization", &self.tier_delete_dispatch_authorization.is_some())
             .field("expected_current_version_id", &self.expected_current_version_id.is_some())
@@ -2162,6 +2390,49 @@ impl ObjectInfo {
     /// the storage CAS boundary, so an older writer that preserves an unknown
     /// UUID and collides on the timestamp still cannot hide a payload change.
     pub(crate) fn replication_generation_snapshot(&self) -> ReplicationGenerationSnapshot {
+        let target_arns = self
+            .replication_status_internal
+            .as_deref()
+            .map(replication_statuses_map)
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
+        self.replication_generation_snapshot_for_targets(target_arns)
+    }
+
+    /// Whether `generation`, taken while this version recorded a status for
+    /// exactly `recorded_targets`, is still its generation.
+    ///
+    /// Every decision about recording a result compares generations here. (The
+    /// in-flight key compares snapshots as they are: a mismatch there only
+    /// admits a second task, which the version's replication lock serializes.)
+    /// A change of the payload, the mutation or the metadata timestamps starts
+    /// a new generation. The snapshot also covers the set of recorded targets,
+    /// but writebacks change that set without one: they drop the status of a
+    /// target the bucket has given up and add that of a target it owes now.
+    /// What became of each target is for [`merge_replication_target_statuses`]
+    /// to weigh, not a reason to discard the results for all of them.
+    pub(crate) fn is_replication_generation<'a>(
+        &self,
+        generation: &ReplicationGenerationSnapshot,
+        recorded_targets: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        let current = self.replication_generation_snapshot();
+        if generation.invalid || current.invalid {
+            return false;
+        }
+        if current == *generation {
+            return true;
+        }
+        // A writeback never drops the last status, so a version without any
+        // did not get there by losing targets.
+        !replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default()).is_empty()
+            && self.replication_generation_snapshot_for_targets(recorded_targets.into_iter().cloned().collect()) == *generation
+    }
+
+    /// The generation this version would have if it recorded a status for
+    /// exactly `target_arns`.
+    fn replication_generation_snapshot_for_targets(&self, target_arns: Vec<String>) -> ReplicationGenerationSnapshot {
         let timestamp = replication_snapshot_internal_value(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP);
         let mutation_id =
             replication_snapshot_internal_value(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_GENERATION);
@@ -2202,6 +2473,7 @@ impl ObjectInfo {
 
         let payload_fingerprint = (!invalid).then(|| {
             self.replication_payload_fingerprint(
+                target_arns,
                 tagging_timestamp.as_deref(),
                 retention_timestamp.as_deref(),
                 legalhold_timestamp.as_deref(),
@@ -2218,6 +2490,7 @@ impl ObjectInfo {
 
     fn replication_payload_fingerprint(
         &self,
+        mut target_arns: Vec<String>,
         tagging_timestamp: Option<&str>,
         retention_timestamp: Option<&str>,
         legalhold_timestamp: Option<&str>,
@@ -2263,13 +2536,6 @@ impl ObjectInfo {
         update_replication_fingerprint_optional_str(&mut hasher, retention_timestamp);
         update_replication_fingerprint_optional_str(&mut hasher, legalhold_timestamp);
 
-        let mut target_arns = self
-            .replication_status_internal
-            .as_deref()
-            .map(replication_statuses_map)
-            .unwrap_or_default()
-            .into_keys()
-            .collect::<Vec<_>>();
         target_arns.sort_unstable();
         hasher.update(u64::try_from(target_arns.len()).unwrap_or(u64::MAX).to_le_bytes());
         for arn in target_arns {
@@ -3046,6 +3312,192 @@ mod tests {
     #[cfg(not(feature = "m-compatible"))]
     mod native;
 
+    /// A version whose writebacks dropped or added targets keeps its
+    /// replication generation; nothing else that changes it does.
+    #[test]
+    fn a_replication_generation_outlives_its_recorded_targets_only() {
+        let version = |statuses: &str, time: &str, mutation: u128, tags: &str| {
+            let mut metadata = HashMap::new();
+            rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, time.to_owned());
+            rustfs_utils::http::insert_str(
+                &mut metadata,
+                rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
+                uuid::Uuid::from_u128(mutation).to_string(),
+            );
+            ObjectInfo {
+                replication_status_internal: Some(statuses.to_owned()),
+                user_tags: Arc::new(tags.to_owned()),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            }
+        };
+        let queued = version("arn:a=PENDING;arn:b=PENDING;arn:c=PENDING;", "t", 1, "");
+        let generation = queued.replication_generation_snapshot();
+        let recorded = ["arn:a", "arn:b", "arn:c"].map(str::to_owned);
+        for (case, now, same) in [
+            ("unchanged", queued, true),
+            ("newer statuses", version("arn:a=COMPLETED;arn:b=FAILED;arn:c=PENDING;", "t", 1, ""), true),
+            ("lost one", version("arn:a=COMPLETED;arn:b=PENDING;", "t", 1, ""), true),
+            ("lost two", version("arn:b=PENDING;", "t", 1, ""), true),
+            ("lost all", version("", "t", 1, ""), false),
+            (
+                "gained one",
+                version("arn:a=PENDING;arn:b=PENDING;arn:c=PENDING;arn:d=PENDING;", "t", 1, ""),
+                true,
+            ),
+            (
+                "lost one, gained one",
+                version("arn:a=PENDING;arn:b=PENDING;arn:d=PENDING;", "t", 1, ""),
+                true,
+            ),
+            ("lost one, new tags", version("arn:a=PENDING;", "t", 1, "k=v"), false),
+            ("lost one, new timestamp", version("arn:a=PENDING;", "u", 1, ""), false),
+            ("lost one, new mutation", version("arn:a=PENDING;", "t", 2, ""), false),
+            ("invalid", version("arn:a=PENDING;", "", 1, ""), false),
+        ] {
+            assert_eq!(now.is_replication_generation(&generation, &recorded), same, "{case}");
+        }
+        // Without the set the snapshot covers, a loss cannot be told apart.
+        let lost = version("arn:a=PENDING;", "t", 1, "");
+        assert!(!lost.is_replication_generation(&generation, &recorded[..2]));
+    }
+
+    /// Every combination of three targets, each absent or PENDING, COMPLETED
+    /// or FAILED when the attempt started, now and in its result, with the
+    /// owed targets unreadable or any subset. The targets are interchangeable,
+    /// so each combination is checked in one order only.
+    #[test]
+    fn replication_target_statuses_merge_target_by_target() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+
+        #[derive(Clone)]
+        struct Target {
+            expected: Option<ReplicationStatusType>,
+            current: Option<ReplicationStatusType>,
+            next: Option<ReplicationStatusType>,
+            owed: Option<bool>,
+        }
+
+        let arns = ["arn:a", "arn:b", "arn:c"];
+        let statuses = [None, Some(Pending), Some(Completed), Some(Failed)];
+        let (mut checked, mut superseded) = (0, 0);
+        for readable in [true, false] {
+            let mut cases = Vec::new();
+            for expected in &statuses {
+                for current in &statuses {
+                    for next in &statuses {
+                        for owed in if readable {
+                            &[Some(true), Some(false)][..]
+                        } else {
+                            &[None][..]
+                        } {
+                            cases.push(Target {
+                                expected: expected.clone(),
+                                current: current.clone(),
+                                next: next.clone(),
+                                owed: *owed,
+                            });
+                        }
+                    }
+                }
+            }
+            for a in 0..cases.len() {
+                for b in a..cases.len() {
+                    for c in b..cases.len() {
+                        let targets = [&cases[a], &cases[b], &cases[c]];
+                        let map =
+                            |status: fn(&Target) -> &Option<ReplicationStatusType>| -> HashMap<String, ReplicationStatusType> {
+                                arns.iter()
+                                    .zip(targets)
+                                    .filter_map(|(arn, target)| Some(((*arn).to_owned(), status(target).clone()?)))
+                                    .collect()
+                            };
+                        let current = map(|target| &target.current);
+                        let owed: Option<HashSet<String>> = readable.then(|| {
+                            arns.iter()
+                                .zip(targets)
+                                .filter(|(_, target)| target.owed == Some(true))
+                                .map(|(arn, _)| (*arn).to_owned())
+                                .collect()
+                        });
+                        let merged = merge_replication_target_statuses(
+                            &current,
+                            &map(|target| &target.expected),
+                            &map(|target| &target.next),
+                            &HashMap::new(),
+                            owed.as_ref(),
+                        );
+                        let case = || {
+                            targets
+                                .map(|target| {
+                                    format!(
+                                        "expected {:?}, current {:?}, next {:?}, owed {:?}",
+                                        target.expected, target.current, target.next, target.owed
+                                    )
+                                })
+                                .join(" | ")
+                        };
+
+                        // The status that stays or is written for one target,
+                        // and whether a newer one supersedes the result (the
+                        // result writes no stamps here).
+                        let settle = |target: &Target| match (&target.current, &target.next) {
+                            (Some(current), Some(next)) if target.current == target.expected || current == next => {
+                                (Some(next.clone()), false)
+                            }
+                            (Some(current), next) => (Some(current.clone()), next.is_some()),
+                            (None, Some(next)) if target.expected.is_none() || target.owed == Some(true) => {
+                                (Some(next.clone()), false)
+                            }
+                            (None, _) => (None, false),
+                        };
+                        let served = |target: &Target| target.owed != Some(false);
+                        // Targets that are not owed count only if no other one
+                        // has a status, and then only those already recorded.
+                        let others = targets.iter().any(|target| served(target) && settle(target).0.is_some());
+                        for (arn, target) in arns.iter().zip(targets) {
+                            // A newer status supersedes the result whether or
+                            // not the target keeps one.
+                            let newer = settle(target).1;
+                            let status = if served(target) || (!others && target.current.is_some()) {
+                                settle(target).0
+                            } else {
+                                None
+                            };
+                            assert_eq!(merged.statuses.get(*arn), status.as_ref(), "{arn}: {}", case());
+                            assert_eq!(merged.superseded.contains(*arn), newer, "{arn}: {}", case());
+
+                            if target.current.is_some() && served(target) {
+                                assert!(status.is_some(), "{arn} may be owed and vanished: {}", case());
+                            }
+                            if target.current.is_none() && target.expected.is_some() && target.owed != Some(true) {
+                                assert!(status.is_none(), "{arn} was given up and is back: {}", case());
+                            }
+                            if target.current.is_some() && target.current != target.expected {
+                                let kept = status.is_none() || status == target.current;
+                                assert!(kept, "newer status of {arn} overwritten: {}", case());
+                            }
+                            superseded += usize::from(newer);
+                        }
+                        assert!(current.is_empty() || !merged.statuses.is_empty(), "last status dropped: {}", case());
+                        // A target that is not owed cannot take a version back
+                        // from completed.
+                        let served_statuses: Vec<_> = targets
+                            .iter()
+                            .filter(|target| served(target))
+                            .filter_map(|target| settle(target).0)
+                            .collect();
+                        if others && served_statuses.iter().all(|status| *status == Completed) {
+                            assert!(merged.statuses.values().all(|status| *status == Completed), "{}", case());
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0 && superseded > 0);
+    }
+
     #[test]
     fn bulk_delete_windows_share_io_permits_only_for_the_same_erasure_set_and_request() {
         let first_window = ObjectOptions {
@@ -3096,6 +3548,52 @@ mod tests {
         assert!(expected.matches(&current));
         current.version_id = Some(Uuid::new_v4());
         assert!(!expected.matches(&current));
+    }
+
+    #[test]
+    fn swift_expiration_target_requires_observed_generation_and_delete_at() {
+        let mod_time = OffsetDateTime::now_utc();
+        let data_dir = Uuid::new_v4();
+        let mut current = ObjectInfo {
+            mod_time: Some(mod_time),
+            data_dir: Some(data_dir),
+            version_id: Some(Uuid::nil()),
+            etag: Some("\"etag\"".to_string()),
+            user_defined: Arc::new(HashMap::from([("x-delete-at".to_string(), "100".to_string())])),
+            ..Default::default()
+        };
+        let expected =
+            SwiftExpirationTarget::new(current.version_id, current.data_dir, current.mod_time, current.etag.clone(), 100);
+        assert!(expected.matches(&current));
+        current.version_id = None;
+        assert!(expected.matches(&current), "nil and absent version IDs are equivalent");
+
+        let mut extended = current.clone();
+        extended.user_defined = Arc::new(HashMap::from([("x-delete-at".to_string(), "200".to_string())]));
+        assert!(!expected.matches(&extended), "renewed x-delete-at must invalidate the deletion");
+
+        let mut same_etag_new_generation = current.clone();
+        same_etag_new_generation.data_dir = Some(Uuid::new_v4());
+        assert!(
+            !expected.matches(&same_etag_new_generation),
+            "same-ETag overwrite must invalidate the deletion"
+        );
+
+        let mut remodified = current.clone();
+        remodified.mod_time = Some(mod_time + time::Duration::seconds(1));
+        assert!(!expected.matches(&remodified));
+
+        let mut reversioned = current.clone();
+        reversioned.version_id = Some(Uuid::new_v4());
+        assert!(!expected.matches(&reversioned));
+
+        let mut reetagged = current.clone();
+        reetagged.etag = Some("\"other\"".to_string());
+        assert!(!expected.matches(&reetagged));
+
+        let mut deleted = current;
+        deleted.delete_marker = true;
+        assert!(!expected.matches(&deleted));
     }
 
     #[test]

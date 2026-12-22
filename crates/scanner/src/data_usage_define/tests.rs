@@ -726,6 +726,8 @@ async fn cache_save_reconciles_an_ambiguous_committed_write() {
         main: DataUsageCacheRevision::Missing,
         damaged_pages: DamagedPages::default(),
         backup: None,
+        verified_backup_pages: VerifiedBackupPages::default(),
+        backup_retry_not_before: None,
     };
 
     cache
@@ -852,6 +854,8 @@ fn baseline_revisions_allow_only_a_decoded_unchanged_primary_backup_catchup() {
             main: etag("primary"),
             backup: Some(etag("old-backup")),
             damaged_pages: DamagedPages::default(),
+            verified_backup_pages: VerifiedBackupPages::default(),
+            backup_retry_not_before: None,
         },
         loaded_from_main: true,
     };
@@ -3035,6 +3039,8 @@ async fn test_save_backup_budget_tracks_primary_cost() {
             main: DataUsageCacheRevision::Missing,
             damaged_pages: DamagedPages::default(),
             backup: Some(DataUsageCacheRevision::Etag("backup-etag".to_string())),
+            verified_backup_pages: VerifiedBackupPages::default(),
+            backup_retry_not_before: None,
         };
         DataUsageCache::default()
             .save_with_revisions(store.clone(), DATA_USAGE_CACHE_NAME, &revisions)
@@ -3088,6 +3094,8 @@ async fn test_checkpoint_budget_covers_retries_and_reconciliation() {
                 main: DataUsageCacheRevision::Missing,
                 damaged_pages: DamagedPages::default(),
                 backup: Some(DataUsageCacheRevision::Etag("backup-etag".to_string())),
+                verified_backup_pages: VerifiedBackupPages::default(),
+                backup_retry_not_before: None,
             };
             let started = Instant::now();
             timeout(
@@ -4200,6 +4208,28 @@ fn scan_frontier_receipt_binds_nested_debt_outside_raw_lexical_prefix() {
 }
 
 #[test]
+fn live_mutation_origin_only_recognizes_the_matching_downgrade() {
+    let original = DataUsageScanProgress {
+        started_plan: TEST_PLAN_DIGEST,
+        requested_plan: DataUsageScanPlanDigest([42; 32]),
+    };
+    let downgraded = original.downgrade_after_mutation(None);
+    assert_eq!(downgraded.started_plan, TEST_PLAN_DIGEST.unverified_after_mutation());
+    assert_eq!(downgraded.requested_plan, original.requested_plan);
+    assert_eq!(original.downgrade_after_mutation(Some(original.requested_plan)), downgraded);
+    let next = DataUsageScanProgress {
+        requested_plan: DataUsageScanPlanDigest([43; 32]),
+        ..downgraded
+    };
+    assert_eq!(next.downgrade_after_mutation(Some(TEST_PLAN_DIGEST)), next);
+    let legacy = DataUsageScanProgress {
+        requested_plan: TEST_PLAN_DIGEST,
+        ..downgraded
+    };
+    assert_eq!(legacy.downgrade_after_mutation(None), legacy);
+}
+
+#[test]
 fn durable_progress_rejects_reset_regression_and_uncommitted_discovery() {
     let identity = DataUsageScanIdentity {
         version: 1,
@@ -4238,6 +4268,10 @@ fn durable_progress_rejects_reset_regression_and_uncommitted_discovery() {
         .expect("commit raw page");
     let committed = cache.durable_scan_progress();
     assert!(committed.advanced_from(&before));
+    let mut downgraded = committed.clone();
+    downgraded.started_plan = Some(TEST_PLAN_DIGEST.unverified_after_mutation());
+    assert!(!downgraded.advanced_from(&committed), "a downgrade alone is not progress");
+    assert!(downgraded.advanced_from(&before), "newly committed work still counts");
     assert!(!before.advanced_from(&committed), "a reset is not progress");
     let mut replaced = committed.clone();
     replaced.identity.as_mut().expect("identity").publication_epoch += 1;

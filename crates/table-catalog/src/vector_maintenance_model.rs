@@ -311,9 +311,9 @@ maintenance_record! { VectorMaintenanceExecutionIdentityV1 {
 } }
 
 maintenance_record! { VectorMaintenancePolicyV1 {
-    lease_timeout_seconds: u64,
+    lease_timeout_seconds: u64 => lease_timeout_seconds,
     heartbeat_interval_seconds: u64 => heartbeat_interval_seconds,
-    max_attempts: u16,
+    max_attempts: u16 => max_attempts,
     retry_initial_backoff_seconds: u64,
     retry_max_backoff_seconds: u64,
 } }
@@ -329,7 +329,7 @@ maintenance_record! { VectorMaintenanceHeadV1 {
 
 maintenance_record! { VectorMaintenanceBindingV1 {
     version: u16,
-    retirement_count: u32,
+    retirement_count: u32 => retirement_count,
     retirement_tip: Option<CatalogMetadataRefRecordV1> => retirement_tip,
 } }
 
@@ -376,6 +376,16 @@ impl VectorMaintenanceKind {
             Self::Compaction => &["reserve-fragments", "rewrite"],
             _ => &[],
         }
+    }
+
+    /// Whether this task is periodic performance optimization rather than required cleanup/recovery.
+    pub const fn is_performance_optimization(self) -> bool {
+        matches!(self, Self::AnnBuild | Self::Compaction)
+    }
+
+    /// Whether this task is necessary maintenance that must execute even when optimization is disabled.
+    pub const fn is_necessary_maintenance(self) -> bool {
+        !self.is_performance_optimization()
     }
 }
 
@@ -449,7 +459,7 @@ maintenance_record! { VectorMaintenanceJobV1 {
     updated_at: String,
     next_retry_at: Option<String> => next_retry_at,
     finished_at: Option<String>,
-    failure: Option<VectorMaintenanceFailureCode>,
+    failure: Option<VectorMaintenanceFailureCode> => failure,
     result_ref: Option<CatalogMetadataRefRecordV1> => result_ref,
 } }
 
@@ -1083,6 +1093,16 @@ impl VectorMaintenanceJobV1 {
     pub fn stage_commit_id(&self, stage: &str) -> TableCatalogStoreResult<CatalogCommitId> {
         ensure(self.kind.engine_stages().contains(&stage), "stage does not belong to maintenance job")?;
         stage_commit_id_for_generation(self.job_id, self.attempt, stage, self.text_retry_generation)
+    }
+
+    pub(crate) fn is_retry_attempt(&self) -> bool {
+        // Text builds restart the attempt counter when they exhaust a retry budget.
+        self.attempt > 1 || self.text_retry_generation > 0
+    }
+
+    pub(crate) fn can_retry_after(&self, attempt: u16) -> bool {
+        attempt < self.policy.max_attempts
+            || (self.kind == VectorMaintenanceKind::TextBuild && self.text_retry_generation < u64::MAX)
     }
 
     pub(crate) fn text_retry_at(&self) -> TableCatalogStoreResult<OffsetDateTime> {

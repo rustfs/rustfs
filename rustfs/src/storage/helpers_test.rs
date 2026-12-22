@@ -1551,6 +1551,73 @@ mod tests {
         // This is expected behavior - we just verify it doesn't panic
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn cors_preflight_matches_all_requested_headers_in_one_rule() {
+        crate::app::gating_test_env::run_large_stack_test("cors-allowed-headers", || async {
+            use crate::app::storage_api::bucket::{metadata::BUCKET_CORS_CONFIG, metadata_sys};
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let bucket = format!("cors-headers-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create CORS bucket");
+            let xml = b"<CORSConfiguration>
+                <CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>PUT</AllowedMethod>
+                    <AllowedHeader>x-amz-*</AllowedHeader><AllowedHeader>X-*-Id</AllowedHeader>
+                    <AllowedHeader>ab*bc</AllowedHeader><AllowedHeader>x-*-*-extra</AllowedHeader>
+                </CORSRule>
+                <CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>PUT</AllowedMethod>
+                    <AllowedHeader>x-custom</AllowedHeader>
+                </CORSRule>
+            </CORSConfiguration>";
+            metadata_sys::update(&bucket, BUCKET_CORS_CONFIG, xml.to_vec())
+                .await
+                .expect("store CORS rules");
+
+            let mut headers = HeaderMap::new();
+            headers.insert(cors::standard::ORIGIN, "https://app.example".parse().unwrap());
+            headers.insert(cors::request::ACCESS_CONTROL_REQUEST_METHOD, "PUT".parse().unwrap());
+            for (names, allowed) in [
+                ("X-Amz-Acl, x-amz-meta-a", true),
+                ("X-Custom", true),
+                ("x-Trace-ID, abbc", true),
+                ("X-Amz-Acl, X-Custom", false),
+                ("x-amz-meta-a, other", false),
+                ("other-x-amz-a", false),
+                ("x-trace-id-extra", false),
+                ("abc", false),
+                ("x-a-b-extra", false),
+                ("x-amz-bad name", false),
+                ("x-amz-meta-a,,x-amz-acl", false),
+            ] {
+                headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, names.parse().unwrap());
+                let response = apply_cors_headers(&bucket, &http::Method::OPTIONS, &cors::CorsRequest::from_headers(&headers))
+                    .await
+                    .expect("configured bucket");
+                if allowed {
+                    assert_eq!(
+                        response.get(cors::response::ACCESS_CONTROL_ALLOW_HEADERS),
+                        Some(&HeaderValue::from_static(names))
+                    );
+                } else {
+                    assert!(response.is_empty(), "unexpected grant for {names}");
+                }
+            }
+
+            for second in ["x-amz-b", "x-not-allowed"] {
+                headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static("x-amz-a"));
+                headers.append(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static(second));
+                let response = apply_cors_headers(&bucket, &http::Method::OPTIONS, &cors::CorsRequest::from_headers(&headers))
+                    .await
+                    .expect("configured bucket");
+                assert!(response.is_empty(), "repeated requested headers must be refused");
+            }
+        });
+    }
+
     #[tokio::test]
     async fn test_apply_cors_headers_unmatched_origin_with_cors_config() {
         if get_global_bucket_metadata_sys().is_none() {

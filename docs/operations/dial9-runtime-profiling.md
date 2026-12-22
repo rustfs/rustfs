@@ -73,6 +73,12 @@ silently records nothing.
 
 For CPU profiling with usable stacks, add `-C force-frame-pointers=yes`.
 
+To check the serving runtime with a separate busy I/O batch, run the feature-gated smoke test. It requires an active Dial9 session and a flushed trace with recorded events, so a fallback to the standard runtime fails the test.
+
+```bash
+RUSTFLAGS="--cfg tokio_unstable" cargo nextest run --locked -p rustfs --lib --features dial9 --no-tests fail -E 'test(dial9_records_serving_runtime_with_a_busy_io_limit)'
+```
+
 ## Running an investigation
 
 ```bash
@@ -85,8 +91,7 @@ Reproduce the fault, then stop the process **gracefully**. The final buffered
 events are flushed when the telemetry guard drops during shutdown; a `SIGKILL`
 loses them, and they are usually the interesting ones.
 
-Segments land in `$OUTPUT_DIR/$FILE_PREFIX.N.bin`. Analyse them with upstream's
-`TRACE_ANALYSIS_GUIDE.md`.
+Sealed segments land in `$OUTPUT_DIR/$FILE_PREFIX/trace.N.bin`. Analyse them with upstream's `TRACE_ANALYSIS_GUIDE.md`. The `dial9_smoke` example counts only newly sealed segments in that directory.
 
 Turn `RUSTFS_RUNTIME_DIAL9_ENABLED` back off when you are done.
 
@@ -96,7 +101,7 @@ Turn `RUSTFS_RUNTIME_DIAL9_ENABLED` back off when you are done.
 |---|---|---|
 | `RUSTFS_RUNTIME_DIAL9_ENABLED` | `false` | Needs a `dial9` build to take effect |
 | `RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR` | `/var/log/rustfs/telemetry` | Must be writable |
-| `RUSTFS_RUNTIME_DIAL9_FILE_PREFIX` | `rustfs-tokio` | |
+| `RUSTFS_RUNTIME_DIAL9_FILE_PREFIX` | `rustfs-tokio` | Trace family directory under the output directory |
 | `RUSTFS_RUNTIME_DIAL9_MAX_FILE_SIZE` | `104857600` | Bytes per segment |
 | `RUSTFS_RUNTIME_DIAL9_ROTATION_COUNT` | `10` | Total budget = size × count |
 | `RUSTFS_RUNTIME_DIAL9_S3_BUCKET` | unset | **Not honoured**, see below |

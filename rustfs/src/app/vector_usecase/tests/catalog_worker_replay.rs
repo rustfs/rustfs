@@ -182,7 +182,7 @@ fn catalog_worker_capture_rejects_old_bucket_incarnation_with_denied_audit() {
         audit.wait_for(3, 0).await;
         let events = audit.events.lock().expect("setup events").len();
         assert_eq!(replacement.public_name(), previous.public_name());
-        assert_eq!(replacement.storage_bucket_id(), previous.storage_bucket_id());
+        assert_ne!(replacement.storage_bucket_id(), previous.storage_bucket_id());
         assert_ne!(replacement.incarnation(), previous.incarnation());
         let identity = execution_identity(&fixture).await;
         let before = metadata_bytes(&fixture, &replacement).await;

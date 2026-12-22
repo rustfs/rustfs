@@ -38,8 +38,8 @@ impl Scope {
             && self.mode == current.mode
             && self.prefixes == current.prefixes
             && self.progress.started_plan == current.progress.started_plan
-            && ((self.progress == current.progress && self.watch == current.watch)
-                || current.progress.started_plan != current.progress.requested_plan)
+            && self.watch == current.watch
+            && (self.progress == current.progress || current.progress.started_plan != current.progress.requested_plan)
     }
     pub(super) fn new(owner: &DirectoryScope) -> Self {
         let mode = match owner.mode {
@@ -339,6 +339,16 @@ impl DirectoryCheckpoint {
     pub(crate) fn is_bound_to(&self, info: &DataUsageCacheInfo) -> bool {
         self.bound_manifest(info).is_some()
     }
+
+    // A changed child downgrades the enclosing sweep, including any compacted
+    // totals. Validate the old receipt before binding it to the mixed plan.
+    pub(in crate::scanner_folder) fn downgrade_after_mutation(mut self, old: &DataUsageCacheInfo) -> Option<Self> {
+        let manifest = self.bound_manifest(old)?;
+        self.scope.progress = old.scan_progress?.downgrade_after_mutation(old.scan_mutation_origin);
+        self.digest = self.checksum(manifest)?;
+        Some(self)
+    }
+
     fn bound_manifest(&self, info: &DataUsageCacheInfo) -> Option<[u8; 32]> {
         let matches_scope = self.scope.bucket == info.name
             && self.scope.identity.is_valid()
@@ -453,7 +463,7 @@ pub(in crate::scanner_folder) type Saved = Arc<Mutex<Option<DirectoryCheckpoint>
 
 pub(super) struct Recorder {
     pub(super) slot: Saved,
-    scope: Scope,
+    pub(super) scope: Scope,
     parent: String,
     physical: Option<Physical>,
     pub(super) anchor: Option<native_io::DirectoryAnchor>,

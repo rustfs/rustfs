@@ -43,7 +43,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use time::OffsetDateTime;
 use tokio::{
@@ -838,7 +838,7 @@ where
                 user_exists = true;
             } else if is_derived && v.credentials.parent_user == access_key {
                 user_exists = true;
-                if v.credentials.is_temp() {
+                if v.credentials.is_temp() && !v.credentials.is_service_account() {
                     let mut u = v.clone();
                     u.credentials.secret_key = String::new();
                     u.credentials.session_token = String::new();
@@ -1079,6 +1079,9 @@ where
             get_claims_from_token_with_secret(&cr.session_token, &current_secret_key)?
         };
         m.remove(SESSION_POLICY_NAME_EXTRACTED);
+        // A service account is a static credential; never preserve a session-only MFA marker
+        // when an update re-signs its token.
+        m.remove(rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM);
 
         let nosp = if let Some(policy) = &opts.session_policy {
             policy.version.is_empty() && policy.statements.is_empty()
@@ -1830,7 +1833,7 @@ where
                         service_accounts_to_delete.push(u.access_key.clone());
                     }
 
-                    if u.is_temp() {
+                    if u.is_temp() && !u.is_service_account() {
                         temp_accounts_to_delete.insert(u.access_key.clone());
                     }
                 }
@@ -1884,7 +1887,7 @@ where
                     .state()
                     .users
                     .get(access_key)
-                    .is_some_and(|identity| identity.credentials.is_temp())
+                    .is_some_and(|identity| identity.credentials.is_temp() && !identity.credentials.is_service_account())
                 {
                     cache.delete_user(access_key, deleted_at);
                 }
@@ -2106,7 +2109,7 @@ where
             None => return Err(Error::NoSuchUser(access_key.to_string())),
         };
 
-        if u.credentials.is_temp() {
+        if u.credentials.is_temp() && !u.credentials.is_service_account() {
             Ok((true, u.credentials.parent_user))
         } else {
             Ok((false, String::new()))
@@ -2434,7 +2437,19 @@ where
 
     pub async fn policy_notification_handler(&self, policy: &str) -> Result<()> {
         let mut m = HashMap::new();
-        if let Err(err) = self.api.load_policy_doc_no_lock(policy, &mut m).await {
+        let started = tracing::enabled!(target: "rustfs_diag_iam_policy", tracing::Level::DEBUG).then(Instant::now);
+        debug!(target: "rustfs_diag_iam_policy", policy, "Policy metadata read started");
+        let loaded = self.api.load_policy_doc_no_lock(policy, &mut m).await;
+        if let Some(started) = started {
+            let outcome = match &loaded {
+                Ok(()) => "found",
+                Err(err) if is_err_no_such_policy(err) => "not_found",
+                Err(_) => "error",
+            };
+            debug!(target: "rustfs_diag_iam_policy", policy, elapsed_ms = started.elapsed().as_millis() as u64,
+                outcome, "Policy metadata read finished");
+        }
+        if let Err(err) = loaded {
             if !is_err_no_such_policy(&err) {
                 return Err(err);
             }
@@ -3776,6 +3791,75 @@ mod tests {
         assert!(delete_waited_for_create, "delete must wait for the in-flight STS create");
         assert!(!cache.cache.snapshot().sts_accounts.contains_key(&access_key));
         assert!(store.saved_user.lock().expect("saved_user mutex poisoned").is_none());
+    }
+
+    #[tokio::test]
+    async fn sts_delete_preserves_service_account_cache_entry_while_removing_temp_entry() {
+        let cache = build_test_iam_cache(DelayedTempUserVisibilityStore::new(0));
+        let now = OffsetDateTime::now_utc();
+        let service_account_key = "SVCPRESERVED001";
+        let service_account = UserIdentity::new(Credentials {
+            access_key: service_account_key.to_string(),
+            secret_key: "service-account-secret".to_string(),
+            session_token: "service-account-session-token".to_string(),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            claims: Some(HashMap::from([
+                ("parent".to_string(), Value::String("parent-user".to_string())),
+                (iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.to_string())),
+            ])),
+            ..Default::default()
+        });
+        assert!(
+            service_account.credentials.is_temp() && service_account.credentials.is_service_account(),
+            "the fixture must be both temp-shaped and a service account to exercise the eviction guard"
+        );
+        cache.cache.add_or_update_user(service_account_key, &service_account, now);
+
+        let temp_key = "STSPURGED0001";
+        let temp_identity = UserIdentity::new(Credentials {
+            access_key: temp_key.to_string(),
+            secret_key: "temporary-account-secret".to_string(),
+            session_token: "temporary-account-session-token".to_string(),
+            status: auth::ACCOUNT_ON.to_string(),
+            parent_user: "parent-user".to_string(),
+            ..Default::default()
+        });
+        assert!(
+            temp_identity.credentials.is_temp() && !temp_identity.credentials.is_service_account(),
+            "the temporary account fixture must not look like a service account"
+        );
+        cache.cache.add_or_update_user(temp_key, &temp_identity, now);
+        cache.cache.add_or_update_sts_account(temp_key, &temp_identity, now);
+
+        cache
+            .delete_user(service_account_key, UserType::Sts)
+            .await
+            .expect("STS eviction must tolerate a key that names a cached service account");
+        cache
+            .delete_user(temp_key, UserType::Sts)
+            .await
+            .expect("STS eviction must remove a genuine temporary account");
+
+        let snapshot = cache.cache.snapshot();
+        let preserved = snapshot
+            .users
+            .get(service_account_key)
+            .expect("UserType::Sts deletion must preserve the cached service-account identity");
+        assert_eq!(preserved.credentials.secret_key, service_account.credentials.secret_key);
+        assert!(preserved.credentials.is_service_account());
+        assert!(
+            !snapshot.sts_accounts.contains_key(service_account_key),
+            "the service account must never be moved into STS accounts"
+        );
+        assert!(
+            !snapshot.users.contains_key(temp_key),
+            "a genuine temporary account must still be removed from the user cache"
+        );
+        assert!(
+            !snapshot.sts_accounts.contains_key(temp_key),
+            "a genuine temporary account must still be removed from the STS cache"
+        );
     }
 
     #[tokio::test]

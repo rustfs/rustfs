@@ -109,64 +109,29 @@ fn parse_dlo_manifest(manifest: &str) -> Result<(String, String), SwiftError> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
+/// Registration, COPY and GET all require read access to the referenced segments.
+pub(super) async fn authorize_dlo_manifest(
+    account: &str,
+    manifest: &str,
+    creds: &Credentials,
+    headers: &HeaderMap,
+) -> Result<(String, String), SwiftError> {
+    let (container, prefix) = parse_dlo_manifest(manifest)?;
+    super::handler::check_container_acl(account, &container, creds, false, headers).await?;
+    Ok((container, prefix))
+}
+
 /// Generate transaction ID for response headers
 fn generate_trans_id() -> String {
     format!("tx{}", uuid::Uuid::new_v4().as_simple())
 }
 
-/// Parse Range header (e.g., "bytes=0-1023")
+#[cfg(test)]
 fn parse_range_header(range_str: &str, total_size: u64) -> Result<(u64, u64), SwiftError> {
-    if !range_str.starts_with("bytes=") {
-        return Err(SwiftError::BadRequest("Invalid Range header format".to_string()));
+    match object::parse_range_request(range_str, total_size) {
+        object::RangeRequest::Satisfied { start, end, .. } => Ok((start, end)),
+        _ => Err(SwiftError::BadRequest("Invalid Range header".to_string())),
     }
-
-    // A range can never be satisfied against an empty aggregate. Guard here so the
-    // `total_size - 1` arithmetic below cannot underflow (which would wrap to a bogus
-    // Content-Range in release builds and panic in debug builds).
-    if total_size == 0 {
-        return Err(SwiftError::BadRequest("Cannot satisfy Range request on empty object".to_string()));
-    }
-
-    let range_part = &range_str[6..];
-    let parts: Vec<&str> = range_part.split('-').collect();
-
-    if parts.len() != 2 {
-        return Err(SwiftError::BadRequest("Invalid Range header format".to_string()));
-    }
-
-    let (start, end) = if parts[0].is_empty() {
-        // Suffix range (last N bytes): bytes=-500
-        let suffix: u64 = parts[1]
-            .parse()
-            .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-        if suffix >= total_size {
-            (0, total_size - 1)
-        } else {
-            (total_size - suffix, total_size - 1)
-        }
-    } else {
-        // Regular range: bytes=0-999 or bytes=0-
-        let start = parts[0]
-            .parse()
-            .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-
-        let end = if parts[1].is_empty() {
-            total_size - 1
-        } else {
-            let parsed: u64 = parts[1]
-                .parse()
-                .map_err(|_| SwiftError::BadRequest("Invalid Range header".to_string()))?;
-            std::cmp::min(parsed, total_size - 1)
-        };
-
-        (start, end)
-    };
-
-    if start > end {
-        return Err(SwiftError::BadRequest("Invalid Range: start > end".to_string()));
-    }
-
-    Ok((start, end))
 }
 
 /// Calculate which segments and byte ranges to fetch for a given range request
@@ -224,8 +189,11 @@ pub async fn handle_dlo_get(
     credentials: &Option<Credentials>,
     manifest_value: String, // "container/prefix"
 ) -> Result<Response<Body>, SwiftError> {
-    // 1. Parse manifest value to get segment container and prefix
-    let (segment_container, prefix) = parse_dlo_manifest(&manifest_value)?;
+    // 1. Authorize the segment container independently of the manifest container.
+    let creds = credentials
+        .as_ref()
+        .ok_or_else(|| SwiftError::Unauthorized("Credentials required for DLO operations".to_string()))?;
+    let (segment_container, prefix) = authorize_dlo_manifest(account, &manifest_value, creds, headers).await?;
 
     // 2. List segments
     let segments = list_dlo_segments(account, &segment_container, &prefix, credentials).await?;
@@ -238,10 +206,17 @@ pub async fn handle_dlo_get(
     let total_size: u64 = segments.iter().map(segment_size_u64).sum();
 
     // 4. Parse range header if present
-    let range = headers
-        .get("range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|r| parse_range_header(r, total_size).ok());
+    let range = if let Some(value) = headers.get("range") {
+        match value.to_str().ok().map(|r| object::parse_range_request(r, total_size)) {
+            Some(object::RangeRequest::Satisfied { start, end, .. }) => Some((start, end)),
+            Some(object::RangeRequest::Unsatisfiable) => {
+                return super::handler::range_not_satisfiable_response(total_size);
+            }
+            Some(object::RangeRequest::Ignored) | None => None,
+        }
+    } else {
+        None
+    };
 
     // 5. Create streaming body for segments
     let segment_stream = create_dlo_stream(account, &segment_container, &segments, credentials, range).await?;
@@ -352,15 +327,15 @@ pub async fn handle_dlo_register(
     container: &str,
     object: &str,
     manifest_value: &str,
+    headers: &HeaderMap,
     credentials: &Option<Credentials>,
 ) -> Result<Response<Body>, SwiftError> {
     // Require credentials for DLO write operations (consistent with handle_slo_put)
-    if credentials.is_none() {
-        return Err(SwiftError::Unauthorized("Credentials required for DLO operations".to_string()));
-    }
+    let creds = credentials
+        .as_ref()
+        .ok_or_else(|| SwiftError::Unauthorized("Credentials required for DLO operations".to_string()))?;
 
-    // Validate manifest format
-    let _ = parse_dlo_manifest(manifest_value)?;
+    authorize_dlo_manifest(account, manifest_value, creds, headers).await?;
 
     // Create/update object with DLO manifest metadata
     // For DLO, we store a zero-byte marker object with metadata

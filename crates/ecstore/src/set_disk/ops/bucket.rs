@@ -147,6 +147,26 @@ where
 }
 
 impl SetDisks {
+    /// A single uncertain drive can hide a file, even after the namespace
+    /// quorum has decided absence. Inspect every present volume physically.
+    pub(crate) async fn has_only_empty_subquorum_volumes(&self, bucket: &str) -> Result<bool> {
+        let disks = self.disk_inventory().await;
+        if disks.is_empty() || disks.len() != self.set_drive_count {
+            return Err(Error::ErasureReadQuorum);
+        }
+        let read_quorum = disks.len().div_ceil(2);
+        let volumes = futures::future::try_join_all(disks.into_iter().map(|disk| async move {
+            let disk = disk.ok_or(DiskError::DiskNotFound)?;
+            match disk.stat_volume(bucket).await {
+                Ok(_) => disk.is_bucket_directory_empty(bucket).await.map(Some),
+                Err(DiskError::VolumeNotFound) => Ok(None),
+                Err(err) => Err(err),
+            }
+        }))
+        .await?;
+        Ok(!volumes.contains(&Some(false)) && volumes.iter().flatten().count() < read_quorum)
+    }
+
     pub(crate) async fn ensure_no_bucket_files(&self, bucket: &str) -> Result<()> {
         let disks = self.disk_inventory().await;
         if disks.is_empty() {
@@ -279,7 +299,7 @@ impl SetDisks {
             .ok_or(Error::VolumeNotFound)
     }
 
-    pub(crate) async fn list_bucket_for_scanner(&self, _opts: &BucketOptions) -> Result<(Vec<BucketInfo>, bool)> {
+    pub(crate) async fn list_bucket_for_scanner(&self, _opts: &BucketOptions) -> Result<SetBucketListing> {
         self.list_bucket_with_quorum(BucketInfoQuorum::Write).await
     }
 
@@ -306,7 +326,7 @@ impl SetDisks {
         Ok(missing)
     }
 
-    pub(crate) async fn list_bucket_with_quorum(&self, quorum: BucketInfoQuorum) -> Result<(Vec<BucketInfo>, bool)> {
+    pub(crate) async fn list_bucket_with_quorum(&self, quorum: BucketInfoQuorum) -> Result<SetBucketListing> {
         let disks = self.disk_inventory().await;
         let write_quorum = (disks.len() / 2) + 1;
         // Discovery uses the same namespace read boundary as stat_bucket.
@@ -328,7 +348,8 @@ impl SetDisks {
         }
 
         let results = join_all(futures).await;
-        let mut topology_complete = results.iter().all(|result| result.is_ok());
+        let all_disks_responded = results.iter().all(|result| result.is_ok());
+        let mut topology_complete = all_disks_responded;
         let mut infos = Vec::with_capacity(results.len());
         let mut errs = Vec::with_capacity(results.len());
         for result in results {
@@ -373,12 +394,21 @@ impl SetDisks {
             }
         }
 
+        let mut divergent_buckets = Vec::new();
         let minimum_presence = if matches!(quorum, BucketInfoQuorum::HealCandidates) {
             // Candidate presence is not mutation authority. Every disk must answer,
             // and the heal owner validates the committed generation before recreation.
             1
         } else {
-            topology_complete &= counts.values().all(|(count, _)| *count >= write_quorum);
+            for (name, (count, _)) in &counts {
+                if *count < write_quorum {
+                    topology_complete = false;
+                    if all_disks_responded {
+                        divergent_buckets.push(name.clone());
+                    }
+                }
+            }
+            divergent_buckets.sort();
             required
         };
         let mut buckets = counts
@@ -386,8 +416,20 @@ impl SetDisks {
             .filter_map(|(count, bucket)| (count >= minimum_presence).then_some(bucket))
             .collect::<Vec<_>>();
         buckets.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok((buckets, topology_complete))
+        Ok(SetBucketListing {
+            buckets,
+            all_disks_responded,
+            topology_complete,
+            divergent_buckets,
+        })
     }
+}
+
+pub(crate) struct SetBucketListing {
+    pub(crate) buckets: Vec<BucketInfo>,
+    pub(crate) all_disks_responded: bool,
+    pub(crate) topology_complete: bool,
+    pub(crate) divergent_buckets: Vec<String>,
 }
 
 #[async_trait::async_trait]
@@ -432,7 +474,7 @@ impl BucketOperations for SetDisks {
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
-        Ok(self.list_bucket_for_scanner(opts).await?.0)
+        Ok(self.list_bucket_for_scanner(opts).await?.buckets)
     }
 
     #[tracing::instrument(level = "trace", skip(self))]

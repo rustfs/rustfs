@@ -277,6 +277,65 @@ pub fn internode_rpc_max_message_size() -> usize {
     rustfs_utils::get_env_usize(rustfs_config::ENV_INTERNODE_RPC_MAX_MESSAGE_SIZE, DEFAULT_GRPC_SERVER_MESSAGE_LEN)
 }
 
+/// The read stream has separate codec limits from large unary operations.
+pub const READ_STREAM_REQUEST_LIMIT: usize = 16 * 1024;
+pub const READ_STREAM_RESPONSE_LIMIT: usize = 256 * 1024;
+pub const READ_STREAM_VERSION: u32 = 1;
+pub const READ_STREAM_PATH: &str = "/node_service.ReadVersionService/ReadVersionStream";
+pub const READ_STREAM_TLS_RETIRED: &str = "read stream TLS generation retired";
+
+impl proto_gen::node_service::ReadVersionStreamRequest {
+    /// Account for the largest ID and timeout before queue admission.
+    pub fn fits_stream(&self) -> bool {
+        prost::Message::encoded_len(self) <= READ_STREAM_REQUEST_LIMIT.min(internode_rpc_max_message_size())
+    }
+}
+pub const READ_STREAM_LIFETIME: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadStreamMode {
+    Off,
+    Auto,
+    On,
+}
+
+impl ReadStreamMode {
+    fn parse(value: &str, coalescing: &str) -> std::io::Result<Self> {
+        let batch = coalescing.eq_ignore_ascii_case("on") || coalescing.eq_ignore_ascii_case("auto");
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "" => Ok(Self::Off),
+            "auto" if batch => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            "on" if !batch => Ok(Self::On),
+            "on" => Err(std::io::Error::other("forced GET streaming conflicts with GET coalescing")),
+            _ => Err(std::io::Error::other("RUSTFS_GET_READ_VERSION_STREAM must be off, auto or on")),
+        }
+    }
+
+    /// Read once at startup. Invalid or conflicting settings reject startup.
+    pub fn configured() -> std::io::Result<Self> {
+        static MODE: std::sync::OnceLock<ReadStreamMode> = std::sync::OnceLock::new();
+        if let Some(mode) = MODE.get() {
+            return Ok(*mode);
+        }
+        let mode = Self::parse(
+            &rustfs_utils::get_env_opt_str(rustfs_config::ENV_GET_READ_VERSION_STREAM).unwrap_or_default(),
+            &rustfs_utils::get_env_opt_str("RUSTFS_GET_METADATA_READ_VERSION_COALESCE").unwrap_or_default(),
+        )?;
+        Ok(*MODE.get_or_init(|| mode))
+    }
+}
+
+#[test]
+fn read_version_stream_mode_respects_batching() {
+    use ReadStreamMode::*;
+    for (value, batch, expected) in [("", "", Off), ("auto", "auto", Off), ("auto", "", Auto), ("ON", "off", On)] {
+        assert_eq!(ReadStreamMode::parse(value, batch).expect("valid mode"), expected);
+    }
+    assert!(ReadStreamMode::parse("on", "on").is_err());
+    assert!(ReadStreamMode::parse("unknown", "").is_err());
+}
+
 pub const HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE: usize = heal_control::RESULT_MAX_SIZE + 1024;
 pub const HEAL_CONTROL_PROTOCOL_VERSION: u32 = 3;
 pub const DYNAMIC_CONFIG_PROTOCOL_VERSION: u32 = 1;
@@ -1869,12 +1928,24 @@ pub fn decode_delete_recovery_payload<T: serde::de::DeserializeOwned>(payload: &
 pub fn canonical_recover_delete_transaction_request_body(
     request: &proto_gen::node_service::RecoverDeleteTransactionRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-recover-delete-transaction-request-v1\0");
+    let mut out = Vec::with_capacity(request.operation.len().saturating_add(128));
+    write_canonical_recover_delete_transaction_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+/// Streams the v1 delete-recovery authentication body without copying the operation.
+///
+/// # Errors
+/// Returns an error if a field length cannot be represented as a u64.
+pub fn write_canonical_recover_delete_transaction_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::RecoverDeleteTransactionRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-recover-delete-transaction-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_u32(request.protocol_version);
-    body.push_bytes(&request.operation)?;
-    Ok(body.finish())
+    body.push_bytes(&request.operation)
 }
 
 pub fn canonical_settle_part_transaction_request_body(
@@ -1993,6 +2064,12 @@ mod disk_mutation_canonical_tests {
             operation: vec![0x80].into(),
         };
         let mut bodies = vec![canonical_recover_delete_transaction_request_body(&request).expect("canonical body")];
+        let expected = b"rustfs-recover-delete-transaction-request-v1\0\
+            \x00\x00\x00\x00\x00\x00\x00\x04disk\
+            \x00\x00\x00\x00\x00\x00\x00\x06volume\
+            \x00\x00\x00\x01\
+            \x00\x00\x00\x00\x00\x00\x00\x01\x80";
+        assert_eq!(bodies[0].as_slice(), expected);
         for mutate in [
             |r: &mut proto_gen::node_service::RecoverDeleteTransactionRequest| r.disk = "other".into(),
             |r: &mut proto_gen::node_service::RecoverDeleteTransactionRequest| r.volume = "other".into(),

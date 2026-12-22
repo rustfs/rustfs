@@ -724,9 +724,10 @@ impl PartProofReader {
             } else {
                 end.min(stripe.saturating_add(PROOF_WINDOW_STRIPES))
             };
-            let (replica, record, next_window) = self
-                .read_verified_record(stripe, offset, size, end, cached.preferred, window)
-                .await?;
+            // Only a cache miss needs the replica race and its timers. Keep
+            // that state out of every shard read and write future.
+            let (replica, record, next_window) =
+                Box::pin(self.read_verified_record(stripe, offset, size, end, cached.preferred, window)).await?;
             cached.preferred = replica;
             cached.window = next_window;
             if share {

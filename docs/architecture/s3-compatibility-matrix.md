@@ -39,6 +39,18 @@ Counts ignore blank lines and comments; compute them from the files. The lifecyc
 
 "Supported" for the SSE row means RustFS encrypts and decrypts its own objects. MinIO SSE objects (SSE-S3, SSE-KMS, SSE-C) are not readable in default builds; see [minio-file-format-compat.md Part C](minio-file-format-compat.md#part-c--server-side-encryption-sse) for the `m-compatible` migration build.
 
+### Bucket policy principals
+
+Use the local access key in `Principal.AWS`. RustFS matches that key and also checks the parent of a derived credential for explicit denies. `PutBucketPolicy` returns `MalformedPolicy` for IAM ARNs because RustFS has no mapping from an AWS account to a local identity. Review policies stored before upgrading and replace any IAM ARNs with the intended local keys. Existing policies are not rewritten.
+
+### Bucket policy CORS action names
+
+RustFS accepts any ASCII letter case for `s3:GetBucketCors`, `s3:PutBucketCors` and `s3:DeleteBucketCors` in IAM policies, bucket policies and Console permission checks. These three spellings are the storage and replication format that RustFS 1.1.0 can read. The conversion applies to individual names and arrays in `Action` and `NotAction`.
+
+`PutBucketPolicy`, `PutVectorBucketPolicy`, metadata imports and incoming site replication store the compatible names. `GetBucketPolicy` and `GetVectorBucketPolicy` return the stored document. Changing a name may change JSON formatting. Direct policy writes preserve the submitted bytes when no conversion is needed.
+
+Site replication uses the same names for live updates, initial synchronization, repair and retries. Sending an existing policy leaves its local bytes and update time unchanged. Before rolling a node back to 1.1.0, rewrite any previously stored policies that still use incompatible spellings.
+
 ### Client metadata expectations
 
 `CopyObject` with `MetadataDirective=REPLACE` clears standard metadata fields that the request omits, including `Content-Type`; it does not retain the source type or infer a default. Clients requiring a MIME type on the copied object must send `Content-Type` with the replacement metadata. This contract is covered by `crates/e2e_test/src/copy_object_metadata_test.rs`. A client test that expects an implicit `application/octet-stream` does not match this behavior.
@@ -117,13 +129,19 @@ Object keys are stored as file-system paths under each drive (`{drive}/{bucket}/
 | Object key with a `.` or `..` path segment, or an empty segment (`//`), such as `a//b/./c/../d` | `400 InvalidArgument` (`check_object_args` in `crates/ecstore/src/bucket/utils.rs`, mirroring MinIO `IsValidObjectPrefix`) | Accepted as an opaque key | A `..` segment would resolve to a parent directory and `.`/`//` segments would alias other keys on disk; encoding them would change the MinIO-compatible on-disk format. |
 | Directory marker (key ending in `/`, with or without a body) in a versioned bucket | Stored as the null version: `PutObject`, `CopyObject`, `HeadObject`, and `ListObjectVersions` report version id `null`, and a later PUT of the same key overwrites in place (`put_opts` in `rustfs/src/storage/options.rs`, mirroring MinIO `putOpts`: "for directory objects skip creating new versions") | A real version id per PUT, with a version history | The marker only exists to make an empty prefix listable; keeping a history for it would leave hidden versions behind every prefix delete. Replication still copies the marker as its null version (`test_bucket_replication_replicates_directory_marker_in_versioned_bucket` in `crates/e2e_test/src/replication_extension_test.rs`). |
 
+## Configuration write checksums
+
+With SigV4, send `Content-MD5` or a supported `x-amz-checksum-*` digest with PUT requests for bucket CORS, encryption, lifecycle, logging, policy, replication, request payment, tagging, versioning, website, Object Lock configuration and public access block. Naming an algorithm alone returns `400 InvalidRequest`, as does omitting the checksum. A digest mismatch returns `400 BadDigest`.
+
+Older clients can be affected. For example, `mc RELEASE.2025-04-16T18-13-26Z anonymous set download` omits the checksum on the policy write. Use a client that sends a digest for this operation.
+
 ## Request Validation and Operational Bounds
 
 These behaviors are client-visible and differ from AWS S3 or MinIO. They bound hostile or malformed input; a client that depends on the permissive behavior must adapt.
 
 | Behavior | RustFS | AWS S3 / MinIO | Why |
 |---|---|---|---|
-| SigV2 configuration PUT (`?acl`, `?policy`, `?lifecycle`, `?versioning`, `?tagging`, `?retention`, `?legal-hold`, and the other bucket/object configuration subresources) without `Content-MD5` | `400 MissingContentMD5` (`control_body_digest_required` in `rustfs/src/server/http.rs`) unless the request declares `Content-Length: 0`, which has nothing to replay; a body without that header is refused even when it turns out empty | AWS requires `Content-MD5` for most of these APIs; MinIO verifies it only when present | SigV2 signs headers, not the body, so an unsigned configuration body could be replayed with other content. SigV4 keeps the optional-MD5 contract because its payload hash binds the body. |
+| SigV2 configuration PUT (`?acl`, `?policy`, `?lifecycle`, `?versioning`, `?tagging`, `?retention`, `?legal-hold`, and the other bucket/object configuration subresources) without `Content-MD5` | `400 MissingContentMD5` unless the request declares `Content-Length: 0`, which has nothing to replay; a body without that header is refused even when it turns out empty | AWS requires `Content-MD5` for most of these APIs; MinIO verifies it only when present | SigV2 signs headers, not the body, so an unsigned configuration body could be replayed with other content. SigV4 accepts the alternative checksums listed above. |
 | `DeleteObjects` without `Content-MD5` | `400 MissingContentMD5`; under SigV4 an `x-amz-checksum-*` header substitutes for the digest, under SigV2 it does not | Same on AWS and MinIO (MinIO answers `MissingContentMD5`) | Parity; a supplied digest must match. |
 | Object key containing a C0 control character other than tab, LF, or CR (`PutObject`, `POST`, `CopyObject` destination, `CreateMultipartUpload`, `CompleteMultipartUpload`) | `400 InvalidArgument` | Accepted as an opaque key | Such keys are unprintable in listings and logs and cannot round-trip through XML 1.0 responses. Existing stored keys still load; inbound replication and on-demand migration of such a key from another server are refused the same way. |
 | Lifecycle rule `<ID>` containing a control character (including a tab or line break inside the element) | `400 InvalidArgument` on `PutBucketLifecycleConfiguration` | MinIO validates only the length | The ID is echoed in the `x-amz-expiration` response header; a line break there would inject a header. Stored configurations still load. |

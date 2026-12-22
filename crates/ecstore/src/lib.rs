@@ -122,8 +122,70 @@ pub mod fuzz_exports {
     pub fn fuzz_delete_log_record(data: &[u8]) {
         crate::disk::local::fuzz_decode_delete_log(data);
     }
+
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
-    pub use crate::set_disk::{fuzz_object_quorum_from_meta, multipart_object_checksum_record};
+
+    /// Read a whole object through the GET codec-streaming reader. The reader
+    /// pairs a verifying `ParallelReader` with `ErasureDecodeReader` in the
+    /// chosen decode engine and in-flight mode, as the production GET path
+    /// does, without its deferred-parity, read-cost, and repair wiring.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from reading, verifying, or reconstructing the
+    /// shards, for example when fewer shards than the read quorum remain.
+    pub async fn fuzz_read_object_with_codec_streaming<R>(
+        readers: Vec<Option<BitrotReader<R>>>,
+        erasure: crate::erasure::coding::Erasure,
+        total_length: usize,
+        rustfs_engine: bool,
+        single_inflight: bool,
+    ) -> std::io::Result<Vec<u8>>
+    where
+        R: ShardSource + 'static,
+    {
+        use crate::diagnostics::get::GET_OBJECT_PATH_CODEC_STREAMING;
+        use crate::erasure::codec::bridge::CodecStreamingDecodeEngine;
+        use crate::erasure::coding::decode::ParallelReader;
+        use crate::erasure::coding::decode_reader::{ErasureDecodeReader, SyncErasureDecodeReader};
+        use tokio::io::AsyncReadExt;
+
+        let source = ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+            readers,
+            erasure.clone(),
+            0,
+            total_length,
+            Some(GET_OBJECT_PATH_CODEC_STREAMING),
+        );
+        let engine = if rustfs_engine {
+            CodecStreamingDecodeEngine::rustfs(&erasure)?
+        } else {
+            CodecStreamingDecodeEngine::legacy(erasure)
+        };
+        let mut object = Vec::new();
+        if single_inflight {
+            ErasureDecodeReader::new_single_inflight_with_metrics_path(
+                source,
+                engine,
+                total_length,
+                GET_OBJECT_PATH_CODEC_STREAMING,
+            )?
+            .read_to_end(&mut object)
+            .await?;
+        } else {
+            let reader =
+                ErasureDecodeReader::new_with_metrics_path(source, engine, total_length, GET_OBJECT_PATH_CODEC_STREAMING)?;
+            SyncErasureDecodeReader::new_with_metrics_path(reader, GET_OBJECT_PATH_CODEC_STREAMING)
+                .read_to_end(&mut object)
+                .await?;
+        }
+        Ok(object)
+    }
+
+    pub use crate::set_disk::{
+        fuzz_evaluate_list_parts_quorum, fuzz_historical_delete_backup, fuzz_object_quorum_from_meta,
+        multipart_object_checksum_record,
+    };
     pub use crate::store::list_objects::{
         FuzzParsedObjectMarker, fuzz_encode_listing_scan_marker, fuzz_escape_list_marker, fuzz_parse_object_marker,
     };

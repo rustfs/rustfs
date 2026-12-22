@@ -34,8 +34,8 @@ pub(crate) mod ecstore_integrity {
     };
 }
 
-#[cfg(any(feature = "diagnostic-read-version-caller", feature = "diagnostic-local-batch"))]
 pub(crate) mod ecstore_diagnostic {
+    pub(crate) use rustfs_ecstore::api::diagnostic::DELETE_TIMING_TARGET;
     #[cfg(all(test, feature = "diagnostic-local-batch"))]
     pub(crate) use rustfs_ecstore::api::diagnostic::current_request_id;
     #[cfg(feature = "diagnostic-read-version-caller")]
@@ -152,6 +152,9 @@ pub(crate) use super::sse::{
 pub(crate) mod access_consumer {
     pub(crate) use super::super::access_owned;
     pub(crate) use super::super::access_owned::bucket_core::requested_bucket_force_delete;
+    #[cfg(test)]
+    pub(crate) use super::super::access_owned::listing_multipart::authorize_get_part;
+    pub(crate) use super::super::access_owned::listing_multipart::{authorize_get_part_active, authorize_get_part_version};
     pub(crate) use super::super::access_owned::object_commit::CopySourceObject;
     pub(crate) use super::super::access_owned::object_commit::authorize_copy_object_tags;
     pub(crate) use super::super::access_owned::object_read::authorize_get_object;
@@ -599,11 +602,12 @@ pub(crate) mod ecstore_config {
 
 pub(crate) mod ecstore_data_usage {
     pub(crate) use rustfs_ecstore::api::data_usage::{
-        BucketUsagePendingReason, BucketUsageStatus, get_bucket_usage_memory, init_compression_total_memory_from_backend,
-        load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot,
-        load_bucket_scan_progress_for_admin, load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend,
-        lookup_degraded_bucket_usage_baseline, quota_object_size, record_bucket_delete_marker_memory,
-        record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
+        AdminUsageSnapshot, BucketUsagePendingReason, BucketUsageStatus, ObservedBucketUsage, get_bucket_usage_memory,
+        init_compression_total_memory_from_backend, load_admin_data_usage_from_backend_cached,
+        load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
+        load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend, lookup_degraded_bucket_usage_baseline,
+        quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
+        record_bucket_object_version_write_memory, record_bucket_object_write_memory,
         record_bucket_object_write_unknown_previous_memory, store_compression_total_in_backend, verified_account_bucket_usage,
     };
     // Test-only observables for the rustfs/backlog#1306 revert detector.
@@ -785,13 +789,13 @@ pub(crate) mod ecstore_object {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::object::GetObjectBodySource;
     pub(crate) use rustfs_ecstore::api::object::{
-        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
-        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER,
-        EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind, GetObjectBodyCacheHook,
-        GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata, ObjectEncryptionResolver,
-        ObjectMutationHook, PrepareSelectObjectSnapshotError, PreparedGetObjectReader, ReadEncryptionMaterial,
-        ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition, SelectObjectSnapshot, WriteCommitGuard,
-        WriteCompletion, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
+        ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+        EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+        EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind,
+        GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata,
+        ObjectEncryptionResolver, ObjectMutationHook, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
+        ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition, SelectObjectSnapshot,
+        WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
         register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint,
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
@@ -800,8 +804,9 @@ pub(crate) mod ecstore_object {
 }
 
 pub(crate) use ecstore_object::{
-    DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
-    EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
+    ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+    EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+    EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
 };
 
 #[cfg(all(test, feature = "m-compatible"))]
@@ -2270,7 +2275,9 @@ pub(crate) fn get_bucket_metadata<'a>(bucket: &'a str) -> BoxFuture<'a, Result<A
 pub(crate) mod managed {
     pub(crate) use super::BucketMetadata;
     pub(crate) use super::ecstore_bucket::metadata::{BUCKET_TAGGING_CONFIG, ConfigState};
-    pub(crate) use super::ecstore_bucket::metadata::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
+    pub(crate) use super::ecstore_bucket::metadata::{
+        BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session, load_vector_bucket_metadata_for_recovery,
+    };
     pub(crate) use super::storage_contracts::DeleteAccounting;
     use super::storage_contracts::MakeBucketOptions;
     pub(crate) use super::storage_contracts::bucket::{
@@ -2309,6 +2316,37 @@ pub(crate) mod managed {
         store.validate_bucket_incarnation_fence(guard, bucket)
     }
 
+    pub(crate) fn make_reserved_vector_bucket<'a>(
+        store: &'a ECStore,
+        identity: &'a BucketHandle,
+        encryption_config_xml: &'a [u8],
+        tagging_config_xml: &'a [u8],
+        precheck: super::BoxFuture<'a, Result<()>>,
+    ) -> super::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            store
+                .make_managed_bucket_with_precheck(
+                    identity,
+                    encryption_config_xml,
+                    tagging_config_xml,
+                    &MakeBucketOptions::default(),
+                    precheck,
+                )
+                .await
+        })
+    }
+
+    pub(crate) fn recover_managed_bucket_cleanup<'a>(
+        store: &'a ECStore,
+        identity: &'a BucketHandle,
+        abort_creation: bool,
+        authorize: super::BoxFuture<'a, Result<bool>>,
+        finalize: super::BoxFuture<'a, Result<()>>,
+    ) -> super::BoxFuture<'a, Result<bool>> {
+        store.recover_managed_bucket_cleanup(identity, abort_creation, authorize, finalize)
+    }
+
+    #[cfg(test)]
     pub(crate) fn make_managed_bucket<'a>(
         store: &'a ECStore,
         identity: &'a BucketHandle,
@@ -2341,11 +2379,12 @@ pub(crate) mod managed {
         })
     }
 
-    pub(crate) fn delete_managed_bucket_with_precheck_and_preparation<'a, P, PFut, F, Fut, E>(
+    pub(crate) fn delete_managed_bucket_with_precheck_preparation_and_finalize<'a, P, PFut, F, Fut, Fin, FinFut, E>(
         store: &'a Arc<ECStore>,
         identity: &'a BucketHandle,
         precheck: P,
         prepare: F,
+        finalize: Fin,
     ) -> super::BoxFuture<'a, core::result::Result<(), ManagedBucketPrecheckError<E, StorageError>>>
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
@@ -2353,10 +2392,12 @@ pub(crate) mod managed {
         E: Send + 'a,
         F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send + 'a,
         Fut: std::future::Future<Output = Result<()>> + Send + 'a,
+        Fin: FnOnce() -> FinFut + Send + 'a,
+        FinFut: std::future::Future<Output = Result<()>> + Send + 'a,
     {
         Box::pin(async move {
             store
-                .delete_managed_bucket_with_precheck_and_preparation(identity, precheck, prepare)
+                .delete_managed_bucket_with_precheck_preparation_and_finalize(identity, precheck, prepare, finalize)
                 .await
         })
     }

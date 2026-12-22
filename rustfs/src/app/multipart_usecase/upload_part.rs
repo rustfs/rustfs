@@ -229,9 +229,43 @@ impl DefaultMultipartUsecase {
         envelope: RequestEnvelope,
         input: UploadPartWriteInput,
     ) -> BoxFuture<'a, S3Result<UploadPartWriteOutput>> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::UploadPart, http::StatusCode::OK, |envelope| {
-            self.execute_upload_part_owned(envelope, input)
-        })
+        let (bucket, key) = input.target.resource();
+        let (bucket, key) = (bucket.to_owned(), key.to_owned());
+        async move {
+            let helper = OperationHelper::from_view(
+                &envelope.audit_view(),
+                EventName::MultipartUploadPartUploaded,
+                S3Operation::UploadPart,
+            );
+            let result = self.execute_upload_part_owned(envelope, input).await;
+            let helper = match &result {
+                Ok(output) => {
+                    let object = StorageObjectInfo {
+                        bucket,
+                        name: key,
+                        size: output.size,
+                        etag: output.e_tag.clone(),
+                        ..Default::default()
+                    };
+                    let helper = helper
+                        .object(object)
+                        .multipart_upload_event_data(rustfs_notify::MultipartUploadEventData {
+                            upload_id: output.upload_id.clone(),
+                            part_number: Some(output.part_number),
+                            part_size: Some(output.size),
+                            part_etag: output.e_tag.clone(),
+                        });
+                    match output.version_id.clone() {
+                        Some(version_id) => helper.version_id(version_id),
+                        None => helper,
+                    }
+                }
+                Err(_) => helper,
+            };
+            let headers = result.as_ref().map(|output| output.headers.clone()).unwrap_or_default();
+            let _ = helper.complete_owned(&result, http::StatusCode::OK, &headers);
+            result
+        }
         .boxed()
     }
 
@@ -678,6 +712,10 @@ impl DefaultMultipartUsecase {
                         checksum_sha256,
                         checksum_crc64nvme,
                         e_tag: info.etag,
+                        size: info.actual_size,
+                        version_id: fi.version_id.clone(),
+                        upload_id: upload_id.clone(),
+                        part_number,
                         headers,
                     },
                     completed_part,

@@ -28,14 +28,14 @@ pub(crate) fn pre_metadata_keys_fixture_metadata() -> std::collections::HashMap<
 }
 
 pub use rustfs_replication::{MrfOpKind, MrfReplicateEntry};
+pub use rustfs_replication::{
+    PendingReplicationStatusWriteback, REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicationState,
+    ReplicationStatusType, ReplicationType, VersionPurgeStatusType, replication_statuses_map,
+};
 pub(crate) use rustfs_replication::{
     REPLICATE_EXISTING, REPLICATE_HEAL_DELETE, ReplicateTargetDecision, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction,
     ReplicationGenerationSnapshot, ReplicationWorkerOperation, ResyncDecision, get_replication_state, parse_replicate_decision,
     replicate_decision_for_admitted_targets, version_purge_statuses_map,
-};
-pub use rustfs_replication::{
-    REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicationState, ReplicationStatusType, ReplicationType,
-    VersionPurgeStatusType, replication_statuses_map,
 };
 
 pub(crate) fn replication_status_from_filemeta(status: rustfs_filemeta::ReplicationStatusType) -> ReplicationStatusType {

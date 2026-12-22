@@ -16,6 +16,18 @@ use super::{LanceManifestError, VectorIndexManifestSpec};
 pub(super) const ANN_INDEX_NAME: &str = "rustfs_vector_ann";
 pub(super) const KEY_BTREE_INDEX_NAME: &str = "rustfs_vector_key_btree";
 
+pub(super) fn classify_ann_index_kind(index: &IndexMetadata) -> crate::table_catalog::VectorIndexKind {
+    use lance_index::pb::vector_index_details::Compression;
+
+    if let Some(details) = index.index_details.as_ref()
+        && let Ok(decoded) = lance_index::pb::VectorIndexDetails::decode(details.value.as_slice())
+        && matches!(decoded.compression, Some(Compression::Sq(_)))
+    {
+        return crate::table_catalog::VectorIndexKind::IvfSq;
+    }
+    crate::table_catalog::VectorIndexKind::IvfFlat
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ManifestObjectReference {
     pub key: CatalogObjectKey,

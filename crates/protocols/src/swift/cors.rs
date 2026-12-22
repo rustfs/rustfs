@@ -77,43 +77,43 @@ pub struct CorsConfig {
 }
 
 impl CorsConfig {
-    /// Load CORS configuration from container metadata
-    pub async fn load(account: &str, container_name: &str, credentials: &Credentials) -> SwiftResult<Self> {
-        // Get container metadata
-        let container_info = container::get_container_metadata(account, container_name, credentials).await?;
+    /// Parse CORS configuration from container custom metadata.
+    ///
+    /// Supports both the canonical stripped metadata keys produced by
+    /// `MetadataUpdate::from_container_headers` (`access-control-*`) and the
+    /// full header-prefixed keys (`x-container-meta-access-control-*`).
+    pub fn from_custom_metadata(custom_metadata: &std::collections::HashMap<String, String>) -> Self {
+        let get = |bare: &str, prefixed: &str| custom_metadata.get(bare).or_else(|| custom_metadata.get(prefixed));
 
         let mut config = CorsConfig::default();
 
         // Parse Access-Control-Allow-Origin
-        if let Some(origin) = container_info
-            .custom_metadata
-            .get("x-container-meta-access-control-allow-origin")
-        {
+        if let Some(origin) = get("access-control-allow-origin", "x-container-meta-access-control-allow-origin") {
             config.allow_origin = Some(origin.clone());
         }
 
         // Parse Access-Control-Max-Age
-        if let Some(max_age_str) = container_info.custom_metadata.get("x-container-meta-access-control-max-age") {
+        if let Some(max_age_str) = get("access-control-max-age", "x-container-meta-access-control-max-age") {
             config.max_age = max_age_str.parse().ok();
         }
 
         // Parse Access-Control-Expose-Headers
-        if let Some(expose_headers_str) = container_info
-            .custom_metadata
-            .get("x-container-meta-access-control-expose-headers")
-        {
+        if let Some(expose_headers_str) = get("access-control-expose-headers", "x-container-meta-access-control-expose-headers") {
             config.expose_headers = Some(expose_headers_str.split(',').map(|s: &str| s.trim().to_string()).collect());
         }
 
         // Parse Access-Control-Allow-Credentials
-        if let Some(allow_creds) = container_info
-            .custom_metadata
-            .get("x-container-meta-access-control-allow-credentials")
-        {
+        if let Some(allow_creds) = get("access-control-allow-credentials", "x-container-meta-access-control-allow-credentials") {
             config.allow_credentials = allow_creds.to_lowercase() == "true";
         }
 
-        Ok(config)
+        config
+    }
+
+    /// Load CORS configuration from container metadata
+    pub async fn load(account: &str, container_name: &str, credentials: &Credentials) -> SwiftResult<Self> {
+        let custom_metadata = container::get_container_custom_metadata(account, container_name, credentials).await?;
+        Ok(Self::from_custom_metadata(&custom_metadata))
     }
 
     /// Check if CORS is enabled
@@ -363,6 +363,32 @@ mod tests {
         assert_eq!(headers[0], "X-Header-1");
         assert_eq!(headers[1], "X-Header-2");
         assert_eq!(headers[2], "X-Header-3");
+    }
+
+    #[test]
+    fn test_cors_config_reads_stripped_and_prefixed_metadata_keys() {
+        let metadata = std::collections::HashMap::from([
+            ("access-control-allow-origin".to_string(), "https://example.com".to_string()),
+            ("access-control-max-age".to_string(), "600".to_string()),
+            ("access-control-expose-headers".to_string(), "X-Custom-Header, ETag".to_string()),
+            ("access-control-allow-credentials".to_string(), "true".to_string()),
+        ]);
+        let config = CorsConfig::from_custom_metadata(&metadata);
+        assert_eq!(config.allow_origin.as_deref(), Some("https://example.com"));
+        assert_eq!(config.max_age, Some(600));
+        assert_eq!(config.expose_headers, Some(vec!["X-Custom-Header".to_string(), "ETag".to_string()]));
+        assert!(config.allow_credentials);
+
+        let legacy = std::collections::HashMap::from([
+            (
+                "x-container-meta-access-control-allow-origin".to_string(),
+                "https://legacy.example.com".to_string(),
+            ),
+            ("x-container-meta-access-control-max-age".to_string(), "60".to_string()),
+        ]);
+        let config = CorsConfig::from_custom_metadata(&legacy);
+        assert_eq!(config.allow_origin.as_deref(), Some("https://legacy.example.com"));
+        assert_eq!(config.max_age, Some(60));
     }
 
     #[test]

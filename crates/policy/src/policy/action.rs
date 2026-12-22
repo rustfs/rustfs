@@ -63,20 +63,10 @@ impl ActionSet {
 
     /// `deny` lets a blanket `s3:*` cover force-delete actions so an explicit
     /// Deny still wins. Allow matching stays name-only for those actions.
+    /// `s3:GetObjectVersion` does not match a current-object `s3:GetObject`
+    /// request (GHSA-cfg2-xgc3-f74c).
     pub fn is_match_for_effect(&self, action: &Action, deny: bool) -> bool {
-        for act in self.0.iter() {
-            if act.is_match_for_effect(action, deny) {
-                return true;
-            }
-
-            if matches!(act, Action::S3Action(S3Action::GetObjectVersionAction))
-                && matches!(action, Action::S3Action(S3Action::GetObjectAction))
-            {
-                return true;
-            }
-        }
-
-        false
+        self.0.iter().any(|act| act.is_match_for_effect(action, deny))
     }
 
     /// Whether a statement with this `Action` list and `not_actions` as its
@@ -270,7 +260,7 @@ impl TryFrom<&str> for Action {
         if value == "*" {
             return Ok(Self::All);
         }
-        if value.starts_with(Self::S3_PREFIX) {
+        if value.starts_with(Self::S3_PREFIX) || value.starts_with("S3:") {
             Ok(Self::S3Action(
                 S3Action::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
             ))
@@ -373,7 +363,7 @@ pub enum S3Action {
     DeleteBucketPolicyAction,
     #[strum(serialize = "s3:DeleteBucketPublicAccessBlock")]
     DeleteBucketPublicAccessBlockAction,
-    #[strum(serialize = "s3:DeleteBucketCors")]
+    #[strum(serialize = "s3:DeleteBucketCors", ascii_case_insensitive)]
     DeleteBucketCorsAction,
     #[strum(serialize = "s3:DeleteObject")]
     DeleteObjectAction,
@@ -385,7 +375,7 @@ pub enum S3Action {
     GetBucketPolicyAction,
     #[strum(serialize = "s3:GetBucketPublicAccessBlock")]
     GetBucketPublicAccessBlockAction,
-    #[strum(serialize = "s3:GetBucketCors")]
+    #[strum(serialize = "s3:GetBucketCors", ascii_case_insensitive)]
     GetBucketCorsAction,
     #[strum(serialize = "s3:GetBucketAcl")]
     GetBucketAclAction,
@@ -393,6 +383,8 @@ pub enum S3Action {
     PutBucketAclAction,
     #[strum(serialize = "s3:GetObject")]
     GetObjectAction,
+    #[strum(serialize = "s3:GetIncompleteUpload")]
+    GetIncompleteUploadAction,
     #[strum(serialize = "s3:GetObjectAcl")]
     GetObjectAclAction,
     #[strum(serialize = "s3:GetObjectAttributes")]
@@ -429,7 +421,7 @@ pub enum S3Action {
     PutBucketPolicyAction,
     #[strum(serialize = "s3:PutBucketPublicAccessBlock")]
     PutBucketPublicAccessBlockAction,
-    #[strum(serialize = "s3:PutBucketCors")]
+    #[strum(serialize = "s3:PutBucketCors", ascii_case_insensitive)]
     PutBucketCorsAction,
     #[strum(serialize = "s3:PutObject")]
     PutObjectAction,
@@ -948,6 +940,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bucket_cors_actions_accept_mixed_case_and_serialize_for_older_readers() {
+        for (canonical, expected) in [
+            ("s3:GetBucketCors", S3Action::GetBucketCorsAction),
+            ("s3:PutBucketCors", S3Action::PutBucketCorsAction),
+            ("s3:DeleteBucketCors", S3Action::DeleteBucketCorsAction),
+        ] {
+            let mut input = canonical.as_bytes().to_vec();
+            let letters = input.iter().filter(|byte| byte.is_ascii_alphabetic()).count();
+            // One bit per letter, including the service prefix.
+            for mask in 0..(1usize << letters) {
+                for (bit, byte) in input.iter_mut().filter(|byte| byte.is_ascii_alphabetic()).enumerate() {
+                    if mask & (1 << bit) == 0 {
+                        byte.make_ascii_lowercase();
+                    } else {
+                        byte.make_ascii_uppercase();
+                    }
+                }
+                let spelling = std::str::from_utf8(&input).expect("ASCII action name");
+                let action = Action::try_from(spelling).unwrap_or_else(|err| panic!("invalid CORS spelling {spelling}: {err}"));
+                assert_eq!(action, Action::S3Action(expected), "{spelling}");
+                assert_eq!(serde_json::to_value(action).expect("serialize action"), canonical);
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_cors_aliases_keep_unrelated_actions_strict() {
+        for invalid in [
+            "s3:putbucketcorsRules",
+            "s3:DeleteBucketCORSRules",
+            "s3:GetBucketCors ",
+            "iam:PutBucketCors",
+            "S3:PUTOBJECT",
+        ] {
+            assert!(Action::try_from(invalid).is_err(), "unexpected action {invalid}");
+        }
+    }
+
+    #[test]
     fn blanket_s3_wildcard_does_not_grant_force_delete() {
         let wildcard = Action::try_from("s3:*").expect("s3:* parses");
         let star = Action::try_from("*").expect("* parses");
@@ -1065,6 +1096,34 @@ mod tests {
             let round_trip: ActionSet = serde_json::from_str(&json).expect("deserialize action set");
             assert_eq!(round_trip, actionset);
         }
+    }
+
+    #[test]
+    fn ghsa_cfg2_get_object_version_does_not_match_get_object() {
+        let get_object = Action::S3Action(S3Action::GetObjectAction);
+        let get_object_version = Action::S3Action(S3Action::GetObjectVersionAction);
+        let version_only = ActionSet(vec![get_object_version]);
+
+        assert!(
+            !version_only.is_match_for_effect(&get_object, false),
+            "s3:GetObjectVersion must not authorize a current-object read"
+        );
+        assert!(
+            !version_only.is_match_for_effect(&get_object, true),
+            "s3:GetObjectVersion must not deny a current-object read"
+        );
+        assert!(
+            version_only.is_match_for_effect(&get_object_version, false),
+            "s3:GetObjectVersion must still authorize an explicit version read"
+        );
+        assert!(
+            version_only.is_match_for_effect(&get_object_version, true),
+            "s3:GetObjectVersion must still deny an explicit version read"
+        );
+
+        let both = ActionSet(vec![get_object_version, get_object]);
+        assert!(both.is_match_for_effect(&get_object, false));
+        assert!(both.is_match_for_effect(&get_object_version, false));
     }
 
     #[test]

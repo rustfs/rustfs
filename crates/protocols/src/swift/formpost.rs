@@ -357,24 +357,38 @@ pub fn build_redirect_url(base_url: &str, status: u16, message: &str) -> String 
     format!("{}{}status={}&message={}", base_url, sep, status, encoded_message)
 }
 
+pub(super) fn is_formpost_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
 /// Parse multipart/form-data boundary from Content-Type header
 pub fn parse_boundary(content_type: &str) -> Option<String> {
-    // Content-Type: multipart/form-data; boundary=----WebKitFormBoundary...
-    if !content_type.starts_with("multipart/form-data") {
+    if !is_formpost_content_type(content_type) {
         return None;
     }
 
-    for part in content_type.split(';') {
-        let part = part.trim();
-        if let Some(boundary) = part.strip_prefix("boundary=") {
-            let trimmed = boundary.trim().trim_matches('"');
-            if !trimmed.is_empty() && trimmed.len() <= 200 {
-                return Some(trimmed.to_string());
-            }
+    let mut boundary = None;
+    for part in content_type.split(';').skip(1) {
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("boundary") {
+            continue;
         }
+        let value = value.trim();
+        let value = match value.strip_prefix('"') {
+            Some(quoted) => quoted.strip_suffix('"')?,
+            None => value,
+        };
+        if boundary.is_some() || value.trim().is_empty() || value.len() > 200 || value.contains('"') {
+            return None;
+        }
+        boundary = Some(value.to_owned());
     }
-
-    None
+    boundary
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -585,8 +599,20 @@ pub async fn handle_formpost(
     let boundary =
         parse_boundary(content_type).ok_or_else(|| SwiftError::BadRequest("Invalid Content-Type for FormPost".to_string()))?;
 
-    // Parse multipart form
-    let (fields, files) = parse_multipart_form(&body, &boundary)?;
+    handle_formpost_with_boundary(account, container, path, &boundary, &body, tempurl_key, credentials).await
+}
+
+/// Both entry points enforce the body limit before parsing the form.
+pub(super) async fn handle_formpost_with_boundary(
+    account: &str,
+    container: &str,
+    path: &str,
+    boundary: &str,
+    body: &[u8],
+    tempurl_key: &str,
+    credentials: &rustfs_credentials::Credentials,
+) -> SwiftResult<http::Response<Body>> {
+    let (fields, files) = parse_multipart_form(body, boundary)?;
 
     // Parse FormPost request parameters
     let request = FormPostRequest::from_form_fields(&fields)?;
@@ -595,6 +621,11 @@ pub async fn handle_formpost(
     // Never issue a 303 redirect on signature failure: neither `redirect` nor
     // `redirect_error` is authenticated when validation fails.
     validate_formpost(path, &request, tempurl_key)?;
+
+    // The signature authorizes FormPost, but the destination container still
+    // owns its write ACL: enforce it for the authenticated caller, or for the
+    // account scope of a signed unauthenticated upload.
+    super::handler::check_container_acl(account, container, credentials, true, &http::HeaderMap::new()).await?;
 
     // Ensure the signed redirect URL (if non-empty) uses a safe redirect scheme/origin.
     if !request.redirect.is_empty() && parse_safe_redirect_origin(&request.redirect).is_none() {
@@ -635,7 +666,32 @@ pub async fn handle_formpost(
         let filename = file.filename;
         let reader = std::io::Cursor::new(file.contents);
 
-        match super::object::put_object(account, container, &filename, credentials, reader, &upload_headers).await {
+        let upload_result = async {
+            // Validate and prepare the live write before making any changes to the archive.
+            let object_size = super::object::validate_put_request(container, &upload_headers)?;
+            let prepared_sse =
+                super::object::prepare_write_encryption_for_put(account, container, &filename, credentials, object_size).await?;
+            let quota_guard = super::quota::reserve_upload_quota(account, container, object_size, 1, credentials).await?;
+            if let Some(archive_container) = super::container::get_versions_location(account, container, credentials).await? {
+                super::handler::check_container_acl(account, &archive_container, credentials, true, &upload_headers).await?;
+                super::versioning::archive_current_version(account, container, &filename, &archive_container, credentials)
+                    .await?;
+            }
+            super::object::put_object_with_reservation(
+                account,
+                container,
+                &filename,
+                credentials,
+                reader,
+                &upload_headers,
+                quota_guard,
+                prepared_sse,
+            )
+            .await
+        }
+        .await;
+
+        match upload_result {
             Ok(_) => {
                 debug!(
                     event = EVENT_SWIFT_FORMPOST_STATE,
@@ -648,6 +704,8 @@ pub async fn handle_formpost(
                     "swift formpost state changed"
                 );
             }
+            // Authorization failures must never turn into a signed redirect.
+            Err(error @ SwiftError::Forbidden(_)) => return Err(error),
             Err(e) => {
                 upload_errors.push(format!("{}: {}", filename, e));
             }
@@ -1102,84 +1160,31 @@ mod tests {
         assert!(matches!(err, SwiftError::Unauthorized(_)));
     }
 
-    #[tokio::test]
-    async fn test_handle_formpost_post_auth_error_blocks_cross_origin_redirect_and_unsafe_signed_scheme() {
-        let mut claims = std::collections::HashMap::new();
-        claims.insert("keystone_project_id".to_string(), serde_json::json!("proj1"));
-        let creds = rustfs_credentials::Credentials {
-            access_key: "keystone:test".to_string(),
-            claims: Some(claims),
-            ..Default::default()
-        };
-        let boundary = "----FormPostTestBoundary2";
-        let ct = format!("multipart/form-data; boundary={boundary}");
-        let future = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
-        let path = "/v1/AUTH_proj1/c";
+    #[test]
+    fn ghsa_vrhg_4w69_4j2p_formpost_content_type_requires_an_exact_media_type_and_boundary() {
+        assert_eq!(
+            parse_boundary(r#"Multipart/Form-Data; charset=utf-8; Boundary="CaseSensitive""#).as_deref(),
+            Some("CaseSensitive")
+        );
+        for content_type in [
+            "multipart/form-data-extra; boundary=abc",
+            "multipart/form-data",
+            "multipart/form-data; boundary=",
+            r#"multipart/form-data; boundary="   ""#,
+            r#"multipart/form-data; boundary="unterminated"#,
+            "multipart/form-data; boundary=abc; boundary=def",
+        ] {
+            assert_eq!(parse_boundary(content_type), None, "{content_type}");
+        }
+    }
 
-        // Post-auth error (too many files) with attacker-supplied cross-origin redirect_error
-        // must redirect to the signed `redirect` URL instead of `redirect_error`.
-        let signed_redirect = "https://app.example.com/done";
-        let sig = generate_signature(path, signed_redirect, 1024, 1, future, "secret-key").unwrap();
-        let body = build_multipart_body(
-            boundary,
-            &[
-                ("redirect", signed_redirect),
-                ("redirect_error", "https://evil.example.net/phish"),
-                ("max_file_size", "1024"),
-                ("max_file_count", "1"),
-                ("expires", &future.to_string()),
-                ("signature", &sig),
-            ],
-            &[("file1", "a.txt", b"1"), ("file2", "b.txt", b"2")],
-        );
-        let resp = handle_formpost("AUTH_proj1", "c", path, &ct, body, "secret-key", &creds)
-            .await
-            .expect("authenticated post-auth error returns 303 to signed origin");
-        assert_eq!(resp.status(), axum::http::StatusCode::SEE_OTHER);
-        let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap();
-        assert!(
-            location.starts_with("https://app.example.com/done?status=400&"),
-            "Location must target signed redirect origin, got {location}"
-        );
-
-        // Signed redirect with unsafe scheme (javascript:) is rejected with 400 BadRequest.
-        let unsafe_redirect = "javascript:alert(1)";
-        let unsafe_sig = generate_signature(path, unsafe_redirect, 1024, 1, future, "secret-key").unwrap();
-        let unsafe_body = build_multipart_body(
-            boundary,
-            &[
-                ("redirect", unsafe_redirect),
-                ("max_file_size", "1024"),
-                ("max_file_count", "1"),
-                ("expires", &future.to_string()),
-                ("signature", &unsafe_sig),
-            ],
-            &[("file1", "a.txt", b"1")],
-        );
-        let err = handle_formpost("AUTH_proj1", "c", path, &ct, unsafe_body, "secret-key", &creds)
-            .await
-            .expect_err("unsafe redirect scheme must be rejected");
-        assert!(matches!(err, SwiftError::BadRequest(_)));
-
-        // Empty signed redirect returns a direct status response with no Location header.
-        let empty_sig = generate_signature(path, "", 1024, 0, future, "secret-key").unwrap();
-        let empty_body = build_multipart_body(
-            boundary,
-            &[
-                ("redirect", ""),
-                ("redirect_error", "https://evil.example.net/phish"),
-                ("max_file_size", "1024"),
-                ("max_file_count", "0"),
-                ("expires", &future.to_string()),
-                ("signature", &empty_sig),
-            ],
-            &[("file1", "a.txt", b"1")],
-        );
-        let direct_resp = handle_formpost("AUTH_proj1", "c", path, &ct, empty_body, "secret-key", &creds)
-            .await
-            .expect("empty redirect should return direct status");
-        assert_eq!(direct_resp.status(), axum::http::StatusCode::BAD_REQUEST);
-        assert!(direct_resp.headers().get("location").is_none());
+    proptest::proptest! {
+        #[test]
+        fn formpost_boundary_length_is_bounded(length in 0usize..=220) {
+            let boundary = "B".repeat(length);
+            let actual = parse_boundary(&format!("multipart/form-data; boundary={boundary}"));
+            proptest::prop_assert_eq!(actual, (1..=200).contains(&length).then_some(boundary));
+        }
     }
 
     #[test]

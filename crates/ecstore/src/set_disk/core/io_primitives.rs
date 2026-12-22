@@ -58,6 +58,7 @@ pub(in crate::set_disk) use super::metadata_quorum::MetadataEarlyStopDecision;
 #[cfg(test)]
 use super::metadata_quorum::MetadataQuorumAccumulator;
 pub(in crate::set_disk) use super::metadata_quorum::metadata_early_stop_candidate_matches;
+use super::metadata_read::MetadataBatching;
 #[cfg(test)]
 use super::metadata_read::MetadataReadResult;
 #[cfg(test)]
@@ -754,6 +755,9 @@ pub(in crate::set_disk) struct BitrotReaderSetup {
     pub(in crate::set_disk) attempted_count: usize,
     pub(in crate::set_disk) ready_count: usize,
     pub(in crate::set_disk) failed_count: usize,
+    // Ok(None) has no source to open. Keep it in the quorum accounting,
+    // without inferring shard damage from a missing reader.
+    pub(in crate::set_disk) shard_open_failed: bool,
     pub(in crate::set_disk) deferred_count: usize,
     /// Every data reader holds its own batch pread permit in the Bytes owner.
     pub(in crate::set_disk) data_shards_budgeted: bool,
@@ -916,6 +920,7 @@ impl BitrotReaderSetup {
             attempted_count: 0,
             ready_count: 0,
             failed_count: 0,
+            shard_open_failed: false,
             deferred_count: 0,
             data_shards_budgeted: false,
         }
@@ -1027,6 +1032,7 @@ impl BitrotReaderSetup {
             }
             Err(e) => {
                 self.readers[idx] = None;
+                self.shard_open_failed |= !matches!(e, DiskError::DiskOngoingReq);
                 self.errors[idx] = Some(e);
                 self.ready[idx] = false;
                 self.failed_count = self.failed_count.saturating_add(1);
@@ -2698,6 +2704,7 @@ impl SetDisks {
             false,
             true,
             0,
+            MetadataBatching::Disabled,
             false,
         )
         .await?;
@@ -2731,6 +2738,7 @@ impl SetDisks {
             true,
             caller_allows_early_stop,
             default_parity_count,
+            MetadataBatching::Disabled,
             false,
         )
         .await
@@ -2762,7 +2770,8 @@ impl SetDisks {
             true,
             caller_allows_early_stop,
             default_parity_count,
-            true,
+            MetadataBatching::Get,
+            false,
         )
         .await
         .map(MetadataReadResult::into_legacy)
@@ -9016,32 +9025,38 @@ pub(in crate::set_disk) mod cleanup_fault_injection {
 /// Test-only rename fault-injection seam for the set-disk rename fan-out.
 ///
 /// This entire module is `#[cfg(test)]`, so it never compiles into production.
-/// The registry is keyed by object name because the disk mutations happen in
-/// spawned fan-out tasks; each test uses a unique object and clears the
-/// registry through the returned guard.
+/// The registry is keyed by object name, not bucket, because the disk
+/// mutations happen in spawned fan-out tasks. A guard removes only its own
+/// registration, so tests running in parallel with different object names do
+/// not disturb each other's faults. Tests that share an object name can.
 #[cfg(test)]
-pub(in crate::set_disk) mod rename_fault_injection {
+pub(crate) mod rename_fault_injection {
     use super::DiskError;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    #[derive(Default)]
-    struct FaultState {
-        object: Option<String>,
-        fail_indices: Vec<usize>,
+    /// Failing disk indices per object, with the id of the guard that set them.
+    type Faults = HashMap<String, (u64, Vec<usize>)>;
+
+    fn state() -> &'static Mutex<Faults> {
+        static STATE: OnceLock<Mutex<Faults>> = OnceLock::new();
+        STATE.get_or_init(Mutex::default)
     }
 
-    fn state() -> &'static Mutex<FaultState> {
-        static STATE: OnceLock<Mutex<FaultState>> = OnceLock::new();
-        STATE.get_or_init(|| Mutex::new(FaultState::default()))
+    /// Guard that removes its object's fault on drop, unless a later guard
+    /// replaced it.
+    pub struct FaultGuard {
+        object: String,
+        id: u64,
     }
-
-    /// Guard that clears the fault registry on drop.
-    pub struct FaultGuard;
 
     impl Drop for FaultGuard {
         fn drop(&mut self) {
-            if let Ok(mut s) = state().lock() {
-                *s = FaultState::default();
+            if let Ok(mut faults) = state().lock()
+                && faults.get(&self.object).is_some_and(|(id, _)| *id == self.id)
+            {
+                faults.remove(&self.object);
             }
         }
     }
@@ -9050,20 +9065,24 @@ pub(in crate::set_disk) mod rename_fault_injection {
     /// fail with a transient error, until the returned guard is dropped.
     #[must_use]
     pub fn fail_rename_on(object: &str, indices: &[usize]) -> FaultGuard {
-        let mut s = state().lock().expect("rename fault registry poisoned");
-        s.object = Some(object.to_string());
-        s.fail_indices = indices.to_vec();
-        FaultGuard
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        state()
+            .lock()
+            .expect("rename fault registry poisoned")
+            .insert(object.to_string(), (id, indices.to_vec()));
+        FaultGuard {
+            object: object.to_string(),
+            id,
+        }
     }
 
     pub(super) fn injected_error(object: &str, disk_index: usize) -> Option<DiskError> {
-        let s = state().lock().expect("rename fault registry poisoned");
-        match &s.object {
-            Some(target) if target == object && s.fail_indices.contains(&disk_index) => {
-                Some(DiskError::other("injected rename failure (test-only)"))
-            }
-            _ => None,
-        }
+        let faults = state().lock().expect("rename fault registry poisoned");
+        faults
+            .get(object)
+            .is_some_and(|(_, indices)| indices.contains(&disk_index))
+            .then(|| DiskError::other("injected rename failure (test-only)"))
     }
 }
 
@@ -12086,6 +12105,255 @@ mod tests {
         drop(dirs);
     }
 
+    /// A missing key stops waiting for a hung drive once a strict majority of
+    /// the set reports it absent, on the early-stop fan-out (locked HEAD/GET)
+    /// and the full-wait fan-out (unlocked pool lookups). The hung drive is
+    /// left unanswered, legacy readers see it as unavailable, and the reducer
+    /// answers FileNotFound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_key_lookup_stops_waiting_for_a_hung_drive_once_absence_is_decided() {
+        use crate::set_disk::core::metadata_quorum::decided_absence_quorum;
+        use crate::set_disk::metadata::MetadataQuorumFailure;
+        const DISKS: usize = 12;
+        const PARITY: usize = 2;
+        let bucket = "absence-cutoff-bucket";
+        let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+        // Pin the early-stop flags so `allow_early_stop = true` really takes
+        // the bounded early-stop fan-out.
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("true")),
+            ],
+            async {
+                for allow_early_stop in [true, false] {
+                    let object = format!("missing/absence-cutoff-{allow_early_stop}");
+                    // The first drive the bounded fan-out dispatches hangs on every path.
+                    let hung_disk = bounded_metadata_fanout_order(bucket, &object, DISKS, PARITY)[0];
+                    let hung = rename_fanout_barrier::arm(&object, hung_disk, rename_fanout_barrier::PHASE_READ_VERSION);
+                    let tracker = rename_fanout_barrier::observe_tasks(&object);
+                    let calls = disk_call_counters::observe(&object);
+                    let result = tokio::time::timeout(
+                        BARRIER_PAUSE_GUARD,
+                        SetDisks::read_metadata_for_object_lookup(
+                            &disks,
+                            bucket,
+                            &object,
+                            "",
+                            true,
+                            false,
+                            allow_early_stop,
+                            PARITY,
+                            MetadataBatching::Disabled,
+                            true,
+                        ),
+                    )
+                    .await
+                    .expect("a decided absence must not wait for the hung drive")
+                    .expect("metadata fan-out should resolve");
+                    assert!(hung.is_paused(), "the hung drive must have been dispatched");
+                    assert_eq!(calls.for_disk(disk_call_counters::KIND_READ_VERSION, hung_disk), 1);
+                    assert!(
+                        result.slots[hung_disk].result.is_none(),
+                        "the hung drive is left pending, not timed out (early_stop={allow_early_stop})"
+                    );
+                    assert!(
+                        result
+                            .slots
+                            .iter()
+                            .all(|slot| matches!(slot.result, None | Some(Err(DiskError::FileNotFound)))),
+                        "only absences and pending drives: {:?}",
+                        result.slots
+                    );
+                    let absent = result
+                        .slots
+                        .iter()
+                        .filter(|slot| matches!(slot.result, Some(Err(DiskError::FileNotFound))))
+                        .count();
+                    assert!(absent >= decided_absence_quorum(DISKS, PARITY));
+                    if allow_early_stop {
+                        assert_eq!(tracker.running(), 0, "the early-stop fan-out drains its cancelled reads");
+                    }
+                    let (parts, errs, _) = result.into_legacy();
+                    assert_eq!(errs[hung_disk], Some(DiskError::Timeout), "an unanswered drive is unavailable");
+                    assert!(matches!(
+                        SetDisks::evaluate_object_quorum(&parts, &errs, PARITY),
+                        Err(MetadataQuorumFailure::DiskReplies(DiskError::FileNotFound))
+                    ));
+                    drop(hung);
+                }
+            },
+        )
+        .await;
+        drop(dirs);
+    }
+
+    /// Without the cutoff (absence proofs such as versioned PUT heads), the
+    /// full-wait fan-out keeps waiting for a hung drive and records its answer,
+    /// and the early-stop fan-out keeps its post-quorum straggler grace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_key_lookup_without_absence_cutoff_keeps_waiting_for_a_hung_drive() {
+        const DISKS: usize = 12;
+        const PARITY: usize = 2;
+        let bucket = "absence-cutoff-off-bucket";
+        let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+
+        let object = "missing/absence-cutoff-off-full-wait".to_string();
+        let hung = rename_fanout_barrier::arm(&object, 0, rename_fanout_barrier::PHASE_READ_VERSION);
+        let disks_for_read = disks.clone();
+        let object_for_read = object.clone();
+        let mut read = tokio::spawn(async move {
+            SetDisks::read_metadata_for_object_lookup(
+                &disks_for_read,
+                bucket,
+                &object_for_read,
+                "",
+                true,
+                false,
+                false,
+                PARITY,
+                MetadataBatching::Disabled,
+                false,
+            )
+            .await
+        });
+        tokio::time::timeout(BARRIER_PAUSE_GUARD, hung.wait_until_paused())
+            .await
+            .expect("the hung drive should be dispatched");
+        // Longer than both straggler graces; the absence cutoff would have
+        // returned as soon as seven drives answered.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(600), &mut read)
+                .await
+                .is_err(),
+            "the full-wait fan-out must wait for the hung drive without the cutoff"
+        );
+        hung.release();
+        let result = tokio::time::timeout(BARRIER_PAUSE_GUARD, read)
+            .await
+            .expect("released drive should let the read finish")
+            .expect("metadata read task should join")
+            .expect("metadata fan-out should resolve");
+        assert!(result.is_complete());
+        assert!(matches!(result.slots[0].result, Some(Err(DiskError::FileNotFound))));
+
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("true")),
+            ],
+            async {
+                let object = "missing/absence-cutoff-off-early-stop".to_string();
+                let hung_disk = bounded_metadata_fanout_order(bucket, &object, DISKS, PARITY)[0];
+                let hung = rename_fanout_barrier::arm(&object, hung_disk, rename_fanout_barrier::PHASE_READ_VERSION);
+                let started = std::time::Instant::now();
+                let result = tokio::time::timeout(
+                    BARRIER_PAUSE_GUARD,
+                    SetDisks::read_metadata_for_object_lookup(
+                        &disks,
+                        bucket,
+                        &object,
+                        "",
+                        true,
+                        false,
+                        true,
+                        PARITY,
+                        MetadataBatching::Disabled,
+                        false,
+                    ),
+                )
+                .await
+                .expect("the straggler grace bounds the wait")
+                .expect("metadata fan-out should resolve");
+                // The absence cutoff would return without sleeping; only the
+                // straggler grace can release this read.
+                assert!(
+                    started.elapsed() >= crate::set_disk::core::metadata_read::METADATA_POST_QUORUM_STRAGGLER_GRACE,
+                    "without the cutoff the hung drive is cut off by the straggler grace, after {:?}",
+                    started.elapsed()
+                );
+                assert!(result.slots[hung_disk].result.is_none());
+                drop(hung);
+            },
+        )
+        .await;
+        drop(dirs);
+    }
+
+    /// The full-wait fan-out (unlocked pool lookups) counts an absence cutoff
+    /// as a `not_found` early stop, with the drives it stopped waiting for as
+    /// saved responses, like the early-stop fan-out.
+    #[test]
+    #[serial_test::serial]
+    fn full_wait_absence_cutoff_records_a_not_found_early_stop() {
+        use crate::test_metrics::CapturingRecorder;
+        const DISKS: usize = 12;
+        const PARITY: usize = 2;
+        let bucket = "absence-cutoff-metrics-bucket";
+        let object = "missing/absence-cutoff-metrics";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("absence cutoff metrics runtime");
+        let recorder = CapturingRecorder::default();
+        let previous = rustfs_io_metrics::get_stage_metrics_enabled();
+        rustfs_io_metrics::set_get_stage_metrics_enabled(true);
+        let cancelled = metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+                let hung = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_READ_VERSION);
+                let result = tokio::time::timeout(
+                    BARRIER_PAUSE_GUARD,
+                    SetDisks::read_metadata_for_object_lookup(
+                        &disks,
+                        bucket,
+                        object,
+                        "",
+                        true,
+                        false,
+                        false,
+                        PARITY,
+                        MetadataBatching::Disabled,
+                        true,
+                    ),
+                )
+                .await
+                .expect("a decided absence must not wait for the hung drive")
+                .expect("metadata fan-out should resolve");
+                drop(hung);
+                drop(dirs);
+                result.slots.iter().filter(|slot| slot.result.is_none()).count()
+            })
+        });
+        rustfs_io_metrics::set_get_stage_metrics_enabled(previous);
+        assert!(cancelled >= 1, "the hung drive is left unanswered");
+        assert_eq!(
+            recorder.counter_value(
+                "rustfs_io_get_object_metadata_early_stop_total",
+                &[
+                    ("path", GET_OBJECT_PATH_LEGACY_DUPLEX),
+                    ("decision", "hit"),
+                    ("reason", crate::diagnostics::get::GET_METADATA_EARLY_STOP_REASON_NOT_FOUND),
+                ],
+            ),
+            1
+        );
+        assert_eq!(
+            recorder.histogram_values(
+                "rustfs_io_get_object_metadata_early_stop_saved_responses",
+                &[("path", GET_OBJECT_PATH_LEGACY_DUPLEX)],
+            ),
+            vec![cancelled as f64]
+        );
+        assert_eq!(
+            recorder.histogram_values(
+                "rustfs_io_get_object_metadata_fanout_cancelled",
+                &[("path", GET_OBJECT_PATH_LEGACY_DUPLEX)],
+            ),
+            vec![cancelled as f64]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_read_hedges_and_completes_sub_second_when_four_of_twelve_drives_hang() {
         const DISKS: usize = 12;
@@ -12206,6 +12474,41 @@ mod tests {
         assert_eq!(scope.total(disk_call_counters::KIND_READ_VERSION), (DISKS * 2) as u64);
 
         drop(dirs);
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_source_rereads_legacy_errors_instead_of_trusting_text() {
+        use crate::set_disk::core::metadata_read::resolve_delete_sources;
+
+        let bucket = "bulk-delete-legacy-source";
+        let (_dirs, disks) = call_counter_local_disks(bucket, 4).await;
+        install_metadata_fanout_fileinfo(&disks, bucket, "present", None).await;
+        let disk = disks[0].as_ref().expect("first disk");
+        let expected = ["present", "absent"].map(|path| ExpectedBatchReadVersionItem {
+            path: path.into(),
+            version_id: String::new(),
+        });
+        let mut rows = vec![
+            BatchReadVersionResp {
+                index: 1,
+                path: "absent".into(),
+                error: DiskError::DiskNotFound.to_string(),
+                ..Default::default()
+            },
+            BatchReadVersionResp {
+                path: "present".into(),
+                error: DiskError::FileNotFound.to_string(),
+                ..Default::default()
+            },
+        ];
+        resolve_delete_sources(disk, bucket, &ReadOptions::default(), &expected, &mut rows)
+            .await
+            .expect("legacy responses should resolve from disk");
+        let mut results = map_batch_read_version_responses(&expected, rows);
+        let info = results.next().expect("present slot").expect("existing file");
+        assert_eq!(info.volume, bucket);
+        assert_eq!(info.name, "present");
+        assert!(matches!(results.next(), Some(Err(DiskError::FileNotFound))));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -12388,7 +12691,7 @@ mod tests {
                                 with_read_version_diagnostic_context(
                                     contexts[case],
                                     ReadVersionContextBoundary::EarlyStop,
-                                    enqueue_coalesced_read_version(disk.clone(), item, &opts),
+                                    enqueue_coalesced_read_version(disk.clone(), item, &opts, MetadataBatching::Get),
                                 )
                             });
                             let results = futures::future::join_all(reads).await;
@@ -17019,6 +17322,21 @@ mod tests {
             ShardReadCost::Remote
         );
         assert!(local_endpoint_hosts_for_shard_costs().is_empty());
+    }
+
+    #[test]
+    fn bitrot_reader_setup_requires_an_open_error_for_repair() {
+        let mut setup = BitrotReaderSetup::new(4);
+        setup.apply_reader_result(0, Ok(None));
+        setup.apply_reader_result(1, Err(DiskError::DiskOngoingReq));
+        assert_eq!(setup.completed_failed_shards(), 2);
+        assert_eq!(setup.available_shards(), 0);
+        assert!(!setup.shard_open_failed);
+        setup.apply_reader_result(2, Err(DiskError::FileNotFound));
+        assert!(setup.shard_open_failed);
+        setup.apply_reader_result(3, Ok(None));
+        assert!(setup.shard_open_failed);
+        assert_eq!(setup.completed_failed_shards(), 4);
     }
 
     #[test]

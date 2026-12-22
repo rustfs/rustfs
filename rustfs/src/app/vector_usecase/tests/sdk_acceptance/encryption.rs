@@ -48,11 +48,11 @@ impl Drop for ProviderReset {
     }
 }
 
-pub(super) struct EncryptionFixture {
-    pub(super) request: Fixture,
-    pub(super) manager: Arc<KmsServiceManager>,
+pub(in crate::app::vector_usecase::tests) struct EncryptionFixture {
+    pub(in crate::app::vector_usecase::tests) request: Fixture,
+    pub(in crate::app::vector_usecase::tests) manager: Arc<KmsServiceManager>,
     config: KmsConfig,
-    pub(super) key_arn: String,
+    pub(in crate::app::vector_usecase::tests) key_arn: String,
     _reset: Option<ProviderReset>,
 }
 
@@ -63,7 +63,7 @@ fn key_material() -> String {
 }
 
 impl EncryptionFixture {
-    pub(super) async fn new(aes_default: bool) -> Self {
+    pub(in crate::app::vector_usecase::tests) async fn new(aes_default: bool) -> Self {
         let mut request = Fixture::new().await;
         assert!(request.app.kms().handle().get_encryption_service().await.is_none());
         let key_arn = format!("arn:aws:kms:{}:123456789012:key/{}", request.service.region, Uuid::new_v4());

@@ -63,7 +63,14 @@ async fn post_wire_observes_success_controls_and_storage(server: rustfs::embedde
         ),
         ("blank", Some(("success_action_redirect", "")), true, 400, Some("InvalidArgument"), true),
         ("unknown/file", None, false, 204, None, true),
-        ("etag-list", Some(("if-match", "\"first\", \"second\"")), true, 204, None, true),
+        (
+            "etag-list",
+            Some(("if-match", "\"first\", \"second\"")),
+            true,
+            400,
+            Some("InvalidArgument"),
+            false,
+        ),
         ("etag-wildcard", Some(("if-match", "*")), true, 204, None, true),
         (
             "etag-spaced-wildcard",
@@ -116,15 +123,19 @@ async fn post_wire_observes_success_controls_and_storage(server: rustfs::embedde
                     "relative" => "success_action_redirect must be a valid absolute URL",
                     "blank" => "Invalid redirect URL",
                     "kms" => "SSE-KMS is not supported for POST object uploads",
-                    "etag-spaced-wildcard" => "if-match",
+                    "etag-list" | "etag-spaced-wildcard" => "if-match",
                     _ => panic!("missing expected message"),
                 };
                 assert!(answer.body.contains(message), "{key}: {}", answer.body);
             }
         }
-        if status < 300 || status == 303 {
+        if status < 300 {
+            assert_eq!(answer.headers.get("etag"), Some(&format!("\"{ETAG}\"")), "{key}");
+            assert_eq!(answer.headers.get("etag"), read.headers.get("etag"), "{key}");
+        } else {
             assert!(!answer.headers.contains_key("etag"), "{key}: HTTP ETag was sent");
         }
+        assert!(!answer.headers.contains_key("x-amz-version-id"), "{key}");
         if status == 204 {
             let operation = if native { "s3:PostObject" } else { "s3:PutObject" };
             let counted = stack::counted_since(&before);
@@ -200,11 +211,6 @@ async fn assert_versioned_post(server: &rustfs::embedded::RustFSServer, bucket: 
     let mut notifications = notify.subscribe_live_events();
     let answer = client.post_form(bucket, &[("key", KEY)], &[], false, true).await;
     assert_eq!(answer.status, 204, "{}", answer.body);
-    assert!(!answer.headers.contains_key("etag"), "legacy-profile POST carries no HTTP ETag");
-    assert!(
-        !answer.headers.contains_key("x-amz-version-id"),
-        "legacy-profile POST carries no HTTP version"
-    );
     let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let event = notifications.recv().await.expect("notification from this server");
@@ -221,6 +227,9 @@ async fn assert_versioned_post(server: &rustfs::embedded::RustFSServer, bucket: 
     assert_eq!(get.body, "hello");
     let version = get.headers.get("x-amz-version-id").expect("stored version");
     assert!(!version.is_empty());
+    assert_ne!(version, "null");
+    assert_eq!(answer.headers.get("x-amz-version-id"), Some(version));
+    assert_eq!(answer.headers.get("etag"), Some(get.headers.get("etag").expect("stored ETag")));
     assert_eq!(event.s3.object.version_id.as_ref(), Some(version));
 }
 
@@ -596,13 +605,7 @@ async fn post_wire_authorizes_form_values_before_success_status(server: rustfs::
     assert_eq!(get.headers.get("x-amz-meta-purpose").map(String::as_str), Some("form"));
 
     let specific_form_etag = caller
-        .post_form(
-            BUCKET,
-            &[("key", "etag-needs-read"), ("if-match", "\"first\", \"second\"")],
-            &[],
-            true,
-            true,
-        )
+        .post_form(BUCKET, &[("key", "etag-needs-read"), ("if-match", "\"specific\"")], &[], true, true)
         .await;
     assert_eq!(specific_form_etag.status, 403, "{}", specific_form_etag.body);
     assert!(specific_form_etag.body.contains("<Code>AccessDenied</Code>"));

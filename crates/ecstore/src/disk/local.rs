@@ -30,6 +30,7 @@ pub(super) mod delete_recovery;
 pub(crate) use delete_log::force_enable_for_test as force_delete_log_for_test;
 pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
+mod delete_timing;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
@@ -38,6 +39,7 @@ pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
 pub(in crate::disk) mod multipart_source_state;
 mod multipart_staging;
+mod placement_claim;
 pub(crate) mod pool_meta_native;
 mod replacement_lease;
 #[cfg(any(target_os = "linux", test))]
@@ -135,8 +137,22 @@ use tokio::time::{Instant, Sleep, interval_at, timeout};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// Validate the namespace guards shared by local and simulated file appends.
+pub(crate) fn validate_append_scope(root: &Path, io_root: &Path, volume: &str, path: &str) -> Result<()> {
+    multipart_staging::reject_native_control_write(root, io_root, volume, path)?;
+    multipart_staging::reject_reserved_anchor(path)?;
+    multipart_staging::reject_noncanonical_scope(root, io_root, volume, path)?;
+    pool_meta_native::reject_raw_path(root, volume, path)?;
+    if volume == RUSTFS_META_MULTIPART_BUCKET {
+        return Err(DiskError::ConditionalDeleteConflict);
+    }
+    Ok(())
+}
+
 // Bound outstanding filesystem jobs and metadata buffers per disk request.
 const PART_METADATA_READ_CONCURRENCY: usize = 8;
+// Bound the per-disk memory of paths whose append directory chain is known durable.
+const APPEND_DIRECTORY_SYNC_CACHE_LIMIT: usize = 4096;
 
 // Keep independent forward transactions bounded without reordering aliases,
 // parent/child keys, rollback, or legacy operations.
@@ -271,19 +287,80 @@ pub(crate) fn delete_recovery_part_file(entry: &str) -> bool {
 /// Classify the entire leaf before unlinking anything. UUID-shaped S3 prefixes
 /// and transaction witnesses share this namespace with erasure data dirs.
 fn orphan_data_dir_parts(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    data_dir_parts(path, false)
+}
+
+fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<Vec<PathBuf>> {
     let protected = || std::io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
     if !std::fs::symlink_metadata(path)?.file_type().is_dir() {
         return Err(protected());
     }
     let mut parts = Vec::new();
+    let mut rollback = Vec::new();
+    let mut committed = Vec::new();
+    let mut shared = false;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() || !entry.file_name().to_str().is_some_and(delete_recovery_part_file) {
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        if retired && (kind.is_dir() || (kind.is_file() && name == STORAGE_FORMAT_FILE)) {
+            shared = true;
+            continue;
+        }
+        if retired && kind.is_file() && (name == STORAGE_FORMAT_FILE_BACKUP || name == DELETE_MARKER_ROLLBACK_FILE) {
+            rollback.push(entry.path());
+            continue;
+        }
+        if retired
+            && kind.is_file()
+            && name
+                .to_str()
+                .is_some_and(|name| is_delete_transaction_marker(name, DELETE_DATA_DIR_MARKER_PREFIX))
+        {
+            committed.push(entry.path());
+            continue;
+        }
+        if !kind.is_file() || !name.to_str().is_some_and(delete_recovery_part_file) {
             return Err(protected());
         }
         parts.push(entry.path());
     }
+    // Only a dedicated payload directory unambiguously owns its rollback
+    // files. A shared prefix retains all witnesses for transaction recovery.
+    if !shared {
+        parts.extend(rollback);
+        parts.extend(committed);
+    }
     Ok(parts)
+}
+
+// A snapshot or a detached quorum tail can outlive the original write.
+// Check all generations under the parent metadata gate. The return value
+// records whether a live metadata file prevents empty-prefix pruning.
+fn check_retired_generation(root: &os::PublicationRoot, parent: &Path, retired: Uuid) -> std::io::Result<bool> {
+    match read_published_file(root, &parent.join(STORAGE_FORMAT_FILE), read_listing_metadata_bytes_std) {
+        Ok((bytes, _)) => {
+            let meta = FileMeta::load(&bytes).map_err(|_| ErrorKind::InvalidData)?;
+            for data_dir in meta.iter_data_dirs() {
+                if data_dir.map_err(|_| ErrorKind::InvalidData)? == Some(retired) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+            Ok(true)
+        }
+        Err(ReadAllError::Open(err)) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(ReadAllError::Open(err)) => Err(err),
+        Err(ReadAllError::Disk(_)) => Err(ErrorKind::InvalidData.into()),
+    }
+}
+
+fn retired_user_data_dir<'a>(volume: &str, path: &'a str, opts: &DeleteOptions) -> Option<(&'a str, Uuid)> {
+    if !opts.recursive || opts.orphan_data_dir || opts.old_data_dir.is_some() || crate::bucket::utils::is_meta_bucketname(volume)
+    {
+        return None;
+    }
+    let (object, data_dir) = path.rsplit_once('/')?;
+    Some((object, Uuid::parse_str(data_dir).ok()?))
 }
 
 fn delete_transaction_marker_id(entry: &str, prefix: &str) -> Option<Uuid> {
@@ -344,7 +421,9 @@ struct ListingMetadataRead {
     bytes: Vec<u8>,
     #[cfg(test)]
     file_meta: Option<FileMeta>,
+    // Only exclusively internal data directories can be skipped.
     data_dirs: Vec<Uuid>,
+    shared_data_dirs: Vec<Uuid>,
     has_namespace_child_candidate: bool,
     counts_toward_limit: bool,
 }
@@ -689,6 +768,86 @@ fn parse_listing_metadata_bytes(bytes: &[u8]) -> (Option<FileMeta>, Vec<Uuid>, b
     (file_meta, data_dirs, counts_toward_limit)
 }
 
+/// A UUID can hold its own key or a user prefix alongside a version's parts.
+/// Inspect only this directory. The walker checks whether a candidate prefix
+/// has a visible descendant, with its normal listing and cancellation limits.
+fn listing_data_dir_has_candidate(
+    root: &os::PublicationRoot,
+    dir: &Path,
+    mut cancelled: impl FnMut() -> bool,
+) -> std::io::Result<bool> {
+    let mut check_cancelled = || {
+        if cancelled() {
+            return Err(std::io::Error::from(ErrorKind::Interrupted));
+        }
+        Ok(())
+    };
+    check_cancelled()?;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, FileType, RawDir, statat};
+
+        let fd = match root.open_directory(dir) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut entries = RawDir::new(&fd, &mut buffer);
+        while let Some(entry) = entries.next() {
+            check_cancelled()?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(rustix::io::Errno::NOENT) => break,
+                Err(err) => return Err(err.into()),
+            };
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let kind = match entry.file_type() {
+                FileType::Unknown => match statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(err) => return Err(err.into()),
+                },
+                kind => kind,
+            };
+            if kind == FileType::Directory || (kind == FileType::RegularFile && name.to_bytes() == STORAGE_FORMAT_FILE.as_bytes())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(std::io::Error::from(ErrorKind::NotADirectory)),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            check_cancelled()?;
+            let (entry, kind) = match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if kind.is_dir() || (kind.is_file() && entry.file_name() == STORAGE_FORMAT_FILE) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn read_listing_metadata_entry_std(
     root: &os::PublicationRoot,
     object_dir: &Path,
@@ -712,6 +871,7 @@ fn read_listing_metadata_entry_std(
             file_meta: FileMeta::load(&bytes).ok(),
             bytes,
             data_dirs,
+            shared_data_dirs: Vec::new(),
             has_namespace_child_candidate,
             counts_toward_limit,
         })
@@ -745,6 +905,7 @@ fn read_listing_metadata_entry_std(
             #[cfg(test)]
             file_meta,
             data_dirs,
+            shared_data_dirs: Vec::new(),
             has_namespace_child_candidate,
             counts_toward_limit,
         })
@@ -905,6 +1066,7 @@ fn read_listing_metadata_entry_cached(
             #[cfg(test)]
             file_meta: FileMeta::load(&cached.bytes).ok(),
             data_dirs: cached.data_dirs.to_vec(),
+            shared_data_dirs: Vec::new(),
             has_namespace_child_candidate: cached.has_namespace_child_candidate,
             counts_toward_limit: cached.counts_toward_limit,
         });
@@ -1898,6 +2060,11 @@ async fn remove_version_delete_markers(
         }
     }
     Ok(())
+}
+
+enum DeleteBatchPreparation<'a> {
+    Parallel(usize),
+    Guarded(&'a CurrentDeleteGeneration),
 }
 
 struct DeleteVersionMutation {
@@ -4858,7 +5025,12 @@ async fn await_walk_stall_progress<T>(
     }
 }
 
-async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option<Duration>) -> Result<Vec<String>> {
+async fn read_dir_entries_with_walk_stall(
+    path: &Path,
+    count: i32,
+    stall: Option<Duration>,
+    progress: Option<&tokio::sync::watch::Sender<()>>,
+) -> Result<Vec<String>> {
     if stall.is_none() {
         let path = path.to_path_buf();
         let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
@@ -4905,6 +5077,13 @@ async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option
         let (next_entries, next_names, reached_eof) = read_dir_entry_batch_with_walk_stall(entries, result_limit, stall).await?;
         entries = next_entries;
         remaining -= next_names.len() as i32;
+        // Report completed I/O batches, never timer-based heartbeats. A watch
+        // coalesces updates without accumulating messages for a slow consumer.
+        if !next_names.is_empty()
+            && let Some(progress) = progress
+        {
+            progress.send_replace(());
+        }
         names.extend(next_names);
         if (count > 0 && remaining == 0) || reached_eof {
             break;
@@ -9367,6 +9546,7 @@ pub struct LocalDisk {
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
     volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
+    append_directory_synced: Arc<ParkingLotMutex<HashSet<PathBuf>>>,
     #[cfg(unix)]
     pool_meta_durable_head: ParkingLotMutex<Option<pool_meta_native::DurableHeadReceipt>>,
 }
@@ -10288,6 +10468,7 @@ impl LocalDisk {
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
             volume_mutation_fences: volume_mutation_fence_registry(&root),
+            append_directory_synced: Arc::new(ParkingLotMutex::new(HashSet::new())),
             #[cfg(unix)]
             pool_meta_durable_head: ParkingLotMutex::new(None),
         };
@@ -11150,6 +11331,39 @@ impl LocalDisk {
         .await
     }
 
+    // Order metadata gates from the outermost possible data-dir owner to the
+    // object itself. A parent repair can then inspect and replace a plain shard
+    // directory without a child publication landing in it during the rename.
+    // No ancestor metadata is read, and ordinary keys take no additional lock.
+    async fn protect_data_dir_parents(
+        &self,
+        volume: &str,
+        object_path: &Path,
+        mut owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Option<Arc<dyn Send + Sync>> {
+        if crate::bucket::utils::is_meta_bucketname(volume) {
+            return owner;
+        }
+        let mut parents = smallvec::SmallVec::<[&Path; 2]>::new();
+        for path in object_path.ancestors() {
+            let Some(parent) = path.parent() else { break };
+            if parent.parent() == Some(self.root.as_path()) {
+                break;
+            }
+            if let Some(name) = path.file_name().and_then(|name| name.to_str())
+                && name.len() == 36
+                && Uuid::parse_str(name).is_ok()
+            {
+                parents.push(parent);
+            }
+        }
+        for parent in parents.into_iter().rev() {
+            let lease = os::acquire_metadata_observation_lease(parent).await;
+            owner = Some(Arc::new((owner, lease)));
+        }
+        owner
+    }
+
     #[tracing::instrument(name = "write_metadata", level = "trace", skip_all)]
     async fn write_metadata_with_namespace_owner(
         &self,
@@ -11303,6 +11517,99 @@ impl LocalDisk {
         true
     }
 
+    // A data dir can also be a user object or prefix. Unlink only the
+    // generation's ordinary files, never move or recursively remove its tree.
+    async fn remove_user_data_dir(
+        &self,
+        volume: &str,
+        path: &PathBuf,
+        retired: Option<Uuid>,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<()> {
+        if crate::bucket::utils::is_meta_bucketname(volume) {
+            return self
+                .move_to_trash_with_namespace_owner(path, true, false, namespace_owner)
+                .await;
+        }
+        let lease = os::acquire_namespace_mutation_lease_with_owner(path, namespace_owner).await;
+        let root = self.publication_root.clone();
+        let bucket = self.io_root().join(volume);
+        let path = path.clone();
+        let sync = effective_durability(volume).syncs_recovery_protocol_state();
+        os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+            let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+            let prune = match retired {
+                Some(retired) => !check_retired_generation(&root, parent, retired)?,
+                None => false,
+            };
+
+            let parts = match data_dir_parts(&path, true) {
+                Ok(parts) => parts,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            for part in parts {
+                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &part);
+                remove_file_if_exists(&part)?;
+            }
+            if sync {
+                os::fsync_dir_std(&path)?;
+            }
+            // Use only rmdir, stopping at the first occupied prefix and never
+            // reaching the bucket. Keep this in the same disk job as unlink.
+            let mut current = path.as_path();
+            while current != bucket && current.starts_with(&bucket) {
+                match std::fs::remove_dir(current) {
+                    Ok(()) => {}
+                    Err(err) if is_benign_object_rmdir_error(&err) => break,
+                    Err(err) => return Err(err),
+                }
+                let Some(next) = current.parent() else { break };
+                if sync {
+                    os::fsync_dir_std(next)?;
+                }
+                if !prune {
+                    break;
+                }
+                current = next;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| match err.kind() {
+            ErrorKind::InvalidData => DiskError::ConditionalDeleteConflict,
+            _ => to_file_error(err).into(),
+        })
+    }
+
+    async fn reclaim_data_dir_unleased(
+        &self,
+        volume: &str,
+        path: &str,
+        opts: &DeleteOptions,
+        source_owner: multipart_source_abort::MultipartDeleteOwner,
+    ) -> Result<()> {
+        if let Some((object, data_dir)) = retired_user_data_dir(volume, path, opts) {
+            let owner = self.validate_multipart_delete_owner(&source_owner, volume, path)?;
+            let object_path = self.get_object_path(volume, object)?;
+            // As in publication: metadata gate before the data-dir namespace.
+            let owner = os::acquire_metadata_mutation_lease(&object_path, owner).await?;
+            let data_path = self.io_get_object_path(volume, path)?;
+            let result = self
+                .remove_user_data_dir(volume, &data_path, Some(data_dir), Some(owner))
+                .await;
+            self.io_backend.invalidate_cached_fds_under(volume, path);
+            if result.is_ok() {
+                // Retirement also wakes the worker for previously detached payloads.
+                self.pending_trash.notify_one();
+            }
+            return result;
+        }
+        self.delete_unleased_with_source_owner(volume, path, opts, source_owner, None)
+            .await
+    }
+
     async fn delete_data_dir_with_namespace_owner(
         &self,
         volume: &str,
@@ -11337,7 +11644,7 @@ impl LocalDisk {
         };
 
         let result = self
-            .delete_unleased_with_source_owner(volume, path, &opts, source_owner.chain(namespace_owner), None)
+            .reclaim_data_dir_unleased(volume, path, &opts, source_owner.chain(namespace_owner))
             .await;
         claim.finish(result.is_ok());
         result.map(|()| DataDirDeleteStatus::Deleted)
@@ -11413,6 +11720,7 @@ impl LocalDisk {
     ) -> Vec<Option<Error>> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         let concurrency = delete_version_batch_concurrency(&versions, &opts);
+        let batch_width = concurrency.min(versions.len());
         let mut errors = vec![None; versions.len()];
         let mut pending = stream::iter(
             versions
@@ -11423,7 +11731,14 @@ impl LocalDisk {
                     let options = &opts;
                     async move {
                         let error = self
-                            .delete_versions_internal(volume, &version.name, &version.versions, options, owner)
+                            .delete_versions_guarded_internal(
+                                volume,
+                                &version.name,
+                                &version.versions,
+                                options,
+                                owner,
+                                (batch_width > 1).then_some(DeleteBatchPreparation::Parallel(batch_width)),
+                            )
                             .await
                             .err();
                         (index, error)
@@ -11464,7 +11779,7 @@ impl LocalDisk {
                     &version.group.versions,
                     &opts,
                     namespace_owner.clone(),
-                    Some(&version.expected_current),
+                    Some(DeleteBatchPreparation::Guarded(&version.expected_current)),
                 )
                 .await
                 .err(),
@@ -11561,6 +11876,7 @@ impl LocalDisk {
 
         let xl_path = path_join(&[file_path.as_path(), Path::new(STORAGE_FORMAT_FILE)]);
         // Lock ordering: metadata_lock -> volume_lock -> namespace_lock.
+        let namespace_owner = self.protect_data_dir_parents(volume, &object_path, namespace_owner).await;
         let metadata_lock = os::lookup_metadata_mutation_lock(&object_path);
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
             Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await?);
@@ -11724,6 +12040,7 @@ impl LocalDisk {
                         metadata_lock,
                         volume_lock: volume_lock_opt,
                     }),
+                    1,
                 )
                 .await?
         {
@@ -11950,7 +12267,7 @@ impl LocalDisk {
                     .await);
                 }
             } else if let Err(err) = self
-                .move_to_trash_with_namespace_owner(&old_path, true, false, namespace_owner.clone())
+                .remove_user_data_dir(volume, &old_path, None, namespace_owner.clone())
                 .await
                 && err != DiskError::FileNotFound
                 && err != DiskError::VolumeNotFound
@@ -12142,9 +12459,7 @@ impl LocalDisk {
         {
             let new_data_path = path_join(&[file_path, Path::new(new_data_dir.to_string().as_str())]);
             check_path_length(new_data_path.to_string_lossy().as_ref())?;
-            if let Err(err) = self
-                .move_to_trash_with_namespace_owner(&new_data_path, true, false, namespace_owner)
-                .await
+            if let Err(err) = self.remove_user_data_dir(volume, &new_data_path, None, namespace_owner).await
                 && err != DiskError::FileNotFound
                 && err != DiskError::VolumeNotFound
             {
@@ -12478,13 +12793,30 @@ impl LocalDisk {
                 opt.recursive = false;
                 handled
             } else {
-                self.finish_version_delete(volume, object, transaction_id, false, namespace_owner.clone(), Some(&source_owner))
+                let owner: Option<Arc<dyn Send + Sync>> = if crate::bucket::utils::is_meta_bucketname(volume) {
+                    namespace_owner.clone()
+                } else {
+                    let parent = self.get_object_path(volume, object)?;
+                    Some(os::acquire_metadata_mutation_lease(&parent, namespace_owner.clone()).await?)
+                };
+                self.finish_version_delete(volume, object, transaction_id, false, owner, Some(&source_owner))
                     .await?
                     .0
             }
         } else {
             false
         };
+        // Remote disks carry ordinary data-dir reclamation on the Delete
+        // RPC. Use the same claim and non-recursive cleanup as local disks.
+        if retired_user_data_dir(volume, path, &opt).is_some() {
+            return match self
+                .delete_data_dir_with_source_owner(volume, path, opt, source_owner)
+                .await?
+            {
+                DataDirDeleteStatus::Deleted => Ok(()),
+                DataDirDeleteStatus::Deferred => Err(DiskError::DiskOngoingReq),
+            };
+        }
         let staging_cleanup = if volume == RUSTFS_META_TMP_BUCKET && opt.recursive {
             let staging = tmp_staging_mutation_path(&self.root, path)?;
             let lease = os::acquire_namespace_mutation_lease_with_owner(&staging, namespace_owner.take()).await;
@@ -12613,9 +12945,14 @@ impl LocalDisk {
 
     async fn delete_unleased(&self, volume: &str, path: &str, opt: &DeleteOptions) -> Result<()> {
         // Snapshot release/settlement enters before any object metadata lease.
-        let source_owner = self.acquire_multipart_delete_owner(volume, path, None).await?;
-        self.delete_unleased_with_source_owner(volume, path, opt, source_owner, None)
-            .await
+        let mut source_owner = self.acquire_multipart_delete_owner(volume, path, None).await?;
+        if opt.old_data_dir.is_some() && !crate::bucket::utils::is_meta_bucketname(volume) {
+            let (object, _) = path.rsplit_once('/').ok_or(DiskError::InvalidPath)?;
+            let parent = self.get_object_path(volume, object)?;
+            let owner = os::acquire_metadata_mutation_lease(&parent, source_owner.namespace_owner()).await?;
+            source_owner = source_owner.chain(Some(owner));
+        }
+        self.reclaim_data_dir_unleased(volume, path, opt, source_owner).await
     }
 
     async fn delete_unleased_with_namespace_owner(
@@ -12742,11 +13079,20 @@ impl LocalDisk {
             let data_path = file_path.clone();
             let sync = effective_durability(volume).syncs_recovery_protocol_state();
             let keep_rollback_witnesses = opt.recoverable_delete;
+            let user_data_dir = if crate::bucket::utils::is_meta_bucketname(volume) {
+                None
+            } else {
+                let (_, name) = path.rsplit_once('/').ok_or(DiskError::InvalidPath)?;
+                Some((self.publication_root.clone(), Uuid::parse_str(name).map_err(|_| DiskError::InvalidPath)?))
+            };
             let recovery_scope = delete_recovery::recovery_operation_scope();
             let multipart_check_for_old = multipart_check.take();
             os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
                 if let Some(check) = &multipart_check_for_old {
                     check.callback()()?;
+                }
+                if let Some((root, data_dir)) = &user_data_dir {
+                    check_retired_generation(root, data_path.parent().ok_or(ErrorKind::InvalidInput)?, *data_dir)?;
                 }
                 let entries = match std::fs::read_dir(&data_path) {
                     Ok(entries) => entries,
@@ -12761,18 +13107,30 @@ impl LocalDisk {
                 let mut parts = Vec::new();
                 let mut markers = Vec::new();
                 let mut has_committed_marker = false;
+                let mut has_legacy_reservation = false;
+                let mut has_user_entries = false;
                 for entry in
                     delete_recovery::recovery_entries(entries, recovery_scope.as_ref().map(|scope| scope.budget.as_ref()))
                 {
                     let entry = entry?;
                     let name = entry.file_name();
                     let name = name.to_str().ok_or_else(corrupt)?;
-                    if !entry.file_type()?.is_file() {
+                    let kind = entry.file_type()?;
+                    let legacy_reservation =
+                        name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
+                    if user_data_dir.is_some()
+                        && !legacy_reservation
+                        && ((kind.is_dir() && name != committed && name != recovery_committed && name != reserved)
+                            || (kind.is_file() && name == STORAGE_FORMAT_FILE))
+                    {
+                        has_user_entries = true;
+                        continue;
+                    }
+                    if !kind.is_file() {
                         return Err(corrupt());
                     }
-                    if delete_recovery_part_file(name)
-                        || (name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX))
-                    {
+                    if delete_recovery_part_file(name) || legacy_reservation {
+                        has_legacy_reservation |= legacy_reservation;
                         // An interrupted legacy delete can reserve a still-live
                         // data dir. Only this transaction's commit marker below
                         // authorizes reclaiming it; remove the old reservation
@@ -12795,7 +13153,9 @@ impl LocalDisk {
                         return Err(corrupt());
                     }
                 }
-                if !parts.is_empty() && !has_committed_marker {
+                // A current commit can retire its own parts beside child keys.
+                // An older reservation also needs an unshared payload directory.
+                if (has_legacy_reservation && has_user_entries) || (!parts.is_empty() && !has_committed_marker) {
                     return Err(corrupt());
                 }
                 for files in [parts, markers] {
@@ -12884,6 +13244,7 @@ impl LocalDisk {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // debug!("delete_file {:?}\n base_path:{:?}", &delete_path, &base_path);
+            invalidate_append_directory_synced(&self.append_directory_synced, delete_path);
 
             if is_root_path(base_path) || is_root_path(delete_path) {
                 // debug!("delete_file skip {:?}", &delete_path);
@@ -13098,6 +13459,7 @@ impl LocalDisk {
                 .await?;
             }
 
+            invalidate_append_directory_synced(&self.append_directory_synced, delete_path);
             // debug!("delete_file done {:?}", &delete_path);
             Ok(())
         })
@@ -13196,6 +13558,61 @@ impl LocalDisk {
             })
             .await
             .map_err(|err| DiskError::other(err.to_string()))
+    }
+
+    /// A regular head rules out the clean-miss shortcut. Anything else still
+    /// needs the normal all-drive version probes, including an xl.meta directory.
+    pub(super) async fn precheck_delete_heads(
+        &self,
+        bucket: &str,
+        objects: &[&str],
+        io_permit: Option<DiskIoPermit>,
+    ) -> Result<Vec<bool>> {
+        let paths = objects
+            .iter()
+            .map(|object| {
+                self.io_get_object_open_path(bucket, object)
+                    .map(|path| path.join(STORAGE_FORMAT_FILE))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.run_metadata_job(io_permit, move |root, cancelled| {
+            paths
+                .into_iter()
+                .map(|path| {
+                    if cancelled() {
+                        return Err(DiskError::Timeout);
+                    }
+                    match root.open_readonly(&path).and_then(|file| file.metadata()) {
+                        Ok(meta) => Ok(meta.is_file()),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::NotFound
+                                    | ErrorKind::NotADirectory
+                                    | ErrorKind::IsADirectory
+                                    | ErrorKind::InvalidInput
+                            ) =>
+                        {
+                            Ok(false)
+                        }
+                        #[cfg(unix)]
+                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Ok(false),
+                        #[cfg(windows)]
+                        Err(err)
+                            if err.kind() == ErrorKind::PermissionDenied
+                                && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) =>
+                        {
+                            Ok(false)
+                        }
+                        Err(err) => match DiskError::from(to_file_error(err)) {
+                            DiskError::InvalidPath => Ok(false),
+                            error => Err(error),
+                        },
+                    }
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await?
     }
 
     async fn read_version_payload(
@@ -13361,13 +13778,27 @@ impl LocalDisk {
         drop(spawn_blocking_with_disk_io_permit(io_permit, move || {
             let mut stamper = ListingStamper::default();
             let mut read_entry = |object_dir: &Path| {
-                if use_object_cache {
+                let mut read = if use_object_cache {
                     read_listing_metadata_entry_cached(&root, object_dir, &mut stamper)
                 } else {
                     read_listing_metadata_entry_std(&root, object_dir)
+                }?;
+                // A child published under an existing UUID need not change either
+                // parent stamp. Recheck even on a cache hit, on this same I/O worker.
+                if !read.data_dirs.is_empty() && !crate::bucket::utils::is_meta_bucketname(&volume_str) {
+                    for index in (0..read.data_dirs.len()).rev() {
+                        let dir = object_dir.join(read.data_dirs[index].to_string());
+                        if listing_data_dir_has_candidate(&root, &dir, || tx.is_closed())
+                            .map_err(|err| ReadAllError::Disk(to_file_error(err).into()))?
+                        {
+                            read.shared_data_dirs.push(read.data_dirs.swap_remove(index));
+                            read.has_namespace_child_candidate = true;
+                        }
+                    }
                 }
+                Ok(read)
             };
-            stream_listing_metadata_batch(&object_names, tx, |object_name| {
+            stream_listing_metadata_batch(&object_names, tx.clone(), |object_name| {
                 let (bucket_path, object_dir) = build_local_disk_object_path(&io_root, &volume_str, object_name);
                 #[cfg(target_os = "linux")]
                 {
@@ -13582,6 +14013,7 @@ impl LocalDisk {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn delete_versions_internal(
         &self,
         volume: &str,
@@ -13601,14 +14033,20 @@ impl LocalDisk {
         fis: &[FileInfo],
         opts: &DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
-        expected_current: Option<&CurrentDeleteGeneration>,
+        preparation: Option<DeleteBatchPreparation<'_>>,
     ) -> Result<()> {
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
+        // Keep the exact handles acquired in metadata -> volume -> namespace
+        // order for the prepare receipt, just as in the single-key path.
+        let namespace_owner = self.protect_data_dir_parents(volume, &object_path, namespace_owner).await;
+        let metadata_lock = os::lookup_metadata_mutation_lock(&object_path);
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?);
-        if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) {
-            let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
+            Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await?);
+        let volume_lock = (opts.recoverable_delete || (opts.undo_write && opts.undo_delete))
+            .then(|| os::disk_volume_mutation_lock(&self.root, volume));
+        if let Some(lock) = &volume_lock {
+            let volume_guard = Arc::clone(lock).read_owned().await;
             namespace_owner = Some(Arc::new((namespace_owner, volume_guard)));
         }
         let (volume_dir, xlpath) =
@@ -13655,13 +14093,39 @@ impl LocalDisk {
             .await;
         }
 
-        // With the delete log on, DeleteObjects keys take the fused fast path
-        // of DeleteObject (one version, no generation guard), so they log too.
-        if self.delete_log.is_some()
-            && expected_current.is_none()
+        // Reuse DeleteObject's preparation and receipt for one version per
+        // key. Guarded deletes must compare the generation before staging.
+        let (expected_current, batch_width) = match preparation {
+            Some(DeleteBatchPreparation::Guarded(expected)) => (Some(expected), 1),
+            Some(DeleteBatchPreparation::Parallel(width)) => (None, width),
+            None => (None, 1),
+        };
+        if expected_current.is_none()
+            && opts.recoverable_delete
             && let [fi] = fis
             && let Some(rollback_dir) = opts.old_data_dir
-            && let Some(()) = self
+        {
+            // For canonical keys the checked xl.meta parent is the object
+            // directory. Keep the original normalization path for aliases.
+            #[cfg(unix)]
+            let paths = if is_clean_relative_segment(volume) && is_clean_relative_segment(path) {
+                check_path_length(object_dir.to_string_lossy().as_ref())?;
+                Some(delete_recovery::PrevalidatedDeleteContext {
+                    bucket_path: volume_dir.clone(),
+                    file_path: object_dir.to_owned(),
+                    #[cfg(target_os = "linux")]
+                    preopened_dir: validate_and_open_local_disk_object_dir_at(self.io_root(), &self.mount_lease, object_dir)?,
+                    #[cfg(not(target_os = "linux"))]
+                    preopened_dir: delete_recovery::PreopenedDeleteDir::Unopened,
+                    metadata_lock,
+                    volume_lock,
+                })
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let paths = None;
+            if self
                 .try_fused_recoverable_delete_version_with_paths(
                     volume,
                     path,
@@ -13669,11 +14133,14 @@ impl LocalDisk {
                     opts,
                     rollback_dir,
                     namespace_owner.clone(),
-                    None,
+                    paths,
+                    batch_width,
                 )
                 .await?
-        {
-            return Ok(());
+                .is_some()
+            {
+                return Ok(());
+            }
         }
 
         let (data, _) = match self
@@ -13908,7 +14375,7 @@ impl LocalDisk {
                     .await);
                 }
             } else if let Err(err) = self
-                .move_to_trash_with_namespace_owner(&dir_path, true, false, namespace_owner.clone())
+                .remove_user_data_dir(volume, &dir_path, None, namespace_owner.clone())
                 .await
                 && !(err == DiskError::FileNotFound || err == DiskError::VolumeNotFound)
             {
@@ -14740,7 +15207,7 @@ impl LocalDisk {
         out: &mut MetacacheWriter<W>,
         objs_returned: &mut i32,
         skip_current_dir_object: bool,
-        multipart_dir_to_skip: Option<HashSet<String>>,
+        base_object: Option<ListingMetadataRead>,
     ) -> Result<bool>
     where
         W: AsyncWrite + Unpin + Send,
@@ -14797,6 +15264,13 @@ impl LocalDisk {
         let may_read_ahead = !current_disk_io_context().is_some_and(|context| context.class == DiskIoClass::Background);
         let mut read_ahead_slot = None;
         let mut initial_prefix = prefix.as_str();
+        let mut shared_data_dirs = HashSet::new();
+        let multipart_dir_to_skip = base_object.and_then(|read| {
+            if !opts.recursive && (opts.incl_deleted || opts.skip_hidden_prefix_check) {
+                shared_data_dirs.extend(read.shared_data_dirs.into_iter().map(|dir| dir.to_string()));
+            }
+            (!read.data_dirs.is_empty()).then(|| read.data_dirs.into_iter().map(|dir| dir.to_string()).collect::<HashSet<_>>())
+        });
         let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
         let mut ancestors = Vec::new();
 
@@ -14854,7 +15328,7 @@ impl LocalDisk {
                 } else if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
                     read_identifier_tree_entries(&dir_path_abs, leaf, stall).await
                 } else {
-                    read_dir_entries_with_walk_stall(&dir_path_abs, -1, stall).await
+                    read_dir_entries_with_walk_stall(&dir_path_abs, -1, stall, opts.local_walk_progress.as_ref()).await
                 };
                 let read_dir_result = match read_dir_result {
                     Err(err) if err == Error::FileNotFound && !skip_access_checks(&opts.bucket) => {
@@ -15362,11 +15836,12 @@ impl LocalDisk {
                         }
 
                         let has_namespace_child_candidate = read.has_namespace_child_candidate;
-                        let dir_to_skip: HashSet<String> = if has_namespace_child_candidate || !dir_objes.is_empty() {
-                            read.data_dirs.into_iter().map(|dir| dir.to_string()).collect()
-                        } else {
-                            HashSet::new()
-                        };
+                        let dir_to_skip: HashSet<String> =
+                            if !is_dir_obj && (has_namespace_child_candidate || !dir_objes.is_empty()) {
+                                read.data_dirs.into_iter().map(|dir| dir.to_string()).collect()
+                            } else {
+                                HashSet::new()
+                            };
 
                         if opts.recursive {
                             let mut dir_name = meta.name.clone();
@@ -15454,9 +15929,12 @@ impl LocalDisk {
                                 continue;
                             }
 
-                            // Conservative listings verify physical prefixes. Never-versioned
-                            // buckets first rule out the data dirs a deleted version leaves behind.
-                            let listable = if opts.recursive || opts.incl_deleted || bounded_probe {
+                            // Require a real key inside a shared data directory. A UUID name
+                            // alone does not establish that the parent owns this directory.
+                            let listable = if shared_data_dirs.contains(entry) {
+                                self.directory_has_listing_entry(&opts.bucket, &meta.name, opts.incl_deleted, stall)
+                                    .await?
+                            } else if opts.recursive || opts.incl_deleted || bounded_probe {
                                 true
                             } else if opts.skip_hidden_prefix_check {
                                 !self.directory_is_delete_residue(&opts.bucket, &meta.name, stall).await?
@@ -15705,8 +16183,7 @@ impl LocalDisk {
                 Ok(read) => {
                     data_dirs.extend(read.data_dirs.into_iter().map(|id| id.to_string()));
                     // The root object's visibility does not prove that its
-                    // child prefix exists. Ancestor metadata still identifies
-                    // internal data directories that must never be traversed.
+                    // child prefix exists. Skip only exclusively internal data dirs.
                     if path != root && opts.forward_to.as_ref().is_none_or(|marker| &name > marker) {
                         if read.counts_toward_limit {
                             return Ok(PrefixListingProbe::Visible);
@@ -15810,11 +16287,7 @@ impl LocalDisk {
                                 return Ok(true);
                             }
 
-                            if let Ok(data_dirs) = file_meta.get_data_dirs() {
-                                for data_dir in data_dirs.iter().flatten() {
-                                    data_dirs_to_skip.insert(data_dir.to_string());
-                                }
-                            }
+                            data_dirs_to_skip.extend(metadata.data_dirs.into_iter().map(|dir| dir.to_string()));
                         }
                         Err(err) => {
                             if err != Error::FileNotFound && err != Error::IsNotRegular {
@@ -16815,7 +17288,8 @@ impl LocalDisk {
             let path = format!("{object}/{data_dir}");
             let options = DeleteOptions {
                 recursive: true,
-                old_data_dir: preserve_prefix_children.then_some(rollback_dir),
+                old_data_dir: (preserve_prefix_children || !crate::bucket::utils::is_meta_bucketname(volume))
+                    .then_some(rollback_dir),
                 ..Default::default()
             };
             let result = match source_owner {
@@ -17264,6 +17738,13 @@ fn control_file_matches(mut file: impl std::io::Read, mut expected: Option<&[u8]
     }
 }
 
+fn invalidate_append_directory_synced(cache: &ParkingLotMutex<HashSet<PathBuf>>, path: &Path) {
+    let mut synced = cache.lock();
+    if !synced.is_empty() {
+        synced.retain(|cached| !cached.starts_with(path));
+    }
+}
+
 #[async_trait::async_trait]
 impl DiskAPI for LocalDisk {
     async fn list_multipart_index_roots(
@@ -17532,6 +18013,9 @@ impl DiskAPI for LocalDisk {
             }
         }
 
+        if volume == RUSTFS_META_BUCKET && pool_meta_native::is_placement_claim(&self.root, volume, path) {
+            return placement_claim::read(self, volume, path).await;
+        }
         let p = self.io_get_object_open_path(volume, path)?;
 
         let (data, _) = read_file_all(&p, &self.publication_root).await?;
@@ -17543,6 +18027,61 @@ impl DiskAPI for LocalDisk {
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
         crate::hp_guard!("LocalDisk::write_all");
         self.write_all_public(volume, path, data).await
+    }
+
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        validate_append_scope(&self.root, self.io_root(), volume, path)?;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+        if !skip_access_checks(volume) {
+            cached_access(&volume_dir)
+                .await
+                .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
+        }
+        check_path_length(file_path.to_string_lossy().as_ref())?;
+        let parent = file_path.parent().map(Path::to_path_buf).ok_or(DiskError::InvalidPath)?;
+        let root = self.publication_root.clone();
+        let publication_volume_dir = volume_dir.clone();
+        let crash_key = path.to_owned();
+        let append_directory_synced = Arc::clone(&self.append_directory_synced);
+        self.io_backend.invalidate_cached_fd(volume, path).await;
+        let result = self
+            .blocking_queue
+            .run_fsync_cancellable(move |is_cancelled| {
+                if is_cancelled() {
+                    return Err(std::io::Error::other("blocking namespace operation cancelled"));
+                }
+                os::record_native_publication(&file_path);
+                let directories = os::mkdir_all_below_existing_base_std(&parent, &publication_volume_dir, &root)?;
+                dir_listing_cache::with_namespace_change([file_path.as_path()], || {
+                    let directories_synced = append_directory_synced.lock().contains(&file_path);
+                    let mut file = root.open_append(&file_path)?;
+                    std::io::Write::write_all(&mut file, data.as_ref())?;
+                    if crash_inject::should_crash_at(CrashPoint::AppendAfterWriteBeforeFsync, &crash_key) {
+                        return Err(std::io::Error::other("injected append crash after write before fsync"));
+                    }
+                    file.sync_data()?;
+                    drop(file);
+                    if !directories_synced {
+                        #[cfg(unix)]
+                        os::fsync_directory_guard_std(&directories, &parent, &publication_volume_dir)?;
+                        #[cfg(not(unix))]
+                        {
+                            let _ = &directories;
+                            os::fsync_dir_std(&parent)?;
+                        }
+                        let mut synced = append_directory_synced.lock();
+                        if synced.len() >= APPEND_DIRECTORY_SYNC_CACHE_LIMIT {
+                            synced.clear();
+                        }
+                        synced.insert(file_path.clone());
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        self.io_backend.invalidate_cached_fd(volume, path).await;
+        result.map_err(to_file_error)?;
+        Ok(())
     }
 
     async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
@@ -17613,6 +18152,9 @@ impl DiskAPI for LocalDisk {
             return Err(DiskError::ConditionalDeleteConflict);
         }
         multipart_staging::reject_reserved_anchor(path)?;
+        if volume == RUSTFS_META_BUCKET && path.starts_with(super::version_placement::PREFIX) {
+            return placement_claim::update(self, volume, path, expected, replacement).await;
+        }
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         let authority = crate::services::notification_sys::current_mrf_lifecycle_publication();
         let cancelled = SCOPED_CONDITIONAL_FILE_UPDATE
@@ -19480,7 +20022,7 @@ impl DiskAPI for LocalDisk {
         let volume_dir = self.io_get_bucket_path(volume)?;
         let dir_path_abs = self.io_get_object_path(volume, dir_path.trim_start_matches(SLASH_SEPARATOR))?;
 
-        let entries = match read_dir_entries_with_walk_stall(&dir_path_abs, count, None).await {
+        let entries = match read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await {
             Ok(entries) => entries,
             Err(err)
                 if err == DiskError::FileNotFound
@@ -19532,10 +20074,9 @@ impl DiskAPI for LocalDisk {
 
         let mut objs_returned = 0;
 
-        let mut skip_current_dir_object = false;
-        let mut multipart_dir_to_skip: HashSet<String> = HashSet::new();
+        let mut base_object = None;
         if opts.identifier_tree_leaf.is_none() && opts.base_dir.ends_with(SLASH_SEPARATOR) {
-            if let Ok(data) = with_walk_stall_timeout(
+            match with_walk_stall_timeout(
                 stall,
                 self.read_listing_metadata(
                     &opts.bucket,
@@ -19544,35 +20085,25 @@ impl DiskAPI for LocalDisk {
             )
             .await
             {
-                let meta = MetaCacheEntry {
-                    name: opts.base_dir.clone(),
-                    metadata: data.bytes,
-                    ..Default::default()
-                };
-                write_metacache_obj(&mut out, &meta).await?;
-                objs_returned += 1;
+                Ok(data) => {
+                    let meta = MetaCacheEntry {
+                        name: opts.base_dir.clone(),
+                        metadata: data.bytes,
+                        ..Default::default()
+                    };
+                    write_metacache_obj(&mut out, &meta).await?;
+                    objs_returned += 1;
+                }
+                Err(Error::FileNotFound | Error::IsNotRegular) => {}
+                Err(err) => return Err(err),
             }
 
             // A plain object shares this directory with its children even when
             // an explicit directory marker exists in the sibling encoded path.
-            let fpath =
-                self.io_get_object_path(&opts.bucket, path_join_buf(&[opts.base_dir.as_str(), STORAGE_FORMAT_FILE]).as_str())?;
-
-            if let Ok(meta) = {
-                let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-                with_walk_stall_deadline(stall, tokio::fs::metadata(&fpath)).await?
-            } && meta.is_file()
-            {
-                skip_current_dir_object = true;
-                if let Ok(meta_bytes) =
-                    with_walk_stall_deadline(stall, self.read_listing_metadata(&opts.bucket, &opts.base_dir)).await?
-                    && let Ok(file_meta) = FileMeta::load(&meta_bytes.bytes)
-                    && let Ok(data_dirs) = file_meta.get_data_dirs()
-                {
-                    for data_dir in data_dirs.iter().flatten() {
-                        multipart_dir_to_skip.insert(data_dir.to_string());
-                    }
-                }
+            match with_walk_stall_timeout(stall, self.read_listing_metadata(&opts.bucket, &opts.base_dir)).await {
+                Ok(read) => base_object = Some(read),
+                Err(Error::FileNotFound | Error::IsNotRegular) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -19583,12 +20114,8 @@ impl DiskAPI for LocalDisk {
                 &opts,
                 &mut out,
                 &mut objs_returned,
-                skip_current_dir_object,
-                if multipart_dir_to_skip.is_empty() {
-                    None
-                } else {
-                    Some(multipart_dir_to_skip)
-                },
+                base_object.is_some(),
+                base_object,
             )
             .await?;
 
@@ -19863,7 +20390,7 @@ impl DiskAPI for LocalDisk {
         }
 
         let file_path = self.io_get_object_path(volume, path)?;
-        let _mutation_lease = os::acquire_rename_data_mutation_lease(&self.root, volume, &file_path).await;
+        let mutation_lease = os::acquire_rename_data_mutation_lease(&self.root, volume, &file_path).await;
         let token = {
             let mut registry = self.snapshot_leases.lock();
             if registry.entries.get(&key).is_some_and(|entry| entry.deleting) {
@@ -19873,7 +20400,11 @@ impl DiskAPI for LocalDisk {
             registry.entries.entry(key).or_default().tokens.insert(token);
             token
         };
-        match fs::metadata(file_path).await {
+        let metadata = fs::metadata(file_path).await;
+        // Releasing a failed pin can dispatch a parked deletion. That cleanup
+        // takes this namespace lease itself, after its parent metadata gate.
+        drop(mutation_lease);
+        match metadata {
             Ok(metadata) if metadata.is_dir() => Ok(token),
             Ok(_) => {
                 self.release_snapshot_lease(volume, path, token).await?;
@@ -20023,6 +20554,7 @@ impl DiskAPI for LocalDisk {
         } else {
             self.usage_watch_binding.owner(volume, source_owner)
         };
+        let source_owner = self.protect_data_dir_parents(volume, &object_path, source_owner).await;
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
             Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await?);
         if !fi.metadata.is_empty() || opts.audited_replica_patch.is_some() {
@@ -20180,6 +20712,7 @@ impl DiskAPI for LocalDisk {
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
         let source_owner = self.multipart_source_owner(volume, path, false, true, None).await?;
+        let source_owner = self.protect_data_dir_parents(volume, &object_path, source_owner).await;
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
             Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await?);
         self.write_metadata_with_namespace_owner(volume, path, fi, namespace_owner)
@@ -20426,6 +20959,11 @@ impl DiskAPI for LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
         let p = self.io_get_bucket_path(volume)?;
+        invalidate_append_directory_synced(&self.append_directory_synced, &p);
+        // Deferred cleanup can recheck a retired generation under its metadata
+        // gate. Drain it before taking the volume write lock, never in reverse
+        // publication order. The empty-tree check below still runs exclusively.
+        self.settle_pending_snapshot_deletes(volume).await;
         let volume_mutation_guard = Arc::new(os::disk_volume_mutation_lock(&self.root, volume).write_owned().await);
 
         // Fence any in-flight native `make_volume` worker for this volume: wait for
@@ -20456,14 +20994,6 @@ impl DiskAPI for LocalDisk {
                 .await
                 .map_err(to_file_error)?;
         }
-
-        // A streaming reader's snapshot lease defers the physical cleanup of
-        // data dirs whose version delete already committed. Those remnants are
-        // logically deleted, so run the parked cleanups now instead of letting
-        // the non-force removal below fail closed on them (the s3-tests SSE-C
-        // teardown races exactly this way: DeleteObjects, then DeleteBucket
-        // while an abandoned GET body still pins the lease).
-        self.settle_pending_snapshot_deletes(volume).await;
 
         // Non-force removes empty directory remnants children-first with
         // non-recursive rmdir calls. A file that exists during the scan, or

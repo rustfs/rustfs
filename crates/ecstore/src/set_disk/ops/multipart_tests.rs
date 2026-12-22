@@ -3447,7 +3447,7 @@ async fn list_parts_rejects_disk_loss_after_upload_metadata_was_read() {
     let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload_id);
     let data_dir = fi.data_dir.expect("upload data directory").to_string();
 
-    for (live_disks, empty_directories) in [(1, false), (3, false), (3, true)] {
+    for (live_disks, empty_directories) in [(1, false), (2, false), (2, true), (3, false), (3, true)] {
         let part_dirs: Vec<_> = dirs
             .iter()
             .take(live_disks)
@@ -3458,54 +3458,75 @@ async fn list_parts_rejects_disk_loss_after_upload_metadata_was_read() {
                     .join(&data_dir)
             })
             .collect();
-        let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::ListPartsAfterMetadata);
-        let query_set = Arc::clone(&set);
-        let query_id = upload_id.clone();
-        let query = tokio::spawn(async move {
-            query_set
-                .list_object_parts(bucket, object, &query_id, None, 100, &ObjectOptions::default())
-                .await
-        });
-        barrier.wait_until_paused().await;
-        for part_dir in &part_dirs {
-            tokio::fs::rename(part_dir, part_dir.with_extension("held-for-test"))
-                .await
-                .expect("hide the part directory on each surviving disk");
-            if empty_directories {
-                tokio::fs::create_dir(part_dir)
+        for strict_sizes in [false, true] {
+            let barrier = MultipartCommitBarrier::install(bucket, object, MultipartCommitPause::ListPartsAfterMetadata);
+            let query_set = Arc::clone(&set);
+            let query_id = upload_id.clone();
+            let query = tokio::spawn(async move {
+                query_set
+                    .list_object_parts(
+                        bucket,
+                        object,
+                        &query_id,
+                        None,
+                        100,
+                        &ObjectOptions {
+                            strict_multipart_part_sizes: strict_sizes,
+                            ..Default::default()
+                        },
+                    )
                     .await
-                    .expect("replace the hidden directory with an empty one");
-            }
-        }
-        {
-            let mut live = set.disks.write().await;
-            for disk in &mut live[live_disks..] {
-                *disk = None;
-            }
-        }
-        barrier.release();
-        let result = query.await.expect("list task must finish");
-        drop(barrier);
-        for part_dir in &part_dirs {
-            if empty_directories {
-                tokio::fs::remove_dir(part_dir)
+            });
+            barrier.wait_until_paused().await;
+            for part_dir in &part_dirs {
+                tokio::fs::rename(part_dir, part_dir.with_extension("held-for-test"))
                     .await
-                    .expect("remove the empty replacement directory");
+                    .expect("hide the part directory on each surviving disk");
+                if empty_directories {
+                    tokio::fs::create_dir(part_dir)
+                        .await
+                        .expect("replace the hidden directory with an empty one");
+                }
             }
-            tokio::fs::rename(part_dir.with_extension("held-for-test"), part_dir)
-                .await
-                .expect("restore the original directory");
-        }
-        {
-            let mut live = set.disks.write().await;
-            for (slot, disk) in live.iter_mut().zip(&disks).skip(live_disks) {
-                *slot = Some(disk.clone());
+            {
+                let mut live = set.disks.write().await;
+                for disk in &mut live[live_disks..] {
+                    *disk = None;
+                }
+            }
+            barrier.release();
+            let result = query.await.expect("list task must finish");
+            drop(barrier);
+            for part_dir in &part_dirs {
+                if empty_directories {
+                    tokio::fs::remove_dir(part_dir)
+                        .await
+                        .expect("remove the empty replacement directory");
+                }
+                tokio::fs::rename(part_dir.with_extension("held-for-test"), part_dir)
+                    .await
+                    .expect("restore the original directory");
+            }
+            {
+                let mut live = set.disks.write().await;
+                for (slot, disk) in live.iter_mut().zip(&disks).skip(live_disks) {
+                    *slot = Some(disk.clone());
+                }
+            }
+            if strict_sizes || live_disks <= 2 {
+                assert!(
+                    matches!(result, Err(StorageError::InsufficientReadQuorum(..))),
+                    "with {live_disks} live disks, empty_directories={empty_directories}, strict_sizes={strict_sizes}, listing must report quorum loss: {result:?}"
+                );
+            } else {
+                let listed = result.unwrap_or_else(|err| {
+                    panic!(
+                        "with {live_disks} live empty/missing disks and 1 offline disk, client ListParts must prove empty (#10678): {err:?}"
+                    )
+                });
+                assert!(listed.parts.is_empty());
             }
         }
-        assert!(
-            matches!(result, Err(StorageError::InsufficientReadQuorum(..))),
-            "with {live_disks} live disks and empty directories {empty_directories}, listing must report quorum loss: {result:?}"
-        );
     }
     let recovered = set
         .list_object_parts(bucket, object, &upload_id, None, 100, &ObjectOptions::default())
@@ -3526,7 +3547,7 @@ async fn collect_list_parts_results_proves_all_directories_missing() {
 }
 
 #[tokio::test]
-async fn collect_list_parts_results_preserves_degraded_staging_quota_scan() {
+async fn collect_list_parts_results_proves_empty_upload_with_sub_quorum_offline_disks() {
     let degraded = vec![
         Err::<Vec<String>, _>(DiskError::DiskNotFound),
         Err(DiskError::FileNotFound),
@@ -3537,9 +3558,25 @@ async fn collect_list_parts_results_preserves_degraded_staging_quota_scan() {
     .map(|outcome| async move { outcome })
     .collect();
     assert_eq!(
-        collect_list_parts_results(degraded, 2, MissingPartDirectoryPolicy::StagingQuota)
+        collect_list_parts_results(degraded, 2, MissingPartDirectoryPolicy::QuorumAbsence)
             .await
             .expect_err("one offline disk cannot hold a read quorum of parts"),
+        DiskError::FileNotFound
+    );
+
+    let mixed_empty_and_missing = vec![
+        Err::<Vec<String>, _>(DiskError::DiskNotFound),
+        Ok(Vec::new()),
+        Err(DiskError::FileNotFound),
+        Err(DiskError::FileNotFound),
+    ]
+    .into_iter()
+    .map(|outcome| async move { outcome })
+    .collect();
+    assert_eq!(
+        collect_list_parts_results(mixed_empty_and_missing, 2, MissingPartDirectoryPolicy::QuorumAbsence)
+            .await
+            .expect_err("one empty directory plus two missing directories still rule out a read quorum on one offline disk"),
         DiskError::FileNotFound
     );
 
@@ -3553,11 +3590,233 @@ async fn collect_list_parts_results_preserves_degraded_staging_quota_scan() {
     .map(|outcome| async move { outcome })
     .collect();
     assert_eq!(
-        collect_list_parts_results(ambiguous, 2, MissingPartDirectoryPolicy::StagingQuota)
+        collect_list_parts_results(ambiguous, 2, MissingPartDirectoryPolicy::QuorumAbsence)
             .await
             .expect_err("two offline disks could still hold a read quorum of parts"),
         DiskError::ErasureReadQuorum
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn list_parts_allows_empty_upload_under_tolerated_node_loss_issue_10678() {
+    // 1. 4-disk EC:2 (D=2, P=2, read_quorum=2, write_quorum=3): Harbor / Docker Distribution flow.
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-empty-degraded-10678";
+    make_bucket_on_all(&disks, bucket).await;
+
+    // 1a. Upload created while all 4 disks are online (0 parts), then 1 disk goes offline.
+    let pre_fault = set
+        .new_multipart_upload(bucket, "pre-fault-empty", &ObjectOptions::default())
+        .await
+        .expect("create upload on healthy 4x1 set");
+    {
+        let mut live = set.disks.write().await;
+        live[3] = None;
+    }
+    let pre_listed = set
+        .list_object_parts(bucket, "pre-fault-empty", &pre_fault.upload_id, None, 100, &ObjectOptions::default())
+        .await
+        .expect("0-part ListParts must succeed with 1 of 4 EC:2 disks offline");
+    assert!(pre_listed.parts.is_empty());
+
+    // 1b. Upload created while 1 disk is already offline (0 parts) -> ListParts -> UploadPart -> ListParts -> Abort.
+    let post_fault = set
+        .new_multipart_upload(bucket, "post-fault-empty", &ObjectOptions::default())
+        .await
+        .expect("create upload with 3 of 4 EC:2 disks online");
+    let post_listed = set
+        .list_object_parts(bucket, "post-fault-empty", &post_fault.upload_id, None, 100, &ObjectOptions::default())
+        .await
+        .expect("0-part ListParts must succeed immediately after degraded CreateMultipartUpload");
+    assert!(post_listed.parts.is_empty());
+
+    // Size-strict internal callers must still fail closed when any participant disk is offline.
+    let strict_err = set
+        .list_object_parts(
+            bucket,
+            "post-fault-empty",
+            &post_fault.upload_id,
+            None,
+            100,
+            &ObjectOptions {
+                strict_multipart_part_sizes: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("strict size listing must still require all disks");
+    assert!(matches!(strict_err, StorageError::InsufficientReadQuorum(..)));
+
+    let mut reader = PutObjReader::from_vec(vec![0x5a; 64]);
+    set.put_object_part(
+        bucket,
+        "post-fault-empty",
+        &post_fault.upload_id,
+        1,
+        &mut reader,
+        &ObjectOptions::default(),
+    )
+    .await
+    .expect("upload part 1 on degraded 3-of-4 set");
+    let after_part = set
+        .list_object_parts(bucket, "post-fault-empty", &post_fault.upload_id, None, 100, &ObjectOptions::default())
+        .await
+        .expect("1-part ListParts succeeds on degraded set");
+    assert_eq!(after_part.parts.len(), 1);
+    assert_eq!(after_part.parts[0].part_num, 1);
+
+    // 1c. If only 1 online disk retains part.1 while 2 online disks have empty part directories and 1 disk is offline,
+    // ListParts must fail closed rather than hide a degraded part whose second shard may live on the offline disk.
+    let (fi, _) = set
+        .check_upload_id_exists(bucket, "post-fault-empty", &post_fault.upload_id, false)
+        .await
+        .expect("read upload metadata");
+    let upload_path = SetDisks::get_upload_id_dir(bucket, "post-fault-empty", &post_fault.upload_id);
+    let data_dir = fi.data_dir.expect("upload data directory").to_string();
+    let mut held_dirs = Vec::new();
+    for dir in dirs.iter().take(3).skip(1) {
+        let part_dir = dir
+            .path()
+            .join(RUSTFS_META_MULTIPART_BUCKET)
+            .join(&upload_path)
+            .join(&data_dir);
+        let held = part_dir.with_extension("held-10678");
+        tokio::fs::rename(&part_dir, &held).await.expect("hide part dir");
+        tokio::fs::create_dir(&part_dir).await.expect("create empty replacement dir");
+        held_dirs.push((part_dir, held));
+    }
+    let single_live_shard_err = set
+        .list_object_parts(bucket, "post-fault-empty", &post_fault.upload_id, None, 100, &ObjectOptions::default())
+        .await
+        .expect_err("1 live shard + 1 offline disk can hold a read quorum and must fail closed");
+    assert!(matches!(single_live_shard_err, StorageError::InsufficientReadQuorum(..)));
+    for (part_dir, held) in held_dirs {
+        tokio::fs::remove_dir(&part_dir).await.expect("remove empty dir");
+        tokio::fs::rename(&held, &part_dir).await.expect("restore part dir");
+    }
+
+    set.abort_multipart_upload(bucket, "post-fault-empty", &post_fault.upload_id, &ObjectOptions::default())
+        .await
+        .expect("abort multipart upload on degraded 3-of-4 set");
+
+    // 1d. With 2 of 4 disks offline, 2 missing directories cannot rule out a 2-disk read quorum on the offline pair.
+    {
+        let mut live = set.disks.write().await;
+        live[2] = None;
+    }
+    let sub_quorum_err = set
+        .list_object_parts(bucket, "pre-fault-empty", &pre_fault.upload_id, None, 100, &ObjectOptions::default())
+        .await
+        .expect_err("2 offline EC:2 disks must fail closed on 0-part upload");
+    assert!(matches!(sub_quorum_err, StorageError::InsufficientReadQuorum(..)));
+
+    // 2. 16-disk 4x4 EC:4 (D=12, P=4, read_quorum=12, write_quorum=12): 1 node (4 disks) offline vs 2 nodes (8 disks) offline.
+    let (_dirs16, disks16, set16) = hermetic_set_disks_for_pool_with_default_parity(16, 0, 4).await;
+    make_bucket_on_all(&disks16, bucket).await;
+    {
+        let mut live16 = set16.disks.write().await;
+        for slot in &mut live16[12..16] {
+            *slot = None;
+        }
+    }
+    let up16 = set16
+        .new_multipart_upload(bucket, "4x4-one-node-down", &ObjectOptions::default())
+        .await
+        .expect("create upload on 4x4 with 1 node (4 disks) offline");
+    let listed16 = set16
+        .list_object_parts(bucket, "4x4-one-node-down", &up16.upload_id, None, 100, &ObjectOptions::default())
+        .await
+        .expect("0-part ListParts must succeed on 4x4 with 1 node (4 disks) offline");
+    assert!(listed16.parts.is_empty());
+    {
+        let mut live16 = set16.disks.write().await;
+        for slot in &mut live16[8..12] {
+            *slot = None;
+        }
+    }
+    let sub16_err = set16
+        .list_object_parts(bucket, "4x4-one-node-down", &up16.upload_id, None, 100, &ObjectOptions::default())
+        .await
+        .expect_err("2 offline nodes (8 disks) on 4x4 EC:4 must fail closed");
+    assert!(matches!(sub16_err, StorageError::InsufficientReadQuorum(..)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn list_parts_rejects_prepared_part_txn_directories_under_offline_disk_issue_10678() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-txn-dir-slash-10678";
+    make_bucket_on_all(&disks, bucket).await;
+
+    let upload = set
+        .new_multipart_upload(bucket, "txn-probe", &ObjectOptions::default())
+        .await
+        .expect("create 0-part multipart upload");
+    let (fi, _) = set
+        .check_upload_id_exists(bucket, "txn-probe", &upload.upload_id, false)
+        .await
+        .expect("read upload metadata");
+    let upload_path = SetDisks::get_upload_id_dir(bucket, "txn-probe", &upload.upload_id);
+    let data_dir = fi.data_dir.expect("upload data directory").to_string();
+    let disk0_part_dir = dirs[0]
+        .path()
+        .join(RUSTFS_META_MULTIPART_BUCKET)
+        .join(&upload_path)
+        .join(&data_dir);
+    tokio::fs::create_dir_all(&disk0_part_dir)
+        .await
+        .expect("create data_dir on disk 0");
+
+    // LocalDisk::list_dir appends a trailing '/' to directory names. When disk 0 holds any
+    // prepared/staged transaction directory and disk 3 is offline (leaving only 2 confirmed-absent
+    // disks on 4-disk EC:2, read_quorum=2), ListParts cannot rule out a committed/completing part
+    // across disk 0 + offline disk 3 and must fail closed.
+    for txn_dir_name in [
+        ".part.1.rustfs-txn",
+        ".part-txn-00000000-0000-0000-0000-000000000001",
+        ".part-txn-settled-00000000-0000-0000-0000-000000000001",
+    ] {
+        let txn_dir = disk0_part_dir.join(txn_dir_name);
+        tokio::fs::create_dir(&txn_dir)
+            .await
+            .expect("create prepared transaction directory");
+
+        // Confirm LocalDisk::list_dir actually emits the trailing '/' entry shape.
+        let raw_entries = disks[0]
+            .list_dir("", RUSTFS_META_MULTIPART_BUCKET, &format!("{upload_path}/{data_dir}"), -1)
+            .await
+            .expect("list data_dir via LocalDisk");
+        assert_eq!(raw_entries, vec![format!("{txn_dir_name}/")]);
+
+        {
+            let mut live = set.disks.write().await;
+            live[3] = None;
+        }
+        let degraded_err = set
+            .list_object_parts(bucket, "txn-probe", &upload.upload_id, None, 100, &ObjectOptions::default())
+            .await
+            .expect_err("1 prepared txn dir + 1 offline disk on EC:2 must fail closed");
+        assert!(
+            matches!(degraded_err, StorageError::InsufficientReadQuorum(..)),
+            "unexpected error for {txn_dir_name}: {degraded_err:?}"
+        );
+
+        // When all 4 disks are online, 1 orphan staging directory with 0 committed shards still lists empty.
+        {
+            let mut live = set.disks.write().await;
+            live[3] = Some(disks[3].clone());
+        }
+        let healthy_listed = set
+            .list_object_parts(bucket, "txn-probe", &upload.upload_id, None, 100, &ObjectOptions::default())
+            .await
+            .expect("100% online cluster with 1 uncommitted txn dir and 0 committed shards lists empty");
+        assert!(healthy_listed.parts.is_empty());
+
+        tokio::fs::remove_dir(&txn_dir)
+            .await
+            .expect("remove prepared transaction directory");
+    }
 }
 
 #[test]
@@ -7795,6 +8054,254 @@ async fn data_movement_cleanup_discovery_rejects_quorum_visible_upload_without_m
 }
 
 #[tokio::test]
+async fn decommission_multipart_quorum_lost_after_upload_creation() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "decommission-degraded-upload";
+    let key = "object.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    set.disks.write().await[3] = None;
+    let upload = set
+        .new_multipart_upload(bucket, key, &ObjectOptions::default())
+        .await
+        .expect("three disks can commit the upload");
+    let path = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+    {
+        let mut slots = set.disks.write().await;
+        slots[3] = Some(disks[3].clone());
+        slots[0] = None;
+        slots[1] = None;
+    }
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    set.disks.write().await[0] = Some(disks[0].clone());
+    assert_eq!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("two visible copies prove the upload remains even with one disk down"),
+        Some((path, Some(bucket.to_owned())))
+    );
+}
+
+#[tokio::test]
+async fn decommission_multipart_quorum_reports_active_upload_before_ambiguous_paths() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "decommission-mixed-uploads";
+    make_bucket_on_all(&disks, bucket).await;
+    let key = "active";
+    let upload = set
+        .new_multipart_upload(bucket, key, &ObjectOptions::default())
+        .await
+        .expect("create an active upload");
+    let active = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+    // A lexically earlier one-copy orphan might have a second copy on disk 0.
+    let orphan = format!("{}/{}", "0".repeat(64), Uuid::new_v4());
+    tokio::fs::create_dir_all(dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&orphan))
+        .await
+        .expect("stage an orphan on one reachable disk");
+    set.disks.write().await[0] = None;
+    // Even when two missing disks could hide an entirely unseen path, the
+    // other two can still prove the presence of this active upload.
+    for slot in [Some(disks[2].clone()), None] {
+        set.disks.write().await[2] = slot;
+        assert_eq!(
+            set.first_multipart_upload_path_for_decommission(bucket)
+                .await
+                .expect("uncertainty must not mask a proven blocker"),
+            Some((active.clone(), Some(bucket.to_owned())))
+        );
+    }
+    set.disks.write().await[2] = Some(disks[2].clone());
+    set.abort_multipart_upload(bucket, key, &upload.upload_id, &ObjectOptions::default())
+        .await
+        .expect("abort the confirmed upload");
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    set.disks.write().await[0] = Some(disks[0].clone());
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("after recovery both paths are below the discovery threshold")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn decommission_multipart_quorum_cannot_exclude_hidden_orphan() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    // Intentionally leave the user volume absent. The staging area is set-wide.
+    let bucket = "decommission-hidden-orphan";
+    let root = |slot: usize| dirs[slot].path().join(RUSTFS_META_MULTIPART_BUCKET);
+    let path = format!("{}/{}", SetDisks::get_multipart_sha_dir(bucket, "orphan"), Uuid::new_v4());
+    for slot in 0..2 {
+        tokio::fs::create_dir_all(root(slot).join(&path))
+            .await
+            .expect("create orphan");
+    }
+    // Two successful empty listings cannot rule out an entirely unseen two-disk orphan.
+    {
+        let mut slots = set.disks.write().await;
+        slots[0] = None;
+        slots[1] = None;
+    }
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    {
+        let mut slots = set.disks.write().await;
+        slots[0] = Some(disks[0].clone());
+        slots[1] = Some(disks[1].clone());
+    }
+    // An unrelated broken directory makes the initial listing incomplete,
+    // but probing the exact orphan under lock can still prove both copies.
+    let bad_dir = root(0).join(SetDisks::get_multipart_sha_dir(bucket, "other"));
+    tokio::fs::write(&bad_dir, b"not a directory")
+        .await
+        .expect("break enumeration");
+    multipart_upload_paths_on_disk(disks[0].clone(), "", "")
+        .await
+        .expect_err("the initial traversal must actually fail");
+    assert_eq!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("recheck the known path despite the failed enumeration"),
+        Some((path.clone(), None))
+    );
+    tokio::fs::remove_file(bad_dir).await.expect("restore enumeration");
+    assert_eq!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("rediscover orphan"),
+        Some((path.clone(), None))
+    );
+    tokio::fs::remove_dir(root(0).join(&path)).await.expect("leave only one copy");
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("proven minority")
+            .is_none()
+    );
+    set.disks.write().await[1] = None;
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("one unknown disk cannot hide two copies")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn decommission_multipart_quorum_uses_verified_upload_layout_for_legacy_markers() {
+    let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity(6, 0, 1).await;
+    let bucket = "decommission-legacy-quorum";
+    let key = "object.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    assert_eq!(set.default_write_quorum(), 5);
+    for max_parity in [true, false] {
+        let opts = ObjectOptions {
+            max_parity,
+            ..Default::default()
+        };
+        let upload = set.new_multipart_upload(bucket, key, &opts).await.expect("create upload");
+        let path = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+        let marker = multipart_aborted_record_path(&path);
+        for disk in &disks[..4] {
+            disk.write_all(RUSTFS_META_BUCKET, &marker, Bytes::from_static(MULTIPART_ABORTED_LEGACY_PAYLOAD))
+                .await
+                .expect("write four legacy markers");
+        }
+        // Keep every directory and marker visible while withholding layout evidence.
+        let staging = |dir: &TempDir| dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path);
+        for dir in &dirs[..4] {
+            tokio::fs::rename(staging(dir), dir.path().join("saved-upload"))
+                .await
+                .expect("hide upload metadata");
+            tokio::fs::create_dir(staging(dir)).await.expect("retain staging directory");
+        }
+        assert!(matches!(
+            set.first_multipart_upload_path_for_decommission(bucket).await,
+            Err(Error::ErasureReadQuorum)
+        ));
+        for dir in &dirs[..4] {
+            tokio::fs::remove_dir(staging(dir)).await.expect("remove empty directory");
+            tokio::fs::rename(dir.path().join("saved-upload"), staging(dir))
+                .await
+                .expect("restore upload metadata");
+        }
+        let remaining = set
+            .first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("read all six disks");
+        if max_parity {
+            assert!(remaining.is_none(), "four markers meet the higher-parity upload's quorum");
+        } else {
+            assert_eq!(remaining, Some((path, Some(bucket.to_owned()))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn decommission_multipart_quorum_retries_inconclusive_abort_markers() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "decommission-degraded-abort";
+    let key = "object.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    let upload = set
+        .new_multipart_upload(bucket, key, &ObjectOptions::default())
+        .await
+        .expect("create upload");
+    let path = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+    let marker = multipart_aborted_record_path(&path);
+    for disk in &disks[..3] {
+        disk.write_all(RUSTFS_META_BUCKET, &marker, Bytes::from_static(MULTIPART_ABORTED_LEGACY_PAYLOAD))
+            .await
+            .expect("write legacy abort marker");
+    }
+    set.disks.write().await[2] = None;
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    set.disks.write().await[2] = Some(disks[2].clone());
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("legacy quorum")
+            .is_none()
+    );
+
+    let round = Uuid::new_v4();
+    for (slot, disk) in disks.iter().take(2).enumerate() {
+        disk.write_all(RUSTFS_META_BUCKET, &marker, encode_staged_aborted_record(round, 3, slot, &path))
+            .await
+            .expect("write prepare record");
+    }
+    disks[2]
+        .write_all(RUSTFS_META_BUCKET, &marker, Bytes::from_static(b"invalid"))
+        .await
+        .expect("simulate an unreadable commit");
+    assert!(matches!(
+        set.first_multipart_upload_path_for_decommission(bucket).await,
+        Err(Error::ErasureReadQuorum)
+    ));
+    let committed = encode_committed_aborted_record(round, 3, &[0, 1, 2], &path);
+    disks[2]
+        .write_all(RUSTFS_META_BUCKET, &marker, committed)
+        .await
+        .expect("restore commit evidence");
+    assert!(
+        set.first_multipart_upload_path_for_decommission(bucket)
+            .await
+            .expect("committed abort")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn data_movement_cleanup_discovery_rejects_minority_upload_until_disks_recover() {
     let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
     let bucket = "data-movement-minority-upload";
@@ -8705,7 +9212,7 @@ async fn completion_replay_requires_write_quorum_after_uncertain_publication() {
     for (disk_count, parity) in [(4, 2), (16, 4)] {
         let (_dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity(disk_count, 0, parity).await;
         let bucket = "multipart-uncertain-replay";
-        let object = "object";
+        let object = "multipart-uncertain-replay-object";
         make_bucket_on_all(&disks, bucket).await;
         let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[], &ObjectOptions::default()).await;
         let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload);
@@ -8875,7 +9382,7 @@ async fn complete_multipart_keeps_part_meta_when_commit_fails_for_retry() {
 
     let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-commit-retry-bucket";
-    let object = "object";
+    let object = "multipart-commit-retry-object";
     for disk in &disk_stores {
         disk.make_volume(bucket).await.expect("bucket volume should be created");
     }
@@ -10799,6 +11306,25 @@ mod crash_consistency {
         }
     }
 
+    // Completion detaches staging files into trash. Drain it before taking the
+    // first snapshot so the lookup must still preserve every file and directory.
+    async fn wait_for_completion_trash_cleanup(dirs: &[TempDir]) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for dir in dirs {
+                let trash = dir.path().join(crate::disk::RUSTFS_META_TMP_DELETED_BUCKET);
+                loop {
+                    let mut entries = std::fs::read_dir(&trash).expect("fixture trash directory");
+                    if entries.next().transpose().expect("fixture trash entry").is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .expect("multipart fixture trash cleanup");
+    }
+
     fn binding_inventory(dirs: &[TempDir]) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
         let mut result = std::collections::BTreeMap::new();
         for dir in dirs {
@@ -11098,6 +11624,7 @@ mod crash_consistency {
                 .await
                 .expect("versioned successor");
             }
+            wait_for_completion_trash_cleanup(&dirs).await;
             let before = binding_inventory(&dirs);
             let binding = store
                 .lookup_multipart_completion_binding(bucket, object, &upload, &opts)
@@ -11127,22 +11654,7 @@ mod crash_consistency {
         make_bucket_on_all(&disks, bucket).await;
         let (upload, parts) = stage_upload(&set, bucket, object, &payload(0x67)).await;
         complete(&set, bucket, object, &upload, parts).await.expect("real completion");
-        // Completion detaches staging files into trash. Let the disk workers remove them
-        // before injecting corruption so the lookup still has to preserve every path.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            for dir in &dirs {
-                let trash = dir.path().join(crate::disk::RUSTFS_META_TMP_DELETED_BUCKET);
-                loop {
-                    let mut entries = std::fs::read_dir(&trash).expect("fixture trash directory");
-                    if entries.next().transpose().expect("fixture trash entry").is_none() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        })
-        .await
-        .expect("multipart fixture trash cleanup");
+        wait_for_completion_trash_cleanup(&dirs).await;
         let raw = disks[0]
             .read_all(bucket, &format!("{object}/xl.meta"))
             .await
@@ -11418,6 +11930,7 @@ mod crash_consistency {
         )
         .await
         .expect("unrelated latest successor");
+        wait_for_completion_trash_cleanup(&dirs).await;
         let before = binding_inventory(&dirs);
         assert!(
             set.lookup_recorded_multipart_completion(bucket, object, &upload, &opts)
@@ -13784,4 +14297,31 @@ async fn complete_multipart_upload_returns_checksum_mismatch_for_full_object_and
         .await
         .expect("unconfigured upload with empty-buffer CRC32 should preserve legacy compatibility");
     assert_eq!(completed_plain.size, i64::try_from(payload.len()).expect("test payload length fits i64"));
+}
+
+#[test]
+fn composite_completion_requires_each_part_checksum_but_full_object_does_not() {
+    let parts = [
+        CompletePart {
+            part_num: 1,
+            checksum_crc32: Some("AAAAAA==".to_owned()),
+            ..Default::default()
+        },
+        CompletePart {
+            part_num: 2,
+            ..Default::default()
+        },
+    ];
+    let err = require_composite_part_checksums(rustfs_rio::ChecksumType::CRC32, &parts)
+        .expect_err("composite completion with a missing part checksum must fail");
+    assert!(
+        err.to_string().contains("It was missing for part 2 in the request."),
+        "unexpected error: {err}"
+    );
+
+    let full_object = rustfs_rio::ChecksumType::from_string_with_obj_type("CRC32", "FULL_OBJECT");
+    require_composite_part_checksums(full_object, &parts)
+        .expect("FULL_OBJECT uploads do not require per-part completion checksums");
+    require_composite_part_checksums(rustfs_rio::ChecksumType::CRC64_NVME, &parts)
+        .expect("CRC64NVME uploads are full-object and do not require per-part completion checksums");
 }

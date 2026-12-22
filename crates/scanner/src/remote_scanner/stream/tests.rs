@@ -628,6 +628,7 @@ async fn remote_worker_rechecks_real_producers_before_persisting_complete_usage(
             prefix_scan_scope: None,
             checkpoint_tx: None,
             local_stop: None,
+            set_drive_count: Some(disks.len()),
         },
     )
     .await
@@ -645,6 +646,7 @@ async fn remote_worker_rechecks_real_producers_before_persisting_complete_usage(
     assert!(resumed_sweep);
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
+    let set_drive_count = Some(disks.len());
     let outcome = ScannerIODisk::nsscanner_disk(
         disk,
         budget.token(),
@@ -657,6 +659,7 @@ async fn remote_worker_rechecks_real_producers_before_persisting_complete_usage(
             prefix_scan_scope: None,
             checkpoint_tx: None,
             local_stop: None,
+            set_drive_count,
         },
     )
     .await
@@ -2968,4 +2971,248 @@ async fn remote_usage_watch_worker_rejects_another_storage_instance_with_identic
     assert!(remote_disk_belongs_to_set(&first_disks[0], &first_set).await);
     assert!(!remote_disk_belongs_to_set(&first_disks[0], &second_set).await);
     assert!(remote_disk_belongs_to_set(&second_disks[0], &second_set).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_started_plan() {
+    use crate::scanner_io::tests::{setup_local_scanner_store, wait_for_namespace_commit_tails};
+    use crate::storage_api::scan::{BucketOperations as _, MakeBucketOptions, ObjectIO as _};
+    crate::SCANNER_SLEEPER.disable_disk_io_budget_for_tests();
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    let bucket = "remote-mixed-watch-resume";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("remote bucket");
+    for index in 0..6 {
+        store
+            .put_object(
+                bucket,
+                &format!("prefix-{index:02}/object"),
+                &mut crate::ScannerPutObjReader::from_vec(vec![9; 16]),
+                &crate::ScannerObjectOptions::default(),
+            )
+            .await
+            .expect("seed remote object");
+    }
+    wait_for_namespace_commit_tails(&store).await;
+
+    let set = store.pools[0].disk_set[0].clone();
+    let disks = scanner_set_disk_inventory(&set).await;
+    let disk = disks[0].clone();
+    let source = cache_source_for_disk(&disk).expect("real cache source");
+    let publication_epoch = scanner_publication_epoch(set.clone()).await.expect("publication epoch");
+    let tier_generation = crate::runtime_tier_registry_for_cycle(1, 1).await.generation;
+    let identity = crate::scanner_io::scanner_bucket_checkpoint_identity(
+        &set,
+        bucket,
+        publication_epoch,
+        tier_generation,
+        HealScanMode::Normal,
+    )
+    .await
+    .expect("storage checkpoint identity")
+    .expect("real incarnation");
+
+    let proof_1 = crate::scanner_io::ScannerUsageWatchProof::install_for_test(&store, bucket)
+        .await
+        .expect("initial watch proof");
+    let watch_plan = proof_1.structure;
+    let dirty_plan = DataUsageScanPlanDigest([88; 32]);
+    assert_ne!(watch_plan, dirty_plan);
+
+    // Cycle 1: clean watched start under watch_plan, bounded to 2 objects.
+    let mut cache = DataUsageCache::default();
+    current_cache_root_or_prepare_with_generation(
+        &mut cache,
+        bucket,
+        source,
+        1,
+        1,
+        proof_1.digest(),
+        DataUsageCacheReuseOptions {
+            require_source: true,
+            tier_registry_generation: Some(tier_generation),
+            checkpoint_identity: Some(identity),
+            checkpoint_plan_digest: Some(watch_plan),
+            completed_checkpoint_cycle_floor: None,
+        },
+    );
+    crate::scanner_io::bind_usage_watch_to_checkpoint(&mut cache, Some(&proof_1), watch_plan);
+    let ctx_1 = CancellationToken::new();
+    let budget_1 = ScannerCycleBudget::new(
+        &ctx_1,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    let ScannerDiskScanOutcome::Partial(partial_1) = ScannerIODisk::nsscanner_disk(
+        disk.clone(),
+        budget_1.token(),
+        budget_1,
+        disks.clone(),
+        cache,
+        None,
+        ScannerDiskScanOptions {
+            scan_mode: HealScanMode::Normal,
+            prefix_scan_scope: None,
+            checkpoint_tx: None,
+            local_stop: None,
+            set_drive_count: Some(disks.len()),
+        },
+    )
+    .await
+    .expect("cycle 1 walk") else {
+        panic!("cycle 1 must stop partially");
+    };
+    let before_cycle_2 = partial_1.durable_scan_progress();
+    let bytes_1 = rmp_serde::to_vec_named(&partial_1).expect("encode cycle 1");
+
+    // Live write invalidates proof_1.
+    store
+        .put_object(
+            bucket,
+            "prefix-05/live-write",
+            &mut crate::ScannerPutObjReader::from_vec(vec![3; 16]),
+            &crate::ScannerObjectOptions::default(),
+        )
+        .await
+        .expect("live mutation");
+    wait_for_namespace_commit_tails(&store).await;
+    assert!(!proof_1.verify_with_store(&store).await);
+
+    // Cycle 2: mutation fallback (dirty_plan, no watch) transitions sweep to mixed.
+    let mut cache_2: DataUsageCache = rmp_serde::from_slice(&bytes_1).expect("reload cycle 1");
+    current_cache_root_or_prepare_with_generation(
+        &mut cache_2,
+        bucket,
+        source,
+        2,
+        1,
+        dirty_plan,
+        DataUsageCacheReuseOptions {
+            require_source: true,
+            tier_registry_generation: Some(tier_generation),
+            checkpoint_identity: Some(identity),
+            checkpoint_plan_digest: Some(dirty_plan),
+            completed_checkpoint_cycle_floor: None,
+        },
+    );
+    assert_eq!(
+        cache_2.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: watch_plan,
+            requested_plan: dirty_plan,
+        })
+    );
+    let ctx_2 = CancellationToken::new();
+    let budget_2 = ScannerCycleBudget::new(
+        &ctx_2,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    let ScannerDiskScanOutcome::Partial(partial_2) = ScannerIODisk::nsscanner_disk(
+        disk.clone(),
+        budget_2.token(),
+        budget_2,
+        disks.clone(),
+        cache_2,
+        None,
+        ScannerDiskScanOptions {
+            scan_mode: HealScanMode::Normal,
+            prefix_scan_scope: None,
+            checkpoint_tx: None,
+            local_stop: None,
+            set_drive_count: Some(disks.len()),
+        },
+    )
+    .await
+    .expect("cycle 2 walk") else {
+        panic!("cycle 2 must stop partially");
+    };
+    let before_cycle_3 = partial_2.durable_scan_progress();
+    assert!(before_cycle_3.advanced_from(&before_cycle_2));
+    let bytes_2 = rmp_serde::to_vec_named(&partial_2).expect("encode cycle 2");
+
+    // Cycle 3: cohort re-acquires a fresh watch (same watch_plan == started_plan).
+    let proof_2 = crate::scanner_io::ScannerUsageWatchProof::install_for_test(&store, bucket)
+        .await
+        .expect("re-acquired watch proof");
+    assert_eq!(proof_2.structure, watch_plan);
+    let mut cache_3: DataUsageCache = rmp_serde::from_slice(&bytes_2).expect("reload cycle 2");
+    current_cache_root_or_prepare_with_generation(
+        &mut cache_3,
+        bucket,
+        source,
+        3,
+        1,
+        proof_2.digest(),
+        DataUsageCacheReuseOptions {
+            require_source: true,
+            tier_registry_generation: Some(tier_generation),
+            checkpoint_identity: Some(identity),
+            checkpoint_plan_digest: Some(watch_plan),
+            completed_checkpoint_cycle_floor: None,
+        },
+    );
+    assert_eq!(
+        cache_3.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: watch_plan,
+            requested_plan: dirty_plan,
+        }),
+        "cycle 3 returning to watch_plan must keep the remote resumed sweep mixed"
+    );
+    assert_eq!(
+        cache_3.info.scan_usage_watch.as_ref().map(|proof| proof.digest()),
+        Some(proof_1.digest()),
+        "resumed sweep must retain original watch proof_1 for EOF verification"
+    );
+    let resumed_3 = cache_3.has_scan_position();
+    assert!(resumed_3);
+    let ctx_3 = CancellationToken::new();
+    let budget_3 = ScannerCycleBudget::new(&ctx_3, ScannerCycleBudgetConfig::default());
+    let set_drive_count = Some(disks.len());
+    let outcome_3 = ScannerIODisk::nsscanner_disk(
+        disk,
+        budget_3.token(),
+        budget_3,
+        disks,
+        cache_3,
+        None,
+        ScannerDiskScanOptions {
+            scan_mode: HealScanMode::Normal,
+            prefix_scan_scope: None,
+            checkpoint_tx: None,
+            local_stop: None,
+            set_drive_count,
+        },
+    )
+    .await
+    .expect("cycle 3 completion walk");
+    assert!(
+        matches!(outcome_3, ScannerDiskScanOutcome::Partial(_)),
+        "a mixed sweep finishing at EOF must return Partial (never Complete) to avoid certification"
+    );
+    let (final_cache, terminal) =
+        classify_remote_usage_watch_outcome(&store, outcome_3, Some(&proof_2), proof_2.digest(), Some(watch_plan), resumed_3)
+            .await;
+    assert!(!final_cache.info.snapshot_complete, "mixed remote sweep cannot certify");
+    assert!(!final_cache.has_scan_position(), "mixed remote sweep must clear position at EOF");
+    let observation = final_cache
+        .completed_bucket_observation()
+        .expect("mixed remote sweep must record a completed observation at EOF");
+    assert_eq!(observation.entry.objects, 7);
+    assert!(
+        terminal.is_some(),
+        "remote mixed EOF must return a non-Complete terminal carrying the observation"
+    );
+
+    drop(set);
+    drop(store);
+    dir.close().expect("remove remote mixed watch fixture");
 }

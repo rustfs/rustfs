@@ -16,6 +16,41 @@ use super::*;
 use rustfs_madmin::SRSessionPolicy;
 
 #[test]
+#[serial_test::serial]
+fn replicated_cors_policy_uses_compatible_action_names() {
+    crate::app::gating_test_env::run_large_stack_test("replicated-cors-policy", || async {
+        let context = crate::app::gating_test_env::shared_gating_ambient().await;
+        let bucket = format!("cors-replica-{}", uuid::Uuid::new_v4().simple());
+        context
+            .object_store()
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny", "Principal": "*", "Action": ["s3:GETBUCKETCORS", "s3:PutBucketCORS", "s3:DeleteBucketCORS"],
+                "Resource": format!("arn:aws:s3:::{bucket}")
+            }]
+        });
+        apply_bucket_meta_item(SRBucketMeta {
+            r#type: "policy".to_owned(),
+            bucket: bucket.clone(),
+            policy: Some(policy),
+            ..Default::default()
+        })
+        .await
+        .expect("apply replicated policy");
+        let metadata = metadata_sys::get(&bucket).await.expect("replicated bucket metadata");
+        let stored: Value = serde_json::from_slice(&metadata.policy_config_json).expect("stored policy");
+        assert_eq!(
+            stored["Statement"][0]["Action"],
+            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors", "s3:DeleteBucketCors"])
+        );
+    });
+}
+
+#[test]
 fn peer_states_preserve_each_sites_actual_membership_and_metadata() {
     let local = SRStateInfo {
         name: "local".to_string(),

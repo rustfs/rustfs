@@ -26,7 +26,6 @@ use std::path::Path;
     not(all(feature = "hotpath", feature = "hotpath-alloc"))
 ))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -263,11 +262,8 @@ fn read_cgroup_memory_snapshot() -> Option<CgroupMemorySnapshot> {
 
 #[cfg(not(target_os = "windows"))]
 fn read_allocator_memory_snapshot() -> Option<AllocatorMemorySnapshot> {
-    let json = rustfs_mimalloc::MiMalloc::stats_json();
-    if json.is_empty() {
-        return None;
-    }
-    let observation = parse_mimalloc_stats_json(&json)?;
+    let json = rustfs_mimalloc::MiMalloc::stats_json_owned()?;
+    let observation = parse_mimalloc_stats_json(json.as_str())?;
     Some(AllocatorMemorySnapshot {
         backend: crate::allocator_reclaim::allocator_backend(),
         observation,
@@ -318,7 +314,73 @@ fn mimalloc_stat_total(value: &Value, metric: &str) -> Option<u64> {
 }
 
 #[cfg(any(not(target_os = "windows"), test))]
+fn parse_native_mimalloc_stats(stats_json: &str) -> Option<AllocatorMemoryObservation> {
+    use serde_json::value::RawValue;
+
+    // Serde also accepts positional arrays for structs. Only named fields
+    // can establish the meaning of a count in an allocator snapshot.
+    #[derive(serde::Deserialize)]
+    struct Count {
+        current: u64,
+    }
+
+    fn current(count: &RawValue) -> Option<u64> {
+        let json = count.get();
+        if !json.starts_with('{') {
+            return None;
+        }
+        Some(serde_json::from_str::<Count>(json).ok()?.current)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct NativeStats<'a> {
+        #[serde(borrow)]
+        reserved: &'a RawValue,
+        #[serde(borrow)]
+        committed: &'a RawValue,
+        #[serde(borrow)]
+        page_committed: &'a RawValue,
+        #[serde(borrow)]
+        allocated: &'a RawValue,
+        #[serde(borrow)]
+        heaps: &'a RawValue,
+        malloc_requested: u64,
+        reset: u64,
+        purged: u64,
+        commit_calls: u64,
+        reset_calls: u64,
+        purge_calls: u64,
+        arena_purges: u64,
+    }
+
+    if !stats_json.trim_start().starts_with('{') {
+        return None;
+    }
+    let stats = serde_json::from_str::<NativeStats>(stats_json).ok()?;
+    Some(AllocatorMemoryObservation {
+        reserved_bytes: Some(current(stats.reserved)?),
+        committed_bytes: Some(current(stats.committed)?),
+        page_committed_bytes: Some(current(stats.page_committed)?),
+        allocated_bytes: Some(current(stats.allocated)?),
+        heap_count: Some(current(stats.heaps)?),
+        malloc_requested_total_bytes: (stats.malloc_requested > 0).then_some(stats.malloc_requested),
+        reset_bytes_total: Some(stats.reset),
+        purged_bytes_total: Some(stats.purged),
+        commit_calls_total: Some(stats.commit_calls),
+        reset_calls_total: Some(stats.reset_calls),
+        purge_calls_total: Some(stats.purge_calls),
+        arena_purge_passes_total: Some(stats.arena_purges),
+        ..AllocatorMemoryObservation::default()
+    })
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
 fn parse_mimalloc_stats_json(stats_json: &str) -> Option<AllocatorMemoryObservation> {
+    // Skip the size bins in native reports. Partial and older schemas keep
+    // the per-statistic availability and precedence rules below.
+    if let Some(observation) = parse_native_mimalloc_stats(stats_json) {
+        return Some(observation);
+    }
     let value = serde_json::from_str::<Value>(stats_json).ok()?;
     let mut observation = AllocatorMemoryObservation {
         reserved_bytes: mimalloc_stat_current(&value, "reserved"),
@@ -496,11 +558,13 @@ fn allocator_snapshot_or_unavailable(snapshot: Option<AllocatorMemorySnapshot>) 
     })
 }
 
-/// Record the serving Tokio runtime's worker and blocking-pool thread counts.
+/// Record serving runtime scheduling pressure before queuing the sampler itself.
 /// Blocking-pool counts require a diagnostic build with `tokio_unstable`.
 fn record_tokio_runtime_metrics() {
     let runtime = tokio::runtime::Handle::current().metrics();
     metrics::gauge!("rustfs_runtime_worker_threads").set(runtime.num_workers() as f64);
+    metrics::gauge!("rustfs_runtime_alive_tasks").set(runtime.num_alive_tasks() as f64);
+    metrics::gauge!("rustfs_runtime_global_queue_depth").set(runtime.global_queue_depth() as f64);
 
     #[cfg(tokio_unstable)]
     {
@@ -534,10 +598,12 @@ fn record_tokio_runtime_metrics() {
     metrics::gauge!("rustfs_memory_allocator_rust_global_requested_live_bytes_available").set(0.0);
 }
 
-async fn record_memory_snapshot(process_sampler: Arc<Mutex<ProcessSampler>>) {
+async fn record_memory_snapshot(process_sampler: Option<Box<ProcessSampler>>) -> Option<Box<ProcessSampler>> {
     record_tokio_runtime_metrics();
     match tokio::task::spawn_blocking(move || {
-        let mut sampler = process_sampler.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Construction also reads process information. Keep it on the blocking
+        // pool and pass the sampler back to retain the CPU baseline between ticks.
+        let mut sampler = process_sampler.unwrap_or_default();
         let (resource, process) = sampler.snapshot_resource_and_system();
         #[cfg(any(target_os = "linux", all(test, unix)))]
         {
@@ -553,11 +619,11 @@ async fn record_memory_snapshot(process_sampler: Arc<Mutex<ProcessSampler>>) {
         let effective_memory = refresh_effective_memory();
         let cgroup = read_cgroup_memory_snapshot();
         let allocator = read_allocator_memory_snapshot();
-        (resource, process, effective_memory, cgroup, allocator)
+        (sampler, resource, process, effective_memory, cgroup, allocator)
     })
     .await
     {
-        Ok((resource, process, effective_memory, cgroup, allocator)) => {
+        Ok((sampler, resource, process, effective_memory, cgroup, allocator)) => {
             record_memory_usage(process.resident_memory_bytes, effective_memory);
             record_effective_memory(effective_memory);
             record_cpu_usage(resource.cpu_percent);
@@ -576,11 +642,13 @@ async fn record_memory_snapshot(process_sampler: Arc<Mutex<ProcessSampler>>) {
 
             let allocator = allocator_snapshot_or_unavailable(allocator);
             record_allocator_memory_observation(allocator.backend, allocator.observation);
+            Some(sampler)
         }
         Err(err) => {
             let allocator = allocator_snapshot_or_unavailable(None);
             record_allocator_memory_observation(allocator.backend, allocator.observation);
             debug!(error = ?err, "memory observability sampler task failed");
+            None
         }
     }
 }
@@ -588,23 +656,24 @@ async fn record_memory_snapshot(process_sampler: Arc<Mutex<ProcessSampler>>) {
 pub fn init_memory_observability(ctx: CancellationToken) {
     let interval_secs = configured_memory_observability_interval_secs();
     let interval = Duration::from_secs(interval_secs.max(1));
-    let process_sampler = Arc::new(Mutex::new(ProcessSampler::new()));
 
     // Record container resource detection results at startup
     record_container_resource_detection();
 
     tokio::spawn(async move {
+        let mut process_sampler = None;
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
+                biased;
                 _ = ctx.cancelled() => {
                     debug!("memory observability sampler cancelled");
                     break;
                 }
                 _ = ticker.tick() => {
-                    record_memory_snapshot(Arc::clone(&process_sampler)).await;
+                    process_sampler = record_memory_snapshot(process_sampler).await;
                 }
             }
         }
@@ -651,21 +720,40 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    #[tokio::test]
-    async fn runtime_diagnostics_publish_feature_availability() {
+    fn runtime_gauges() -> impl Fn(&str) -> f64 {
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, super::record_tokio_runtime_metrics);
         let rows = recorder.snapshotter().snapshot().into_vec();
-        let gauge = |name: &str| {
+        move |name| {
             rows.iter()
                 .find_map(|(key, _, _, value)| match value {
                     DebugValue::Gauge(value) if key.key().name() == name => Some(value.into_inner()),
                     _ => None,
                 })
-                .expect("diagnostic gauge is published")
+                .unwrap_or_else(|| panic!("missing runtime gauge {name}"))
+        }
+    }
+
+    #[test]
+    fn runtime_diagnostics_track_queued_tasks_before_and_after_drain() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let sample = || {
+            let _entered = runtime.enter();
+            let gauge = runtime_gauges();
+            (gauge("rustfs_runtime_alive_tasks"), gauge("rustfs_runtime_global_queue_depth"))
         };
+        // External spawns stay in the global queue until this runtime is polled.
+        let task = runtime.spawn(async { 42 });
+        assert_eq!(sample(), (1.0, 1.0));
+        assert_eq!(runtime.block_on(task).expect("queued task"), 42);
+        assert_eq!(sample(), (0.0, 0.0));
+    }
+
+    #[tokio::test]
+    async fn runtime_diagnostics_publish_feature_availability() {
+        let gauge = runtime_gauges();
         assert_eq!(
             gauge("rustfs_runtime_worker_threads"),
             f64::from(
@@ -1074,6 +1162,54 @@ mod tests {
         let unavailable = super::allocator_snapshot_or_unavailable(None);
         assert_eq!(unavailable.backend, supported.backend);
         assert_eq!(unavailable.observation, rustfs_io_metrics::AllocatorMemoryObservation::default());
+    }
+
+    #[test]
+    fn flat_mimalloc_totals_match_wrapped_stats_without_counting_bins() {
+        let mut report = serde_json::json!({
+            "stat_version": 6,
+            "reserved": {"current": 8192},
+            "committed": {"current": 4096},
+            "page_committed": {"current": 1024},
+            "allocated": {"current": 512},
+            "heaps": {"current": 7},
+            "malloc_requested": 123,
+            "reset": 1,
+            "purged": 2,
+            "commit_calls": 3,
+            "reset_calls": 4,
+            "purge_calls": 5,
+            "arena_purges": 6,
+            "malloc_bins": [{"current": 1024, "total": 8192}],
+        });
+        for requested in [123_u64, 0] {
+            report["malloc_requested"] = requested.into();
+            let flat = parse_mimalloc_stats_json(&report.to_string()).expect("flat report");
+            assert_eq!(super::parse_native_mimalloc_stats(&report.to_string()), Some(flat));
+            let wrapped = parse_mimalloc_stats_json(&format!(r#"{{"stats":{report}}}"#)).expect("legacy report");
+            assert_eq!(flat, wrapped);
+            assert_eq!(flat.malloc_requested_bytes, None);
+            assert_eq!(flat.malloc_requested_peak_bytes, None);
+            assert_eq!(flat.malloc_requested_total_bytes, (requested != 0).then_some(requested));
+        }
+
+        report["committed"] = serde_json::json!([4096]);
+        let partial = parse_mimalloc_stats_json(&report.to_string()).expect("other counters remain valid");
+        assert_eq!(partial.committed_bytes, None);
+        assert_eq!(partial.allocated_bytes, Some(512));
+        report["committed"] = serde_json::json!({"current": 4096});
+        report["purged"] = (-1).into();
+        let partial = parse_mimalloc_stats_json(&report.to_string()).expect("other counters remain valid");
+        assert_eq!(partial.purged_bytes_total, None);
+        assert_eq!(partial.reset_bytes_total, Some(1));
+    }
+
+    #[tokio::test]
+    async fn memory_sampling_reuses_the_process_sampler_across_blocking_jobs() {
+        let first = super::record_memory_snapshot(None).await.expect("initial sample");
+        let address = std::ptr::from_ref(first.as_ref());
+        let second = super::record_memory_snapshot(Some(first)).await.expect("next sample");
+        assert_eq!(std::ptr::from_ref(second.as_ref()), address);
     }
 
     #[test]

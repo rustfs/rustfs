@@ -51,6 +51,7 @@ use crate::object_api::ObjectEncryptionResolver;
 use crate::services::event_notification::EventNotifier;
 use crate::services::tier::tier::TierConfigMgr;
 use crate::store::bucket_validation::BucketValidationCaches;
+use crate::store::delete_recovery_inventory::DeleteResidueCursors;
 use crate::store::delete_recovery_runtime::DeleteRecoveryHints;
 use arc_swap::ArcSwapOption;
 use rustfs_lock::{GlobalLockManager, get_global_lock_manager};
@@ -82,41 +83,138 @@ pub(crate) const SCANNER_PUBLICATION_LEASE_TTL: std::time::Duration = std::time:
 
 const POOL_SPACE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const POOL_SPACE_CACHE_MAX_ENTRIES: usize = 1024;
+/// How long a failed write keeps its set out of the cache. Until then every
+/// placement reads the set's drives, as placement does on a cluster without
+/// the cache. Readings taken before the failure or started during the
+/// hold-off, or that take longer than it, are never cached.
+///
+/// This is best effort, not a freshness bound. Drives keep their own 2 s
+/// capacity cache, which serves its last sample while it refreshes and after a
+/// failed refresh, and `DiskInfo` carries no sample time. After the hold-off, a
+/// drive's last sample can be cached for up to one TTL even if it predates the
+/// failure.
+const POOL_SPACE_RECACHE_HOLD_OFF: std::time::Duration = std::time::Duration::from_secs(4);
 
-type PoolSpaceCacheKey = (u64, usize, usize);
+type PoolSpaceCacheKey = (u64, Uuid);
+/// When the reading started, and the reading.
 type PoolSpaceCacheEntry = (std::time::Instant, Vec<Option<crate::disk::DiskInfo>>);
 
-/// Bounded short-TTL cache of healthy set-level `DiskInfo` vectors for multi-pool
-/// write placement, automatically scoped by topology hot-reload generation.
+/// Short-TTL cache of healthy set-level `DiskInfo` vectors for multi-pool write
+/// placement, scoped by topology hot-reload generation. Once it holds
+/// `POOL_SPACE_CACHE_MAX_ENTRIES`, an insert first removes expired entries and
+/// those of other generations.
+///
+/// Sets are identified by a physical `set_id` (the store uses the first drive
+/// UUID of the set in `format.json`), which stays the same when a hot reload
+/// rebuilds a surviving pool, so a failed write in the old store also drops
+/// and holds off the new store's reading.
 #[derive(Debug, Default)]
 pub(crate) struct PoolSpaceDiskInfoCache {
-    entries: parking_lot::RwLock<HashMap<PoolSpaceCacheKey, PoolSpaceCacheEntry>>,
+    state: parking_lot::RwLock<PoolSpaceCacheState>,
+    /// Replaces the clock in tests.
+    #[cfg(test)]
+    clock_for_test: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+
+#[derive(Debug, Default)]
+struct PoolSpaceCacheState {
+    entries: HashMap<PoolSpaceCacheKey, PoolSpaceCacheEntry>,
+    /// The latest failed write of each set, kept for two hold-offs: a reading
+    /// still running when its record goes has taken longer than a hold-off,
+    /// which `insert` rejects on its own.
+    failed_at: HashMap<Uuid, std::time::Instant>,
 }
 
 impl PoolSpaceDiskInfoCache {
-    pub(crate) fn get(&self, generation: u64, pool_idx: usize, set_idx: usize) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
-        self.get_with_ttl(generation, pool_idx, set_idx, POOL_SPACE_CACHE_TTL)
+    /// The time this cache uses; placement takes a reading's start time here.
+    pub(crate) fn now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.clock_for_test.lock() {
+            return now;
+        }
+        std::time::Instant::now()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_clock_for_test(&self, now: std::time::Instant) {
+        *self.clock_for_test.lock() = Some(now);
+    }
+
+    pub(crate) fn get(&self, generation: u64, set_id: Uuid) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
+        self.get_with_ttl(generation, set_id, POOL_SPACE_CACHE_TTL)
+    }
+
+    /// A reading of the set that started less than `ttl` ago.
     pub(crate) fn get_with_ttl(
         &self,
         generation: u64,
-        pool_idx: usize,
-        set_idx: usize,
+        set_id: Uuid,
         ttl: std::time::Duration,
     ) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
-        let guard = self.entries.read();
-        let (cached_at, infos) = guard.get(&(generation, pool_idx, set_idx))?;
-        (cached_at.elapsed() < ttl).then(|| infos.clone())
+        let now = self.now();
+        let state = self.state.read();
+        let (read_started, infos) = state.entries.get(&(generation, set_id))?;
+        (now.saturating_duration_since(*read_started) < ttl).then(|| infos.clone())
     }
 
-    pub(crate) fn insert(&self, generation: u64, pool_idx: usize, set_idx: usize, infos: Vec<Option<crate::disk::DiskInfo>>) {
-        let now = std::time::Instant::now();
-        let mut guard = self.entries.write();
-        if guard.len() >= POOL_SPACE_CACHE_MAX_ENTRIES {
-            guard.retain(|&(entry_gen, _, _), (ts, _)| entry_gen == generation && ts.elapsed() < POOL_SPACE_CACHE_TTL);
+    /// Cache a reading of the set's drives that started at `read_started`,
+    /// unless it started before the set's last failure or within a hold-off
+    /// after it, or took a hold-off or longer.
+    pub(crate) fn insert(
+        &self,
+        generation: u64,
+        set_id: Uuid,
+        infos: Vec<Option<crate::disk::DiskInfo>>,
+        read_started: std::time::Instant,
+    ) {
+        let mut state = self.state.write();
+        let now = self.now();
+        state
+            .failed_at
+            .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < 2 * POOL_SPACE_RECACHE_HOLD_OFF);
+        if now.saturating_duration_since(read_started) >= POOL_SPACE_RECACHE_HOLD_OFF
+            || state
+                .failed_at
+                .get(&set_id)
+                .is_some_and(|failed_at| read_started.saturating_duration_since(*failed_at) < POOL_SPACE_RECACHE_HOLD_OFF)
+        {
+            return;
         }
-        guard.insert((generation, pool_idx, set_idx), (now, infos));
+        if state.entries.len() >= POOL_SPACE_CACHE_MAX_ENTRIES {
+            state.entries.retain(|&(entry_gen, _), (entry_started, _)| {
+                entry_gen == generation && now.saturating_duration_since(*entry_started) < POOL_SPACE_CACHE_TTL
+            });
+        }
+        state.entries.insert((generation, set_id), (read_started, infos));
+    }
+
+    /// After a write to set `set_id` fails with an error a full drive can
+    /// cause, drop that set's reading and hold it off. Returns whether it did.
+    pub(crate) fn forget_after_write_error(&self, set_id: Uuid, err: &crate::error::Error) -> bool {
+        if !is_write_capacity_or_quorum_error(err) {
+            return false;
+        }
+        let mut state = self.state.write();
+        let now = self.now();
+        state.entries.retain(|&(_, entry_set), _| entry_set != set_id);
+        state
+            .failed_at
+            .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < 2 * POOL_SPACE_RECACHE_HOLD_OFF);
+        state.failed_at.insert(set_id, now);
+        true
+    }
+}
+
+/// Errors a set returns when its drives ran out of space: a full drive fails
+/// its part of the write, and enough of them lose write quorum. Object-layer
+/// errors map write-quorum loss to `InsufficientWriteQuorum`, and a drive
+/// writer can surface `ENOSPC` as a raw I/O error.
+fn is_write_capacity_or_quorum_error(err: &crate::error::Error) -> bool {
+    use crate::error::Error;
+    match err {
+        Error::DiskFull | Error::StorageFull | Error::ErasureWriteQuorum | Error::InsufficientWriteQuorum(_, _) => true,
+        Error::Io(io_error) => io_error.kind() == std::io::ErrorKind::StorageFull,
+        _ => false,
     }
 }
 
@@ -143,7 +241,7 @@ pub(crate) struct ScannerPublicationLeaseEntry {
 pub(crate) struct NamespaceCommitGuard {
     ctx: Arc<InstanceContext>,
     counted: bool,
-    _usage_watch: super::usage_watch::UsageWatchMutationGuard,
+    _usage_watch: Option<super::usage_watch::UsageWatchMutationGuard>,
 }
 
 impl Drop for NamespaceCommitGuard {
@@ -413,8 +511,8 @@ pub struct InstanceContext {
     bucket_topology_gate: Arc<RwLock<()>>,
     pub(crate) bucket_validation_caches: BucketValidationCaches,
     /// Short-lived per-generation cache of set-level [`crate::disk::DiskInfo`] snapshots
-    /// used by multi-pool write placement (`get_server_pools_available_space`) on wide
-    /// clusters (>16 total sets) to avoid firing 48+ remote `DiskInfo` RPCs per `PutObject`.
+    /// used by multi-pool write placement (`get_server_pools_available_space`), so a
+    /// new key does not send a `DiskInfo` call to every drive of one set in every pool.
     pub(crate) pool_space_cache: PoolSpaceDiskInfoCache,
     /// Set while an operator decommission start runs on this instance. A
     /// start runs detached from its caller, so this keeps abandoned requests
@@ -455,6 +553,7 @@ pub struct InstanceContext {
     pub(crate) usage_watches: Arc<super::usage_watch::UsageWatchRegistry>,
     /// Resolves object-encryption material at the application boundary.
     object_encryption_resolver: OnceLock<Arc<dyn ObjectEncryptionResolver>>,
+    pub(crate) delete_residue_cursors: DeleteResidueCursors,
     delete_recovery_hints: DeleteRecoveryHints,
     tier_delete_journal_recovery_stores: std::sync::Mutex<HashSet<Uuid>>,
     #[cfg(test)]
@@ -639,6 +738,7 @@ impl InstanceContext {
             namespace_commit_generation: AtomicU64::new(0),
             usage_watches: Arc::new(super::usage_watch::UsageWatchRegistry::default()),
             object_encryption_resolver: OnceLock::new(),
+            delete_residue_cursors: DeleteResidueCursors::default(),
             delete_recovery_hints: DeleteRecoveryHints::default(),
             tier_delete_journal_recovery_stores: std::sync::Mutex::new(HashSet::new()),
             #[cfg(test)]
@@ -947,6 +1047,13 @@ impl InstanceContext {
     }
 
     pub(crate) fn begin_namespace_commit_for_bucket(self: &Arc<Self>, bucket: &str) -> Arc<NamespaceCommitGuard> {
+        if crate::bucket::utils::is_meta_bucketname(bucket) {
+            return Arc::new(NamespaceCommitGuard {
+                ctx: Arc::clone(self),
+                counted: false,
+                _usage_watch: None,
+            });
+        }
         self.begin_namespace_commit_scoped(Some(bucket))
     }
 
@@ -964,7 +1071,7 @@ impl InstanceContext {
         Arc::new(NamespaceCommitGuard {
             ctx: Arc::clone(self),
             counted,
-            _usage_watch: usage_watch,
+            _usage_watch: Some(usage_watch),
         })
     }
 
@@ -2118,6 +2225,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn meta_bucket_namespace_commits_do_not_advance_scanner_generation() {
+        let ctx = Arc::new(InstanceContext::new());
+        let owner = Uuid::new_v4();
+        let incarnation = Uuid::new_v4();
+        let watch = ctx
+            .usage_watches
+            .observe(
+                owner,
+                &crate::runtime::usage_watch::ScannerUsageWatchRequest {
+                    bucket: "user-bucket".to_string(),
+                    bucket_incarnation: incarnation,
+                    session_id: None,
+                    watch_id: None,
+                    release: false,
+                },
+            )
+            .expect("user bucket watch installs");
+
+        for meta_bucket in [crate::disk::RUSTFS_META_BUCKET, ".rustfs.sys/buckets/user-bucket"] {
+            let guard = ctx.begin_namespace_commit_for_bucket(meta_bucket);
+            assert!(!ctx.namespace_commits_pending(), "{meta_bucket} must stay uncounted");
+            assert_eq!(ctx.namespace_commit_generation(), 0, "{meta_bucket} must not bump generation");
+            drop(guard);
+            assert_eq!(ctx.namespace_commit_generation(), 0, "{meta_bucket} drop must not bump generation");
+        }
+
+        let after_meta = ctx
+            .usage_watches
+            .observe(
+                owner,
+                &crate::runtime::usage_watch::ScannerUsageWatchRequest {
+                    bucket: "user-bucket".to_string(),
+                    bucket_incarnation: incarnation,
+                    session_id: Some(watch.session_id),
+                    watch_id: Some(watch.watch_id),
+                    release: false,
+                },
+            )
+            .expect("meta-bucket commits must not invalidate user watches");
+        assert_eq!(after_meta.revision, watch.revision);
+
+        let user_guard = ctx.begin_namespace_commit_for_bucket("user-bucket");
+        assert!(ctx.namespace_commits_pending());
+        assert_eq!(ctx.namespace_commit_generation(), 1);
+        drop(user_guard);
+        assert!(!ctx.namespace_commits_pending());
+        assert_eq!(ctx.namespace_commit_generation(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn scanner_lease_generations_remain_bound_until_expiry() {
         let ctx = Arc::new(InstanceContext::new());
@@ -2903,6 +3060,7 @@ mod multipart_instance_authority_tests {
     #[test]
     fn pool_space_disk_info_cache_scopes_by_generation_and_expires_by_ttl() {
         let cache = PoolSpaceDiskInfoCache::default();
+        let set = Uuid::from_u128(3);
         let sample = vec![Some(crate::disk::DiskInfo {
             total: 1024 * 1024,
             free: 512 * 1024,
@@ -2910,20 +3068,91 @@ mod multipart_instance_authority_tests {
             ..Default::default()
         })];
 
-        assert!(cache.get(1, 0, 3).is_none());
-        cache.insert(1, 0, 3, sample);
+        assert!(cache.get(1, set).is_none());
+        cache.insert(1, set, sample, cache.now());
 
-        let hit = cache.get(1, 0, 3).expect("same generation must hit");
+        let hit = cache.get(1, set).expect("same generation must hit");
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].as_ref().map(|d| d.free), Some(512 * 1024));
 
         assert!(
-            cache.get(2, 0, 3).is_none(),
+            cache.get(2, set).is_none(),
             "hot-reload topology generation bump must invalidate cached pool space"
         );
         assert!(
-            cache.get_with_ttl(1, 0, 3, std::time::Duration::ZERO).is_none(),
+            cache.get_with_ttl(1, set, std::time::Duration::ZERO).is_none(),
             "zero TTL must treat cached snapshot as expired"
         );
+    }
+
+    #[test]
+    fn pool_space_disk_info_cache_ages_scopes_and_holds_off_readings() {
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let (set, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let sample = || vec![Some(crate::disk::DiskInfo::default())];
+        let cache = PoolSpaceDiskInfoCache::default();
+        let at = |now: std::time::Instant| cache.set_clock_for_test(now);
+
+        // Readings age from when they started, per generation and set.
+        at(t0 + ms(1900));
+        cache.insert(1, set, sample(), t0);
+        assert!(cache.get(1, set).is_some() && cache.get(2, set).is_none() && cache.get(1, other).is_none());
+        at(t0 + ms(2100));
+        assert!(cache.get(1, set).is_none(), "a reading expires one TTL after it started");
+
+        // A failure drops only its set's reading.
+        cache.insert(1, other, sample(), t0 + ms(2000));
+        cache.insert(1, set, sample(), t0 + ms(2000));
+        assert!(cache.forget_after_write_error(set, &crate::error::Error::StorageFull));
+        assert!(cache.get(1, set).is_none() && cache.get(1, other).is_some());
+
+        let failed = t0 + ms(2100);
+        for (started, inserted, cached, why) in [
+            (failed - ms(10), failed + ms(10), false, "started before the failure"),
+            (failed + ms(10), failed + ms(20), false, "started during the hold-off"),
+            (failed + ms(3900), failed + ms(4100), false, "started in the hold-off, finished after it"),
+            (failed + ms(4000), failed + ms(4010), true, "started after the hold-off"),
+            (failed + ms(4000), failed + ms(8100), false, "took longer than a hold-off"),
+            (failed - ms(10), failed + ms(8200), false, "started before a failure whose record is gone"),
+        ] {
+            let cache = PoolSpaceDiskInfoCache::default();
+            cache.set_clock_for_test(failed);
+            assert!(cache.forget_after_write_error(set, &crate::error::Error::StorageFull));
+            cache.set_clock_for_test(inserted);
+            cache.insert(1, other, sample(), inserted);
+            assert!(cache.get(1, other).is_some(), "a failure must not reject another set's reading ({why})");
+            cache.insert(1, set, sample(), started);
+            cache.set_clock_for_test(started.max(inserted - ms(1)));
+            assert_eq!(cache.get_with_ttl(1, set, 2 * POOL_SPACE_RECACHE_HOLD_OFF).is_some(), cached, "{why}");
+            assert_eq!(
+                cache.state.read().failed_at.contains_key(&set),
+                inserted < failed + 2 * POOL_SPACE_RECACHE_HOLD_OFF,
+                "failure records are removed after two hold-offs ({why})"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_space_disk_info_cache_drops_readings_only_for_space_and_quorum_errors() {
+        use crate::error::Error;
+        let set = Uuid::from_u128(1);
+        let io = |kind| Error::Io(std::io::Error::from(kind));
+        for (err, drops) in [
+            (Error::DiskFull, true),
+            (Error::StorageFull, true),
+            (io(std::io::ErrorKind::StorageFull), true),
+            (Error::ErasureWriteQuorum, true),
+            (Error::InsufficientWriteQuorum("bucket".to_owned(), "object".to_owned()), true),
+            (Error::PreconditionFailed, false),
+            (Error::SlowDown, false),
+            (Error::VolumeNotFound, false),
+            (io(std::io::ErrorKind::TimedOut), false),
+        ] {
+            let cache = PoolSpaceDiskInfoCache::default();
+            cache.insert(1, set, vec![Some(crate::disk::DiskInfo::default())], cache.now());
+            assert_eq!(cache.forget_after_write_error(set, &err), drops, "{err:?}");
+            assert_eq!(cache.get(1, set).is_none(), drops, "{err:?}");
+        }
     }
 }

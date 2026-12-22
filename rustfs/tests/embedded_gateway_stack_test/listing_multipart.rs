@@ -91,6 +91,12 @@ pub(crate) const MATRIX: &[MatrixRow] = &[
         has_error_body: true,
         call: list_parts,
     },
+    MatrixRow {
+        operation: "GetPart",
+        metric: S3Operation::GetPart,
+        has_error_body: true,
+        call: get_part,
+    },
 ];
 
 fn list_objects_v2<'a>(client: &'a Client, bucket: &'a str) -> BoxFuture<'a, Outcome> {
@@ -131,6 +137,44 @@ fn list_parts<'a>(client: &'a Client, bucket: &'a str) -> BoxFuture<'a, Outcome>
             .abort_multipart_upload(bucket, key, &upload.upload_id, &options)
             .await
             .expect("remove the matrix session");
+        answer
+    })
+}
+
+fn get_part<'a>(client: &'a Client, bucket: &'a str) -> BoxFuture<'a, Outcome> {
+    Box::pin(async move {
+        let key = "matrix-get-part";
+        let options = ObjectOptions::default();
+        let store = get_global_app_context().expect("embedded context").object_store();
+        let upload = store
+            .new_multipart_upload(bucket, key, &options)
+            .await
+            .expect("stage the matrix upload");
+        store
+            .put_object_part(
+                bucket,
+                key,
+                &upload.upload_id,
+                1,
+                &mut PutObjReader::from_vec(b"matrix".to_vec()),
+                &options,
+            )
+            .await
+            .expect("stage the matrix part");
+        let answer = outcome(
+            client
+                .get_part()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(&upload.upload_id)
+                .part_number(1)
+                .send()
+                .await,
+        );
+        store
+            .abort_multipart_upload(bucket, key, &upload.upload_id, &options)
+            .await
+            .expect("remove the matrix upload");
         answer
     })
 }

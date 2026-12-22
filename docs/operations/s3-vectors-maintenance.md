@@ -6,13 +6,13 @@
 
 ## Configuration and identity
 
-Periodic maintenance is **disabled by default**. Enable it for adaptive index builds, compaction, physical cleanup of expired snapshots and sessions, and retirement of previously populated buckets. When the Vector HTTP endpoint is enabled, the same worker also handles requested [full-text search builds](#full-text-search-builds) independently of that setting.
+When the S3 Vectors HTTP endpoint is enabled, the background worker automatically runs **necessary maintenance**—requested [full-text search builds](#full-text-search-builds), recovery of unfinished index creations, deletions, and staged commits, physical cleanup of deleted indexes, and reclamation of expired pagination sessions, versions past retention, and unreferenced files—even when periodic performance optimization is disabled.
 
-Configure the `s3vectors_maintenance` server subsystem at the default target `_` and restart the server.
+Periodic performance optimization (`AnnBuild` adaptive indexing and `Compaction`) is **disabled by default**. Configure the `s3vectors_maintenance` server subsystem at the default target `_` and restart the server to control optimization and execution identity.
 
-- Set `enable=on` to start periodic maintenance. With an empty `execution_account`, the worker uses the built-in identity `sys:vector-maintenance`. Its authority is limited to maintenance on the target Vector resource and the corresponding SSE-S3 or SSE-KMS key operations. This internal identity cannot authenticate an external HTTP, S3, or Admin API request. Each node admits one compute job and one control job concurrently.
-- Set `enable=on execution_account=<iam-user>` to use an existing ordinary IAM user. Grant `s3vectors:GetVectors` for reads, `s3vectors:PutVectors` for index and compaction commits, `s3vectors:DeleteVectors` for cleanup, and the required KMS permissions for encrypted resources. IAM and Vector bucket policies apply explicit denies. Root credentials, STS sessions, and service accounts cannot serve as the configured user. Recreating the user does not transfer jobs leased to the earlier user generation.
-- Set `enable=off` to stop periodic maintenance after restart. Resetting the subsystem restores `enable=off` with an empty account. Saving unrelated settings preserves an absent maintenance section.
+- Set `enable=on` to enable periodic performance optimization (`AnnBuild` and `Compaction`) alongside necessary maintenance. With an empty `execution_account`, the worker uses the built-in identity `sys:vector-maintenance`. Its authority is limited to maintenance on the target Vector resource and the corresponding SSE-S3 or SSE-KMS key operations. This internal identity cannot authenticate an external HTTP, S3, or Admin API request. Each node admits one compute job and one control job concurrently.
+- Set `execution_account=<iam-user>` (with `enable=off` or `enable=on`) to use an existing ordinary IAM user. Grant `s3vectors:GetVectors` for reads, `s3vectors:PutVectors` for index and compaction commits, `s3vectors:DeleteVectors` for cleanup, and the required KMS permissions for encrypted resources. IAM and Vector bucket policies apply explicit denies. Root credentials, STS sessions, and service accounts cannot serve as the configured user. Recreating the user does not transfer jobs leased to the earlier user generation.
+- Set `enable=off` to disable periodic performance optimization after restart while keeping necessary maintenance active. Resetting the subsystem restores `enable=off` with an empty account. Saving unrelated settings preserves an absent maintenance section.
 
 The environment variables `RUSTFS_S3VECTORS_MAINTENANCE_ENABLE` and `RUSTFS_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT` override the corresponding server settings for that process at startup. The enable override accepts `on`, `true`, or `1` to enable maintenance and `off`, `false`, or `0` to disable it. Setting only an execution account leaves the enable setting unchanged.
 
@@ -68,7 +68,7 @@ Quota reconciliation follows durable native deletion or recovery evidence: candi
 
 ## Deleting a used Vector bucket
 
-Enable `s3vectors_maintenance` and restart a node that can access the bucket. Delete all Index resources in the bucket and allow the worker to complete retirement of their data files, manifests, index files, and pagination sessions. `DeleteVectorBucket` requires a matching bucket identity and incarnation, complete resource retirement proofs, and zero active indexes or unresolved maintenance work (`409 ConflictException` while retirement is still in progress; freshly created empty buckets delete immediately).
+Ensure at least one node with the S3 Vectors HTTP endpoint enabled (`RUSTFS_S3VECTORS_ENABLE=true`) can access the bucket; automatic necessary maintenance runs even when `s3vectors_maintenance` periodic optimization is `off`. Delete all Index resources in the bucket and allow the background worker to complete retirement of their data files, manifests, index files, and pagination sessions. `DeleteVectorBucket` requires a matching bucket identity and incarnation, complete resource retirement proofs, and zero active indexes or unresolved maintenance work (`409 ConflictException` while retirement is still in progress; freshly created empty buckets delete immediately).
 
 Catalog cleanup publishes an immutable retirement authority under `s3vectors/catalog-retirements/v1/` in `.rustfs.sys` only after persisting and verifying the target plan, resource proofs, and initial progress pages. Published authorities survive physical bucket removal and same-name bucket recreation, blocking stale admissions against the retired incarnation while allowing authorized deletion to resume idempotently. Preserve authority, plan, proof, and progress records when investigating a failure; uncertain `InFlight` or `Unknown` native outcomes fail closed until resolved.
 
@@ -93,6 +93,14 @@ This preview introduces an incompatible Vector maintenance format. The new reade
 Start with a fresh Vector catalog. To keep preview data, pause writes and export index definitions, keys, vectors and metadata with the original build. Drain the original deployment and preserve its catalog. Recreate the indexes on the new deployment, reload the export and verify the data before resuming traffic.
 
 For rollback, the preserved deployment contains only the data from before the switch. If writes have resumed, repeat the export and reload procedure in reverse using a fresh deployment of the earlier build. Otherwise, drain the new deployment and return to the preserved one.
+
+### Upgrading to the Vector bucket directory
+
+Pause Vector writes and drain the old servers before starting the directory-aware release. Keep the existing region, account, storage volumes and `.rustfs.sys` data. On startup each node discovers legacy Vector buckets and registers their validated names, storage IDs, creation times and incarnations in the directory. This leaves existing indexes, tags and policies in place. Vector requests wait for the initial pass. Verify `ListVectorBuckets` and read a known index before resuming writes.
+
+A new or recreated bucket receives a unique storage ID. An older server can still locate imported buckets by their original IDs when the index and Catalog formats are compatible. It cannot locate buckets created or recreated by the directory-aware release. Before rolling back, export those buckets and reload their data on the earlier release, or restore a complete pre-upgrade backup. Keep all writers on the same directory format.
+
+With the endpoint enabled, each node retries interrupted operations every 30 seconds. An expired creation from another node can be published if its committed metadata matches the reservation. Pending deletion keeps the name reserved until the matching volume and metadata have been removed. If recovery reports errors, restore disk and quorum availability and preserve the directory and retirement records for the next pass.
 
 ### Rolling upgrades with compatible Vector formats
 

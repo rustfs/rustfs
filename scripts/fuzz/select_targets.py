@@ -61,9 +61,12 @@ ALL_TARGETS = (
     "fuzz_lifecycle_version_selection",
     "fuzz_list_objects_v1_marker",
     "fuzz_multipart_checksum",
+    "fuzz_multipart_list_parts_quorum",
     "fuzz_multipart_read_ranges",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
+    "fuzz_usage_cache_pages",
+    "fuzz_usage_observation",
     "heal_admission",
     "local_metadata",
     "notify_xml",
@@ -109,6 +112,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "fuzz_lifecycle_version_selection": ("crates/ecstore/**", "crates/filemeta/**", "crates/lifecycle/**"),
     "fuzz_list_objects_v1_marker": ("crates/ecstore/**", "rustfs/src/app/bucket_usecase/list_objects.rs"),
     "fuzz_multipart_checksum": ("crates/ecstore/**", "crates/rio/**", "crates/utils/**"),
+    "fuzz_multipart_list_parts_quorum": ("crates/ecstore/src/set_disk/**", "crates/filemeta/**"),
     "fuzz_multipart_read_ranges": ("crates/filemeta/**", "crates/storage-api/**"),
     "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
     "fuzz_s3_sigv4_and_xml": (
@@ -120,6 +124,11 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "crates/utils/**",
         "rustfs/src/app/multipart_usecase/upload_part.rs",
         "rustfs/src/auth.rs",
+    ),
+    "fuzz_usage_cache_pages": ("crates/scanner/**", "crates/data-usage/**"),
+    "fuzz_usage_observation": (
+        "crates/data-usage/**", "crates/ecstore/src/data_usage/**", "crates/scanner/**",
+        "rustfs/src/admin/handlers/account_info.rs",
     ),
     "heal_admission": (
         "crates/heal-contracts/**", "crates/heal/**", "crates/ecstore/src/set_disk/**",
@@ -431,6 +440,16 @@ class SelectTargetsTests(unittest.TestCase):
                 self.assertEqual(result["targets"], expected_targets)
                 self.assertTrue(result["run_mutants"])
 
+    def test_usage_observations_selected_for_publishers_and_readers(self) -> None:
+        for path in ("crates/data-usage/src/usage_observation.rs", "crates/scanner/src/scanner/leadership.rs",
+                     "crates/ecstore/src/data_usage/snapshot_view.rs", "rustfs/src/admin/handlers/account_info.rs"):
+            with self.subTest(path=path):
+                result = select_from_changed_files(
+                    event_name="pull_request", mode="smoke", max_total_time=60,
+                    registered=list(ALL_TARGETS), changed_files=[path],
+                )
+                self.assertIn("fuzz_usage_observation", result["targets"])
+
     def test_peer_snapshot_selects_its_fuzz_target(self) -> None:
         result = select_from_changed_files(
             event_name="pull_request",
@@ -442,6 +461,18 @@ class SelectTargetsTests(unittest.TestCase):
         self.assertTrue(result["applicable"])
         self.assertEqual(result["targets"], ["peer_ip_snapshot"])
         self.assertFalse(result["run_mutants"])
+
+    def test_replication_paths_select_expired_retention_target(self) -> None:
+        for path in ("crates/replication/src/object.rs", "crates/ecstore/src/bucket/replication/replication_resyncer.rs"):
+            with self.subTest(path=path):
+                result = select_from_changed_files(
+                    event_name="pull_request",
+                    mode="smoke",
+                    max_total_time=60,
+                    registered=list(ALL_TARGETS),
+                    changed_files=[path],
+                )
+                self.assertIn("replication_expired_retention", result["targets"])
 
     def test_heal_contracts_changes_select_background_admission(self) -> None:
         result = select_from_changed_files(

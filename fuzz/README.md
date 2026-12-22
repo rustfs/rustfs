@@ -41,6 +41,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises archive entry path normalization, prefix application, and bucket-namespace containment checks.
 - `path_containment`
   - Exercises object-path acceptance and containment invariants using public path helpers.
+- `fuzz_usage_observation`
+  - Replays hot-bucket observations through the production usage decoder, verifier and Admin projection (#10810). Every valid first observation has a paired invalid control. Covers old incarnations, incomplete pool coverage, plan and epoch changes, and counter overflow. Display estimates must never become authoritative. Run the deterministic matrix with `cargo test --manifest-path fuzz/Cargo.toml --no-default-features --features rustfs-data-usage --lib usage_observation`. This target covers storage metadata. The two Admin HTTP routes and the browser are tested in [auto-testing #366](https://github.com/rustfs/auto-testing/pull/366).
 - `heal_admission`
   - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease. The core harness also mutates durable replacement generation records and checks that only an exact legacy timeout with matching scope and exhausted rebuild budget is eligible for a guarded retry.
 - `local_metadata`
@@ -74,9 +76,9 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `fuzz_delete_legacy_ambiguous`
   - Exercises ambiguous delete-recovery residue (`DeleteRecoveryJournal` / `FileMeta`), backup preservation, `blocked_delete_legacy_ambiguous` MRF parking, restart re-inspection, and keyed `heal_storage_repair_op` deduplication (`rustfs/rustfs#9669`).
 - `fuzz_delete_metadata_quorum`
-  - Exercises the production EC 12+4 metadata quorum reducer with mixed live objects and delete markers, sub-quorum inline objects, and malformed replies.
+  - Exercises the production EC 12+4 metadata quorum reducer with mixed live objects and delete markers, sub-quorum inline objects, and malformed replies. A second group of 16 bytes selects per-drive inline rollback backups for the recovery ownership check after an `xl.meta.bkp` round trip (#10308).
 - `fuzz_erasure_range_decode`
-  - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
+  - Exercises erasure-coded range reads, fail-closed quorum loss, the verified prefix emitted before a late bitrot error, and whole-object reads through the GET codec-streaming reader.
 - `fuzz_extract_quota`
   - Exercises `BucketQuota` wire round-trips, single-member and overflowing quota bounds for Snowball extraction, and path containment.
 - `fuzz_filemeta_version_history`
@@ -87,6 +89,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Drives the vendored Hyper HTTP/1 server over an in-memory connection and checks exact ETag field spelling, values, and multiplicity without changing adjacent fields.
 - `fuzz_multipart_checksum`
   - Exercises the multipart completion checksum record for FULL_OBJECT and COMPOSITE digests and per-part checksums.
+- `fuzz_multipart_list_parts_quorum`
+  - Exercises `ListParts` quorum absence evaluation across EC geometries (`4x1` through `4x4`), mixed missing/empty directories, trailing-slash prepared transaction directories, offline disks, non-ignored errors, and strict part-size inspection (`rustfs/rustfs#10678`).
 - `fuzz_multipart_read_ranges`
   - Exercises closed, open-ended, suffix, and numbered-part ranges, including clamping past the object end.
 
@@ -164,9 +168,10 @@ The `corpus_smoke` integration test replays each of these targets' checked-in se
 
 | Target | Observable result |
 | --- | --- |
-| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. When no parity is available, including EC:0, a late bitrot failure can emit only the verified prefix. |
+| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. When no parity is available, including EC:0, a late bitrot failure can emit only the verified prefix. Whole-object reads through the GET codec-streaming reader return the stored bytes in both in-flight modes, including layouts whose shards carry padding. |
 | `fuzz_multipart_read_ranges` | Closed, open-ended and suffix ranges select the expected bytes and map their endpoints to the correct parts. |
 | `fuzz_multipart_checksum` | The record written by multipart completion returns the expected FULL_OBJECT or COMPOSITE digest and the checksum of each numbered part. |
+| `fuzz_multipart_list_parts_quorum` | Client `ListParts` returns an empty list on degraded sets iff `confirmed_absent >= read_quorum` and unaccounted offline/artifact slots `< read_quorum`, while strict size inspection fails closed on any offline or errored disk. |
 | `fuzz_compression_stream` | Short reads and backpressure preserve all bytes across compressed multipart streams. Truncating the last frame yields a persistent read error. |
 | `fuzz_extract_quota` | Bucket quota wire round-trips preserve protocol and limits; single archive members above the bucket limit and overflowing cumulative sizes are never admitted alongside path containment invariants. |
 | `fuzz_filemeta_version_history` | Writes, markers and exact-version deletes preserve version identity and ordering after reload. A shared data directory can be reclaimed only after the last owner is deleted. |

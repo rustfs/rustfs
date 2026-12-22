@@ -34,6 +34,8 @@ pub use object_backup::{
 };
 mod publication_deadline;
 mod reader;
+pub mod vector_bucket_directory;
+pub use vector_bucket_directory::*;
 mod vector_maintenance;
 pub use vector_maintenance::*;
 mod registration_cache;
@@ -964,6 +966,7 @@ pub struct TableCatalogCleanupObject {
     pub version_id: Option<String>,
     pub etag: Option<String>,
     pub delete_marker: bool,
+    pub mod_time: Option<OffsetDateTime>,
 }
 
 pub struct TableCatalogCleanupPage {
@@ -1199,6 +1202,28 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         fence.ensure_held()?;
         self.delete_object_unlocked(bucket, object).await?;
         fence.ensure_held()
+    }
+
+    async fn delete_object_unlocked_if_match_fenced(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected_etag: &str,
+        _write_guards: Vec<WriteCommitGuard>,
+        fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<()> {
+        fence.ensure_held()?;
+        match self.delete_object_if_match_fenced(bucket, object, expected_etag, fence).await {
+            Ok(()) | Err(TableCatalogStoreError::NotFound(_)) => fence.ensure_held(),
+            Err(TableCatalogStoreError::Conflict(err)) => {
+                if self.object_metadata_unlocked(bucket, object).await?.is_none() {
+                    fence.ensure_held()
+                } else {
+                    Err(TableCatalogStoreError::Conflict(err))
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn delete_object(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<()>;
@@ -1516,6 +1541,18 @@ impl TableCatalogObjectPaths {
             namespace.storage_id(),
             TABLE_ROOT
         )
+    }
+
+    pub fn vector_index_entries_prefix(
+        &self,
+        table_bucket: &str,
+        namespace: &Namespace,
+        prefix: Option<&VectorIndexNamePrefix>,
+    ) -> String {
+        match prefix {
+            Some(prefix) => format!("{}{}", self.table_entries_prefix(table_bucket, namespace), prefix.as_str()),
+            None => self.table_entries_prefix(table_bucket, namespace),
+        }
     }
 
     pub fn table_entry_path(&self, table_bucket: &str, namespace: &Namespace, table: &impl AsRef<str>) -> String {
@@ -2708,6 +2745,37 @@ where
         }
     }
 
+    async fn delete_object_unlocked_if_match_fenced(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected_etag: &str,
+        write_guards: Vec<WriteCommitGuard>,
+        fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<()> {
+        fence.ensure_held()?;
+        if write_guards.is_empty() {
+            return Err(TableCatalogStoreError::Internal("catalog delete has no namespace owner".to_string()));
+        }
+        let mut options = ObjectOptions {
+            no_lock: true,
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(expected_etag.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fence.add_to_object_options(&mut options);
+        for guard in &write_guards {
+            options.add_write_commit_guard(guard);
+        }
+        match self.store.delete_object(bucket, object, options).await {
+            Ok(_) => fence.ensure_held(),
+            Err(err) if is_missing_storage_error(&err) => fence.ensure_held(),
+            Err(err) => Err(storage_error_to_catalog("conditionally delete fenced catalog object", err)),
+        }
+    }
+
     async fn put_object_fenced(
         &self,
         bucket: &str,
@@ -2827,11 +2895,16 @@ where
             .await
             .map_err(|err| storage_error_to_catalog("list catalog object page", err))?;
         let is_truncated = result.is_truncated;
-        let objects = result.objects.into_iter().map(|object| object.name).collect::<BTreeSet<_>>();
-        Ok(TableCatalogObjectListPage {
-            objects: objects.into_iter().collect(),
-            is_truncated,
-        })
+        let objects: Vec<_> = result
+            .objects
+            .into_iter()
+            .map(|object| object.name)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        #[cfg(any(test, feature = "test-support"))]
+        record_ecstore_catalog_list_objects_page_for_test(bucket, prefix, limit.get(), objects.len());
+        Ok(TableCatalogObjectListPage { objects, is_truncated })
     }
 
     async fn list_table_entry_objects_page(
@@ -2885,6 +2958,7 @@ where
                     version_id: object.version_id.filter(|id| !id.is_nil()).map(|id| id.to_string()),
                     etag: object.etag,
                     delete_marker: object.delete_marker,
+                    mod_time: object.mod_time,
                 })
                 .collect(),
             is_truncated: page.is_truncated,
@@ -2923,6 +2997,7 @@ where
                     version_id: object.version_id.filter(|id| !id.is_nil()).map(|id| id.to_string()),
                     etag: object.etag,
                     delete_marker: object.delete_marker,
+                    mod_time: object.mod_time,
                 });
             }
             Ok(objects)
@@ -3374,4 +3449,79 @@ impl<S: TableCatalogStorage> EcStoreTableCatalogObjectBackend<S> {
             })
         })
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EcStoreCatalogBackendListObservation {
+    pub list_calls: usize,
+    pub raw_objects_listed: usize,
+    pub requested_limits: Vec<usize>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION: std::sync::Mutex<
+    Option<(String, String, EcStoreCatalogBackendListObservation)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+struct EcStoreCatalogListObjectsPageObservationGuard;
+
+#[cfg(any(test, feature = "test-support"))]
+impl EcStoreCatalogListObjectsPageObservationGuard {
+    fn install(bucket: String, prefix_root: String) -> Self {
+        let mut slot = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION
+            .lock()
+            .expect("ecstore catalog list_objects_page observation");
+        assert!(slot.is_none(), "ecstore catalog list_objects_page observation already installed");
+        *slot = Some((bucket, prefix_root, EcStoreCatalogBackendListObservation::default()));
+        Self
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for EcStoreCatalogListObjectsPageObservationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_ecstore_catalog_list_objects_page_for_test(
+    bucket: &str,
+    prefix: &str,
+    requested_limit: usize,
+    raw_objects_listed: usize,
+) {
+    if let Ok(mut slot) = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION.lock()
+        && let Some((target_bucket, target_prefix_root, stats)) = slot.as_mut()
+        && target_bucket == bucket
+        && prefix.starts_with(target_prefix_root.as_str())
+    {
+        stats.list_calls += 1;
+        stats.raw_objects_listed += raw_objects_listed;
+        stats.requested_limits.push(requested_limit);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn observe_ecstore_catalog_list_objects_page_for_test<F, T>(
+    bucket: &str,
+    prefix_root: &str,
+    future: F,
+) -> (T, EcStoreCatalogBackendListObservation)
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = EcStoreCatalogListObjectsPageObservationGuard::install(bucket.to_string(), prefix_root.to_string());
+    let output = future.await;
+    let observation = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION
+        .lock()
+        .expect("ecstore catalog list_objects_page observation")
+        .as_ref()
+        .map(|(_, _, stats)| stats.clone())
+        .unwrap_or_default();
+    (output, observation)
 }

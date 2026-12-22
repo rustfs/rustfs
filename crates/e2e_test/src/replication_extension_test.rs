@@ -574,6 +574,22 @@ async fn put_bucket_replication_rules_with_status(
     bucket: &str,
     target_rules: &[(&str, &str)],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    put_bucket_replication_target_rules(env, bucket, target_rules, false).await
+}
+
+/// One rule per `(target ARN, rule status)`, each replicating delete markers
+/// and, with `version_deletes`, permanent version deletes.
+async fn put_bucket_replication_target_rules(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    target_rules: &[(&str, &str)],
+    version_deletes: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let delete_replication = if version_deletes {
+        "<DeleteReplication><Status>Enabled</Status></DeleteReplication>"
+    } else {
+        ""
+    };
     let mut rules = String::new();
     for (idx, (target_arn, rule_status)) in target_rules.iter().enumerate() {
         rules.push_str(&format!(
@@ -585,6 +601,7 @@ async fn put_bucket_replication_rules_with_status(
     <DeleteMarkerReplication>
       <Status>Enabled</Status>
     </DeleteMarkerReplication>
+    {}
     <ExistingObjectReplication>
       <Status>Enabled</Status>
     </ExistingObjectReplication>
@@ -595,6 +612,7 @@ async fn put_bucket_replication_rules_with_status(
             idx + 1,
             idx + 1,
             rule_status,
+            delete_replication,
             target_arn
         ));
     }
@@ -11837,10 +11855,11 @@ async fn scanner_cycle(env: &RustFSTestEnvironment) -> Result<u64, Box<dyn Error
 /// scanner requeued the version against the current target on every cycle.
 /// Once the old target is deleted and the version replicated to the current
 /// one, the old target's status must be gone and the scanner must leave the
-/// version alone; while the old target is still defined, its status stays.
-/// A delete marker whose stored replication decision names only the old
-/// target keeps that target's status rather than being written back with
-/// none, which would remove the marker from the source.
+/// version alone; while a disabled rule still names the old target and the
+/// target is defined, the rule is only paused and the status stays.
+/// The delete marker that failed on the old target survives the same
+/// writebacks: written back with no status it would be removed from the
+/// source.
 #[tokio::test]
 async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestResult {
     init_logging();
@@ -11906,9 +11925,9 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     wait_for_source_delete_marker_replication_failed(&source_env, source_bucket, marker_key).await?;
 
     // Replicate to the current target only; a disabled rule still names the
-    // old one, which does not stop its removal. The old target is still
-    // defined, so a rule may name it again: until it is deleted, its FAILED
-    // must keep the version unreplicated even after the current target holds it.
+    // old one, which does not stop its removal. The rule is paused, not
+    // given up: until the old target is deleted, its FAILED must keep the
+    // version unreplicated even after the current target holds it.
     let current_address = current.address();
     let current_arn =
         set_replication_target_with_options(&source_env, source_bucket, target_options(&current_address, current_bucket)).await?;
@@ -11936,7 +11955,7 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     assert_eq!(
         head.replication_status().map(|status| status.as_str()),
         Some("FAILED"),
-        "a target that is still defined keeps its status"
+        "a target paused by a disabled rule keeps its status"
     );
 
     // Delete the old target outright.
@@ -11966,10 +11985,9 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     assert_eq!(current.count_requests(FakeTargetOperation::PutObject, key), put_requests);
     let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
     assert_eq!(head.replication_status().map(|status| status.as_str()), Some("COMPLETED"));
-    // The marker's stored decision names only the removed target, so every
-    // scanner cycle above healed it against that target alone. Dropping the
-    // marker's last status would have written it back with none and removed
-    // it from the source.
+    // The same scanner cycles healed the marker and dropped the removed
+    // target's status from it. Written back with no status at all, it would
+    // have been removed from the source.
     assert!(
         delete_marker_last_modified(&source_client, source_bucket, marker_key)
             .await?
@@ -11979,5 +11997,758 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
 
     removed.shutdown().await;
     current.shutdown().await;
+    Ok(())
+}
+
+/// Removing a target's rule gives the target up even while its definition is
+/// kept: the version and the delete marker that failed on it must stop
+/// reading as unreplicated once the current target holds them, and the
+/// scanner must leave them alone. Before, only deleting the target itself
+/// did that, so removing just the rule left HEAD at FAILED and one request
+/// per version to the current target on every scanner cycle.
+///
+/// The dropped status is not brought back when a rule names the target
+/// again. The version then reads for that target like one written while the
+/// rule was absent, and existing-object replication copies it.
+#[tokio::test]
+async fn test_removed_rule_failed_status_stops_pinning_the_version() -> TestResult {
+    init_logging();
+
+    let source_bucket = "removed-rule-src";
+    let key = "kept-target/pinned.bin";
+    let marker_key = "kept-target/pinned-marker.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_client = &fixture.source_client;
+    let source_env = &fixture.source_env;
+    let old = &fixture.removed;
+    let current = &fixture.current;
+
+    old.inject_for_key(FakeTargetOperation::PutObject, key, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
+    old.inject_for_key(
+        FakeTargetOperation::DeleteObject,
+        marker_key,
+        FakeTargetFault::Status(StatusCode::FORBIDDEN),
+        1_000,
+    );
+    for object in [key, marker_key] {
+        source_client
+            .put_object()
+            .bucket(source_bucket)
+            .key(object)
+            .body(ByteStream::from_static(b"pinned payload"))
+            .send()
+            .await?;
+    }
+    wait_for_source_replication_status(source_client, source_bucket, key, "FAILED", false).await?;
+    wait_for_source_replication_status(source_client, source_bucket, marker_key, "COMPLETED", false).await?;
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .send()
+        .await?;
+    wait_for_source_delete_marker_replication_failed(source_env, source_bucket, marker_key).await?;
+
+    // The current target gets the only rule. The old target stays defined.
+    let current_address = current.address();
+    let current_arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &current_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_CURRENT_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    let old_arn = fixture.removed_arn.as_str();
+    assert_ne!(current_arn, old_arn);
+    put_bucket_replication_target_rules(source_env, source_bucket, &[(current_arn.as_str(), "Enabled")], true).await?;
+
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+    assert_eq!(current.stored_versions(REPLACED_TARGET_CURRENT_BUCKET, key).len(), 1);
+    let settled = async {
+        loop {
+            let delivered = current
+                .stored_versions(REPLACED_TARGET_CURRENT_BUCKET, marker_key)
+                .iter()
+                .any(|(_, delete_marker)| *delete_marker);
+            if delivered && !source_delete_marker_unreplicated(source_env, source_bucket, marker_key).await? {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(());
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(90), settled)
+        .await
+        .map_err(|_| "the delete marker still read as unreplicated 90 seconds after its target's rule was removed")??;
+    assert!(
+        delete_marker_last_modified(source_client, source_bucket, marker_key)
+            .await?
+            .is_some(),
+        "the source delete marker must survive the writeback"
+    );
+
+    // Nothing is left to heal: further scanner cycles send neither target
+    // another request for the version or the delete marker.
+    let requests = || {
+        [current, old].map(|target| {
+            [key, marker_key].map(|object| {
+                [
+                    FakeTargetOperation::HeadObject,
+                    FakeTargetOperation::PutObject,
+                    FakeTargetOperation::DeleteObject,
+                ]
+                .map(|operation| target.count_requests(operation, object))
+            })
+        })
+    };
+    let scanner_cycles = async |cycles: u64| {
+        let target = scanner_cycle(source_env).await? + cycles;
+        let wait = async {
+            while scanner_cycle(source_env).await? < target {
+                sleep(Duration::from_millis(250)).await;
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        };
+        timeout(Duration::from_secs(60), wait)
+            .await
+            .map_err(|_| "the scanner did not complete its cycles within 60 seconds")?
+    };
+    // A heal queued before the last writeback may still be in flight.
+    scanner_cycles(2).await?;
+    let settled_requests = requests();
+    scanner_cycles(3).await?;
+    assert_eq!(
+        requests(),
+        settled_requests,
+        "requests per [current, old] target, [version, marker], [HEAD, PUT, DELETE] must not grow once settled"
+    );
+
+    // A rule names the old target again, which now accepts writes. The rule
+    // replicates existing objects, so the version and the delete marker
+    // reach it.
+    old.clear_faults();
+    put_bucket_replication_target_rules(
+        source_env,
+        source_bucket,
+        &[(current_arn.as_str(), "Enabled"), (old_arn, "Enabled")],
+        true,
+    )
+    .await?;
+    let restored = async {
+        loop {
+            let marker_delivered = old
+                .stored_versions(REPLACED_TARGET_REMOVED_BUCKET, marker_key)
+                .iter()
+                .any(|(_, delete_marker)| *delete_marker);
+            if marker_delivered && !old.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, key).is_empty() {
+                return;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(60), restored).await.map_err(|_| {
+        format!(
+            "the restored rule did not copy the version and the delete marker to the old target within 60 seconds: version {:?}, marker {:?}",
+            old.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, key),
+            old.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, marker_key)
+        )
+    })?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+
+    fixture.removed.shutdown().await;
+    fixture.current.shutdown().await;
+    Ok(())
+}
+
+/// The retry journal must give a target up with its rule too. A version that
+/// failed because its target was unreachable is journaled for that target and
+/// replayed for as long as the target keeps failing. The target still has a
+/// client while its definition is kept, so a replay after the rule was removed
+/// used to write the failure back: the version flipped to FAILED on every
+/// replay until the next scanner cycle settled it again.
+#[tokio::test]
+async fn test_removed_rule_unreachable_target_is_not_retried_from_the_journal() -> TestResult {
+    init_logging();
+
+    let source_bucket = "removed-rule-offline-src";
+    let key = "kept-target/unreachable.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_client = &fixture.source_client;
+    let source_env = &fixture.source_env;
+    let current = &fixture.current;
+    let old_arn = fixture.removed_arn.clone();
+
+    // The old target stops answering; its definition stays.
+    fixture.removed.shutdown().await;
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"unreachable payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "FAILED", false).await?;
+
+    let current_address = current.address();
+    let current_arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &current_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_CURRENT_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    assert_ne!(current_arn, old_arn);
+    put_bucket_replication_target_rules(source_env, source_bucket, &[(current_arn.as_str(), "Enabled")], true).await?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+
+    // Journal replays back off to 30 seconds between passes while an entry is
+    // retained, so this window spans the passes that used to flip the status.
+    let observed = tokio::time::Instant::now();
+    while observed.elapsed() < Duration::from_secs(40) {
+        let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
+        assert_eq!(
+            head.replication_status().map(|status| status.as_str()),
+            Some("COMPLETED"),
+            "a journal replay wrote the given-up target's failure back {:?} after the version settled",
+            observed.elapsed()
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(current.stored_versions(REPLACED_TARGET_CURRENT_BUCKET, key).len(), 1);
+
+    fixture.current.shutdown().await;
+    Ok(())
+}
+
+/// Whether the source still reports the delete marker of `key` as unreplicated.
+async fn source_delete_marker_unreplicated(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    key: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let url = format!(
+        "{}/rustfs/admin/v3/replication/diff?bucket={}&prefix={}",
+        env.url,
+        urlencoding::encode(bucket),
+        urlencoding::encode(key)
+    );
+    let response = signed_request(http::Method::POST, &url, &env.access_key, &env.secret_key, None, None).await?;
+    if response.status() != StatusCode::OK {
+        return Err(format!("replication diff failed with status {}", response.status()).into());
+    }
+    let body = response.text().await?;
+    for line in body.lines().filter(|line| !line.trim().is_empty()) {
+        let entry: serde_json::Value = serde_json::from_str(line)?;
+        if entry["object"].as_str() == Some(key) && entry["deletemarker"].as_bool() == Some(true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct ReplacedTargetFixture {
+    source_env: RustFSTestEnvironment,
+    source_client: Client,
+    removed: FakeS3Target,
+    removed_arn: String,
+    current: FakeS3Target,
+}
+
+const REPLACED_TARGET_REMOVED_BUCKET: &str = "replaced-target-old-dst";
+const REPLACED_TARGET_CURRENT_BUCKET: &str = "replaced-target-new-dst";
+
+/// A versioned source bucket replicating deletes to one fake target, with a
+/// second fake target started but not yet configured.
+async fn replaced_target_fixture(source_bucket: &str) -> Result<ReplacedTargetFixture, Box<dyn Error + Send + Sync>> {
+    let removed = FakeS3Target::start().await?;
+    removed.create_bucket(REPLACED_TARGET_REMOVED_BUCKET);
+    let current = FakeS3Target::start().await?;
+    current.create_bucket(REPLACED_TARGET_CURRENT_BUCKET);
+
+    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(FAST_SCANNER_ENV);
+    env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
+    source_env.start_rustfs_server_with_env(vec![], &env_vars).await?;
+
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(&source_env, source_bucket).await?;
+    let removed_address = removed.address();
+    let removed_arn = set_replication_target_with_options(
+        &source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &removed_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_REMOVED_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    put_bucket_replication_target_rules(&source_env, source_bucket, &[(removed_arn.as_str(), "Enabled")], true).await?;
+
+    Ok(ReplacedTargetFixture {
+        source_env,
+        source_client,
+        removed,
+        removed_arn,
+        current,
+    })
+}
+
+/// Replace the fixture's first target with its second: the new target gets
+/// the only rule, and the old target is deleted outright.
+async fn replace_replication_target(
+    fixture: &ReplacedTargetFixture,
+    source_bucket: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let current_address = fixture.current.address();
+    let current_arn = set_replication_target_with_options(
+        &fixture.source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &current_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_CURRENT_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    assert_ne!(current_arn, fixture.removed_arn);
+    put_bucket_replication_target_rules(&fixture.source_env, source_bucket, &[(current_arn.as_str(), "Enabled")], true).await?;
+    let response = remove_replication_target(&fixture.source_env, source_bucket, &fixture.removed_arn).await?;
+    assert!(response.status().is_success(), "removing the old target failed: {}", response.status());
+    Ok(current_arn)
+}
+
+/// A delete marker that never reached its target must reach the target that
+/// replaced it, and the removed target's FAILED must stop pinning the marker:
+/// the only durable record of what a delete owes is its per-target status,
+/// and the heal pass decides against the configuration as it is now.
+#[tokio::test]
+async fn test_delete_marker_owed_to_a_removed_target_reaches_its_replacement() -> TestResult {
+    init_logging();
+
+    let source_bucket = "replaced-target-marker-src";
+    let key = "replaced/marker.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_client = &fixture.source_client;
+
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"marked payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+    fixture.removed.inject_for_key(
+        FakeTargetOperation::DeleteObject,
+        key,
+        FakeTargetFault::Status(StatusCode::FORBIDDEN),
+        4_000,
+    );
+    source_client.delete_object().bucket(source_bucket).key(key).send().await?;
+    wait_for_source_delete_marker_replication_failed(&fixture.source_env, source_bucket, key).await?;
+
+    replace_replication_target(&fixture, source_bucket).await?;
+
+    let wait = async {
+        loop {
+            let delivered = fixture
+                .current
+                .stored_versions(REPLACED_TARGET_CURRENT_BUCKET, key)
+                .iter()
+                .any(|(_, delete_marker)| *delete_marker);
+            if delivered && !source_delete_marker_unreplicated(&fixture.source_env, source_bucket, key).await? {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(());
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(90), wait).await.map_err(|_| {
+        format!(
+            "the delete marker did not settle on the replacement target within 90 seconds: replacement holds {:?}",
+            fixture.current.stored_versions(REPLACED_TARGET_CURRENT_BUCKET, key)
+        )
+    })??;
+    assert!(
+        delete_marker_last_modified(source_client, source_bucket, key)
+            .await?
+            .is_some(),
+        "the source delete marker must survive being settled"
+    );
+
+    fixture.removed.shutdown().await;
+    fixture.current.shutdown().await;
+    Ok(())
+}
+
+/// A permanent version delete that never reached its target stays in the
+/// source metadata as a hidden pending purge. Replacing that target must not
+/// strand it: the purge is still owed to the removed target, which nothing can
+/// confirm any more, so the heal pass has to name that target for the delete
+/// worker to settle it. Deciding from the new configuration alone drove only
+/// the replacement and left the bucket `BucketNotEmpty` forever.
+///
+/// The replacement never held the version, so the purge must not be sent to
+/// it either: a target that assigns its own version ids would look the
+/// version up by content and could remove an unrelated one.
+#[tokio::test]
+async fn test_version_purge_owed_to_a_removed_target_settles_beside_its_replacement() -> TestResult {
+    init_logging();
+
+    let source_bucket = "replaced-target-purge-src";
+    let key = "replaced/purged.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_client = &fixture.source_client;
+
+    let put = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"purged payload"))
+        .send()
+        .await?;
+    let source_version = put.version_id().ok_or("source PUT returned no version id")?.to_string();
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+    let replica = fixture.removed.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, key);
+    assert_eq!(replica.len(), 1, "the old target must hold the replica: {replica:?}");
+
+    fixture
+        .removed
+        .inject_for_key(FakeTargetOperation::DeleteObject, key, FakeTargetFault::ResponseStatus(503), 4_000);
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(&source_version)
+        .send()
+        .await?;
+    let refused = async {
+        while fixture.removed.count_requests(FakeTargetOperation::DeleteObject, key) == 0 {
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+    timeout(Duration::from_secs(60), refused)
+        .await
+        .map_err(|_| "the refused purge did not reach the old target within 60 seconds")?;
+    let blocked = source_client.delete_bucket().bucket(source_bucket).send().await;
+    assert!(
+        blocked
+            .as_ref()
+            .err()
+            .and_then(|err| err.as_service_error())
+            .is_some_and(|err| err.code() == Some("BucketNotEmpty")),
+        "the hidden pending purge must block DeleteBucket while its target is configured: {blocked:?}"
+    );
+
+    replace_replication_target(&fixture, source_bucket).await?;
+
+    let settled = async {
+        loop {
+            match source_client.delete_bucket().bucket(source_bucket).send().await {
+                Ok(_) => return Ok::<_, Box<dyn Error + Send + Sync>>(()),
+                Err(err) if err.as_service_error().is_some_and(|err| err.code() == Some("BucketNotEmpty")) => {}
+                Err(err) => return Err(err.into()),
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(90), settled)
+        .await
+        .map_err(|_| "the purge owed to the removed target still blocked DeleteBucket after 90 seconds")??;
+    assert_eq!(
+        fixture.removed.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, key),
+        replica,
+        "an abandoned purge must leave the replica on the former target"
+    );
+    assert_eq!(
+        fixture.current.count_requests(FakeTargetOperation::DeleteObject, key),
+        0,
+        "a purge must not be sent to a target it was never admitted for"
+    );
+
+    fixture.removed.shutdown().await;
+    fixture.current.shutdown().await;
+    Ok(())
+}
+
+/// A delete marker that its first target keeps refusing must still reach a
+/// target that is added afterwards, while the first target stays in the
+/// configuration under a rule with `first_rule_status`.
+///
+/// The rule replicates version deletes too, which is what makes the delete
+/// retry journal take the marker. The journal record names only the target the
+/// delete was admitted for, so the target added later depends on the heal
+/// pass, and the heal pass must not stand down for the whole marker because
+/// the journal holds one of its targets.
+async fn assert_held_delete_marker_reaches_a_later_target(source_bucket: &str, first_rule_status: &str) -> TestResult {
+    init_logging();
+
+    let key = "later/marker.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_env = &fixture.source_env;
+    let source_client = &fixture.source_client;
+    let (first, later) = (&fixture.removed, &fixture.current);
+    let marker_count = |target: &FakeS3Target, bucket: &str| {
+        target
+            .stored_versions(bucket, key)
+            .iter()
+            .filter(|(_, delete_marker)| *delete_marker)
+            .count()
+    };
+
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"marked payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+    first.inject_for_key(
+        FakeTargetOperation::DeleteObject,
+        key,
+        FakeTargetFault::Status(StatusCode::FORBIDDEN),
+        4_000,
+    );
+    source_client.delete_object().bucket(source_bucket).key(key).send().await?;
+    wait_for_source_delete_marker_replication_failed(source_env, source_bucket, key).await?;
+
+    // The second target gets its own rule. The first keeps its rule and
+    // keeps refusing the delete.
+    let later_address = later.address();
+    let later_arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &later_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_CURRENT_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    let first_arn = fixture.removed_arn.as_str();
+    assert_ne!(later_arn, first_arn);
+    put_bucket_replication_target_rules(
+        source_env,
+        source_bucket,
+        &[(first_arn, first_rule_status), (later_arn.as_str(), "Enabled")],
+        true,
+    )
+    .await?;
+
+    let delivered = async {
+        while marker_count(later, REPLACED_TARGET_CURRENT_BUCKET) == 0 {
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(45), delivered).await.map_err(|_| {
+        format!(
+            "the delete marker did not reach the target added later within 45 seconds: it holds {:?}",
+            later.stored_versions(REPLACED_TARGET_CURRENT_BUCKET, key)
+        )
+    })?;
+
+    // The first target is still owed the marker and is still being retried.
+    assert_eq!(marker_count(first, REPLACED_TARGET_REMOVED_BUCKET), 0);
+    let refused = first.count_requests(FakeTargetOperation::DeleteObject, key);
+    let retried = async {
+        while first.count_requests(FakeTargetOperation::DeleteObject, key) == refused {
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(60), retried)
+        .await
+        .map_err(|_| "the first target was not retried after the second target received the marker")?;
+    assert!(
+        source_delete_marker_unreplicated(source_env, source_bucket, key).await?,
+        "the marker must stay unreplicated while its first target refuses it"
+    );
+
+    // Once the first target accepts the delete, the marker settles on both.
+    first.clear_faults();
+    let settled = async {
+        loop {
+            if marker_count(first, REPLACED_TARGET_REMOVED_BUCKET) == 1
+                && !source_delete_marker_unreplicated(source_env, source_bucket, key).await?
+            {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(());
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(90), settled)
+        .await
+        .map_err(|_| "the delete marker did not settle after its first target accepted it")??;
+    assert_eq!(
+        marker_count(later, REPLACED_TARGET_CURRENT_BUCKET),
+        1,
+        "the target added later must hold the marker exactly once"
+    );
+    assert!(
+        delete_marker_last_modified(source_client, source_bucket, key)
+            .await?
+            .is_some(),
+        "the source delete marker must survive being settled"
+    );
+
+    fixture.removed.shutdown().await;
+    fixture.current.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_held_delete_marker_reaches_a_target_added_later() -> TestResult {
+    assert_held_delete_marker_reaches_a_later_target("later-target-marker-src", "Enabled").await
+}
+
+#[tokio::test]
+async fn test_held_delete_marker_reaches_a_target_added_while_its_first_is_paused() -> TestResult {
+    assert_held_delete_marker_reaches_a_later_target("later-target-paused-src", "Disabled").await
+}
+
+/// The rule of a journaled target is removed and restored while the record
+/// waits for another target that keeps refusing the marker. The writeback in
+/// between drops the status of the first target, and the heal leaves every
+/// target of the record to the journal, so the replay itself has to deliver
+/// the marker once the rule is back, and to deliver it once.
+#[tokio::test]
+async fn test_held_delete_marker_reaches_a_journaled_target_whose_rule_is_restored() -> TestResult {
+    init_logging();
+
+    let source_bucket = "restored-rule-marker-src";
+    let key = "restored/marker.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_env = &fixture.source_env;
+    let source_client = &fixture.source_client;
+    let (first, second) = (&fixture.removed, &fixture.current);
+    let marker_count = |target: &FakeS3Target, bucket: &str| {
+        target
+            .stored_versions(bucket, key)
+            .iter()
+            .filter(|(_, delete_marker)| *delete_marker)
+            .count()
+    };
+    let refused = |target: &FakeS3Target| target.count_requests(FakeTargetOperation::DeleteObject, key);
+
+    let second_address = second.address();
+    let second_arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &second_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_CURRENT_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    let both = [(fixture.removed_arn.as_str(), "Enabled"), (second_arn.as_str(), "Enabled")];
+    put_bucket_replication_target_rules(source_env, source_bucket, &both, true).await?;
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"marked payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+    for target in [first, second] {
+        target.inject_for_key(
+            FakeTargetOperation::DeleteObject,
+            key,
+            FakeTargetFault::Status(StatusCode::FORBIDDEN),
+            4_000,
+        );
+    }
+    source_client.delete_object().bucket(source_bucket).key(key).send().await?;
+    let wait_for_refusals = async |target: &FakeS3Target, more: usize, what: &str| {
+        let enough = refused(target) + more;
+        let reached = async {
+            while refused(target) < enough {
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        timeout(Duration::from_secs(90), reached)
+            .await
+            .map_err(|_| format!("{what}: {} refusals, expected {enough}", refused(target)))
+    };
+    let both_refused = async {
+        while refused(first) == 0 || refused(second) == 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(Duration::from_secs(60), both_refused)
+        .await
+        .map_err(|_| "the marker did not reach both targets")?;
+
+    // Two more refusals by the second target: the replay behind the last one
+    // started after the rule was gone, and it wrote its result back.
+    put_bucket_replication_target_rules(source_env, source_bucket, &both[1..], true).await?;
+    wait_for_refusals(second, 3, "the second target was not retried without the first rule").await?;
+    first.clear_faults();
+    let before = refused(first);
+    wait_for_refusals(second, 1, "the second target was not retried").await?;
+    assert_eq!(refused(first), before, "a target without a rule must not be sent the marker");
+
+    put_bucket_replication_target_rules(source_env, source_bucket, &both, true).await?;
+    let delivered = async {
+        while marker_count(first, REPLACED_TARGET_REMOVED_BUCKET) == 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(Duration::from_secs(90), delivered)
+        .await
+        .map_err(|_| "the marker did not reach the target whose rule was restored while the other one kept refusing it")?;
+    wait_for_refusals(second, 2, "the second target was not retried after the first one completed").await?;
+    assert_eq!(refused(first), before + 1, "the restored target must be sent the marker exactly once");
+    assert_eq!(marker_count(second, REPLACED_TARGET_CURRENT_BUCKET), 0);
+
+    second.clear_faults();
+    let settled = async {
+        while marker_count(second, REPLACED_TARGET_CURRENT_BUCKET) == 0
+            || source_delete_marker_unreplicated(source_env, source_bucket, key).await?
+        {
+            sleep(Duration::from_millis(250)).await;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    timeout(Duration::from_secs(90), settled)
+        .await
+        .map_err(|_| "the marker did not settle after both targets accepted it")??;
+    assert_eq!(marker_count(first, REPLACED_TARGET_REMOVED_BUCKET), 1);
+
+    fixture.removed.shutdown().await;
+    fixture.current.shutdown().await;
     Ok(())
 }

@@ -68,6 +68,87 @@ impl SourceTree {
         }
         self.coverage.as_ref().map(|receipt| receipt.through.as_str())
     }
+
+    /// Validate a dormant linked replica tree against the pre-mutation sweep
+    /// state before re-binding its coverage receipt to the downgraded plan.
+    /// Corrupt or mismatched dormant trees are dropped rather than re-signed.
+    pub(crate) fn downgrade_after_mutation(self, old: &DataUsageCacheInfo) -> Option<Self> {
+        let (old_identity, old_progress) = (old.scan_identity?, old.scan_progress?);
+        if old.source.is_none()
+            || !self.matches(&old.name, old_identity, old_progress.started_plan)
+            || !self
+                .entries
+                .get(&hash_path(&self.bucket).0)
+                .is_some_and(|root| !root.compacted)
+        {
+            return None;
+        }
+        let mut staged = DataUsageCache {
+            info: DataUsageCacheInfo {
+                name: self.bucket,
+                leader_epoch: old.leader_epoch,
+                source: old.source,
+                cache_key_format: old.cache_key_format,
+                scan_identity: Some(self.identity),
+                scan_progress: Some(DataUsageScanProgress {
+                    started_plan: self.started_plan,
+                    requested_plan: old_progress.requested_plan,
+                }),
+                scan_resume_after: self.resume_after,
+                scan_checkpoint: self.checkpoint,
+                scan_coverage_receipt: self.coverage,
+                scan_coverage_measured_at: self.coverage_measured_at,
+                scan_raw_enumeration_cursor: self.cursor,
+                scan_raw_enumeration_page_index: self.index,
+                scan_raw_enumeration_path_page_indexes: self.ancestors,
+                ..Default::default()
+            },
+            cache: self.entries,
+        };
+        staged.checked_flatten_complete_scope(&staged.info.name)?;
+        let frontier = staged.validated_scan_frontier().map(str::to_owned);
+        if staged.info.scan_coverage_receipt.is_some() && frontier.is_none() {
+            return None;
+        }
+        if staged.info.scan_coverage_receipt.is_none()
+            && (staged.info.scan_resume_after.is_some() || staged.info.scan_checkpoint.is_some())
+            && staged.validated_bare_scan_cursor().is_none()
+        {
+            return None;
+        }
+        if staged.info.scan_raw_enumeration_cursor.is_some() && staged.validated_raw_enumeration_cursor().is_none() {
+            return None;
+        }
+        if staged.info.scan_raw_enumeration_page_index.is_some() && staged.validated_raw_enumeration_page_index().is_none() {
+            return None;
+        }
+        if !staged
+            .info
+            .scan_raw_enumeration_path_page_indexes
+            .iter()
+            .all(|index| staged.raw_enumeration_page_index_is_valid(index))
+        {
+            return None;
+        }
+        let downgraded = old_progress.downgrade_after_mutation(old.scan_mutation_origin);
+        staged.info.scan_progress = Some(downgraded);
+        if let Some(frontier) = frontier {
+            staged.seal_scan_frontier(Some(&frontier)).ok()?;
+        }
+        Some(Self {
+            bucket: staged.info.name,
+            identity: self.identity,
+            started_plan: downgraded.started_plan,
+            entries: staged.cache,
+            resume_after: staged.info.scan_resume_after,
+            checkpoint: staged.info.scan_checkpoint,
+            coverage: staged.info.scan_coverage_receipt,
+            coverage_measured_at: staged.info.scan_coverage_measured_at,
+            cursor: staged.info.scan_raw_enumeration_cursor,
+            index: staged.info.scan_raw_enumeration_page_index,
+            ancestors: staged.info.scan_raw_enumeration_path_page_indexes,
+        })
+    }
 }
 
 // Dormant trees live in the checkpoint header stream. A cold process has

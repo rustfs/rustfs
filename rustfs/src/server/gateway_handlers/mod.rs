@@ -55,7 +55,7 @@ mod post_object;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub(super) use self::access::verified_signature;
+pub(super) use self::access::{require_sigv2_content_md5, verified_signature};
 pub(crate) use self::error::handler_error;
 use crate::app::{Answered, RequestEnvelope};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
@@ -82,10 +82,16 @@ impl GatewayBackend {
     /// reordered per operation.
     fn serve<'a, O: Served>(&'a self, request: Req<O>) -> BoxFuture<'a, HandlerResult<O>> {
         Box::pin(async move {
-            let mut envelope = access::admit(&self.server_ctx, request.context())
-                .await
-                .map_err(handler_error)?;
-            let authorized = O::authorize(&mut envelope, &request).await;
+            // The standard deadline class also includes streaming writes. Bound only work
+            // that can be cancelled before it starts a mutation or consumes an upload.
+            let (request, envelope, authorized) = before_dispatch(async move {
+                let mut envelope = access::admit(&self.server_ctx, request.context())
+                    .await
+                    .map_err(handler_error)?;
+                let authorized = O::authorize(&mut envelope, &request).await;
+                Ok((request, envelope, authorized))
+            })
+            .await?;
             let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
             let extracts_archive = matches!(O::METRIC, S3Operation::PutObject)
                 && crate::app::object::is_put_object_extract_requested(envelope.headers());
@@ -96,13 +102,34 @@ impl GatewayBackend {
                 let app_context = self.server_ctx.app_context();
                 async move {
                     admitted?;
-                    O::execute(app_context, envelope, request).await
+                    let execution = O::execute(app_context, envelope, request);
+                    if metadata_read(O::NAME) {
+                        tokio::time::timeout(rustfs_gateway::DEFAULT_STANDARD_HANDLER_DEADLINE, execution)
+                            .await
+                            .map_err(|_| rustfs_s3_types::s3_error!(SlowDown))?
+                    } else {
+                        execution.await
+                    }
                 }
             })
             .await
             .map_err(|error| preserve_partial_extract_refusal(extracts_archive, error))
         })
     }
+}
+
+async fn before_dispatch<T>(work: impl Future<Output = Result<T, HandlerError>>) -> Result<T, HandlerError> {
+    tokio::time::timeout(rustfs_gateway::DEFAULT_STANDARD_HANDLER_DEADLINE, work)
+        .await
+        .map_err(|_| HandlerError::new(rustfs_gateway_types::ErrorCode::SLOW_DOWN, "Authorization timed out"))?
+}
+
+fn metadata_read(operation: &str) -> bool {
+    operation.starts_with("GetBucket")
+        || matches!(
+            operation,
+            "HeadBucket" | "ListBuckets" | "GetPublicAccessBlock" | "GetObjectLockConfiguration"
+        )
 }
 
 fn preserve_partial_extract_refusal(extracts_archive: bool, error: HandlerError) -> HandlerError {
@@ -273,6 +300,35 @@ mod tests {
             known.iter().any(|operation| !serves(OPERATIONS, operation)),
             "the probe needs an unserved operation"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authorization_deadline_refuses_a_stalled_lookup_before_dispatch() {
+        let started = tokio::time::Instant::now();
+        let error = before_dispatch::<()>(std::future::pending())
+            .await
+            .expect_err("lookup must expire");
+        assert_eq!(error.code().as_str(), "SlowDown");
+        assert_eq!(started.elapsed(), rustfs_gateway::DEFAULT_STANDARD_HANDLER_DEADLINE);
+        assert_eq!(before_dispatch(async { Ok(42) }).await.expect("ready"), 42);
+    }
+
+    #[test]
+    fn control_waits_do_not_time_out_data_or_commit_operations() {
+        for name in ["HeadBucket", "ListBuckets", "GetBucketPolicy", "GetObjectLockConfiguration"] {
+            assert!(metadata_read(name), "{name}");
+        }
+        for name in [
+            "GetObject",
+            "PutObject",
+            "CopyObject",
+            "UploadPart",
+            "CompleteMultipartUpload",
+            "PutBucketPolicy",
+            "RestoreObject",
+        ] {
+            assert!(!metadata_read(name), "{name}");
+        }
     }
 
     fn refusal() -> HandlerError {

@@ -30,12 +30,13 @@ pub(crate) mod request_body {
     pub(crate) use rustfs_s3_types::StdError;
 }
 
-#[cfg(feature = "diagnostic-read-version-caller")]
 pub(crate) mod diagnostic {
+    pub(crate) use crate::storage::storage_api::ecstore_diagnostic::DELETE_TIMING_TARGET;
+    #[cfg(feature = "diagnostic-read-version-caller")]
     pub(crate) use crate::storage::storage_api::ecstore_diagnostic::{
         ReadVersionContextBoundary, ReadVersionEntrySource, with_captured_read_version_context, with_read_version_spawn_context,
     };
-    #[cfg(test)]
+    #[cfg(all(test, feature = "diagnostic-read-version-caller"))]
     pub(crate) use crate::storage::storage_api::ecstore_diagnostic::{
         current_read_version_entry_source, with_read_version_entry,
     };
@@ -1231,6 +1232,16 @@ pub(crate) mod bucket {
                         force_delete_id: Some(operation_id),
                         force_delete_generation: Some(i64::try_from(generation.unix_timestamp_nanos()).unwrap_or(i64::MAX)),
                         force_delete_local_commit: false,
+                        pending_replication_status_writeback: None,
+                        carried_target_statuses: Default::default(),
+                        carried_target_version_ledger: Default::default(),
+                        carried_resync_stamps: Default::default(),
+                        carried_expired_retention_rejections: Default::default(),
+                        carried_expected_target_statuses: Default::default(),
+                        carried_expected_resync_stamps: Default::default(),
+                        carried_expected_target_version_ledger: Default::default(),
+                        carried_expected_expired_retention_rejections: Default::default(),
+                        carried_replication_generation: None,
                     },
                 )
                 .await
@@ -1753,18 +1764,19 @@ pub(crate) mod admin_usecase {
 }
 
 pub(crate) mod managed {
-    #[cfg(test)]
-    pub(crate) use crate::storage::storage_api::managed::ManagedTableId;
-    pub(crate) use crate::storage::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation;
+    pub(crate) use crate::storage::storage_api::managed::delete_managed_bucket_with_precheck_preparation_and_finalize;
     pub(crate) use crate::storage::storage_api::managed::{
         AccountNamespaceId, BUCKET_TAGGING_CONFIG, BucketHandle, BucketIdentityError, BucketIncarnation,
         BucketIncarnationFenceGuard, BucketKind, BucketMetadata, BucketPublicName, ConfigState, ManagedBucketConfigMutation,
         ManagedBucketPrecheckError, ManagedObjectAccess, ManagedObjectOperation, StorageBucketId,
-        acquire_bucket_incarnation_fence, get_bucket_metadata, make_managed_bucket, mutate_managed_bucket_config_with_precheck,
+        acquire_bucket_incarnation_fence, get_bucket_metadata, load_vector_bucket_metadata_for_recovery,
+        make_reserved_vector_bucket, mutate_managed_bucket_config_with_precheck, recover_managed_bucket_cleanup,
         validate_bucket_incarnation_fence,
     };
     pub(crate) use crate::storage::storage_api::managed::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
     pub(crate) use crate::storage::storage_api::managed::{DeleteAccounting, HealOpts};
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::managed::{ManagedTableId, make_managed_bucket};
 }
 
 pub(crate) mod vector_usecase {
@@ -1905,6 +1917,10 @@ pub(crate) mod object_meta_usecase {
 }
 
 pub(crate) mod multipart_usecase {
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::access_consumer::authorize_get_part;
+    pub(crate) use crate::storage::storage_api::access_consumer::{authorize_get_part_active, authorize_get_part_version};
+
     pub(crate) mod contract {
         #[cfg(test)]
         pub(crate) mod http {
@@ -1936,10 +1952,11 @@ pub(crate) mod multipart_usecase {
         storage_class,
     };
     pub(crate) use crate::storage::storage_api::{
-        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
-        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore,
-        EcBlockSizeHintOutcome, StorageObjectInfo, StorageObjectOptions, StoragePutObjReader, resolve_ec_block_size_hint,
-        validate_new_object_key, validate_object_key,
+        ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+        EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+        EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore, EcBlockSizeHintOutcome, GetObjectReader, StorageObjectInfo, StorageObjectOptions,
+        StoragePutObjReader, resolve_ec_block_size_hint, validate_bucket_exists, validate_new_object_key, validate_object_key,
+        validate_sse_headers_for_read, validate_ssec_for_read,
     };
 }
 

@@ -200,11 +200,52 @@ pub(crate) async fn read_config_revision<S: ScannerObjectIO>(store: Arc<S>, path
     }
 }
 
+/// Walk-scoped receipts of backup bundle pages already verified or written during
+/// the current `DataUsageCacheRevisions` lineage. A fresh `load_with_revisions`
+/// starts empty so cold backup damage is still verified and repaired once, while
+/// repeated periodic checkpoints on an active walk stage only delta pages.
+type VerifiedBundleSet = Option<(uuid::Uuid, HashSet<[u8; 32]>)>;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VerifiedBackupPages(Arc<std::sync::Mutex<VerifiedBundleSet>>);
+
+impl Eq for VerifiedBackupPages {}
+
+impl PartialEq for VerifiedBackupPages {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl VerifiedBackupPages {
+    pub(crate) fn contains(&self, bundle: uuid::Uuid, key: &[u8; 32]) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|(active_bundle, keys)| *active_bundle == bundle && keys.contains(key))
+    }
+
+    pub(crate) fn record(&self, bundle: uuid::Uuid, key: [u8; 32]) {
+        let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some((active_bundle, keys)) if *active_bundle == bundle => {
+                keys.insert(key);
+            }
+            _ => {
+                *guard = Some((bundle, HashSet::from([key])));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq)]
 pub(crate) struct DataUsageCacheRevisions {
     main: DataUsageCacheRevision,
     backup: Option<DataUsageCacheRevision>,
     damaged_pages: DamagedPages,
+    verified_backup_pages: VerifiedBackupPages,
+    backup_retry_not_before: Option<Instant>,
 }
 
 // Admissions compare CAS tokens. A reader's local repair hint does not
@@ -557,6 +598,22 @@ pub struct DataUsageScanProgress {
     pub requested_plan: DataUsageScanPlanDigest,
 }
 
+impl DataUsageScanProgress {
+    /// Derive both the active sweep and its receipts from the plan on entry.
+    /// The requested plan can change across cycles while this walk continues.
+    pub(crate) fn downgrade_after_mutation(mut self, origin: Option<DataUsageScanPlanDigest>) -> Self {
+        // A second change may arrive on another replica under a newer request.
+        // Only a matching origin can identify an already downgraded sweep.
+        if origin.is_some_and(|plan| plan.unverified_after_mutation() == self.started_plan)
+            || self.requested_plan.unverified_after_mutation() == self.started_plan
+        {
+            return self;
+        }
+        self.started_plan = self.started_plan.unverified_after_mutation();
+        self
+    }
+}
+
 impl Serialize for DataUsageScanProgress {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(2))?;
@@ -703,7 +760,10 @@ impl DataUsageDurableProgress {
                 .zip(previous.identity)
                 .is_some_and(|(current, previous)| current.same_checkpoint_scope(&previous))
             || self.started_plan.is_none()
-            || self.started_plan != previous.started_plan
+            // A live mutation downgrades this same walk. The downgrade alone
+            // earns no turn: the position must still advance below.
+            || (self.started_plan != previous.started_plan
+                && self.started_plan != previous.started_plan.map(DataUsageScanPlanDigest::unverified_after_mutation))
         {
             return false;
         }
@@ -821,6 +881,15 @@ impl DataUsageCacheSource {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct DataUsageScanPlanDigest(pub [u8; 32]);
+
+impl DataUsageScanPlanDigest {
+    pub(crate) fn unverified_after_mutation(self) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"scanner-live-directory-mutation-v1");
+        hash.update(self.0);
+        Self(hash.finalize().into())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1046,6 +1115,9 @@ pub struct DataUsageCacheInfo {
     /// In-memory only: this partial stopped on admission pressure, not a failure.
     #[serde(skip)]
     pub scan_resource_deferred: bool,
+    /// In-memory only: this turn completed an EOF walk and recorded a fresh uncertified observation.
+    #[serde(skip)]
+    pub scan_observation_recorded_this_turn: bool,
     pub name: String,
     pub next_cycle: u64,
     pub last_update: Option<SystemTime>,
@@ -1058,6 +1130,8 @@ pub struct DataUsageCacheInfo {
     pub replication: Option<Arc<ReplicationConfig>>,
     #[serde(default)]
     pub failed_objects: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub orphan_erasure_objects: HashMap<String, u64>,
     #[serde(default)]
     pub scan_resume_after: Option<String>,
     #[serde(default)]
@@ -1153,6 +1227,10 @@ pub struct DataUsageCacheInfo {
     /// Original accepted-frontier measurement time; absent on legacy checkpoints.
     #[serde(default)]
     pub scan_coverage_measured_at: Option<u64>,
+    /// Original plan for recognizing repeated directory mutations across requests.
+    /// Older readers can ignore this hint: the mixed plan still prevents certification.
+    #[serde(default)]
+    pub scan_mutation_origin: Option<DataUsageScanPlanDigest>,
 }
 
 impl Serialize for DataUsageCacheInfo {
@@ -1174,6 +1252,7 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(self.scan_usage_watch.is_some())
             + usize::from(self.scan_coverage_receipt.is_some())
             + usize::from(self.scan_coverage_measured_at.is_some())
+            + usize::from(self.scan_mutation_origin.is_some())
             + usize::from(self.scan_coverage_digest.is_some())
             + usize::from(self.tier_registry_generation.is_some())
             + usize::from(!self.size_reconciliation.is_empty())
@@ -1187,7 +1266,8 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(!self.scan_bucket_incarnations.is_empty())
             + usize::from(self.scan_bucket_service.is_some())
             + usize::from(!self.scan_bucket_observations.is_empty())
-            + usize::from(!self.scan_bucket_value_origins.is_empty());
+            + usize::from(!self.scan_bucket_value_origins.is_empty())
+            + usize::from(!self.orphan_erasure_objects.is_empty());
         let mut state = serializer.serialize_map(Some(field_count))?;
         state.serialize_entry("name", &self.name)?;
         state.serialize_entry("next_cycle", &self.next_cycle)?;
@@ -1279,6 +1359,12 @@ impl Serialize for DataUsageCacheInfo {
         }
         if !self.scan_bucket_value_origins.is_empty() {
             state.serialize_entry("scan_bucket_value_origins", &self.scan_bucket_value_origins)?;
+        }
+        if let Some(origin) = self.scan_mutation_origin {
+            state.serialize_entry("scan_mutation_origin", &origin)?;
+        }
+        if !self.orphan_erasure_objects.is_empty() {
+            state.serialize_entry("orphan_erasure_objects", &self.orphan_erasure_objects)?;
         }
         state.end()
     }
@@ -1410,6 +1496,7 @@ impl DataUsageCache {
         self.info.scan_plan_digest = Some(scan_plan_digest);
         self.info.cache_key_format = DATA_USAGE_CACHE_KEY_FORMAT;
         self.info.snapshot_complete = false;
+        self.info.scan_observation_recorded_this_turn = false;
         if reusable {
             DataUsageCachePrepareOutcome::Reused
         } else {
@@ -1550,11 +1637,9 @@ impl DataUsageCache {
             return self.prepare_for_scan(name, next_cycle, leader_epoch, source, scan_plan_digest, true);
         }
         if reusable && (valid_cursor || self.has_validated_directory_position()) {
-            let reason = if self
-                .info
-                .scan_progress
-                .is_some_and(|progress| progress.started_plan != checkpoint_plan_digest)
-            {
+            let reason = if self.info.scan_progress.is_some_and(|progress| {
+                progress.started_plan != progress.requested_plan || progress.started_plan != checkpoint_plan_digest
+            }) {
                 "plan_changed"
             } else if bare_cursor {
                 "cursor_without_receipt"
@@ -1655,6 +1740,7 @@ impl DataUsageCache {
         self.info.tier_registry_generation = Some(identity.tier_registry_generation);
         self.info.scan_identity = Some(identity);
         self.info.snapshot_complete = false;
+        self.info.scan_observation_recorded_this_turn = false;
         if reusable && let Some((frontier, digest)) = frontier_receipt {
             if saved_identity != Some(identity) {
                 if self.seal_scan_frontier(Some(&frontier)).is_err() {
@@ -1672,12 +1758,21 @@ impl DataUsageCache {
         if let Some(progress) = &mut self.info.scan_progress
             && has_position
         {
-            progress.requested_plan = checkpoint_plan_digest;
+            // Once a resumed sweep becomes mixed, a later cycle returning to
+            // the starting plan digest (for example, re-acquiring a usage
+            // watch after a mutated cycle fell back to a dirty-generation
+            // plan) must keep the sweep mixed so persisted mixed directory
+            // checkpoints remain adoptable and EOF cannot certify an
+            // unverified span.
+            if progress.started_plan == progress.requested_plan || checkpoint_plan_digest != progress.started_plan {
+                progress.requested_plan = checkpoint_plan_digest;
+            }
         } else {
             self.info.scan_progress = Some(DataUsageScanProgress {
                 started_plan: checkpoint_plan_digest,
                 requested_plan: checkpoint_plan_digest,
             });
+            self.info.scan_mutation_origin = None;
             self.info.scan_resume_after = None;
             self.info.scan_checkpoint = None;
             self.info.scan_raw_enumeration_cursor = None;
@@ -1968,6 +2063,7 @@ impl DataUsageCache {
                 entry,
             },
         );
+        self.info.scan_observation_recorded_this_turn = true;
     }
 
     pub(crate) fn completed_bucket_observation(&self) -> Option<&DataUsageBucketObservation> {
@@ -2482,6 +2578,8 @@ impl DataUsageCache {
 
 mod display_progress;
 mod persistence;
+#[cfg(feature = "fuzzing")]
+pub(crate) use persistence::fuzz_usage_cache_pages;
 mod source_tree;
 
 #[derive(Default, Clone)]

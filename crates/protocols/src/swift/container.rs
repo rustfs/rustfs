@@ -992,6 +992,90 @@ pub async fn set_container_acl(
     Ok(())
 }
 
+/// Per-side container ACL update used by additive container POSTs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContainerAclPatch {
+    /// Leave the stored grant untouched.
+    Keep,
+    /// Remove the stored grant.
+    Clear,
+    /// Replace the stored grant with this header value.
+    Set(String),
+}
+
+fn apply_container_acl_patch(tagging: &mut Tagging, tag_key: &str, patch: &ContainerAclPatch) {
+    match patch {
+        ContainerAclPatch::Keep => {}
+        ContainerAclPatch::Clear => {
+            tagging.tag_set.retain(|tag| tag.key.as_deref() != Some(tag_key));
+        }
+        ContainerAclPatch::Set(value) => {
+            tagging.tag_set.retain(|tag| tag.key.as_deref() != Some(tag_key));
+            if !value.trim().is_empty() {
+                tagging.tag_set.push(Tag {
+                    key: Some(tag_key.to_string()),
+                    value: Some(value.clone()),
+                });
+            }
+        }
+    }
+}
+
+/// Atomically patch one or both container ACL tags while preserving all other tags.
+///
+/// The read-modify-write runs inside the bucket tagging update lock, so
+/// concurrent single-side ACL updates cannot drop each other's grants.
+pub(crate) async fn patch_container_acl(
+    account: &str,
+    container: &str,
+    read_patch: ContainerAclPatch,
+    write_patch: ContainerAclPatch,
+    credentials: &Credentials,
+) -> SwiftResult<()> {
+    use super::acl::ContainerAcl;
+
+    if let ContainerAclPatch::Set(read) = &read_patch {
+        ContainerAcl::parse_read(read)?;
+    }
+    if let ContainerAclPatch::Set(write) = &write_patch {
+        ContainerAcl::parse_write(write)?;
+    }
+
+    let project_id = validate_account_access(account, credentials)?;
+    validate_container_name(container)?;
+    let mapper = ContainerMapper::default();
+    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
+
+    let Some(store) = resolve_swift_object_store_handle() else {
+        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
+    };
+    store
+        .get_bucket_info(&bucket_name, &BucketOptions::default())
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
+                SwiftError::NotFound(format!("Container '{}' not found", container))
+            } else {
+                sanitize_storage_error("Container verification", e)
+            }
+        })?;
+
+    update_swift_bucket_tagging(bucket_name, |current| {
+        let mut tagging = current.cloned().unwrap_or_else(|| Tagging { tag_set: vec![] });
+        apply_container_acl_patch(&mut tagging, "swift-acl-read", &read_patch);
+        apply_container_acl_patch(&mut tagging, "swift-acl-write", &write_patch);
+        Ok(tagging)
+    })
+    .await?;
+
+    debug!(
+        "Patched ACLs for container {}/{}: read={:?}, write={:?}",
+        account, container, read_patch, write_patch
+    );
+
+    Ok(())
+}
+
 /// Get container ACLs
 ///
 /// Retrieves ACLs from S3 bucket tags and parses them.

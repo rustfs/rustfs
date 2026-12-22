@@ -29,7 +29,7 @@ use std::io::{Cursor, Error as IoError, ErrorKind};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicU32, Ordering},
 };
 use std::task::{Context, Poll};
@@ -79,6 +79,7 @@ use crate::store::init_format::save_format_file;
 
 const DST_DELETE_TX_DIR: &str = ".rustfs.sys/dst-del-tx";
 const DEFAULT_SIM_CAPACITY_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const DST_APPEND_DIRECTORY_SYNC_CACHE_LIMIT: usize = 4096;
 
 fn sim_to_io_err(err: SimErr) -> IoError {
     match err {
@@ -228,6 +229,7 @@ pub struct DstSimDisk {
     cas_lock: Arc<tokio::sync::Mutex<()>>,
     configured_capacity: Arc<RwLock<Option<u64>>>,
     multipart_proof_authority: Arc<RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>>,
+    append_directory_synced: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Debug for DstSimDisk {
@@ -303,6 +305,7 @@ impl DstSimDisk {
             cas_lock: Arc::new(tokio::sync::Mutex::new(())),
             configured_capacity: Arc::new(RwLock::new(None)),
             multipart_proof_authority: Arc::new(RwLock::new(None)),
+            append_directory_synced: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -359,10 +362,29 @@ impl DstSimDisk {
 
     pub fn crash_and_reboot(&self) {
         self.sim.crash_and_reboot();
+        self.append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub fn crash_and_reboot_alice(&self) {
         self.sim.crash_and_reboot_alice();
+        self.append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn invalidate_append_directory_synced(&self, rel_path: &str) {
+        let prefix = format!("{rel_path}/");
+        let mut synced = self
+            .append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !synced.is_empty() {
+            synced.retain(|cached| cached != rel_path && !cached.starts_with(&prefix));
+        }
     }
 
     pub fn inject_bitrot(&self, rel_path: &str) -> bool {
@@ -391,7 +413,7 @@ impl DstSimDisk {
                 .crash_registry
                 .take_if_armed_on_drive(point, &full_key, &self.node_id, self.disk_idx);
         if fired {
-            self.sim.crash_and_reboot();
+            self.crash_and_reboot();
             return Err(DiskError::FaultyDisk);
         }
         Ok(())
@@ -665,6 +687,7 @@ impl DstSimDisk {
             if self.sim.remove_dir_all(&cur).await.is_err() {
                 break;
             }
+            self.invalidate_append_directory_synced(&cur);
             let parent = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             if !parent.is_empty() {
                 let _ = self.sim.fsync_dir(parent).await;
@@ -932,6 +955,7 @@ impl DiskAPI for DstSimDisk {
                 return Err(DiskError::VolumeNotEmpty);
             }
         }
+        self.invalidate_append_directory_synced(vol);
         self.sim.remove_dir_all(vol).await.map_err(map_sim_err)?;
         self.sim.fsync_dir("").await.map_err(map_sim_err)?;
         Ok(())
@@ -1237,7 +1261,15 @@ impl DiskAPI for DstSimDisk {
                     self.save_delete_tx_record(volume, transaction, &rec).await?;
                 }
             }
-            DeleteRecoveryAction::AdoptHistoricalMarker { .. } => return Err(DiskError::UnsupportedDisk),
+            DeleteRecoveryAction::DiscardLegacyOnDisk { .. }
+            | DeleteRecoveryAction::DiscardLegacyGroupOnDisk { .. }
+            | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+            | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+            | DeleteRecoveryAction::RollbackMarkersAfterPurge { .. }
+            | DeleteRecoveryAction::FinishReplacedMarker { .. }
+            | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
+                return Err(DiskError::UnsupportedDisk);
+            }
             DeleteRecoveryAction::AdoptCommit { authority } => {
                 let (backup_xl, _, _, _) = self
                     .apply_delete_requests_to_live(volume, object, &authority.requests, false)
@@ -1877,6 +1909,7 @@ impl DiskAPI for DstSimDisk {
         self.ensure_online()?;
         self.ensure_volume_exists(volume).await?;
         let rel = join_vol_path(volume, path)?;
+        self.invalidate_append_directory_synced(&rel);
         let st = match self.sim.stat(&rel).await {
             Ok(st) => st,
             Err(SimErr::NotFound(_)) => return Err(DiskError::FileNotFound),
@@ -2076,6 +2109,34 @@ impl DiskAPI for DstSimDisk {
         self.ensure_volume_exists(volume).await?;
         let rel = join_vol_path(volume, path)?;
         self.write_durable_file(&rel, data).await
+    }
+
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        super::local::validate_append_scope(&self.virtual_root, &self.virtual_root, volume, path)?;
+        self.ensure_online()?;
+        self.ensure_volume_exists(volume).await?;
+        let rel = join_vol_path(volume, path)?;
+        let directories_synced = self
+            .append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&rel);
+        self.sim.append_file(&rel, data).await.map_err(map_sim_err)?;
+        self.check_crash_point(CrashPoint::AppendAfterWriteBeforeFsync, volume, path)?;
+        self.sim.fsync_file(&rel).await.map_err(map_sim_err)?;
+        if !directories_synced {
+            let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+            self.fsync_parent_chain(parent).await?;
+            let mut synced = self
+                .append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if synced.len() >= DST_APPEND_DIRECTORY_SYNC_CACHE_LIMIT {
+                synced.clear();
+            }
+            synced.insert(rel);
+        }
+        Ok(())
     }
 
     async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
@@ -2387,5 +2448,135 @@ mod tests {
         assert!(matches!(disk.make_volume("..").await, Err(DiskError::InvalidPath)));
         assert!(matches!(disk.make_volume("a/../b").await, Err(DiskError::InvalidPath)));
         assert!(matches!(DstSimDisk::delete_tx_path("../escape", tx), Err(DiskError::InvalidPath)));
+    }
+
+    #[tokio::test]
+    async fn append_file_synced_resyncs_recreated_chain_and_clears_cache_on_crash() {
+        let disk = DstSimDisk::new("node0", 0, 0, 0, 0x1357);
+        disk.make_volume("bkt").await.expect("make_volume");
+        let path = "a/b/segment.bin";
+        let rel = "bkt/a/b/segment.bin";
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"first"))
+            .await
+            .expect("first append");
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(rel)
+        );
+        disk.delete("bkt", path, DeleteOptions::default())
+            .await
+            .expect("delete segment and prune empty ancestors");
+        assert!(
+            !disk
+                .append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(rel),
+            "deleting and pruning the path must invalidate its synced directory cache"
+        );
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"second"))
+            .await
+            .expect("recreate segment after delete");
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_all("bkt", path).await.expect("recreated segment survives reboot"),
+            Bytes::from_static(b"second")
+        );
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "crash_and_reboot must invalidate the synced directory cache"
+        );
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"third"))
+            .await
+            .expect("append after crash");
+        disk.crash_and_reboot_alice();
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "crash_and_reboot_alice must invalidate the synced directory cache"
+        );
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"fourth"))
+            .await
+            .expect("append before injected crash point");
+        disk.crash_registry()
+            .arm_on_drive(CrashPoint::AppendAfterWriteBeforeFsync, path, "node0", 0);
+        assert!(matches!(
+            disk.append_file_synced("bkt", path, Bytes::from_static(b"crashed")).await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "crash point reboot must invalidate the synced directory cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn append_file_synced_models_append_paths_torn_tails_and_crash_points() {
+        let disk = DstSimDisk::new("node0", 0, 0, 0, 0x2468);
+        disk.make_volume("bkt").await.expect("make_volume");
+        disk.append_file_synced("bkt", "segment.bin", Bytes::from_static(b"head"))
+            .await
+            .expect("first append");
+        disk.append_file_synced("bkt", "segment.bin", Bytes::from_static(b"-tail"))
+            .await
+            .expect("second append");
+        assert_eq!(
+            disk.read_all("bkt", "segment.bin").await.expect("read appended segment"),
+            Bytes::from_static(b"head-tail")
+        );
+        assert!(matches!(
+            disk.append_file_synced(RUSTFS_META_MULTIPART_BUCKET, "part.1", Bytes::from_static(b"x"))
+                .await,
+            Err(DiskError::ConditionalDeleteConflict)
+        ));
+
+        disk.crash_registry()
+            .arm_on_drive(CrashPoint::AppendAfterWriteBeforeFsync, "crashed.bin", "node0", 0);
+        assert!(matches!(
+            disk.append_file_synced("bkt", "crashed.bin", Bytes::from_static(b"unsynced"))
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(matches!(disk.read_all("bkt", "crashed.bin").await, Err(DiskError::FileNotFound)));
+
+        disk.set_faults(DiskFaultConfig {
+            torn_write_prob: 1.0,
+            ..Default::default()
+        });
+        assert!(
+            disk.append_file_synced("bkt", "segment.bin", Bytes::from_static(b"-torn"))
+                .await
+                .is_err()
+        );
+        let torn = disk.read_all("bkt", "segment.bin").await.expect("read torn append");
+        assert!(torn.starts_with(b"head-tail"));
+        assert!(torn.len() > b"head-tail".len());
+        assert!(torn.len() < b"head-tail-torn".len());
+
+        assert!(
+            disk.append_file_synced("bkt", "retry.bin", Bytes::from_static(b"first"))
+                .await
+                .is_err()
+        );
+        disk.set_faults(DiskFaultConfig::default());
+        disk.append_file_synced("bkt", "retry.bin", Bytes::from_static(b"-second"))
+            .await
+            .expect("retry after failed creation should succeed");
+        disk.crash_and_reboot();
+        let retried = disk
+            .read_all("bkt", "retry.bin")
+            .await
+            .expect("acknowledged retry must survive reboot");
+        assert!(retried.ends_with(b"-second"));
     }
 }

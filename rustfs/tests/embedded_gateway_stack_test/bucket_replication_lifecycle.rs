@@ -598,10 +598,52 @@ fn gateway_lifecycle_put_preserves_responses_and_storage() {
 
 #[test]
 fn gateway_lifecycle_put_accepts_owned_configuration() {
+    const SCOPED: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>scoped</ID><Status>Enabled</Status>",
+        "<Filter><Prefix><![CDATA[logs/archive/]]></Prefix></Filter>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const EMPTY_FILTER: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>all</ID><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const MIXED: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
+        "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
+        "<Rule><ID>second</ID><Status>Disabled</Status><Filter/>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+
     with_stack(GATEWAY, |server| async move {
         create_bucket_in_the_store(WRITER_BUCKET).await;
         let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
+        assert_eq!(put_lifecycle(&client, WRITER_BUCKET, SCOPED).await, Ok(()));
+        assert!(
+            stored_lifecycle(WRITER_BUCKET)
+                .await
+                .contains("<Prefix>logs/archive/</Prefix>")
+        );
+        let empty_filter = aws_sdk_s3::types::LifecycleRuleFilter::builder().build();
+        for (document, id, count) in [(EMPTY_FILTER, "all", 1), (MIXED, "second", 2)] {
+            assert_eq!(put_lifecycle(&client, WRITER_BUCKET, document).await, Ok(()));
+            let saved = client
+                .get_bucket_lifecycle_configuration()
+                .bucket(WRITER_BUCKET)
+                .send()
+                .await
+                .expect("read back the explicit filter");
+            let rules = saved.rules();
+            assert_eq!(rules.len(), count);
+            let rule = rules.last().expect("a bucket-wide rule");
+            assert_eq!(rule.id(), Some(id));
+            assert_eq!(rule.filter(), Some(&empty_filter));
+            assert_eq!(rule.expiration().and_then(|expiration| expiration.days()), Some(30));
+            if let [first, _] = rules {
+                assert_eq!(first.id(), Some("first"));
+                assert_eq!(first.filter().and_then(|filter| filter.prefix()), Some("logs/"));
+            }
+        }
         server.shutdown().await;
     });
 }
@@ -639,16 +681,49 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         "<LifecycleConfiguration><Rule><ID>missing</ID><Status>Enabled</Status>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
     );
-    const MIXED: &str = concat!(
+    const MISSING_SECOND_SCOPE: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
         "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
         "<Rule><ID>second</ID><Status>Disabled</Status>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+
+    const INVALID_SECOND_FILTER: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
+        "<Expiration><Days>7</Days></Expiration></Rule>",
+        "<Rule><ID>second</ID><Status>Disabled</Status><Filter><And><Prefix>logs/</Prefix></And></Filter>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
     );
     const CONFLICT: &str = concat!(
         "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
         "<Expiration><Days>30</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>",
         "</Expiration></Rule></LifecycleConfiguration>"
+    );
+    const FRACTIONAL_DAYS: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>30.5</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const SPLIT_DAYS: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>30<![CDATA[.5]]></Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const SIZE_WITH_UNIT: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status>",
+        "<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const UNREADABLE_DATE: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Date>tomorrow</Date></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const DATE_WITH_SUFFIX: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Date>2031-01-01T00:00:00Z<![CDATA[.5]]></Date></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const MARKER_WITH_SUFFIX: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><ExpiredObjectDeleteMarker>true<![CDATA[x]]></ExpiredObjectDeleteMarker></Expiration>",
+        "</Rule></LifecycleConfiguration>"
     );
     const EXPLICIT_ALL: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>current</ID><Status>Enabled</Status><Filter/>",
@@ -662,9 +737,21 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
         let previous = lifecycle_xml_on_disk(WRITER_BUCKET).await;
         assert!(!previous.is_empty());
-        for document in [NO_SCOPE, MIXED, CONFLICT] {
+        for document in [
+            NO_SCOPE,
+            MISSING_SECOND_SCOPE,
+            TWO_PREDICATES,
+            INVALID_SECOND_FILTER,
+            MARKER_WITH_SUFFIX,
+            CONFLICT,
+        ] {
             let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
             assert_eq!(answer(result), refused("MalformedXML", 400));
+            assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
+        }
+        for document in [FRACTIONAL_DAYS, SIZE_WITH_UNIT, SPLIT_DAYS, UNREADABLE_DATE, DATE_WITH_SUFFIX] {
+            let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
+            assert_eq!(answer(result), refused("InvalidArgument", 400));
             assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
         }
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, EXPLICIT_ALL).await, Ok(()));

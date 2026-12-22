@@ -251,6 +251,8 @@ mod test_support;
 mod veeam_sosapi;
 
 pub(crate) use self::copy::open_prepared_copy_reader;
+#[cfg(not(test))]
+pub(crate) use self::delete::reject_bypass_governance_on_engine_bucket;
 #[cfg(test)]
 pub(crate) use self::delete::*;
 pub(crate) use self::extract::*;

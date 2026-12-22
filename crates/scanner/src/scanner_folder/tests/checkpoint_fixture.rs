@@ -25,6 +25,7 @@ pub(in crate::scanner_folder) mod deep_compacted;
 mod memory_budget;
 mod periodic_snapshot;
 mod segment_observation;
+mod stale_policy_cache;
 
 const CACHE_NAME: &str = "bucket/checkpoint-fixture.bin";
 const STATIC_OBJECTS: u64 = 24;
@@ -41,6 +42,7 @@ fn scan_options(scan_mode: HealScanMode) -> ScannerDiskScanOptions {
         prefix_scan_scope: None,
         checkpoint_tx: None,
         local_stop: None,
+        set_drive_count: None,
     }
 }
 
@@ -568,6 +570,105 @@ fn checkpoint_fixture_sweep_with_position_keeps_its_started_plan() {
         "a raw enumeration cursor is a position too"
     );
     assert!(raw_cursor.info.scan_plan_digest.is_none());
+}
+
+#[test]
+fn checkpoint_fixture_mixed_sweep_stays_mixed_when_plan_returns_to_started_plan() {
+    let (mut cache, identity) = bound_checkpoint();
+    let dirty_plan = DataUsageScanPlanDigest([48; 32]);
+    let dirty_plan_2 = DataUsageScanPlanDigest([49; 32]);
+
+    // Cycle 2: mutation fallback marks the resumed sweep mixed (PLAN -> dirty_plan).
+    assert_eq!(
+        cache.prepare_bucket_checkpoint_with_coverage("bucket", 12, 7, SOURCE, dirty_plan, dirty_plan, identity),
+        crate::DataUsageCachePrepareOutcome::Reused
+    );
+    assert_eq!(
+        cache.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: PLAN,
+            requested_plan: dirty_plan,
+        })
+    );
+
+    // Cycle 3: re-acquiring a usage watch returns checkpoint_plan_digest == PLAN.
+    // The resumed sweep already bridged a mutation and must stay mixed.
+    assert_eq!(
+        cache.prepare_bucket_checkpoint_with_coverage("bucket", 13, 7, SOURCE, PLAN, PLAN, identity),
+        crate::DataUsageCachePrepareOutcome::Reused
+    );
+    assert_eq!(
+        cache.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: PLAN,
+            requested_plan: dirty_plan,
+        }),
+        "returning to started_plan must not erase mixed coverage on a positioned sweep"
+    );
+    assert!(cache.info.scan_plan_digest.is_none());
+
+    // Cycle 4: a newer distinct dirty plan updates requested_plan while staying mixed.
+    assert_eq!(
+        cache.prepare_bucket_checkpoint_with_coverage("bucket", 14, 7, SOURCE, dirty_plan_2, dirty_plan_2, identity),
+        crate::DataUsageCachePrepareOutcome::Reused
+    );
+    assert_eq!(
+        cache.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: PLAN,
+            requested_plan: dirty_plan_2,
+        })
+    );
+
+    // A sweep that started without a watch (started_plan == dirty_plan) and later
+    // observed a watch plan also stays mixed if a subsequent cycle returns dirty_plan.
+    let mut no_watch_start = bound_checkpoint().0;
+    no_watch_start.info.scan_progress = Some(crate::DataUsageScanProgress {
+        started_plan: dirty_plan,
+        requested_plan: dirty_plan,
+    });
+    no_watch_start
+        .seal_scan_frontier(Some("bucket/static"))
+        .expect("seal frontier");
+    assert_eq!(
+        no_watch_start.prepare_bucket_checkpoint_with_coverage("bucket", 12, 7, SOURCE, PLAN, PLAN, identity),
+        crate::DataUsageCachePrepareOutcome::Reused
+    );
+    assert_eq!(
+        no_watch_start.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: dirty_plan,
+            requested_plan: PLAN,
+        })
+    );
+    assert_eq!(
+        no_watch_start.prepare_bucket_checkpoint_with_coverage("bucket", 13, 7, SOURCE, dirty_plan, dirty_plan, identity),
+        crate::DataUsageCachePrepareOutcome::Reused
+    );
+    assert_eq!(
+        no_watch_start.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: dirty_plan,
+            requested_plan: PLAN,
+        })
+    );
+
+    // Once the position is cleared (new sweep from scratch), returning to PLAN resets cleanly.
+    cache.info.scan_resume_after = None;
+    cache.info.scan_checkpoint = None;
+    cache.info.scan_coverage_receipt = None;
+    assert!(!cache.has_scan_position());
+    assert_eq!(
+        cache.prepare_bucket_checkpoint_with_coverage("bucket", 15, 7, SOURCE, PLAN, PLAN, identity),
+        crate::DataUsageCachePrepareOutcome::Reused
+    );
+    assert_eq!(
+        cache.info.scan_progress,
+        Some(crate::DataUsageScanProgress {
+            started_plan: PLAN,
+            requested_plan: PLAN,
+        })
+    );
 }
 
 #[test]
@@ -1510,6 +1611,7 @@ where
                     prefix_scan_scope: None,
                     checkpoint_tx: None,
                     local_stop: None,
+                    set_drive_count: None,
                 },
             )
             .await
@@ -1594,6 +1696,7 @@ where
                 prefix_scan_scope: None,
                 checkpoint_tx: None,
                 local_stop: None,
+                set_drive_count: None,
             },
         )
         .await;

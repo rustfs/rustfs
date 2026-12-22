@@ -1059,7 +1059,7 @@ async fn tampered_signature_returns_signature_does_not_match() -> Result<(), Box
     let signer = SigV4::new(&env);
     let mut headers = signer.sign("GET", &path, "", UNSIGNED_PAYLOAD);
 
-    // Flip bytes inside the Signature= hex without changing its length/shape.
+    // Change one hex digit even when the signature contains neither '0' nor 'a'.
     let marker = "Signature=";
     let idx = headers
         .authorization
@@ -1067,14 +1067,8 @@ async fn tampered_signature_returns_signature_does_not_match() -> Result<(), Box
         .expect("authorization must carry Signature=")
         + marker.len();
     let (head, sig) = headers.authorization.split_at(idx);
-    let tampered: String = sig
-        .chars()
-        .map(|c| match c {
-            '0' => 'f',
-            'a' => '0',
-            other => other,
-        })
-        .collect();
+    let mut tampered = sig.to_owned();
+    tampered.replace_range(..1, if sig.starts_with('0') { "f" } else { "0" });
     assert_ne!(sig, tampered, "tamper must actually change the signature hex");
     headers.authorization = format!("{head}{tampered}");
 

@@ -156,7 +156,7 @@ mod tests {
     use super::*;
     use rustfs_s3_types::EventName;
 
-    fn snapshot_with_mask(mask: u64) -> BucketRulesSnapshot<DynRulesContainer> {
+    fn snapshot_with_mask(mask: u128) -> BucketRulesSnapshot<DynRulesContainer> {
         BucketRulesSnapshot {
             event_mask: mask,
             rules: Arc::new(EmptyRules) as Arc<DynRulesContainer>,
