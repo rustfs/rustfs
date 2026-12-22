@@ -69,6 +69,7 @@ async fn kv_cache_round_trip(server: RustFSServer) {
         let error = created.expect_err("a build without KV support must refuse the binding");
         assert_eq!(refusal(&error), (Some("InvalidArgument".to_owned()), Some(400)));
         assert!(!bucket_exists_in_the_store(BUCKET).await);
+        server.shutdown().await;
         return;
     }
     created.expect("create an explicitly bound KV cache bucket");
@@ -109,4 +110,5 @@ async fn kv_cache_round_trip(server: RustFSServer) {
         assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{operation}");
         assert!(refused.text().await.expect("S3 error").contains("<Code>AccessDenied</Code>"));
     }
+    server.shutdown().await;
 }
