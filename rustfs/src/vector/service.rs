@@ -24,11 +24,11 @@ use crate::{
 
 use super::{
     engine::{
-        self, ManagedVectorObjects, ProjectedVector, QueryMatch, SearchConfiguration, VectorDatasetError, VectorEngine,
-        VectorEngineCache, VectorIndexMode, VectorIndexSpec, VectorIoLimits, VectorManifestError, VectorOperationContext,
-        VectorPrepareRequest, VectorProjection, VectorRecord, VectorSnapshot, VectorSnapshotOps as _,
-        decode_initialization_payload, default_catalog_format, encode_initialization_payload, index_from_catalog,
-        plan_initial_manifest, validate_record_keys,
+        self, LIST_VECTORS_MAX_PROCESSED_BYTES, ListVectorsMemoryBudget, ManagedVectorObjects, ProjectedVector, QueryMatch,
+        SearchConfiguration, VectorDatasetError, VectorEngine, VectorEngineCache, VectorIndexMode, VectorIndexSpec,
+        VectorIoLimits, VectorManifestError, VectorOperationContext, VectorPrepareRequest, VectorProjection, VectorRecord,
+        VectorSnapshot, VectorSnapshotOps as _, decode_initialization_payload, default_catalog_format,
+        encode_initialization_payload, index_from_catalog, plan_initial_manifest, validate_record_keys,
     },
     filter::{FilterError, ValidatedFilter},
     model::{VectorDistanceMetric, VectorInputError, validate_non_filterable_keys},
@@ -147,6 +147,7 @@ pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
     limits: VectorIoLimits,
     max_write_attempts: NonZeroUsize,
     numeric_proof_cache: Arc<VectorEngineCache>,
+    list_budget: Option<Arc<ListVectorsMemoryBudget>>,
     diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
 }
 
@@ -241,6 +242,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             limits,
             max_write_attempts,
             numeric_proof_cache: Arc::new(VectorEngineCache::default()),
+            list_budget: None,
             diagnostics: crate::table_catalog::global_vector_diagnostics(),
         }
     }
@@ -250,9 +252,21 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_list_budget(mut self, budget: Arc<ListVectorsMemoryBudget>) -> Self {
+        self.list_budget = Some(budget);
+        self
+    }
+
     pub(crate) fn with_diagnostics(mut self, diagnostics: Arc<crate::table_catalog::VectorDiagnostics>) -> Self {
         self.diagnostics = diagnostics;
         self
+    }
+
+    fn effective_list_budget(&self) -> Arc<ListVectorsMemoryBudget> {
+        self.list_budget
+            .clone()
+            .unwrap_or_else(|| self.numeric_proof_cache.list_vectors_budget())
     }
 
     pub(crate) fn execute<'a>(
@@ -719,26 +733,46 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             };
             let return_data = input.return_data.unwrap_or(false);
             let return_metadata = input.return_metadata.unwrap_or(false);
+            let projection = VectorProjection {
+                data: return_data,
+                metadata: return_metadata,
+            };
+            let list_budget = self.effective_list_budget();
+            let _page_permit = list_budget
+                .acquire_page(max_results, bound.index.dimension, projection)
+                .await
+                .map_err(|_| ProtocolError::new(ErrorCode::ServiceUnavailable, "Vector service is temporarily overloaded"))?;
             let mut stream = snapshot
-                .list_stream(
-                    offset,
-                    segments,
-                    VectorProjection {
-                        data: return_data,
-                        metadata: return_metadata,
-                    },
-                )
+                .list_metered_stream(offset, segments, projection, NonZeroUsize::new(max_results), Some(list_budget))
                 .await?;
             let mut processed_bytes = 0_usize;
-            let mut vectors = Vec::with_capacity(max_results);
+            let mut vectors = Vec::with_capacity(max_results.min(64));
             let mut more = false;
             'scan: while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
-                for row in batch {
+                for row_index in 0..batch.len() {
                     if vectors.len() == max_results {
                         more = true;
                         break 'scan;
                     }
-                    let vector = dto::ListOutputVector {
+                    let row_bytes = batch.row_processed_bytes(row_index)?;
+                    let next_bytes = processed_bytes
+                        .checked_add(row_bytes)
+                        .ok_or(VectorDatasetError::InvalidOffset)?;
+                    if next_bytes > LIST_VECTORS_MAX_PROCESSED_BYTES {
+                        if vectors.is_empty() {
+                            return Err(VectorServiceError::InvalidContext(
+                                "one vector exceeds the ListVectors processing budget",
+                            ));
+                        }
+                        more = true;
+                        break 'scan;
+                    }
+                    let row = batch.decode_row(row_index)?;
+                    processed_bytes = next_bytes;
+                    offset = offset
+                        .checked_add(u64::from(segments.get()))
+                        .ok_or(VectorDatasetError::InvalidOffset)?;
+                    vectors.push(dto::ListOutputVector {
                         key: row.key,
                         data: if return_data {
                             row.data.map(|float32| dto::VectorData { float32 })
@@ -750,32 +784,12 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                         } else {
                             None
                         },
-                    };
-                    let row_bytes = serde_json::to_vec(&vector)
-                        .map_err(|source| VectorServiceError::Bridge {
-                            operation: "measure ListVectors processed data",
-                            source: Box::new(source),
-                        })?
-                        .len();
-                    let next_bytes = processed_bytes
-                        .checked_add(row_bytes)
-                        .ok_or(VectorDatasetError::InvalidOffset)?;
-                    if next_bytes > 1024 * 1024 {
-                        if vectors.is_empty() {
-                            return Err(VectorServiceError::InvalidContext(
-                                "one vector exceeds the ListVectors processing budget",
-                            ));
-                        }
-                        more = true;
-                        break 'scan;
-                    }
-                    processed_bytes = next_bytes;
-                    offset = offset
-                        .checked_add(u64::from(segments.get()))
-                        .ok_or(VectorDatasetError::InvalidOffset)?;
-                    vectors.push(vector);
+                    });
                 }
+                drop(batch);
+                tokio::task::yield_now().await;
             }
+            drop(stream);
             let next_token = if more {
                 let session = match session {
                     Some(session) => session,

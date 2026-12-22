@@ -291,3 +291,473 @@ async fn list_pages_allow_dynamic_max_results_and_never_return_empty_segment_pag
     let expected: Vec<_> = (0..18).map(|ordinal| format!("seg-{ordinal:02}")).collect();
     assert_eq!(collected, expected);
 }
+
+#[tokio::test]
+async fn list_vectors_enforces_exact_sixty_mib_boundary_across_projections_dynamic_max_results_and_sixteen_segments() {
+    use crate::vector::engine::LIST_VECTORS_MAX_PROCESSED_BYTES;
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let fixture = catalog_fixture().await;
+        let mut context = service_request(&fixture);
+        // Dimension 256 => 1,024 B raw float32 data per vector.
+        let Request::CreateIndex(create) = &mut context.request else {
+            panic!("expected CreateIndex");
+        };
+        create.dimension = 256;
+        create.distance_metric = dto::DistanceMetric::Euclidean;
+        execute(&fixture, &context).await.expect("create 256-D index");
+
+        let vec_256: Vec<f32> = (0..256).map(|i| (i as f32) * 0.00390625).collect();
+        // Each 4-digit key `vec-XXXX` is 8 B; `{"private":"..."}` adds 14 B JSON wrapper.
+        // Setting blob_len = 98,282 yields exact 8 + 14 + 98,282 = 98,304 B (96 KiB) per record
+        // under (returnData=false, returnMetadata=true), and 640 * 98,304 == 62,914,560 == 60 MiB!
+        assert_eq!(640 * 98_304, LIST_VECTORS_MAX_PROCESSED_BYTES);
+        let base_blob = "p".repeat(98_282);
+
+        // Insert records 0..639 (639 * 98,304 = 62,816,256 B) plus record 639 at 98,303 B => 60 MiB - 1.
+        for chunk_start in (0..640_usize).step_by(80) {
+            let chunk_end = (chunk_start + 80).min(640);
+            let vectors = (chunk_start..chunk_end)
+                .map(|ordinal| {
+                    let payload = if ordinal == 639 {
+                        "p".repeat(98_281)
+                    } else {
+                        base_blob.clone()
+                    };
+                    dto::PutInputVector {
+                        key: format!("vec-{ordinal:04}"),
+                        data: dto::VectorData {
+                            float32: vec_256.clone(),
+                        },
+                        metadata: Some(serde_json::json!({ "private": payload })),
+                    }
+                })
+                .collect();
+            context.request = Request::PutVectors(dto::PutVectorsInput {
+                vector_bucket_name: Some("vectors".into()),
+                index_name: Some("service-index".into()),
+                index_arn: None,
+                vectors,
+            });
+            execute(&fixture, &context).await.expect("put 80-record batch");
+        }
+
+        let list_page = |ctx: &mut ServiceRequestFixture,
+                         max_results: Option<i32>,
+                         next_token: Option<String>,
+                         segment_count: Option<i32>,
+                         segment_index: Option<i32>,
+                         return_data: Option<bool>,
+                         return_metadata: Option<bool>| {
+            ctx.request = Request::ListVectors(dto::ListVectorsInput {
+                vector_bucket_name: Some("vectors".into()),
+                index_name: Some("service-index".into()),
+                index_arn: None,
+                max_results,
+                next_token,
+                segment_count,
+                segment_index,
+                return_data,
+                return_metadata,
+            });
+        };
+
+        // 1. 60 MiB - 1 (62,914,559 B) terminal: all 640 records fit on Page 1 with nextToken = None.
+        list_page(&mut context, Some(1000), None, None, None, Some(false), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(minus_one)) = execute(&fixture, &context).await.expect("60 MiB - 1")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(minus_one.vectors.len(), 640);
+        assert_eq!(minus_one.vectors.first().map(|v| v.key.as_str()), Some("vec-0000"));
+        assert_eq!(minus_one.vectors.last().map(|v| v.key.as_str()), Some("vec-0639"));
+        assert!(minus_one.next_token.is_none());
+
+        // 2. Exact 60 MiB (62,914,560 B) terminal: overwrite vec-0639 to 98,304 B -> still 1 page, nextToken = None.
+        context.request = Request::PutVectors(dto::PutVectorsInput {
+            vector_bucket_name: Some("vectors".into()),
+            index_name: Some("service-index".into()),
+            index_arn: None,
+            vectors: vec![dto::PutInputVector {
+                key: "vec-0639".into(),
+                data: dto::VectorData {
+                    float32: vec_256.clone(),
+                },
+                metadata: Some(serde_json::json!({ "private": base_blob })),
+            }],
+        });
+        execute(&fixture, &context).await.expect("overwrite vec-0639 to exact 60 MiB");
+
+        list_page(&mut context, Some(1000), None, None, None, Some(false), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(exact_terminal)) =
+            execute(&fixture, &context).await.expect("exact 60 MiB terminal")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(exact_terminal.vectors.len(), 640);
+        assert!(
+            exact_terminal.next_token.is_none(),
+            "exact 60 MiB terminal page must never emit a trailing nextToken"
+        );
+
+        // 3. Exact 60 MiB prefix followed by a 641st record -> Page 1 [640], Page 2 [1] starting at vec-0640.
+        context.request = Request::PutVectors(dto::PutVectorsInput {
+            vector_bucket_name: Some("vectors".into()),
+            index_name: Some("service-index".into()),
+            index_arn: None,
+            vectors: vec![dto::PutInputVector {
+                key: "vec-0640".into(),
+                data: dto::VectorData {
+                    float32: vec_256.clone(),
+                },
+                metadata: Some(serde_json::json!({ "private": "tail" })),
+            }],
+        });
+        execute(&fixture, &context).await.expect("append trailing vec-0640");
+
+        list_page(&mut context, Some(1000), None, None, None, Some(false), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(exact_p1)) =
+            execute(&fixture, &context).await.expect("exact 60 MiB page 1")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(exact_p1.vectors.len(), 640);
+        assert_eq!(exact_p1.vectors.last().map(|v| v.key.as_str()), Some("vec-0639"));
+        let tok = exact_p1
+            .next_token
+            .expect("trailing record after exact 60 MiB requires nextToken");
+
+        list_page(&mut context, Some(1000), Some(tok), None, None, Some(false), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(exact_p2)) =
+            execute(&fixture, &context).await.expect("exact 60 MiB page 2")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(exact_p2.vectors.len(), 1);
+        assert_eq!(exact_p2.vectors[0].key, "vec-0640");
+        assert!(exact_p2.next_token.is_none());
+
+        // 4. 60 MiB + 1 (62,914,561 B) single-byte overflow: remove vec-0640 and bump vec-0639 to 98,305 B -> [639, 1].
+        context.request = Request::DeleteVectors(dto::DeleteVectorsInput {
+            vector_bucket_name: Some("vectors".into()),
+            index_name: Some("service-index".into()),
+            index_arn: None,
+            keys: vec!["vec-0640".into()],
+        });
+        execute(&fixture, &context).await.expect("delete vec-0640");
+        context.request = Request::PutVectors(dto::PutVectorsInput {
+            vector_bucket_name: Some("vectors".into()),
+            index_name: Some("service-index".into()),
+            index_arn: None,
+            vectors: vec![dto::PutInputVector {
+                key: "vec-0639".into(),
+                data: dto::VectorData {
+                    float32: vec_256.clone(),
+                },
+                metadata: Some(serde_json::json!({ "private": "p".repeat(98_283) })),
+            }],
+        });
+        execute(&fixture, &context).await.expect("bump vec-0639 to 60 MiB + 1");
+
+        list_page(&mut context, Some(1000), None, None, None, Some(false), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(plus_p1)) =
+            execute(&fixture, &context).await.expect("60 MiB + 1 page 1")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(plus_p1.vectors.len(), 639);
+        assert_eq!(plus_p1.vectors.last().map(|v| v.key.as_str()), Some("vec-0638"));
+        let plus_tok = plus_p1.next_token.expect("60 MiB + 1 must emit nextToken");
+
+        list_page(&mut context, Some(1000), Some(plus_tok), None, None, Some(false), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(plus_p2)) =
+            execute(&fixture, &context).await.expect("60 MiB + 1 page 2")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(plus_p2.vectors.len(), 1);
+        assert_eq!(plus_p2.vectors[0].key, "vec-0639");
+        assert!(plus_p2.next_token.is_none());
+
+        // 5. Verify all 4 (returnData, returnMetadata) combinations on the 640-record >60 MiB dataset:
+        //    - (false, false) and (true, false) omit unprojected metadata and return all 640 records in 1 page;
+        //    - (true, true) includes 1,024 B vector data per row (99,328 B/row => 633 * 99,328 <= 60 MiB < 634 * 99,328) -> [633, 7].
+        for (rd, rm, expected_first_page) in [(false, false, 640_usize), (true, false, 640), (true, true, 633)] {
+            list_page(&mut context, Some(1000), None, None, None, Some(rd), Some(rm));
+            let VectorExecution::Complete(Response::ListVectors(p1)) =
+                execute(&fixture, &context).await.expect("projection page 1")
+            else {
+                panic!("ListVectors output");
+            };
+            assert_eq!(p1.vectors.len(), expected_first_page, "projection ({rd}, {rm}) first page");
+            assert!(
+                p1.vectors
+                    .iter()
+                    .all(|v| v.data.is_some() == rd && v.metadata.is_some() == rm)
+            );
+            if expected_first_page == 640 {
+                assert!(p1.next_token.is_none());
+            } else {
+                let tok = p1.next_token.expect("(true, true) must paginate at 633 rows");
+                list_page(&mut context, Some(1000), Some(tok), None, None, Some(rd), Some(rm));
+                let VectorExecution::Complete(Response::ListVectors(p2)) =
+                    execute(&fixture, &context).await.expect("projection page 2")
+                else {
+                    panic!("ListVectors output");
+                };
+                assert_eq!(p2.vectors.len(), 640 - expected_first_page);
+                assert_eq!(p2.vectors[0].key, "vec-0633");
+                assert!(p2.next_token.is_none());
+            }
+        }
+
+        // 6. Default maxResults (None -> 500) and dynamic maxResults [5 -> 1000 (hits 60 MiB at 633!) -> 50].
+        list_page(&mut context, None, None, None, None, Some(true), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(def_p1)) =
+            execute(&fixture, &context).await.expect("default 500 page 1")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(def_p1.vectors.len(), 500);
+        let def_tok = def_p1.next_token.expect("default 500 continuation");
+        list_page(&mut context, None, Some(def_tok), None, None, Some(true), Some(true));
+        let VectorExecution::Complete(Response::ListVectors(def_p2)) =
+            execute(&fixture, &context).await.expect("default 500 page 2")
+        else {
+            panic!("ListVectors output");
+        };
+        assert_eq!(def_p2.vectors.len(), 140);
+        assert!(def_p2.next_token.is_none());
+
+        let mut dyn_tok = None;
+        let mut dyn_counts = Vec::new();
+        let mut dyn_keys = Vec::new();
+        for req_max in [5, 1000, 50] {
+            list_page(&mut context, Some(req_max), dyn_tok, None, None, Some(true), Some(true));
+            let VectorExecution::Complete(Response::ListVectors(p)) =
+                execute(&fixture, &context).await.expect("dynamic maxResults page")
+            else {
+                panic!("ListVectors output");
+            };
+            dyn_counts.push(p.vectors.len());
+            dyn_keys.extend(p.vectors.into_iter().map(|v| v.key));
+            dyn_tok = p.next_token;
+        }
+        assert_eq!(dyn_counts, vec![5, 633, 2]);
+        assert!(dyn_tok.is_none());
+        assert_eq!(dyn_keys.len(), 640);
+
+        // 7. 16 parallel segments (segmentCount=16, segmentIndex=0..16) with multi-page maxResults=15:
+        //    pairwise disjoint, exact union == 640 keys, and terminal pages omit nextToken.
+        let expected_all: BTreeSet<String> = (0..640).map(|i| format!("vec-{i:04}")).collect();
+        let mut union_keys = BTreeSet::new();
+        for seg_idx in 0..16_i32 {
+            let mut seg_tok = None;
+            let mut seg_count = 0_usize;
+            loop {
+                list_page(&mut context, Some(15), seg_tok, Some(16), Some(seg_idx), Some(true), Some(true));
+                let VectorExecution::Complete(Response::ListVectors(p)) =
+                    execute(&fixture, &context).await.expect("16-segment page")
+                else {
+                    panic!("ListVectors output");
+                };
+                assert!(!p.vectors.is_empty());
+                assert!(p.vectors.len() <= 15);
+                seg_count += p.vectors.len();
+                for row in p.vectors {
+                    assert!(union_keys.insert(row.key), "16-segment scan produced duplicate key");
+                }
+                match p.next_token {
+                    Some(next) => seg_tok = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(seg_count, 40, "640 / 16 segments must yield 40 keys per segment");
+        }
+        assert_eq!(union_keys, expected_all);
+    })
+    .await
+    .expect("60 MiB boundary suite must complete within timeout");
+}
+
+#[tokio::test]
+async fn list_vectors_bounds_concurrent_large_page_memory_and_releases_on_mid_stream_cancellation() {
+    use crate::vector::engine::ListVectorsMemoryBudget;
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let fixture = catalog_fixture().await;
+        let mut setup = service_request(&fixture);
+        execute(&fixture, &setup).await.expect("create index");
+
+        setup.request = Request::PutVectors(dto::PutVectorsInput {
+            vector_bucket_name: Some("vectors".into()),
+            index_name: Some("service-index".into()),
+            index_arn: None,
+            vectors: (0..48)
+                .map(|i| dto::PutInputVector {
+                    key: format!("mem-{i:03}"),
+                    data: dto::VectorData {
+                        float32: vec![1.0, 2.0, 3.0],
+                    },
+                    metadata: Some(serde_json::json!({ "private": "m".repeat(32 * 1024) })),
+                })
+                .collect(),
+        });
+        execute(&fixture, &setup)
+            .await
+            .expect("populate 48 records (3 metadata batches of 16)");
+
+        let make_list_ctx = || {
+            let mut ctx = setup.clone();
+            ctx.request = Request::ListVectors(dto::ListVectorsInput {
+                vector_bucket_name: Some("vectors".into()),
+                index_name: Some("service-index".into()),
+                index_arn: None,
+                max_results: Some(1000),
+                next_token: None,
+                segment_count: None,
+                segment_index: None,
+                return_data: Some(true),
+                return_metadata: Some(true),
+            });
+            ctx
+        };
+
+        // 1. Mid-stream cancellation via `tokio::select!` immediately releases permit, stream, and Arrow batch buffers.
+        let cancel_budget = Arc::new(ListVectorsMemoryBudget::new(NonZeroUsize::new(128 * 1024 * 1024).expect("nonzero")));
+        let entered_batch_1 = Arc::new(tokio::sync::Notify::new());
+        let hold_batch_1 = Arc::new(tokio::sync::Notify::new());
+        {
+            let entered = Arc::clone(&entered_batch_1);
+            let hold = Arc::clone(&hold_batch_1);
+            cancel_budget.set_batch_hook(move |ordinal| {
+                let entered = Arc::clone(&entered);
+                let hold = Arc::clone(&hold);
+                Box::pin(async move {
+                    if ordinal == 1 {
+                        entered.notify_one();
+                        hold.notified().await;
+                    }
+                })
+            });
+        }
+        let service = index_service(&fixture).with_list_budget(Arc::clone(&cancel_budget));
+        let cancel_ctx = make_list_ctx();
+        {
+            let mut in_flight = service.execute(&cancel_ctx);
+            tokio::select! {
+                _ = &mut in_flight => panic!("ListVectors must pause on batch 1 hook"),
+                _ = entered_batch_1.notified() => {}
+            }
+            assert_eq!(cancel_budget.active_requests(), 1);
+            assert_eq!(cancel_budget.active_streams(), 1);
+            assert!(cancel_budget.reserved_bytes() > 0);
+            assert!(cancel_budget.live_arrow_batch_bytes() > 0);
+        }
+        // Future dropped upon leaving block: every resource must already be 0 with zero sleeps.
+        cancel_budget.clear_batch_hook();
+        assert_eq!(cancel_budget.active_requests(), 0);
+        assert_eq!(cancel_budget.active_streams(), 0);
+        assert_eq!(cancel_budget.reserved_bytes(), 0);
+        assert_eq!(cancel_budget.live_arrow_batch_bytes(), 0);
+
+        // 2. Concurrent large-page requests respect the 128 MiB pool (at most 2 x 64 MiB active simultaneously).
+        let conc_budget = Arc::new(ListVectorsMemoryBudget::new(NonZeroUsize::new(128 * 1024 * 1024).expect("nonzero")));
+        let first_two_in_batch = Arc::new(tokio::sync::Notify::new());
+        let release_gate = Arc::new(tokio::sync::Notify::new());
+        let arrived = Arc::new(AtomicUsize::new(0));
+        {
+            let arrived = Arc::clone(&arrived);
+            let first_two = Arc::clone(&first_two_in_batch);
+            let release = Arc::clone(&release_gate);
+            conc_budget.set_batch_hook(move |ordinal| {
+                let arrived = Arc::clone(&arrived);
+                let first_two = Arc::clone(&first_two);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    if ordinal == 0 {
+                        let n = arrived.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n == 2 {
+                            first_two.notify_one();
+                        }
+                        if n <= 2 {
+                            release.notified().await;
+                        }
+                    }
+                })
+            });
+        }
+
+        let shared_service = Arc::new(index_service(&fixture).with_list_budget(Arc::clone(&conc_budget)));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let svc = Arc::clone(&shared_service);
+            let ctx = make_list_ctx();
+            handles.push(tokio::spawn(async move {
+                let VectorExecution::Complete(Response::ListVectors(out)) =
+                    svc.execute(&ctx).await.expect("concurrent ListVectors")
+                else {
+                    panic!("expected ListVectors");
+                };
+                out.vectors.len()
+            }));
+        }
+
+        first_two_in_batch.notified().await;
+        // Let tasks 3..6 contend on the semaphore before releasing the first 2.
+        tokio::task::yield_now().await;
+        assert_eq!(conc_budget.active_requests(), 2);
+        assert!(conc_budget.active_streams() <= 2);
+        assert!(conc_budget.reserved_bytes() <= 128 * 1024 * 1024);
+
+        release_gate.notify_waiters();
+        for handle in handles {
+            assert_eq!(handle.await.expect("join concurrent ListVectors"), 48);
+        }
+        conc_budget.clear_batch_hook();
+        assert_eq!(conc_budget.peak_active_requests(), 2);
+        assert!(conc_budget.peak_reserved_bytes() <= 128 * 1024 * 1024);
+        assert!(
+            conc_budget.peak_arrow_batch_bytes() < 16 * 1024 * 1024,
+            "Arrow batches stayed bounded at {} B",
+            conc_budget.peak_arrow_batch_bytes()
+        );
+        assert_eq!(conc_budget.active_requests(), 0);
+        assert_eq!(conc_budget.active_streams(), 0);
+        assert_eq!(conc_budget.reserved_bytes(), 0);
+        assert_eq!(conc_budget.live_arrow_batch_bytes(), 0);
+
+        // 3. Sustained saturation past acquire_timeout surfaces 503 ServiceUnavailable and recovers on release.
+        let tight_budget = Arc::new(
+            ListVectorsMemoryBudget::new(NonZeroUsize::new(64 * 1024 * 1024).expect("nonzero"))
+                .with_acquire_timeout(Duration::from_millis(40)),
+        );
+        let held_permit = tight_budget
+            .acquire_bytes(64 * 1024 * 1024)
+            .await
+            .expect("saturate tight budget");
+        let tight_service = index_service(&fixture).with_list_budget(Arc::clone(&tight_budget));
+        let overloaded_ctx = make_list_ctx();
+        let overloaded = tight_service.execute(&overloaded_ctx).await;
+        assert!(matches!(
+            overloaded,
+            Err(VectorServiceError::Protocol(err)) if err.code() == ErrorCode::ServiceUnavailable
+        ));
+        drop(held_permit);
+        let VectorExecution::Complete(Response::ListVectors(recovered)) = tight_service
+            .execute(&overloaded_ctx)
+            .await
+            .expect("recover after permit drop")
+        else {
+            panic!("expected ListVectors recovery");
+        };
+        assert_eq!(recovered.vectors.len(), 48);
+    })
+    .await
+    .expect("concurrency and cancellation test must complete within timeout");
+}

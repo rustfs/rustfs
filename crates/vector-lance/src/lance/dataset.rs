@@ -51,6 +51,7 @@ use super::{
     LanceManifestError, VectorIndexManifestSpec,
     files::KEY_BTREE_INDEX_NAME,
     filter::filter_expr,
+    list_budget::{ArrowBatchAllocationGuard, ListVectorsMemoryBudget, guard_list_stream},
     schema::{
         FILTER_METADATA_COLUMN, KEY_COLUMN, PAYLOAD_METADATA_COLUMN, TEXT_TERMS_COLUMN, VECTOR_COLUMN, arrow_vector_schema,
     },
@@ -287,6 +288,129 @@ pub(super) fn record_batch(records: &[VectorRecord], index: &VectorIndexManifest
 }
 
 type VectorBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>;
+type MeteredVectorBatchStream = BoxStream<'static, Result<MeteredVectorBatch, DatasetError>>;
+
+const LIST_METADATA_BATCH_ROWS: usize = 16;
+const LIST_DATA_BATCH_ROWS: usize = 64;
+const LIST_KEY_BATCH_ROWS: usize = 256;
+const LIST_BATCH_SIZE_BYTES: u64 = 2 * 1024 * 1024;
+const LIST_IO_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Bounded Arrow `RecordBatch` cursor supporting O(1) per-row processed-byte metering
+/// and on-demand single-row decoding without upfront whole-batch JSON materialization.
+pub struct MeteredVectorBatch {
+    batch: RecordBatch,
+    projection: VectorProjection,
+    _allocation: Option<ArrowBatchAllocationGuard>,
+}
+
+impl MeteredVectorBatch {
+    pub(super) fn try_new(
+        batch: RecordBatch,
+        projection: VectorProjection,
+        budget: Option<&Arc<ListVectorsMemoryBudget>>,
+    ) -> Result<Self, DatasetError> {
+        let _ = required_array::<StringArray>(&batch, KEY_COLUMN)?;
+        if projection.data {
+            let vectors = required_array::<FixedSizeListArray>(&batch, VECTOR_COLUMN)?;
+            if vectors
+                .values()
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .is_none_or(|values| values.null_count() != 0)
+            {
+                return Err(DatasetError::InvalidColumn { column: VECTOR_COLUMN });
+            }
+        }
+        if projection.metadata {
+            let _ = batch
+                .column_by_name(FILTER_METADATA_COLUMN)
+                .ok_or(DatasetError::InvalidColumn {
+                    column: FILTER_METADATA_COLUMN,
+                })?;
+            let _ = batch
+                .column_by_name(PAYLOAD_METADATA_COLUMN)
+                .ok_or(DatasetError::InvalidColumn {
+                    column: PAYLOAD_METADATA_COLUMN,
+                })?;
+        }
+        let allocation = budget.map(|pool| pool.track_arrow_batch(batch.get_array_memory_size()));
+        Ok(Self {
+            batch,
+            projection,
+            _allocation: allocation,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.batch.num_rows()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.batch.num_rows() == 0
+    }
+
+    pub fn array_memory_size(&self) -> usize {
+        self.batch.get_array_memory_size()
+    }
+
+    /// Computes the raw dataset bytes processed across the projected columns for `row`
+    /// directly from Arrow buffers without JSON parsing or serialization.
+    pub fn row_processed_bytes(&self, row: usize) -> Result<usize, DatasetError> {
+        if row >= self.batch.num_rows() {
+            return Err(DatasetError::InvalidOffset);
+        }
+        let keys = required_array::<StringArray>(&self.batch, KEY_COLUMN)?;
+        let mut total = keys.value(row).len();
+        if self.projection.data {
+            let vectors = required_array::<FixedSizeListArray>(&self.batch, VECTOR_COLUMN)?;
+            let values = vectors.value(row);
+            let values = values
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
+            if values.null_count() != 0 {
+                return Err(DatasetError::InvalidColumn { column: VECTOR_COLUMN });
+            }
+            let vector_bytes = values
+                .len()
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or(DatasetError::InvalidOffset)?;
+            total = total.checked_add(vector_bytes).ok_or(DatasetError::InvalidOffset)?;
+        }
+        if self.projection.metadata {
+            let filter_col = self
+                .batch
+                .column_by_name(FILTER_METADATA_COLUMN)
+                .ok_or(DatasetError::InvalidColumn {
+                    column: FILTER_METADATA_COLUMN,
+                })?;
+            let payload_col = self
+                .batch
+                .column_by_name(PAYLOAD_METADATA_COLUMN)
+                .ok_or(DatasetError::InvalidColumn {
+                    column: PAYLOAD_METADATA_COLUMN,
+                })?;
+            if let Some(filter_bytes) = array_json_bytes(filter_col, row, FILTER_METADATA_COLUMN)? {
+                total = total.checked_add(filter_bytes.len()).ok_or(DatasetError::InvalidOffset)?;
+            }
+            if let Some(payload_bytes) = array_json_bytes(payload_col, row, PAYLOAD_METADATA_COLUMN)? {
+                total = total.checked_add(payload_bytes.len()).ok_or(DatasetError::InvalidOffset)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Decodes a single projected row after it has been admitted within the page budget.
+    pub fn decode_row(&self, row: usize) -> Result<ProjectedVector, DatasetError> {
+        decode_single_row(&self.batch, self.projection, row)
+    }
+
+    /// Decodes all rows in this batch.
+    pub fn decode_all(&self) -> Result<Vec<ProjectedVector>, DatasetError> {
+        decode_records(&self.batch, self.projection)
+    }
+}
 
 pub(super) fn put(
     dataset: Arc<Dataset>,
@@ -581,6 +705,121 @@ pub(super) fn get_with_observation<'a>(
     })
 }
 
+fn list_batch_row_target(projection: VectorProjection, max_segment_rows: Option<usize>) -> usize {
+    let base = if projection.metadata {
+        LIST_METADATA_BATCH_ROWS
+    } else if projection.data {
+        LIST_DATA_BATCH_ROWS
+    } else {
+        LIST_KEY_BATCH_ROWS
+    };
+    max_segment_rows.map_or(base, |cap| base.min(cap)).max(1)
+}
+
+pub(super) fn list_metered_stream<'a>(
+    dataset: &'a Dataset,
+    offset: u64,
+    stride: NonZeroU8,
+    projection: VectorProjection,
+    max_rows: Option<NonZeroUsize>,
+    budget: Option<Arc<ListVectorsMemoryBudget>>,
+) -> BoxFuture<'a, Result<MeteredVectorBatchStream, DatasetError>> {
+    Box::pin(async move {
+        let offset = i64::try_from(offset).map_err(|_| DatasetError::InvalidOffset)?;
+        let stride_usize = usize::from(stride.get());
+        // Inspect at most `max_rows + 1` rows in this segment so `ListVectors` never scans
+        // beyond the page boundary plus one lookahead row for `nextToken` detection.
+        let max_segment_rows = max_rows
+            .map(|limit| limit.get().checked_add(1).ok_or(DatasetError::InvalidOffset))
+            .transpose()?;
+        let scan_limit = match max_rows {
+            Some(limit) => {
+                let rows = limit
+                    .get()
+                    .checked_mul(stride_usize)
+                    .and_then(|product| product.checked_add(1))
+                    .ok_or(DatasetError::InvalidOffset)?;
+                Some(i64::try_from(rows).map_err(|_| DatasetError::InvalidOffset)?)
+            }
+            None => None,
+        };
+        let target_rows = list_batch_row_target(projection, max_segment_rows);
+        let stream_guard = budget.as_ref().map(ListVectorsMemoryBudget::track_stream);
+
+        let mut scanner = dataset.scan();
+        scanner
+            .scan_in_order(true)
+            .use_scalar_index(false)
+            .batch_size(target_rows)
+            .batch_size_bytes(LIST_BATCH_SIZE_BYTES)
+            .batch_readahead(1)
+            .fragment_readahead(1)
+            .io_buffer_size(LIST_IO_BUFFER_BYTES)
+            .limit(scan_limit, Some(offset))?;
+        if stride_usize > 1 {
+            // Scan live row IDs in snapshot order, then fetch the requested columns only for this segment
+            // in bounded chunks so large metadata rows are never materialized all at once.
+            let id_batch_rows = target_rows.saturating_mul(stride_usize).max(stride_usize);
+            scanner.empty_project()?.with_row_id().batch_size(id_batch_rows);
+            let stream = scanner.try_into_stream().await?;
+            let dataset = dataset.clone();
+            let mut skip = 0;
+            let mut batch_ordinal = 0_usize;
+            let inner = stream
+                .map(move |batch| {
+                    let batch = batch?;
+                    let ids = required_array::<UInt64Array>(&batch, "_rowid")?;
+                    let selected: Vec<u64> = (skip..ids.len()).step_by(stride_usize).map(|row| ids.value(row)).collect();
+                    skip = (skip + stride_usize - ids.len() % stride_usize) % stride_usize;
+                    let chunks: Vec<Result<Vec<u64>, DatasetError>> =
+                        selected.chunks(target_rows).map(|chunk| Ok(chunk.to_vec())).collect();
+                    Ok::<_, DatasetError>(futures::stream::iter(chunks))
+                })
+                .try_flatten()
+                .and_then(move |ids| {
+                    let dataset = dataset.clone();
+                    let budget = budget.clone();
+                    let ordinal = batch_ordinal;
+                    batch_ordinal = batch_ordinal.saturating_add(1);
+                    async move {
+                        let metered = take_metered_rows(&dataset, &ids, projection, budget.as_ref()).await?;
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Some(pool) = &budget {
+                            pool.run_batch_hook(ordinal).await;
+                        }
+                        #[cfg(not(any(test, feature = "test-support")))]
+                        let _ = ordinal;
+                        Ok(metered)
+                    }
+                })
+                .boxed();
+            return Ok(guard_list_stream(inner, stream_guard));
+        }
+        scanner.project(&projection.columns())?;
+        let stream = scanner.try_into_stream().await?;
+        let mut batch_ordinal = 0_usize;
+        let inner = stream
+            .map_err(DatasetError::from)
+            .and_then(move |batch| {
+                let budget = budget.clone();
+                let ordinal = batch_ordinal;
+                batch_ordinal = batch_ordinal.saturating_add(1);
+                async move {
+                    let metered = MeteredVectorBatch::try_new(batch, projection, budget.as_ref())?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(pool) = &budget {
+                        pool.run_batch_hook(ordinal).await;
+                    }
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    let _ = ordinal;
+                    Ok(metered)
+                }
+            })
+            .boxed();
+        Ok(guard_list_stream(inner, stream_guard))
+    })
+}
+
 pub(super) fn list_stream<'a>(
     dataset: &'a Dataset,
     offset: u64,
@@ -588,52 +827,8 @@ pub(super) fn list_stream<'a>(
     projection: VectorProjection,
 ) -> BoxFuture<'a, Result<VectorBatchStream, DatasetError>> {
     Box::pin(async move {
-        let offset = i64::try_from(offset).map_err(|_| DatasetError::InvalidOffset)?;
-        let mut scanner = dataset.scan();
-        scanner
-            .scan_in_order(true)
-            .use_scalar_index(false)
-            .batch_size(256)
-            .batch_size_bytes(4 * 1024 * 1024)
-            .batch_readahead(1)
-            .fragment_readahead(1)
-            .io_buffer_size(8 * 1024 * 1024)
-            .limit(None, Some(offset))?;
-        let stride = usize::from(stride.get());
-        if stride > 1 {
-            // Scan live row IDs in snapshot order, then fetch the requested columns only for this segment.
-            let projected_rows = if projection.metadata {
-                8
-            } else if projection.data {
-                64
-            } else {
-                256
-            };
-            scanner.empty_project()?.with_row_id().batch_size(projected_rows * stride);
-            let stream = scanner.try_into_stream().await?;
-            let dataset = dataset.clone();
-            let mut skip = 0;
-            return Ok(stream
-                .map(move |batch| {
-                    let batch = batch?;
-                    let ids = required_array::<UInt64Array>(&batch, "_rowid")?;
-                    let selected: Vec<u64> = (skip..ids.len()).step_by(stride).map(|row| ids.value(row)).collect();
-                    skip = (skip + stride - ids.len() % stride) % stride;
-                    Ok::<_, DatasetError>(selected)
-                })
-                .try_filter(|ids| std::future::ready(!ids.is_empty()))
-                .and_then(move |ids| {
-                    let dataset = dataset.clone();
-                    async move { take_rows(&dataset, &ids, projection).await }
-                })
-                .boxed());
-        }
-        scanner.project(&projection.columns())?;
-        let stream = scanner.try_into_stream().await?;
-        Ok(stream
-            .map_err(DatasetError::from)
-            .and_then(move |batch| std::future::ready(decode_records(&batch, projection)))
-            .boxed())
+        let stream = list_metered_stream(dataset, offset, stride, projection, None, None).await?;
+        Ok(stream.and_then(|batch| std::future::ready(batch.decode_all())).boxed())
     })
 }
 
@@ -863,6 +1058,19 @@ pub(super) fn take_rows<'a>(
     })
 }
 
+fn take_metered_rows<'a>(
+    dataset: &'a Dataset,
+    row_ids: &'a [u64],
+    projection: VectorProjection,
+    budget: Option<&'a Arc<ListVectorsMemoryBudget>>,
+) -> BoxFuture<'a, Result<MeteredVectorBatch, DatasetError>> {
+    Box::pin(async move {
+        let projection_request = ProjectionRequest::from_columns(projection.columns(), dataset.schema());
+        let batch = dataset.take_rows(row_ids, projection_request).await?;
+        MeteredVectorBatch::try_new(batch, projection, budget)
+    })
+}
+
 /// Build and execute a Lance `Scanner` physical plan while retaining the root `ExecutionPlan`
 /// handle so [`plan_dataset_rows_read`] can read operator-level row counters even when a filter
 /// discards rows before output or a caller stops consuming the stream early.
@@ -958,53 +1166,50 @@ pub(super) fn required_array<'a, T: Array + 'static>(
     Ok(values)
 }
 
-fn decode_records(batch: &RecordBatch, projection: VectorProjection) -> Result<Vec<ProjectedVector>, DatasetError> {
+fn decode_single_row(batch: &RecordBatch, projection: VectorProjection, row: usize) -> Result<ProjectedVector, DatasetError> {
+    if row >= batch.num_rows() {
+        return Err(DatasetError::InvalidOffset);
+    }
     let keys = required_array::<StringArray>(batch, KEY_COLUMN)?;
-    let vectors = projection
-        .data
-        .then(|| required_array::<FixedSizeListArray>(batch, VECTOR_COLUMN))
-        .transpose()?;
-    let metadata_columns = projection
-        .metadata
-        .then(|| {
-            let filter_col = batch
-                .column_by_name(FILTER_METADATA_COLUMN)
-                .ok_or(DatasetError::InvalidColumn {
-                    column: FILTER_METADATA_COLUMN,
-                })?;
-            let payload_col = batch
-                .column_by_name(PAYLOAD_METADATA_COLUMN)
-                .ok_or(DatasetError::InvalidColumn {
-                    column: PAYLOAD_METADATA_COLUMN,
-                })?;
-            Ok::<_, DatasetError>((filter_col, payload_col))
-        })
-        .transpose()?;
+    let data = if projection.data {
+        let vectors = required_array::<FixedSizeListArray>(batch, VECTOR_COLUMN)?;
+        let values = vectors.value(row);
+        let values = values
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
+        if values.null_count() != 0 || values.values().iter().any(|value| !value.is_finite()) {
+            return Err(DatasetError::InvalidColumn { column: VECTOR_COLUMN });
+        }
+        Some(values.values().to_vec())
+    } else {
+        None
+    };
+    let metadata = if projection.metadata {
+        let filter_col = batch
+            .column_by_name(FILTER_METADATA_COLUMN)
+            .ok_or(DatasetError::InvalidColumn {
+                column: FILTER_METADATA_COLUMN,
+            })?;
+        let payload_col = batch
+            .column_by_name(PAYLOAD_METADATA_COLUMN)
+            .ok_or(DatasetError::InvalidColumn {
+                column: PAYLOAD_METADATA_COLUMN,
+            })?;
+        decode_record_metadata(filter_col, payload_col, row)?
+    } else {
+        None
+    };
+    Ok(ProjectedVector {
+        key: keys.value(row).to_string(),
+        data,
+        metadata,
+    })
+}
+
+fn decode_records(batch: &RecordBatch, projection: VectorProjection) -> Result<Vec<ProjectedVector>, DatasetError> {
     (0..batch.num_rows())
-        .map(|row| {
-            let data = vectors
-                .map(|vectors| {
-                    let values = vectors.value(row);
-                    let values = values
-                        .as_any()
-                        .downcast_ref::<Float32Array>()
-                        .ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
-                    if values.null_count() != 0 || values.values().iter().any(|value| !value.is_finite()) {
-                        return Err(DatasetError::InvalidColumn { column: VECTOR_COLUMN });
-                    }
-                    Ok(values.values().to_vec())
-                })
-                .transpose()?;
-            let metadata = metadata_columns
-                .map(|(filter_col, payload_col)| decode_record_metadata(filter_col, payload_col, row))
-                .transpose()?
-                .flatten();
-            Ok(ProjectedVector {
-                key: keys.value(row).to_string(),
-                data,
-                metadata,
-            })
-        })
+        .map(|row| decode_single_row(batch, projection, row))
         .collect()
 }
 
@@ -2500,5 +2705,233 @@ mod unit_tests {
         let (emptied_get, emptied_key_used) = get_with_observation(&emptied, &lookup_keys, proj).await.unwrap();
         assert!(emptied_get.is_empty());
         assert!(!emptied_key_used);
+    }
+
+    #[test]
+    fn metered_vector_batch_matches_exact_projected_column_bytes_and_skips_unconsumed_rows() {
+        let spec = test_spec(&["blob"]);
+        let filter_only = json!({"genre": "sci-fi", "seq": 1}).as_object().expect("object").clone();
+        let payload_only = json!({"blob": "p".repeat(1024)}).as_object().expect("object").clone();
+        let mixed = json!({"genre": "drama", "blob": "m".repeat(2048)})
+            .as_object()
+            .expect("object")
+            .clone();
+        let records = vec![
+            VectorRecord {
+                key: "k-none".into(),
+                data: vec![1.0, 0.0, 0.0],
+                metadata: None,
+            },
+            VectorRecord {
+                key: "k-empty".into(),
+                data: vec![0.0, 1.0, 0.0],
+                metadata: Some(Map::new()),
+            },
+            VectorRecord {
+                key: "k-filter".into(),
+                data: vec![0.0, 0.0, 1.0],
+                metadata: Some(filter_only.clone()),
+            },
+            VectorRecord {
+                key: "k-payload".into(),
+                data: vec![1.0, 1.0, 0.0],
+                metadata: Some(payload_only.clone()),
+            },
+            VectorRecord {
+                key: "k-mixed".into(),
+                data: vec![0.0, 1.0, 1.0],
+                metadata: Some(mixed),
+            },
+        ];
+        let batch = record_batch(&records, &spec).expect("encode batch");
+
+        let expected_meta_bytes = [
+            0_usize,
+            2,
+            serde_json::to_vec(&filter_only).expect("filter json").len(),
+            serde_json::to_vec(&payload_only).expect("payload json").len(),
+            serde_json::to_vec(&json!({"genre": "drama"})).expect("mixed filter").len()
+                + serde_json::to_vec(&json!({"blob": "m".repeat(2048)}))
+                    .expect("mixed payload")
+                    .len(),
+        ];
+
+        for (return_data, return_metadata) in [(false, false), (true, false), (false, true), (true, true)] {
+            let projection = VectorProjection {
+                data: return_data,
+                metadata: return_metadata,
+            };
+            let projected_cols: Vec<_> = projection
+                .columns()
+                .into_iter()
+                .map(|col_name| batch.column_by_name(col_name).expect("column").clone())
+                .collect();
+            let projected_fields: Vec<_> = projection
+                .columns()
+                .into_iter()
+                .map(|col_name| Arc::new(batch.schema().field_with_name(col_name).expect("field").clone()))
+                .collect();
+            let sub_batch =
+                RecordBatch::try_new(Arc::new(lance::deps::arrow_schema::Schema::new(projected_fields)), projected_cols)
+                    .expect("projected batch");
+            let metered = MeteredVectorBatch::try_new(sub_batch, projection, None).expect("metered batch");
+            for (idx, record) in records.iter().enumerate() {
+                let expected = record.key.len()
+                    + if return_data { 3 * std::mem::size_of::<f32>() } else { 0 }
+                    + if return_metadata { expected_meta_bytes[idx] } else { 0 };
+                assert_eq!(
+                    metered.row_processed_bytes(idx).expect("row bytes"),
+                    expected,
+                    "mismatch at row {idx} for projection ({return_data}, {return_metadata})"
+                );
+            }
+        }
+
+        // Corrupting row 1's metadata JSON must not prevent metering row 1 or decoding row 0 lazily.
+        let mut cols = batch.columns().to_owned();
+        let filter_idx = batch.schema().index_of(FILTER_METADATA_COLUMN).expect("filter index");
+        cols[filter_idx] = Arc::new(StringArray::from_iter_values([
+            r#"{"ok":1}"#,
+            "not-valid-json",
+            r#"{"ok":2}"#,
+            r#"{"ok":3}"#,
+            r#"{"ok":4}"#,
+        ]));
+        let corrupted = RecordBatch::try_new(batch.schema(), cols).expect("corrupted batch");
+        let metered = MeteredVectorBatch::try_new(
+            corrupted,
+            VectorProjection {
+                data: false,
+                metadata: true,
+            },
+            None,
+        )
+        .expect("metered corrupted batch");
+        assert_eq!(metered.row_processed_bytes(0).expect("row 0 bytes"), "k-none".len() + 8);
+        assert_eq!(
+            metered.row_processed_bytes(1).expect("row 1 bytes"),
+            "k-empty".len() + "not-valid-json".len()
+        );
+        assert_eq!(metered.decode_row(0).expect("decode row 0").key, "k-none");
+        assert!(matches!(metered.decode_row(1), Err(DatasetError::Json(_))));
+    }
+
+    #[tokio::test]
+    async fn list_metered_stream_and_memory_budget_release_immediately_on_drop_or_cancellation() {
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use std::time::Duration;
+
+        let spec = test_spec(&["blob"]);
+        let rows: Vec<_> = (0..40)
+            .map(|i| VectorRecord {
+                key: format!("vec-{i:03}"),
+                data: vec![1.0, 2.0, 3.0],
+                metadata: Some(
+                    json!({"blob": "x".repeat(16 * 1024), "seq": i})
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                ),
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).expect("record batch");
+        let schema = batch.schema();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let params = lance::dataset::WriteParams {
+            max_rows_per_file: 16,
+            max_rows_per_group: 8,
+            ..Default::default()
+        };
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.path().join("metered.lance").to_str().expect("utf8 path"),
+            Some(params),
+        )
+        .await
+        .expect("write dataset");
+
+        let budget = Arc::new(
+            ListVectorsMemoryBudget::new(NonZeroUsize::new(8 * 1024 * 1024).expect("nonzero"))
+                .with_acquire_timeout(Duration::from_millis(80)),
+        );
+        let projection = VectorProjection {
+            data: true,
+            metadata: true,
+        };
+
+        // 1. Mid-stream cancellation immediately drops permit, active stream, and live Arrow batch buffers.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let hold = Arc::new(tokio::sync::Notify::new());
+        {
+            let entered = Arc::clone(&entered);
+            let hold = Arc::clone(&hold);
+            budget.set_batch_hook(move |ordinal| {
+                let entered = Arc::clone(&entered);
+                let hold = Arc::clone(&hold);
+                Box::pin(async move {
+                    if ordinal == 1 {
+                        entered.notify_one();
+                        hold.notified().await;
+                    }
+                })
+            });
+        }
+
+        let scan_dataset = dataset.clone();
+        let scan_budget = Arc::clone(&budget);
+        let mut scan_fut = Box::pin(async move {
+            let _permit = scan_budget
+                .acquire_page(40, spec.dimension, projection)
+                .await
+                .expect("acquire permit");
+            let mut stream = list_metered_stream(
+                &scan_dataset,
+                0,
+                NonZeroU8::MIN,
+                projection,
+                NonZeroUsize::new(40),
+                Some(Arc::clone(&scan_budget)),
+            )
+            .await
+            .expect("open metered stream");
+            let mut count = 0_usize;
+            while let Some(chunk) = stream.try_next().await.expect("poll chunk") {
+                assert!(chunk.len() <= LIST_METADATA_BATCH_ROWS);
+                count += chunk.len();
+            }
+            count
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut scan_fut => panic!("scan must suspend on batch 1 hook"),
+                _ = entered.notified() => {}
+            }
+        })
+        .await
+        .expect("reach batch 1 hook");
+
+        assert_eq!(budget.active_requests(), 1);
+        assert_eq!(budget.active_streams(), 1);
+        assert!(budget.reserved_bytes() > 0);
+        assert!(budget.live_arrow_batch_bytes() > 0);
+
+        // Cancel in-flight scan by dropping its future.
+        drop(scan_fut);
+        budget.clear_batch_hook();
+
+        assert_eq!(budget.active_requests(), 0);
+        assert_eq!(budget.active_streams(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.live_arrow_batch_bytes(), 0);
+
+        // 2. Acquire timeout fires cleanly when pool is saturated.
+        let held = budget.acquire_bytes(budget.limit_bytes()).await.expect("saturate budget");
+        let timed_out = tokio::time::timeout(Duration::from_secs(2), budget.acquire_bytes(4096))
+            .await
+            .expect("timeout must resolve");
+        assert!(matches!(timed_out, Err(super::super::ListVectorsBudgetError::AcquireTimeout { .. })));
+        drop(held);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }
