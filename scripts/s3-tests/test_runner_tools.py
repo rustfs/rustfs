@@ -238,6 +238,73 @@ awscurl() {
                     self.assertEqual(len(fail_log.read_text().splitlines()), count)
                     self.assertNotIn("Alt user provisioned successfully", res.stdout)
 
+    def test_ssec_plaintext_default_is_limited_to_http_endpoints(self) -> None:
+        setup = SOURCE[
+            SOURCE.index("configure_ssec_plaintext_default() {") : SOURCE.index("# Parse command line arguments")
+        ]
+        for endpoint, configured, expected in (
+            ("https://127.0.0.1:9000", None, "unset"),
+            ("http://127.0.0.1:9000", None, "false"),
+            ("http://127.0.0.1:9000", "true", "true"),
+            ("https://127.0.0.1:9000", "false", "false"),
+            (None, None, "false"),
+        ):
+            with self.subTest(endpoint=endpoint, configured=configured):
+                env = {k: v for k, v in os.environ.items() if k not in {"S3_ENDPOINT", "RUSTFS_SSE_C_REQUIRE_TLS"}}
+                if endpoint is not None:
+                    env["S3_ENDPOINT"] = endpoint
+                if configured is not None:
+                    env["RUSTFS_SSE_C_REQUIRE_TLS"] = configured
+                result = subprocess.run(
+                    [
+                        "bash", "-euo", "pipefail", "-c",
+                        setup + 'configure_ssec_plaintext_default\nprintf "%s" "${RUSTFS_SSE_C_REQUIRE_TLS-unset}"',
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
+    def test_superseded_gateway_patch_is_skipped_only_when_superseding_patch_exists(self) -> None:
+        loop = SOURCE[
+            SOURCE.index('S3TESTS_PATCH_DIR="${SCRIPT_DIR}/patches"'):SOURCE.index('cd "${PROJECT_ROOT}/s3-tests"')
+        ]
+        stubs = r'''
+log_info() { :; }
+log_error() { printf '%s\n' "$*" >&2; }
+git() { printf '%s\n' "${@: -1}" >> "$APPLY_LOG"; }
+'''
+        for has_superseding, expected in (
+            (False, ["0014-gateway-profile-check-expectations.patch", "0016-other.patch"]),
+            (True, ["0015-gateway-request-fixtures.patch", "0016-other.patch"]),
+        ):
+            with self.subTest(has_superseding=has_superseding), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                scripts = root / "scripts" / "s3-tests"
+                patches = scripts / "patches"
+                patches.mkdir(parents=True)
+                (patches / "0014-gateway-profile-check-expectations.patch").write_text("")
+                (patches / "0016-other.patch").write_text("")
+                if has_superseding:
+                    (patches / "0015-gateway-request-fixtures.patch").write_text("")
+                apply_log = root / "applied.log"
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", stubs + loop],
+                    env={
+                        **os.environ,
+                        "APPLY_LOG": str(apply_log),
+                        "PROJECT_ROOT": str(root),
+                        "SCRIPT_DIR": str(scripts),
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                applied = [Path(line).name for line in apply_log.read_text().splitlines()]
+                self.assertEqual(sorted(applied), sorted(expected))
+
 
 if __name__ == "__main__":
     unittest.main()

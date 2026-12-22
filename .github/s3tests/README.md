@@ -22,7 +22,7 @@ Required environment variables (all have defaults in `run.sh`):
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | main user credentials |
 | `S3_ALT_ACCESS_KEY` / `S3_ALT_SECRET_KEY` | alt user credentials (must differ from main) |
 
-TLS is disabled (`is_secure = False`), and `scripts/s3-tests/run.sh` defaults `RUSTFS_SSE_C_REQUIRE_TLS=false` so plaintext SSE-C compatibility cases exercise storage behavior; the default TLS refusal has its own unit coverage.
+The shared template defaults to plaintext HTTP (`is_secure = False`). `scripts/s3-tests/run.sh` and the e2e test helpers set `RUSTFS_SSE_C_REQUIRE_TLS=false` only for plaintext HTTP fixture servers so SSE-C compatibility cases exercise storage behavior; HTTPS fixtures keep the server default `RUSTFS_SSE_C_REQUIRE_TLS=true`, whose refusal has its own unit coverage.
 
 ## Test Selection Strategy
 

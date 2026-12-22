@@ -85,10 +85,6 @@ S3TESTS_REV="${S3TESTS_REV:-5522d1c351f75bc00ae0f64f742f3f095f5939d9}"
 if [ -z "${RUSTFS_UNSAFE_BYPASS_DISK_CHECK+x}" ] && [ -z "${MINIO_CI+x}" ]; then
     export RUSTFS_UNSAFE_BYPASS_DISK_CHECK="true"
 fi
-# The compatibility harness runs a plaintext endpoint (s3tests.conf is_secure = False)
-# and exercises SSE-C object semantics through it.
-export RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-false}"
-
 # Directories (define early for use in test list loading)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -427,6 +423,14 @@ EOF
     log_info "Using local KMS keys '${S3_KMS_KEY_ID}' and '${S3_KMS_SECONDARY_KEY_ID}' (default: '${S3_KMS_DEFAULT_KEY_ID}')"
 }
 
+configure_ssec_plaintext_default() {
+    # Plaintext HTTP fixtures exercise SSE-C object semantics; HTTPS loopback
+    # fixtures keep the server default SSE-C TLS requirement.
+    if [[ "${S3_ENDPOINT:-}" != https://* ]]; then
+        export RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-false}"
+    fi
+}
+
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -487,6 +491,7 @@ elif [ "${DEPLOY_MODE}" = "binary" ]; then
     done
 
     # Start RustFS binary
+    configure_ssec_plaintext_default
     log_info "Starting RustFS binary..."
     RUST_LOG="${RUST_LOG:-info}" "${RUSTFS_BINARY}" \
         --address "${S3_HOST}:${S3_PORT}" \
@@ -552,6 +557,7 @@ elif [ "${DEPLOY_MODE}" = "build" ]; then
     done
 
     # Start RustFS binary
+    configure_ssec_plaintext_default
     log_info "Starting RustFS binary..."
     RUST_LOG="${RUST_LOG:-info}" "${RUSTFS_BINARY}" \
         --address "${S3_HOST}:${S3_PORT}" \
@@ -592,7 +598,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
         -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
         -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
         -e RUSTFS_SSE_S3_MASTER_KEY="${RUSTFS_SSE_S3_MASTER_KEY}" \
-        -e RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS}" \
+        -e RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-false}" \
         -e RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS="${RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS:-false}" \
         -e RUSTFS_KMS_ENABLE="${RUSTFS_KMS_ENABLE:-false}" \
         -e RUSTFS_KMS_BACKEND="${RUSTFS_KMS_BACKEND:-local}" \
@@ -1019,6 +1025,11 @@ S3TESTS_PATCH_DIR="${SCRIPT_DIR}/patches"
 if [ -d "${S3TESTS_PATCH_DIR}" ]; then
     for patch_file in "${S3TESTS_PATCH_DIR}"/*.patch; do
         [ -e "${patch_file}" ] || continue
+        if [[ "${patch_file##*/}" == "0014-gateway-profile-check-expectations.patch" \
+            && -e "${S3TESTS_PATCH_DIR}/0015-gateway-request-fixtures.patch" ]]; then
+            log_info "Skipping superseded s3-tests patch: ${patch_file##*/}"
+            continue
+        fi
         log_info "Applying s3-tests patch: ${patch_file##*/}"
         git -C "${PROJECT_ROOT}/s3-tests" apply "${patch_file}" || {
             log_error "Failed to apply s3-tests patch: ${patch_file}"

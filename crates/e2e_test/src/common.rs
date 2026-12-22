@@ -122,6 +122,11 @@ fn configured_capture_log_path(temp_dir: &str) -> Option<String> {
     capture_log_path(Path::new(&log_dir), temp_dir).map(|path| path.to_string_lossy().into_owned())
 }
 
+fn fixture_ssec_require_tls(url: &str) -> Option<&'static str> {
+    // Plaintext HTTP fixtures exercise SSE-C object semantics; HTTPS fixtures keep the server default.
+    url.starts_with("http://").then_some("false")
+}
+
 struct PortAllocatorGuard;
 
 impl PortAllocatorGuard {
@@ -840,14 +845,14 @@ impl RustFSTestEnvironment {
         info!("Starting RustFS server with args: {:?}", args);
 
         let mut command = Command::new(binary_path);
+        if let Some(require_tls) = fixture_ssec_require_tls(&self.url) {
+            command.env("RUSTFS_SSE_C_REQUIRE_TLS", require_tls);
+        }
         command.env("RUST_LOG", "rustfs=info,rustfs_notify=debug");
         // The embedded console would bind the fixed default port :9001, which
         // collides with unrelated local services (e.g. Docker Desktop). Tests
         // that need the console can still override this via extra_env.
         command.env("RUSTFS_CONSOLE_ENABLE", "false");
-        // Loopback e2e fixtures use plaintext HTTP to exercise SSE-C object semantics;
-        // the default transport refusal has its own unit coverage.
-        command.env("RUSTFS_SSE_C_REQUIRE_TLS", "false");
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -1842,14 +1847,15 @@ impl RustFSTestClusterEnvironment {
         info!("Starting cluster node {} on {} with {}", node_idx, node.address, binary_path.display());
 
         let mut command = Command::new(binary_path);
+        if let Some(require_tls) = fixture_ssec_require_tls(&node.url) {
+            command.env("RUSTFS_SSE_C_REQUIRE_TLS", require_tls);
+        }
         command
             .env("RUSTFS_VOLUMES", volumes_arg)
             .env("RUSTFS_ADDRESS", &node.address)
             .env("RUSTFS_ACCESS_KEY", &self.access_key)
             .env("RUSTFS_SECRET_KEY", &self.secret_key)
             .env("RUSTFS_CONSOLE_ENABLE", "false")
-            // Plaintext loopback cluster fixtures exercise SSE-C object semantics.
-            .env("RUSTFS_SSE_C_REQUIRE_TLS", "false")
             .env("RUST_LOG", "rustfs=info,rustfs_notify=debug");
 
         for (key, value) in &self.extra_env {
@@ -2565,6 +2571,12 @@ mod tests {
             Some("sftp,ftps,webdav".to_string())
         );
         assert_eq!(normalize_rustfs_build_features(" , "), None);
+    }
+
+    #[test]
+    fn fixture_ssec_require_tls_is_scoped_to_plaintext_http() {
+        assert_eq!(fixture_ssec_require_tls("http://127.0.0.1:9000"), Some("false"));
+        assert_eq!(fixture_ssec_require_tls("https://127.0.0.1:9000"), None);
     }
 
     #[test]
