@@ -13,7 +13,7 @@
 
 //! CreateMultipartUpload wire replies and durable session facts.
 
-use super::super::{GATEWAY, create_bucket_in_the_store, s3_client, with_stack};
+use super::super::{GATEWAY, create_bucket_in_the_store, s3_client, with_environment, with_stack};
 use aws_sdk_s3::config::interceptors::AfterDeserializationInterceptorContextRef;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::error::{BoxError, ProvideErrorMetadata};
@@ -747,5 +747,8 @@ async fn create_multipart_encryption(server: RustFSServer, legacy: bool) {
 
 #[test]
 fn create_multipart_encryption_gateway() {
-    with_stack(GATEWAY, |server| create_multipart_encryption(server, false));
+    // This HTTP fixture exercises SSE-C after transport admission.
+    with_environment(vec![("RUSTFS_SSE_C_REQUIRE_TLS", Some("false"))], |server| {
+        create_multipart_encryption(server, false)
+    });
 }

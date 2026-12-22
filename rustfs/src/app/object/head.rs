@@ -727,7 +727,7 @@ impl DefaultObjectUsecase {
                 })?;
                 let content_range = if let Some(rs) = &rs {
                     let total_size = content_length;
-                    let (start, length) = rs.get_offset_length(total_size).map_err(ApiError::from)?;
+                    let (start, length) = read_range_offsets(rs, total_size)?;
                     content_length = length;
                     let start = start as i64;
                     Some(format!("bytes {}-{}/{}", start, start + length - 1, total_size))
