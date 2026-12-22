@@ -970,10 +970,10 @@ impl DefaultObjectUsecase {
         }
 
         // The source object's replication bookkeeping (internal status/timestamp,
-        // replica state, and the surfaced x-amz-replication-status) describes the
-        // SOURCE's replication history; carried onto the destination it fakes a
-        // COMPLETED/REPLICA state for an object that never replicated (MinIO
-        // filterReplicationStatusMetadata parity). Inbound replica writes are
+        // replica state, per-target records, and the surfaced
+        // x-amz-replication-status) describes the SOURCE's replication history;
+        // carried onto the destination it fakes a COMPLETED/REPLICA state for an
+        // object that never replicated. Inbound replica writes are
         // exempt: the authorized replication request owns these keys (see
         // copy_dst_opts_with_replication_authorization above).
         if !dst_opts.replication_request {
@@ -1235,37 +1235,6 @@ mod tests {
         assert_ne!(copy_namespace_lock_object("a/b/", true), copy_namespace_lock_object("a/b", true));
         assert_eq!(copy_namespace_lock_object("bucket", true), "bucket");
         assert_eq!(copy_namespace_lock_object("\\bucket", true), "bucket");
-    }
-
-    #[test]
-    fn local_copy_does_not_inherit_source_replication_generation() {
-        let mut metadata = HashMap::from([
-            (AMZ_BUCKET_REPLICATION_STATUS.to_string(), "COMPLETED".to_string()),
-            ("x-amz-meta-owner".to_string(), "source".to_string()),
-        ]);
-        for suffix in [
-            SUFFIX_REPLICATION_GENERATION,
-            SUFFIX_REPLICATION_STATUS,
-            SUFFIX_REPLICATION_TIMESTAMP,
-            SUFFIX_REPLICA_STATUS,
-            SUFFIX_REPLICA_TIMESTAMP,
-        ] {
-            insert_str(&mut metadata, suffix, format!("source-{suffix}"));
-        }
-
-        remove_source_replication_bookkeeping(&mut metadata);
-
-        assert_eq!(metadata.get("x-amz-meta-owner").map(String::as_str), Some("source"));
-        assert!(!metadata.contains_key(AMZ_BUCKET_REPLICATION_STATUS));
-        for suffix in [
-            SUFFIX_REPLICATION_GENERATION,
-            SUFFIX_REPLICATION_STATUS,
-            SUFFIX_REPLICATION_TIMESTAMP,
-            SUFFIX_REPLICA_STATUS,
-            SUFFIX_REPLICA_TIMESTAMP,
-        ] {
-            assert!(!rustfs_utils::http::contains_key_str(&metadata, suffix));
-        }
     }
 
     // A malformed bucket-default algorithm reaches this resolution only through
@@ -2946,6 +2915,110 @@ mod tests {
             )
             .await
             .expect("clean up hoisted copy precondition bucket");
+    }
+
+    /// Every record below describes deliveries of the seeded version. A local
+    /// copy is a version no target has seen, on the same key or another one;
+    /// an inbound replication copy updates the stored version, which keeps them.
+    #[test]
+    #[serial_test::serial]
+    fn copy_object_carries_target_records_only_for_inbound_replication() {
+        crate::app::gating_test_env::run_large_stack_test("copy-target-records", || async {
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+
+            const ARN: &str = "arn:rustfs:replication::Target-1:bucket";
+
+            let (store, context) = real_store_test_context().await;
+            let bucket = format!("copy-target-records-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        versioning_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create versioned bucket");
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+
+            let record_suffixes = [
+                format!("{}{ARN}", rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX),
+                format!(
+                    "{}{}-{ARN}",
+                    rustfs_utils::http::SUFFIX_REPLICATION_TARGET_BEFORE_WRITE_PREFIX,
+                    Uuid::new_v4()
+                ),
+                format!("{}{ARN}", rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX),
+                format!("{}{ARN}", rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX),
+            ];
+            let mut user_defined = HashMap::from([("x-amz-meta-owner".to_owned(), "source".to_owned())]);
+            for suffix in &record_suffixes {
+                insert_str(&mut user_defined, suffix, "recorded".to_owned());
+            }
+            let key = "source.bin";
+            let seeded = store
+                .put_object(
+                    &bucket,
+                    key,
+                    &mut PutObjReader::from_vec(b"replicated generation".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        user_defined,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed replicated version");
+            let seeded_version = seeded.version_id.expect("seeded version id").to_string();
+            let recorded = |info: &ObjectInfo| {
+                record_suffixes
+                    .iter()
+                    .filter(|suffix| rustfs_utils::http::contains_key_str(&info.user_defined, suffix))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                recorded(&locked_replica_info(&store, &bucket, key, &seeded_version).await),
+                record_suffixes
+            );
+
+            for destination in [key, "elsewhere.bin"] {
+                let copied = Box::pin(usecase.execute_copy_object_owned(
+                    copy_envelope(HeaderMap::new()),
+                    copy_input(&bucket, key, destination, Some(seeded_version.clone())),
+                ))
+                .await
+                .expect("copy the replicated version");
+                let copied_version = copied.version_id.expect("copied version id");
+                assert_ne!(copied_version, seeded_version);
+                let copied = locked_replica_info(&store, &bucket, destination, &copied_version).await;
+                assert_eq!(copied.user_defined.get("x-amz-meta-owner").map(String::as_str), Some("source"));
+                assert_eq!(recorded(&copied), Vec::<String>::new(), "{destination} inherited target records");
+            }
+
+            set_policy(&bucket, ALLOW_ALL).await;
+            replication_copy(
+                &usecase,
+                &bucket,
+                ReplicationCopy {
+                    key,
+                    version_id: &seeded_version,
+                    authorized: true,
+                    headers: source_headers(true, None, None),
+                    retention: None,
+                    legal_hold: None,
+                    rewrites_object: false,
+                },
+            )
+            .await
+            .expect("inbound replication copy");
+            assert_eq!(
+                recorded(&locked_replica_info(&store, &bucket, key, &seeded_version).await),
+                record_suffixes,
+                "an inbound replication copy must keep the version's own records"
+            );
+        });
     }
 
     const LOCK_T_OLD: &str = "2026-01-01T00:00:00Z";

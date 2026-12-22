@@ -53,12 +53,15 @@ use rustfs_gateway_core::registry::{HandlerDeadlineClass, OperationSpec};
 use rustfs_gateway_core::route::{FormClaim, ShadowingDecl};
 use rustfs_gateway_core::{DerivedResourceError, NoDerived};
 use rustfs_gateway_dialect_rustfs_admin::native::extensions::control_plane;
+// Keep codec-only operations out of the grouped `ops::{...}` import: the pinned gateway
+// admin-route inventory collector reads that group as the borrowed control-plane table.
+use rustfs_gateway_dialect_rustfs_admin::ops::sts_form_post::StsFormPost;
 use rustfs_gateway_dialect_rustfs_admin::ops::{
     check_replication::CheckReplication, get_replication_metrics::GetReplicationMetrics,
     get_replication_metrics_v2::GetReplicationMetricsV2, get_replication_reset_status::GetReplicationResetStatus,
     invoke_object_lambda::InvokeObjectLambda, listen_bucket_notification::ListenBucketNotification,
     listen_notification::ListenNotification, post_v3_speedtest_client_devnull::PostV3SpeedtestClientDevnull,
-    reset_bucket_replication::ResetBucketReplication, sts_form_post::StsFormPost,
+    reset_bucket_replication::ResetBucketReplication,
 };
 use rustfs_gateway_dialect_rustfs_admin::{
     AdminOperation as DialectAdminOperation, AdminResponse as WireResponse, CLAIMS, OVERLAY, TABLE_CATALOG_PREFIXES, admin,

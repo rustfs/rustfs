@@ -7,15 +7,15 @@ RustFS validates every operator-configured outbound destination to close a serve
 
 | Layer | What it checks | Escape hatch |
 | --- | --- | --- |
-| Literal URL check (`validate_outbound_url`) | Host is not `localhost`, loopback, private, link-local, unspecified, or `169.254.169.254`; IPv4-mapped and IPv4-compatible IPv6 literals are classified by the embedded IPv4 | None |
-| Full policy (`OutboundPolicy` + `OutboundDnsResolver`) | HTTP(S) URL without embedded credentials; additional shared, reserved, and known metadata address checks, plus re-validation of DNS answers on each new connection | `RUSTFS_OUTBOUND_ALLOW_ORIGINS` for the loopback, private, shared, and reserved classes |
+| Literal URL check (`validate_outbound_url`) | Host is not `localhost`, loopback, private, link-local, unspecified, or a known cloud metadata endpoint; alternate IPv4 notation (decimal, octal, hex, and short forms) and IPv4-mapped/compatible, `::ffff:0:0/96`, NAT64, and 6to4 embedded IPv4 literals are classified by the embedded IPv4 address for every scheme | None |
+| Full policy (`OutboundPolicy` + `OutboundDnsResolver`) | HTTP(S) URL without embedded credentials; additional shared, reserved, and known metadata address checks, plus re-validation of DNS answers on each new connection. Non-HTTP target URLs and endpoints use the same literal IP classification and exact-origin allowlist | `RUSTFS_OUTBOUND_ALLOW_ORIGINS` for the loopback, private, shared, and reserved classes |
 
 ## Which subsystem uses which layer
 
 | Subsystem | Layer | Notes |
 | --- | --- | --- |
 | Event-notification webhooks (`RUSTFS_NOTIFY_WEBHOOK_*`) and audit webhooks (`RUSTFS_AUDIT_WEBHOOK_*`) | Full policy | Proxies disabled and redirects not followed, so the endpoint must be reachable directly (`crates/targets/src/target/webhook.rs`) |
-| Target configuration validation (startup and admin API) | Full policy | `crates/targets/src/config/common.rs` `validate_outbound_http_url`; `rustfs/src/admin/handlers/target_descriptor.rs` |
+| Target configuration validation (startup and admin API) | Full policy for HTTP webhooks; literal host policy for non-HTTP targets | `crates/targets/src/config/common.rs` `validate_outbound_http_url` and `validate_target_outbound_url`; `rustfs/src/admin/handlers/target_descriptor.rs`. Non-HTTP notification/audit targets (MQTT, NATS, AMQP, Kafka, Redis, MySQL, PostgreSQL, Pulsar) reject loopback, private, shared, reserved, link-local, unspecified, translation, and metadata literals, including alternate IPv4 notation and embedded-IPv6 forms, at configuration validation and again at startup target construction, hot reload, `SetConfigKV`, and Admin target writes before any connectivity probe. Exact origins for the supported target schemes can be added to `RUSTFS_OUTBOUND_ALLOW_ORIGINS` to permit loopback, private, shared, or reserved literals. Their protocol clients resolve configured hostnames through the system resolver, so connection-time DNS filtering does not apply to those hostnames. |
 | OIDC discovery, JWKS, and token requests | Full policy | Direct requests enforce target DNS filtering; requests routed via `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` validate the target URL up front and enforce proxy-hop egress rules (see below). Startup logs `OIDC provider discovery blocked by outbound policy` naming either the origin to allowlist or the rejected proxy (`crates/iam/src/oidc/provider.rs`, `crates/iam/src/oidc/transport.rs`) |
 | Object Lambda targets | Full policy | `rustfs/src/admin/router.rs` `outbound_policy` |
 | Bucket replication targets and on-demand migration sources | Storage endpoint policy | Filters the configured URL and DNS answers. Private storage addresses are supported. Loopback requires `RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true`. |
@@ -49,30 +49,33 @@ On-demand migration sources share the replication egress guard exactly: the sour
 
 ## `RUSTFS_OUTBOUND_ALLOW_ORIGINS`
 
-A comma-separated list of exact HTTP(S) origins permitted to resolve to otherwise-restricted addresses. It is a process-level setting read once at startup; individual target configuration cannot extend it.
+A comma-separated list of exact HTTP(S) or supported non-HTTP target origins permitted to resolve or connect to otherwise-restricted literal addresses. It is a process-level setting read once at startup; individual target configuration cannot extend it.
 
 ```bash
 # exact scheme://host:port — comma-separate multiple origins
 RUSTFS_OUTBOUND_ALLOW_ORIGINS=http://logstash:8080,http://host.docker.internal:3020
+# self-hosted private-network notification/audit targets use their origin only
+RUSTFS_OUTBOUND_ALLOW_ORIGINS=mqtt://broker.internal:1883,redis://cache.internal:6379,postgres://db.internal:5432
 ```
 
 | Rule | Detail |
 | --- | --- |
-| Exact origin | `scheme://host:port`. `http://logstash:8080` does not authorize `http://logstash:9090` or `https://logstash:8080` |
-| Scheme | `http` or `https` only |
-| Default port | If omitted, the scheme default (`80` / `443`) applies and the destination must use that port |
-| Origin only | A trailing `/` is accepted; any path, query, or fragment (`http://logstash:8080/events`) is rejected |
-| No userinfo | `http://user:pass@host` is rejected |
+| Exact origin | `scheme://host:port`. `http://logstash:8080` does not authorize `http://logstash:9090` or `https://logstash:8080`; the same applies to every non-HTTP target scheme |
+| Scheme | `http` or `https`, plus non-HTTP target schemes `mqtt`, `mqtts`, `tcp`, `tcps`, `ssl`, `tls`, `ws`, `wss`, `nats`, `amqp`, `amqps`, `kafka`, `pulsar`, `pulsar+ssl`, `redis`, `rediss`, `valkey`, `valkeys`, `postgres`, `postgresql`, and `mysql` |
+| Default port | If omitted, the HTTP(S) scheme default (`80` / `443`) applies. Target schemes with a standard default match that port (MQTT 1883, MQTTS 8883, AMQP 5672, AMQPS 5671, Redis 6379, PostgreSQL 5432, MySQL 3306, NATS 4222, Kafka 9092, Pulsar 6650, Pulsar TLS 6651); specify the explicit port for `ws`, `wss`, and `tls` origins and whenever the destination uses a non-default port |
+| Origin only | A trailing `/` is accepted; any path, query, or fragment (`http://logstash:8080/events`, `amqp://broker:5672/%2f`) is rejected. Paths such as AMQP virtual hosts, Redis database numbers, and PostgreSQL database names belong in the target URL, not the allowlist entry |
+| No userinfo | `http://user:pass@host` and credentialed non-HTTP target origins like `redis://user:pass@host:6379` are rejected. Target URLs may still carry protocol credentials; only their origin is matched |
 | No empty entries | A trailing or doubled comma is rejected |
 | Fail closed | An invalid list yields `invalid outbound policy` / `invalid origin at position N` and the affected subsystem does not start with a partially applied allowlist |
 
 ### What stays blocked even when allowlisted
 
-- Cloud metadata endpoints (`169.254.169.254` and the other well-known IMDS addresses).
-- Link-local addresses (`169.254.0.0/16`, `fe80::/10`) and the unspecified address (`0.0.0.0`, `::`).
-- IPv4-mapped, IPv4-compatible, and NAT64/6to4-embedded forms of the above; the embedded IPv4 address is what gets classified, so `::ffff:127.0.0.1` cannot bypass the policy.
+- Cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `169.254.170.23`, `169.254.0.23`, Alibaba `100.100.100.200`, Azure WireServer `168.63.129.16`, and the IPv6 metadata ranges `fd00:ec2::254`, `fd00:ec2::23`, and `fd20:ce::254`).
+- Link-local addresses (`169.254.0.0/16`, `fe80::/10`), the unspecified address (`0.0.0.0`, `::`), and the local-use translation prefix (`64:ff9b:1::/48`).
+- IPv4-mapped, IPv4-compatible, `::ffff:0:0/96`, NAT64, and 6to4-embedded forms of the above; the embedded IPv4 address is what gets classified, so `::ffff:127.0.0.1`, `64:ff9b::169.254.169.254`, and `2002:a9fe:a9fe::1` cannot bypass the policy.
+- Alternate IPv4 notations (`2852039166`, `2130706433`, `0177.0.0.1`, `0x7f000001`, `127.1`) are normalized for every scheme, including non-HTTP target schemes, before classification.
 
-The allowlist authorizes only the exact host named. A DNS answer for a different hostname that points at a private address is still rejected, and each new connection re-validates the resolved addresses.
+The allowlist authorizes only the exact host named. A DNS answer for a different hostname that points at a private address is still rejected for HTTP(S) subsystems, and each new connection re-validates the resolved addresses. Non-HTTP target clients do not integrate the connection-time DNS resolver, so a permitted target hostname must not resolve to an unintended address.
 
 ## Docker Compose example
 

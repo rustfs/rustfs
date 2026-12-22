@@ -742,6 +742,9 @@ pub struct PeerLiveEventsBatch {
     pub events: Vec<u8>,
     pub next_sequence: u64,
     pub truncated: bool,
+    pub gap: bool,
+    pub incarnation_id: String,
+    pub supports_reset_replay: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1749,12 +1752,25 @@ impl PeerRestClient {
         })
     }
 
-    pub fn get_live_events(&self, after_sequence: u64, limit: u32) -> BoxFuture<'_, Result<PeerLiveEventsBatch>> {
+    pub fn get_live_events(
+        &self,
+        after_sequence: u64,
+        limit: u32,
+        supports_reset_replay: bool,
+        incarnation_id: String,
+        head_only: bool,
+    ) -> BoxFuture<'_, Result<PeerLiveEventsBatch>> {
         Box::pin(async move {
             self.finalize_result(
                 async {
                     let mut client = self.get_client().await?;
-                    let request = Request::new(GetLiveEventsRequest { after_sequence, limit });
+                    let request = Request::new(GetLiveEventsRequest {
+                        after_sequence,
+                        limit,
+                        supports_reset_replay,
+                        incarnation_id,
+                        head_only,
+                    });
 
                     let response = client.get_live_events(request).await?.into_inner();
                     if !response.success {
@@ -1768,6 +1784,9 @@ impl PeerRestClient {
                         events: response.events.to_vec(),
                         next_sequence: response.next_sequence,
                         truncated: response.truncated,
+                        gap: response.gap,
+                        incarnation_id: response.incarnation_id,
+                        supports_reset_replay: response.supports_reset_replay,
                     })
                 }
                 .await,

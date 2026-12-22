@@ -249,7 +249,7 @@ fn map_service_account_lookup_error(err: rustfs_iam::error::Error, action: &str)
         error = ?err,
         "admin service account state"
     );
-    if is_err_no_such_service_account(&err) {
+    if is_err_no_such_service_account(&err) || matches!(err, rustfs_iam::error::Error::InvalidArgument) {
         iam_error_to_s3_error(err)
     } else {
         s3_error!(InternalError, "{action}")
@@ -4197,6 +4197,221 @@ mod tests {
                 iam.get_service_account("query-child").await.is_err(),
                 "rejected request must not create a service account"
             );
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn expired_service_account_http_info_update_and_renewal() {
+        crate::app::gating_test_env::run_large_stack_test("service-account-expired-http", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use http_body_util::BodyExt as _;
+            use rustfs_iam::store::object::ObjectStore;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                    self.0.clone()
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let root_cred = rustfs_credentials::get_global_action_cred().unwrap_or_else(|| {
+                let _ = rustfs_credentials::init_global_action_credentials(
+                    Some("root-expired-sa".to_owned()),
+                    Some("root-expired-sa-secret".to_owned()),
+                );
+                rustfs_credentials::get_global_action_cred().expect("global action credentials initialized")
+            });
+            let previous = crate::runtime_sources::current_app_context();
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(
+                    json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("initialize IAM storage");
+            let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialized IAM");
+            let parent = "expired-sa-parent";
+            iam.create_user(
+                parent,
+                &rustfs_madmin::AddOrUpdateUserReq {
+                    secret_key: "parent-secret-1234".to_owned(),
+                    policy: None,
+                    status: rustfs_madmin::AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create service account parent");
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(root_cred.clone()));
+            let canonical = publish_test_app_context(context);
+            if canonical.action_credentials().get().is_none() {
+                let _ = canonical.publish_action_credentials(root_cred.clone());
+            }
+            let active_root = canonical
+                .action_credentials()
+                .get()
+                .expect("canonical AppContext must expose action credentials");
+            let iam = canonical.iam().handle();
+
+            let access_key = "expired-sa-http";
+            let past = OffsetDateTime::now_utc() - time::Duration::hours(1);
+            iam.new_service_account(
+                parent,
+                None,
+                NewServiceAccountOpts {
+                    access_key: access_key.to_owned(),
+                    secret_key: "expired-secret-0123456789".to_owned(),
+                    expiration: Some(past),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create expired service account fixture");
+            let (identity, valid) = iam.check_key(access_key).await.expect("expired account lookup");
+            assert!(identity.is_some());
+            assert!(!valid, "expired service account must fail key validation");
+            let err = crate::auth::check_key_valid("", access_key)
+                .await
+                .expect_err("expired service account must not authenticate");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+            let info_req = TestRequest::new(
+                http::Method::GET,
+                format!("/rustfs/admin/v3/info-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(&active_root.access_key, &active_root.secret_key, None)
+            .build();
+            let (status, _headers, body) = InfoServiceAccount {}
+                .call(info_req, Params::new())
+                .await
+                .expect("InfoServiceAccount must inspect an expired account")
+                .into_parts();
+            assert_eq!(status, StatusCode::OK);
+            let info: InfoServiceAccountResp = serde_json::from_slice(&body.collect().await.expect("read info body").to_bytes())
+                .expect("parse InfoServiceAccount response");
+            assert_eq!(info.parent_user, parent);
+            assert_eq!(info.expiration.map(OffsetDateTime::unix_timestamp), Some(past.unix_timestamp()));
+
+            let expired_text = past
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("format expired expiration");
+            let repair_body = serde_json::to_vec(&json!({"newDescription": "repaired", "newExpiration": expired_text}))
+                .expect("serialize repair");
+            let repair_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(&active_root.access_key, &active_root.secret_key, None)
+            .body(repair_body)
+            .build();
+            assert_eq!(
+                UpdateServiceAccount {}
+                    .call(repair_req, Params::new())
+                    .await
+                    .expect("HTTP metadata repair must accept the unchanged expired expiration")
+                    .into_parts()
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            let repaired = iam.get_service_account(access_key).await.expect("read repaired account").0;
+            assert_eq!(repaired.description.as_deref(), Some("repaired"));
+            assert_eq!(repaired.expiration.map(OffsetDateTime::unix_timestamp), Some(past.unix_timestamp()));
+            let (identity, valid) = iam.check_key(access_key).await.expect("repaired account lookup");
+            assert!(identity.is_some());
+            assert!(!valid, "metadata repair without renewal must not authenticate");
+
+            let different_past = past - time::Duration::minutes(5);
+            let rejected_body = serde_json::to_vec(&json!({
+                "newExpiration": different_past
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .expect("format rejected expiration")
+            }))
+            .expect("serialize rejected update");
+            let rejected_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(&active_root.access_key, &active_root.secret_key, None)
+            .body(rejected_body)
+            .build();
+            let err = UpdateServiceAccount {}
+                .call(rejected_req, Params::new())
+                .await
+                .expect_err("HTTP update must reject a changed expired expiration");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+
+            let epoch_add_body = serde_json::to_vec(&json!({
+                "accessKey": "epoch-sa-http",
+                "secretKey": "epoch-secret-0123456789",
+                "expiration": "1970-01-01T00:00:00Z"
+            }))
+            .expect("serialize epoch create");
+            let epoch_add_req = TestRequest::new(http::Method::PUT, "/rustfs/admin/v3/add-service-account")
+                .credentials(&active_root.access_key, &active_root.secret_key, None)
+                .body(epoch_add_body)
+                .build();
+            let err = AddServiceAccount {}
+                .call(epoch_add_req, Params::new())
+                .await
+                .expect_err("AddServiceAccount must reject UNIX_EPOCH like update does");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            assert!(
+                iam.get_service_account("epoch-sa-http").await.is_err(),
+                "rejected epoch account must not be created"
+            );
+
+            let future = OffsetDateTime::now_utc() + time::Duration::hours(2);
+            let renew_body = serde_json::to_vec(&json!({
+                "newDescription": "renewed",
+                "newExpiration": future
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .expect("format renewed expiration")
+            }))
+            .expect("serialize renewal");
+            let renew_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(&active_root.access_key, &active_root.secret_key, None)
+            .body(renew_body)
+            .build();
+            assert_eq!(
+                UpdateServiceAccount {}
+                    .call(renew_req, Params::new())
+                    .await
+                    .expect("HTTP renewal of an expired account must succeed")
+                    .into_parts()
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            let renewed = iam.get_service_account(access_key).await.expect("read renewed account").0;
+            assert_eq!(renewed.description.as_deref(), Some("renewed"));
+            assert_eq!(renewed.expiration.map(OffsetDateTime::unix_timestamp), Some(future.unix_timestamp()));
+            let (identity, valid) = iam.check_key(access_key).await.expect("renewed account lookup");
+            assert!(identity.is_some());
+            assert!(valid, "renewed account must pass key validation");
+            let (verified, _is_owner) = crate::auth::check_key_valid("", access_key)
+                .await
+                .expect("renewed account must authenticate");
+            assert_eq!(verified.access_key, access_key);
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
         });
     }
 }
