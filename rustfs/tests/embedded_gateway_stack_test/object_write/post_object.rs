@@ -122,9 +122,13 @@ async fn post_wire_observes_success_controls_and_storage(server: rustfs::embedde
                 assert!(answer.body.contains(message), "{key}: {}", answer.body);
             }
         }
-        if status < 300 || status == 303 {
+        if status < 300 {
+            assert_eq!(answer.headers.get("etag"), Some(&format!("\"{ETAG}\"")), "{key}");
+            assert_eq!(answer.headers.get("etag"), read.headers.get("etag"), "{key}");
+        } else {
             assert!(!answer.headers.contains_key("etag"), "{key}: HTTP ETag was sent");
         }
+        assert!(!answer.headers.contains_key("x-amz-version-id"), "{key}");
         if status == 204 {
             let operation = if native { "s3:PostObject" } else { "s3:PutObject" };
             let counted = stack::counted_since(&before);
@@ -200,11 +204,6 @@ async fn assert_versioned_post(server: &rustfs::embedded::RustFSServer, bucket: 
     let mut notifications = notify.subscribe_live_events();
     let answer = client.post_form(bucket, &[("key", KEY)], &[], false, true).await;
     assert_eq!(answer.status, 204, "{}", answer.body);
-    assert!(!answer.headers.contains_key("etag"), "legacy-profile POST carries no HTTP ETag");
-    assert!(
-        !answer.headers.contains_key("x-amz-version-id"),
-        "legacy-profile POST carries no HTTP version"
-    );
     let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let event = notifications.recv().await.expect("notification from this server");
@@ -221,6 +220,9 @@ async fn assert_versioned_post(server: &rustfs::embedded::RustFSServer, bucket: 
     assert_eq!(get.body, "hello");
     let version = get.headers.get("x-amz-version-id").expect("stored version");
     assert!(!version.is_empty());
+    assert_ne!(version, "null");
+    assert_eq!(answer.headers.get("x-amz-version-id"), Some(version));
+    assert_eq!(answer.headers.get("etag"), Some(get.headers.get("etag").expect("stored ETag")));
     assert_eq!(event.s3.object.version_id.as_ref(), Some(version));
 }
 
