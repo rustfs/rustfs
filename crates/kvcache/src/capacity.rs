@@ -51,6 +51,8 @@ fn filesystem_usage(dir: &Path) -> io::Result<DiskUsage> {
 }
 
 #[cfg(windows)]
+// SAFETY: Windows API calls receive a NUL-terminated UTF-16 path and valid
+// pointers to initialized stack output variables.
 #[allow(unsafe_code)]
 fn filesystem_usage(dir: &Path) -> io::Result<DiskUsage> {
     use std::os::windows::ffi::OsStrExt;
