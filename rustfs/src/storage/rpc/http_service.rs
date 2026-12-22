@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::server::{RPC_PREFIX, has_path_prefix};
+use crate::server::RPC_PREFIX;
 use crate::storage::request_context::spawn_traced;
 use crate::storage::storage_api::rpc_consumer::http_service::{
     BackgroundPipeWriter, BackgroundReaderStream, DEFAULT_READ_BUFFER_SIZE, DeleteOptions, DiskStore,
@@ -710,7 +710,8 @@ where
 }
 
 fn is_internode_rpc_path(path: &str) -> bool {
-    has_path_prefix(path, RPC_PREFIX)
+    path.strip_prefix(RPC_PREFIX)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 async fn handle_internode_rpc(
