@@ -682,23 +682,12 @@ fn replication_writeback_metadata_value<'a>(
     Some(if found { current } else { None })
 }
 
-fn replication_writeback_metadata_matches(
-    object_info: &ObjectInfo,
-    next_eval_metadata: Option<&HashMap<String, String>>,
-    prefix: &str,
-    arn: &str,
-    expected: Option<&str>,
-) -> bool {
-    let Some(current) = replication_writeback_metadata_value(&object_info.user_defined, prefix, arn) else {
-        return false;
-    };
-    if current == expected {
-        return true;
+fn replication_writeback_stamp<'a>(metadata: &'a HashMap<String, String>, prefix: &str, arn: &str) -> ReplicationStamp<'a> {
+    match replication_writeback_metadata_value(metadata, prefix, arn) {
+        Some(Some(value)) => ReplicationStamp::Value(value),
+        Some(None) => ReplicationStamp::Absent,
+        None => ReplicationStamp::Unknown,
     }
-    let Some(next) = next_eval_metadata.and_then(|metadata| replication_writeback_metadata_value(metadata, prefix, arn)) else {
-        return false;
-    };
-    current.is_some() && current == next
 }
 
 fn replication_writeback_statuses(eval_metadata: &HashMap<String, String>) -> Option<HashMap<String, ReplicationStatusType>> {
@@ -713,11 +702,12 @@ fn replication_writeback_statuses(eval_metadata: &HashMap<String, String>) -> Op
 ///
 /// Every target is decided on its own (see
 /// [`merge_replication_target_statuses`]), so what is stored can differ from
-/// what the attempt asked for. A newer status of a target supersedes what this
-/// attempt has for that target, its stamps included, and nothing else. So does
-/// a newer stamp, except that the status of a target the version does not
-/// record yet is still recorded. What the attempt learned about the replica of
-/// a target that gets no status for another reason stays true and is stored.
+/// what the attempt asked for. Where the version records a newer status or
+/// stamp of a target (see [`replication_result_superseded`]), none of the
+/// stamps the attempt has for that target is written, whether or not the
+/// result has a status for it, and the version keeps its status. What the
+/// attempt learned about the replica of a target that gets no status for
+/// another reason stays true and is stored.
 pub(crate) fn replication_writeback_metadata<'a>(
     object_info: &ObjectInfo,
     condition: &ReplicationStatusWritebackCondition,
@@ -754,23 +744,36 @@ pub(crate) fn replication_writeback_metadata<'a>(
             &expected.expired_retention_rejections,
         ),
     ];
+    // The expectation names exactly the stamps that the writeback sets.
     let stamps = || {
         stamps
             .into_iter()
             .flat_map(|(prefix, expected)| expected.iter().map(move |(arn, expected)| (prefix, arn, expected)))
     };
-    let newer_stamps: HashSet<(&str, &String)> = stamps()
-        .filter(|(prefix, arn, expected)| {
-            !replication_writeback_metadata_matches(object_info, eval_metadata, prefix, arn, expected.as_deref())
-        })
-        .map(|(prefix, arn, _)| (prefix, arn))
-        .collect();
-    let Some(mut next) = eval_metadata.and_then(replication_writeback_statuses) else {
-        // Without a status to record, any newer status or stamp supersedes it.
+    let mut written_stamps: HashMap<&str, Vec<ReplicationTargetValue<ReplicationStamp<'_>>>> = HashMap::new();
+    for (prefix, arn, expected) in stamps() {
+        written_stamps.entry(arn).or_default().push(ReplicationTargetValue {
+            current: replication_writeback_stamp(&object_info.user_defined, prefix, arn),
+            expected: expected.as_deref().map_or(ReplicationStamp::Absent, ReplicationStamp::Value),
+            result: eval_metadata.map_or(ReplicationStamp::Absent, |metadata| replication_writeback_stamp(metadata, prefix, arn)),
+        });
+    }
+    let Some(next) = eval_metadata.and_then(replication_writeback_statuses) else {
+        // Without a status to record, this validates the version or sets
+        // stamps of targets it leaves as they are. Any newer status, or a
+        // superseded stamp, rejects all of it.
         let changed = current
             .iter()
             .any(|(arn, status)| expected.target_statuses.get(arn) != Some(status));
-        return if changed || !newer_stamps.is_empty() {
+        let superseded = written_stamps.iter().any(|(arn, stamps)| {
+            let status = ReplicationTargetValue {
+                current: current.get(*arn),
+                expected: expected.target_statuses.get(*arn),
+                result: None,
+            };
+            replication_result_superseded(status, stamps.iter().copied())
+        });
+        return if changed || superseded {
             Err(Error::PreconditionFailed)
         } else {
             Ok(eval_metadata.map(Cow::Borrowed))
@@ -779,16 +782,14 @@ pub(crate) fn replication_writeback_metadata<'a>(
     let Some(eval_metadata) = eval_metadata else {
         return Ok(None);
     };
-    // A status and the stamps written with it belong together. A newer stamp
-    // of a target supersedes all of the result's stamps for it, and its
-    // status if the version records one. A newer status supersedes the
-    // stamps too, also of a target that loses its status.
-    let mut superseded: HashSet<String> = newer_stamps.iter().map(|(_, arn)| (*arn).clone()).collect();
-    let requested = next.clone();
-    next.retain(|arn, _| !(superseded.contains(arn) && current.contains_key(arn)));
-    let merged = merge_replication_target_statuses(&current, &expected.target_statuses, &next, expected.owed_targets.as_ref());
-    superseded.extend(merged.superseded);
-    if merged.statuses == requested && superseded.is_empty() {
+    let merged = merge_replication_target_statuses(
+        &current,
+        &expected.target_statuses,
+        &next,
+        &written_stamps,
+        expected.owed_targets.as_ref(),
+    );
+    if merged.statuses == next && merged.superseded.is_empty() {
         return Ok(Some(Cow::Borrowed(eval_metadata)));
     }
 
@@ -796,14 +797,14 @@ pub(crate) fn replication_writeback_metadata<'a>(
     let mut records_something = merged.statuses != current;
     for (prefix, arn, _) in stamps() {
         let suffix = format!("{prefix}{arn}");
-        if superseded.contains(arn) {
+        if merged.superseded.contains(arn) {
             rustfs_utils::http::remove_str(&mut stored, &suffix);
         } else {
             records_something |= replication_writeback_metadata_value(&object_info.user_defined, prefix, arn)
                 != replication_writeback_metadata_value(eval_metadata, prefix, arn);
         }
     }
-    if !superseded.is_empty() && !records_something {
+    if !merged.superseded.is_empty() && !records_something {
         return Err(Error::PreconditionFailed);
     }
     let mut state = crate::bucket::replication::ReplicationState::default();
@@ -1017,8 +1018,9 @@ use crate::object_api::WriteCompletion;
 use crate::object_api::write_commit_context::WriteCommitContext;
 use crate::object_api::{GetObjectBodySource, get_object_body_cache_hook_suppressed};
 use crate::object_api::{
-    NamespaceLockFence, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode,
-    SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, merge_replication_target_statuses,
+    NamespaceLockFence, ReplicationStamp, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode,
+    ReplicationTargetValue, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, merge_replication_target_statuses,
+    replication_result_superseded,
 };
 use crate::services::notification_sys::RemoteVersionStateFleetProofToken;
 use crate::services::tier::tier::{TierConfigMgr, TierDestinationId, TierOperationLease, tier_destination_id_from_metadata};
@@ -1819,6 +1821,7 @@ mod replication_status_writeback_tests {
         };
 
         // (case, expected, owed, now, stamps now, result, status stored)
+        let mut written_stale = Vec::new();
         for (case, expected, owed, now, stamps, result, stored) in [
             (
                 "newer status of a target that is given up",
@@ -1847,6 +1850,35 @@ mod replication_status_writeback_tests {
                 "arn:a=COMPLETED;arn:b=COMPLETED;",
                 "arn:a=COMPLETED;arn:b=COMPLETED;",
             ),
+            // The result has stamps for `arn:b` but no status, so the version
+            // got the newer status from another writeback.
+            (
+                "newer status of a target the result has no status for",
+                "arn:a=PENDING;",
+                "arn:a arn:b",
+                "arn:a=PENDING;arn:b=COMPLETED;",
+                &[][..],
+                "arn:a=COMPLETED;",
+                "arn:a=COMPLETED;arn:b=COMPLETED;",
+            ),
+            (
+                "newer status of a target the result dropped as given up",
+                "arn:a=PENDING;arn:b=PENDING;",
+                "arn:a",
+                "arn:a=PENDING;arn:b=COMPLETED;",
+                &[][..],
+                "arn:a=COMPLETED;",
+                "arn:a=COMPLETED;",
+            ),
+            (
+                "newer status of a given-up target the result has no status for",
+                "arn:a=PENDING;",
+                "arn:a",
+                "arn:a=PENDING;arn:b=COMPLETED;",
+                &[][..],
+                "arn:a=COMPLETED;",
+                "arn:a=COMPLETED;",
+            ),
         ] {
             let (current, next) = (source(now, stamps), next(result));
             let written = replication_writeback_metadata(&current, &condition(expected, owed), Some(&next))
@@ -1859,9 +1891,12 @@ mod replication_status_writeback_tests {
             );
             for prefix in prefixes {
                 assert_eq!(get_str(&written, &format!("{prefix}arn:a")).as_deref(), Some("stale"), "{case}");
-                assert_eq!(get_str(&written, &format!("{prefix}arn:b")), None, "{case}: {prefix}");
+                if get_str(&written, &format!("{prefix}arn:b")).is_some() {
+                    written_stale.push(format!("{case}: {prefix}"));
+                }
             }
         }
+        assert_eq!(written_stale, Vec::<String>::new());
     }
 }
 

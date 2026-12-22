@@ -52,9 +52,9 @@ use super::replication_resync_boundary::{
 use super::replication_resync_boundary::{RESYNC_META_FORMAT, RESYNC_META_VERSION, WIRE_ZERO_TIME_UNIX};
 use super::replication_storage_boundary::{
     EcstoreObjectOperations, GetObjectReader, HTTPPreconditions, HTTPRangeSpec, ObjectInfo, ObjectOptions, ObjectToDelete,
-    ReplicationDeletedObject, ReplicationObjectIO, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode,
-    ReplicationStorage, ReplicationWritebackStateExpectation, StorageObjectInfoOrErr, WalkOptions,
-    merge_replication_target_statuses,
+    ReplicationDeletedObject, ReplicationObjectIO, ReplicationStamp, ReplicationStatusWritebackCondition,
+    ReplicationStatusWritebackMode, ReplicationStorage, ReplicationTargetValue, ReplicationWritebackStateExpectation,
+    StorageObjectInfoOrErr, WalkOptions, merge_replication_target_statuses, replication_result_superseded,
 };
 #[cfg(test)]
 use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence};
@@ -5881,14 +5881,12 @@ fn carried_writeback_arns(roi: &ReplicateObjectInfo) -> std::collections::BTreeS
     arns
 }
 
-fn carried_metadata_status(current: Option<String>, carried: Option<&String>, expected: Option<&Option<String>>) -> Option<bool> {
-    let carried = carried?;
-    if current.as_deref() == Some(carried.as_str()) {
-        return Some(false);
-    }
-    expected.is_some_and(|expected| current == *expected).then_some(true)
-}
-
+/// The part of a carried result that is still to be written, decided against
+/// what the version records now by the rule the commit applies (see
+/// [`replication_result_superseded`]), with the expectations that the carried
+/// result was taken with. The version's stamps come from maps that hold one
+/// value per target, so stamps whose aliases disagree are not seen as such
+/// here; the commit still rejects them.
 fn filter_carried_writeback(
     roi: &ReplicateObjectInfo,
     current_state: &ReplicationState,
@@ -5896,89 +5894,83 @@ fn filter_carried_writeback(
     current_deadlines: &HashMap<String, String>,
     owed: Option<&HashSet<String>>,
 ) -> ActiveCarriedWriteback {
+    fn find<'a>(entries: &'a [(String, String)], arn: &str) -> Option<&'a str> {
+        entries.iter().find(|(a, _)| a == arn).map(|(_, v)| v.as_str())
+    }
+    fn stamp(value: Option<&String>) -> ReplicationStamp<'_> {
+        value.map_or(ReplicationStamp::Absent, |value| ReplicationStamp::Value(value))
+    }
+
     let current_stamps = normalized_resync_stamps(current_state);
     let mut active = ActiveCarriedWriteback::default();
     for arn in carried_writeback_arns(roi) {
-        let mut stale = false;
-        let mut keep_status = false;
-        let mut keep_ledger = false;
-        let mut keep_stamp = false;
-        let mut keep_deadline = false;
-
-        // Like the commit: a newer stamp supersedes the status that belongs to
-        // it, and only itself where the version has no status for the target.
-        let has_status = current_state.targets.contains_key(&arn);
+        // (carried stamp, its expected value, the current one) per kind.
+        let kinds = [
+            (
+                find(&roi.carried_resync_stamps, &arn),
+                roi.carried_expected_resync_stamps.get(&arn),
+                current_stamps.get(&arn),
+            ),
+            (
+                find(&roi.carried_target_version_ledger, &arn),
+                roi.carried_expected_target_version_ledger.get(&arn),
+                current_ledger.get(&arn),
+            ),
+            (
+                find(&roi.carried_expired_retention_rejections, &arn),
+                roi.carried_expected_expired_retention_rejections.get(&arn),
+                current_deadlines.get(&arn),
+            ),
+        ];
+        let current_status = current_state.targets.get(&arn);
         let carried_status = roi.carried_target_statuses.get(&arn);
-        if let Some(carried) = carried_status {
-            let current = current_state.targets.get(&arn).cloned();
-            if current.as_ref() != Some(carried) {
-                // A target that was given up and is owed again has no status;
-                // its result is as good as when it was carried away.
-                if current.as_ref() == roi.carried_expected_target_statuses.get(&arn)
-                    || (current.is_none() && owed.is_some_and(|owed| owed.contains(&arn)))
-                {
-                    keep_status = true;
-                } else {
-                    // Without a status the target was given up. Where its
-                    // replica is stays true, but if it may be owed again the
-                    // entry keeps the whole result.
-                    stale = has_status || owed.is_none();
-                }
-            }
-        }
-        let carried_stamp = roi.carried_resync_stamps.iter().find(|(a, _)| a == &arn).map(|(_, v)| v);
-        if let Some(keep) = carried_metadata_status(
-            current_stamps.get(&arn).cloned(),
-            carried_stamp,
-            roi.carried_expected_resync_stamps.get(&arn),
-        ) {
-            keep_stamp = keep;
-        } else if carried_stamp.is_some() {
-            stale |= has_status;
-        }
-        let carried_ledger = roi
-            .carried_target_version_ledger
-            .iter()
-            .find(|(a, _)| a == &arn)
-            .map(|(_, v)| v);
-        if let Some(keep) = carried_metadata_status(
-            current_ledger.get(&arn).cloned(),
-            carried_ledger,
-            roi.carried_expected_target_version_ledger.get(&arn),
-        ) {
-            keep_ledger = keep;
-        } else if carried_ledger.is_some() {
-            stale |= has_status;
-        }
-        let carried_deadline = roi
-            .carried_expired_retention_rejections
-            .iter()
-            .find(|(a, _)| a == &arn)
-            .map(|(_, v)| v);
-        if let Some(keep) = carried_metadata_status(
-            current_deadlines.get(&arn).cloned(),
-            carried_deadline,
-            roi.carried_expected_expired_retention_rejections.get(&arn),
-        ) {
-            keep_deadline = keep;
-        } else if carried_deadline.is_some() {
-            stale |= has_status;
-        }
-
-        if stale {
+        let expected_status = roi.carried_expected_target_statuses.get(&arn);
+        let status = ReplicationTargetValue {
+            current: current_status,
+            expected: expected_status,
+            result: carried_status,
+        };
+        let superseded = replication_result_superseded(
+            status,
+            kinds.iter().filter_map(|(carried, expected, current)| {
+                Some(ReplicationTargetValue {
+                    current: stamp(*current),
+                    expected: expected.map_or(ReplicationStamp::Unknown, |expected| stamp(expected.as_ref())),
+                    result: ReplicationStamp::Value((*carried)?),
+                })
+            }),
+        );
+        // The version's status of the target belongs to the newer record.
+        if superseded && current_status.is_some() {
             continue;
         }
-        if keep_status && let Some(status) = roi.carried_target_statuses.get(&arn) {
-            active.target_statuses.insert(arn.clone(), status.clone());
+        if let Some(carried) = carried_status
+            && current_status != Some(carried)
+        {
+            // A target that was given up and is owed again has no status; its
+            // result is as good as when it was carried away.
+            if current_status == expected_status || (current_status.is_none() && owed.is_some_and(|owed| owed.contains(&arn))) {
+                active.target_statuses.insert(arn.clone(), carried.clone());
+            } else if owed.is_none() {
+                // Without a status the target was given up. Where its replica
+                // is stays true, but if it may be owed again the entry keeps
+                // the whole result.
+                continue;
+            }
         }
-        if keep_stamp && let Some((_, stamp)) = roi.carried_resync_stamps.iter().find(|(a, _)| a == &arn) {
-            active.resync_stamps.push((arn.clone(), stamp.clone()));
+        if superseded {
+            continue;
         }
-        if keep_ledger && let Some((_, ledger)) = roi.carried_target_version_ledger.iter().find(|(a, _)| a == &arn) {
-            active.target_version_ledger.push((arn.clone(), ledger.clone()));
-        }
-        if keep_deadline && let Some((_, deadline)) = roi.carried_expired_retention_rejections.iter().find(|(a, _)| a == &arn) {
-            active.expired_retention_rejections.push((arn.clone(), deadline.clone()));
+        for ((carried, _, current), entries) in kinds.iter().zip([
+            &mut active.resync_stamps,
+            &mut active.target_version_ledger,
+            &mut active.expired_retention_rejections,
+        ]) {
+            if let Some(carried) = carried
+                && current.map(String::as_str) != Some(*carried)
+            {
+                entries.push((arn.clone(), (*carried).to_owned()));
+            }
         }
     }
     active
@@ -6798,8 +6790,14 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 && fence_writeback
                 && matches!(persisted, Ok(ReplicationStatePersistOutcome::Updated))
                 && let current = object_info.replication_state().targets
-                && merge_replication_target_statuses(&current, &expected_target_statuses, &merged_state.targets, owed.as_ref())
-                    .statuses
+                && merge_replication_target_statuses(
+                    &current,
+                    &expected_target_statuses,
+                    &merged_state.targets,
+                    &HashMap::new(),
+                    owed.as_ref(),
+                )
+                .statuses
                     != current
             {
                 persisted = persist_replication_state_if_current(
@@ -14751,6 +14749,397 @@ mod tests {
         lab.stop();
     }
 
+    /// Every way that one target's part of a writeback can meet the version: the
+    /// status that the version recorded when the attempt started and records
+    /// now, the result's status for the target or none, whether the bucket owes
+    /// the target, and for each kind of stamp whether the result writes it and
+    /// how the version's stamp compares; beside it, another target whose result
+    /// is recorded, leaves its status as it is, or meets a newer status. Both
+    /// the commit and the filter of a carried result follow one rule: none of
+    /// the result's stamps for the target is written once the version records a
+    /// newer status (one that is neither expected nor the result's) or a newer
+    /// stamp (one of the kinds that the result writes, neither expected nor the
+    /// result's, or one that cannot be told); the version then keeps its
+    /// status; and otherwise every stamp is written, whatever becomes of the
+    /// status. A writeback that leaves nothing else to record is rejected.
+    #[test]
+    fn a_result_writes_its_stamps_only_where_the_version_records_nothing_newer() {
+        use ReplicationStatusType::{Completed, Failed, Pending};
+        use rustfs_utils::http::{
+            SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX as REJECTION, SUFFIX_REPLICATION_GENERATION,
+            SUFFIX_REPLICATION_RESET_ARN_PREFIX as RESYNC, SUFFIX_REPLICATION_STATUS,
+            SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX as LEDGER, SUFFIX_REPLICATION_TIMESTAMP, metadata_compat::get_str,
+        };
+
+        const T: &str = "arn:t";
+        // Owed and PENDING when the attempt started: the other target.
+        const A: &str = "arn:a";
+        // In the order the filter of a carried result takes them.
+        const KINDS: [&str; 3] = [RESYNC, LEDGER, REJECTION];
+
+        /// One kind of stamp: (written by the result, expected, now).
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Stamp {
+            NotWritten,
+            Unset,
+            Same,
+            Newer,
+            NewerThanUnset,
+            Removed,
+            Already,
+            /// The version's two aliases of the stamp disagree. Only the
+            /// commit reads them.
+            Conflicting,
+            /// A carried stamp without its expected value. Only a carried
+            /// result can have one.
+            NoExpectation,
+        }
+        impl Stamp {
+            fn values(self) -> (bool, Option<&'static str>, Option<&'static str>) {
+                match self {
+                    // A stamp the result does not write is not compared.
+                    Stamp::NotWritten => (false, None, Some("unrelated")),
+                    Stamp::Unset => (true, None, None),
+                    Stamp::Same | Stamp::Conflicting | Stamp::NoExpectation => (true, Some("old"), Some("old")),
+                    Stamp::Newer => (true, Some("old"), Some("newer")),
+                    Stamp::NewerThanUnset => (true, None, Some("newer")),
+                    Stamp::Removed => (true, Some("old"), None),
+                    Stamp::Already => (true, Some("old"), Some("result")),
+                }
+            }
+            /// Whether the version records something else than expected.
+            fn newer(self) -> bool {
+                let (written, expected, now) = self.values();
+                let unknown = matches!(self, Stamp::Conflicting | Stamp::NoExpectation);
+                written && (unknown || now != expected) && now != Some("result")
+            }
+        }
+        /// The other target, A: (its status now, its result).
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Other {
+            Records,
+            Unchanged,
+            Newer,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum ResultStatus {
+            /// The writeback records no status at all.
+            NoStatuses,
+            /// It records statuses, but none for the target.
+            NoStatus,
+            Status,
+        }
+
+        let stamp_kinds = [
+            Stamp::NotWritten,
+            Stamp::Unset,
+            Stamp::Same,
+            Stamp::Newer,
+            Stamp::NewerThanUnset,
+            Stamp::Removed,
+            Stamp::Already,
+            Stamp::Conflicting,
+            Stamp::NoExpectation,
+        ];
+        let statuses = |a: Option<ReplicationStatusType>, t: Option<&ReplicationStatusType>| {
+            let mut internal = String::new();
+            for (arn, status) in [(A, a.as_ref()), (T, t)] {
+                if let Some(status) = status {
+                    internal.push_str(&format!("{arn}={};", status.as_str()));
+                }
+            }
+            internal
+        };
+        let version = |internal: &str, stamps: &[(&str, &str)], conflicting: &[&str]| {
+            let mut metadata = HashMap::new();
+            insert_str(&mut metadata, SUFFIX_REPLICATION_TIMESTAMP, "same".to_owned());
+            insert_str(&mut metadata, SUFFIX_REPLICATION_GENERATION, Uuid::from_u128(1).to_string());
+            insert_str(&mut metadata, SUFFIX_REPLICATION_STATUS, internal.to_owned());
+            for (prefix, value) in stamps {
+                insert_str(&mut metadata, &format!("{prefix}{T}"), (*value).to_owned());
+            }
+            for prefix in conflicting {
+                metadata.insert(
+                    format!("{}{prefix}{T}", rustfs_utils::http::metadata_compat::MINIO_INTERNAL_PREFIX),
+                    "newer".to_owned(),
+                );
+            }
+            ObjectInfo {
+                replication_status_internal: Some(internal.to_owned()),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            }
+        };
+
+        let combinations: Vec<[Stamp; 3]> = stamp_kinds
+            .iter()
+            .flat_map(|s0| stamp_kinds.iter().flat_map(|s1| stamp_kinds.iter().map(|s2| [*s0, *s1, *s2])))
+            .collect();
+        let (mut checked, mut superseded_cases, mut written_cases, mut rejected_cases) = (0, 0, 0, 0);
+        let mut broken = Vec::new();
+        for other in [Other::Records, Other::Unchanged, Other::Newer] {
+            for expected_status in [None, Some(Pending)] {
+                for current_status in [None, Some(Pending), Some(Failed), Some(Completed)] {
+                    for result in [ResultStatus::NoStatuses, ResultStatus::NoStatus, ResultStatus::Status] {
+                        for owed in [Some(true), Some(false), None] {
+                            for kinds in combinations.iter().copied() {
+                                let stamps = kinds.map(Stamp::values);
+                                let result_status = (result == ResultStatus::Status).then_some(Completed);
+                                let (other_now, other_result) = match other {
+                                    Other::Records => (Pending, Completed),
+                                    Other::Unchanged => (Pending, Pending),
+                                    Other::Newer => (Failed, Completed),
+                                };
+                                let case = format!(
+                                    "other {other:?}, expected {expected_status:?}, now {current_status:?}, result {result:?}, owed {owed:?}, stamps {kinds:?}"
+                                );
+
+                                // The rule, stated independently.
+                                let newer_status = current_status.as_ref().is_some_and(|now| {
+                                    Some(now) != expected_status.as_ref() && Some(now) != result_status.as_ref()
+                                });
+                                let newer = newer_status || kinds.iter().any(|kind| kind.newer());
+                                let written: Vec<&str> = KINDS
+                                    .iter()
+                                    .zip(&stamps)
+                                    .filter(|(_, (written, _, _))| *written)
+                                    .map(|(prefix, _)| *prefix)
+                                    .collect();
+                                // A result that has nothing for the target
+                                // cannot be superseded there.
+                                let superseded = newer && (result_status.is_some() || !written.is_empty());
+
+                                // The version now, and the condition and
+                                // metadata of the writeback.
+                                let now_stamps: Vec<(&str, &str)> = KINDS
+                                    .iter()
+                                    .zip(&stamps)
+                                    .filter_map(|(prefix, (_, _, now))| Some((*prefix, (*now)?)))
+                                    .collect();
+                                let conflicting: Vec<&str> = KINDS
+                                    .iter()
+                                    .zip(kinds)
+                                    .filter(|(_, kind)| *kind == Stamp::Conflicting)
+                                    .map(|(prefix, _)| *prefix)
+                                    .collect();
+                                let current = version(
+                                    &statuses(Some(other_now.clone()), current_status.as_ref()),
+                                    &now_stamps,
+                                    &conflicting,
+                                );
+                                let expected_targets =
+                                    replication_statuses_map(&statuses(Some(Pending), expected_status.as_ref()));
+                                let expected_stamp = |kind: usize| -> HashMap<String, Option<String>> {
+                                    let (written, expected, _) = stamps[kind];
+                                    if written && kinds[kind] != Stamp::NoExpectation {
+                                        HashMap::from([(T.to_owned(), expected.map(str::to_owned))])
+                                    } else {
+                                        HashMap::new()
+                                    }
+                                };
+                                let owed_targets: Option<HashSet<String>> = owed.map(|owed| {
+                                    let mut targets = HashSet::from([A.to_owned()]);
+                                    if owed {
+                                        targets.insert(T.to_owned());
+                                    }
+                                    targets
+                                });
+
+                                // The commit. Its expectation names every stamp
+                                // it writes.
+                                if !kinds.contains(&Stamp::NoExpectation) {
+                                    let condition = ReplicationStatusWritebackCondition {
+                                        expected_generation: version(
+                                            &statuses(Some(Pending), expected_status.as_ref()),
+                                            &[],
+                                            &[],
+                                        )
+                                        .replication_generation_snapshot(),
+                                        expected_state: Some(ReplicationWritebackStateExpectation {
+                                            target_statuses: expected_targets.clone(),
+                                            resync_stamps: expected_stamp(0),
+                                            target_version_ledger: expected_stamp(1),
+                                            expired_retention_rejections: expected_stamp(2),
+                                            owed_targets: owed_targets.clone(),
+                                        }),
+                                        ..Default::default()
+                                    };
+                                    let mut metadata = HashMap::new();
+                                    if result != ResultStatus::NoStatuses {
+                                        insert_str(
+                                            &mut metadata,
+                                            SUFFIX_REPLICATION_STATUS,
+                                            statuses(Some(other_result.clone()), result_status.as_ref()),
+                                        );
+                                    }
+                                    for prefix in &written {
+                                        insert_str(&mut metadata, &format!("{prefix}{T}"), "result".to_owned());
+                                    }
+                                    let committed =
+                                        crate::set_disk::replication_writeback_metadata(&current, &condition, Some(&metadata));
+                                    let stored_stamps = |stored: &HashMap<String, String>| -> Vec<&str> {
+                                        written
+                                            .iter()
+                                            .copied()
+                                            .filter(|prefix| {
+                                                get_str(stored, &format!("{prefix}{T}")).as_deref() == Some("result")
+                                            })
+                                            .collect()
+                                    };
+                                    if result == ResultStatus::NoStatuses {
+                                        // Without a status to record, anything
+                                        // newer rejects it as a whole. A status
+                                        // that is gone is not newer.
+                                        let reject = newer || other == Other::Newer;
+                                        match committed {
+                                            Err(Error::PreconditionFailed) if reject => rejected_cases += 1,
+                                            Ok(Some(stored)) if !reject && stored_stamps(&stored) == written => {}
+                                            other => broken.push(format!("commit answered {other:?}: {case}")),
+                                        }
+                                    } else {
+                                        let given_up = owed == Some(false);
+                                        let status = match current_status.as_ref() {
+                                            Some(now) => match result_status.as_ref() {
+                                                Some(result) if !superseded => Some(result),
+                                                _ => Some(now),
+                                            },
+                                            None => result_status
+                                                .as_ref()
+                                                .filter(|_| expected_status.is_none() || owed == Some(true)),
+                                        }
+                                        .filter(|_| !given_up);
+                                        let other_status = if other == Other::Newer { &other_now } else { &other_result };
+                                        // Whether anything is left to record.
+                                        let records = status != current_status.as_ref()
+                                            || other_status != &other_now
+                                            || (!superseded
+                                                && stamps.iter().any(|(written, _, now)| *written && *now != Some("result")));
+                                        let reject = (superseded || other == Other::Newer) && !records;
+                                        match committed {
+                                            Err(Error::PreconditionFailed) if reject => rejected_cases += 1,
+                                            Ok(Some(stored)) if !reject => {
+                                                let stored_stamps = stored_stamps(&stored);
+                                                if superseded && !stored_stamps.is_empty() {
+                                                    broken.push(format!("commit wrote superseded {stored_stamps:?}: {case}"));
+                                                }
+                                                if !superseded && stored_stamps != written {
+                                                    broken
+                                                        .push(format!("commit dropped stamps, wrote {stored_stamps:?}: {case}"));
+                                                }
+                                                let stored_statuses = replication_statuses_map(
+                                                    &get_str(&stored, SUFFIX_REPLICATION_STATUS).unwrap_or_default(),
+                                                );
+                                                if stored_statuses.get(T) != status
+                                                    || stored_statuses.get(A) != Some(other_status)
+                                                {
+                                                    broken.push(format!(
+                                                        "commit recorded {stored_statuses:?}, not {status:?}: {case}"
+                                                    ));
+                                                }
+                                                if newer_status
+                                                    && stored_statuses
+                                                        .get(T)
+                                                        .is_some_and(|stored| Some(stored) != current_status.as_ref())
+                                                {
+                                                    broken.push(format!("commit overwrote a newer status: {case}"));
+                                                }
+                                            }
+                                            other => broken.push(format!("commit answered {other:?}: {case}")),
+                                        }
+                                    }
+                                }
+
+                                // The filter of a carried result with the same
+                                // expectations. It reads the version's stamps
+                                // from maps that hold one value per target.
+                                if other == Other::Records
+                                    && result != ResultStatus::NoStatuses
+                                    && !kinds.contains(&Stamp::Conflicting)
+                                {
+                                    let carried = |kind: usize| -> Vec<(String, String)> {
+                                        if stamps[kind].0 {
+                                            vec![(T.to_owned(), "result".to_owned())]
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    };
+                                    let roi = ReplicateObjectInfo {
+                                        carried_target_statuses: result_status
+                                            .iter()
+                                            .map(|status| (T.to_owned(), status.clone()))
+                                            .collect(),
+                                        carried_resync_stamps: carried(0),
+                                        carried_target_version_ledger: carried(1),
+                                        carried_expired_retention_rejections: carried(2),
+                                        carried_expected_target_statuses: expected_targets,
+                                        carried_expected_resync_stamps: expected_stamp(0),
+                                        carried_expected_target_version_ledger: expected_stamp(1),
+                                        carried_expected_expired_retention_rejections: expected_stamp(2),
+                                        ..Default::default()
+                                    };
+                                    let (ledger, deadlines) = replication_writeback_baselines(&current.user_defined);
+                                    let active = filter_carried_writeback(
+                                        &roi,
+                                        &current.replication_state(),
+                                        &ledger,
+                                        &deadlines,
+                                        owed_targets.as_ref(),
+                                    );
+                                    let kept: Vec<&str> = KINDS
+                                        .iter()
+                                        .zip([
+                                            &active.resync_stamps,
+                                            &active.target_version_ledger,
+                                            &active.expired_retention_rejections,
+                                        ])
+                                        .filter(|(_, entries)| entries.iter().any(|(arn, value)| arn == T && value == "result"))
+                                        .map(|(prefix, _)| *prefix)
+                                        .collect();
+                                    // The whole result waits while the target
+                                    // may be owed again.
+                                    let deferred = current_status.is_none()
+                                        && expected_status.is_some()
+                                        && result_status.is_some()
+                                        && owed.is_none();
+                                    let missing: Vec<&str> = KINDS
+                                        .iter()
+                                        .zip(&stamps)
+                                        .filter(|(_, (written, _, now))| *written && *now != Some("result"))
+                                        .map(|(prefix, _)| *prefix)
+                                        .collect();
+                                    let expected_kept = if superseded || deferred { Vec::new() } else { missing };
+                                    if kept != expected_kept {
+                                        broken.push(format!("filter kept {kept:?}, not {expected_kept:?}: {case}"));
+                                    }
+                                    let status_kept = result_status.as_ref().filter(|result| {
+                                        current_status.as_ref() != Some(*result)
+                                            && !(superseded && current_status.is_some())
+                                            && !deferred
+                                            && (current_status == expected_status
+                                                || (current_status.is_none() && owed == Some(true)))
+                                    });
+                                    if active.target_statuses.get(T) != status_kept {
+                                        broken.push(format!(
+                                            "filter kept status {:?}, not {status_kept:?}: {case}",
+                                            active.target_statuses.get(T)
+                                        ));
+                                    }
+                                }
+
+                                superseded_cases += usize::from(superseded);
+                                written_cases += usize::from(!superseded && !written.is_empty());
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(broken, Vec::<String>::new());
+        assert_eq!(checked, 3 * 2 * 4 * 3 * 3 * 9 * 9 * 9);
+        assert!(superseded_cases > 0 && written_cases > 0 && rejected_cases > 0);
+    }
+
     /// While the configuration cannot be read, the failure that a task carries
     /// for a target the version has lost stays in the entry: of a replayed
     /// entry, when the source cannot be read under the lock, and when the
@@ -14801,7 +15190,9 @@ mod tests {
 
     /// A carried result has no status to replace, and the version already knows
     /// a newer replica of its target. The status is recorded and the newer
-    /// version id stays, or the entry would wait for ever.
+    /// version id stays, or the entry would wait for ever. None of the other
+    /// stamps of the result is written: they belong to the replica that the
+    /// newer version id replaced.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_carried_result_is_recorded_beside_a_newer_stamp() {
@@ -14811,8 +15202,12 @@ mod tests {
         lab.set(Some([true, true]), Answer::Stores).await;
         let sync_arn = &lab.fixture.sync_arn;
         let ledger = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{sync_arn}");
+        let siblings = [
+            format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{sync_arn}"),
+            format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{sync_arn}"),
+        ];
         for (stored, status) in [(None, Completed), (Some(Pending), Pending)] {
-            let mut source = lab.source(&[stored, Some(Pending)]);
+            let mut source = lab.source(&[stored.clone(), Some(Pending)]);
             insert_str(Arc::make_mut(&mut source.user_defined), &ledger, "newer".to_owned());
             let storage = stateful_replay_storage(source);
             let mut task = lab.fixture.ri_async.clone();
@@ -14821,6 +15216,14 @@ mod tests {
             task.replication_status_internal = queued.replication_status_internal.clone();
             task.baseline_target_statuses = Some(queued.replication_state().targets);
             task.carried_expected_target_statuses = queued.replication_state().targets;
+            // The carried result stamped its target three ways, and none of
+            // the stamps was on the version then.
+            task.carried_target_version_ledger = vec![(sync_arn.clone(), "carried".to_owned())];
+            task.carried_resync_stamps = vec![(sync_arn.clone(), "carried".to_owned())];
+            task.carried_expired_retention_rejections = vec![(sync_arn.clone(), "carried".to_owned())];
+            task.carried_expected_target_version_ledger = HashMap::from([(sync_arn.clone(), None)]);
+            task.carried_expected_resync_stamps = HashMap::from([(sync_arn.clone(), None)]);
+            task.carried_expected_expired_retention_rejections = HashMap::from([(sync_arn.clone(), None)]);
             let (_, disposition, _) = replicate_object_with_outcome(&task, storage.clone(), ReplicationAttemptOrigin::Live).await;
             assert_eq!(disposition, ReplicationAttemptDisposition::Persisted);
             // A status on the version belongs to the newer stamp.
@@ -14830,6 +15233,13 @@ mod tests {
                 rustfs_utils::http::metadata_compat::get_str(&written.user_defined, &ledger).as_deref(),
                 Some("newer")
             );
+            for sibling in &siblings {
+                assert_eq!(
+                    rustfs_utils::http::metadata_compat::get_str(&written.user_defined, sibling),
+                    None,
+                    "{stored:?}: {sibling}"
+                );
+            }
         }
         lab.stop();
     }
