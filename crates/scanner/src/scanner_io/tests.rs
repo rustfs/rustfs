@@ -560,7 +560,7 @@ pub(crate) async fn setup_local_scanner_store(pool_count: usize, drives_per_set:
 
 // The RPC entry point resolves a process-wide store. Serial worker tests share the resolver,
 // but each test owns its store and can drop the entire disk fixture.
-fn select_test_rpc_store(store: &Arc<ECStore>) {
+pub(crate) fn select_test_rpc_store(store: &Arc<ECStore>) {
     static CURRENT: StdMutex<std::sync::Weak<ECStore>> = StdMutex::new(std::sync::Weak::new());
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
@@ -3013,6 +3013,7 @@ async fn set_snapshot_reuse_requires_execution_identity_and_fences_stale_writers
             digest: DataUsageScanPlanDigest([6; 32]),
             bucket_coverage_digest: DataUsageScanPlanDigest([6; 32]),
             checkpoint_coverage_digest: DataUsageScanPlanDigest([6; 32]),
+            checkpoint_maintenance_coverage_digest: None,
             checkpoint_coverage_tracks_all_producers: false,
             local_activity_dirty_usage_generation: None,
             completed_checkpoint_cycle_floor: None,

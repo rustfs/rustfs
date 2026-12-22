@@ -27,7 +27,8 @@ use std::io::Cursor;
 use super::super::encode_msgpack_map;
 
 const NODE_HEAL_STATUS_PREVIOUS_VERSION: u8 = 1;
-const NODE_HEAL_STATUS_VERSION: u8 = 2;
+const NODE_HEAL_STATUS_V2_VERSION: u8 = 2;
+const NODE_HEAL_STATUS_VERSION: u8 = 3;
 const NODE_HEAL_STATUS_MAX_SIZE: usize = 64 * 1024;
 const NODE_REPLACEMENT_RECOVERY_STATUS_PREVIOUS_VERSION: u8 = 1;
 const NODE_REPLACEMENT_RECOVERY_STATUS_VERSION: u8 = 2;
@@ -259,6 +260,45 @@ pub(crate) struct NodeHealStatusSnapshot {
     info: NodeHealInfo,
     pub operations: HealOperationsSnapshot,
     pub progress: Option<NodeHealProgress>,
+    pub completed_healed_objects: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NodeHealStatusSnapshotV2 {
+    version: u8,
+    services_enabled: bool,
+    initialized: bool,
+    info: NodeHealInfo,
+    operations: HealOperationsSnapshot,
+    progress: Option<NodeHealProgress>,
+}
+
+impl From<&NodeHealStatusSnapshot> for NodeHealStatusSnapshotV2 {
+    fn from(snapshot: &NodeHealStatusSnapshot) -> Self {
+        Self {
+            version: NODE_HEAL_STATUS_V2_VERSION,
+            services_enabled: snapshot.services_enabled,
+            initialized: snapshot.initialized,
+            info: snapshot.info.clone(),
+            operations: snapshot.operations,
+            progress: snapshot.progress.clone(),
+        }
+    }
+}
+
+impl From<NodeHealStatusSnapshotV2> for NodeHealStatusSnapshot {
+    fn from(snapshot: NodeHealStatusSnapshotV2) -> Self {
+        Self {
+            version: snapshot.version,
+            services_enabled: snapshot.services_enabled,
+            initialized: snapshot.initialized,
+            info: snapshot.info,
+            operations: snapshot.operations,
+            progress: snapshot.progress,
+            completed_healed_objects: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +334,7 @@ impl From<NodeHealStatusSnapshotV1> for NodeHealStatusSnapshot {
             info: snapshot.info,
             operations: snapshot.operations,
             progress: snapshot.progress.map(NodeHealProgress::from),
+            completed_healed_objects: 0,
         }
     }
 }
@@ -319,7 +360,14 @@ impl NodeHealStatusSnapshot {
             info: info.into(),
             operations,
             progress,
+            completed_healed_objects: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_completed_healed_objects(mut self, completed_healed_objects: u64) -> Self {
+        self.completed_healed_objects = completed_healed_objects;
+        self
     }
 
     pub(crate) fn info(&self) -> BackgroundHealInfo {
@@ -333,6 +381,12 @@ impl NodeHealStatusSnapshot {
 
 pub(crate) fn capture_node_heal_status(info: BackgroundHealInfo) -> BoxFuture<'static, NodeHealStatusSnapshot> {
     Box::pin(async move {
+        // Sample verified completed heal statistics before active progress so a task
+        // completing mid-poll cannot be counted in both snapshots.
+        let completed_healed_objects = match rustfs_heal::get_heal_manager() {
+            Some(manager) => manager.get_statistics().await.total_objects_healed,
+            None => 0,
+        };
         let progress = rustfs_heal::current_heal_progress_snapshot().await;
 
         NodeHealStatusSnapshot {
@@ -342,13 +396,16 @@ pub(crate) fn capture_node_heal_status(info: BackgroundHealInfo) -> BoxFuture<'s
             info: info.into(),
             operations: rustfs_heal::current_heal_operations_snapshot().await,
             progress,
+            completed_healed_objects,
         }
     })
 }
 
 pub(crate) fn encode_node_heal_status(snapshot: &NodeHealStatusSnapshot, protocol_version: u32) -> Result<Vec<u8>, String> {
-    let encoded = if protocol_version < rustfs_protos::BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION {
+    let encoded = if protocol_version <= u32::from(NODE_HEAL_STATUS_PREVIOUS_VERSION) {
         encode_msgpack_map(&NodeHealStatusSnapshotV1::from(snapshot))
+    } else if protocol_version < rustfs_protos::BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION {
+        encode_msgpack_map(&NodeHealStatusSnapshotV2::from(snapshot))
     } else {
         let mut snapshot = snapshot.clone();
         snapshot.version = NODE_HEAL_STATUS_VERSION;
@@ -377,6 +434,7 @@ pub(crate) fn decode_node_heal_status(data: &[u8]) -> Result<NodeHealStatusSnaps
         NODE_HEAL_STATUS_PREVIOUS_VERSION => {
             NodeHealStatusSnapshotV1::deserialize(&mut deserializer).map(NodeHealStatusSnapshot::from)
         }
+        NODE_HEAL_STATUS_V2_VERSION => NodeHealStatusSnapshotV2::deserialize(&mut deserializer).map(NodeHealStatusSnapshot::from),
         NODE_HEAL_STATUS_VERSION => NodeHealStatusSnapshot::deserialize(&mut deserializer),
         version => return Err(format!("unsupported node heal status version: {version}")),
     }
@@ -770,10 +828,55 @@ mod tests {
         assert!(!progress.baseline_known);
 
         let upgraded = encode_node_heal_status(&decoded, rustfs_protos::BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION)
-            .expect("decoded v1 snapshot should upgrade to v2");
+            .expect("decoded v1 snapshot should upgrade to v3");
         let upgraded = decode_node_heal_status(&upgraded).expect("upgraded snapshot should decode");
         assert_eq!(upgraded.version, NODE_HEAL_STATUS_VERSION);
         assert_eq!(upgraded.progress.as_ref(), Some(progress));
+        assert_eq!(upgraded.completed_healed_objects, 0);
+    }
+
+    #[test]
+    fn node_heal_status_v2_and_v3_rolling_compatibility() {
+        let snapshot = NodeHealStatusSnapshot::for_test(
+            true,
+            true,
+            BackgroundHealInfo::default(),
+            HealOperationsSnapshot::default(),
+            Some(NodeHealProgress {
+                objects_scanned: 7,
+                objects_healed: 5,
+                objects_failed: 1,
+                skipped_objects: 3,
+                bytes_processed: 1024,
+                progress_state: rustfs_heal::heal::progress::HealProgressState::Running,
+                baseline_known: true,
+                ..Default::default()
+            }),
+        )
+        .with_completed_healed_objects(42);
+
+        let v3_encoded = encode_node_heal_status(&snapshot, rustfs_protos::BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION)
+            .expect("v3 snapshot should encode");
+        let v3_wire: serde_json::Value = rmp_serde::from_slice(&v3_encoded).expect("v3 wire JSON");
+        assert_eq!(v3_wire["version"], super::NODE_HEAL_STATUS_VERSION);
+        assert_eq!(v3_wire["completedHealedObjects"], 42);
+        let v3_decoded = decode_node_heal_status(&v3_encoded).expect("v3 snapshot should decode");
+        assert_eq!(v3_decoded.completed_healed_objects, 42);
+
+        let v2_encoded =
+            encode_node_heal_status(&snapshot, u32::from(super::NODE_HEAL_STATUS_V2_VERSION)).expect("v2 snapshot should encode");
+        let v2_wire: serde_json::Value = rmp_serde::from_slice(&v2_encoded).expect("v2 wire JSON");
+        assert_eq!(v2_wire["version"], super::NODE_HEAL_STATUS_V2_VERSION);
+        assert!(
+            v2_wire.get("completedHealedObjects").is_none(),
+            "v2 peers use deny_unknown_fields and must not receive completedHealedObjects"
+        );
+        assert_eq!(v2_wire["progress"]["skippedObjects"], 3);
+
+        let v2_decoded = decode_node_heal_status(&v2_encoded).expect("v2 snapshot should decode on v3 node");
+        assert_eq!(v2_decoded.version, super::NODE_HEAL_STATUS_V2_VERSION);
+        assert_eq!(v2_decoded.completed_healed_objects, 0);
+        assert_eq!(v2_decoded.progress, snapshot.progress);
     }
 
     #[test]

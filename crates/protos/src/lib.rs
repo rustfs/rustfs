@@ -339,7 +339,7 @@ fn read_version_stream_mode_respects_batching() {
 pub const HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE: usize = heal_control::RESULT_MAX_SIZE + 1024;
 pub const HEAL_CONTROL_PROTOCOL_VERSION: u32 = 3;
 pub const DYNAMIC_CONFIG_PROTOCOL_VERSION: u32 = 1;
-pub const BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION: u32 = 2;
+pub const BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION: u32 = 3;
 // v2 lets the server answer a v1 caller in the v1 shape: `transferred` becomes
 // `unrecoverable` and `successorTaskId` is omitted, because a v1 decoder
 // rejects both.

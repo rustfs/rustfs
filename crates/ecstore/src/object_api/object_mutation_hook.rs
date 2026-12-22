@@ -35,6 +35,9 @@ use std::sync::Arc;
 #[async_trait::async_trait]
 pub trait ObjectMutationHook: Send + Sync + 'static {
     async fn after_object_mutation(&self, bucket: &str, object: &str);
+
+    /// Invalidates every cached body for `bucket` after the bucket is deleted.
+    async fn after_bucket_delete(&self, _bucket: &str) {}
 }
 
 // A `HookSlot`, for the same reason as the GET hook slot: arc-swap cannot hold
@@ -76,6 +79,13 @@ fn object_mutation_hook() -> Option<Arc<dyn ObjectMutationHook>> {
 pub(crate) async fn notify_object_mutation(bucket: &str, object: &str) {
     if let Some(hook) = object_mutation_hook() {
         hook.after_object_mutation(bucket, object).await;
+    }
+}
+
+/// Invoke the registered hook for a deleted bucket, if one is installed.
+pub async fn notify_bucket_delete(bucket: &str) {
+    if let Some(hook) = object_mutation_hook() {
+        hook.after_bucket_delete(bucket).await;
     }
 }
 

@@ -3267,6 +3267,21 @@ fn test_purge_deleted_bucket_result_tolerates_only_missing_bucket() {
     assert_ne!(*err.code(), S3ErrorCode::NoSuchBucket);
 }
 
+#[tokio::test]
+async fn test_finalize_site_replication_bucket_delete_records_maintenance_change() {
+    let req = crate::admin::operation::test_support::TestRequest::new(
+        Method::PUT,
+        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=sr-deleted&operation=delete-bucket",
+    )
+    .build();
+    let generation_before = rustfs_scanner::scanner_maintenance_generation();
+    finalize_site_replication_bucket_delete("sr-deleted", req.envelope()).await;
+    assert!(
+        rustfs_scanner::scanner_maintenance_generation() > generation_before,
+        "site-replication bucket delete must advance scanner maintenance generation"
+    );
+}
+
 /// C5 red-light: the site-replication devnull drain must accept bodies
 /// beyond the 1MB admin body cap — MinIO's link check streams large
 /// probe bodies and treats a 400 as a broken link.

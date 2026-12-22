@@ -62,6 +62,29 @@ use tracing::{debug, error, info};
 
 type LoadedBucketUsageForRemoval = (DataUsageInfo, String);
 pub type LocalSnapshotsAggregate = (Vec<DiskUsageStatus>, DataUsageInfo);
+pub type PrefixUsageInvalidationHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+
+static PREFIX_USAGE_INVALIDATION_HOOK: LazyLock<std::sync::RwLock<Option<PrefixUsageInvalidationHook>>> =
+    LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Register the process-wide hook that drops scanner prefix-usage cache entries
+/// when bucket usage is cleaned up after deletion.
+pub fn register_prefix_usage_invalidation_hook(hook: PrefixUsageInvalidationHook) {
+    let mut slot = PREFIX_USAGE_INVALIDATION_HOOK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(hook);
+}
+
+pub(crate) fn notify_prefix_usage_invalidation(bucket: &str) {
+    let hook = PREFIX_USAGE_INVALIDATION_HOOK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(bucket);
+    }
+}
 
 // Data usage storage constants
 pub const DATA_USAGE_ROOT: &str = SLASH_SEPARATOR;

@@ -32,10 +32,13 @@ pub(crate) use rustfs_ecstore::api::error::{
 use rustfs_ecstore::api::notification::get_global_notification_sys;
 pub(crate) use rustfs_ecstore::api::object::{
     PreparedGetObjectReader as SwiftPreparedGetObjectReader, WriteCommitGuard as SwiftWriteCommitGuard,
-    WriteCompletion as SwiftWriteCompletion,
+    WriteCompletion as SwiftWriteCompletion, notify_bucket_delete as notify_swift_bucket_delete,
 };
 pub(crate) use rustfs_ecstore::api::rio::{WriteEncryption as SwiftWriteEncryption, WritePlan as SwiftWritePlan};
-pub(crate) use rustfs_ecstore::api::runtime::object_store_handle as resolve_swift_object_store_handle;
+pub(crate) use rustfs_ecstore::api::runtime::{
+    notify_scanner_maintenance_change as notify_swift_scanner_maintenance_change,
+    object_store_handle as resolve_swift_object_store_handle,
+};
 use rustfs_ecstore::api::storage::ECStore as SwiftStore;
 use rustfs_gateway_types::cors_tagging::{PersistedTag as Tag, PersistedTagging as Tagging};
 pub(crate) use rustfs_gateway_types::persistence::PersistedBucketEncryptionConfiguration as SwiftBucketEncryptionConfig;
@@ -210,6 +213,29 @@ where
     }
 
     Ok(())
+}
+
+pub(crate) async fn finalize_swift_bucket_delete(bucket: &str) {
+    notify_swift_bucket_delete(bucket).await;
+    notify_swift_scanner_maintenance_change(bucket);
+    if let Some(notification_sys) = get_global_notification_sys() {
+        let bucket = bucket.to_string();
+        tokio::spawn(async move {
+            for peer_err in notification_sys
+                .delete_bucket_metadata(&bucket)
+                .await
+                .into_iter()
+                .filter(|e| e.err.is_some())
+            {
+                tracing::warn!(
+                    bucket = %bucket,
+                    host = %peer_err.host,
+                    error = ?peer_err.err,
+                    "failed to notify peer to delete bucket metadata after swift container delete"
+                );
+            }
+        });
+    }
 }
 
 pub(crate) async fn get_swift_bucket_usage() -> SwiftStorageResult<Option<HashMap<String, (u64, u64)>>> {

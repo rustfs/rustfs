@@ -438,7 +438,8 @@ pub(super) fn mark_rebalance_bucket_done(meta: Option<&mut RebalanceMeta>, pool_
             remaining_bucket_count = pool_stat.buckets.len(),
             "Removed bucket from rebalance queue"
         );
-        if has_deferred_rebalance_error(pool_stat) {
+        pool_stat.deferred_entry_buckets.remove(bucket);
+        if has_deferred_rebalance_error(pool_stat) && pool_stat.deferred_entry_buckets.is_empty() {
             pool_stat.info.last_error = None;
         }
         Ok(())
@@ -531,6 +532,7 @@ pub(super) fn complete_rebalance_pools_at_goal(meta: &mut RebalanceMeta, now: Of
             pool_stat.info.status = RebalStatus::Completed;
             pool_stat.info.end_time = Some(now);
             pool_stat.info.last_error = None;
+            pool_stat.deferred_entry_buckets.clear();
             changed = true;
         }
     }
@@ -549,6 +551,7 @@ pub(super) fn complete_rebalance_pools_with_empty_queue(meta: &mut RebalanceMeta
         pool_stat.info.status = RebalStatus::Completed;
         pool_stat.info.end_time = Some(now);
         pool_stat.info.last_error = None;
+        pool_stat.deferred_entry_buckets.clear();
         changed = true;
     }
 
@@ -829,6 +832,12 @@ pub(super) fn merge_rebalance_pool_stats(remote: &mut RebalanceStats, local: &Re
     merge_rebalance_bucket_lists(&mut remote.buckets, &local.buckets);
     merge_rebalance_bucket_lists(&mut remote.rebalanced_buckets, &local.rebalanced_buckets);
     remove_rebalanced_buckets_from_queue(remote);
+    remote
+        .deferred_entry_buckets
+        .extend(local.deferred_entry_buckets.iter().cloned());
+    remote
+        .deferred_entry_buckets
+        .retain(|bucket| !remote.rebalanced_buckets.iter().any(|done| done == bucket));
 
     let local_is_newer = local.num_versions >= remote.num_versions;
     remote.num_objects = remote.num_objects.max(local.num_objects);

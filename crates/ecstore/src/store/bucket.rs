@@ -1975,12 +1975,15 @@ impl ECStore {
     }
 
     async fn cleanup_bucket_usage(&self, bucket: &str, guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>) -> Result<()> {
+        crate::data_usage::notify_prefix_usage_invalidation(bucket);
         let namespace_guard = guard.map(Arc::as_ref);
-        run_bucket_usage_cleanup(namespace_guard, bucket, async {
+        let result = run_bucket_usage_cleanup(namespace_guard, bucket, async {
             crate::data_usage::prepare_bucket_usage_for_namespace_change(bucket, namespace_guard).await?;
             crate::data_usage::remove_bucket_usage_from_backend_with_guard_fenced(self, bucket, guard).await
         })
-        .await
+        .await;
+        crate::data_usage::notify_prefix_usage_invalidation(bucket);
+        result
     }
 
     async fn cleanup_bucket_usage_best_effort(&self, bucket: &str, guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>) {

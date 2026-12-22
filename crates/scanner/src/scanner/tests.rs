@@ -11085,6 +11085,7 @@ fn scoped_scan_remote_dirty_coverage_invalidates_local_bucket_current() {
                 checkpoint_identity: None,
                 checkpoint_plan_digest: None,
                 completed_checkpoint_cycle_floor: None,
+                has_active_lifecycle: false,
             },
         ),
         crate::scanner_io::DataUsageCacheScanState::Prepared {
@@ -11386,6 +11387,37 @@ fn read_only_handoff_uses_activity_coverage_only_for_known_idle_members() {
         }
         assert!(!scanner_activity_allows_read_only_handoff(&changed), "{change}");
     }
+}
+
+#[test]
+fn scanner_activity_coverage_digest_with_maintenance_isolates_ordinary_and_maintenance_buckets() {
+    let baseline = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("process-1", 5, 2)),
+        ("node-2".to_string(), scanner_node_activity("remote-a", 7, 3)),
+    ]);
+    let mut changed = baseline.clone();
+    changed.get_mut("node-2").expect("peer activity").maintenance_generation += 1;
+
+    assert_eq!(
+        scanner_activity_coverage_digest_with_maintenance(&baseline, LOCAL_SCANNER_ACTIVITY_NODE, false),
+        scanner_activity_coverage_digest(&baseline, LOCAL_SCANNER_ACTIVITY_NODE),
+        "ordinary buckets must keep the exact v2 coverage digest"
+    );
+    assert_eq!(
+        scanner_activity_coverage_digest_with_maintenance(&baseline, LOCAL_SCANNER_ACTIVITY_NODE, false),
+        scanner_activity_coverage_digest_with_maintenance(&changed, LOCAL_SCANNER_ACTIVITY_NODE, false),
+        "ordinary buckets must not churn coverage when maintenance_generation advances"
+    );
+    assert_ne!(
+        scanner_activity_coverage_digest_with_maintenance(&baseline, LOCAL_SCANNER_ACTIVITY_NODE, false),
+        scanner_activity_coverage_digest_with_maintenance(&baseline, LOCAL_SCANNER_ACTIVITY_NODE, true),
+        "enabling maintenance mid-sweep must produce a distinct coverage digest"
+    );
+    assert_ne!(
+        scanner_activity_coverage_digest_with_maintenance(&baseline, LOCAL_SCANNER_ACTIVITY_NODE, true),
+        scanner_activity_coverage_digest_with_maintenance(&changed, LOCAL_SCANNER_ACTIVITY_NODE, true),
+        "updating a maintenance rule mid-sweep must invalidate maintenance coverage"
+    );
 }
 
 #[test]

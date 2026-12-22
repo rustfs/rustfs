@@ -1233,6 +1233,9 @@ where
         &activity_before,
         &local_node,
     )));
+    let checkpoint_maintenance_coverage_digest = Some(DataUsageScanPlanDigest(coverage_digest(
+        crate::scanner::scanner_activity_coverage_digest_with_maintenance(&activity_before, &local_node, true),
+    )));
     let completed_checkpoint_cycle_floor =
         completed_checkpoint_cycle_floor(persisted_usage_baseline.as_deref(), &expected_sources, want_cycle, leader_epoch);
     let execution_digest = scanner_bucket_work_digest(
@@ -1554,6 +1557,7 @@ where
                 digest: structural_scan_plan_digest,
                 bucket_coverage_digest,
                 checkpoint_coverage_digest,
+                checkpoint_maintenance_coverage_digest,
                 checkpoint_coverage_tracks_all_producers: activity_verified
                     && local_node != crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE,
                 local_activity_dirty_usage_generation: crate::scanner::scanner_activity_local_dirty_usage_generation(
