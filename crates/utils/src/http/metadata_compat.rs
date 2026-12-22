@@ -103,11 +103,15 @@ pub const SUFFIX_TIER_SKIP_FV_ID: &str = "tier-skip-fvid";
 
 /// Per-target delete-marker version ids are stored one key per target ARN.
 pub const SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX: &str = "replication-delete-marker-version-";
+/// Per-target record of the retention deadline a target rejected as expired.
+pub const SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX: &str = "replication-expired-retention-";
 /// Per-target data-version ids, one key per target ARN: the version a
 /// replication target that mints its own ids assigned to this object version
 /// (rustfs/backlog#2340). Absent on targets that adopt the source id.
-pub const SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX: &str = "replication-expired-retention-";
 pub const SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX: &str = "replication-target-version-";
+/// Prefix for `{source version}-{arn}` keys: the target versions that existed
+/// before this object version was first written there.
+pub const SUFFIX_REPLICATION_TARGET_BEFORE_WRITE_PREFIX: &str = "replication-target-before-write-";
 
 // On-demand migration provenance. Written by the migration write-back onto
 // every pulled object so operators and later tooling can tell a migrated
@@ -548,6 +552,35 @@ pub fn remove_str(map: &mut HashMap<String, String>, suffix: &str) {
     map.retain(|key, _| !matches_either_internal_key_ignore_ascii_case(key, suffix));
 }
 
+/// Remove the replication history of the version this metadata was read from.
+///
+/// A copy is a new version no target has seen. Carried over, the source's
+/// status fakes a finished replication, and its per-target records address
+/// the source's replica: the copy would be matched against that replica
+/// instead of being uploaded, and deleting the copy would delete it.
+pub fn remove_source_replication_bookkeeping(map: &mut HashMap<String, String>) {
+    map.retain(|key, _| !key.eq_ignore_ascii_case(super::AMZ_BUCKET_REPLICATION_STATUS));
+    for suffix in [
+        SUFFIX_REPLICATION_GENERATION,
+        SUFFIX_REPLICATION_STATUS,
+        SUFFIX_REPLICATION_TIMESTAMP,
+        SUFFIX_REPLICA_STATUS,
+        SUFFIX_REPLICA_TIMESTAMP,
+    ] {
+        remove_str(map, suffix);
+    }
+    map.retain(|key, _| {
+        ![
+            SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
+            SUFFIX_REPLICATION_TARGET_BEFORE_WRITE_PREFIX,
+            SUFFIX_REPLICATION_RESET_ARN_PREFIX,
+            SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
+        ]
+        .iter()
+        .any(|prefix| internal_key_starts_with(key, prefix))
+    });
+}
+
 // === Vec<u8> type (meta_sys) ===
 
 pub fn insert_bytes(map: &mut HashMap<String, Vec<u8>>, suffix: &str, value: Vec<u8>) {
@@ -666,6 +699,50 @@ fn internal_versions_by_arn(map: &HashMap<String, String>, arn_prefix: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_replication_bookkeeping_is_removed_under_every_key_spelling() {
+        const ARN: &str = "arn:rustfs:replication::Target-1:bucket";
+        let removed = [
+            SUFFIX_REPLICATION_GENERATION.to_string(),
+            SUFFIX_REPLICATION_STATUS.to_string(),
+            SUFFIX_REPLICATION_TIMESTAMP.to_string(),
+            SUFFIX_REPLICA_STATUS.to_string(),
+            SUFFIX_REPLICA_TIMESTAMP.to_string(),
+            format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{ARN}"),
+            format!("{SUFFIX_REPLICATION_TARGET_BEFORE_WRITE_PREFIX}693a3d79-99d9-47ca-a8fa-b324da081ba7-{ARN}"),
+            format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{ARN}"),
+            format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{ARN}"),
+        ];
+        let mut kept = HashMap::from([
+            ("x-amz-meta-owner".to_string(), "source".to_string()),
+            // A client may name its own metadata like an internal record.
+            (
+                format!("x-amz-meta-{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{ARN}"),
+                "client".to_string(),
+            ),
+        ]);
+        for suffix in [
+            SUFFIX_COMPRESSION,
+            SUFFIX_TAGGING_TIMESTAMP,
+            SUFFIX_REPLICATION_PRESERVE_CIPHERTEXT,
+        ] {
+            insert_str(&mut kept, suffix, "kept".to_string());
+        }
+
+        let mut metadata = kept.clone();
+        metadata.insert(crate::http::AMZ_BUCKET_REPLICATION_STATUS.to_string(), "COMPLETED".to_string());
+        for suffix in &removed {
+            insert_str(&mut metadata, suffix, "source".to_string());
+            metadata.insert(format!("X-Minio-Internal-{suffix}"), "source".to_string());
+            metadata.insert(format!("{RUSTFS_INTERNAL_PREFIX}{suffix}").to_ascii_uppercase(), "source".to_string());
+        }
+        assert!(metadata.len() >= kept.len() + 1 + removed.len() * 4);
+
+        remove_source_replication_bookkeeping(&mut metadata);
+
+        assert_eq!(metadata, kept);
+    }
 
     #[test]
     fn test_is_internal_key() {
