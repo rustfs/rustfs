@@ -177,8 +177,10 @@ pub(crate) mod protocols {
 
 pub(crate) mod server {
     pub(crate) mod directory_copy {
+        pub(crate) use crate::storage::storage_api::access_consumer::resource_free_condition_values;
         pub(crate) use crate::storage::storage_api::contract::multipart::MultipartOperations;
         pub(crate) use crate::storage::storage_api::contract::object::ObjectIO;
+        pub(crate) use crate::storage::storage_api::sse_consumer::{SseKmsPrincipal, SseKmsPrincipalExt};
         pub(crate) use crate::storage::storage_api::{StorageError, StorageObjectOptions, StoragePutObjReader};
     }
 

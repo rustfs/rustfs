@@ -32,7 +32,7 @@ use crate::app::express_usecase::{
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_iam_handle, current_object_store_handle_for_context, current_region,
 };
-use crate::storage::sse::{SseKmsPrincipal, SseKmsPrincipalExt as _};
+use crate::storage_api::server::directory_copy::{SseKmsPrincipal, SseKmsPrincipalExt as _, resource_free_condition_values};
 use crate::storage_api::server::http::access::ReqInfo;
 use crate::storage_api::server::http::access::access_owned::object_commit::CopySourceObject;
 use base64_simd::STANDARD as BASE64;
@@ -578,7 +578,7 @@ async fn authorize_express_kms(envelope: &RequestEnvelope, action: KmsAction, km
     let Some(iam) = current_iam_handle() else {
         return Err(s3_error!(AccessDenied, "IAM subsystem unavailable"));
     };
-    let conditions = crate::storage::authorization::resource_free_condition_values(envelope, cred);
+    let conditions = resource_free_condition_values(envelope, cred);
     let claims = cred.claims.clone().unwrap_or_default();
     // Always evaluate against `cred.access_key` (never replacing a scoped STS/service-account key
     // with `cred.parent_user`) so IAM enforces session policies, federated boundaries, groups, and claims.
