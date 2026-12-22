@@ -989,8 +989,15 @@ impl HTTPRangeSpec {
         let mut parts = part_sizes.into_iter();
         for _ in 0..part_number {
             let part_size = parts.next()?;
+            if part_size < 0 {
+                return None;
+            }
             start = end.checked_add(1)?;
             end = start.checked_add(part_size)?.checked_sub(1)?;
+        }
+
+        if start > end {
+            return None;
         }
 
         Some(Self {
