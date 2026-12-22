@@ -1106,6 +1106,7 @@ mod tests {
     use rustfs_config::{MQTT_BROKER, MQTT_QUEUE_DIR, MQTT_TOPIC, WEBHOOK_ENDPOINT, WEBHOOK_QUEUE_DIR};
     use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
     use rustfs_kms::KmsServiceManager;
+    use rustfs_utils::egress::ENV_OUTBOUND_ALLOW_ORIGINS;
     use std::collections::HashMap;
     use std::future::{Future, poll_fn};
     use std::path::Path;
@@ -2619,6 +2620,79 @@ mod tests {
                 assert!(err.message().is_some_and(|message| message.contains("target 'primary'")));
             },
         );
+    }
+
+    fn mqtt_target_config(sub_system: &str, target_name: &str, broker: &str) -> ServerConfig {
+        let mut kvs = KVS::new();
+        kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
+        kvs.insert(MQTT_BROKER.to_string(), broker.to_string());
+        kvs.insert(MQTT_TOPIC.to_string(), "events".to_string());
+        let mut config = ServerConfig::new();
+        config
+            .0
+            .entry(sub_system.to_string())
+            .or_default()
+            .insert(target_name.to_string(), kvs);
+        config
+    }
+
+    #[test]
+    #[serial_test::serial(notify_config_env)]
+    fn validate_notify_subsystem_config_rejects_non_http_target_literal_bypasses() {
+        use rustfs_config::notify::NOTIFY_MQTT_SUB_SYS;
+        crate::admin::storage_api::config::init_admin_config_defaults();
+        let target_name = "egress-private-notify";
+
+        for (broker, expected) in [
+            ("mqtt://2852039166:1883", "metadata endpoint"),
+            ("mqtt://[64:ff9b::169.254.169.254]:1883", "metadata endpoint"),
+            ("mqtt://[2002:a9fe:a9fe::1]:1883", "metadata endpoint"),
+            ("mqtt://[::ffff:0:127.0.0.1]:1883", "loopback address"),
+            ("mqtt://100.100.100.200:1883", "metadata endpoint"),
+            ("mqtt://168.63.129.16:1883", "metadata endpoint"),
+            ("mqtt://127.1:1883", "loopback address"),
+            ("mqtt://192.168.1.20:1883", "private address"),
+            ("mqtt://[fd12:3456::1]:1883", "private address"),
+        ] {
+            let config = mqtt_target_config(NOTIFY_MQTT_SUB_SYS, target_name, broker);
+            let err = validate_notify_subsystem_config(&config, NOTIFY_MQTT_SUB_SYS)
+                .expect_err("non-HTTP target literals must be rejected before activation");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            let message = err.message().expect("validation error message");
+            assert!(
+                message.contains("not allowed") && message.contains(expected),
+                "unexpected error for {broker}: {message}"
+            );
+            if matches!(expected, "private address" | "loopback address") {
+                assert!(message.contains("add mqtt://"), "missing allowlist hint: {message}");
+            } else {
+                assert!(
+                    !message.contains(ENV_OUTBOUND_ALLOW_ORIGINS),
+                    "non-overridable rejection must not offer allowlist: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_audit_subsystem_config_rejects_private_non_http_target() {
+        crate::admin::storage_api::config::init_admin_config_defaults();
+        let target_name = "egress-private-audit";
+        for (broker, expected) in [
+            ("mqtt://2852039166:1883", "metadata endpoint"),
+            ("mqtt://127.1:1883", "loopback address"),
+            ("mqtt://192.168.1.20:1883", "private address"),
+        ] {
+            let config = mqtt_target_config(AUDIT_MQTT_SUB_SYS, target_name, broker);
+            let err = validate_audit_subsystem_config(&config, AUDIT_MQTT_SUB_SYS)
+                .expect_err("audit non-HTTP targets must enforce the outbound policy");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            let message = err.message().expect("validation error message");
+            assert!(
+                message.contains("not allowed") && message.contains(expected),
+                "unexpected error for {broker}: {message}"
+            );
+        }
     }
 
     #[test]
