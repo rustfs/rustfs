@@ -1593,24 +1593,81 @@ pub struct ReplicationWritebackStateExpectation {
 pub(crate) struct MergedTargetStatuses {
     /// The per-target statuses that the version records afterwards.
     pub(crate) statuses: HashMap<String, ReplicationStatusType>,
-    /// The targets whose result is superseded by a newer status, whether or
-    /// not they keep a status. Nothing of such a result is written.
+    /// The targets whose result is superseded (see
+    /// [`replication_result_superseded`]), whether or not they keep a status.
+    /// None of the stamps of such a result is written.
     pub(crate) superseded: HashSet<String>,
+}
+
+/// A stamp that a replication result writes for a target beside its status:
+/// the resync stamp, the version id the target assigned, or the expired-
+/// retention rejection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReplicationStamp<'a> {
+    #[default]
+    Absent,
+    Value(&'a str),
+    /// The version's aliases disagree, or nothing says what the stamp was when
+    /// the attempt started. It never matches.
+    Unknown,
+}
+
+/// One value of a target as the version records it now, as it recorded it when
+/// the attempt started, and as the result writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplicationTargetValue<T> {
+    pub(crate) current: T,
+    pub(crate) expected: T,
+    pub(crate) result: T,
+}
+
+/// Whether the version records something for a target that is newer than the
+/// result an attempt is about to write for it.
+///
+/// That is the case when, for the target, the version records now
+///
+/// - a status that is neither the one it recorded when the attempt started nor
+///   the result's. A result without a status for the target expects the status
+///   to be unchanged. A status that is gone is not newer: the target was given
+///   up, and whether it gets one back is for [`merge_replication_target_statuses`]
+///   to decide.
+/// - for any stamp the result writes, a value that is neither the expected one
+///   nor the result's. A stamp that is gone is newer, and so is one whose
+///   current or expected value is unknown.
+///
+/// Stamps that the result does not write are not compared. A status and the
+/// stamps written with it belong together, so a superseded result writes none
+/// of its stamps for the target, whatever becomes of its status.
+pub(crate) fn replication_result_superseded<'a>(
+    status: ReplicationTargetValue<Option<&ReplicationStatusType>>,
+    written_stamps: impl IntoIterator<Item = ReplicationTargetValue<ReplicationStamp<'a>>>,
+) -> bool {
+    let newer_status = status
+        .current
+        .is_some_and(|current| Some(current) != status.expected && Some(current) != status.result);
+    newer_status
+        || written_stamps.into_iter().any(|stamp| {
+            let unchanged = stamp.current == stamp.expected && stamp.current != ReplicationStamp::Unknown;
+            let written = matches!(stamp.result, ReplicationStamp::Value(_)) && stamp.current == stamp.result;
+            !unchanged && !written
+        })
 }
 
 /// Merge the result of a replication attempt into the per-target statuses of
 /// the version.
 ///
 /// `current` is what the version records now, `expected` what it recorded when
-/// the attempt started, `next` what the attempt wants to record, and `owed` the
-/// targets the bucket owes replication now, if that could be read. Every target
-/// is decided on its own, whatever becomes of the others:
+/// the attempt started, `next` what the attempt wants to record, `stamps` the
+/// stamps it writes for each target, and `owed` the targets the bucket owes
+/// replication now, if that could be read. Every target is decided on its own,
+/// whatever becomes of the others:
 ///
-/// - in `current` and `next`: `next` is recorded, unless another writeback
-///   changed the status to something else in between. Then the newer status
-///   stays and supersedes the result, also for a target that is not owed.
+/// - A target whose result is superseded (see [`replication_result_superseded`])
+///   keeps the status the version records, if any; a stamp alone settles
+///   nothing, so a target without a status is decided as below.
 /// - One that is known not to be owed is left out: it neither gets a result nor
 ///   keeps its status.
+/// - in `current` and `next`: `next` is recorded.
 /// - in `current` only: the attempt left the target out because the bucket had
 ///   given it up, or never knew it. Its rule may have been restored, so its
 ///   status stays.
@@ -1621,23 +1678,33 @@ pub(crate) struct MergedTargetStatuses {
 /// The last status is never dropped: a version written back without one would
 /// look as if it had never been replicated. Where the targets that are not owed
 /// are the only ones with a status, they keep it and take their results.
-pub(crate) fn merge_replication_target_statuses(
+pub(crate) fn merge_replication_target_statuses<'a>(
     current: &HashMap<String, ReplicationStatusType>,
     expected: &HashMap<String, ReplicationStatusType>,
     next: &HashMap<String, ReplicationStatusType>,
+    stamps: &HashMap<&str, Vec<ReplicationTargetValue<ReplicationStamp<'a>>>>,
     owed: Option<&HashSet<String>>,
 ) -> MergedTargetStatuses {
     let given_up = |arn: &str| owed.is_some_and(|owed| !owed.contains(arn));
-    let mut superseded = HashSet::new();
+    let superseded: HashSet<String> = next
+        .keys()
+        .map(String::as_str)
+        .chain(stamps.keys().copied())
+        .filter(|arn| {
+            let status = ReplicationTargetValue {
+                current: current.get(*arn),
+                expected: expected.get(*arn),
+                result: next.get(*arn),
+            };
+            replication_result_superseded(status, stamps.get(arn).into_iter().flatten().copied())
+        })
+        .map(str::to_owned)
+        .collect();
     let settled: Vec<(&String, &ReplicationStatusType)> = current
         .iter()
         .map(|(arn, status)| match next.get(arn) {
-            Some(result) if expected.get(arn) == Some(status) || result == status => (arn, result),
-            Some(_) => {
-                superseded.insert(arn.clone());
-                (arn, status)
-            }
-            None => (arn, status),
+            Some(result) if !superseded.contains(arn) => (arn, result),
+            _ => (arn, status),
         })
         .collect();
     let mut statuses: HashMap<String, ReplicationStatusType> = settled
@@ -3296,6 +3363,7 @@ mod tests {
                             &current,
                             &map(|target| &target.expected),
                             &map(|target| &target.next),
+                            &HashMap::new(),
                             owed.as_ref(),
                         );
                         let case = || {
@@ -3310,7 +3378,8 @@ mod tests {
                         };
 
                         // The status that stays or is written for one target,
-                        // and whether a newer one supersedes the result.
+                        // and whether a newer one supersedes the result (the
+                        // result writes no stamps here).
                         let settle = |target: &Target| match (&target.current, &target.next) {
                             (Some(current), Some(next)) if target.current == target.expected || current == next => {
                                 (Some(next.clone()), false)
