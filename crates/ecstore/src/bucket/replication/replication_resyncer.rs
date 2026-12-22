@@ -3527,7 +3527,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                             if lock_lost() {
                                 return DeleteReplicationAttempt::SourceDeferred;
                             }
-                            let opts = delete_state_options(dobj, version_id, previous_state, None).await;
+                            let opts = delete_state_options(dobj, version_id, previous_state, None, lock_guard.as_ref()).await;
                             if let Err(error) = storage.delete_object(&bucket, &dobj.delete_object.object_name, opts).await {
                                 warn!(
                                     event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
@@ -3851,6 +3851,8 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
 
             // Release the read-side object and bucket fences before local writeback.
             // Storage takes its own write guards and revalidates the source incarnation.
+            // The replication lock still fences the commit: see `delete_state_options`.
+            let serialization = lock_guard.as_ref().or(scoped.as_ref().map(|replay| replay.serialization));
             let expected_incarnation = if let Some(replay) = scoped {
                 if replay.fence.is_lost() || replay.serialization.is_lock_lost() {
                     return DeleteReplicationAttempt::SourceDeferred;
@@ -3863,7 +3865,14 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 .delete_object(
                     &bucket,
                     &dobj.delete_object.object_name,
-                    delete_state_options(dobj, version_id, drs, expected_incarnation).await,
+                    delete_state_options(
+                        dobj,
+                        version_id,
+                        drs,
+                        expected_incarnation,
+                        serialization,
+                    )
+                    .await,
                 )
                 .await
             {
@@ -3936,14 +3945,20 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
 
 /// Options of the local delete that only stores the replication `state` of the
 /// version this work item is for.
+///
+/// The state was read and merged under the replication lock `serialization`,
+/// so it is only current while that lock is held. Storage checks the lock at
+/// its commit: a lease lost while it waits for its own write locks would
+/// otherwise let a newer attempt's state be overwritten with this one.
 async fn delete_state_options(
     dobj: &DeletedObjectReplicationInfo,
     version_id: Option<Uuid>,
     state: ReplicationState,
     expected_incarnation: Option<Uuid>,
+    serialization: Option<&rustfs_lock::NamespaceLockGuard>,
 ) -> ObjectOptions {
     let object = &dobj.delete_object.object_name;
-    ObjectOptions {
+    let mut opts = ObjectOptions {
         version_id: version_id.map(|v| v.to_string()),
         mod_time: dobj.delete_object.delete_marker_mtime,
         delete_replication: Some(state),
@@ -3951,7 +3966,11 @@ async fn delete_state_options(
         versioned: ReplicationVersioningStore::prefix_enabled(&dobj.bucket, object).await,
         version_suspended: ReplicationVersioningStore::prefix_suspended(&dobj.bucket, object).await,
         ..Default::default()
+    };
+    if let Some(guard) = serialization {
+        opts.add_namespace_lock_guard(guard);
     }
+    opts
 }
 
 /// The state a delete-marker writeback merges into: the work item's, with the
@@ -9526,6 +9545,53 @@ mod tests {
             replication_terminal_publication(true, true, ReplicationStatusType::Failed, false),
             ReplicationTerminalPublication::default(),
             "a fenced writeback retry must not publish terminal events or statistics"
+        );
+    }
+
+    /// A delete writeback stores the state that the attempt read and merged
+    /// under the replication lock, so storage's commit is fenced by that lock:
+    /// a lease lost while the commit waits for its own write locks must not let
+    /// it overwrite what a newer attempt has recorded since.
+    #[tokio::test]
+    async fn delete_writeback_carries_replication_lock_loss_fence() {
+        let lock = rustfs_lock::NamespaceLock::new(
+            "replication-delete-writeback-fence".to_string(),
+            Arc::new(rustfs_lock::LocalClient::new()),
+        );
+        let guard = lock
+            .get_write_lock(
+                rustfs_lock::ObjectKey::new("bucket", "/[replicate]/marker"),
+                "worker-a",
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .expect("replication lock should be acquired");
+        let signal = guard
+            .lock_lost_signal()
+            .expect("distributed guard must expose its loss signal");
+        let forced_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _test_fence = NamespaceLockSignalTestFence::install_with_loss_handle(&signal, Arc::clone(&forced_lost));
+
+        let dobj = DeletedObjectReplicationInfo {
+            bucket: "bucket".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "marker".to_string(),
+                delete_marker: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let opts = delete_state_options(&dobj, Some(Uuid::new_v4()), ReplicationState::default(), None, Some(&guard)).await;
+        assert!(
+            opts.namespace_lock_fence.as_ref().is_some_and(|fence| !fence.is_lock_lost()),
+            "the writeback must carry the replication lock"
+        );
+        forced_lost.store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            opts.namespace_lock_fence
+                .as_ref()
+                .is_some_and(NamespaceLockFence::is_lock_lost),
+            "storage must see a replication lease lost before its commit"
         );
     }
 
