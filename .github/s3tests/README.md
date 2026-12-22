@@ -22,7 +22,7 @@ Required environment variables (all have defaults in `run.sh`):
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | main user credentials |
 | `S3_ALT_ACCESS_KEY` / `S3_ALT_SECRET_KEY` | alt user credentials (must differ from main) |
 
-TLS is disabled (`is_secure = False`).
+TLS is disabled (`is_secure = False`), and `scripts/s3-tests/run.sh` defaults `RUSTFS_SSE_C_REQUIRE_TLS=false` so plaintext SSE-C compatibility cases exercise storage behavior; the default TLS refusal has its own unit coverage.
 
 ## Test Selection Strategy
 

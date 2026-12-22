@@ -845,6 +845,9 @@ impl RustFSTestEnvironment {
         // collides with unrelated local services (e.g. Docker Desktop). Tests
         // that need the console can still override this via extra_env.
         command.env("RUSTFS_CONSOLE_ENABLE", "false");
+        // Loopback e2e fixtures use plaintext HTTP to exercise SSE-C object semantics;
+        // the default transport refusal has its own unit coverage.
+        command.env("RUSTFS_SSE_C_REQUIRE_TLS", "false");
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -1845,6 +1848,8 @@ impl RustFSTestClusterEnvironment {
             .env("RUSTFS_ACCESS_KEY", &self.access_key)
             .env("RUSTFS_SECRET_KEY", &self.secret_key)
             .env("RUSTFS_CONSOLE_ENABLE", "false")
+            // Plaintext loopback cluster fixtures exercise SSE-C object semantics.
+            .env("RUSTFS_SSE_C_REQUIRE_TLS", "false")
             .env("RUST_LOG", "rustfs=info,rustfs_notify=debug");
 
         for (key, value) in &self.extra_env {

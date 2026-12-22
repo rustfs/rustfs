@@ -112,7 +112,8 @@ def ceph_server(binary, temp, env, secret):
     data = temp / "ceph-data"
     data.mkdir()
     server_env = dict(env, RUSTFS_ADDRESS=addr, RUSTFS_VOLUMES=str(data),
-                      RUSTFS_ACCESS_KEY=access, RUSTFS_SECRET_KEY=secret, RUSTFS_CONSOLE_ENABLE="false")
+                      RUSTFS_ACCESS_KEY=access, RUSTFS_SECRET_KEY=secret, RUSTFS_CONSOLE_ENABLE="false",
+                      RUSTFS_SSE_C_REQUIRE_TLS="false")
     with (temp / "ceph.log").open("w") as log:
         srv = subprocess.Popen([binary], env=server_env, stdout=log, stderr=log)
         try:
