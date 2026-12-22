@@ -1485,7 +1485,8 @@ mod tests {
         let err = target
             .jetstream_context()
             .await
-            .expect_err("a closing adapter target refuses a JetStream context");
+            .err()
+            .expect("a closing adapter target refuses a JetStream context");
         assert!(
             matches!(err, TargetError::NotConnected),
             "the closed target reports NotConnected, got {err:?}"
