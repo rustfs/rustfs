@@ -868,15 +868,17 @@ where
     }
 
     let emit_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    reserve_output_capacity(output, engine.block_size().min(remaining));
+    // A block emits at most `block_size` bytes; the shards also hold padding.
+    let limit = engine.block_size().min(remaining);
+    reserve_output_capacity(output, limit);
     for shard in state.shards_mut().iter().take(engine.data_shards()) {
-        if output.len() >= remaining {
+        if output.len() >= limit {
             break;
         }
         let Some(shard) = shard else {
             return Err(io::Error::new(ErrorKind::UnexpectedEof, "decoded stripe is missing a data shard"));
         };
-        let copy_len = shard.len().min(remaining - output.len());
+        let copy_len = shard.len().min(limit - output.len());
         output.extend_from_slice(&shard[..copy_len]);
     }
     record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_EMIT, emit_stage_start);
@@ -905,15 +907,17 @@ fn emit_data_shards_into(
     output: &mut Vec<u8>,
 ) -> io::Result<()> {
     output.clear();
-    reserve_output_capacity(output, block_size.min(remaining));
+    // A block emits at most `block_size` bytes; the shards also hold padding.
+    let limit = block_size.min(remaining);
+    reserve_output_capacity(output, limit);
     for index in 0..data_shards {
-        if output.len() >= remaining {
+        if output.len() >= limit {
             break;
         }
         let Some(shard) = state.data_bytes(index) else {
             return Err(io::Error::new(ErrorKind::UnexpectedEof, "decoded stripe is missing a data shard"));
         };
-        let copy_len = shard.len().min(remaining - output.len());
+        let copy_len = shard.len().min(limit - output.len());
         output.extend_from_slice(&shard[..copy_len]);
     }
     Ok(())
@@ -1103,23 +1107,28 @@ mod tests {
         }
     }
 
-    fn source_from_data(erasure: &Erasure, data: &[u8], missing_indexes: &[usize]) -> VecStripeSource {
-        let read_quorum = erasure.data_shards;
-        let stripes = data
-            .chunks(erasure.block_size)
-            .map(|chunk| {
-                let shards = erasure
-                    .encode_data(chunk)
+    /// Encodes `data` block by block, as a PUT does: one shard list per block.
+    fn encode_stripes(erasure: &Erasure, data: &[u8]) -> Vec<Vec<Vec<u8>>> {
+        data.chunks(erasure.block_size)
+            .map(|block| {
+                erasure
+                    .encode_data(block)
                     .expect("test stripe should encode")
                     .into_iter()
+                    .map(|shard| shard.to_vec())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn source_from_stripes(stripes: &[Vec<Vec<u8>>], read_quorum: usize, missing_indexes: &[usize]) -> VecStripeSource {
+        let stripes = stripes
+            .iter()
+            .map(|shards| {
+                let shards = shards
+                    .iter()
                     .enumerate()
-                    .map(|(index, shard)| {
-                        if missing_indexes.contains(&index) {
-                            None
-                        } else {
-                            Some(shard.to_vec())
-                        }
-                    })
+                    .map(|(index, shard)| (!missing_indexes.contains(&index)).then(|| shard.clone()))
                     .collect();
                 StripeReadState::from_parts(shards, Vec::new(), read_quorum)
             })
@@ -1130,6 +1139,34 @@ mod tests {
             read_quorum,
             read_count: None,
         }
+    }
+
+    fn source_from_data(erasure: &Erasure, data: &[u8], missing_indexes: &[usize]) -> VecStripeSource {
+        source_from_stripes(&encode_stripes(erasure, data), erasure.data_shards, missing_indexes)
+    }
+
+    async fn decode_stripes<E>(
+        engine: E,
+        stripes: &[Vec<Vec<u8>>],
+        read_quorum: usize,
+        total_length: usize,
+        missing_indexes: &[usize],
+        fill_policy: FillPolicy,
+    ) -> io::Result<Vec<u8>>
+    where
+        E: ErasureDecodeEngine + Clone + Send + Sync + 'static,
+    {
+        let source = source_from_stripes(stripes, read_quorum, missing_indexes);
+        let mut reader = ErasureDecodeReader::new_with_fill_policy(
+            source,
+            engine,
+            total_length,
+            GET_OBJECT_PATH_CODEC_STREAMING,
+            fill_policy,
+        )?;
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).await?;
+        Ok(decoded)
     }
 
     async fn decode_all_with_engine<E>(
@@ -1154,12 +1191,15 @@ mod tests {
     where
         E: ErasureDecodeEngine + Clone + Send + Sync + 'static,
     {
-        let source = source_from_data(erasure, data, missing_indexes);
-        let mut reader =
-            ErasureDecodeReader::new_with_fill_policy(source, engine, data.len(), GET_OBJECT_PATH_CODEC_STREAMING, fill_policy)?;
-        let mut decoded = Vec::new();
-        reader.read_to_end(&mut decoded).await?;
-        Ok(decoded)
+        decode_stripes(
+            engine,
+            &encode_stripes(erasure, data),
+            erasure.data_shards,
+            data.len(),
+            missing_indexes,
+            fill_policy,
+        )
+        .await
     }
 
     async fn decode_all(erasure: Erasure, data: &[u8], missing_indexes: &[usize]) -> io::Result<Vec<u8>> {
@@ -1689,6 +1729,204 @@ mod tests {
             .expect("multi stripe reader should decode");
 
         assert_eq!(decoded, data);
+    }
+
+    /// The pattern repeats every 251 bytes, so a block shifted by shard padding
+    /// cannot match the expected bytes by accident.
+    fn object_bytes(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|index| u8::try_from(index % 251).expect("a value below 251 fits in u8"))
+            .collect()
+    }
+
+    fn lengths_around_block_edges(block_size: usize) -> Vec<usize> {
+        let mut lengths = vec![1, block_size, block_size + 1, 2 * block_size, 3 * block_size - 1];
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
+    }
+
+    /// Healthy, one data shard, one parity shard, and the most loss the parity
+    /// allows (the first `parity_shards` slots).
+    fn missing_shard_cases(data_shards: usize, parity_shards: usize) -> Vec<Vec<usize>> {
+        let mut cases = vec![Vec::new()];
+        if parity_shards > 0 {
+            for case in [vec![0], vec![data_shards], (0..parity_shards).collect()] {
+                if !cases.contains(&case) {
+                    cases.push(case);
+                }
+            }
+        }
+        cases
+    }
+
+    /// Describes how `decoded` differs from `expected`, or `None` when they match.
+    fn byte_mismatch(decoded: &io::Result<Vec<u8>>, expected: &[u8]) -> Option<String> {
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => return Some(format!("error: {error}")),
+        };
+        if let Some(offset) = decoded.iter().zip(expected).position(|(left, right)| left != right) {
+            return Some(format!("first wrong byte at offset {offset} of {}", expected.len()));
+        }
+        (decoded.len() != expected.len()).then(|| format!("length {} instead of {}", decoded.len(), expected.len()))
+    }
+
+    /// Decode engines whose Reed-Solomon code matches the erasure format. The
+    /// rustfs engine implements only the modern (`galois_8`) code, so it does
+    /// not decode legacy-format parity.
+    fn decode_engines(erasure: &Erasure) -> Vec<(&'static str, CodecStreamingDecodeEngine)> {
+        let mut engines = vec![("legacy", CodecStreamingDecodeEngine::legacy(erasure.clone()))];
+        if !erasure.uses_legacy_codec() {
+            engines.push((
+                "rustfs",
+                CodecStreamingDecodeEngine::rustfs(erasure).expect("rustfs engine should be created"),
+            ));
+        }
+        engines
+    }
+
+    /// Decodes every small geometry of one shard-size format and fails with all
+    /// cases whose output differs from the stored bytes. The block sizes give
+    /// no padding (`8 * data_shards`) or, with `8 * data_shards ± 1`, up to
+    /// `data_shards - 1` bytes of shard padding in the modern format and up to
+    /// `2 * data_shards - 1` bytes in the legacy format (#10777).
+    async fn assert_small_geometries_return_stored_bytes(uses_legacy: bool) {
+        let mut failures = Vec::new();
+        let mut checked = 0usize;
+        for data_shards in 1..=16usize {
+            for parity_shards in [0usize, 1, 2] {
+                for block_size in [8 * data_shards, 8 * data_shards - 1, 8 * data_shards + 1] {
+                    let erasure = Erasure::new_with_options(data_shards, parity_shards, block_size, uses_legacy);
+                    let engines = decode_engines(&erasure);
+                    for (len_index, len) in lengths_around_block_edges(block_size).into_iter().enumerate() {
+                        let data = object_bytes(len);
+                        let stripes = encode_stripes(&erasure, &data);
+                        for (missing_index, missing) in missing_shard_cases(data_shards, parity_shards).into_iter().enumerate() {
+                            // Alternate the fill policy across lengths to bound the
+                            // run time; every missing-shard case of a geometry still
+                            // runs with both policies.
+                            let policy = if (len_index + missing_index) % 2 == 0 {
+                                FillPolicy::SingleInFlight
+                            } else {
+                                FillPolicy::DualInFlight
+                            };
+                            for (engine_name, engine) in &engines {
+                                checked += 1;
+                                let decoded = decode_stripes(engine.clone(), &stripes, data_shards, len, &missing, policy).await;
+                                if let Some(mismatch) = byte_mismatch(&decoded, &data) {
+                                    failures.push(format!(
+                                        "EC {data_shards}+{parity_shards}, block {block_size}, len {len}, missing {missing:?}, \
+                                         {policy:?}, {engine_name} engine: {mismatch}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "legacy format {uses_legacy}: {} of {checked} decodes did not return the stored bytes; first 20:\n{}",
+            failures.len(),
+            failures.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn erasure_decode_reader_returns_stored_bytes_for_small_geometries() {
+        assert_small_geometries_return_stored_bytes(false).await;
+    }
+
+    #[tokio::test]
+    async fn erasure_decode_reader_returns_stored_bytes_for_small_legacy_format_geometries() {
+        assert_small_geometries_return_stored_bytes(true).await;
+    }
+
+    #[tokio::test]
+    async fn erasure_decode_reader_returns_stored_bytes_for_issue_10777_geometry() {
+        // EC 12+4 with 1 MiB blocks: 12 data shards of 87,382 bytes carry each
+        // block, so every full block has 8 bytes of padding.
+        let erasure = Erasure::new(12, 4, 1024 * 1024);
+        let data = object_bytes(4 * 1024 * 1024 + 127);
+        let stripes = encode_stripes(&erasure, &data);
+        for missing in [vec![], vec![0], (0..4).collect::<Vec<_>>()] {
+            for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+                for (engine_name, engine) in decode_engines(&erasure) {
+                    let decoded = decode_stripes(engine, &stripes, erasure.data_shards, data.len(), &missing, policy).await;
+                    if let Some(mismatch) = byte_mismatch(&decoded, &data) {
+                        panic!("{engine_name} engine, missing {missing:?}, {policy:?}: {mismatch}");
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn erasure_decode_reader_returns_stored_bytes_for_random_geometries(
+            data_shards in 1usize..=16,
+            parity_shards in 0usize..=4,
+            uses_legacy in proptest::bool::ANY,
+            block_size in 1usize..=4096,
+            full_blocks in 0usize..4,
+            tail in 1usize..=4096,
+            missing_draws in proptest::collection::vec(0usize..20, 0..=4),
+        ) {
+            let erasure = Erasure::new_with_options(data_shards, parity_shards, block_size, uses_legacy);
+            let len = full_blocks * block_size + tail.min(block_size);
+            let data = object_bytes(len);
+            let stripes = encode_stripes(&erasure, &data);
+            let mut missing = Vec::new();
+            for draw in missing_draws {
+                let index = draw % (data_shards + parity_shards);
+                if missing.len() < parity_shards && !missing.contains(&index) {
+                    missing.push(index);
+                }
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread().build().expect("test runtime should start");
+            for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+                for (engine_name, engine) in decode_engines(&erasure) {
+                    let decoded = runtime.block_on(decode_stripes(engine, &stripes, data_shards, len, &missing, policy));
+                    let mismatch = byte_mismatch(&decoded, &data);
+                    proptest::prop_assert!(
+                        mismatch.is_none(),
+                        "EC {}+{}, legacy format {}, block {}, len {}, missing {:?}, {:?}, {} engine: {:?}",
+                        data_shards, parity_shards, uses_legacy, block_size, len, missing, policy, engine_name, mismatch
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn erasure_decode_reader_trims_shard_padding_from_each_block() {
+        // Three 6-byte shards carry each 16-byte block, so every full block
+        // has 2 padding bytes that must not reach the output (#10777).
+        let erasure = Erasure::new(3, 1, 16);
+        let object = (0..50u8).collect::<Vec<_>>();
+        let missing_cases: [&[usize]; 2] = [&[], &[1]];
+        for len in [1, 15, 16, 17, 48, 50] {
+            let data = &object[..len];
+            for missing in missing_cases {
+                for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+                    let legacy = LegacyEcDecodeEngine::new(erasure.clone());
+                    let decoded = decode_all_with_engine_and_policy(&erasure, legacy, data, missing, policy)
+                        .await
+                        .expect("legacy engine should decode a padded multi-block object");
+                    assert_eq!(decoded, data, "legacy engine, len {len}, missing {missing:?}, {policy:?}");
+
+                    let rustfs = RustfsCodecDecodeEngine::new(&erasure).expect("engine should be created");
+                    let decoded = decode_all_with_engine_and_policy(&erasure, rustfs, data, missing, policy)
+                        .await
+                        .expect("rustfs engine should decode a padded multi-block object");
+                    assert_eq!(decoded, data, "rustfs engine, len {len}, missing {missing:?}, {policy:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

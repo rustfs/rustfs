@@ -82,10 +82,13 @@ pub(crate) struct StartupHttpServers {
 #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
 async fn init_cuobject_servers() -> Result<()> {
     crate::app::object::cuobject::init_cuobject_service().await?;
-    // Bucket engines move data over the same NIXL server.
+    // Bucket engines move data over the same NIXL server only when the external
+    // S3-over-RDMA surface (`RUSTFS_NIXL_ENABLE`) is enabled.
     #[cfg(feature = "nixl")]
-    if let Some(server) = crate::storage_api::startup::storage::nixl_server() {
-        crate::bucket_engine::rdma::set_server(server);
+    if crate::app::object::cuobject::s3_rdma_service_running()
+        && let Some(server) = crate::storage_api::startup::storage::nixl_server()
+    {
+        crate::bucket_engine::rdma::set_server(server, crate::app::object::cuobject::s3_rdma_chunk_permits());
     }
     Ok(())
 }
