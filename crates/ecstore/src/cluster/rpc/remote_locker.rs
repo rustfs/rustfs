@@ -1350,11 +1350,12 @@ impl RemoteClient {
     }
 
     async fn request_release_once(&self, lock_id: &LockId) -> Result<GenerallyLockResponse> {
-        let unlock_request = Self::create_unlock_request(lock_id);
-        let request_string = serde_json::to_string(&unlock_request)
+        // The wire payload owns the serialized ID. Do not keep a second
+        // owned LockRequest across connection setup and the RPC.
+        let request_string = serde_json::to_string(&Self::create_unlock_request(lock_id))
             .map_err(|e| LockError::internal(format!("Failed to serialize request: {e}")))?;
         let mut client = self.get_client_for_cleanup().await?;
-        let resource_summary = unlock_request.resource.to_string();
+        let resource_summary = lock_id.resource.to_string();
         let mut req = Request::new(GenerallyLockRequest { args: request_string });
         attach_lock_mutation_body_digest(&mut req)?;
         Ok(self
@@ -1441,7 +1442,7 @@ impl RemoteClient {
         Ok(outcome)
     }
 
-    async fn cleanup_busy(&self, lock_id: &LockId, attempt: &mut UnlockAttempt<'_>) -> Result<LockCleanupOutcome> {
+    async fn cleanup_busy(&self, lock_id: &LockId, attempt: &mut UnlockAttempt<'_>) -> Option<LockCleanupOutcome> {
         let receiver = {
             let mut pending = self.unlocks.pending.lock();
             if pending.len() >= MAX_UNLOCK_BATCH {
@@ -1453,30 +1454,27 @@ impl RemoteClient {
                 Some(rx)
             }
         };
-        let Some(receiver) = receiver else {
-            return self.cleanup_single(lock_id).await;
-        };
+        let receiver = receiver?;
         if attempt.collecting {
             tokio::task::yield_now().await;
             let pending = std::mem::take(&mut *self.unlocks.pending.lock());
             attempt.collecting = false;
             if pending.len() == 1 {
-                return self.cleanup_single(lock_id).await;
+                return None;
             }
 
             // Keep the RPC in the caller's cleanup task. If it is cancelled or
             // the peer rejects batching, closing the channels restores unary cleanup.
             let (ids, senders): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-            if let Ok(results) = self.cleanup_grants_batch(&ids).await {
+            // Only the dispatcher allocates a batch RPC future. Keep that
+            // state out of the future allocated for every unary unlock.
+            if let Ok(results) = Box::pin(self.cleanup_grants_batch(&ids)).await {
                 for (tx, result) in senders.into_iter().zip(results) {
                     let _ = tx.send(result);
                 }
             }
         }
-        match receiver.await {
-            Ok(result) => Ok(result),
-            Err(_) => self.cleanup_single(lock_id).await,
-        }
+        receiver.await.ok()
     }
 
     async fn cleanup_grants_batch(&self, lock_ids: &[LockId]) -> Result<Vec<LockCleanupOutcome>> {
@@ -2474,10 +2472,12 @@ impl LockClient for RemoteClient {
             queue: &self.unlocks,
             collecting: false,
         };
-        if active < DIRECT_UNLOCKS {
-            return self.cleanup_single(lock_id).await;
+        if active >= DIRECT_UNLOCKS
+            && let Some(outcome) = self.cleanup_busy(lock_id, &mut attempt).await
+        {
+            return Ok(outcome);
         }
-        self.cleanup_busy(lock_id, &mut attempt).await
+        self.cleanup_single(lock_id).await
     }
 
     async fn release_locks_batch(&self, lock_ids: &[LockId]) -> Result<Vec<bool>> {
@@ -2740,6 +2740,13 @@ mod tests {
             calls.push(call);
             let queued = (i + 1).saturating_sub(DIRECT_UNLOCKS).min(MAX_UNLOCK_BATCH);
             assert_eq!(client.unlocks.pending.lock().len(), queued);
+            if !(DIRECT_UNLOCKS..DIRECT_UNLOCKS + MAX_UNLOCK_BATCH).contains(&i) {
+                assert_eq!(
+                    Arc::strong_count(&id.resource.object),
+                    1,
+                    "a unary unlock must release its serialized request before waiting on the peer"
+                );
+            }
         }
         assert_eq!(client.unlocks.active.load(Ordering::Relaxed), ids.len());
         drop(calls.remove(DIRECT_UNLOCKS));
