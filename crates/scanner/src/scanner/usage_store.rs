@@ -578,6 +578,7 @@ pub(super) struct ScannerPublicationFence {
     pub(super) scanner_publication_lease_fence: Option<String>,
     pub(super) remote_lease_tokens: Vec<Uuid>,
     pub(super) lease_release_safe: Arc<AtomicBool>,
+    pub(super) best_effort_lease_release_safe: Option<Arc<AtomicBool>>,
     pub(super) ack_expectation: Option<crate::scanner_io::ScannerPublicationExpectation>,
 }
 
@@ -593,6 +594,7 @@ impl ScannerPublicationFence {
             scanner_publication_lease_fence,
             remote_lease_tokens: Vec::new(),
             lease_release_safe: Arc::new(AtomicBool::new(true)),
+            best_effort_lease_release_safe: None,
             ack_expectation: None,
         }
     }
@@ -604,6 +606,11 @@ impl ScannerPublicationFence {
 
     pub(super) fn with_lease_release_flag(mut self, lease_release_safe: Arc<AtomicBool>) -> Self {
         self.lease_release_safe = lease_release_safe;
+        self
+    }
+
+    pub(super) fn with_best_effort_lease_release_flag(mut self, lease_release_safe: Arc<AtomicBool>) -> Self {
+        self.best_effort_lease_release_safe = Some(lease_release_safe);
         self
     }
 
@@ -790,16 +797,65 @@ where
         disk_io_cancel,
         crate::storage_api::ecstore_with_rpc_background_request(
             scanner_usage_rpc_background_request(),
-            box_usage_store_future(move || {
-                store_data_usage_in_backend_with_outcome_inner(
-                    ctx,
-                    storeapi,
+            box_usage_store_future(move || async move {
+                let persist_timeout = data_usage_persist_timeout();
+                let ack_deadline = scanner_publication_scope_deadline(persist_timeout, publication_fence.remote_lease_deadline);
+                let obs_fence = ScannerPublicationFence {
+                    expected_publication_epoch: publication_fence.expected_publication_epoch,
+                    remote_lease_deadline: publication_fence.remote_lease_deadline,
+                    scanner_publication_lease_fence: publication_fence.scanner_publication_lease_fence.clone(),
+                    remote_lease_tokens: publication_fence.remote_lease_tokens.clone(),
+                    lease_release_safe: publication_fence
+                        .best_effort_lease_release_safe
+                        .clone()
+                        .unwrap_or_else(|| Arc::clone(&publication_fence.lease_release_safe)),
+                    best_effort_lease_release_safe: None,
+                    ack_expectation: None,
+                };
+                let (committed, trailing_observation) = store_data_usage_in_backend_with_outcome_inner(
+                    ctx.clone(),
+                    storeapi.clone(),
                     receiver,
                     leader_epoch,
                     initial_baseline,
                     publication_fence,
-                    route_probe,
+                    &route_probe,
                 )
+                .await;
+                if let Some((obs_info, obs_baseline)) = trailing_observation
+                    && matches!(
+                        committed.outcome(),
+                        DataUsagePersistOutcome::Saved
+                            | DataUsagePersistOutcome::AlreadyDurable
+                            | DataUsagePersistOutcome::PriorCycleDurable
+                            | DataUsagePersistOutcome::Current
+                    )
+                {
+                    let margin = Duration::from_millis(250).min(persist_timeout / 3);
+                    let remaining = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining > margin {
+                        let (obs_tx, obs_rx) = mpsc::channel(1);
+                        if obs_tx.try_send(obs_info).is_ok() {
+                            drop(obs_tx);
+                            let _ = tokio::time::timeout(
+                                remaining - margin,
+                                box_usage_store_future(|| {
+                                    store_data_usage_in_backend_with_outcome_inner(
+                                        ctx,
+                                        storeapi,
+                                        obs_rx,
+                                        leader_epoch,
+                                        obs_baseline,
+                                        obs_fence,
+                                        &route_probe,
+                                    )
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                committed
             }),
         ),
     )
@@ -813,8 +869,8 @@ async fn store_data_usage_in_backend_with_outcome_inner<F, Fut>(
     leader_epoch: Option<u64>,
     initial_baseline: Option<DataUsagePersistBaseline>,
     publication_fence: ScannerPublicationFence,
-    route_probe: F,
-) -> DataUsagePublicationResult
+    route_probe: &F,
+) -> (DataUsagePublicationResult, Option<(DataUsageInfo, Option<DataUsagePersistBaseline>)>)
 where
     F: Fn() -> Fut + Send + Sync,
     Fut: Future<Output = Option<ScannerCycleDeferReason>> + Send,
@@ -825,6 +881,7 @@ where
         scanner_publication_lease_fence,
         remote_lease_tokens,
         lease_release_safe,
+        best_effort_lease_release_safe: _,
         ack_expectation,
     } = publication_fence;
     let ack_deadline = scanner_publication_scope_deadline(data_usage_persist_timeout(), remote_lease_deadline);
@@ -853,28 +910,11 @@ where
                 observation: observation.take(),
             });
         }
-        // When a certified or authoritative update already ran in this drain, a
-        // trailing display-only observation is strictly best-effort: abort if
-        // the higher-priority write failed, or yield before consuming the
-        // remaining remote publication lease margin.
         if !is_best_effort_observation {
             committed_higher_priority = None;
             prev_was_higher_priority = true;
-        } else if let Some(ref committed) = committed_higher_priority {
-            if !matches!(
-                committed.outcome(),
-                DataUsagePersistOutcome::Saved
-                    | DataUsagePersistOutcome::AlreadyDurable
-                    | DataUsagePersistOutcome::PriorCycleDurable
-                    | DataUsagePersistOutcome::Current
-            ) {
-                break 'updates;
-            }
-            if remote_lease_deadline.is_some_and(|deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now()) <= Duration::from_millis(250)
-            }) {
-                break 'updates;
-            }
+        } else if let Some(committed) = committed_higher_priority.take() {
+            return (committed, Some((data_usage_info, next_baseline)));
         }
         proof = None;
         observation = None;
@@ -915,7 +955,7 @@ where
         } else {
             DATA_USAGE_OBJ_NAME_PATH.as_str()
         };
-        if let Some(reason) = run_usage_route_probe(&route_probe).await {
+        if let Some(reason) = run_usage_route_probe(route_probe).await {
             debug!(
                 target: "rustfs::scanner",
                 event = EVENT_SCANNER_PERSIST_STATE,
@@ -1300,7 +1340,7 @@ where
             if ctx.is_cancelled() {
                 break 'updates;
             }
-            if let Some(reason) = run_usage_route_probe(&route_probe).await {
+            if let Some(reason) = run_usage_route_probe(route_probe).await {
                 debug!(
                     target: "rustfs::scanner",
                     event = EVENT_SCANNER_PERSIST_STATE,
@@ -1436,7 +1476,7 @@ where
                     );
                 }
                 Err(e @ EcstoreError::ObjectNotFound(_, _)) => {
-                    if let Some(reason) = run_usage_route_probe(&route_probe).await {
+                    if let Some(reason) = run_usage_route_probe(route_probe).await {
                         warn!(
                             target: "rustfs::scanner",
                             event = EVENT_SCANNER_PERSIST_STATE,
@@ -1668,7 +1708,7 @@ where
     }
 
     if let Some(committed) = committed_higher_priority {
-        return committed;
+        return (committed, None);
     }
 
     if !matches!(
@@ -1677,11 +1717,14 @@ where
     ) {
         observation = None;
     }
-    DataUsagePublicationResult {
-        outcome,
-        proof,
-        observation,
-    }
+    (
+        DataUsagePublicationResult {
+            outcome,
+            proof,
+            observation,
+        },
+        None,
+    )
 }
 
 async fn cleanup_observed_data_usage_snapshot_for_epoch_and_lease(

@@ -670,7 +670,9 @@ async fn retains_hot_bucket_observed_usage_across_new_key_sweeps_and_certifies_w
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     });
 
-    let deadline = Instant::now() + Duration::from_secs(240);
+    // Fit both live and quiet windows comfortably inside nextest's 180s
+    // `scanner_wide_directory_test::` slow-timeout budget (90s + 60s = 150s).
+    let deadline = Instant::now() + Duration::from_secs(90);
     let mut first_obs: Option<(u64, u64, u64, u64, u64)> = None;
     let mut last_obs: Option<(u64, u64, u64, u64, u64)> = None;
     let mut distinct_cycles = 0u32;
@@ -805,7 +807,7 @@ async fn retains_hot_bucket_observed_usage_across_new_key_sweeps_and_certifies_w
     assert_eq!(expected_hot_bytes, expected_hot_count * OBJECT_SIZE as u64);
     assert_eq!(cold_inv.len(), 1);
 
-    let quiet_deadline = Instant::now() + Duration::from_secs(180);
+    let quiet_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let snapshot: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
         if let Some(hot_usage) = snapshot["buckets_usage"].get(HOT_BUCKET)

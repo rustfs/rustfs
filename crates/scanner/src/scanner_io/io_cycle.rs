@@ -2264,6 +2264,27 @@ where
             if observed_info.usage_snapshot_bucket_observations.is_empty() {
                 None
             } else {
+                // Keep the mixed-cycle companion display-only: certified bucket
+                // rows live in the certified sidecar, and stripping partial-set
+                // `buckets_usage` prevents subset sums from backfilling quota
+                // baselines or overriding authoritative totals.
+                observed_info.buckets_usage.clear();
+                observed_info.bucket_sizes.clear();
+                observed_info.buckets_count = 0;
+                observed_info.objects_total_count = 0;
+                observed_info.versions_total_count = 0;
+                observed_info.delete_markers_total_count = 0;
+                observed_info.objects_total_size = 0;
+                observed_info.tier_stats = None;
+                observed_info.unknown_tier_stats = None;
+                for state in &mut observed_info.usage_snapshot_set_states {
+                    if !state.tombstone && state.scanner_cycle.is_some() {
+                        state.complete = false;
+                        state.observation_only = true;
+                    } else {
+                        state.observation_only = false;
+                    }
+                }
                 if !distributed
                     && result.is_ok()
                     && bucket_plan_complete

@@ -1700,9 +1700,27 @@ fn backfill_degraded_baseline_from_observed(degraded_baseline: &mut HashMap<Stri
     if observed.usage_snapshot_admin_projection {
         return;
     }
+    // A bucket can span multiple erasure sets. When a partial observation lacks
+    // a bucket-usage contribution from any live (non-tombstone) set — either
+    // because that set has not reported a cycle yet or only carries
+    // `observation_only` provenance — `observed.buckets_usage` reflects only a
+    // subset of sets and would under-report quota baselines (e.g. seeding `0`
+    // bytes when all objects hash to unfinished sets).
+    if observed_has_incomplete_live_set_bucket_usage(observed) {
+        return;
+    }
     for (bucket, usage) in &observed.buckets_usage {
         degraded_baseline.entry(bucket.clone()).or_insert(usage.size);
     }
+}
+
+fn observed_has_incomplete_live_set_bucket_usage(observed: &DataUsageInfo) -> bool {
+    observed.usage_snapshot_partial
+        && (observed.usage_snapshot_set_states.is_empty()
+            || observed
+                .usage_snapshot_set_states
+                .iter()
+                .any(|state| !state.tombstone && (state.scanner_cycle.is_none() || state.observation_only)))
 }
 
 /// `Ok(None)` means the observed snapshot is absent or invalid (a settled
@@ -1864,18 +1882,86 @@ async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataU
     );
     let (authoritative, source) = authoritative?;
     let observed = observed.ok().and_then(Result::ok).flatten();
-    if observed.is_none()
-        && source.is_authoritative()
-        && authoritative.has_usage_bootstrap_marker_shape()
-        && tokio::time::Instant::now() < companion_deadline
-        && let Ok(Ok(Some(certified))) =
-            tokio::time::timeout_at(companion_deadline, snapshot_view::load_certified_buckets(store, &authoritative)).await
-    {
-        return snapshot_view::project_bootstrap_completed_buckets(authoritative, source, certified);
+    if source.is_authoritative() && authoritative.has_usage_bootstrap_marker_shape() {
+        let certified = if tokio::time::Instant::now() < companion_deadline {
+            tokio::time::timeout_at(companion_deadline, snapshot_view::load_certified_buckets(store, &authoritative))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(certified) = certified {
+            let bootstrap_certified =
+                snapshot_view::project_bootstrap_completed_buckets(authoritative.clone(), source, certified)?;
+            let Some(observed) = observed else {
+                return Ok(bootstrap_certified);
+            };
+            let (selected, selected_is_current_format) =
+                select_admin_data_usage_snapshot(authoritative, source.is_authoritative(), Some(observed));
+            if !selected.usage_snapshot_observational && selected.has_usage_bootstrap_marker_shape() {
+                return Ok(bootstrap_certified);
+            }
+            let normalized = normalize_loaded_data_usage(selected, selected_is_current_format).await.0;
+            return Ok(merge_bootstrap_certified_into_admin_observation(normalized, bootstrap_certified));
+        }
     }
     let (selected, selected_is_current_format) =
         select_admin_data_usage_snapshot(authoritative, source.is_authoritative(), observed);
     Ok(normalize_loaded_data_usage(selected, selected_is_current_format).await.0)
+}
+
+fn merge_bootstrap_certified_into_admin_observation(
+    mut normalized: DataUsageInfo,
+    bootstrap_certified: DataUsageInfo,
+) -> DataUsageInfo {
+    let incomplete_sets = observed_has_incomplete_live_set_bucket_usage(&normalized);
+    if incomplete_sets {
+        normalized.buckets_usage.clear();
+    }
+    let selected_gen = normalized.scanner_epoch.zip(normalized.scanner_cycle);
+    for (bucket, cert_row_ref) in &bootstrap_certified.buckets_usage {
+        let cert_gen = cert_row_ref
+            .usage_certification
+            .map(|c| (c.epoch, c.cycle))
+            .unwrap_or_default();
+        let has_newer_companion_obs = normalized.usage_snapshot_bucket_observations.get(bucket).is_some_and(|obs| {
+            obs.sources
+                .iter()
+                .map(|s| (s.scanner_epoch, s.scanner_cycle))
+                .max()
+                .unwrap_or_default()
+                > cert_gen
+        });
+        let has_newer_complete_set_obs =
+            !incomplete_sets && selected_gen.is_some_and(|g| g > cert_gen) && normalized.buckets_usage.contains_key(bucket);
+        if has_newer_companion_obs || has_newer_complete_set_obs {
+            continue;
+        }
+        let mut cert_row = cert_row_ref.clone();
+        if selected_gen.is_some_and(|g| g > cert_gen) {
+            cert_row.mark_carried();
+        }
+        normalized.usage_snapshot_bucket_observations.remove(bucket);
+        normalized.buckets_usage.insert(bucket.clone(), cert_row);
+    }
+    normalized.bucket_sizes = normalized
+        .buckets_usage
+        .iter()
+        .map(|(name, row)| (name.clone(), row.size))
+        .collect();
+    normalized.buckets_count = u64::try_from(normalized.buckets_usage.len()).unwrap_or(u64::MAX);
+    if !normalized.checked_calculate_totals() {
+        return bootstrap_certified;
+    }
+    normalized.replication_info.clear();
+    normalized.tier_stats = None;
+    normalized.unknown_tier_stats = None;
+    if normalized.usage_snapshot_bucket_observations.is_empty() {
+        normalized.usage_snapshot_admin_projection = true;
+    }
+    normalized
 }
 
 async fn project_admin_data_usage_for_current_buckets(
@@ -1890,8 +1976,12 @@ async fn project_admin_data_usage_for_current_buckets(
         return DataUsageInfo::default();
     }
 
-    let overlay_authoritative =
-        with_memory_overlay && !response.usage_snapshot_admin_projection && !runtime_sources::setup_is_dist_erasure().await;
+    let has_bootstrap_certified_rows =
+        !response.is_completed_usage_baseline() && response.buckets_usage.values().any(|row| row.usage_certification.is_some());
+    let overlay_authoritative = with_memory_overlay
+        && !response.usage_snapshot_admin_projection
+        && !has_bootstrap_certified_rows
+        && !runtime_sources::setup_is_dist_erasure().await;
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let mut buckets = response
         .buckets_usage
@@ -1920,6 +2010,15 @@ async fn project_admin_data_usage_for_current_buckets(
         HashMap::new()
     };
     response.project_bucket_observations_for_admin(&incarnations);
+    if has_bootstrap_certified_rows {
+        response.usage_snapshot_complete = false;
+        response.usage_snapshot_partial = true;
+        response.usage_snapshot_converged = Some(false);
+        response.usage_snapshot_admin_projection = true;
+        response.replication_info.clear();
+        response.tier_stats = None;
+        response.unknown_tier_stats = None;
+    }
     if apply_bucket_usage_memory_overlay_with_walks(&mut response, overlay_authoritative, &walk_starts).await {
         response.usage_snapshot_complete = false;
         response.usage_snapshot_partial = true;
@@ -3931,6 +4030,91 @@ mod tests {
         // a replica that never landed a converged cycle) is filled in.
         assert_eq!(baseline.get("covered"), Some(&111));
         assert_eq!(baseline.get("replica-only"), Some(&42));
+    }
+
+    #[test]
+    fn partial_observed_snapshot_without_full_live_set_coverage_does_not_seed_degraded_quota_baseline() {
+        let mut baseline = HashMap::new();
+        let incomplete_sets = DataUsageInfo {
+            usage_snapshot_partial: true,
+            usage_snapshot_set_states: vec![
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 0,
+                    set_index: 0,
+                    scanner_cycle: Some(3),
+                    ..Default::default()
+                },
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 0,
+                    set_index: 1,
+                    scanner_cycle: None,
+                    ..Default::default()
+                },
+            ],
+            buckets_usage: HashMap::from([(
+                "quota-bucket".to_string(),
+                BucketUsageInfo {
+                    size: 0,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        backfill_degraded_baseline_from_observed(&mut baseline, &incomplete_sets);
+        assert!(
+            !baseline.contains_key("quota-bucket"),
+            "partial set coverage must never seed a 0-byte quota baseline"
+        );
+
+        let observation_only_set = DataUsageInfo {
+            usage_snapshot_partial: true,
+            usage_snapshot_set_states: vec![rustfs_data_usage::DataUsageSnapshotSetState {
+                pool_index: 0,
+                set_index: 0,
+                scanner_cycle: Some(3),
+                observation_only: true,
+                ..Default::default()
+            }],
+            buckets_usage: HashMap::from([(
+                "quota-bucket".to_string(),
+                BucketUsageInfo {
+                    size: 128,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        backfill_degraded_baseline_from_observed(&mut baseline, &observation_only_set);
+        assert!(!baseline.contains_key("quota-bucket"));
+
+        let complete_live_sets = DataUsageInfo {
+            usage_snapshot_partial: true,
+            usage_snapshot_set_states: vec![
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 0,
+                    set_index: 0,
+                    scanner_cycle: Some(3),
+                    ..Default::default()
+                },
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 1,
+                    set_index: 0,
+                    tombstone: true,
+                    scanner_cycle: None,
+                    ..Default::default()
+                },
+            ],
+            buckets_usage: HashMap::from([(
+                "quota-bucket".to_string(),
+                BucketUsageInfo {
+                    size: 512,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        backfill_degraded_baseline_from_observed(&mut baseline, &complete_live_sets);
+        assert_eq!(baseline.get("quota-bucket"), Some(&512));
     }
 
     #[derive(Debug, Default)]

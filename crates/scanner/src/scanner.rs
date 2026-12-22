@@ -2921,6 +2921,7 @@ where
         .filter(|_| publication_plan.has_usage_update())
         .map(|(notification_system, grants)| (Arc::clone(notification_system), grants.clone()));
     let remote_lease_release_safe = Arc::new(AtomicBool::new(true));
+    let best_effort_lease_release_safe = Arc::new(AtomicBool::new(true));
     let mut usage_publication_result = match publication_defer_reason {
         Some(reason) => {
             drop(receiver);
@@ -2944,6 +2945,7 @@ where
                 .map(|result| result.usage_watch_proofs().to_vec())
                 .unwrap_or_default();
             let remote_lease_release_safe_for_task = Arc::clone(&remote_lease_release_safe);
+            let best_effort_lease_release_safe_for_task = Arc::clone(&best_effort_lease_release_safe);
             let remote_lease_tokens = remote_publication_leases
                 .as_ref()
                 .map(|(_, grants)| grants.iter().map(|grant| grant.lease.token).collect())
@@ -2967,7 +2969,8 @@ where
                     )
                     .with_ack_expectation(ack_expectation)
                     .with_remote_lease_tokens(remote_lease_tokens)
-                    .with_lease_release_flag(remote_lease_release_safe_for_task),
+                    .with_lease_release_flag(remote_lease_release_safe_for_task)
+                    .with_best_effort_lease_release_flag(best_effort_lease_release_safe_for_task),
                     move || {
                         let storeapi = route_probe_store.clone();
                         let remote_lease_probe = remote_lease_probe.clone();
@@ -3059,6 +3062,11 @@ where
         } else {
             DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded)
         };
+    } else if !best_effort_lease_release_safe.load(Ordering::Acquire) {
+        // The authoritative or certified update already committed cleanly, while
+        // a trailing best-effort display-only observation timed out mid-write.
+        // Keep remote grants until natural expiry without downgrading the
+        // already-committed certified outcome.
     } else if let Some((notification_system, grants)) = remote_publication_leases.take() {
         let release_result = notification_system.release_scanner_publication_leases(grants).await;
         let lease_release_failed = release_result.is_err();

@@ -1021,6 +1021,10 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
             .expect("hot bucket mixed observation must not be shadowed by certified sidecar"),
     )
     .expect("observed companion JSON");
+    assert!(
+        observed.buckets_usage.is_empty(),
+        "mixed-cycle companion must not carry partial-set buckets_usage rows"
+    );
     let hot_obs = &observed.usage_snapshot_bucket_observations[hot];
     assert_eq!(hot_obs.usage.objects_count, 3);
     assert_eq!(hot_obs.usage.size, 15);
@@ -1147,12 +1151,12 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
     // is never masked by the trailing best-effort observation.
     {
         let mem = Arc::new(MemoryConfigStore::default());
-        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes);
-        mem.revisions.lock().await.insert(primary_key, 1);
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
         mem.fail_puts_from.lock().await.insert(certified_key.clone(), 1);
         let (tx, rx) = mpsc::channel(2);
-        tx.send(certified).await.expect("queue certified first");
-        tx.send(observed).await.expect("queue observation second");
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
         drop(tx);
         let res =
             store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
@@ -1167,6 +1171,57 @@ async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_c
             .await;
         assert_eq!(res.outcome(), DataUsagePersistOutcome::Failed);
         assert!(!mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+    }
+
+    // Case 5: A stalled trailing best-effort observation is cut off inside the
+    // sub-budget before the outer persist / remote-lease deadline expires, so
+    // `wait_for_data_usage_persist_task` returns `Completed(Saved)` instead of
+    // timing out or clobbering the committed certified update.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes);
+        mem.revisions.lock().await.insert(primary_key, 1);
+        mem.delayed_gets
+            .lock()
+            .await
+            .insert(observed_key.clone(), std::time::Duration::from_secs(30));
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified).await.expect("queue certified first");
+        tx.send(observed).await.expect("queue observation second");
+        drop(tx);
+        let outer_timeout = std::time::Duration::from_millis(600);
+        let lease_deadline = std::time::Instant::now() + outer_timeout;
+        let cert_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let obs_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ctx_task = ctx.clone();
+        let mem_task = mem.clone();
+        let cert_safe_task = Arc::clone(&cert_lease_safe);
+        let obs_safe_task = Arc::clone(&obs_lease_safe);
+        let mut task = AbortOnDropHandle::new(tokio::spawn(async move {
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx_task,
+                mem_task,
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), Some(lease_deadline), None)
+                    .with_lease_release_flag(cert_safe_task)
+                    .with_best_effort_lease_release_flag(obs_safe_task),
+                || async { None },
+            )
+            .await
+        }));
+        let started = std::time::Instant::now();
+        let waited = crate::scanner::usage_store::wait_for_data_usage_persist_task(&ctx, &mut task, outer_timeout).await;
+        let res = match waited {
+            crate::scanner::usage_store::DataUsagePersistTaskResult::Completed(res) => res,
+            other => panic!("stalled best-effort observation must not time out certified persist task: {other:?}"),
+        };
+        assert!(started.elapsed() < outer_timeout);
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(cert_lease_safe.load(std::sync::atomic::Ordering::Acquire));
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
         assert!(!mem.objects.lock().await.contains_key(&observed_key));
     }
 
