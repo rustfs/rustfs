@@ -238,23 +238,50 @@ awscurl() {
                     self.assertEqual(len(fail_log.read_text().splitlines()), count)
                     self.assertNotIn("Alt user provisioned successfully", res.stdout)
 
-    def test_ssec_plaintext_default_is_limited_to_http_endpoints(self) -> None:
+    def test_ssec_plaintext_default_is_limited_to_plaintext_fixtures(self) -> None:
         setup = SOURCE[
             SOURCE.index("configure_ssec_plaintext_default() {") : SOURCE.index("# Parse command line arguments")
         ]
-        for endpoint, configured, expected in (
-            ("https://127.0.0.1:9000", None, "unset"),
-            ("http://127.0.0.1:9000", None, "false"),
-            ("http://127.0.0.1:9000", "true", "true"),
-            ("https://127.0.0.1:9000", "false", "false"),
-            (None, None, "false"),
-        ):
-            with self.subTest(endpoint=endpoint, configured=configured):
-                env = {k: v for k, v in os.environ.items() if k not in {"S3_ENDPOINT", "RUSTFS_SSE_C_REQUIRE_TLS"}}
-                if endpoint is not None:
-                    env["S3_ENDPOINT"] = endpoint
-                if configured is not None:
-                    env["RUSTFS_SSE_C_REQUIRE_TLS"] = configured
+        excluded = {
+            "DEPLOY_MODE",
+            "PROJECT_ROOT",
+            "RUSTFS_SSE_C_REQUIRE_TLS",
+            "RUSTFS_TLS_PATH",
+            "S3TESTS_CONF_TEMPLATE",
+        }
+        cases = (
+            ("default-template-false", None, "[DEFAULT]\nis_secure = False\n", {}, "false"),
+            ("relative-template-true", "template.conf", "[DEFAULT]\nIs_Secure: yes # TLS\n", {}, "unset"),
+            ("absolute-template-off", "absolute", "[DEFAULT]\nis_secure = off\n", {}, "false"),
+            ("template-1", "template.conf", "[DEFAULT]\nis_secure = 1\n", {}, "unset"),
+            ("template-comment-then-false", "template.conf", "# is_secure = True\nis_secure = False\n", {}, "false"),
+            ("missing-template", "missing.conf", None, {}, "unset"),
+            ("tls-path-with-plaintext-template", "template.conf", "[DEFAULT]\nis_secure = False\n", {"RUSTFS_TLS_PATH": "/tmp/tls"}, "unset"),
+            ("whitespace-tls-path", "template.conf", "[DEFAULT]\nis_secure = False\n", {"RUSTFS_TLS_PATH": "  "}, "false"),
+            ("docker-ignores-host-tls-path", "template.conf", "[DEFAULT]\nis_secure = False\n", {"DEPLOY_MODE": "docker", "RUSTFS_TLS_PATH": "/tmp/tls"}, "false"),
+            ("docker-keeps-template-tls", "template.conf", "[DEFAULT]\nis_secure = True\n", {"DEPLOY_MODE": "docker"}, "unset"),
+            ("explicit-true", "template.conf", "[DEFAULT]\nis_secure = False\n", {"RUSTFS_SSE_C_REQUIRE_TLS": "true"}, "true"),
+            ("explicit-false", "template.conf", "[DEFAULT]\nis_secure = True\n", {"RUSTFS_SSE_C_REQUIRE_TLS": "false"}, "false"),
+        )
+        for name, template_location, template_text, extra_env, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = {k: v for k, v in os.environ.items() if k not in excluded}
+                env["PROJECT_ROOT"] = str(root)
+                template_path = root / ".github" / "s3tests" / "s3tests.conf"
+                if template_location == "template.conf":
+                    template_path = root / "template.conf"
+                    env["S3TESTS_CONF_TEMPLATE"] = "template.conf"
+                elif template_location == "missing.conf":
+                    template_path = root / "missing.conf"
+                    env["S3TESTS_CONF_TEMPLATE"] = "missing.conf"
+                elif template_location == "absolute":
+                    template_path = root / "absolute.conf"
+                    env["S3TESTS_CONF_TEMPLATE"] = str(template_path)
+                if template_text is not None:
+                    template_path.parent.mkdir(parents=True, exist_ok=True)
+                    template_path.write_text(template_text)
+                env.update(extra_env)
                 result = subprocess.run(
                     [
                         "bash", "-euo", "pipefail", "-c",
@@ -266,6 +293,18 @@ awscurl() {
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
+
+    def test_ssec_plaintext_default_applies_to_spawned_fixture_modes(self) -> None:
+        docker_start = SOURCE.index('elif [ "${DEPLOY_MODE}" = "docker" ]')
+        docker_run = SOURCE.index("docker run -d --name", docker_start)
+        docker_block = SOURCE[docker_start:docker_run]
+        self.assertIn("configure_ssec_plaintext_default", docker_block)
+        self.assertIn('-e RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-true}"', SOURCE[docker_run:])
+        for mode in ("binary", "build"):
+            with self.subTest(mode=mode):
+                start = SOURCE.index(f'elif [ "${{DEPLOY_MODE}}" = "{mode}" ]')
+                end = SOURCE.index('log_info "RustFS started with PID:', start)
+                self.assertIn("configure_ssec_plaintext_default", SOURCE[start:end])
 
     def test_superseded_gateway_patch_is_skipped_only_when_superseding_patch_exists(self) -> None:
         loop = SOURCE[

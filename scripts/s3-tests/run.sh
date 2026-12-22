@@ -424,11 +424,51 @@ EOF
 }
 
 configure_ssec_plaintext_default() {
-    # Plaintext HTTP fixtures exercise SSE-C object semantics; HTTPS loopback
-    # fixtures keep the server default SSE-C TLS requirement.
-    if [[ "${S3_ENDPOINT:-}" != https://* ]]; then
-        export RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-false}"
+    # Plaintext HTTP fixtures exercise SSE-C object semantics; HTTPS fixtures
+    # keep the server default SSE-C TLS requirement unless explicitly overridden.
+    if [[ -n "${RUSTFS_SSE_C_REQUIRE_TLS:-}" ]]; then
+        return 0
     fi
+
+    local template="${S3TESTS_CONF_TEMPLATE:-.github/s3tests/s3tests.conf}"
+    if [[ "${template}" != /* ]]; then
+        template="${PROJECT_ROOT}/${template}"
+    fi
+
+    local template_is_secure=""
+    if [[ -f "${template}" ]]; then
+        template_is_secure="$(
+            awk '
+                /^[[:space:]]*[#;]/ { next }
+                {
+                    line = tolower($0)
+                    sub(/[[:space:]]*[#;].*$/, "", line)
+                    if (line ~ /^[[:space:]]*is_secure[[:space:]]*[=:]/) {
+                        sub(/^[[:space:]]*is_secure[[:space:]]*[=:][[:space:]]*/, "", line)
+                        sub(/[[:space:]]+$/, "", line)
+                        print line
+                        exit
+                    }
+                }
+            ' "${template}"
+        )"
+    fi
+
+    # Docker starts the container without host TLS configuration; the template
+    # and explicit environment override still describe what the client uses.
+    local tls_path_configured=false
+    if [[ "${DEPLOY_MODE:-}" != "docker" && "${RUSTFS_TLS_PATH:-}" =~ [^[:space:]] ]]; then
+        tls_path_configured=true
+    fi
+
+    if [[ "${tls_path_configured}" == true ]]; then
+        return 0
+    fi
+    case "${template_is_secure}" in
+        false|no|0|off)
+            export RUSTFS_SSE_C_REQUIRE_TLS=false
+            ;;
+    esac
 }
 
 # Parse command line arguments
@@ -590,6 +630,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
     # Start RustFS container
+    configure_ssec_plaintext_default
     log_info "Starting RustFS container..."
     docker run -d --name "${CONTAINER_NAME}" \
         --network "${NETWORK_NAME}" \
@@ -598,7 +639,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
         -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
         -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
         -e RUSTFS_SSE_S3_MASTER_KEY="${RUSTFS_SSE_S3_MASTER_KEY}" \
-        -e RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-false}" \
+        -e RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-true}" \
         -e RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS="${RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS:-false}" \
         -e RUSTFS_KMS_ENABLE="${RUSTFS_KMS_ENABLE:-false}" \
         -e RUSTFS_KMS_BACKEND="${RUSTFS_KMS_BACKEND:-local}" \
