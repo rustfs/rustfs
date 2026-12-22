@@ -818,6 +818,100 @@ async fn durable_iam_state_apply_iam_item_creates_a_replicated_service_account_w
     clear_seeded_state().await;
 }
 
+/// A peer that missed an earlier expiration change still holds the account without that
+/// expiration. A later source edit/disable arrives with `updated_at` after the expiration and must
+/// converge the peer to the expired/disabled state instead of being rejected as a past expiration.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_applies_expired_service_account_update() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let parent = "sr-svc-expiry-parent";
+    iam.create_user(parent, &user_req("parent-secret-key-123", rustfs_madmin::AccountStatus::Enabled))
+        .await
+        .expect("parent");
+
+    let access_key = "sr-svc-expired";
+    let created_at = OffsetDateTime::now_utc() - time::Duration::hours(3);
+    apply_iam_item(sr_service_account_create_item(parent, access_key, "on", created_at))
+        .await
+        .expect("legacy peer state without expiration");
+
+    let expiration = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let updated_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let mut item = sr_item("service-account", updated_at);
+    item.svc_acc_change = Some(SRSvcAccChange {
+        update: Some(rustfs_madmin::SRSvcAccUpdate {
+            access_key: access_key.to_string(),
+            secret_key: "replicated-rotated-secret-456".to_string(),
+            status: "off".to_string(),
+            expiration: Some(expiration),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    apply_iam_item(item)
+        .await
+        .expect("a later source edit/disable of an expired account converges on the peer");
+
+    let (credentials, _) = iam.get_service_account(access_key).await.expect("service account");
+    assert_eq!(credentials.expiration, Some(expiration), "the replicated expiration is stored");
+    assert_eq!(credentials.status, "off", "the replicated disable is stored");
+    let identity = iam.get_user(access_key).await.expect("identity");
+    assert_eq!(
+        identity.credentials.secret_key, "replicated-rotated-secret-456",
+        "the replicated secret is stored"
+    );
+    assert_eq!(identity.update_at, Some(updated_at), "the account carries the source write stamp");
+
+    clear_seeded_state().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_create_upsert_converges_expired_service_account() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let parent = "sr-svc-expiry-create-parent";
+    iam.create_user(parent, &user_req("parent-secret-key-123", rustfs_madmin::AccountStatus::Enabled))
+        .await
+        .expect("parent");
+
+    let access_key = "sr-svc-expired-create";
+    let created_at = OffsetDateTime::now_utc() - time::Duration::hours(3);
+    apply_iam_item(sr_service_account_create_item(parent, access_key, "on", created_at))
+        .await
+        .expect("legacy peer state without expiration");
+
+    let expiration = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let updated_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let mut item = sr_service_account_create_item(parent, access_key, "off", updated_at);
+    let create = item
+        .svc_acc_change
+        .as_mut()
+        .and_then(|change| change.create.as_mut())
+        .expect("create change");
+    create.secret_key = "replicated-rotated-secret-789".to_string();
+    create.expiration = Some(expiration);
+    apply_iam_item(item)
+        .await
+        .expect("a later create upsert for an expired account converges on the peer");
+
+    let (credentials, _) = iam.get_service_account(access_key).await.expect("service account");
+    assert_eq!(credentials.expiration, Some(expiration), "the replicated expiration is stored");
+    assert_eq!(credentials.status, "off", "the replicated disable is stored");
+    let identity = iam.get_user(access_key).await.expect("identity");
+    assert_eq!(
+        identity.credentials.secret_key, "replicated-rotated-secret-789",
+        "the replicated secret is stored"
+    );
+    assert_eq!(identity.update_at, Some(updated_at), "the account carries the source write stamp");
+
+    clear_seeded_state().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn durable_iam_state_apply_iam_item_accepts_minio_sts_account_item_type() {
