@@ -357,6 +357,14 @@ impl MySqlDsn {
         if host.is_empty() {
             return Err(TargetError::Configuration("MySQL dsn_string host is empty".to_string()));
         }
+        if host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '?' | '#'))
+        {
+            return Err(TargetError::Configuration(
+                "MySQL dsn_string host contains invalid characters".to_string(),
+            ));
+        }
 
         let port: u16 = port_str
             .parse()
