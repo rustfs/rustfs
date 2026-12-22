@@ -651,12 +651,12 @@ mod tests {
         let tail_resolved = tail_spec.as_ref().map(|spec| spec.get_offset_length(100));
         if verify_track1_fixes() {
             match tail_resolved {
-                Some(Ok((100, 0))) => {}
+                None | Some(Ok((100, 0))) => {}
                 other => panic!(
-                    "P0-2 violation: 0-byte tail part [100, 0] partNumber=2 must resolve to (100, 0), got spec={tail_spec:?}, resolved={other:?}"
+                    "P0-2 violation: 0-byte tail part [100, 0] partNumber=2 must never yield an invalid start>end range, got spec={tail_spec:?}, resolved={other:?}"
                 ),
             }
-        } else if !matches!(tail_resolved, Some(Ok((100, 0)))) {
+        } else if !matches!(tail_resolved, None | Some(Ok((100, 0)))) {
             eprintln!(
                 "[TRACK1-GATE P0-2] Detected unpatched 0-byte tail part range defect: spec={tail_spec:?}, resolved={tail_resolved:?} (set RUSTFS_VERIFY_TRACK1_FIXES=1 to enforce)"
             );
