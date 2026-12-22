@@ -184,8 +184,7 @@ pub struct AddServiceAccountReq {
         rename = "expiration",
         skip_serializing_if = "Option::is_none",
         default,
-        serialize_with = "serialize_optional_service_account_expiration",
-        deserialize_with = "deserialize_optional_service_account_expiration"
+        with = "time::serde::rfc3339::option"
     )]
     pub expiration: Option<OffsetDateTime>,
 
@@ -1476,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn test_add_service_account_req_normalizes_epoch_zero_expiration_to_none() {
+    fn test_add_service_account_req_rejects_epoch_zero_expiration() {
         let req: AddServiceAccountReq = serde_json::from_str(
             r#"{
                 "accessKey":"AKIAIOSFODNN7EXAMPLE",
@@ -1484,10 +1483,13 @@ mod tests {
                 "expiration":"1970-01-01T00:00:00Z"
             }"#,
         )
-        .expect("epoch-0 sentinel should deserialize");
+        .expect("epoch-0 timestamp should deserialize for validation");
 
-        assert_eq!(req.expiration, None, "create request epoch-0 sentinel must normalize to no expiration");
-        assert!(req.validate().is_ok());
+        assert_eq!(req.expiration, Some(OffsetDateTime::UNIX_EPOCH));
+        assert!(
+            req.validate().is_err(),
+            "create request must reject UNIX_EPOCH expiration rather than silently clearing it"
+        );
     }
 
     #[test]
