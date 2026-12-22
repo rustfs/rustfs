@@ -14,10 +14,12 @@
 
 use crate::{
     AuditEntry, AuditError, AuditRegistry, AuditResult, observability,
-    pipeline::{AuditPipeline, AuditRuntimeFacade, AuditRuntimeView},
+    pipeline::{
+        AuditPipeline, AuditRuntimeFacade, AuditRuntimeView, CommitPreparedOutcome, DetachedAuditRuntime, merge_failure_summaries,
+    },
 };
 use rustfs_config::server_config::Config;
-use rustfs_targets::{ReplayWorkerManager, Target};
+use rustfs_targets::{PreparedActivation, ReplayWorkerManager, Target};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
@@ -54,6 +56,14 @@ pub struct AuditSystem {
     config: Arc<RwLock<Option<Config>>>,
     /// Cancellation senders for active audit stream tasks (target_id -> cancel tx)
     stream_cancellers: Arc<RwLock<ReplayWorkerManager>>,
+    /// Serializes dispatch against lifecycle handoff. Dispatch holds a read
+    /// guard for the whole fan-out; handoff takes the write guard to drain
+    /// in-flight saves before stopping workers and opening new queue stores.
+    dispatch_gate: Arc<RwLock<()>>,
+    /// Serializes start, reload, close, pause and resume. Lifecycle operations
+    /// hold this guard across the store-opening handoff, then release it before
+    /// asynchronous target teardown.
+    lifecycle_lock: Arc<Mutex<()>>,
 }
 
 impl Default for AuditSystem {
@@ -62,9 +72,67 @@ impl Default for AuditSystem {
     }
 }
 
+#[derive(Default)]
+struct CommitCleanup {
+    detached: Vec<DetachedAuditRuntime>,
+    rejected: Vec<PreparedActivation<AuditEntry>>,
+    strict_close: bool,
+}
+
+impl CommitCleanup {
+    async fn finish(self, facade: &AuditRuntimeFacade) -> AuditResult<()> {
+        let CommitCleanup {
+            detached,
+            rejected,
+            strict_close,
+        } = self;
+        let mut first_error = None;
+        for detached in detached {
+            if let Err(err) = facade.close_detached_targets(detached).await {
+                if strict_close {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                } else {
+                    error!(
+                        event = EVENT_AUDIT_SYSTEM_STATE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_SYSTEM,
+                        state = "detached_targets_close_failed",
+                        error = %err,
+                        "Failed to close detached audit targets"
+                    );
+                }
+            }
+        }
+        for rejected in rejected {
+            if let Err(err) = facade.close_prepared(rejected).await {
+                if strict_close {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                } else {
+                    error!(
+                        event = EVENT_AUDIT_SYSTEM_STATE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_SYSTEM,
+                        state = "rejected_targets_close_failed",
+                        error = %err,
+                        "Failed to close rejected audit targets"
+                    );
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
 impl AuditSystem {
     fn pipeline(&self) -> AuditPipeline {
-        AuditPipeline::new(self.registry.clone())
+        AuditPipeline::with_dispatch_gate(self.registry.clone(), self.dispatch_gate.clone())
     }
 
     fn runtime_view(&self) -> AuditRuntimeView {
@@ -72,7 +140,7 @@ impl AuditSystem {
     }
 
     fn runtime_facade(&self) -> AuditRuntimeFacade {
-        AuditRuntimeFacade::new(self.registry.clone(), self.stream_cancellers.clone())
+        AuditRuntimeFacade::with_dispatch_gate(self.registry.clone(), self.stream_cancellers.clone(), self.dispatch_gate.clone())
     }
 
     /// Creates a new audit system
@@ -82,43 +150,99 @@ impl AuditSystem {
             state: Arc::new(RwLock::new(AuditSystemState::Stopped)),
             config: Arc::new(RwLock::new(None)),
             stream_cancellers: Arc::new(RwLock::new(ReplayWorkerManager::new())),
+            dispatch_gate: Arc::new(RwLock::new(())),
+            lifecycle_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    async fn create_targets_from_config(&self, config: &Config) -> AuditResult<Vec<Box<dyn Target<AuditEntry> + Send + Sync>>> {
-        let registry = self.registry.lock().await;
-        registry.create_audit_targets_from_config(config).await
+    async fn create_dormant_targets_from_config(
+        &self,
+        config: &Config,
+    ) -> AuditResult<(Vec<Box<dyn Target<AuditEntry> + Send + Sync>>, Vec<String>)> {
+        // Target construction is read-only over the builtin plugin registry and
+        // must not hold the live registry lock while it runs.
+        AuditRegistry::new().create_dormant_audit_targets_from_config(config).await
     }
 
-    /// Stops any active replay workers and closes the currently installed
-    /// targets without touching the system state. Lock order is `registry`
-    /// then `stream_cancellers` to stay consistent with every other path that
-    /// holds both locks (see `runtime_status_snapshot`, backlog#961).
-    async fn shutdown_runtime_targets(&self) -> AuditResult<()> {
-        let mut registry = self.registry.lock().await;
-        let mut replay_workers = self.stream_cancellers.write().await;
-        self.runtime_facade()
-            .shutdown_runtime(&mut registry, &mut replay_workers)
-            .await
-    }
-
+    #[cfg(test)]
     async fn clear_runtime_targets(&self) -> AuditResult<()> {
-        self.shutdown_runtime_targets().await?;
-
-        let mut state = self.state.write().await;
-        *state = AuditSystemState::Stopped;
-        Ok(())
+        let lifecycle = self.lifecycle_lock.clone().lock_owned().await;
+        {
+            let mut state = self.state.write().await;
+            *state = AuditSystemState::Stopped;
+        }
+        let facade = self.runtime_facade();
+        let dispatch_guard = self.dispatch_gate.clone().write_owned().await;
+        let mut detached = facade.detach_runtime().await;
+        drop(dispatch_guard);
+        facade.stop_detached_workers(&mut detached).await;
+        drop(lifecycle);
+        facade.close_detached_targets(detached).await
     }
 
+    #[cfg(test)]
     async fn commit_runtime_targets(
         &self,
         targets: Vec<Box<dyn Target<AuditEntry> + Send + Sync>>,
         final_state: AuditSystemState,
     ) -> AuditResult<()> {
+        let lifecycle = self.lifecycle_lock.clone().lock_owned().await;
+        let (result, cleanup) = self
+            .commit_runtime_targets_locked(targets, final_state, None, Vec::new())
+            .await;
+        drop(lifecycle);
+        let cleanup_result = cleanup.finish(&self.runtime_facade()).await;
+        match result {
+            Err(err) => Err(err),
+            Ok(()) => cleanup_result,
+        }
+    }
+
+    /// Stages and atomically activates a target set while the caller holds the
+    /// lifecycle lock. In-flight dispatch is drained and old replay workers
+    /// join before new queue stores open, so every store sees a quiesced
+    /// directory.
+    async fn commit_runtime_targets_locked(
+        &self,
+        targets: Vec<Box<dyn Target<AuditEntry> + Send + Sync>>,
+        final_state: AuditSystemState,
+        new_config: Option<&Config>,
+        creation_failures: Vec<String>,
+    ) -> (AuditResult<()>, CommitCleanup) {
+        let facade = self.runtime_facade();
+        let mut cleanup = CommitCleanup::default();
+
         if targets.is_empty() {
+            if !creation_failures.is_empty() {
+                let summary = creation_failures.join("; ");
+                error!(
+                    event = EVENT_AUDIT_SYSTEM_STATE,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_SYSTEM,
+                    state = "degraded",
+                    reason = "target_creation_failed",
+                    failures = %summary,
+                    "Audit target creation failed for every configured target; preserving current runtime"
+                );
+                return (Err(AuditError::Target(rustfs_targets::TargetError::Initialization(summary))), cleanup);
+            }
             debug_audit_state("stopped", Some("no_enabled_targets"), None, 0);
-            self.clear_runtime_targets().await?;
-            return Ok(());
+
+            let dispatch_guard = self.dispatch_gate.clone().write_owned().await;
+            let mut detached = facade.detach_runtime().await;
+            {
+                let mut state = self.state.write().await;
+                *state = AuditSystemState::Stopped;
+            }
+            if let Some(config) = new_config {
+                let mut config_guard = self.config.write().await;
+                *config_guard = Some(config.clone());
+            }
+            drop(dispatch_guard);
+            facade.stop_detached_workers(&mut detached).await;
+            cleanup.detached.push(detached);
+            cleanup.strict_close = true;
+            return (Ok(()), cleanup);
         }
 
         info!(
@@ -130,22 +254,94 @@ impl AuditSystem {
             "audit system state"
         );
 
-        // Stop-before-start (backlog#970): tear down the existing replay workers
-        // and close the currently installed targets *before* activating the new
-        // set. Activation spawns fresh replay workers for store-backed targets,
-        // so if the old workers were still running they would drain the same
-        // persistent queue concurrently with the new ones and re-deliver
-        // entries. Shutting the old runtime down first keeps at most one active
-        // worker per store across a reload. `replace_targets` performs a second
-        // (now no-op) shutdown before installing, which is idempotent.
-        self.shutdown_runtime_targets().await?;
+        let mut prepared = facade.prepare_targets(targets).await;
+        prepared.extend_creation_failures(creation_failures);
 
-        let activation = self.runtime_facade().activate_targets_with_replay(targets).await;
-        self.runtime_facade().replace_targets(activation).await?;
+        // Quiesce dispatch, then stop the old replay workers before opening the
+        // new stores. Opening a QueueStore scans and cleans its directory, so
+        // it must never race an old worker or in-flight save against the same
+        // live queue.
+        let dispatch_guard = self.dispatch_gate.clone().write_owned().await;
+        facade.stop_active_replay_workers().await;
 
-        let mut state = self.state.write().await;
-        *state = final_state;
-        Ok(())
+        let (opened, open_rejected) = match facade.open_prepared_stores(prepared).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Err(restore_err) = facade.restore_workers_for_current_targets().await {
+                    error!(
+                        event = EVENT_AUDIT_SYSTEM_STATE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_SYSTEM,
+                        state = "workers_restore_failed",
+                        error = %restore_err,
+                        "Failed to restore previous audit replay workers"
+                    );
+                }
+                drop(dispatch_guard);
+                return (Err(err), cleanup);
+            }
+        };
+        let open_failures = open_rejected.failure_summary();
+
+        match facade.commit_prepared(opened, true).await {
+            CommitPreparedOutcome::Replaced {
+                mut detached,
+                rejected: activation_rejected,
+                failures: activation_failures,
+                installed_targets,
+            } => {
+                let combined = merge_failure_summaries(open_failures, activation_failures);
+                facade.stop_detached_workers(&mut detached).await;
+
+                if installed_targets == 0 {
+                    {
+                        let mut state = self.state.write().await;
+                        *state = AuditSystemState::Stopped;
+                    }
+                    drop(dispatch_guard);
+                    cleanup.detached.push(detached);
+                    cleanup.rejected.push(open_rejected);
+                    cleanup.rejected.push(activation_rejected);
+                    let summary = combined.unwrap_or_else(|| "audit target activation produced no targets".to_string());
+                    return (Err(AuditError::Target(rustfs_targets::TargetError::Initialization(summary))), cleanup);
+                }
+
+                {
+                    let mut state = self.state.write().await;
+                    *state = final_state;
+                }
+                if let Some(config) = new_config {
+                    let mut config_guard = self.config.write().await;
+                    *config_guard = Some(config.clone());
+                }
+                drop(dispatch_guard);
+                if let Some(summary) = &combined {
+                    warn!(
+                        event = EVENT_AUDIT_SYSTEM_STATE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_SYSTEM,
+                        state = "degraded",
+                        failures = %summary,
+                        "Audit runtime activated with degraded targets"
+                    );
+                }
+                cleanup.detached.push(detached);
+                cleanup.rejected.push(open_rejected);
+                cleanup.rejected.push(activation_rejected);
+                (Ok(()), cleanup)
+            }
+            CommitPreparedOutcome::RolledBack {
+                rejected: activation_rejected,
+                failures: activation_failures,
+            } => {
+                let summary = merge_failure_summaries(open_failures, activation_failures)
+                    .unwrap_or_else(|| "audit target activation failed".to_string());
+                drop(dispatch_guard);
+                cleanup.rejected.push(open_rejected);
+                cleanup.rejected.push(activation_rejected);
+                (Err(AuditError::Target(rustfs_targets::TargetError::Initialization(summary))), cleanup)
+            }
+        }
     }
 
     /// Starts the audit system with the given configuration
@@ -156,14 +352,17 @@ impl AuditSystem {
     /// # Returns
     /// * `AuditResult<()>` - Result indicating success or failure
     pub async fn start(&self, config: Config) -> AuditResult<()> {
-        // Claim the `Starting` transition atomically while holding the write
-        // lock (backlog#978): the previous code released the lock after the
-        // check and re-acquired it later to set `Starting`, so two concurrent
-        // `start()` calls (or `start()` racing `reload`) could both pass the
-        // check and double-activate. Transitioning to `Starting` before
-        // dropping the guard makes a concurrent caller observe `Starting` and
-        // return early instead.
-        {
+        let system = self.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move { system.start_inner(config).await }).await?
+        } else {
+            system.start_inner(config).await
+        }
+    }
+
+    async fn start_inner(&self, config: Config) -> AuditResult<()> {
+        let lifecycle = self.lifecycle_lock.clone().lock_owned().await;
+        let previous_state = {
             let mut state = self.state.write().await;
 
             match *state {
@@ -177,8 +376,10 @@ impl AuditSystem {
                 _ => {}
             }
 
+            let previous = state.clone();
             *state = AuditSystemState::Starting;
-        }
+            previous
+        };
 
         info!(
             event = EVENT_AUDIT_SYSTEM_STATE,
@@ -191,19 +392,8 @@ impl AuditSystem {
         // Record system start
         observability::record_system_start();
 
-        // Store configuration
-        {
-            let mut config_guard = self.config.write().await;
-            *config_guard = Some(config.clone());
-        }
-
-        match self.create_targets_from_config(&config).await {
-            Ok(targets) => {
-                // State is already `Starting` (claimed atomically above).
-                self.commit_runtime_targets(targets, AuditSystemState::Running).await?;
-                info_audit_state("running", None, None);
-                Ok(())
-            }
+        let (targets, creation_failures) = match self.create_dormant_targets_from_config(&config).await {
+            Ok(outcome) => outcome,
             Err(e) => {
                 error!(
                     event = EVENT_AUDIT_SYSTEM_STATE,
@@ -215,7 +405,51 @@ impl AuditSystem {
                     "Failed to create audit targets"
                 );
                 let mut state = self.state.write().await;
-                *state = AuditSystemState::Stopped;
+                *state = previous_state;
+                drop(lifecycle);
+                return Err(e);
+            }
+        };
+
+        let (result, cleanup) = self
+            .commit_runtime_targets_locked(targets, AuditSystemState::Running, Some(&config), creation_failures)
+            .await;
+        if result.is_err() {
+            let mut state = self.state.write().await;
+            if *state == AuditSystemState::Starting {
+                *state = previous_state;
+            }
+        }
+        drop(lifecycle);
+        let cleanup_result = cleanup.finish(&self.runtime_facade()).await;
+
+        match (result, cleanup_result) {
+            (Ok(()), Ok(())) => {
+                info_audit_state("running", None, None);
+                Ok(())
+            }
+            (Err(e), _) => {
+                error!(
+                    event = EVENT_AUDIT_SYSTEM_STATE,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_SYSTEM,
+                    state = "stopped",
+                    reason = "runtime_activation_failed",
+                    error = %e,
+                    "Failed to activate audit runtime"
+                );
+                Err(e)
+            }
+            (Ok(()), Err(e)) => {
+                error!(
+                    event = EVENT_AUDIT_SYSTEM_STATE,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_SYSTEM,
+                    state = "stopped",
+                    reason = "target_shutdown_failed",
+                    error = %e,
+                    "Failed to close replaced audit targets"
+                );
                 Err(e)
             }
         }
@@ -226,6 +460,7 @@ impl AuditSystem {
     /// # Returns
     /// * `AuditResult<()>` - Result indicating success or failure
     pub async fn pause(&self) -> AuditResult<()> {
+        let _lifecycle = self.lifecycle_lock.clone().lock_owned().await;
         let mut state = self.state.write().await;
 
         match *state {
@@ -247,6 +482,7 @@ impl AuditSystem {
     /// # Returns
     /// * `AuditResult<()>` - Result indicating success or failure
     pub async fn resume(&self) -> AuditResult<()> {
+        let _lifecycle = self.lifecycle_lock.clone().lock_owned().await;
         let mut state = self.state.write().await;
 
         match *state {
@@ -268,22 +504,39 @@ impl AuditSystem {
     /// # Returns
     /// * `AuditResult<()>` - Result indicating success or failure
     pub async fn close(&self) -> AuditResult<()> {
-        let mut state = self.state.write().await;
+        let system = self.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move { system.close_inner().await }).await?
+        } else {
+            system.close_inner().await
+        }
+    }
 
-        match *state {
-            AuditSystemState::Stopped => {
-                warn_audit_state("stopped", Some("already_stopped"));
-                return Ok(());
+    async fn close_inner(&self) -> AuditResult<()> {
+        let lifecycle = self.lifecycle_lock.clone().lock_owned().await;
+        {
+            let state = self.state.read().await;
+
+            match *state {
+                AuditSystemState::Stopped => {
+                    warn_audit_state("stopped", Some("already_stopped"));
+                    return Ok(());
+                }
+                AuditSystemState::Stopping => {
+                    warn_audit_state("stopping", Some("already_stopping"));
+                    return Ok(());
+                }
+                _ => {}
             }
-            AuditSystemState::Stopping => {
-                warn_audit_state("stopping", Some("already_stopping"));
-                return Ok(());
-            }
-            _ => {}
         }
 
-        *state = AuditSystemState::Stopping;
-        drop(state);
+        // Acquiring the dispatch write guard drains every in-flight save before
+        // the state changes to `Stopping` and the runtime is detached.
+        let dispatch_guard = self.dispatch_gate.clone().write_owned().await;
+        {
+            let mut state = self.state.write().await;
+            *state = AuditSystemState::Stopping;
+        }
 
         info!(
             event = EVENT_AUDIT_SYSTEM_STATE,
@@ -293,8 +546,22 @@ impl AuditSystem {
             "audit system state"
         );
 
-        // Stop all stream tasks first
-        if let Err(e) = self.clear_runtime_targets().await {
+        let facade = self.runtime_facade();
+        let mut detached = facade.detach_runtime().await;
+        drop(dispatch_guard);
+        facade.stop_detached_workers(&mut detached).await;
+
+        {
+            let mut state = self.state.write().await;
+            *state = AuditSystemState::Stopped;
+        }
+        {
+            let mut config_guard = self.config.write().await;
+            *config_guard = None;
+        }
+        drop(lifecycle);
+
+        if let Err(e) = facade.close_detached_targets(detached).await {
             error!(
                 event = EVENT_AUDIT_SYSTEM_STATE,
                 component = LOG_COMPONENT_AUDIT,
@@ -305,10 +572,6 @@ impl AuditSystem {
                 "Failed to close some audit targets"
             );
         }
-
-        // Clear configuration
-        let mut config_guard = self.config.write().await;
-        *config_guard = None;
 
         info_audit_state("stopped", None, None);
         Ok(())
@@ -335,9 +598,10 @@ impl AuditSystem {
     /// # Returns
     /// * `AuditResult<()>` - Result indicating success or failure
     pub async fn dispatch(&self, entry: Arc<AuditEntry>) -> AuditResult<()> {
-        let state = self.state.read().await;
+        let _dispatch_guard = self.dispatch_gate.clone().read_owned().await;
+        let state = { self.state.read().await.clone() };
 
-        match *state {
+        match state {
             AuditSystemState::Running => {}
             AuditSystemState::Paused => {
                 // Do not silently return Ok while paused (backlog#978): the
@@ -352,8 +616,7 @@ impl AuditSystem {
                 return Err(AuditError::NotInitialized("Audit system is not running".to_string()));
             }
         }
-        drop(state);
-        self.pipeline().dispatch(entry).await
+        self.pipeline().dispatch_with_gate_held(entry).await
     }
 
     /// Dispatches a batch of audit log entries to all active targets
@@ -364,12 +627,12 @@ impl AuditSystem {
     /// # Returns
     /// * `AuditResult<()>` - Result indicating success or failure
     pub async fn dispatch_batch(&self, entries: Vec<Arc<AuditEntry>>) -> AuditResult<()> {
-        let state = self.state.read().await;
-        if *state != AuditSystemState::Running {
+        let _dispatch_guard = self.dispatch_gate.clone().read_owned().await;
+        let state = { self.state.read().await.clone() };
+        if state != AuditSystemState::Running {
             return Err(AuditError::NotInitialized("Audit system is not running".to_string()));
         }
-        drop(state);
-        self.pipeline().dispatch_batch(entries).await
+        self.pipeline().dispatch_batch_with_gate_held(entries).await
     }
 
     /// Enables a specific target
@@ -440,10 +703,11 @@ impl AuditSystem {
     }
 
     pub async fn runtime_status_snapshot(&self) -> rustfs_targets::RuntimeStatusSnapshot {
-        // Lock order must match every other path that holds both locks
-        // (`clear_runtime_targets`, `AuditRuntimeFacade::replace_targets`):
-        // acquire `registry` first, then `stream_cancellers`. Reversing the
-        // order here would create an ABBA deadlock with those paths.
+        // Lock order is `dispatch_gate` -> `registry` -> `stream_cancellers`
+        // (or either leaf lock alone). Every path that needs both runtime locks
+        // (`detach_runtime`, `commit_prepared`, `restore_workers_for_current_targets`)
+        // acquires `registry` first; reversing it here would create an ABBA
+        // deadlock.
         let registry = self.registry.lock().await;
         let replay_workers = self.stream_cancellers.read().await;
         registry.runtime_manager().status_snapshot(&replay_workers)
@@ -468,6 +732,15 @@ impl AuditSystem {
     /// # Returns
     /// * `AuditResult<()>` - Result indicating success or failure
     pub async fn reload_config(&self, new_config: Config) -> AuditResult<()> {
+        let system = self.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move { system.reload_inner(new_config).await }).await?
+        } else {
+            system.reload_inner(new_config).await
+        }
+    }
+
+    async fn reload_inner(&self, new_config: Config) -> AuditResult<()> {
         info!(
             event = EVENT_AUDIT_CONFIG_RELOADED,
             component = LOG_COMPONENT_AUDIT,
@@ -478,20 +751,47 @@ impl AuditSystem {
 
         observability::record_config_reload();
 
-        // Store new configuration
-        {
-            let mut config_guard = self.config.write().await;
-            *config_guard = Some(new_config.clone());
-        }
-
-        let final_state = match self.get_state().await {
+        let lifecycle = self.lifecycle_lock.clone().lock_owned().await;
+        let current_state = { self.state.read().await.clone() };
+        let final_state = match current_state {
             AuditSystemState::Paused => AuditSystemState::Paused,
-            _ => AuditSystemState::Running,
+            AuditSystemState::Running | AuditSystemState::Starting => AuditSystemState::Running,
+            AuditSystemState::Stopped | AuditSystemState::Stopping => {
+                error!(
+                    event = EVENT_AUDIT_CONFIG_RELOADED,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_SYSTEM,
+                    state = "reload_failed",
+                    reason = "not_running",
+                    "Failed to reload audit configuration"
+                );
+                return Err(AuditError::NotInitialized("Audit system is not running".to_string()));
+            }
         };
 
-        match self.create_targets_from_config(&new_config).await {
-            Ok(targets) => {
-                self.commit_runtime_targets(targets, final_state).await?;
+        let (targets, creation_failures) = match self.create_dormant_targets_from_config(&new_config).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                error!(
+                    event = EVENT_AUDIT_CONFIG_RELOADED,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_SYSTEM,
+                    state = "reload_failed",
+                    error = %e,
+                    "Failed to reload audit configuration"
+                );
+                drop(lifecycle);
+                return Err(e);
+            }
+        };
+        let (result, cleanup) = self
+            .commit_runtime_targets_locked(targets, final_state, Some(&new_config), creation_failures)
+            .await;
+        drop(lifecycle);
+        let cleanup_result = cleanup.finish(&self.runtime_facade()).await;
+
+        match (result, cleanup_result) {
+            (Ok(()), Ok(())) => {
                 info!(
                     event = EVENT_AUDIT_CONFIG_RELOADED,
                     component = LOG_COMPONENT_AUDIT,
@@ -501,7 +801,18 @@ impl AuditSystem {
                 );
                 Ok(())
             }
-            Err(e) => {
+            (Err(e), _) => {
+                error!(
+                    event = EVENT_AUDIT_CONFIG_RELOADED,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_SYSTEM,
+                    state = "reload_failed",
+                    error = %e,
+                    "Failed to reload audit configuration"
+                );
+                Err(e)
+            }
+            (Ok(()), Err(e)) => {
                 error!(
                     event = EVENT_AUDIT_CONFIG_RELOADED,
                     component = LOG_COMPONENT_AUDIT,
@@ -578,10 +889,169 @@ mod tests {
     use super::{AuditSystem, AuditSystemState};
     use crate::{AuditEntry, AuditError};
     use rustfs_targets::ReplayWorkerManager;
+    use rustfs_targets::StoreError;
+    use rustfs_targets::store::{Key, QueueStore, Store};
+    use rustfs_targets::target::QueuedPayload;
     use rustfs_targets::testkit::MockTarget;
     use std::collections::HashMap;
-    use std::sync::Arc;
-    use tokio::sync::mpsc;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex as StdMutex};
+    use std::time::Duration;
+    use tokio::sync::{Notify, mpsc};
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let sequence = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("rustfs-audit-{name}-{}-{sequence}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("test queue directory should be created");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn queue_store(dir: &Path) -> QueueStore<QueuedPayload> {
+        QueueStore::new_with_compression(dir, 16, ".audit", false)
+    }
+
+    #[derive(Clone)]
+    struct TestQueuedStore {
+        inner: QueueStore<QueuedPayload>,
+        before_open: Arc<dyn Fn() + Send + Sync>,
+        panic_on_clone: Arc<AtomicBool>,
+    }
+
+    impl TestQueuedStore {
+        fn new(inner: QueueStore<QueuedPayload>, before_open: impl Fn() + Send + Sync + 'static) -> Self {
+            Self {
+                inner,
+                before_open: Arc::new(before_open),
+                panic_on_clone: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn with_clone_panic(mut self) -> Self {
+            self.panic_on_clone = Arc::new(AtomicBool::new(true));
+            self
+        }
+    }
+
+    impl Store<QueuedPayload> for TestQueuedStore {
+        type Error = StoreError;
+        type Key = Key;
+
+        fn open(&self) -> Result<(), Self::Error> {
+            (self.before_open)();
+            self.inner.open()
+        }
+
+        fn put(&self, item: Arc<QueuedPayload>) -> Result<Self::Key, Self::Error> {
+            self.inner.put(item)
+        }
+
+        fn put_multiple(&self, items: Vec<QueuedPayload>) -> Result<Self::Key, Self::Error> {
+            self.inner.put_multiple(items)
+        }
+
+        fn put_raw(&self, data: &[u8]) -> Result<Self::Key, Self::Error> {
+            self.inner.put_raw(data)
+        }
+
+        fn get(&self, key: &Self::Key) -> Result<QueuedPayload, Self::Error> {
+            self.inner.get(key)
+        }
+
+        fn get_multiple(&self, key: &Self::Key) -> Result<Vec<QueuedPayload>, Self::Error> {
+            self.inner.get_multiple(key)
+        }
+
+        fn get_raw(&self, key: &Self::Key) -> Result<Vec<u8>, Self::Error> {
+            self.inner.get_raw(key)
+        }
+
+        fn del(&self, key: &Self::Key) -> Result<(), Self::Error> {
+            self.inner.del(key)
+        }
+
+        fn delete(&self) -> Result<(), Self::Error> {
+            self.inner.delete()
+        }
+
+        fn list(&self) -> Vec<Self::Key> {
+            self.inner.list()
+        }
+
+        fn replay_revision(&self) -> Option<u64> {
+            self.inner.replay_revision()
+        }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.inner.is_empty()
+        }
+
+        fn boxed_clone(&self) -> Box<dyn Store<QueuedPayload, Error = Self::Error, Key = Self::Key> + Send + Sync> {
+            if self.panic_on_clone.load(Ordering::SeqCst) {
+                panic!("forced store clone panic");
+            }
+            Box::new(self.clone())
+        }
+    }
+
+    struct ThreadGate {
+        released: StdMutex<bool>,
+        changed: Condvar,
+    }
+
+    impl Default for ThreadGate {
+        fn default() -> Self {
+            Self {
+                released: StdMutex::new(false),
+                changed: Condvar::new(),
+            }
+        }
+    }
+
+    impl ThreadGate {
+        fn wait(&self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut released = self.released.lock().unwrap_or_else(|err| err.into_inner());
+            while !*released {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, _) = self
+                    .changed
+                    .wait_timeout(released, remaining)
+                    .unwrap_or_else(|err| err.into_inner());
+                released = guard;
+            }
+        }
+
+        fn release(&self) {
+            let mut released = self.released.lock().unwrap_or_else(|err| err.into_inner());
+            *released = true;
+            self.changed.notify_all();
+        }
+    }
 
     #[tokio::test]
     async fn reload_with_empty_config_stops_existing_runtime() {
@@ -624,8 +1094,6 @@ mod tests {
     /// completes within a timeout instead of hanging.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_status_and_clear_do_not_deadlock() {
-        use std::time::Duration;
-
         const ITERATIONS: usize = 2_000;
         const TASKS_PER_PATH: usize = 4;
 
@@ -700,8 +1168,6 @@ mod tests {
     /// final state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_start_does_not_hang_or_double_activate() {
-        use std::time::Duration;
-
         let system = AuditSystem::new();
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -723,6 +1189,529 @@ mod tests {
             .expect("concurrent start deadlocked (backlog#978 regression)");
 
         assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn degraded_store_backed_target_is_installed_with_replay_and_sibling() {
+        let dir = TestDir::new("degraded");
+        let store = queue_store(&dir.path().join("queue"));
+        store.open().expect("queue store should open");
+        let system = AuditSystem::new();
+
+        let degraded = MockTarget::new("offline", "webhook")
+            .with_init_failures(1)
+            .with_store(Arc::new(store));
+        let degraded_observer = degraded.clone();
+        let healthy = MockTarget::new("healthy", "webhook");
+        let healthy_observer = healthy.clone();
+
+        system
+            .commit_runtime_targets(vec![Box::new(degraded), Box::new(healthy)], AuditSystemState::Running)
+            .await
+            .expect("a degraded target must not abort its healthy sibling");
+
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        let mut targets = system.list_targets().await;
+        targets.sort();
+        assert_eq!(targets, vec!["healthy:webhook".to_string(), "offline:webhook".to_string()]);
+        let status = system.runtime_status_snapshot().await;
+        assert_eq!(status.target_count, 2);
+        assert_eq!(status.replay_worker_count, 1, "degraded store-backed target keeps offline replay");
+        assert_eq!(degraded_observer.init_call_count(), 1);
+        assert_eq!(degraded_observer.close_call_count(), 0);
+        assert_eq!(healthy_observer.close_call_count(), 0);
+
+        system
+            .dispatch(Arc::new(AuditEntry::default()))
+            .await
+            .expect("dispatch should continue with a degraded target loaded");
+        assert_eq!(degraded_observer.save_call_count(), 1);
+        assert_eq!(healthy_observer.save_call_count(), 1);
+        system.close().await.expect("system should close");
+        assert_eq!(degraded_observer.close_call_count(), 1);
+        assert_eq!(healthy_observer.close_call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn store_open_failure_is_isolated_to_failing_target() {
+        let dir = TestDir::new("open-failure");
+        let invalid_base = dir.path().join("not-a-directory");
+        std::fs::write(&invalid_base, b"file").expect("invalid queue base should be created");
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook");
+        let old_observer = old.clone();
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        let bad = MockTarget::new("bad", "webhook").with_store(Arc::new(queue_store(&invalid_base)));
+        let bad_observer = bad.clone();
+        let healthy = MockTarget::new("healthy", "webhook");
+        let healthy_observer = healthy.clone();
+        system
+            .commit_runtime_targets(vec![Box::new(bad), Box::new(healthy)], AuditSystemState::Running)
+            .await
+            .expect("one target's store failure must not abort the healthy sibling");
+
+        assert_eq!(system.list_targets().await, vec!["healthy:webhook".to_string()]);
+        assert_eq!(bad_observer.close_call_count(), 1);
+        assert_eq!(healthy_observer.close_call_count(), 0);
+        assert_eq!(old_observer.close_call_count(), 1);
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+    }
+
+    #[tokio::test]
+    async fn all_new_targets_rejected_restores_previous_runtime_with_workers() {
+        let dir = TestDir::new("rollback");
+        let old_store = queue_store(&dir.path().join("old-queue"));
+        old_store.open().expect("old queue should open");
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook").with_store(Arc::new(old_store));
+        let old_observer = old.clone();
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+        let old_worker = tokio::spawn(async move {
+            let _ = cancel_rx.recv().await;
+        });
+        {
+            let mut replay_workers = system.stream_cancellers.write().await;
+            replay_workers.insert_with_handle("old:webhook".to_string(), cancel_tx, old_worker);
+        }
+
+        let rejecting_store = TestQueuedStore::new(queue_store(&dir.path().join("new-queue")), || {}).with_clone_panic();
+        let rejecting = MockTarget::new("new", "webhook").with_store(Arc::new(rejecting_store));
+        let rejecting_observer = rejecting.clone();
+        let result = system
+            .commit_runtime_targets(vec![Box::new(rejecting)], AuditSystemState::Running)
+            .await;
+
+        assert!(result.is_err(), "all-rejected activation must be reported");
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        assert_eq!(system.list_targets().await, vec!["old:webhook".to_string()]);
+        assert_eq!(old_observer.close_call_count(), 0, "previous runtime must be preserved");
+        assert_eq!(rejecting_observer.close_call_count(), 1, "rejected new target must close");
+        let status = system.runtime_status_snapshot().await;
+        assert_eq!(status.target_count, 1);
+        assert_eq!(status.replay_worker_count, 1, "previous replay worker must be restarted on rollback");
+        system.close().await.expect("system should close");
+    }
+
+    #[tokio::test]
+    async fn activation_failure_is_isolated_to_target_with_healthy_sibling() {
+        let dir = TestDir::new("activation-failure");
+        let system = AuditSystem::new();
+        let rejecting_store = TestQueuedStore::new(queue_store(&dir.path().join("bad-queue")), || {}).with_clone_panic();
+        let rejecting = MockTarget::new("bad", "webhook").with_store(Arc::new(rejecting_store));
+        let rejecting_observer = rejecting.clone();
+        let healthy = MockTarget::new("healthy", "webhook");
+        let healthy_observer = healthy.clone();
+
+        system
+            .commit_runtime_targets(vec![Box::new(rejecting), Box::new(healthy)], AuditSystemState::Running)
+            .await
+            .expect("activation failure must stay isolated");
+
+        assert_eq!(system.list_targets().await, vec!["healthy:webhook".to_string()]);
+        assert_eq!(rejecting_observer.close_call_count(), 1);
+        assert_eq!(healthy_observer.close_call_count(), 0);
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        system.close().await.expect("system should close");
+    }
+
+    #[tokio::test]
+    async fn reload_replaces_queue_store_after_old_worker_stops_without_ghost_entries() {
+        let dir = TestDir::new("queue-handoff");
+        let queue_path = dir.path().join("queue");
+        let old_store = queue_store(&queue_path);
+        old_store.open().expect("old queue should open");
+        let seeded = old_store.put_raw(b"queued-event").expect("queue entry should be written");
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook").with_store(Arc::new(old_store.clone()));
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+        let deleted = Arc::new(AtomicBool::new(false));
+        let worker_store = old_store.clone();
+        let worker_deleted = deleted.clone();
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+        let old_worker = tokio::spawn(async move {
+            let _ = cancel_rx.recv().await;
+            worker_store.del(&seeded).expect("old worker should delete its entry");
+            worker_deleted.store(true, Ordering::SeqCst);
+        });
+        {
+            let mut replay_workers = system.stream_cancellers.write().await;
+            replay_workers.insert_with_handle("old:webhook".to_string(), cancel_tx, old_worker);
+        }
+
+        let new_store = queue_store(&queue_path);
+        let new_store_handle = new_store.clone();
+        let new = MockTarget::new("new", "webhook").with_store(Arc::new(new_store));
+        system
+            .commit_runtime_targets(vec![Box::new(new)], AuditSystemState::Running)
+            .await
+            .expect("handoff should succeed");
+
+        assert!(deleted.load(Ordering::SeqCst), "old worker must be joined before the new store opens");
+        assert!(
+            new_store_handle.is_empty(),
+            "new store must not retain ghost entries deleted by the old worker"
+        );
+        assert_eq!(system.runtime_status_snapshot().await.replay_worker_count, 1);
+        system.close().await.expect("system should close");
+    }
+
+    #[tokio::test]
+    async fn handoff_drains_inflight_dispatch_and_stops_old_worker_before_opening_store() {
+        let dir = TestDir::new("quiesce");
+        let system = AuditSystem::new();
+        let save_entered = Arc::new(Notify::new());
+        let save_release = Arc::new(Notify::new());
+        let old = MockTarget::new("old", "webhook").with_first_save_gate(save_entered.clone(), save_release.clone());
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+        let worker_stopped = Arc::new(AtomicBool::new(false));
+        let worker_flag = worker_stopped.clone();
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+        let old_worker = tokio::spawn(async move {
+            let _ = cancel_rx.recv().await;
+            worker_flag.store(true, Ordering::SeqCst);
+        });
+        {
+            let mut replay_workers = system.stream_cancellers.write().await;
+            replay_workers.insert_with_handle("old:webhook".to_string(), cancel_tx, old_worker);
+        }
+
+        let open_started = Arc::new(Notify::new());
+        let worker_stopped_at_open = Arc::new(AtomicBool::new(false));
+        let open_started_closure = open_started.clone();
+        let worker_flag = worker_stopped.clone();
+        let observed_flag = worker_stopped_at_open.clone();
+        let new_store = TestQueuedStore::new(queue_store(&dir.path().join("new-queue")), move || {
+            open_started_closure.notify_one();
+            observed_flag.store(worker_flag.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let new = MockTarget::new("new", "webhook").with_store(Arc::new(new_store));
+
+        let dispatch_system = system.clone();
+        let dispatch_task = tokio::spawn(async move { dispatch_system.dispatch(Arc::new(AuditEntry::default())).await });
+        tokio::time::timeout(Duration::from_secs(2), save_entered.notified())
+            .await
+            .expect("dispatch should reach the old target save");
+
+        let reload_system = system.clone();
+        let reload_task = tokio::spawn(async move {
+            reload_system
+                .commit_runtime_targets(vec![Box::new(new)], AuditSystemState::Running)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), open_started.notified())
+                .await
+                .is_err(),
+            "new store must not open while a dispatch save is still in flight"
+        );
+        assert!(
+            !worker_stopped.load(Ordering::SeqCst),
+            "old worker must not stop before in-flight dispatch drains"
+        );
+        save_release.notify_one();
+        dispatch_task
+            .await
+            .expect("dispatch task should join")
+            .expect("dispatch should complete");
+        reload_task
+            .await
+            .expect("reload task should join")
+            .expect("reload should complete");
+        assert!(
+            worker_stopped_at_open.load(Ordering::SeqCst),
+            "old worker must be stopped before the new store opens"
+        );
+        system.close().await.expect("system should close");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn blocked_old_target_close_does_not_hold_locks_or_block_newer_commit() {
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook");
+        old.set_block_on_close(true);
+        let old_observer = old.clone();
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        let first = MockTarget::new("first", "webhook");
+        let first_system = system.clone();
+        let first_task = tokio::spawn(async move {
+            first_system
+                .commit_runtime_targets(vec![Box::new(first)], AuditSystemState::Running)
+                .await
+        });
+        let close_started = old_observer.close_started();
+        tokio::time::timeout(Duration::from_secs(2), close_started.notified())
+            .await
+            .expect("old target close should start");
+
+        assert!(system.registry.try_lock().is_ok(), "registry lock must not be held during target close");
+        assert!(
+            system.stream_cancellers.try_read().is_ok(),
+            "replay worker lock must not be held during target close"
+        );
+        assert!(system.lifecycle_lock.try_lock().is_ok(), "lifecycle lock must be released before cleanup");
+        assert_eq!(system.runtime_status_snapshot().await.target_count, 1);
+
+        let second = MockTarget::new("second", "webhook");
+        let second_system = system.clone();
+        tokio::time::timeout(Duration::from_secs(2), async move {
+            second_system
+                .commit_runtime_targets(vec![Box::new(second)], AuditSystemState::Running)
+                .await
+        })
+        .await
+        .expect("newer commit must not wait for old target close")
+        .expect("newer commit should succeed");
+
+        old_observer.close_gate().add_permits(1);
+        first_task
+            .await
+            .expect("first commit task should join")
+            .expect("first commit should succeed");
+        system.close().await.expect("system should close");
+    }
+
+    #[tokio::test]
+    async fn reload_with_all_target_creation_failures_preserves_running_runtime() {
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook");
+        let old_observer = old.clone();
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+        let old_config = rustfs_config::server_config::Config(HashMap::new());
+        *system.config.write().await = Some(old_config.clone());
+        let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+        let old_worker = tokio::spawn(async move {
+            let _ = cancel_rx.recv().await;
+        });
+        {
+            let mut replay_workers = system.stream_cancellers.write().await;
+            replay_workers.insert_with_handle("old:webhook".to_string(), cancel_tx, old_worker);
+        }
+
+        let mut bad_kvs = rustfs_config::server_config::KVS::new();
+        bad_kvs.insert(rustfs_config::ENABLE_KEY.to_string(), "enable".to_string());
+        let mut bad_config = rustfs_config::server_config::Config(HashMap::new());
+        bad_config
+            .0
+            .insert("audit_webhook".to_string(), HashMap::from([("bad".to_string(), bad_kvs)]));
+
+        let result = system.reload_config(bad_config).await;
+
+        match result {
+            Err(AuditError::Target(rustfs_targets::TargetError::Initialization(summary))) => {
+                assert!(summary.contains("webhook/bad"), "unexpected failure summary: {summary}");
+            }
+            other => panic!("all-failed target config must return a typed target error, got {other:?}"),
+        }
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        assert_eq!(system.list_targets().await, vec!["old:webhook".to_string()]);
+        assert_eq!(*system.config.read().await, Some(old_config));
+        assert_eq!(old_observer.close_call_count(), 0, "old runtime must stay open");
+        let status = system.runtime_status_snapshot().await;
+        assert_eq!(status.target_count, 1);
+        assert_eq!(status.replay_worker_count, 1, "old replay worker must stay attached");
+        system
+            .dispatch(Arc::new(AuditEntry::default()))
+            .await
+            .expect("preserved runtime must remain usable");
+        assert_eq!(old_observer.save_call_count(), 1);
+        system.close().await.expect("system should close");
+        assert_eq!(old_observer.close_call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn reload_after_close_does_not_resurrect_runtime() {
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook");
+        let old_observer = old.clone();
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        system.close().await.expect("system should close");
+        assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+        assert_eq!(old_observer.close_call_count(), 1);
+        assert!(system.config.read().await.is_none());
+
+        let result = system
+            .reload_config(rustfs_config::server_config::Config(HashMap::new()))
+            .await;
+        assert!(
+            matches!(result, Err(AuditError::NotInitialized(_))),
+            "reload after close must not resurrect the runtime, got {result:?}"
+        );
+        assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+        assert!(system.list_targets().await.is_empty());
+        assert_eq!(system.runtime_status_snapshot().await.replay_worker_count, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_waits_for_inflight_handoff_and_leaves_stopped_runtime() {
+        let dir = TestDir::new("close-race");
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook");
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        let open_started = Arc::new(Notify::new());
+        let gate = Arc::new(ThreadGate::default());
+        let open_started_closure = open_started.clone();
+        let gate_closure = gate.clone();
+        let new_store = TestQueuedStore::new(queue_store(&dir.path().join("new-queue")), move || {
+            open_started_closure.notify_one();
+            gate_closure.wait();
+        });
+        let new = MockTarget::new("new", "webhook").with_store(Arc::new(new_store));
+        let commit_system = system.clone();
+        let commit_task = tokio::spawn(async move {
+            commit_system
+                .commit_runtime_targets(vec![Box::new(new)], AuditSystemState::Running)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), open_started.notified())
+            .await
+            .expect("handoff should reach the queue store open");
+
+        let close_system = system.clone();
+        let mut close_task = tokio::spawn(async move { close_system.close().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut close_task)
+                .await
+                .is_err(),
+            "close must wait for the in-flight lifecycle handoff"
+        );
+        gate.release();
+        commit_task
+            .await
+            .expect("commit task should join")
+            .expect("commit should succeed");
+        close_task
+            .await
+            .expect("close task should join")
+            .expect("close should succeed");
+
+        assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+        assert!(system.list_targets().await.is_empty());
+        let status = system.runtime_status_snapshot().await;
+        assert_eq!(status.target_count, 0);
+        assert_eq!(status.replay_worker_count, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_commit_preserves_cached_config() {
+        let dir = TestDir::new("config-rollback");
+        let system = AuditSystem::new();
+        let old_config = rustfs_config::server_config::Config(HashMap::new());
+        *system.config.write().await = Some(old_config.clone());
+        let old = MockTarget::new("old", "webhook");
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        let rejecting_store = TestQueuedStore::new(queue_store(&dir.path().join("bad-queue")), || {}).with_clone_panic();
+        let rejecting = MockTarget::new("bad", "webhook").with_store(Arc::new(rejecting_store));
+        let mut new_config = rustfs_config::server_config::Config(HashMap::new());
+        new_config.0.insert("marker".to_string(), HashMap::new());
+        let lifecycle = system.lifecycle_lock.clone().lock_owned().await;
+        let (result, cleanup) = system
+            .commit_runtime_targets_locked(vec![Box::new(rejecting)], AuditSystemState::Running, Some(&new_config), Vec::new())
+            .await;
+        drop(lifecycle);
+        cleanup
+            .finish(&system.runtime_facade())
+            .await
+            .expect("rejected target should close cleanly");
+
+        assert!(result.is_err(), "all-rejected activation must fail");
+        assert_eq!(system.get_state().await, AuditSystemState::Running);
+        assert_eq!(system.list_targets().await, vec!["old:webhook".to_string()]);
+        assert_eq!(*system.config.read().await, Some(old_config));
+    }
+
+    #[tokio::test]
+    async fn empty_reload_close_failure_does_not_leave_running_without_targets() {
+        let system = AuditSystem::new();
+        let old = MockTarget::new("old", "webhook").with_close_failures(usize::MAX);
+        {
+            let mut registry = system.registry.lock().await;
+            registry.add_target("old:webhook".to_string(), Box::new(old));
+        }
+        {
+            let mut state = system.state.write().await;
+            *state = AuditSystemState::Running;
+        }
+
+        let result = system
+            .reload_config(rustfs_config::server_config::Config(HashMap::new()))
+            .await;
+
+        assert!(result.is_err(), "the close failure must be reported");
+        assert_eq!(system.get_state().await, AuditSystemState::Stopped);
+        assert!(system.list_targets().await.is_empty());
+        assert!(
+            matches!(system.dispatch(Arc::new(AuditEntry::default())).await, Err(AuditError::NotInitialized(_))),
+            "a stopped system must reject dispatch rather than silently accepting it"
+        );
     }
 
     /// backlog#970: a reload/commit must tear down the previous replay workers
