@@ -100,7 +100,8 @@ impl Drop for BackgroundTaskGuard<'_> {
 static DELIVERY_TASKS: BackgroundTaskTracker = BackgroundTaskTracker::new();
 static DETACHED_MUTATION_OWNER_TASKS: BackgroundTaskTracker = BackgroundTaskTracker::new();
 
-/// Keeps a detached storage mutation owner counted until its task and result are dropped.
+/// Keeps a detached storage mutation owner counted while its task or the completion
+/// helper holding this guard is alive.
 pub(crate) struct DetachedMutationOwnerGuard {
     _guard: BackgroundTaskGuard<'static>,
 }
@@ -244,7 +245,9 @@ where
 }
 
 /// Spawns a storage mutation owner that outlives a dropped or cancelled request and
-/// must finish before shutdown drains its audit/notification deliveries.
+/// must finish before shutdown drains its audit/notification deliveries. The task
+/// guard ends when the operation future returns; callers that enqueue deliveries
+/// after awaiting it must carry a guard through that completion.
 pub(crate) fn spawn_detached_mutation_owner<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -466,6 +469,8 @@ pub struct EnabledOperationHelper {
     /// Open for the lifetime of the audit entry so the SSE data path can summarise
     /// its KMS work onto it. `None` when this request is not audited.
     kms_audit: Option<KmsRequestAuditScope>,
+    /// Kept until after this helper's `Drop` spawns its audit and notification deliveries.
+    _mutation_owner: Option<DetachedMutationOwnerGuard>,
 }
 
 impl OperationHelper {
@@ -615,7 +620,17 @@ impl OperationHelper {
             start_time: request_context.start_time,
             request_context,
             kms_audit,
+            _mutation_owner: None,
         }))
+    }
+
+    /// Keeps a detached mutation owner counted until this helper's `Drop` has spawned
+    /// its audit and notification deliveries.
+    pub(crate) fn with_detached_mutation_owner(mut self, guard: DetachedMutationOwnerGuard) -> Self {
+        if let Self::Enabled(state) = &mut self {
+            state._mutation_owner = Some(guard);
+        }
+        self
     }
 
     /// Adds trusted operation identity fields while retaining the request audit fields.

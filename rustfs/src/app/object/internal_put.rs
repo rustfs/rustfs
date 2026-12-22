@@ -723,8 +723,8 @@ impl DefaultObjectUsecase {
                 .map(|event| event.with_bucket_incarnation(opts.expected_bucket_incarnation_id))
             });
 
-            // The spawned task owns the commit so a cancelled caller cannot leave
-            // the bookkeeping half done.
+            // The spawned task owns the commit and its creation event so a cancelled
+            // caller cannot leave the bookkeeping half done.
             let complete_commit = spawn_detached_mutation_owner({
                 let store = Arc::clone(&store);
                 let bucket = bucket.clone();
@@ -732,6 +732,7 @@ impl DefaultObjectUsecase {
                 let upload_id = upload_id.to_string();
                 let opts = opts.clone();
                 let table_publication_guard = table_publication_guard;
+                let event = event.flatten();
                 async move {
                     let _table_publication_guard = table_publication_guard;
                     let obj_info = store
@@ -773,20 +774,19 @@ impl DefaultObjectUsecase {
                         &key,
                         rustfs_scanner::SegmentInvalidationProducerIdentity::CompleteMultipartUpload,
                     );
+                    if let Some(event) = event {
+                        let mut event = event.object(obj_info.clone());
+                        if versioned && let Some(version_id) = obj_info.version_id {
+                            event = event.version_id(version_id.to_string());
+                        }
+                        event.publish(&HeaderMap::new());
+                    }
                     Ok::<_, ApiError>(obj_info)
                 }
             });
             let obj_info = complete_commit.await.map_err(|err| {
                 ApiError::other(io::Error::other(format!("complete multipart upload commit owner task failed: {err}")))
             })??;
-
-            if let Some(event) = event.flatten() {
-                let mut event = event.object(obj_info.clone());
-                if versioned && let Some(version_id) = obj_info.version_id {
-                    event = event.version_id(version_id.to_string());
-                }
-                event.publish(&HeaderMap::new());
-            }
             Ok(obj_info)
         }
         .boxed()
