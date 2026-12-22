@@ -71,6 +71,7 @@ const ERR_LIFECYCLE_INVALID_NEWER_NONCURRENT_VERSIONS: &str = "'NewerNoncurrentV
 const ERR_LIFECYCLE_FILTER_AND_TOO_FEW_PREDICATES: &str = "Filter And must contain at least two predicates";
 const ERR_LIFECYCLE_FILTER_TOO_MANY_PREDICATES: &str = "Filter has too many predicates";
 const ERR_LIFECYCLE_FILTER_DUPLICATE_TAG_KEY: &str = "Filter must not repeat a tag key";
+const ERR_LIFECYCLE_FILTER_MISSING_TAG_KEY: &str = "Lifecycle filter Tag requires a Key";
 const ERR_LIFECYCLE_FILTER_INVALID_TAG: &str = "Tag key must be 1-128 characters and tag value must be at most 256 characters";
 const ERR_LIFECYCLE_FILTER_NEGATIVE_SIZE: &str = "ObjectSizeGreaterThan and ObjectSizeLessThan must not be negative";
 const ERR_LIFECYCLE_FILTER_SIZE_RANGE: &str = "ObjectSizeGreaterThan must be smaller than ObjectSizeLessThan";
@@ -352,11 +353,11 @@ fn validate_lifecycle_filter(filter: &PersistedLifecycleFilter) -> Result<(), st
     Ok(())
 }
 
-/// S3 requires a tag to carry a key and value; both are length-bounded.
-/// The DTO makes both optional, so incomplete tags have to be rejected here
-/// rather than silently matching nothing.
+/// A missing Key violates the XML schema. An explicit empty Key is a value error.
 fn validate_lifecycle_tag(tag: &rustfs_gateway_types::persistence::PersistedLifecycleTag) -> Result<(), std::io::Error> {
-    let key = tag.key.as_deref().unwrap_or_default();
+    let Some(key) = tag.key.as_deref() else {
+        return Err(malformed_xml_error(ERR_LIFECYCLE_FILTER_MISSING_TAG_KEY));
+    };
     let Some(value) = tag.value.as_deref() else {
         return Err(std::io::Error::other(ERR_LIFECYCLE_FILTER_INVALID_TAG));
     };
@@ -5362,7 +5363,22 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-                expected: Some((ERR_LIFECYCLE_FILTER_INVALID_TAG, std::io::ErrorKind::Other)),
+                expected: Some((ERR_LIFECYCLE_FILTER_MISSING_TAG_KEY, LIFECYCLE_MALFORMED_XML_ERROR_KIND)),
+            },
+            Case {
+                name: "missing tag key inside And",
+                filter: PersistedLifecycleFilter {
+                    and: Some(PersistedLifecycleAnd {
+                        prefix: Some("logs/".to_string()),
+                        tags: Some(vec![rustfs_gateway_types::persistence::PersistedLifecycleTag {
+                            key: None,
+                            value: Some("prod".to_string()),
+                        }]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                expected: Some((ERR_LIFECYCLE_FILTER_MISSING_TAG_KEY, LIFECYCLE_MALFORMED_XML_ERROR_KIND)),
             },
             Case {
                 name: "missing tag value",
