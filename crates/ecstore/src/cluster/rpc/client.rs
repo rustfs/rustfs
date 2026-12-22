@@ -196,22 +196,51 @@ pub(crate) async fn staged_shard_verification_client(
     Ok(node_client_on_channel(channel, interceptor))
 }
 
+pub(super) async fn read_stream_client(
+    addr: &str,
+) -> crate::disk::error::Result<(
+    rustfs_protos::proto_gen::node_service::read_version_service_client::ReadVersionServiceClient<
+        InterceptedService<AuthenticatedChannel, TonicInterceptor>,
+    >,
+    GrpcConnectionState,
+)> {
+    refresh_revoked_peer_replay_capability(addr).await;
+    let interceptor = TonicInterceptor::Signature(gen_tonic_signature_interceptor()).with_rpc_audience(addr)?;
+    let channel = get_internode_channel_for_class(addr, ChannelClass::Control)
+        .await
+        .map_err(|err| DiskErrorType::RemoteClientUnavailable(err.to_string()))?;
+    let state = channel.connection_state().ok_or(DiskErrorType::UnsupportedDisk)?;
+    let (channel, interceptor) = authenticated_channel(channel, interceptor);
+    let limit = rustfs_protos::internode_rpc_max_message_size();
+    let client = rustfs_protos::proto_gen::node_service::read_version_service_client::ReadVersionServiceClient::with_interceptor(
+        channel,
+        interceptor,
+    )
+    .max_encoding_message_size(rustfs_protos::READ_STREAM_REQUEST_LIMIT.min(limit))
+    .max_decoding_message_size(rustfs_protos::READ_STREAM_RESPONSE_LIMIT.min(limit));
+    Ok((client, state))
+}
+
 fn node_client_on_channel(
     channel: rustfs_protos::InternodeChannel,
     interceptor: TonicInterceptor,
 ) -> NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>> {
+    let (channel, interceptor) = authenticated_channel(channel, interceptor);
+    let max_message_size = rustfs_protos::internode_rpc_max_message_size();
+    NodeServiceClient::with_interceptor(channel, interceptor)
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size)
+}
+
+fn authenticated_channel(channel: InternodeChannel, interceptor: TonicInterceptor) -> (AuthenticatedChannel, TonicInterceptor) {
     let connection_state = channel.connection_state();
     let interceptor = interceptor.with_connection_state(connection_state.clone());
-
-    let max_message_size = rustfs_protos::internode_rpc_max_message_size();
     let channel = ReplayScopeChannel::new(
         ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
         interceptor.replay_scope_audience(),
         connection_state,
     );
-    NodeServiceClient::with_interceptor(channel, interceptor)
-        .max_decoding_message_size(max_message_size)
-        .max_encoding_message_size(max_message_size)
+    (channel, interceptor)
 }
 
 /// Build an eligible request client and capture its peer capability exactly once for this RPC.
@@ -1734,6 +1763,7 @@ where
         } else {
             0
         };
+        let read_stream_probe = request.uri().path() == rustfs_protos::READ_STREAM_PATH;
         let future = self.inner.call(request);
         Box::pin(async move {
             let response = if observe_rename_data {
@@ -1753,6 +1783,23 @@ where
                 None
             };
             if let (Some(audience), Some(challenge)) = (audience, challenge) {
+                // Unregistered services never run the peer interceptor. Their
+                // trailers-only UNIMPLEMENTED carries no capability observation.
+                if read_stream_probe
+                    && explicit_batch_rejection(response.status(), response.headers())
+                    && !response
+                        .headers()
+                        .contains_key(crate::cluster::rpc::http_auth::RPC_BOOT_EPOCH_HEADER)
+                    && !response
+                        .headers()
+                        .contains_key(crate::cluster::rpc::http_auth::RPC_BOOT_EPOCH_PROOF_HEADER)
+                    && !response.headers().contains_key(&RPC_REPLAY_CACHE_CAPABILITY_HEADER_NAME)
+                    && !response
+                        .headers()
+                        .contains_key(&RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER_NAME)
+                {
+                    return Ok(response);
+                }
                 let response_state = verify_tonic_peer_replay_capabilities_response(&audience, challenge, response.headers());
                 let msgpack_response = msgpack_capability_requested.then(|| match &response_state {
                     Ok(authenticated) => verify_tonic_peer_msgpack_capability_for_authenticated_epoch(
@@ -3998,6 +4045,46 @@ mod tests {
         };
 
         assert_eq!(interceptor.audience.as_deref(), Some("node-a:9000"));
+    }
+
+    #[test]
+    fn replay_scope_channel_unregistered_read_stream_does_not_revoke_mutations() {
+        ensure_test_rpc_secret();
+        let audience = "unregistered-stream:9000";
+        clear_peer_capability(audience);
+        let epoch = Uuid::new_v4();
+        apply_peer_replay_response(
+            audience.to_owned(),
+            peer_replay_state(audience),
+            Ok(authenticated_peer_response(epoch, true)),
+        );
+        let service = tower::service_fn(|_: HttpRequest<()>| async {
+            Ok::<_, std::convert::Infallible>(
+                HttpResponse::builder()
+                    .header("grpc-status", "12")
+                    .body(())
+                    .expect("no route"),
+            )
+        });
+        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()), None);
+        for _ in 0..2 {
+            let mut request = replay_scope_request(audience, "Ping");
+            *request.uri_mut() = rustfs_protos::READ_STREAM_PATH.parse().expect("stream URI");
+            *request.headers_mut() =
+                gen_tonic_signature_headers(audience, "node_service.ReadVersionService", "ReadVersionStream", None)
+                    .expect("signed stream");
+            futures::executor::block_on(channel.call(request)).expect("unimplemented");
+            assert!(matches!(
+                peer_replay_state(audience).cache_capability,
+                Some(PeerReplayCapability::Capable { .. })
+            ));
+        }
+        futures::executor::block_on(channel.call(replay_scope_request(audience, "Ping"))).expect("missing proof");
+        assert!(matches!(
+            peer_replay_state(audience).cache_capability,
+            Some(PeerReplayCapability::Revoked)
+        ));
+        clear_peer_capability(audience);
     }
 
     #[test]

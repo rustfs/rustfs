@@ -224,6 +224,7 @@ pub struct ScannerBucketListing {
     pub buckets: Vec<BucketInfo>,
     pub set_buckets: Vec<ScannerSetBucketListing>,
     pub topology_complete: bool,
+    pub divergent_buckets: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -697,11 +698,15 @@ impl S3PeerSys {
 
             let mut result_map: HashMap<&String, BucketInfo> = HashMap::new();
             let mut topology_complete = true;
+            let mut all_peers_responded = true;
+            let mut divergent_buckets = BTreeSet::new();
             for i in 0..self.pools_count {
                 let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
                 let quorum = pool_write_quorum(per_pool_errs.len());
-                topology_complete &=
+                let pool_responsive =
                     !per_pool_errs.is_empty() && per_pool_errs.iter().all(|participant_error| participant_error.is_none());
+                all_peers_responded &= pool_responsive;
+                topology_complete &= pool_responsive;
 
                 if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
                     tracing::error!("list_bucket per_pool_errs: {per_pool_errs:?}");
@@ -731,7 +736,14 @@ impl S3PeerSys {
                         }
                     }
                 }
-                topology_complete &= bucket_map.values().all(|count| *count >= quorum);
+                for (name, count) in &bucket_map {
+                    if *count < quorum {
+                        topology_complete = false;
+                        if pool_responsive {
+                            divergent_buckets.insert((*name).clone());
+                        }
+                    }
+                }
                 // TODO(backlog): integrate MRF backlog stats into scanner bucket listing
             }
 
@@ -743,6 +755,11 @@ impl S3PeerSys {
                 buckets,
                 set_buckets: Vec::new(),
                 topology_complete,
+                divergent_buckets: if all_peers_responded {
+                    divergent_buckets.into_iter().collect()
+                } else {
+                    Vec::new()
+                },
             })
         })
     }

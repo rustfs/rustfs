@@ -741,32 +741,32 @@ where
 // ── TLS Acceptor Holder (for hot reload) ──
 
 pub(crate) struct TlsAcceptorHolder {
-    current: RwLock<Arc<TlsAcceptor>>,
+    current: RwLock<(Arc<TlsAcceptor>, tokio_util::sync::CancellationToken)>,
 }
 
 impl TlsAcceptorHolder {
     pub(crate) fn new(acceptor: Arc<TlsAcceptor>) -> Self {
         Self {
-            current: RwLock::new(acceptor),
+            current: RwLock::new((acceptor, tokio_util::sync::CancellationToken::new())),
         }
     }
 
     #[inline]
     pub(crate) fn get(&self) -> Arc<TlsAcceptor> {
-        match self.current.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.current.read().unwrap_or_else(|e| e.into_inner()).0.clone()
     }
 
-    fn swap(&self, new_holder: &TlsAcceptorHolder) {
+    pub(crate) fn handshake_snapshot(&self) -> (Arc<TlsAcceptor>, tokio_util::sync::CancellationToken) {
+        self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(super) fn swap(&self, new_holder: &TlsAcceptorHolder) {
         let new_acceptor = new_holder.get();
-        match self.current.write() {
-            Ok(mut guard) => *guard = new_acceptor,
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                *guard = new_acceptor;
-            }
+        let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&guard.0, &new_acceptor) {
+            let (_, retired) = std::mem::replace(&mut *guard, (new_acceptor, tokio_util::sync::CancellationToken::new()));
+            drop(guard);
+            retired.cancel();
         }
     }
 }
@@ -2278,6 +2278,30 @@ mod tests {
             .expect("root single-cert TLS acceptor should build");
 
         assert!(acceptor.is_some());
+    }
+
+    #[tokio::test]
+    async fn read_version_stream_retires_on_server_leaf_rotation() {
+        ensure_rustls_crypto_provider();
+        let dir = TempDir::new().expect("temp dir");
+        let load = || async {
+            write_test_cert_pair(dir.path(), "localhost");
+            let snapshot = load_tls_material(dir.path().to_str().expect("path")).await.expect("material");
+            build_acceptor_from_loaded(snapshot.server, dir.path())
+                .await
+                .expect("load")
+                .expect("acceptor")
+        };
+        let holder = load().await;
+        let (original, retired) = holder.handshake_snapshot();
+        holder.swap(&TlsAcceptorHolder::new(original));
+        assert!(!retired.is_cancelled());
+        let replacement = load().await;
+        holder.swap(&replacement);
+        assert!(retired.is_cancelled());
+        let (active, next) = holder.handshake_snapshot();
+        assert!(Arc::ptr_eq(&active, &replacement.get()));
+        assert!(!next.is_cancelled());
     }
 
     #[tokio::test]

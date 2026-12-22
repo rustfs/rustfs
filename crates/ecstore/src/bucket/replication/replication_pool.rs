@@ -40,8 +40,8 @@ use super::replication_resync_boundary::{
 };
 use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
-    get_heal_replicate_object_info, persist_pending_replication_status_writeback, replicate_delete_attempt,
-    replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
+    get_heal_replicate_object_info, owed_replication_arns, persist_pending_replication_status_writeback,
+    replicate_delete_attempt, replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -56,7 +56,9 @@ use futures::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use metrics::{counter, histogram};
 use rustfs_utils::hash::HashAlgorithm;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -856,12 +858,14 @@ fn force_delete_heal_replication_info(entry: &MrfReplicateEntry, operation_id: u
 /// Reconstruct a heal delete and re-queue it.  We do NOT call
 /// get_object_info here because the delete-marker or version may
 /// already be absent from the local store — that is expected.
-fn replay_mrf_reconstructed_delete<'a, S: ReplicationStorage>(
+pub(super) fn replay_mrf_reconstructed_delete<'a, S: ReplicationStorage>(
     entry: &'a MrfReplicateEntry,
     storage: &'a Arc<S>,
     retry_entries: &'a mut Vec<MrfReplicateEntry>,
 ) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
     Box::pin(async move {
+        // The delete worker decides under the replication lock which of the
+        // recorded targets are still owed the delete.
         let versioned = ReplicationVersioningStore::prefix_enabled(&entry.bucket, &entry.object).await;
         let oi = ObjectInfo {
             bucket: entry.bucket.clone(),
@@ -999,7 +1003,10 @@ fn clear_mrf_carried_writeback(entry: &mut MrfReplicateEntry) {
 }
 
 fn mrf_carried_generation_matches(entry: &MrfReplicateEntry, oi: &ObjectInfo) -> bool {
-    entry.carried_generation_matches(&oi.replication_generation_snapshot())
+    entry
+        .carried_replication_generation
+        .as_ref()
+        .is_some_and(|generation| oi.is_replication_generation(generation, entry.carried_expected_target_statuses.keys()))
 }
 
 /// Replays an object or metadata MRF entry against the live source object.
@@ -1058,6 +1065,33 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
             })
         } else {
+            let recorded = entry;
+            let owed = owed_replication_arns(&entry.bucket).await;
+            // The entry does not say which targets the version recorded when it
+            // was queued. One that the version does not record may have been
+            // given up since, and the attempt could not tell it from a target
+            // that is new to the version: its result would put it back.
+            if owed.is_none() {
+                let listed = oi.replication_state().targets;
+                let lost_carried = entry
+                    .carried_expected_target_statuses
+                    .keys()
+                    .filter(|arn| entry.carried_target_statuses.contains_key(*arn));
+                if !listed.is_empty()
+                    && entry
+                        .target_arns
+                        .iter()
+                        .chain(lost_carried)
+                        .any(|arn| !listed.contains_key(arn))
+                {
+                    retry_entries.push(entry.clone());
+                    return None;
+                }
+            }
+            // With every recorded target given up no target is contacted, but
+            // the attempt still drops their statuses from the version.
+            let entry = mrf_entry_for_owed_targets(recorded, owed.as_ref());
+            let entry = entry.as_ref();
             let carried_generation_matches = mrf_carried_generation_matches(entry, &oi);
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
             let (_, disposition, pending_status_writeback) =
@@ -1077,7 +1111,10 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                     return None;
                 }
                 ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => {
-                    let mut retry_entry = entry.clone();
+                    // Keep the entry as recorded: limited to the owed targets
+                    // it may name none, which would make the next replay take
+                    // it for a legacy entry and drop its carried results.
+                    let mut retry_entry = recorded.clone();
                     if !carried_generation_matches {
                         clear_mrf_carried_writeback(&mut retry_entry);
                     }
@@ -1093,6 +1130,32 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
             }
         }
     })
+}
+
+/// The entry limited to the recorded targets the bucket still owes (the
+/// `owed_target_arns` rule of the target configuration bridge). It names no
+/// target when all of them have been given up.
+///
+/// A journal entry outlives the configuration that admitted it, and it is
+/// replayed for as long as its target keeps failing. A target whose rule was
+/// removed still has a client while its definition is kept, so replaying to
+/// it would write its failure back onto a version the bucket no longer
+/// replicates there, on every replay. `owed` is `None` when the
+/// configuration cannot be read right now, which keeps every target.
+///
+/// The carried results belong to the synchronous targets of the same write,
+/// which are never among `target_arns`. They stay whatever becomes of those:
+/// the attempt decides under the version's lock which of them it records.
+fn mrf_entry_for_owed_targets<'a>(entry: &'a MrfReplicateEntry, owed: Option<&HashSet<String>>) -> Cow<'a, MrfReplicateEntry> {
+    let Some(owed) = owed else {
+        return Cow::Borrowed(entry);
+    };
+    if entry.target_arns.iter().all(|arn| owed.contains(arn)) {
+        return Cow::Borrowed(entry);
+    }
+    let mut limited = entry.clone();
+    limited.target_arns.retain(|arn| owed.contains(arn));
+    Cow::Owned(limited)
 }
 
 /// Rebuild admitted object work with its original retry count.
@@ -1993,12 +2056,26 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     }
 
     /// Queues a replica delete task
-    pub fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
+    pub fn queue_replica_delete_task(&self, mut doi: DeletedObjectReplicationInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
         Box::pin(async move {
             let guarded = if replication_delete_retry::is_live_client_delete(&doi) {
                 replication_delete_retry::admit(&self.storage, &doi).await
             } else if doi.op_type == ReplicationType::Heal {
-                replication_delete_retry::owns(&self.storage, &doi).await
+                replication_delete_retry::held_targets(&self.storage, &doi)
+                    .await
+                    .map(|held| match held {
+                        Some(held) => {
+                            // The journal holds its recorded targets, not the
+                            // whole delete: the heal keeps the rest.
+                            doi.heal_target_arns = replication_delete_retry::heal_targets_outside_journal(&doi, &held);
+                            let left_to_journal = doi.heal_target_arns.is_empty();
+                            if !left_to_journal {
+                                self.mrf_replay_notify.notify_one();
+                            }
+                            left_to_journal
+                        }
+                        None => false,
+                    })
             } else {
                 Ok(false)
             };
@@ -3169,6 +3246,24 @@ fn spawn_fast_object_retry(
     });
 }
 
+/// Run `object` through a queue worker and return what it journals.
+#[cfg(test)]
+pub(super) async fn journaled_by_object_worker_for_test<S: ReplicationStorage>(
+    object: ReplicateObjectInfo,
+    storage: Arc<S>,
+) -> Vec<MrfReplicateEntry> {
+    let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
+    process_replication_operation(
+        ReplicationOperation::Object(Box::new(object)),
+        Arc::new(ReplicationStats::new()),
+        storage,
+        Arc::new(ReplicationInFlight::default()),
+        &mrf_save_tx,
+    )
+    .await;
+    std::iter::from_fn(|| mrf_save_rx.try_recv().ok()).collect()
+}
+
 #[cfg(test)]
 pub(super) async fn fast_retry_requeued_object_for_test(object: ReplicateObjectInfo) -> ReplicateObjectInfo {
     let (retry_tx, mut retry_rx) = mpsc::channel(1);
@@ -3347,25 +3442,32 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             }
             ReplicationOperation::Delete(del_info) => {
                 let backlog = ReplicationBacklogGuard::for_delete(stats.clone(), del_info.as_ref());
-                let in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), del_info.as_ref());
-                let retry_key = ReplicationInFlightKey::retry_key_for_delete(del_info.as_ref());
+                let mut in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), del_info.as_ref());
+                let mut retry_key = ReplicationInFlightKey::retry_key_for_delete(del_info.as_ref());
                 let is_version_purge =
                     super::replication_object_decision_boundary::is_version_delete_replication(&del_info.delete_object);
                 // The delete request already succeeded, so a source lock that is
                 // still held (a bulk delete keeps its key locks until the whole
                 // batch commits) must not cost the replication: retry briefly in
                 // memory when possible and journal it for MRF replay otherwise.
-                let retry_entry = del_info.to_mrf_entry();
-                let del_for_retry = *del_info;
-                if let Ok(true) = replication_delete_retry::owns(&storage, &del_for_retry).await {
-                    if let Some(pool) = runtime_sources::replication_pool() {
-                        pool.notify_mrf_replay();
+                let mut del_for_retry = *del_info;
+                if let Ok(Some(held)) = replication_delete_retry::held_targets(&storage, &del_for_retry).await {
+                    let remaining = replication_delete_retry::heal_targets_outside_journal(&del_for_retry, &held);
+                    if remaining.is_empty() {
+                        if let Some(pool) = runtime_sources::replication_pool() {
+                            pool.notify_mrf_replay();
+                        }
+                        if let Some(fast_retry) = fast_retry {
+                            fast_retry.clear_attempts(&retry_key);
+                        }
+                        return;
                     }
-                    if let Some(fast_retry) = fast_retry {
-                        fast_retry.clear_attempts(&retry_key);
+                    del_for_retry.heal_target_arns = remaining;
+                    if !move_delete_claim(&del_for_retry, &mut retry_key, &mut in_flight_guard, &in_flight, fast_retry) {
+                        return;
                     }
-                    return;
                 }
+                let retry_entry = del_for_retry.to_mrf_entry();
                 if replicate_delete_attempt(&del_for_retry, storage, true).await == DeleteReplicationAttempt::SourceDeferred {
                     if is_version_purge {
                         // Always journal version purges immediately for crash durability.
@@ -3402,6 +3504,36 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             }
         }
     })
+}
+
+/// Moves a delete's in-flight claim and fast-retry count to `narrowed`, the
+/// same delete cut down to the targets the journal does not hold.
+///
+/// The old key would otherwise keep its retry count forever, and the in-flight
+/// set would not stop a heal queued for the narrowed targets from driving
+/// them alongside this worker. Returns false when another worker already
+/// drives exactly these targets: the delete is theirs.
+fn move_delete_claim(
+    narrowed: &DeletedObjectReplicationInfo,
+    retry_key: &mut ReplicationInFlightKey,
+    in_flight_guard: &mut ReplicationInFlightGuard,
+    in_flight: &Arc<ReplicationInFlight>,
+    fast_retry: Option<&FastRetryContext>,
+) -> bool {
+    let narrowed_key = ReplicationInFlightKey::retry_key_for_delete(narrowed);
+    if narrowed_key == *retry_key {
+        return true;
+    }
+    if let Some(fast_retry) = fast_retry {
+        fast_retry.clear_attempts(retry_key);
+    }
+    *retry_key = narrowed_key;
+    if !in_flight.try_begin_delete(narrowed) {
+        return false;
+    }
+    // Replacing the guard releases the old claim.
+    *in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), narrowed);
+    true
 }
 
 fn queue_mrf_save_entry<'a>(
@@ -4056,6 +4188,54 @@ pub(crate) fn journal_pending_status_writeback(
     })
 }
 
+/// The entry for the work of an attempt that no queue worker will repeat: when
+/// the attempt cannot tell what the version records, or the version does not
+/// record a target that needs another attempt. Any other such target is found
+/// by the scanner, by its status.
+pub(crate) fn unrecorded_targets_entry(
+    object: &ReplicateObjectInfo,
+    state: &ReplicationState,
+    disposition: ReplicationAttemptDisposition,
+    pending: Option<&PendingReplicationStatusWriteback>,
+) -> Option<MrfReplicateEntry> {
+    // A pending result is journaled itself. A busy version has no result yet,
+    // and one with a corrupt generation would fail every replay.
+    if pending.is_some() || object.replication_generation.invalid {
+        return None;
+    }
+    let unrecorded = match disposition {
+        // The state is the one the task was queued with, or the last one
+        // read; neither tells what the version records now.
+        ReplicationAttemptDisposition::Retry => true,
+        ReplicationAttemptDisposition::PersistedTargetNeedsRetry => object
+            .admitted_target_arns()
+            .iter()
+            .any(|arn| !state.targets.contains_key(arn)),
+        ReplicationAttemptDisposition::Persisted
+        | ReplicationAttemptDisposition::Superseded
+        | ReplicationAttemptDisposition::LockBusy => false,
+    };
+    unrecorded.then(|| object.to_mrf_entry())
+}
+
+/// Journal that entry; see [`unrecorded_targets_entry`].
+pub(crate) fn journal_unrecorded_targets(
+    object: &ReplicateObjectInfo,
+    state: &ReplicationState,
+    disposition: ReplicationAttemptDisposition,
+    pending: Option<&PendingReplicationStatusWriteback>,
+) -> BoxFuture<'static, ()> {
+    let entry = unrecorded_targets_entry(object, state, disposition, pending);
+    Box::pin(async move {
+        if let Some(entry) = entry
+            && let Some(pool) = runtime_sources::replication_pool()
+            && pool.persist_mrf_entry(entry).await == ReplicationQueueAdmission::Queued
+        {
+            pool.notify_mrf_replay();
+        }
+    })
+}
+
 fn apply_sync_replication_continuation(
     async_oi: &mut ObjectInfo,
     synchronous_target_arns: &[String],
@@ -4106,6 +4286,7 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
                     .await;
             let (state, disposition, pending) =
                 replicate_object_with_outcome(&ri, o.clone(), ReplicationAttemptOrigin::Live).await;
+            journal_unrecorded_targets(&ri, &state, disposition, pending.as_ref()).await;
             if let Some(pending) = pending.as_ref()
                 && journal_pending_status_writeback(&ri, pending).await != ReplicationQueueAdmission::Queued
             {
@@ -4158,16 +4339,9 @@ pub(super) async fn build_async_replication_info(
     let mut ri = replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation).await;
     ri.carried_target_statuses = carried_target_statuses;
     if let Some(pending) = pending_status_writeback {
-        ri.carried_expected_target_statuses = ri
-            .carried_target_statuses
-            .keys()
-            .filter_map(|arn| {
-                pending
-                    .expected_target_statuses
-                    .get(arn)
-                    .map(|status| (arn.clone(), status.clone()))
-            })
-            .collect();
+        // Every status the source recorded, not only those of the carried
+        // targets: the carried generation covers that whole set.
+        ri.carried_expected_target_statuses = pending.expected_target_statuses.clone();
         ri.carried_target_version_ledger = pending.target_version_ledger.clone();
         ri.carried_resync_stamps = pending.resync_stamps.clone();
         ri.carried_expired_retention_rejections = pending.expired_retention_rejections.clone();
@@ -6820,6 +6994,185 @@ mod tests {
         }
     }
 
+    /// A heal the journal partly holds is cut down to the other targets. Its
+    /// claim and retry count move with it: the old key must not keep a retry
+    /// count nobody clears, nor leave the narrowed targets unclaimed.
+    #[test]
+    fn a_narrowed_delete_moves_its_claim_and_retry_count() {
+        let (first, later) = ("arn:rustfs:replication::first:dst", "arn:rustfs:replication::later:dst");
+        let whole = DeletedObjectReplicationInfo {
+            bucket: "source".to_owned(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "held".to_owned(),
+                delete_marker: true,
+                delete_marker_version_id: Some(Uuid::new_v4()),
+                ..Default::default()
+            },
+            op_type: ReplicationType::Heal,
+            heal_target_arns: vec![first.to_owned(), later.to_owned()],
+            ..Default::default()
+        };
+        let mut narrowed = whole.clone();
+        narrowed.heal_target_arns = vec![later.to_owned()];
+        let whole_key = ReplicationInFlightKey::retry_key_for_delete(&whole);
+        let narrowed_key = ReplicationInFlightKey::retry_key_for_delete(&narrowed);
+        let (retry_tx, _retry_rx) = mpsc::channel(1);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 4, Duration::ZERO);
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let attempts = |key: &ReplicationInFlightKey| {
+            fast_retry
+                .attempts
+                .lock()
+                .expect("attempts lock should not be poisoned")
+                .contains_key(key)
+        };
+
+        // Claimed: the worker now holds the narrowed key alone.
+        assert!(in_flight.try_begin_delete(&whole));
+        let mut guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), &whole);
+        let mut retry_key = whole_key.clone();
+        drop(fast_retry.try_reserve_retry(&retry_key).expect("first fast retry"));
+        assert!(move_delete_claim(&narrowed, &mut retry_key, &mut guard, &in_flight, Some(&fast_retry)));
+        assert_eq!(retry_key, narrowed_key);
+        assert!(!attempts(&whole_key), "the old key's retry count must be cleared");
+        assert_eq!(*in_flight.lock(), HashSet::from([narrowed_key.clone()]));
+        drop(guard);
+        assert!(in_flight.lock().is_empty(), "dropping the moved guard releases the narrowed claim");
+
+        // Another worker already drives the narrowed targets: this one stops
+        // and gives up its own claim.
+        assert!(in_flight.try_begin_delete(&narrowed));
+        assert!(in_flight.try_begin_delete(&whole));
+        let mut guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), &whole);
+        let mut retry_key = whole_key.clone();
+        drop(fast_retry.try_reserve_retry(&retry_key).expect("first fast retry"));
+        assert!(!move_delete_claim(&narrowed, &mut retry_key, &mut guard, &in_flight, Some(&fast_retry)));
+        assert!(!attempts(&whole_key));
+        drop(guard);
+        assert_eq!(*in_flight.lock(), HashSet::from([narrowed_key]), "the other worker keeps its claim");
+    }
+
+    /// An attempt that covers only some of a marker's targets leaves what the
+    /// source records for the others alone. The item's own copy of the state is
+    /// no base for that: an MRF replay starts from a blank one, and a heal from
+    /// a scanner snapshot taken before the replication lock. Losing the first
+    /// target's FAILED would retire its retry record undelivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_partial_marker_attempt_keeps_the_other_targets_recorded_status() {
+        use super::super::replication_metadata_boundary::{
+            bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in,
+            test_support::isolated_store_over_temp_disks,
+        };
+        use super::super::replication_resyncer::read_source_delete_marker;
+        use super::super::replication_storage_boundary::{BucketOperations as _, MakeBucketOptions, ObjectOperations as _};
+        use ReplicationStatusType::{Completed, Failed};
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        runtime_sources::set_test_object_layer(store.clone()).await;
+        let bucket = "partial-marker-attempt";
+        let (first, later) = ("arn:rustfs:replication::first:dst", "arn:rustfs:replication::later:dst");
+        store
+            .make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create source bucket");
+        let rule = |arn: &str, priority: u8| {
+            format!(
+                "<Rule><ID>rule-{priority}</ID><Priority>{priority}</Priority><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><Destination><Bucket>{arn}</Bucket></Destination></Rule>"
+            )
+        };
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let mut metadata = (*sys.read().await.get(bucket).await.expect("bucket metadata")).clone();
+        metadata.replication_config_xml = format!(
+            "<ReplicationConfiguration><Role></Role>{}{}</ReplicationConfiguration>",
+            rule(first, 1),
+            rule(later, 2)
+        )
+        .into_bytes();
+        set_bucket_metadata_in(&store.ctx, metadata)
+            .await
+            .expect("install replication configuration");
+        assert_eq!(
+            owed_replication_arns(bucket).await,
+            Some(HashSet::from([first.to_owned(), later.to_owned()]))
+        );
+
+        // (object, the first target's status on the source, replayed from the MRF journal)
+        for (object, recorded, from_mrf) in [
+            ("replayed", Failed, true),
+            ("replayed-beside-completed", Completed, true),
+            ("healed", Completed, false),
+        ] {
+            let marker = store
+                .delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        versioned: true,
+                        delete_replication: Some(ReplicationState {
+                            replication_status_internal: Some(format!("{first}={};", recorded.as_str())),
+                            targets: HashMap::from([(first.to_owned(), recorded.clone())]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create source marker");
+            let version = marker.version_id.expect("marker version");
+            let mut heal = DeletedObjectReplicationInfo {
+                bucket: bucket.to_owned(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: object.to_owned(),
+                    delete_marker: true,
+                    delete_marker_version_id: Some(version),
+                    delete_marker_mtime: marker.mod_time,
+                    // Read before the first target completed.
+                    replication_state: Some(ReplicationState {
+                        replicate_decision_str: test_replicate_decision(&[first, later]).to_string(),
+                        replication_status_internal: Some(format!("{first}=FAILED;")),
+                        targets: HashMap::from([(first.to_owned(), Failed)]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                op_type: ReplicationType::Heal,
+                ..Default::default()
+            };
+            heal.heal_target_arns = vec![later.to_owned()];
+
+            // The later target has no client, so the attempt records FAILED for it.
+            if from_mrf {
+                let entry = heal.to_mrf_entry();
+                assert_eq!(entry.target_arns, [later]);
+                let admission = replay_mrf_reconstructed_delete(&entry, &store, &mut Vec::new()).await;
+                assert_eq!(admission, Some(ReplicationQueueAdmission::Missed));
+            } else {
+                assert_eq!(
+                    replicate_delete_attempt(&heal, store.clone(), false).await,
+                    DeleteReplicationAttempt::Unfinished
+                );
+            }
+
+            let source = read_source_delete_marker(&*store, bucket, object, version)
+                .await
+                .expect("the source marker survives the writeback");
+            assert!(source.delete_marker);
+            assert_eq!(
+                source.replication_state().targets,
+                HashMap::from([(first.to_owned(), recorded), (later.to_owned(), Failed)]),
+                "{object}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn queued_delete_notifications_keep_origin_across_bucket_recreation() {
@@ -7302,6 +7655,86 @@ mod tests {
         dec_mrf_entries(&stats, std::slice::from_ref(&entry));
 
         assert!(stats.runtime_target_backlog_snapshot().is_empty());
+    }
+
+    /// A synchronous attempt has no queue behind it. Its work is journaled when
+    /// it cannot tell what the version records, or the version does not even
+    /// name the target that needs it.
+    #[test]
+    fn a_synchronous_attempt_journals_a_target_the_version_does_not_record() {
+        use ReplicationAttemptDisposition::{LockBusy, Persisted, PersistedTargetNeedsRetry, Retry, Superseded};
+
+        let mut object = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            dsc: replicate_decision_for_admitted_targets(&["arn:sync".to_string()]),
+            ..Default::default()
+        };
+        let pending = PendingReplicationStatusWriteback::default();
+        for (recorded, disposition, pending, journaled) in [
+            (false, PersistedTargetNeedsRetry, None, true),
+            (false, Retry, None, true),
+            (true, Retry, None, true),
+            (true, PersistedTargetNeedsRetry, None, false),
+            (false, Persisted, None, false),
+            (false, Superseded, None, false),
+            (false, LockBusy, None, false),
+            // The pending result is journaled itself.
+            (false, Retry, Some(&pending), false),
+        ] {
+            let mut state = ReplicationState::default();
+            state
+                .targets
+                .insert("arn:other".to_string(), ReplicationStatusType::Completed);
+            if recorded {
+                state.targets.insert("arn:sync".to_string(), ReplicationStatusType::Failed);
+            }
+            let entry = unrecorded_targets_entry(&object, &state, disposition, pending);
+            let expected = journaled.then(|| object.to_mrf_entry());
+            assert_eq!(entry, expected, "recorded {recorded}, {disposition:?}, pending {}", pending.is_some());
+        }
+        object.replication_generation.invalid = true;
+        assert_eq!(unrecorded_targets_entry(&object, &ReplicationState::default(), Retry, None), None);
+    }
+
+    /// A journal entry is replayed only to the recorded targets the bucket
+    /// still owes. The results it carries belong to the synchronous targets of
+    /// the same write, never to a recorded one, and stay whole: which of them
+    /// are recorded is decided under the version's lock.
+    #[test]
+    fn mrf_replay_keeps_only_the_targets_still_owed() {
+        let arn = |name: &str| format!("arn:{name}");
+        let both = || vec![(arn("sync-a"), "a".to_string()), (arn("sync-b"), "b".to_string())];
+        let entry = MrfReplicateEntry {
+            bucket: "mrf-owed-bucket".to_string(),
+            object: "object".to_string(),
+            op: MrfOpKind::Object,
+            target_arns: vec![arn("async-a"), arn("async-b")],
+            carried_target_statuses: HashMap::from([
+                (arn("sync-a"), ReplicationStatusType::Completed),
+                (arn("sync-b"), ReplicationStatusType::Failed),
+            ]),
+            carried_target_version_ledger: both(),
+            carried_resync_stamps: both(),
+            ..Default::default()
+        };
+        // (owed targets, the targets replayed)
+        for (owed_names, replayed) in [
+            (None, ["async-a", "async-b"].as_slice()),
+            (Some(["async-a", "async-b", "sync-a", "sync-b"].as_slice()), &["async-a", "async-b"]),
+            (Some(&["async-b", "sync-a", "sync-b"]), &["async-b"]),
+            (Some(&["async-a", "async-b", "sync-a"]), &["async-a", "async-b"]),
+            (Some(&["sync-a"]), &[]),
+            (Some(&["other"]), &[]),
+            (Some(&[]), &[]),
+        ] {
+            let owed = owed_names.map(|names| names.iter().copied().map(arn).collect::<HashSet<_>>());
+            let expected = MrfReplicateEntry {
+                target_arns: replayed.iter().copied().map(arn).collect(),
+                ..entry.clone()
+            };
+            assert_eq!(*mrf_entry_for_owed_targets(&entry, owed.as_ref()), expected, "owed {owed_names:?}");
+        }
     }
 
     #[test]
