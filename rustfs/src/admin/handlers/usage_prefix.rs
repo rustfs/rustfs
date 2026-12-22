@@ -187,9 +187,9 @@ mod tests {
         let not_found = super::map_prefix_usage_error(rustfs_scanner::ScannerError::BucketNotFound("alpha".to_string()));
         assert_eq!(not_found.code(), &rustfs_s3_types::S3ErrorCode::NoSuchBucket);
 
-        let unavailable = super::map_prefix_usage_error(rustfs_scanner::ScannerError::SourceUnavailable(Box::new(
-            rustfs_ecstore::api::error::StorageError::other("disk read timed out"),
-        )));
+        let unavailable = super::map_prefix_usage_error(rustfs_scanner::ScannerError::source_unavailable_io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "disk read timed out"),
+        ));
         assert_eq!(unavailable.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
         assert!(unavailable.message().is_some_and(|msg| msg.contains("disk read timed out")));
 

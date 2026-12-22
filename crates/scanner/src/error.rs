@@ -86,4 +86,9 @@ impl ScannerError {
     pub(crate) fn source_unavailable(error: crate::StorageError) -> Self {
         Self::SourceUnavailable(Box::new(error))
     }
+
+    #[doc(hidden)]
+    pub fn source_unavailable_io(error: std::io::Error) -> Self {
+        Self::SourceUnavailable(Box::new(crate::StorageError::Io(error)))
+    }
 }
