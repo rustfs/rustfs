@@ -269,7 +269,7 @@ impl Controller {
             self.lower_after = Some(now + HOLD);
             return;
         }
-        let limit = whole_uploads(window.used * ratio.min(1.0) / COMFORTABLE);
+        let limit = uploads_at_ease(window.used, ratio);
         if limit < self.limit {
             self.lowered.get_or_insert(Lowered {
                 from: self.limit,
@@ -278,6 +278,14 @@ impl Controller {
             });
             self.limit = limit;
         }
+    }
+
+    /// Lower the limit for uploads that are about to go at `ratio`. Whether that
+    /// helps is judged from what the next windows measure.
+    fn make_room(&mut self, used: f64, ratio: f64) {
+        self.drop_trial();
+        self.lowered = None;
+        self.limit = self.limit.min(uploads_at_ease(used, ratio));
     }
 
     fn raise(&mut self, window: Window, rate: f64, ratio: f64, now: Instant) {
@@ -321,6 +329,11 @@ impl Controller {
             self.limit = limit;
         }
     }
+}
+
+/// How many uploads go at a comfortable rate if `used` of them go at `ratio`.
+fn uploads_at_ease(used: f64, ratio: f64) -> usize {
+    whole_uploads(used * ratio.min(1.0) / COMFORTABLE)
 }
 
 /// The time that running uploads leave for a trial, in seconds.
@@ -463,6 +476,8 @@ struct State {
     limit_since: Instant,
     completed: usize,
     last: Option<Finished>,
+    /// Rate of an upload in the last window, and the highest that one needed.
+    pace: Option<(f64, f64)>,
     ticking: bool,
 
     // The current window.
@@ -499,6 +514,20 @@ impl State {
             }
         }
         self.unconnected |= upload.is_unconnected(now);
+    }
+
+    /// The ratio to come when a larger upload has started that needs more than the
+    /// last window gave to each. By the time a window shows it, large uploads
+    /// would have taken the place of all the small ones and be late together.
+    fn expected_ratio(&self, uploads: &[Arc<Upload>], now: Instant) -> Option<f64> {
+        let (rate, was_needed) = self.pace?;
+        let needed = uploads
+            .iter()
+            .filter(|upload| !upload.throttled && upload.finished.get().is_none())
+            .map(|upload| upload.needed_rate)
+            .fold(0.0, f64::max);
+        let is_short = needed > was_needed && rate < needed * SLOW;
+        (is_short && !is_pending(self.controller.lower_after, now)).then(|| rate / needed)
     }
 
     /// What the uploads that are sending leave for a trial if each goes at `rate`.
@@ -582,6 +611,7 @@ impl EndpointUploadSlots {
                 limit_since: now,
                 completed: 0,
                 last: None,
+                pace: None,
                 ticking: false,
                 window_start: now,
                 held_since: now,
@@ -624,6 +654,7 @@ impl EndpointUploadSlots {
         let mut state = self.lock();
         if !state.ticking {
             state.ticking = true;
+            state.pace = None;
             // A trial that was cut short compares with nothing.
             state.controller.drop_trial();
             self.sent.store(0, Ordering::Relaxed);
@@ -720,6 +751,7 @@ impl EndpointUploadSlots {
             let sent = self.sent.swap(0, Ordering::Relaxed) as f64;
             let upload_rate = sent / state.sending_seconds;
             let trial_room = state.trial_room(upload_rate, now);
+            state.pace = (state.needed_rate > 0.0).then_some((upload_rate, state.needed_rate));
             let window = Window {
                 elapsed,
                 sent,
@@ -739,6 +771,12 @@ impl EndpointUploadSlots {
                 self.slots.add_permits(1);
                 state.surplus += 1;
             }
+            state.start_window(now);
+        } else if let Some(ratio) = state.expected_ratio(&uploads, now) {
+            let used = state.held as f64;
+            state.controller.make_room(used, ratio);
+            state.pace = None;
+            self.sent.store(0, Ordering::Relaxed);
             state.start_window(now);
         } else {
             // Uploads still running are accounted when the window closes.
@@ -1537,6 +1575,24 @@ mod tests {
                 assert_eq!(outcome.failed, 0, "{size} bytes at {ratio}: {outcome:?}");
                 let peak = outcome.limits.iter().max().copied().unwrap_or_default();
                 assert!(peak >= expected, "{size} bytes at {ratio} from {limit}: {outcome:?}");
+            }
+        }
+    }
+
+    /// What suits small objects is far too much for the large ones behind them.
+    #[tokio::test(start_paused = true)]
+    async fn larger_objects_after_small_ones_do_not_miss_their_budgets() {
+        for capacity in [1.6e6, 3.2e6, 12.5e6] {
+            for unevenness in [0.0, 0.2] {
+                let slots = slots(500);
+                let link = Link {
+                    unevenness,
+                    ..Link::new(capacity)
+                };
+                let sizes = [(256 * KIB, 200), (MIB, 100), (4 * MIB, 40), (16 * MIB, 8)];
+                let sizes = sizes.iter().flat_map(|(size, count)| vec![*size; *count]).collect();
+                let outcome = run(&slots, Arc::new(link), sizes, |_| {}).await;
+                assert_eq!(outcome.failed, 0, "{capacity} bytes per second: {outcome:?}");
             }
         }
     }
