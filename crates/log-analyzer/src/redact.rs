@@ -303,6 +303,52 @@ fn is_auth_param_terminator(name: &str) -> bool {
     is_structural_field(name) && !is_known_auth_param(name)
 }
 
+/// A narrow subset of structural fields that may follow an empty sensitive
+/// value (`token= status=403`). Generic words such as `id`, `code`, `op` or
+/// `service` are too easy to confuse with credential/endpoint prefixes
+/// (`token=id=secret`, `password: op:hunter2`), so they never bridge.
+fn is_bridge_structural_field(name: &str) -> bool {
+    const BRIDGE_FIELDS: &[&str] = &[
+        "status",
+        "status_code",
+        "err",
+        "error",
+        "level",
+        "retry",
+        "attempt",
+        "duration",
+        "duration_ms",
+        "latency",
+        "latency_ms",
+        "elapsed",
+        "elapsed_ms",
+        "bytes",
+        "size",
+        "count",
+        "ok",
+        "success",
+        "pid",
+        "line",
+        "line_number",
+        "timestamp",
+        "time",
+    ];
+    BRIDGE_FIELDS.iter().any(|field| canonical_key_eq(name, field))
+}
+
+/// Structural field values safe to expose next to an empty credential:
+/// numeric counters/codes (`status=403`) or simple alphabetic enum words
+/// (`err=denied`, `level=info`). Mixed/delimited values such as
+/// `id=my-opaque-secret-token` stay hashed with the credential.
+fn is_safe_bridge_value(value: &str) -> bool {
+    let token_end = scan_simple_token(value);
+    if token_end == 0 {
+        return value.is_empty() || value.starts_with(['\r', '\n']);
+    }
+    let token = &value[..token_end];
+    token.bytes().all(|byte| byte.is_ascii_digit()) || token.bytes().all(|byte| byte.is_ascii_lowercase())
+}
+
 fn line_end(input: &str) -> usize {
     input.find(['\r', '\n']).unwrap_or(input.len())
 }
@@ -652,10 +698,16 @@ fn scan_simple_token(input: &str) -> usize {
     idx
 }
 
-fn starts_with_key_assignment(input: &str) -> bool {
+/// Parses a leading `key:` / `key=` assignment (optionally quoted) and
+/// returns its key, separator, and the value slice after the separator.
+fn leading_key_assignment(input: &str) -> Option<(&str, char, &str)> {
     if let Some((len, inner)) = leading_quoted(input) {
         let rest = &input[len..];
-        return (rest.starts_with(':') || rest.starts_with('=')) && (is_sensitive_field(inner) || is_structural_field(inner));
+        let sep = rest.chars().next()?;
+        if !matches!(sep, ':' | '=') {
+            return None;
+        }
+        return Some((inner, sep, &rest[sep.len_utf8()..]));
     }
     let bytes = input.as_bytes();
     let mut idx = 0;
@@ -663,11 +715,28 @@ fn starts_with_key_assignment(input: &str) -> bool {
         idx += 1;
     }
     if idx == 0 {
-        return false;
+        return None;
     }
-    let key = &input[..idx];
-    let rest = &input[idx..];
-    (rest.starts_with(':') || rest.starts_with('=')) && (is_sensitive_field(key) || is_structural_field(key))
+    let sep = input[idx..].chars().next()?;
+    if !matches!(sep, ':' | '=') {
+        return None;
+    }
+    Some((&input[..idx], sep, &input[idx + sep.len_utf8()..]))
+}
+
+/// Empty-value bridging: the current sensitive key has no value and `input`
+/// starts the next log field. Sensitive next fields are always safe to defer
+/// to the next key match; structural fields must use `key=value` logfmt after
+/// real separator whitespace and carry a simple non-secret value so arbitrary
+/// `word:` prefixes (URLs, `op:hunter2`) stay hashed with the credential.
+fn starts_with_key_assignment(input: &str, outer_separated: bool) -> bool {
+    let Some((key, sep, value)) = leading_key_assignment(input) else {
+        return false;
+    };
+    if is_sensitive_field(key) {
+        return true;
+    }
+    outer_separated && sep == '=' && is_bridge_structural_field(key) && is_safe_bridge_value(value)
 }
 
 fn scheme_at_start<'a>(input: &'a str, schemes: &[&str]) -> Option<(&'a str, &'a str)> {
@@ -780,8 +849,123 @@ fn scan_auth_params(input: &str) -> usize {
     params_end
 }
 
-fn is_encoded_auth_delimiter(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '}' | '&' | ')' | ']' | '"' | '\'' | '<' | '>' | '#' | '\\')
+/// Parses an encoded auth parameter name and its `=`. Returns the name end and
+/// the offset of the value start.
+fn encoded_param_name(input: &str) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || matches!(bytes[idx], b'_' | b'-')) {
+        idx += 1;
+    }
+    if idx == 0 || bytes.get(idx) != Some(&b'=') {
+        return None;
+    }
+    Some((idx, idx + 1))
+}
+
+/// Offset from a leading comma to the next non-structural auth parameter name,
+/// or `None` when the comma is not an auth-parameter separator.
+fn encoded_comma_next_param_offset(rest: &str) -> Option<usize> {
+    if !rest.starts_with(',') {
+        return None;
+    }
+    let mut next = 1;
+    while let Some(ch) = rest.get(next..).and_then(|tail| tail.chars().next()) {
+        if ch == ' ' || ch == '\t' {
+            next += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let after = rest.get(next..)?;
+    let (name_end, _) = encoded_param_name(after)?;
+    if is_auth_param_terminator(&after[..name_end]) {
+        return None;
+    }
+    Some(next)
+}
+
+/// A quote ends an encoded parameter value only at a delimiter boundary; a
+/// comma continues the auth list only when another non-structural parameter
+/// follows, so quoted comma-containing values stay whole while JSON closing
+/// quotes and commas remain structural delimiters.
+fn encoded_quote_is_closing(input: &str, after_quote: usize) -> bool {
+    let Some(rest) = input.get(after_quote..) else {
+        return true;
+    };
+    match rest.chars().next() {
+        None => true,
+        Some(ch) if ch.is_whitespace() => true,
+        Some('}' | '&' | ')' | ']' | '<' | '>' | '#' | '\\') => true,
+        Some(',') => encoded_comma_next_param_offset(rest).is_none(),
+        Some(_) => false,
+    }
+}
+
+/// Scans an unquoted encoded auth parameter value, keeping quoted/escaped
+/// segments that are part of the value while stopping at real delimiters.
+fn scan_encoded_unquoted_value(input: &str) -> usize {
+    let mut idx = 0;
+    while idx < input.len() {
+        let Some(ch) = input[idx..].chars().next() else {
+            break;
+        };
+        if ch == '\r' || ch == '\n' {
+            break;
+        }
+        if ch.is_whitespace() || matches!(ch, '}' | '&' | ')' | ']' | '<' | '>' | '#' | ',') {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            let after = idx + ch.len_utf8();
+            if encoded_quote_is_closing(input, after) {
+                break;
+            }
+            idx = after;
+            continue;
+        }
+        if ch == '\\' {
+            let next = input.get(idx + 1..).and_then(|rest| rest.chars().next());
+            match next {
+                Some(next_ch) if next_ch == '"' || next_ch == '\'' => {
+                    let after = idx + 1 + next_ch.len_utf8();
+                    if encoded_quote_is_closing(input, after) {
+                        break;
+                    }
+                    idx = after;
+                }
+                Some(next_ch) if next_ch == '\r' || next_ch == '\n' => break,
+                Some(next_ch) => idx += 1 + next_ch.len_utf8(),
+                None => idx += 1,
+            }
+            continue;
+        }
+        idx += ch.len_utf8();
+    }
+    idx
+}
+
+/// Parses one encoded auth parameter (`Name=value`, value optionally quoted or
+/// escaped-quoted) and returns `(name_end, token_end)` relative to `input`.
+fn scan_encoded_auth_param(input: &str) -> Option<(usize, usize)> {
+    let (name_end, value_start) = encoded_param_name(input)?;
+    let value = input.get(value_start..)?;
+    let mut value_len = if let Some(style) = quote_style_at(value) {
+        match scan_quoted(value, style) {
+            Some(len) => len,
+            None => line_end(value),
+        }
+    } else {
+        scan_encoded_unquoted_value(value)
+    };
+    if let Some(tail) = value.get(value_len..)
+        && let Some(next_ch) = tail.chars().next()
+        && !next_ch.is_whitespace()
+        && !matches!(next_ch, '\r' | '\n' | ',' | '}' | '&' | ')' | ']' | '<' | '>' | '#' | '"' | '\'' | '\\')
+    {
+        value_len += scan_encoded_unquoted_value(tail);
+    }
+    Some((name_end, value_start + value_len))
 }
 
 /// Scans the `%20`-encoded SigV4 parameter list from `start`; raw commas are
@@ -789,38 +973,99 @@ fn is_encoded_auth_delimiter(ch: char) -> bool {
 /// inside parameter values (e.g. `SignedHeaders=host;x-amz-date`) stay.
 fn encoded_auth_params_end(encoded_rest: &str, start: usize) -> usize {
     let mut pos = start;
-    while pos < encoded_rest.len() {
-        let rest = match encoded_rest.get(pos..) {
-            Some(rest) => rest,
-            None => break,
-        };
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        if is_encoded_auth_delimiter(ch) {
+    let mut params_end = start;
+    let mut first = true;
+    while let Some(rest) = encoded_rest.get(pos..) {
+        if rest.is_empty() {
             break;
         }
-        if ch == ',' {
-            let mut next = 1;
-            while let Some(c) = rest.get(next..).and_then(|tail| tail.chars().next()) {
-                if c == ' ' || c == '\t' {
-                    next += c.len_utf8();
+        if rest.starts_with(',') {
+            let Some(next) = encoded_comma_next_param_offset(rest) else {
+                break;
+            };
+            let Some(next_rest) = encoded_rest.get(pos + next..) else {
+                break;
+            };
+            let Some((name_end, token_end)) = scan_encoded_auth_param(next_rest) else {
+                break;
+            };
+            if is_auth_param_terminator(&next_rest[..name_end]) {
+                break;
+            }
+            pos += next + token_end;
+            params_end = pos;
+            first = false;
+            continue;
+        }
+        if rest.starts_with([' ', '\t']) {
+            let mut next = 0;
+            while let Some(ch) = rest.get(next..).and_then(|tail| tail.chars().next()) {
+                if ch == ' ' || ch == '\t' {
+                    next += ch.len_utf8();
                 } else {
                     break;
                 }
             }
-            let after_comma = &rest[next..];
-            if let Some((name_end, _)) = parse_auth_param(after_comma)
-                && !is_auth_param_terminator(&after_comma[..name_end])
-            {
-                pos += next;
+            let Some(after) = rest.get(next..) else {
+                break;
+            };
+            if after.starts_with(',') {
+                let Some(comma_next) = encoded_comma_next_param_offset(after) else {
+                    break;
+                };
+                let Some(next_rest) = after.get(comma_next..) else {
+                    break;
+                };
+                let Some((name_end, token_end)) = scan_encoded_auth_param(next_rest) else {
+                    break;
+                };
+                if is_auth_param_terminator(&next_rest[..name_end]) {
+                    break;
+                }
+                pos += next + comma_next + token_end;
+                params_end = pos;
+                first = false;
                 continue;
             }
+            let Some((name_end, _)) = encoded_param_name(after) else {
+                break;
+            };
+            if is_auth_param_terminator(&after[..name_end]) {
+                break;
+            }
+            let Some((_, token_end)) = scan_encoded_auth_param(after) else {
+                break;
+            };
+            pos += next + token_end;
+            params_end = pos;
+            first = false;
+            continue;
+        }
+        if !first {
             break;
         }
-        pos += ch.len_utf8();
+        if let Some((name_end, token_end)) = scan_encoded_auth_param(rest) {
+            if is_auth_param_terminator(&rest[..name_end]) {
+                break;
+            }
+            pos += token_end;
+            params_end = pos;
+            first = false;
+            continue;
+        }
+        // A leading quote is handled by the caller's quoted-parameter branch.
+        if quote_style_at(rest).is_some() {
+            break;
+        }
+        let token_len = scan_encoded_unquoted_value(rest);
+        if token_len == 0 {
+            break;
+        }
+        pos += token_len;
+        params_end = pos;
+        first = false;
     }
-    pos
+    params_end
 }
 
 fn redact_s3_authorization(input: &str) -> Option<(usize, String)> {
@@ -1001,13 +1246,57 @@ fn render_plain_value(kind: ValueKind, input: &str) -> Option<(usize, String)> {
     Some((consumed, hash_value(raw)))
 }
 
-fn is_full_hashed_token(kind: ValueKind, input: &str) -> bool {
-    let consumed = if kind == ValueKind::Url {
-        scan_url_unquoted(input)
-    } else {
-        scan_plain_unquoted(input)
-    };
-    consumed > 0 && is_hashed_value(&input[..consumed])
+/// Length of the leading credential region before trailing log fields or
+/// structural delimiters. Spaces/quoted tokens stay inside the region; a
+/// separated sensitive or structural `key=value` assignment ends it so the
+/// caller can preserve `status=403`/`err=denied` while hashing the credential.
+fn credential_region_end(input: &str) -> usize {
+    let mut idx = 0;
+    let mut last_end = 0;
+    let mut separated = false;
+    while idx < input.len() {
+        let rest = &input[idx..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '\r' || ch == '\n' {
+            break;
+        }
+        if ch == ' ' || ch == '\t' {
+            separated = true;
+            idx += ch.len_utf8();
+            continue;
+        }
+        if matches!(ch, ',' | ';' | ')' | ']' | '}' | '&' | '#' | '<' | '>') {
+            break;
+        }
+        if last_end > 0
+            && ch == '\\'
+            && rest.as_bytes().get(1).is_some_and(|next| matches!(next, b'"' | b'\''))
+            && escaped_quote_is_closing(rest, 0)
+        {
+            break;
+        }
+        if last_end > 0 && starts_with_key_assignment(rest, true) {
+            break;
+        }
+        let token_len = if let Some(style) = quote_style_at(rest) {
+            match scan_quoted(rest, style) {
+                Some(len) => len,
+                None if last_end > 0 && !separated => break,
+                None => line_end(rest),
+            }
+        } else {
+            scan_plain_unquoted(rest)
+        };
+        if token_len == 0 {
+            break;
+        }
+        idx += token_len;
+        last_end = idx;
+        separated = false;
+    }
+    last_end
 }
 
 fn render_quoted_value(kind: ValueKind, input: &str, style: QuoteStyle) -> Option<(usize, String)> {
@@ -1140,16 +1429,14 @@ fn auth_param_value_quoted(input: &str, name_end: usize) -> bool {
 fn render_digest_params(input: &str) -> Option<(usize, String)> {
     let mut cursor = 0;
     let mut params_end = 0;
-    let mut first = true;
     while let Some(rest) = input.get(cursor..) {
         let Some((name_end, token_end)) = parse_auth_param(rest) else {
             break;
         };
         let name = &rest[..name_end];
-        if !first && !is_digest_param_name(name) && !auth_param_value_quoted(rest, name_end) {
+        if is_auth_param_terminator(name) || (!is_digest_param_name(name) && !auth_param_value_quoted(rest, name_end)) {
             break;
         }
-        first = false;
         params_end = cursor + token_end;
         cursor += token_end;
         let after = match input.get(cursor..) {
@@ -1171,7 +1458,9 @@ fn render_digest_params(input: &str) -> Option<(usize, String)> {
                 && let Some((next_name_end, _)) = parse_auth_param(next_rest)
             {
                 let next_name = &next_rest[..next_name_end];
-                if is_digest_param_name(next_name) || auth_param_value_quoted(next_rest, next_name_end) {
+                if !is_auth_param_terminator(next_name)
+                    && (is_digest_param_name(next_name) || auth_param_value_quoted(next_rest, next_name_end))
+                {
                     cursor += next;
                     continue;
                 }
@@ -1215,59 +1504,49 @@ fn render_scheme_value(scheme: &str, spaces: &str, input: &str) -> Option<(usize
     if is_digest && let Some((consumed, rendered)) = render_digest_params(rest) {
         return Some((after_scheme + consumed, format!("{prefix}{rendered}")));
     }
+    if starts_with_key_assignment(rest, true) {
+        return Some((after_scheme, prefix.to_owned()));
+    }
     if let Some(style) = quote_style_at(rest) {
         let (consumed, rendered) = render_quoted_value(ValueKind::Credential, rest, style)?;
         return Some((after_scheme + consumed, format!("{prefix}{rendered}")));
     }
-    if is_digest && !is_full_hashed_token(ValueKind::Credential, rest) {
-        let end = line_end(rest);
-        if end > 0 {
-            let raw = &rest[..end];
+    if is_digest {
+        let consumed = credential_region_end(rest);
+        if consumed > 0 {
+            let raw = &rest[..consumed];
             if is_hashed_value(raw) {
-                return Some((after_scheme + end, format!("{prefix}{raw}")));
+                return Some((after_scheme + consumed, format!("{prefix}{raw}")));
             }
-            return Some((after_scheme + end, format!("{prefix}{}", hash_value(raw))));
+            return Some((after_scheme + consumed, format!("{prefix}{}", hash_value(raw))));
         }
         return Some((after_scheme, prefix.to_owned()));
     }
     if let Some((consumed, rendered)) = render_plain_value(ValueKind::Credential, rest) {
         return Some((after_scheme + consumed, format!("{prefix}{rendered}")));
     }
-    let end = line_end(rest);
-    if end > 0 {
-        let raw = &rest[..end];
-        if is_hashed_value(raw) {
-            return Some((after_scheme + end, format!("{prefix}{raw}")));
-        }
-        return Some((after_scheme + end, format!("{prefix}{}", hash_value(raw))));
-    }
     Some((after_scheme, prefix.to_owned()))
 }
 
-fn render_credential_value(key: &str, input: &str) -> Option<(usize, String)> {
+fn render_credential_value(input: &str) -> Option<(usize, String)> {
     if let Some(result) = redact_s3_authorization(input) {
         return Some(result);
     }
     if let Some((scheme, spaces)) = scheme_at_start(input, HTTP_SCHEMES) {
         return render_scheme_value(scheme, spaces, input);
     }
-    if canonical_key_eq(key, "authorization") {
-        let consumed = scan_plain_unquoted(input);
-        if consumed > 0 && !is_hashed_value(&input[..consumed]) && input[consumed..].starts_with([' ', '\t']) {
-            let end = line_end(input);
-            if end > 0 {
-                let raw = &input[..end];
-                if is_hashed_value(raw) {
-                    return Some((end, raw.to_owned()));
-                }
-                return Some((end, hash_value(raw)));
-            }
+    let consumed = credential_region_end(input);
+    if consumed > 0 {
+        let raw = &input[..consumed];
+        if is_hashed_value(raw) {
+            return Some((consumed, raw.to_owned()));
         }
+        return Some((consumed, hash_value(raw)));
     }
     None
 }
 
-fn render_value(kind: ValueKind, key: &str, input: &str) -> Option<(usize, String)> {
+fn render_value(kind: ValueKind, input: &str) -> Option<(usize, String)> {
     if input.is_empty() || input.starts_with(['\r', '\n']) {
         return None;
     }
@@ -1303,7 +1582,7 @@ fn render_value(kind: ValueKind, key: &str, input: &str) -> Option<(usize, Strin
         return Some(result);
     }
     if kind == ValueKind::Credential
-        && let Some(result) = render_credential_value(key, input)
+        && let Some(result) = render_credential_value(input)
     {
         return Some(result);
     }
@@ -1358,12 +1637,13 @@ fn redact_key_fields(text: &str) -> String {
         let key_str = key_match.as_str();
         let kind = classify_key(key_str).unwrap_or(ValueKind::Field);
         let rest = &text[end..];
-        if rest.is_empty() || rest.starts_with(['\n', '\r']) || starts_with_key_assignment(rest) {
+        let value_separated = matched.as_str().ends_with([' ', '\t']);
+        if rest.is_empty() || rest.starts_with(['\n', '\r']) || starts_with_key_assignment(rest, value_separated) {
             out.push_str(matched.as_str());
             cursor = end;
             continue;
         }
-        if let Some((consumed, rendered)) = render_value(kind, key_str, rest) {
+        if let Some((consumed, rendered)) = render_value(kind, rest) {
             out.push_str(matched.as_str());
             out.push_str(&rendered);
             cursor = end + consumed;
@@ -1377,6 +1657,9 @@ fn redact_key_fields(text: &str) -> String {
 
 fn render_standalone_token(input: &str) -> Option<(usize, String)> {
     if input.is_empty() || input.starts_with(['\r', '\n']) {
+        return None;
+    }
+    if starts_with_key_assignment(input, true) {
         return None;
     }
     if let Some(style) = quote_style_at(input) {
@@ -1423,11 +1706,13 @@ fn render_standalone_credential(candidate: &str, scheme: &str, spaces: &str, res
     let is_aws4 = scheme.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws4-"));
     if is_aws4 || scheme.eq_ignore_ascii_case("aws") {
         let credential_like = if is_aws4 {
-            quote_style_at(rest).is_some()
-                || rest.starts_with("h:")
-                || rest.contains('=')
-                || is_full_hashed_token(ValueKind::Credential, rest)
-                || scan_auth_params(rest) > 0
+            if quote_style_at(rest).is_some() || rest.starts_with("h:") {
+                true
+            } else {
+                let token_len = scan_simple_token(rest);
+                let token = rest.get(..token_len).unwrap_or("");
+                (token.contains('=') && !starts_with_key_assignment(rest, true)) || scan_auth_params(rest) > 0
+            }
         } else {
             let token_len = scan_simple_token(rest);
             let token = rest.get(..token_len).unwrap_or("");
@@ -1442,10 +1727,7 @@ fn render_standalone_credential(candidate: &str, scheme: &str, spaces: &str, res
         return redact_s3_authorization(candidate);
     }
     if scheme.eq_ignore_ascii_case("digest") {
-        let credential_like = render_digest_params(rest).is_some()
-            || quote_style_at(rest).is_some()
-            || is_full_hashed_token(ValueKind::Credential, rest)
-            || rest.starts_with("h:");
+        let credential_like = render_digest_params(rest).is_some() || quote_style_at(rest).is_some() || rest.starts_with("h:");
         if !credential_like {
             return None;
         }
@@ -2612,5 +2894,218 @@ mod tests {
         assert_eq!(ev.fields["filePath"], serde_json::Value::String(hash_value("/var/secret")));
         assert_eq!(ev.fields["remoteAddr"], serde_json::Value::String(hash_value("10.0.0.5:9000")));
         assert_eq!(ev.fields["meta"]["filePath"], serde_json::Value::String(hash_value("/nested/secret")));
+    }
+
+    #[test]
+    fn empty_value_bridging_does_not_trust_arbitrary_field_prefixes() {
+        for (input, value, secret, trailing) in [
+            ("api_key=code:sk_live_987654321", "code:sk_live_987654321", "sk_live_987654321", None),
+            (
+                "api_key= code:sk_live_987654321 status=403",
+                "code:sk_live_987654321",
+                "sk_live_987654321",
+                Some("status=403"),
+            ),
+            (
+                "token=id=my-opaque-secret-token",
+                "id=my-opaque-secret-token",
+                "my-opaque-secret-token",
+                None,
+            ),
+            (
+                "token= id=my-opaque-secret-token",
+                "id=my-opaque-secret-token",
+                "my-opaque-secret-token",
+                None,
+            ),
+            ("password: op:hunter2", "op:hunter2", "hunter2", None),
+            ("password: op: hunter2", "op: hunter2", "hunter2", None),
+            (
+                "api_key=code:sk_live_987654321 trailing-secret",
+                "code:sk_live_987654321 trailing-secret",
+                "trailing-secret",
+                None,
+            ),
+            (
+                "authorization: id:secret-token-123 status=403 err=denied",
+                "id:secret-token-123",
+                "secret-token-123",
+                Some("status=403 err=denied"),
+            ),
+            ("endpoint=service:9000/private/key", "service:9000/private/key", "9000/private/key", None),
+            ("host=service:9000", "service:9000", "service:9000", None),
+            ("token= code=sk_live_987654321", "code=sk_live_987654321", "sk_live_987654321", None),
+            ("password: service=9000/private", "service=9000/private", "9000/private", None),
+            ("token= status=hunter2", "status=hunter2", "hunter2", None),
+            ("token= status=SECRET", "status=SECRET", "SECRET", None),
+            ("password: msg=top-secret-token", "msg=top-secret-token", "top-secret-token", None),
+        ] {
+            let out = redact_idempotent(input);
+            assert!(!out.contains(secret), "leaked {secret} for {input}: {out}");
+            assert!(out.contains(&hash_value(value)), "expected hashed value {value} for {input}: {out}");
+            if let Some(trailing) = trailing {
+                assert!(out.contains(trailing), "trailing field {trailing} lost for {input}: {out}");
+            }
+        }
+
+        for unchanged in [
+            "token= status=403",
+            "password: err=bad level=info",
+            "token= status=403, err=denied",
+        ] {
+            assert_eq!(redact_idempotent(unchanged), unchanged, "safe bridging regressed");
+        }
+        let bridged = redact_idempotent("token= status=403 password=secret-value");
+        assert!(bridged.contains("status=403"), "got {bridged}");
+        assert!(bridged.contains(&format!("password={}", hash_value("secret-value"))), "got {bridged}");
+        assert!(!bridged.contains("secret-value"), "got {bridged}");
+    }
+
+    #[test]
+    fn encoded_sigv4_quoted_and_escaped_values_are_redacted_without_leaks() {
+        for (input, trailing) in [
+            (
+                r#"Authorization: AWS4-HMAC-SHA256%20Credential="AKIAIOSFODNN7EXAMPLE",Signature="deadbeef""#,
+                None,
+            ),
+            (
+                r#"Authorization: AWS4-HMAC-SHA256%20Credential=\"AKIAIOSFODNN7EXAMPLE\",Signature=\"deadbeef\""#,
+                None,
+            ),
+            (
+                r#"Authorization: AWS4-HMAC-SHA256%20Credential="AKIAIOSFODNN7EXAMPLE",Signature="deadbeef" status=403"#,
+                Some("status=403"),
+            ),
+            (
+                r#"Authorization: AWS4-HMAC-SHA256%20Credential="AKIAIOSFODNN7EXAMPLE" Signature="deadbeef" status=403"#,
+                Some("status=403"),
+            ),
+            (
+                r#"Authorization: AWS4-HMAC-SHA256%20Credential=\"AKIAIOSFODNN7EXAMPLE\",Signature=\"deadbeef\" err=retry status=403"#,
+                Some("err=retry status=403"),
+            ),
+            (
+                r#"AWS4-HMAC-SHA256%20Credential="AKIAIOSFODNN7EXAMPLE",Signature="deadbeef" status=403"#,
+                Some("status=403"),
+            ),
+            (r#"AWS4-HMAC-SHA256%20Credential=\"AKIAIOSFODNN7EXAMPLE\",Signature=\"deadbeef\""#, None),
+            (
+                r#"{authorization: AWS4-HMAC-SHA256%20Credential="AKIAIOSFODNN7EXAMPLE",Signature="deadbeef"} status=403"#,
+                Some("} status=403"),
+            ),
+        ] {
+            let out = redact_idempotent(input);
+            for secret in ["AKIAIOSFODNN7EXAMPLE", "deadbeef"] {
+                assert!(!out.contains(secret), "leaked {secret} for {input}: {out}");
+            }
+            assert!(out.contains("h:"), "no hash rendered for {input}: {out}");
+            if let Some(trailing) = trailing {
+                assert!(out.contains(trailing), "trailing delimiter/field {trailing} lost for {input}: {out}");
+            }
+        }
+
+        for (input, trailing) in [
+            (
+                "Authorization: AWS4-HMAC-SHA256%20Credential=AKIAIOSFODNN7EXAMPLE%2CSignature%3Ddeadbeefcafe, status=403, err=denied",
+                ", status=403, err=denied",
+            ),
+            (
+                r#"Authorization: AWS4-HMAC-SHA256%20Credential=AKIAIOSFODNN7EXAMPLE%2CSignature%3Ddeadbeefcafe\" err=retry"#,
+                r#"\" err=retry"#,
+            ),
+            (
+                r#"payload=AWS4-HMAC-SHA256%20Credential=AKIAIOSFODNN7EXAMPLE%2CSignature%3Ddeadbeefcafe\" err=retry"#,
+                r#"\" err=retry"#,
+            ),
+            (
+                r#"{"authorization":"AWS4-HMAC-SHA256%20Credential=AKIAIOSFODNN7EXAMPLE%2CSignature%3Ddeadbeefcafe","status":"403"}"#,
+                "\"status\":\"403\"}",
+            ),
+        ] {
+            let out = redact_idempotent(input);
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "leaked credential for {input}: {out}");
+            assert!(!out.contains("deadbeefcafe"), "leaked signature for {input}: {out}");
+            assert!(out.contains(trailing), "JSON delimiter/field {trailing} lost for {input}: {out}");
+        }
+    }
+
+    #[test]
+    fn standalone_scheme_scanners_stay_linear_on_repeated_inputs() {
+        for repeated in [
+            "aws4-x , ",
+            "aws4-x ( ",
+            "aws4-x [ ",
+            "aws4-x { ",
+            "digest ( ",
+            "digest [ ",
+            "digest { ",
+        ] {
+            let input = repeated.repeat(20_000);
+            let out = redact_text(&input);
+            assert_eq!(out, input, "unexpected rewrite for {repeated:?}");
+            assert_eq!(redact_text(&out), out, "not idempotent for {repeated:?}");
+        }
+    }
+
+    #[test]
+    fn authorization_fallbacks_preserve_trailing_fields_and_delimiters() {
+        let out = redact_idempotent("authorization=raw-token-123 status=403 err=denied");
+        assert!(!out.contains("raw-token-123"), "got {out}");
+        assert!(out.contains(&format!("authorization={}", hash_value("raw-token-123"))), "got {out}");
+        assert!(out.ends_with(" status=403 err=denied"), "trailing fields lost: {out}");
+
+        let out = redact_idempotent("authorization=raw-token-123 } status=403");
+        assert!(!out.contains("raw-token-123"), "got {out}");
+        assert!(out.ends_with(" } status=403"), "closing delimiter lost: {out}");
+
+        let out = redact_idempotent("authorization=raw-token-123 status=hunter2");
+        assert!(!out.contains("raw-token-123"), "got {out}");
+        assert!(!out.contains("hunter2"), "secret-bearing field value leaked: {out}");
+
+        let out = redact_idempotent("authorization=raw-token-123 token=secret-token-456 status=403");
+        assert!(!out.contains("raw-token-123"), "got {out}");
+        assert!(!out.contains("secret-token-456"), "got {out}");
+        assert!(out.contains(&format!("token={}", hash_value("secret-token-456"))), "got {out}");
+        assert!(out.ends_with(" status=403"), "trailing field lost: {out}");
+
+        let custom = redact_idempotent("Authorization: CustomScheme secret-token status=403");
+        assert!(!custom.contains("secret-token"), "got {custom}");
+        assert!(custom.ends_with(" status=403"), "trailing field lost: {custom}");
+
+        for unchanged in [
+            "authorization: Bearer , status=403",
+            "{authorization: Bearer } status=403",
+            "Authorization: Digest , status=403",
+            "authorization: Bearer , err=denied",
+            "Authorization: Digest } status=403",
+        ] {
+            assert_eq!(redact_idempotent(unchanged), unchanged, "empty-scheme delimiter rewrite corrupted input");
+        }
+    }
+
+    #[test]
+    fn standalone_aws4_and_digest_need_valid_scheme_context() {
+        for unchanged in [
+            "using aws4-hmac-sha256 signing\nstatus=200",
+            "using aws4-hmac-sha256 signing status=200",
+            "aws4-hmac-sha256 signing",
+            "sha256 digest status=403",
+            "sha256 digest status=\"403\"",
+            "using digest err=bad level=info",
+            "sha256 digest status=403 err=denied",
+        ] {
+            assert_eq!(redact_idempotent(unchanged), unchanged, "prose or structural fields corrupted");
+        }
+
+        let same_line =
+            redact_idempotent("using aws4-hmac-sha256 Credential=AKIAIOSFODNN7EXAMPLE, Signature=deadbeef status=200");
+        assert!(!same_line.contains("AKIAIOSFODNN7EXAMPLE"), "got {same_line}");
+        assert!(!same_line.contains("deadbeef"), "got {same_line}");
+        assert!(same_line.contains("status=200"), "structural field lost: {same_line}");
+
+        let digest = redact_idempotent("sha256 digest username=\"alice\", response=\"deadbeefcafe\" status=403");
+        assert!(!digest.contains("alice"), "got {digest}");
+        assert!(!digest.contains("deadbeefcafe"), "got {digest}");
+        assert!(digest.contains("status=403"), "structural field lost: {digest}");
     }
 }
