@@ -911,14 +911,19 @@ impl ECStore {
     /// Rebalance metadata for an admin status read. It never waits on the
     /// start, activation or data-movement gates, which a pending start or an
     /// in-flight movement side effect can hold for as long as that work runs.
-    /// With all three free, the refresh publishes as before. Otherwise the
-    /// persisted metadata is merged into a private copy and nothing is
-    /// published, so no movement transition becomes visible here without the
-    /// movement writer.
+    /// Disk/RPC loading also executes outside those gates (mirroring
+    /// `try_refresh_pool_status_meta`) so slow status reads never hold the
+    /// exclusive movement gate across I/O; publication into `rebalance_meta`
+    /// occurs only when no local movement epoch or rebalance ID transition
+    /// raced with the read.
     pub fn rebalance_status_meta_snapshot(&self) -> BoxFuture<'_, Result<Option<RebalanceMeta>>> {
         let span = tracing::info_span!("rebalance_status_meta_snapshot");
         Box::pin(
             async move {
+                let operation_epoch_before = self.ctx.data_movement_operation_epoch();
+                let id_before = self.rebalance_meta.read().await.as_ref().map(|meta| meta.id.clone());
+                let persisted = self.load_rebalance_status_meta().await?;
+
                 // Transition order is start_gate -> activation_gate -> movement gate -> rebalance_meta.
                 if let Ok(_start_guard) = self.start_gate.try_lock() {
                     let activation_gate = self
@@ -934,18 +939,23 @@ impl ECStore {
                     if let Some(_activation_guard) = activation_guard
                         && let Ok(_movement_guard) = self.ctx.data_movement_operation_gate().try_write_owned()
                     {
-                        let persisted = self.load_rebalance_status_meta().await?;
                         let mut rebalance_meta = self.rebalance_meta.write().await;
-                        if merge_persisted_rebalance_status(&mut rebalance_meta, persisted) {
-                            self.ctx.advance_data_movement_operation_epoch();
+                        if self.ctx.data_movement_operation_epoch() == operation_epoch_before
+                            && rebalance_meta.as_ref().map(|meta| &meta.id) == id_before.as_ref()
+                        {
+                            if merge_persisted_rebalance_status(&mut rebalance_meta, persisted) {
+                                self.ctx.advance_data_movement_operation_epoch();
+                            }
+                            return Ok(rebalance_meta.clone());
                         }
                         return Ok(rebalance_meta.clone());
                     }
                 }
 
-                let persisted = self.load_rebalance_status_meta().await?;
                 let mut snapshot = self.rebalance_meta.read().await.clone();
-                merge_persisted_rebalance_status(&mut snapshot, persisted);
+                if self.ctx.data_movement_operation_epoch() == operation_epoch_before {
+                    merge_persisted_rebalance_status(&mut snapshot, persisted);
+                }
                 Ok(snapshot)
             }
             .instrument(span),
@@ -4038,5 +4048,48 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn rebalance_status_meta_snapshot_does_not_block_on_movement_read_guard() {
+        let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores(None).await;
+        let persisted_id = Uuid::new_v4().to_string();
+        let persisted_meta = RebalanceMeta {
+            id: persisted_id.clone(),
+            stopped_at: Some(OffsetDateTime::now_utc()),
+            pool_stats: vec![RebalanceStats::default(), RebalanceStats::default()],
+            ..Default::default()
+        };
+        persisted_meta
+            .save(Arc::clone(&store.pools[0]))
+            .await
+            .expect("persist completed rebalance meta");
+
+        // Hold a shared movement read guard (simulating an in-flight scanner
+        // publication lease or bucket deletion cleanup) while polling status.
+        let movement_read = store.ctx.data_movement_operation_gate().read_owned().await;
+        let epoch_before = store.ctx.data_movement_operation_epoch();
+        let snapshot = store
+            .rebalance_status_meta_snapshot()
+            .await
+            .expect("status read must complete without waiting on movement write gate");
+        assert_eq!(snapshot.as_ref().map(|meta| meta.id.as_str()), Some(persisted_id.as_str()));
+        assert!(
+            store.rebalance_meta.read().await.is_none(),
+            "contended movement gate must keep status refresh private"
+        );
+        assert_eq!(store.ctx.data_movement_operation_epoch(), epoch_before);
+        drop(movement_read);
+
+        // Once the movement gate is free, status refresh publishes cleanly.
+        let published = store
+            .rebalance_status_meta_snapshot()
+            .await
+            .expect("uncontended status read should publish");
+        assert_eq!(published.as_ref().map(|meta| meta.id.as_str()), Some(persisted_id.as_str()));
+        assert_eq!(
+            store.rebalance_meta.read().await.as_ref().map(|meta| meta.id.as_str()),
+            Some(persisted_id.as_str())
+        );
     }
 }

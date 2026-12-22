@@ -22,7 +22,7 @@
 //! bounded 30-second cache. Bucket writes poke the cache through the
 //! dirty-usage hook so a fresh scan is visible immediately.
 
-use crate::data_usage_define::{DATA_USAGE_CACHE_NAME, DataUsageCache};
+use crate::data_usage_define::{DATA_USAGE_CACHE_NAME, DataUsageCache, DataUsageScanIdentity};
 use crate::error::ScannerError;
 use crate::storage_api::owner::{
     EcstoreSetDisks, EcstoreStore, ecstore_is_reserved_or_invalid_bucket, ecstore_resolve_object_store_handle,
@@ -33,6 +33,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 const LOG_COMPONENT_SCANNER: &str = "scanner";
 const LOG_SUBSYSTEM_PREFIX_USAGE: &str = "prefix_usage";
@@ -79,8 +80,8 @@ struct CachedResponse {
     response: Arc<BucketPrefixUsageResponse>,
 }
 
-/// Cache key: (lowercased bucket, normalized prefix, max entries).
-type PrefixUsageCacheKey = (String, String, usize);
+/// Cache key: (lowercased bucket, live bucket incarnation, normalized prefix, max entries).
+type PrefixUsageCacheKey = (String, Option<Uuid>, String, usize);
 enum PrefixUsageCacheEntry {
     Computing(Arc<()>),
     Ready(CachedResponse),
@@ -122,23 +123,42 @@ pub async fn bucket_prefix_usage(
     if ecstore_is_reserved_or_invalid_bucket(bucket, true) {
         return Err(ScannerError::Other(format!("invalid bucket name: {bucket}")));
     }
+    let store = ecstore_resolve_object_store_handle()
+        .ok_or_else(|| ScannerError::Other("object store is not initialized".to_string()))?;
+    let live_incarnation = store.bucket_incarnation_id(bucket).await.ok();
     let normalized_prefix = prefix.trim_matches('/').to_string();
-    let cache_key = (bucket.to_ascii_lowercase(), normalized_prefix.clone(), max_entries);
+    let cache_key = (bucket.to_ascii_lowercase(), live_incarnation, normalized_prefix.clone(), max_entries);
     let reservation = match lookup_or_reserve(&cache_key) {
         PrefixUsageLookup::Hit(response) => return Ok((*response).clone()),
         PrefixUsageLookup::Compute(reservation) => reservation,
     };
 
-    let store = ecstore_resolve_object_store_handle()
-        .ok_or_else(|| ScannerError::Other("object store is not initialized".to_string()))?;
-    let response = Arc::new(compute_prefix_usage(store, bucket, &normalized_prefix, max_entries).await);
+    let response = Arc::new(compute_prefix_usage(store, bucket, live_incarnation, &normalized_prefix, max_entries).await);
     store_cached(&cache_key, &reservation, response.clone());
     Ok((*response).clone())
+}
+
+fn set_cache_matches_bucket_incarnation(
+    cache_bucket: &str,
+    scan_identity: Option<DataUsageScanIdentity>,
+    bucket: &str,
+    live_incarnation: Option<Uuid>,
+) -> bool {
+    if cache_bucket != bucket {
+        return false;
+    }
+    if let (Some(expected), Some(identity)) = (live_incarnation, scan_identity)
+        && identity.bucket_incarnation != expected
+    {
+        return false;
+    }
+    true
 }
 
 async fn compute_prefix_usage(
     store: Arc<EcstoreStore>,
     bucket: &str,
+    live_incarnation: Option<Uuid>,
     prefix: &str,
     max_entries: usize,
 ) -> BucketPrefixUsageResponse {
@@ -182,8 +202,9 @@ async fn compute_prefix_usage(
                     return None;
                 }
             };
-            if loaded.info.name != bucket {
-                // Empty or stale-scoped cache: this set has no data for the bucket.
+            if !set_cache_matches_bucket_incarnation(&loaded.info.name, loaded.info.scan_identity, bucket, live_incarnation) {
+                // Empty, stale-scoped, or prior-incarnation cache: ignore so a
+                // recreated bucket never inherits deleted prefix counts.
                 return None;
             }
             let last_update = loaded.info.last_update;
@@ -335,7 +356,7 @@ mod tests {
     }
 
     fn seed(bucket: &str, prefix: &str) {
-        let key = (bucket.to_ascii_lowercase(), prefix.to_string(), 10);
+        let key = (bucket.to_ascii_lowercase(), None, prefix.to_string(), 10);
         if let PrefixUsageLookup::Compute(reservation) = lookup_or_reserve(&key) {
             store_cached(&key, &reservation, std::sync::Arc::new(response(bucket)));
         }
@@ -346,7 +367,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .as_ref()
-            .is_some_and(|map| map.contains_key(&(bucket.to_ascii_lowercase(), prefix.to_string(), 10)))
+            .is_some_and(|map| map.contains_key(&(bucket.to_ascii_lowercase(), None, prefix.to_string(), 10)))
     }
 
     /// All cache tests run inside one test to keep the process-global map
@@ -367,7 +388,7 @@ mod tests {
         assert!(!contains("beta", "y"));
 
         // A query on the previous generation may finish after its replacement.
-        let key = ("alpha".to_owned(), "x".to_owned(), 10);
+        let key = ("alpha".to_owned(), None, "x".to_owned(), 10);
         for invalidate in ["alpha", ""] {
             let PrefixUsageLookup::Compute(old) = lookup_or_reserve(&key) else {
                 panic!("expected cold lookup")
@@ -394,9 +415,63 @@ mod tests {
             seed(&bucket, "a");
             seed(&bucket, "b");
         }
-        let guard = PREFIX_USAGE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
-        let map = guard.as_ref().expect("seeded");
-        assert!(map.len() <= CACHE_MAX_ENTRIES, "cache must stay bounded, got {}", map.len());
+        {
+            let guard = PREFIX_USAGE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+            let map = guard.as_ref().expect("seeded");
+            assert!(map.len() <= CACHE_MAX_ENTRIES, "cache must stay bounded, got {}", map.len());
+        }
+
+        // Bucket delete + recreate changes incarnation UUID and must miss the
+        // old 30s TTL cache entry even before explicit write invalidation runs.
+        invalidate_prefix_usage_cache("");
+        let inc1 = Some(uuid::Uuid::from_u128(1));
+        let inc2 = Some(uuid::Uuid::from_u128(2));
+        let key1 = ("recreated".to_owned(), inc1, String::new(), 10);
+        let key2 = ("recreated".to_owned(), inc2, String::new(), 10);
+        let PrefixUsageLookup::Compute(res1) = lookup_or_reserve(&key1) else {
+            panic!("expected cold lookup for incarnation 1");
+        };
+        store_cached(&key1, &res1, std::sync::Arc::new(response("recreated")));
+        assert!(matches!(lookup_or_reserve(&key1), PrefixUsageLookup::Hit(_)));
+        assert!(
+            matches!(lookup_or_reserve(&key2), PrefixUsageLookup::Compute(_)),
+            "recreated bucket incarnation must never hit prior incarnation prefix cache"
+        );
+        invalidate_prefix_usage_cache("recreated");
+        assert!(matches!(lookup_or_reserve(&key1), PrefixUsageLookup::Compute(_)));
+        invalidate_prefix_usage_cache("");
+    }
+
+    #[test]
+    fn set_cache_incarnation_guard_rejects_deleted_bucket_cache_after_recreate() {
+        use crate::data_usage_define::{DataUsageScanIdentity, DataUsageScanPlanDigest};
+        use rustfs_heal_contracts::heal_channel::HealScanMode;
+
+        let old_id = uuid::Uuid::from_u128(10);
+        let new_id = uuid::Uuid::from_u128(20);
+        let stale_identity = Some(DataUsageScanIdentity {
+            version: 1,
+            bucket_incarnation: old_id,
+            set_layout: DataUsageScanPlanDigest([2; 32]),
+            publication_epoch: 1,
+            tier_registry_generation: 0,
+            scan_mode: HealScanMode::Normal,
+        });
+        assert!(!super::set_cache_matches_bucket_incarnation(
+            "alpha",
+            stale_identity,
+            "alpha",
+            Some(new_id)
+        ));
+        assert!(super::set_cache_matches_bucket_incarnation(
+            "alpha",
+            stale_identity,
+            "alpha",
+            Some(old_id)
+        ));
+        // Legacy pre-incarnation cache remains readable when scan_identity is absent.
+        assert!(super::set_cache_matches_bucket_incarnation("alpha", None, "alpha", Some(new_id)));
+        assert!(!super::set_cache_matches_bucket_incarnation("beta", None, "alpha", Some(new_id)));
     }
 
     #[test]
