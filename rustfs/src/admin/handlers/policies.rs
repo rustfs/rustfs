@@ -470,6 +470,29 @@ impl Operation for SetPolicyForUserOrGroup {
                 }
             };
 
+            match iam_store.is_service_account(&query.user_or_group).await {
+                Ok((is_service_account, _)) => {
+                    if is_service_account {
+                        return Err(s3_error!(InvalidArgument, "service account can't set policy"));
+                    }
+                }
+                Err(err) => {
+                    if !is_err_no_such_user(&err) {
+                        warn!(
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_POLICY,
+                            event = EVENT_ADMIN_POLICY_STATE,
+                            target = %query.user_or_group,
+                            check = "is_service_account",
+                            result = "target_validation_failed",
+                            error = ?err,
+                            "admin policy state"
+                        );
+                        return Err(S3Error::with_message(S3ErrorCode::InternalError, err.to_string()));
+                    }
+                }
+            };
+
             let Some(sys_cred) = current_action_credentials() else {
                 return Err(s3_error!(InternalError, "failed to load global credentials"));
             };
@@ -920,6 +943,26 @@ pub(crate) fn handle_builtin_policy_association(
                 }
             }
 
+            match iam_store.is_service_account(&assoc_req.user).await {
+                Ok((true, _)) => return Err(s3_error!(InvalidArgument, "service account can't set policy")),
+                Ok((false, _)) => {}
+                Err(err) => {
+                    if !is_err_no_such_user(&err) {
+                        warn!(
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_POLICY,
+                            event = EVENT_ADMIN_POLICY_STATE,
+                            target = %assoc_req.user,
+                            check = "is_service_account",
+                            result = "target_validation_failed",
+                            error = ?err,
+                            "admin policy state"
+                        );
+                        return Err(S3Error::with_message(S3ErrorCode::InternalError, err.to_string()));
+                    }
+                }
+            }
+
             let Some(sys_cred) = current_action_credentials() else {
                 return Err(s3_error!(InternalError, "get global action cred failed"));
             };
@@ -1062,8 +1105,15 @@ impl Operation for ListPolicyEntitiesBuiltin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface};
     use http::Uri;
-    use rustfs_madmin::UserInfo;
+    use rustfs_credentials::Credentials;
+    use rustfs_iam::store::UserType;
+    use rustfs_iam::store::object::ObjectStore;
+    use rustfs_iam::sys::{IamSys, NewServiceAccountOpts};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq, UserInfo};
+    use std::sync::Arc;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1354,5 +1404,183 @@ mod tests {
             tail[..end].contains("iam_error_to_s3_error(e)"),
             "a missing policy must map through iam_error_to_s3_error (404 NoSuchResource) instead of 500 InternalError"
         );
+    }
+
+    struct TestReadyIam(Arc<IamSys<ObjectStore>>);
+
+    impl IamInterface for TestReadyIam {
+        fn handle(&self) -> Arc<IamSys<ObjectStore>> {
+            Arc::clone(&self.0)
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    struct TestKms;
+
+    impl KmsInterface for TestKms {
+        fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+            Arc::new(rustfs_kms::KmsServiceManager::new())
+        }
+    }
+
+    struct ServiceAccountAdminFixture {
+        _directory: tempfile::TempDir,
+        _paths: Vec<Vec<std::path::PathBuf>>,
+        context: Arc<AppContext>,
+        iam: Arc<IamSys<ObjectStore>>,
+    }
+
+    async fn service_account_admin_fixture(
+        root_access_key: &str,
+        root_secret_key: &str,
+        parent_user: &str,
+        service_account_access_key: &str,
+        service_account_secret_key: &str,
+    ) -> ServiceAccountAdminFixture {
+        use rustfs_iam::store::Store as _;
+
+        let (directory, paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialize IAM");
+        let context = Arc::new(AppContext::new(store, Arc::new(TestReadyIam(Arc::clone(&iam))), Arc::new(TestKms)));
+        assert!(context.publish_action_credentials(Credentials {
+            access_key: root_access_key.to_owned(),
+            secret_key: root_secret_key.to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        iam.create_user(
+            parent_user,
+            &AddOrUpdateUserReq {
+                secret_key: "parent-user-secret".to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create service-account parent user");
+        iam.new_service_account(
+            parent_user,
+            None,
+            NewServiceAccountOpts {
+                access_key: service_account_access_key.to_owned(),
+                secret_key: service_account_secret_key.to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create service account");
+
+        ServiceAccountAdminFixture {
+            _directory: directory,
+            _paths: paths,
+            context,
+            iam,
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn set_policy_for_user_or_group_rejects_service_account_target() {
+        const SERVICE_ACCOUNT_KEY: &str = "svc-account-policy";
+        let fixture = service_account_admin_fixture(
+            "policy-root-access",
+            "policy-root-secret",
+            "svc-parent",
+            SERVICE_ACCOUNT_KEY,
+            "svc-account-policy-secret",
+        )
+        .await;
+        let (is_service_account, _) = fixture
+            .iam
+            .is_service_account(SERVICE_ACCOUNT_KEY)
+            .await
+            .expect("service-account fixture lookup");
+        assert!(is_service_account, "fixture must cache the target service account");
+        fixture
+            .iam
+            .set_policy(
+                "svc-target-policy",
+                Policy::parse_config(
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::*"]}]}"#,
+                )
+                .expect("parse target policy"),
+            )
+            .await
+            .expect("seed target policy");
+
+        let uri = format!(
+            "/rustfs/admin/v3/set-user-or-group-policy?policyName=svc-target-policy&userOrGroup={SERVICE_ACCOUNT_KEY}&isGroup=false"
+        );
+        let request = TestRequest::new(Method::PUT, uri.as_str())
+            .credentials("policy-root-access", "policy-root-secret", None)
+            .build();
+        let error = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            SetPolicyForUserOrGroup {}.call(request, Params::new()).await
+        })
+        .await
+        .expect_err("a service account must not be a policy target");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
+        assert_eq!(error.status_code(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(error.message(), Some("service account can't set policy"));
+        assert!(
+            fixture
+                .iam
+                .get_mapped_policy_record(SERVICE_ACCOUNT_KEY, UserType::Reg, false)
+                .await
+                .is_none(),
+            "rejected service-account policy must not write a mapping"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn builtin_policy_association_rejects_service_account_target() {
+        const SERVICE_ACCOUNT_KEY: &str = "svc-account-builtin";
+        let fixture = service_account_admin_fixture(
+            "builtin-root-access",
+            "builtin-root-secret",
+            "svc-parent",
+            SERVICE_ACCOUNT_KEY,
+            "svc-account-builtin-secret",
+        )
+        .await;
+        for is_attach in [true, false] {
+            let request = TestRequest::new(Method::POST, Uri::from_static("/rustfs/admin/v3/idp/builtin/policy-association"))
+                .credentials("builtin-root-access", "builtin-root-secret", None)
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "policies": ["readwrite"],
+                        "user": SERVICE_ACCOUNT_KEY,
+                    }))
+                    .expect("serialize policy association body"),
+                )
+                .build();
+            let result = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+                handle_builtin_policy_association(request, is_attach).await
+            })
+            .await;
+            let error = result.expect_err("a service account must not receive a builtin policy association");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "is_attach={is_attach}");
+            assert_eq!(error.status_code(), Some(StatusCode::BAD_REQUEST), "is_attach={is_attach}");
+            assert_eq!(error.message(), Some("service account can't set policy"), "is_attach={is_attach}");
+            assert!(
+                fixture
+                    .iam
+                    .get_mapped_policy_record(SERVICE_ACCOUNT_KEY, UserType::Reg, false)
+                    .await
+                    .is_none(),
+                "rejected builtin association must not write a mapping (is_attach={is_attach})"
+            );
+        }
     }
 }
