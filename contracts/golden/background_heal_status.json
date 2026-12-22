@@ -1,0 +1,76 @@
+{
+  "bitrotStartCycle": 4,
+  "bitrotStartTime": "2026-01-15T12:00:00Z",
+  "clusterStatusComplete": true,
+  "coverage": {
+    "expected": 4,
+    "reasons": [],
+    "responded": 4,
+    "unknown": 0
+  },
+  "currentScanMode": 1,
+  "eexist_failures": 0,
+  "healActiveTasks": 0,
+  "healOperations": {
+    "activeByPriority": {
+      "high": 0,
+      "low": 0,
+      "normal": 0,
+      "urgent": 0
+    },
+    "activeBySource": {
+      "admin": 0,
+      "autoHeal": 0,
+      "internal": 0,
+      "mrf": 0,
+      "readRepair": 0,
+      "scanner": 0
+    },
+    "activeTasks": 0,
+    "admission": {
+      "accepted": 0,
+      "displaced": 0,
+      "dropped": 0,
+      "duplicate": 0,
+      "forceStart": 0,
+      "full": 0,
+      "maxLockPhaseMicros": 0,
+      "maxStartDurationMicros": 0,
+      "merged": 0,
+      "overlapRejected": 0
+    },
+    "queueLength": 0,
+    "queuedByPriority": {
+      "high": 0,
+      "low": 0,
+      "normal": 0,
+      "urgent": 0
+    },
+    "queuedBySource": {
+      "admin": 0,
+      "autoHeal": 0,
+      "internal": 0,
+      "mrf": 0,
+      "readRepair": 0,
+      "scanner": 0
+    },
+    "retryingByPriority": {
+      "high": 0,
+      "low": 0,
+      "normal": 0,
+      "urgent": 0
+    },
+    "retryingBySource": {
+      "admin": 0,
+      "autoHeal": 0,
+      "internal": 0,
+      "mrf": 0,
+      "readRepair": 0,
+      "scanner": 0
+    },
+    "retryingTasks": 0
+  },
+  "healQueueLength": 0,
+  "healed_items": 42,
+  "state": "idle"
+}
