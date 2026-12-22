@@ -71,7 +71,13 @@ impl Served for dto::PutObject {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_put_object(context.as_deref(), envelope, &target, request.into_input()).await;
+                return Box::pin(super::s3_express::execute_put_object(
+                    context.as_deref(),
+                    envelope,
+                    &target,
+                    request.into_input(),
+                ))
+                .await;
             }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
                 return bucket_engine::put_object(&bound, &envelope, request.into_input()).await;
@@ -114,7 +120,13 @@ impl Served for dto::UploadPart {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_upload_part(context.as_deref(), envelope, &target, request.into_input()).await;
+                return Box::pin(super::s3_express::execute_upload_part(
+                    context.as_deref(),
+                    envelope,
+                    &target,
+                    request.into_input(),
+                ))
+                .await;
             }
             let input = native_part_input(request.into_input(), trailer_checksum_algorithm(&envelope)?);
             let output = DefaultMultipartUsecase::with_context(context)

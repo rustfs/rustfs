@@ -411,7 +411,7 @@ impl ReadSnapshot {
     }
 
     // CopyObject and UploadPartCopy are bounded by a single write. GET uses the stream above.
-    pub(super) async fn collect(&self, range: Option<(u64, u64)>, principal: &str) -> Result<Vec<u8>, ExpressError> {
+    pub(crate) async fn collect(&self, range: Option<(u64, u64)>, principal: &str) -> Result<Vec<u8>, ExpressError> {
         let range = select_range(self.entry.logical_size, range)?;
         let len = range.end - range.start;
         if len > MAX_SINGLE_APPEND_BYTES {

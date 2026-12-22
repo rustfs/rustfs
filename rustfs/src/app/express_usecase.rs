@@ -56,7 +56,7 @@ use rustfs_s3express::{
     ExpressEngine, ExpressError, global_express_engine, install_global_express_engine, install_global_express_sync_hook,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
@@ -237,33 +237,89 @@ impl DirectoryTarget {
 }
 
 struct ExpressSyncHookThrottle {
-    last_sync: Option<std::time::Instant>,
+    per_bucket_last_sync: HashMap<String, std::time::Instant>,
+    global_tokens: f64,
+    last_refill: Option<std::time::Instant>,
     last_absent_probe: Option<std::time::Instant>,
 }
 
-static EXPRESS_SYNC_HOOK_THROTTLE: tokio::sync::Mutex<ExpressSyncHookThrottle> =
-    tokio::sync::Mutex::const_new(ExpressSyncHookThrottle {
-        last_sync: None,
-        last_absent_probe: None,
-    });
-
 const EXPRESS_SYNC_COOLDOWN: Duration = Duration::from_millis(500);
 const EXPRESS_ABSENT_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
+const EXPRESS_SYNC_MAX_TRACKED_BUCKETS: usize = 512;
+const EXPRESS_SYNC_GLOBAL_BURST: f64 = 16.0;
+const EXPRESS_SYNC_GLOBAL_REFILL_PER_SEC: f64 = 16.0;
+
+impl ExpressSyncHookThrottle {
+    fn new() -> Self {
+        Self {
+            per_bucket_last_sync: HashMap::new(),
+            global_tokens: EXPRESS_SYNC_GLOBAL_BURST,
+            last_refill: None,
+            last_absent_probe: None,
+        }
+    }
+
+    /// Returns `true` if a sync for `bucket_key` is permitted now.
+    /// Per-bucket cooldown isolates forged probes against one bucket name from suppressing
+    /// refreshes for other buckets, while the global token bucket caps distinct-name floods.
+    fn try_admit_sync(&mut self, bucket_key: &str, now: std::time::Instant) -> bool {
+        if self
+            .per_bucket_last_sync
+            .get(bucket_key)
+            .is_some_and(|last| now.saturating_duration_since(*last) < EXPRESS_SYNC_COOLDOWN)
+        {
+            return false;
+        }
+        if let Some(last) = self.last_refill {
+            let elapsed = now.saturating_duration_since(last).as_secs_f64();
+            self.global_tokens =
+                (self.global_tokens + elapsed * EXPRESS_SYNC_GLOBAL_REFILL_PER_SEC).min(EXPRESS_SYNC_GLOBAL_BURST);
+        }
+        self.last_refill = Some(now);
+        if self.global_tokens < 1.0 {
+            return false;
+        }
+        self.global_tokens -= 1.0;
+        true
+    }
+
+    fn record_sync(&mut self, bucket_key: String, now: std::time::Instant) {
+        if self.per_bucket_last_sync.len() >= EXPRESS_SYNC_MAX_TRACKED_BUCKETS
+            && !self.per_bucket_last_sync.contains_key(&bucket_key)
+        {
+            self.per_bucket_last_sync
+                .retain(|_, last| now.saturating_duration_since(*last) < EXPRESS_SYNC_COOLDOWN);
+            if self.per_bucket_last_sync.len() >= EXPRESS_SYNC_MAX_TRACKED_BUCKETS
+                && let Some(oldest_key) = self
+                    .per_bucket_last_sync
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                self.per_bucket_last_sync.remove(&oldest_key);
+            }
+        }
+        self.per_bucket_last_sync.insert(bucket_key, now);
+        self.last_absent_probe = None;
+    }
+}
+
+static EXPRESS_SYNC_HOOK_THROTTLE: std::sync::LazyLock<tokio::sync::Mutex<ExpressSyncHookThrottle>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(ExpressSyncHookThrottle::new()));
 
 /// Register the global cluster sync callback used by `rustfs-gateway-adapter` on cross-node session misses.
 ///
-/// Serializes concurrent pre-authentication refreshes with singleflight + cooldown and refuses to
-/// lazily initialize the Express engine when `.rustfs.sys/s3express/state.json` does not exist.
+/// Serializes concurrent pre-authentication refreshes with per-bucket cooldown + bounded global
+/// token bucket so a forged probe against one bucket cannot suppress refreshes for another bucket,
+/// and refuses to lazily initialize the Express engine when `.rustfs.sys/s3express/state.json` does not exist.
 pub(crate) fn install_express_sync_hook(server_ctx: Arc<ServerContextSlot>) {
-    install_global_express_sync_hook(Arc::new(move || {
+    install_global_express_sync_hook(Arc::new(move |bucket_hint: Option<String>| {
         let slot = Arc::clone(&server_ctx);
         Box::pin(async move {
+            let bucket_key = bucket_hint.unwrap_or_default();
             let mut throttle = EXPRESS_SYNC_HOOK_THROTTLE.lock().await;
             let now = std::time::Instant::now();
-            if throttle
-                .last_sync
-                .is_some_and(|last| now.saturating_duration_since(last) < EXPRESS_SYNC_COOLDOWN)
-            {
+            if !throttle.try_admit_sync(&bucket_key, now) {
                 return Ok(());
             }
             let app_ctx = slot.app_context();
@@ -271,8 +327,7 @@ pub(crate) fn install_express_sync_hook(server_ctx: Arc<ServerContextSlot>) {
                 .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
             if let Some(engine) = global_express_engine() {
                 sync_from_ecstore(&store, &engine).await?;
-                throttle.last_sync = Some(std::time::Instant::now());
-                throttle.last_absent_probe = None;
+                throttle.record_sync(bucket_key, std::time::Instant::now());
                 return Ok(());
             }
             if throttle
@@ -287,8 +342,7 @@ pub(crate) fn install_express_sync_hook(server_ctx: Arc<ServerContextSlot>) {
             {
                 Ok(_) => {
                     get_or_init_express_engine(app_ctx.as_deref()).await?;
-                    throttle.last_sync = Some(std::time::Instant::now());
-                    throttle.last_absent_probe = None;
+                    throttle.record_sync(bucket_key, std::time::Instant::now());
                     Ok(())
                 }
                 Err(err) if is_err_object_not_found(&err) || is_err_bucket_not_found(&err) => {
@@ -1597,6 +1651,8 @@ impl ExpressUsecase {
         principal: &str,
         parent_user: Option<String>,
         is_root: bool,
+        parent_groups: Option<Vec<String>>,
+        parent_claims: Option<HashMap<String, serde_json::Value>>,
         parent_expiration_unix: Option<i64>,
         requested_mode: Option<SessionMode>,
         caller_can_write: bool,
@@ -1610,6 +1666,8 @@ impl ExpressUsecase {
                 principal,
                 parent_user,
                 is_root,
+                parent_groups,
+                parent_claims,
                 parent_expiration_unix,
                 requested_mode,
                 caller_can_write,
@@ -1630,6 +1688,8 @@ impl ExpressUsecase {
         principal: &str,
         parent_user: Option<String>,
         is_root: bool,
+        parent_groups: Option<Vec<String>>,
+        parent_claims: Option<HashMap<String, serde_json::Value>>,
         parent_expiration_unix: Option<i64>,
         requested_mode: Option<SessionMode>,
         caller_can_write: bool,
@@ -1693,6 +1753,8 @@ impl ExpressUsecase {
             parent_principal: principal.to_owned(),
             parent_user,
             parent_is_root: is_root,
+            parent_groups,
+            parent_claims,
             parent_expiration_unix,
             account_id: bucket.account_id,
             region: bucket.region,
@@ -1951,19 +2013,6 @@ impl ExpressUsecase {
             },
         )
         .await
-    }
-
-    /// Get directory object metadata + bytes (optional inclusive byte range).
-    pub(crate) async fn get_object(
-        context: Option<&AppContext>,
-        bucket_name: &str,
-        key: &str,
-        byte_range: Option<(u64, u64)>,
-        principal: &str,
-    ) -> Result<(DirectoryObjectEntry, Vec<u8>), ExpressError> {
-        let snapshot = Self::read_snapshot(context, bucket_name, key).await?;
-        let data = snapshot.collect(byte_range, principal).await?;
-        Ok((snapshot.entry, data))
     }
 
     /// Head directory object metadata (linearizable read).
@@ -2535,33 +2584,16 @@ impl ExpressUsecase {
         Ok(())
     }
 
-    /// Read raw bytes from either an active directory bucket OR a general-purpose ECStore bucket
-    /// (used for `CopyObject` and `UploadPartCopy` across general<->directory boundaries).
-    pub(crate) async fn read_copy_source_bytes(
+    /// Read raw bytes from a general-purpose ECStore bucket after authorizing `kms:Decrypt` on any
+    /// SSE-KMS source object (used for `CopyObject` and `UploadPartCopy` from general -> directory).
+    pub(crate) async fn read_general_copy_source_bytes(
         context: Option<&AppContext>,
         source_bucket: &str,
         source_key: &str,
         source_version: Option<&str>,
         byte_range: Option<(u64, u64)>,
-        principal: &str,
+        read_principal: Option<&crate::storage::sse::SseKmsPrincipal>,
     ) -> Result<ExpressCopySource, ExpressError> {
-        if let Some(target) = Self::resolve_directory_target(context, source_bucket).await.transpose()? {
-            if source_version.is_some_and(|version| version != "null") {
-                return Err(ExpressError::InvalidArgument(
-                    "Only versionId=null is supported for a directory source".into(),
-                ));
-            }
-            let (entry, bytes) = Self::get_object(context, &target.bucket_name, source_key, byte_range, principal).await?;
-            return Ok(ExpressCopySource {
-                bytes,
-                etag: entry.etag,
-                content_type: entry.content_type,
-                user_metadata: entry.user_metadata,
-                last_modified_unix: entry.last_modified_unix,
-                checksum_algorithm: entry.checksum.map(|checksum| checksum.algorithm),
-                source_version_id: source_version.map(str::to_owned),
-            });
-        }
         let store = current_object_store_handle_for_context(context)
             .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
         let range = byte_range.map(|(s, e)| HTTPRangeSpec {
@@ -2572,6 +2604,13 @@ impl ExpressUsecase {
         let opts = get_opts(source_bucket, source_key, source_version.map(str::to_owned), None, &HeaderMap::new())
             .await
             .map_err(|e| map_copy_source_storage_error(source_bucket, source_key, e))?;
+        let src_info = store
+            .get_object_info(source_bucket, source_key, &opts)
+            .await
+            .map_err(|e| map_copy_source_storage_error(source_bucket, source_key, e))?;
+        crate::storage::sse::authorize_sse_kms_object_read(read_principal, &src_info.user_defined)
+            .await
+            .map_err(|err| ExpressError::AccessDenied(err.to_string()))?;
         let reader = store
             .get_object_reader(source_bucket, source_key, range, HeaderMap::new(), &opts)
             .await
@@ -3660,6 +3699,8 @@ mod directory_storage_tests {
                 parent_principal: "alice".into(),
                 parent_user: None,
                 parent_is_root: false,
+                parent_groups: None,
+                parent_claims: None,
                 parent_expiration_unix: None,
                 account_id: "123456789012".into(),
                 region: "us-east-1".into(),
@@ -3680,6 +3721,8 @@ mod directory_storage_tests {
                 parent_principal: "alice".into(),
                 parent_user: None,
                 parent_is_root: false,
+                parent_groups: None,
+                parent_claims: None,
                 parent_expiration_unix: None,
                 account_id: "123456789012".into(),
                 region: "us-east-1".into(),
@@ -3767,6 +3810,8 @@ mod directory_storage_tests {
                 parent_principal: "alice".into(),
                 parent_user: None,
                 parent_is_root: false,
+                parent_groups: None,
+                parent_claims: None,
                 parent_expiration_unix: None,
                 account_id: "123456789012".into(),
                 region: "us-east-1".into(),
@@ -3812,5 +3857,38 @@ mod directory_storage_tests {
             .open_segment_owned(&v1_id, &meta, "alice", 1, 1001, cipher)
             .expect("open v1 on new node");
         assert_eq!(opened, b"legacy-v1-bytes");
+    }
+
+    #[test]
+    fn sync_hook_throttle_isolates_per_bucket_cooldowns_and_caps_distinct_bucket_floods() {
+        let mut throttle = ExpressSyncHookThrottle::new();
+        let t0 = std::time::Instant::now();
+
+        // Repeated probes against an attacker-controlled bucket hit its own per-bucket cooldown,
+        // yet never suppress an immediate refresh for a different legitimate bucket.
+        assert!(throttle.try_admit_sync("evil--use1-az1--x-s3", t0));
+        throttle.record_sync("evil--use1-az1--x-s3".into(), t0);
+        assert!(!throttle.try_admit_sync("evil--use1-az1--x-s3", t0 + Duration::from_millis(100)));
+        assert!(
+            throttle.try_admit_sync("legit--use1-az1--x-s3", t0 + Duration::from_millis(100)),
+            "forged probe against evil bucket must never suppress sync for legit bucket"
+        );
+        throttle.record_sync("legit--use1-az1--x-s3".into(), t0 + Duration::from_millis(100));
+
+        // After per-bucket cooldown expires, the same bucket can refresh again.
+        assert!(throttle.try_admit_sync("evil--use1-az1--x-s3", t0 + EXPRESS_SYNC_COOLDOWN));
+
+        // A high-rate flood of distinct nonexistent bucket names is capped by the global token bucket
+        // and keeps tracked per-bucket state bounded.
+        let mut admitted = 0usize;
+        for i in 0..100 {
+            let name = format!("flood-{i}--use1-az1--x-s3");
+            if throttle.try_admit_sync(&name, t0 + Duration::from_secs(2)) {
+                admitted += 1;
+                throttle.record_sync(name, t0 + Duration::from_secs(2));
+            }
+        }
+        assert!(admitted <= EXPRESS_SYNC_GLOBAL_BURST as usize);
+        assert!(throttle.per_bucket_last_sync.len() <= EXPRESS_SYNC_MAX_TRACKED_BUCKETS);
     }
 }

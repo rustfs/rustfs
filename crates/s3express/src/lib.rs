@@ -218,8 +218,10 @@ static GLOBAL_EXPRESS_ENGINE: OnceLock<RwLock<Option<Arc<ExpressEngine>>>> = Onc
 
 /// Async hook allowing `gateway-adapter` to initialize or synchronize the global `ExpressEngine`
 /// from distributed storage (ECStore) on cross-node cache misses without cyclic crate dependencies.
+/// The optional bucket/alias argument allows per-bucket refresh throttling so forged probes against
+/// one bucket name cannot suppress refreshes for another bucket.
 pub type ExpressSyncFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ExpressError>> + Send + 'static>>;
-pub type ExpressSyncFn = Arc<dyn Fn() -> ExpressSyncFuture + Send + Sync>;
+pub type ExpressSyncFn = Arc<dyn Fn(Option<String>) -> ExpressSyncFuture + Send + Sync>;
 
 static GLOBAL_EXPRESS_SYNC_HOOK: OnceLock<RwLock<Option<ExpressSyncFn>>> = OnceLock::new();
 
@@ -241,13 +243,14 @@ pub fn install_global_express_sync_hook(hook: ExpressSyncFn) {
     *slot.write() = Some(hook);
 }
 
-/// Refresh global S3 Express state. An unavailable authority must not become a cacheable miss.
-pub async fn sync_global_express_state() -> Result<(), ExpressError> {
+/// Refresh global S3 Express state for `bucket` (when known). An unavailable authority must not
+/// become a cacheable miss.
+pub async fn sync_global_express_state(bucket: Option<&str>) -> Result<(), ExpressError> {
     let hook = GLOBAL_EXPRESS_SYNC_HOOK
         .get()
         .and_then(|slot| slot.read().clone())
         .ok_or_else(|| ExpressError::ServiceUnavailable("Express sync service not initialized".into()))?;
-    hook().await
+    hook(bucket.map(str::to_owned)).await
 }
 
 impl ExpressEngine {

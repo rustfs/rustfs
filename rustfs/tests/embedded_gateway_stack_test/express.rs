@@ -28,13 +28,18 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     BucketInfo, BucketType, CreateBucketConfiguration, DataRedundancy, InventoryConfiguration, InventoryDestination,
     InventoryFormat, InventoryFrequency, InventoryIncludedObjectVersions, InventoryS3BucketDestination, InventorySchedule,
-    LocationInfo, LocationType, MetricsConfiguration, MetricsFilter, SessionMode,
+    LocationInfo, LocationType, MetricsConfiguration, MetricsFilter, ServerSideEncryption, ServerSideEncryptionByDefault,
+    ServerSideEncryptionConfiguration, ServerSideEncryptionRule, SessionMode,
 };
 use futures::future::BoxFuture;
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Empty, Full};
 use hyper_util::rt::TokioIo;
 use rustfs::app::context::get_global_app_context;
 use rustfs::embedded::RustFSServer;
+use rustfs_gateway::sig::{
+    AmzDate, PayloadMode, SessionToken, SigService, SigV4Signer, SigningCredentials, SigningRequest, SigningScope,
+};
+use rustfs_gateway::{Limits, WireRequest};
 use rustfs_s3_ops::S3Operation;
 
 pub(super) const MATRIX_BUCKET: &str = "gw-express--use1-az1--x-s3";
@@ -537,10 +542,18 @@ async fn verify_adapter_route_floors_controls_and_session_mode(server: RustFSSer
     assert!(names.contains(&GP_CONTROL));
     assert!(names.contains(&LEGACY_SUFFIX_GP));
 
-    // 3. Negative wire protocol routing: malformed Express host fails closed (400) and addressing
-    //    a general-purpose bucket over an Express Zonal host is rejected cleanly.
-    let (bad_host_status, _) = send_raw_get(&endpoint, "bad_host.s3express-use1-az1.us-east-1.amazonaws.com", "/").await;
-    assert_eq!(bad_host_status, 400, "malformed Express hostname must fail closed with 400");
+    // 3. Negative wire protocol routing: malformed Express host shapes all fail closed (400) and
+    //    addressing a general-purpose bucket over an Express Zonal host is rejected cleanly.
+    for bad_host in [
+        "bad_host.s3express-use1-az1.us-east-1.amazonaws.com",
+        "b.s3express-control.us-east-1.amazonaws.com",
+        "s3express-use1-az1.us-east-1.amazonaws.com",
+        "a--z--x-s3.s3express-bad--zone.us-east-1.amazonaws.com",
+        "mybucket--use1-az4--x-s3.s3express-control.us-east-1.s3.amazonaws.com",
+    ] {
+        let (bad_host_status, _) = send_raw_get(&endpoint, bad_host, "/").await;
+        assert_eq!(bad_host_status, 400, "malformed Express hostname {bad_host} must fail closed with 400");
+    }
     let (gp_on_express_status, _) = send_raw_get(
         &endpoint,
         &format!("{GP_CONTROL}.s3express-use1-az1.us-east-1.amazonaws.com"),
@@ -636,6 +649,584 @@ async fn verify_adapter_route_floors_controls_and_session_mode(server: RustFSSer
     assert_eq!(direct_rename_err.status, Some(403));
 
     server.shutdown().await;
+}
+
+async fn send_express_session_signed(
+    endpoint: &str,
+    method: http::Method,
+    path: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: &str,
+    body: &'static [u8],
+    extra_headers: &[(&'static str, &'static str)],
+) -> (u16, String) {
+    let authority = endpoint.strip_prefix("http://").expect("http endpoint");
+    let stream = tokio::net::TcpStream::connect(authority).await.expect("connect server");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let probe = http::Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header(http::header::HOST, authority)
+        .body(bytes::Bytes::new())
+        .expect("probe request");
+    let accepted = WireRequest::accept(probe, &Limits::default()).expect("valid authority host");
+    let stamp = AmzDate::parse(&chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()).expect("valid amz date");
+    let creds = SigningCredentials::new(access_key, secret_key.as_bytes())
+        .expect("valid session creds")
+        .with_s3_express_session_token(SessionToken::new(session_token).expect("valid session token"));
+    let scope = SigningScope::new(stamp.day(), "us-east-1", SigService::S3Express).expect("valid scope");
+    let mut signer = SigV4Signer::new(creds, scope);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::HOST, http::HeaderValue::from_str(authority).expect("host header"));
+    for (k, v) in extra_headers {
+        headers.insert(http::HeaderName::from_static(k), http::HeaderValue::from_static(v));
+    }
+    let signing_req = SigningRequest::new(
+        &method,
+        path,
+        "",
+        &headers,
+        accepted.host().raw_for_signing(),
+        PayloadMode::Unsigned,
+        stamp,
+    );
+    let signed = signer.sign_headers(&signing_req).expect("sign session request");
+
+    let mut builder = hyper::Request::builder().method(method).uri(path);
+    for (k, v) in signed.headers() {
+        builder = builder.header(k, v);
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from_static(body)))
+        .expect("build signed request");
+    let resp = sender.send_request(req).await.expect("send signed request");
+    let status = resp.status().as_u16();
+    let resp_body = resp.into_body().collect().await.expect("collect body").to_bytes();
+    (status, String::from_utf8_lossy(&resp_body).into_owned())
+}
+
+async fn attach_user_policy(user: &str, policy_name: &str, doc: serde_json::Value) {
+    let policy = rustfs_policy::policy::Policy::parse_config(doc.to_string().as_bytes()).expect("parse policy");
+    let iam = get_global_app_context().expect("embedded context").iam().handle();
+    iam.set_policy(policy_name, policy).await.expect("store policy");
+    iam.policy_db_set(user, rustfs_iam::store::UserType::Reg, false, policy_name)
+        .await
+        .expect("attach user policy");
+}
+
+async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer) {
+    const KMS_KEY: &str = "express-cmk-1";
+    const KMS_DIR: &str = "kms-dir--use1-az1--x-s3";
+    const KMS_GP: &str = "kms-gp-bucket";
+
+    let endpoint = server.endpoint();
+    let root = s3_client(&endpoint, server.access_key(), server.secret_key());
+    let context = get_global_app_context().expect("embedded server context");
+    let kms = context.kms().handle();
+    kms.reconfigure(rustfs_kms::config::KmsConfig::static_kms(
+        KMS_KEY.to_owned(),
+        base64_simd::STANDARD.encode_to_string([7_u8; 32]),
+    ))
+    .await
+    .expect("configure static KMS");
+
+    create_bucket_in_the_store(KMS_GP).await;
+    create_directory_bucket(&root, KMS_DIR, MATRIX_ZONE_ID).await;
+
+    let kms_enc_cfg = ServerSideEncryptionConfiguration::builder()
+        .rules(
+            ServerSideEncryptionRule::builder()
+                .apply_server_side_encryption_by_default(
+                    ServerSideEncryptionByDefault::builder()
+                        .sse_algorithm(ServerSideEncryption::AwsKms)
+                        .kms_master_key_id(KMS_KEY)
+                        .build()
+                        .expect("default sse"),
+                )
+                .bucket_key_enabled(true)
+                .build(),
+        )
+        .build()
+        .expect("enc cfg");
+    root.put_bucket_encryption()
+        .bucket(KMS_DIR)
+        .server_side_encryption_configuration(kms_enc_cfg.clone())
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("enable SSE-KMS on directory bucket");
+
+    // Seed SSE-KMS object and SSE-KMS multipart uploads in KMS_DIR and KMS_GP.
+    root.put_object()
+        .bucket(KMS_DIR)
+        .key("secret.txt")
+        .body(ByteStream::from_static(b"top-secret-kms-payload"))
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("root put SSE-KMS object");
+    let dir_mpu_id = root
+        .create_multipart_upload()
+        .bucket(KMS_DIR)
+        .key("mpu-obj")
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("root create SSE-KMS directory MPU")
+        .upload_id()
+        .expect("dir upload id")
+        .to_owned();
+    let gp_mpu_id = root
+        .create_multipart_upload()
+        .bucket(KMS_GP)
+        .key("gp-mpu-obj")
+        .send()
+        .await
+        .expect("root create GP MPU")
+        .upload_id()
+        .expect("gp upload id")
+        .to_owned();
+
+    let dir_arn = format!("arn:aws:s3express:us-east-1:123456789012:bucket/{KMS_DIR}");
+
+    // 1. User WITHOUT kms:Decrypt must be denied on GetObject AND all 4 Copy/UploadPartCopy paths.
+    create_user_without_a_policy("nodecryptuser").await;
+    attach_user_policy(
+        "nodecryptuser",
+        "nodecrypt-pol",
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["s3express:CreateSession"], "Resource": [&dir_arn] },
+                { "Effect": "Allow", "Action": ["s3:*"], "Resource": [format!("arn:aws:s3:::{KMS_GP}"), format!("arn:aws:s3:::{KMS_GP}/*")] },
+                { "Effect": "Allow", "Action": ["kms:GenerateDataKey"], "Resource": ["*"] }
+            ]
+        }),
+    )
+    .await;
+    let no_decrypt = s3_client(&endpoint, "nodecryptuser", USER_SECRET_KEY);
+
+    for (label, res) in [
+        (
+            "GetObject without kms:Decrypt",
+            outcome(
+                no_decrypt
+                    .get_object()
+                    .bucket(KMS_DIR)
+                    .key("secret.txt")
+                    .customize()
+                    .config_override(disable_express_auto_session())
+                    .send()
+                    .await,
+            ),
+        ),
+        (
+            "CopyObject dir->dir without kms:Decrypt",
+            outcome(
+                no_decrypt
+                    .copy_object()
+                    .bucket(KMS_DIR)
+                    .key("copy-dir.txt")
+                    .copy_source(format!("{KMS_DIR}/secret.txt"))
+                    .customize()
+                    .config_override(disable_express_auto_session())
+                    .send()
+                    .await,
+            ),
+        ),
+        (
+            "CopyObject dir->GP without kms:Decrypt",
+            outcome(
+                no_decrypt
+                    .copy_object()
+                    .bucket(KMS_GP)
+                    .key("copy-gp.txt")
+                    .copy_source(format!("{KMS_DIR}/secret.txt"))
+                    .send()
+                    .await,
+            ),
+        ),
+        (
+            "UploadPartCopy dir->dir without kms:Decrypt",
+            outcome(
+                no_decrypt
+                    .upload_part_copy()
+                    .bucket(KMS_DIR)
+                    .key("mpu-obj")
+                    .upload_id(&dir_mpu_id)
+                    .part_number(1)
+                    .copy_source(format!("{KMS_DIR}/secret.txt"))
+                    .customize()
+                    .config_override(disable_express_auto_session())
+                    .send()
+                    .await,
+            ),
+        ),
+        (
+            "UploadPartCopy dir->GP without kms:Decrypt",
+            outcome(
+                no_decrypt
+                    .upload_part_copy()
+                    .bucket(KMS_GP)
+                    .key("gp-mpu-obj")
+                    .upload_id(&gp_mpu_id)
+                    .part_number(1)
+                    .copy_source(format!("{KMS_DIR}/secret.txt"))
+                    .send()
+                    .await,
+            ),
+        ),
+    ] {
+        let err = res.expect_err(label);
+        assert_eq!(err.status, Some(403), "{label}: {err:?}");
+    }
+
+    // 2. User WITHOUT kms:GenerateDataKey must be denied on UploadPart, UploadPartCopy, AND
+    //    PutObject(aws:kms) with no explicit KMS key header after DeleteBucketEncryption
+    //    (lifetime_bound_kms_key enforcement).
+    create_user_without_a_policy("nogenkeyuser").await;
+    attach_user_policy(
+        "nogenkeyuser",
+        "nogenkey-pol",
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["s3express:CreateSession"], "Resource": [&dir_arn] },
+                { "Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": ["*"] }
+            ]
+        }),
+    )
+    .await;
+    let no_genkey = s3_client(&endpoint, "nogenkeyuser", USER_SECRET_KEY);
+
+    let up_err = outcome(
+        no_genkey
+            .upload_part()
+            .bucket(KMS_DIR)
+            .key("mpu-obj")
+            .upload_id(&dir_mpu_id)
+            .part_number(1)
+            .body(ByteStream::from_static(b"part-bytes"))
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("UploadPart without kms:GenerateDataKey must fail");
+    assert_eq!(up_err.status, Some(403), "{up_err:?}");
+
+    let upc_err = outcome(
+        no_genkey
+            .upload_part_copy()
+            .bucket(KMS_DIR)
+            .key("mpu-obj")
+            .upload_id(&dir_mpu_id)
+            .part_number(1)
+            .copy_source(format!("{KMS_DIR}/secret.txt"))
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("UploadPartCopy without kms:GenerateDataKey must fail");
+    assert_eq!(upc_err.status, Some(403), "{upc_err:?}");
+
+    root.delete_bucket_encryption()
+        .bucket(KMS_DIR)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("DeleteBucketEncryption");
+
+    let bound_put_err = outcome(
+        no_genkey
+            .put_object()
+            .bucket(KMS_DIR)
+            .key("bound-check.txt")
+            .server_side_encryption(ServerSideEncryption::AwsKms)
+            .body(ByteStream::from_static(b"bound-key-bytes"))
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("PutObject(aws:kms) after DeleteBucketEncryption must still enforce lifetime_bound_kms_key");
+    assert_eq!(bound_put_err.status, Some(403), "{bound_put_err:?}");
+
+    // Re-enable SSE-KMS default for service-account & group session tests.
+    root.put_bucket_encryption()
+        .bucket(KMS_DIR)
+        .server_side_encryption_configuration(kms_enc_cfg)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("re-enable SSE-KMS on directory bucket");
+
+    // 3. Scoped Service Account (owned by a parent WITH kms:*, restricted by inline sessionPolicy
+    //    to s3express:CreateSession ONLY) must NOT escalate to parent KMS permissions either
+    //    directly or via an Express session token.
+    create_user_without_a_policy("parentkmsuser").await;
+    attach_user_policy(
+        "parentkmsuser",
+        "parentkms-pol",
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["s3express:*"], "Resource": ["*"] },
+                { "Effect": "Allow", "Action": ["kms:*"], "Resource": ["*"] }
+            ]
+        }),
+    )
+    .await;
+    let iam = context.iam().handle();
+    let sa_session_doc = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3express:CreateSession"],
+            "Resource": [&dir_arn]
+        }]
+    })
+    .to_string();
+    let sa_policy = rustfs_policy::policy::Policy::parse_config(sa_session_doc.as_bytes()).expect("sa session policy");
+    let (sa_cred, _) = iam
+        .new_service_account(
+            "parentkmsuser",
+            None,
+            rustfs_iam::sys::NewServiceAccountOpts {
+                session_policy: Some(sa_policy),
+                access_key: "scopedexprsa01".to_owned(),
+                secret_key: USER_SECRET_KEY.to_owned(),
+                name: None,
+                description: None,
+                expiration: None,
+                allow_site_replicator_account: false,
+                claims: None,
+                status: None,
+            },
+        )
+        .await
+        .expect("create scoped service account");
+    let sa_client = s3_client(&endpoint, &sa_cred.access_key, USER_SECRET_KEY);
+    let sa_sess = sa_client
+        .create_session()
+        .bucket(KMS_DIR)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("scoped SA can CreateSession")
+        .credentials()
+        .expect("session credentials")
+        .clone();
+
+    // Direct SigV4 by scoped SA: denied kms:GenerateDataKey & kms:Decrypt.
+    assert_eq!(
+        outcome(
+            sa_client
+                .put_object()
+                .bucket(KMS_DIR)
+                .key("sa-direct.txt")
+                .body(ByteStream::from_static(b"nope"))
+                .customize()
+                .config_override(disable_express_auto_session())
+                .send()
+                .await
+        )
+        .expect_err("scoped SA direct PutObject must be denied")
+        .status,
+        Some(403)
+    );
+    // Express session token issued to scoped SA: STILL denied kms:GenerateDataKey & kms:Decrypt!
+    let (sa_put_status, sa_put_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/{KMS_DIR}/sa-sess.txt"),
+        sa_sess.access_key_id(),
+        sa_sess.secret_access_key(),
+        sa_sess.session_token(),
+        b"nope",
+        &[],
+    )
+    .await;
+    assert_eq!(sa_put_status, 403, "scoped SA Express session PutObject must be denied: {sa_put_body}");
+    let (sa_get_status, sa_get_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::GET,
+        &format!("/{KMS_DIR}/secret.txt"),
+        sa_sess.access_key_id(),
+        sa_sess.secret_access_key(),
+        sa_sess.session_token(),
+        b"",
+        &[],
+    )
+    .await;
+    assert_eq!(sa_get_status, 403, "scoped SA Express session GetObject must be denied: {sa_get_body}");
+
+    // Non-Express S3 op (ListBuckets) carrying x-amz-s3session-token is refused 403 by the gateway floor.
+    let (lb_status, lb_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::GET,
+        "/",
+        sa_sess.access_key_id(),
+        sa_sess.secret_access_key(),
+        sa_sess.session_token(),
+        b"",
+        &[],
+    )
+    .await;
+    assert_eq!(lb_status, 403, "ListBuckets must refuse x-amz-s3session-token: {lb_body}");
+
+    // 4. IAM group KMS grant works across CreateSession, and an explicit group Deny takes effect immediately.
+    create_user_without_a_policy("groupkmsuser").await;
+    attach_user_policy(
+        "groupkmsuser",
+        "groupkms-express-pol",
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": ["s3express:CreateSession"],
+                "Resource": [&dir_arn]
+            }]
+        }),
+    )
+    .await;
+    let grp_allow_pol = rustfs_policy::policy::Policy::parse_config(
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+                "Resource": ["*"]
+            }]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("group allow policy");
+    iam.set_policy("grp-kms-allow", grp_allow_pol)
+        .await
+        .expect("store group allow policy");
+    iam.add_users_to_group("kms-allowed-grp", vec!["groupkmsuser".to_owned()])
+        .await
+        .expect("add user to allow group");
+    iam.policy_db_set("kms-allowed-grp", rustfs_iam::store::UserType::Reg, true, "grp-kms-allow")
+        .await
+        .expect("attach allow policy to group");
+
+    let grp_client = s3_client(&endpoint, "groupkmsuser", USER_SECRET_KEY);
+    let grp_sess = grp_client
+        .create_session()
+        .bucket(KMS_DIR)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("group user CreateSession")
+        .credentials()
+        .expect("group session creds")
+        .clone();
+
+    let (grp_put_status, grp_put_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/{KMS_DIR}/group-ok.txt"),
+        grp_sess.access_key_id(),
+        grp_sess.secret_access_key(),
+        grp_sess.session_token(),
+        b"group-kms-payload",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        grp_put_status, 200,
+        "group-granted KMS PutObject via session must succeed: {grp_put_body}"
+    );
+    let (grp_get_status, grp_get_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::GET,
+        &format!("/{KMS_DIR}/group-ok.txt"),
+        grp_sess.access_key_id(),
+        grp_sess.secret_access_key(),
+        grp_sess.session_token(),
+        b"",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        grp_get_status, 200,
+        "group-granted KMS GetObject via session must succeed: {grp_get_body}"
+    );
+    assert_eq!(grp_get_body, "group-kms-payload");
+
+    // Add user to an explicit Deny kms:Decrypt group; the existing Express session must be denied immediately!
+    let grp_deny_pol = rustfs_policy::policy::Policy::parse_config(
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny",
+                "Action": ["kms:Decrypt"],
+                "Resource": ["*"]
+            }]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("group deny policy");
+    iam.set_policy("grp-kms-deny", grp_deny_pol)
+        .await
+        .expect("store group deny policy");
+    iam.add_users_to_group("kms-denied-grp", vec!["groupkmsuser".to_owned()])
+        .await
+        .expect("add user to deny group");
+    iam.policy_db_set("kms-denied-grp", rustfs_iam::store::UserType::Reg, true, "grp-kms-deny")
+        .await
+        .expect("attach deny policy to group");
+
+    let (grp_denied_status, grp_denied_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::GET,
+        &format!("/{KMS_DIR}/group-ok.txt"),
+        grp_sess.access_key_id(),
+        grp_sess.secret_access_key(),
+        grp_sess.session_token(),
+        b"",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        grp_denied_status, 403,
+        "group Deny kms:Decrypt must immediately block existing Express session: {grp_denied_body}"
+    );
+
+    server.shutdown().await;
+}
+
+#[test]
+fn express_kms_iam_copy_mpu_and_scoped_session_security() {
+    with_environment(
+        vec![
+            (ENV_S3_STACK, GATEWAY),
+            ("RUSTFS_ZONE_ID", Some(MATRIX_ZONE_ID)),
+            ("RUSTFS_SSE_S3_MASTER_KEY", Some(MATRIX_SSE_MASTER_KEY)),
+        ],
+        verify_express_kms_iam_copy_mpu_and_scoped_session,
+    );
 }
 
 #[test]

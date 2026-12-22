@@ -64,7 +64,7 @@ impl Served for dto::CompleteMultipartUpload {
         Box::pin(async move {
             let input = request.into_input();
             if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_complete_multipart_upload(context.as_deref(), &target, input).await;
+                return Box::pin(super::s3_express::execute_complete_multipart_upload(context.as_deref(), &target, input)).await;
             }
             let output = DefaultMultipartUsecase::with_context(context)
                 .execute_complete_multipart_upload(envelope, input)
@@ -103,14 +103,14 @@ impl Served for dto::CopyObject {
                         "S3 Express session tokens cannot authorize writes to a general-purpose bucket"
                     ));
                 }
-                super::s3_express::authorize_directory_operation(
+                Box::pin(super::s3_express::authorize_directory_operation(
                     app_ctx.as_deref(),
                     envelope,
                     &src_target,
                     "GetObject",
                     Some(src_k),
                     None,
-                )
+                ))
                 .await?;
                 let facts = CopyObjectAuthorization {
                     bucket: input.bucket.as_str(),
@@ -175,7 +175,7 @@ impl Served for dto::CopyObject {
                 if let Some(dest_target) =
                     super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
                 {
-                    return super::s3_express::execute_copy_object(
+                    return Box::pin(super::s3_express::execute_copy_object(
                         context.as_deref(),
                         envelope,
                         &dest_target,
@@ -185,20 +185,20 @@ impl Served for dto::CopyObject {
                             version_id: src_ver.as_deref(),
                         },
                         request.into_input(),
-                    )
+                    ))
                     .await;
                 }
                 if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
                     if src_ver.as_deref().is_some_and(|version| version != "null") {
                         return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
                     }
-                    return super::s3_express::execute_copy_from_directory_to_general(
+                    return Box::pin(super::s3_express::execute_copy_from_directory_to_general(
                         context.as_deref(),
                         envelope,
                         &src_target,
                         src_k,
                         request.into_input(),
-                    )
+                    ))
                     .await;
                 }
             }
@@ -240,14 +240,14 @@ impl Served for dto::UploadPartCopy {
                         "S3 Express session tokens cannot authorize writes to a general-purpose bucket"
                     ));
                 }
-                super::s3_express::authorize_directory_operation(
+                Box::pin(super::s3_express::authorize_directory_operation(
                     app_ctx.as_deref(),
                     envelope,
                     &src_target,
                     "GetObject",
                     Some(src_k),
                     None,
-                )
+                ))
                 .await?;
                 authorize_upload_part_copy_destination_for_directory_source(
                     envelope,
@@ -293,7 +293,7 @@ impl Served for dto::UploadPartCopy {
                 if let Some(dest_target) =
                     super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
                 {
-                    return super::s3_express::execute_upload_part_copy(
+                    return Box::pin(super::s3_express::execute_upload_part_copy(
                         context.as_deref(),
                         envelope,
                         &dest_target,
@@ -303,20 +303,20 @@ impl Served for dto::UploadPartCopy {
                             version_id: src_ver.as_deref(),
                         },
                         request.into_input(),
-                    )
+                    ))
                     .await;
                 }
                 if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
                     if src_ver.as_deref().is_some_and(|version| version != "null") {
                         return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
                     }
-                    return super::s3_express::execute_upload_part_copy_from_directory_to_general(
+                    return Box::pin(super::s3_express::execute_upload_part_copy_from_directory_to_general(
                         context.as_deref(),
                         envelope,
                         &src_target,
                         src_k,
                         request.into_input(),
-                    )
+                    ))
                     .await;
                 }
             }

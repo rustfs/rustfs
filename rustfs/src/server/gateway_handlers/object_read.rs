@@ -131,7 +131,13 @@ impl Served for dto::GetObject {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_get_object(context.as_deref(), envelope, &target, request.into_input()).await;
+                return Box::pin(super::s3_express::execute_get_object(
+                    context.as_deref(),
+                    envelope,
+                    &target,
+                    request.into_input(),
+                ))
+                .await;
             }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
                 return bucket_engine::get_object(&bound, &envelope, request.into_input()).await;

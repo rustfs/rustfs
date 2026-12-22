@@ -38,8 +38,9 @@ use zeroize::Zeroize;
 pub const SEALED_TOKEN_VERSION_V1: u8 = 1;
 /// Default S3 Express session TTL: 5 minutes (300 seconds).
 pub const DEFAULT_SESSION_TTL_SECS: i64 = 300;
-/// Maximum allowed raw sealed token byte length to prevent unbounded allocations.
-pub const MAX_SEALED_TOKEN_BYTES: usize = 8192;
+/// Maximum allowed raw sealed token byte length to prevent unbounded allocations while allowing
+/// sealed STS/service-account session policy boundaries and OIDC claims.
+pub const MAX_SEALED_TOKEN_BYTES: usize = 16_384;
 /// Maximum cached verified tokens before eviction.
 const MAX_VERIFY_CACHE_ENTRIES: usize = 16_384;
 
@@ -143,6 +144,13 @@ pub struct SealedSessionPayload {
     #[serde(default)]
     pub parent_user: Option<String>,
     pub parent_is_root: bool,
+    /// Preserved IAM/federated group memberships of the caller that invoked `CreateSession`.
+    #[serde(default)]
+    pub parent_groups: Option<Vec<String>>,
+    /// Preserved STS/service-account/OIDC claims (including inline session policies and federated
+    /// boundaries) so downstream KMS checks never escalate scoped sessions or drop claim grants.
+    #[serde(default)]
+    pub parent_claims: Option<HashMap<String, serde_json::Value>>,
     pub account_id: String,
     pub region: String,
     pub bucket_instance_id: Uuid,
@@ -213,6 +221,8 @@ pub struct IssueSessionRequest {
     pub parent_principal: String,
     pub parent_user: Option<String>,
     pub parent_is_root: bool,
+    pub parent_groups: Option<Vec<String>>,
+    pub parent_claims: Option<HashMap<String, serde_json::Value>>,
     pub parent_expiration_unix: Option<i64>,
     pub account_id: String,
     pub region: String,
@@ -707,6 +717,8 @@ impl SessionManager {
             parent_principal: req.parent_principal,
             parent_user: req.parent_user,
             parent_is_root: req.parent_is_root,
+            parent_groups: req.parent_groups,
+            parent_claims: req.parent_claims,
             account_id: req.account_id.clone(),
             region: req.region.clone(),
             bucket_instance_id: req.bucket_instance_id,
@@ -751,6 +763,11 @@ impl SessionManager {
         envelope.extend_from_slice(&plaintext);
 
         let token_str = URL_SAFE_NO_PAD.encode_to_string(&envelope);
+        if token_str.len() > MAX_SEALED_TOKEN_BYTES {
+            return Err(ExpressError::InvalidRequest(
+                "Sealed S3 Express session token exceeds maximum allowed size".into(),
+            ));
+        }
         self.issued_count.fetch_add(1, Ordering::Relaxed);
 
         Ok(IssuedSession {
@@ -1053,6 +1070,8 @@ mod tests {
             parent_principal: "alice".into(),
             parent_user: None,
             parent_is_root: false,
+            parent_groups: None,
+            parent_claims: None,
             parent_expiration_unix: Some(now + 120), // caps 300s to 120s
             account_id: "123456789012".into(),
             region: "us-east-1".into(),
@@ -1234,11 +1253,16 @@ mod tests {
         );
 
         // Principal revocation invalidates active tokens immediately
+        let mut scoped_claims = HashMap::new();
+        scoped_claims.insert("parent".to_owned(), serde_json::json!("alice"));
+        scoped_claims.insert("sessionPolicy".to_owned(), serde_json::json!("secret-inline-session-policy"));
         let issued2 = mgr
             .issue(IssueSessionRequest {
-                parent_principal: "alice".into(),
-                parent_user: None,
+                parent_principal: "sa-alice-1".into(),
+                parent_user: Some("alice".into()),
                 parent_is_root: false,
+                parent_groups: Some(vec!["kms-readers".into()]),
+                parent_claims: Some(scoped_claims),
                 parent_expiration_unix: None,
                 account_id: "123456789012".into(),
                 region: "us-east-1".into(),
@@ -1254,7 +1278,20 @@ mod tests {
                 ttl_secs: None,
             })
             .unwrap();
-        assert!(mgr.verify(&issued2.session_token, None, &aad, Some(now + 130)).is_ok());
+        let verified2 = mgr.verify(&issued2.session_token, None, &aad, Some(now + 130)).unwrap();
+        assert_eq!(verified2.parent_principal, "sa-alice-1");
+        assert_eq!(verified2.parent_user.as_deref(), Some("alice"));
+        assert_eq!(verified2.parent_groups.as_deref(), Some(&["kms-readers".to_owned()][..]));
+        assert_eq!(
+            verified2
+                .parent_claims
+                .as_ref()
+                .and_then(|c| c.get("sessionPolicy"))
+                .and_then(serde_json::Value::as_str),
+            Some("secret-inline-session-policy")
+        );
+        // Debug representation of SealedSessionPayload must not leak raw parent claims.
+        assert!(!format!("{verified2:?}").contains("secret-inline-session-policy"));
         mgr.revoke_principal("alice");
         assert!(mgr.verify(&issued2.session_token, None, &aad, Some(now + 131)).is_err());
     }

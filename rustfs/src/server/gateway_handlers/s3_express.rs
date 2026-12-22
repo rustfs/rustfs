@@ -26,12 +26,13 @@ use super::{OpRow, Served, row};
 use crate::app::RequestEnvelope;
 use crate::app::dto_values;
 use crate::app::express_usecase::{
-    DirectoryTarget, ExpressMemoryLease, ExpressPartChecksum, ExpressUsecase, WriteSession, acquire_express_memory_lease,
-    configured_account_id, express_err_to_s3_error, get_or_init_express_engine, now_unix_secs,
+    DirectoryTarget, ExpressCopySource, ExpressMemoryLease, ExpressPartChecksum, ExpressUsecase, WriteSession,
+    acquire_express_memory_lease, configured_account_id, express_err_to_s3_error, get_or_init_express_engine, now_unix_secs,
 };
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_iam_handle, current_object_store_handle_for_context, current_region,
 };
+use crate::storage::sse::{SseKmsPrincipal, SseKmsPrincipalExt as _};
 use crate::storage_api::server::http::access::ReqInfo;
 use crate::storage_api::server::http::access::access_owned::object_commit::CopySourceObject;
 use base64_simd::STANDARD as BASE64;
@@ -184,13 +185,45 @@ pub(super) async fn try_admit_express_session(
         }
     }
 
-    // Build synthetic ReqInfo reflecting parent principal (without IAM lookup of temp access key!)
+    // Reconstruct caller ReqInfo reflecting the exact parent principal, groups, and claims
+    // (preserving STS/service-account session policies & federated boundaries without escalation!).
+    let mut groups = payload.parent_groups.clone();
+    let claims = payload.parent_claims.clone();
+    let has_policy_boundary = claims.as_ref().is_some_and(rustfs_iam::sys::claims_have_policy_boundary);
+    let is_owner = payload.parent_is_root && payload.parent_user.is_none() && !has_policy_boundary;
+    if !is_owner && let Some(iam) = current_iam_handle() {
+        match iam.check_key(&payload.parent_principal).await {
+            Ok((Some(identity), true)) => {
+                if !identity.credentials.is_service_account() && !identity.credentials.is_temp() {
+                    // Regular IAM user: adopt live group memberships immediately so added denies
+                    // and removed grants take effect without waiting for session expiry.
+                    groups = identity.credentials.groups;
+                } else if identity.credentials.is_service_account() {
+                    if !identity.credentials.parent_user.is_empty()
+                        && let Ok((Some(parent_id), true)) = iam.check_key(&identity.credentials.parent_user).await
+                    {
+                        groups = parent_id.credentials.groups;
+                    } else if identity.credentials.groups.is_some() {
+                        groups = identity.credentials.groups;
+                    }
+                } else if identity.credentials.groups.is_some() {
+                    groups = identity.credentials.groups;
+                }
+            }
+            Ok((Some(_), false)) => {
+                return Err(s3_error!(AccessDenied, "Parent credential for S3 Express session is no longer active"));
+            }
+            Ok((None, _)) => {}
+            Err(_) => {
+                return Err(s3_error!(ServiceUnavailable, "IAM subsystem unavailable"));
+            }
+        }
+    }
     let cred = rustfs_credentials::Credentials {
         access_key: payload.parent_principal.clone(),
-        parent_user: payload
-            .parent_user
-            .clone()
-            .unwrap_or_else(|| payload.parent_principal.clone()),
+        parent_user: payload.parent_user.clone().unwrap_or_default(),
+        groups,
+        claims,
         ..Default::default()
     };
     let region = app_ctx
@@ -199,7 +232,7 @@ pub(super) async fn try_admit_express_session(
         .or_else(crate::runtime_sources::current_region);
     let info = ReqInfo {
         cred: Some(cred),
-        is_owner: payload.parent_is_root,
+        is_owner,
         region,
         request_context: envelope.request_context().cloned(),
         bucket: Some(payload.bucket_name.clone()),
@@ -535,26 +568,23 @@ async fn authorize_express_kms(envelope: &RequestEnvelope, action: KmsAction, km
     let Some(info) = envelope.req_info() else {
         return Err(s3_error!(AccessDenied, "Missing caller identity"));
     };
-    if info.is_owner {
-        return Ok(());
-    }
     let Some(cred) = info.cred.as_ref() else {
         return Err(s3_error!(AccessDenied, "Anonymous access cannot use SSE-KMS on directory buckets"));
     };
+    let has_policy_boundary = cred.claims.as_ref().is_some_and(rustfs_iam::sys::claims_have_policy_boundary);
+    if info.is_owner && cred.parent_user.is_empty() && !has_policy_boundary {
+        return Ok(());
+    }
     let Some(iam) = current_iam_handle() else {
         return Err(s3_error!(AccessDenied, "IAM subsystem unavailable"));
     };
-    let effective_account = if !cred.parent_user.is_empty() {
-        cred.parent_user.as_str()
-    } else {
-        cred.access_key.as_str()
-    };
-    let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
-    conditions.insert("SecureTransport".into(), vec![envelope_secure_transport(envelope).to_string()]);
+    let conditions = crate::storage::authorization::resource_free_condition_values(envelope, cred);
     let claims = cred.claims.clone().unwrap_or_default();
+    // Always evaluate against `cred.access_key` (never replacing a scoped STS/service-account key
+    // with `cred.parent_user`) so IAM enforces session policies, federated boundaries, groups, and claims.
     let allowed = iam
         .is_allowed(&Args {
-            account: effective_account,
+            account: cred.access_key.as_str(),
             groups: &cred.groups,
             action: Action::KmsAction(action),
             bucket: "",
@@ -572,22 +602,107 @@ async fn authorize_express_kms(envelope: &RequestEnvelope, action: KmsAction, km
     }
 }
 
+async fn authorize_directory_entry_kms_decrypt(envelope: &RequestEnvelope, entry: &DirectoryObjectEntry) -> S3Result<()> {
+    if entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms {
+        let key_id = entry
+            .kms_key_id
+            .as_deref()
+            .ok_or_else(|| s3_error!(AccessDenied, "Missing KMS key identifier on SSE-KMS directory object"))?;
+        authorize_express_kms(envelope, KmsAction::DecryptAction, key_id).await?;
+    }
+    Ok(())
+}
+
+async fn authorize_express_upload_kms(
+    envelope: &RequestEnvelope,
+    encryption_algorithm: DirectorySseAlgorithm,
+    kms_key_id: Option<&str>,
+) -> S3Result<()> {
+    if encryption_algorithm == DirectorySseAlgorithm::AwsKms {
+        let key_id =
+            kms_key_id.ok_or_else(|| s3_error!(AccessDenied, "Missing KMS key identifier on SSE-KMS multipart upload"))?;
+        authorize_express_kms(envelope, KmsAction::GenerateDataKeyAction, key_id).await?;
+    }
+    Ok(())
+}
+
 async fn authorize_express_write_kms(
     context: Option<&AppContext>,
     envelope: &RequestEnvelope,
     bucket_name: &str,
     requested_sse: Option<DirectorySseAlgorithm>,
     requested_kms_key_id: Option<&str>,
+    requested_bucket_key: Option<bool>,
+    session_encryption: Option<&SessionEncryptionSpec>,
 ) -> S3Result<()> {
-    if let Ok(encryption) = ExpressUsecase::select_active_bucket(context, bucket_name, |b| b.encryption.clone()).await {
-        let effective_alg = requested_sse.unwrap_or(encryption.algorithm);
-        if effective_alg == DirectorySseAlgorithm::AwsKms
-            && let Some(key_id) = requested_kms_key_id.or(encryption.kms_master_key_id.as_deref())
-        {
-            authorize_express_kms(envelope, KmsAction::GenerateDataKeyAction, key_id).await?;
-        }
+    let Ok((encryption, lifetime_bound_kms_key)) =
+        ExpressUsecase::select_active_bucket(context, bucket_name, |b| (b.encryption.clone(), b.lifetime_bound_kms_key.clone()))
+            .await
+    else {
+        return Ok(());
+    };
+    let (effective_alg, effective_kms, _) = rustfs_s3express::encryption::resolve_and_validate_write_encryption(
+        &encryption,
+        lifetime_bound_kms_key.as_deref(),
+        session_encryption,
+        requested_sse,
+        requested_kms_key_id,
+        requested_bucket_key,
+    )
+    .map_err(express_err_to_s3_error)?;
+    if effective_alg == DirectorySseAlgorithm::AwsKms {
+        let key_id = effective_kms
+            .as_deref()
+            .ok_or_else(|| s3_error!(AccessDenied, "Missing KMS key identifier for SSE-KMS directory write"))?;
+        authorize_express_kms(envelope, KmsAction::GenerateDataKeyAction, key_id).await?;
     }
     Ok(())
+}
+
+async fn read_authorized_copy_source_bytes(
+    context: Option<&AppContext>,
+    envelope: &RequestEnvelope,
+    source: CopySourceObject<'_>,
+    byte_range: Option<(u64, u64)>,
+    principal: &str,
+) -> S3Result<ExpressCopySource> {
+    if let Some(src_target) = ExpressUsecase::resolve_directory_target(context, source.bucket)
+        .await
+        .transpose()
+        .map_err(express_err_to_s3_error)?
+    {
+        if source.version_id.is_some_and(|version| version != "null") {
+            return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
+        }
+        let snapshot = ExpressUsecase::read_snapshot(context, &src_target.bucket_name, source.key)
+            .await
+            .map_err(express_err_to_s3_error)?;
+        authorize_directory_entry_kms_decrypt(envelope, &snapshot.entry).await?;
+        let bytes = snapshot
+            .collect(byte_range, principal)
+            .await
+            .map_err(express_err_to_s3_error)?;
+        return Ok(ExpressCopySource {
+            bytes,
+            etag: snapshot.entry.etag,
+            content_type: snapshot.entry.content_type,
+            user_metadata: snapshot.entry.user_metadata,
+            last_modified_unix: snapshot.entry.last_modified_unix,
+            checksum_algorithm: snapshot.entry.checksum.map(|checksum| checksum.algorithm),
+            source_version_id: source.version_id.map(str::to_owned),
+        });
+    }
+    let read_principal = SseKmsPrincipal::from_request(envelope);
+    ExpressUsecase::read_general_copy_source_bytes(
+        context,
+        source.bucket,
+        source.key,
+        source.version_id,
+        byte_range,
+        read_principal.as_ref(),
+    )
+    .await
+    .map_err(express_err_to_s3_error)
 }
 
 fn validate_directory_policy_document(policy_json: &str) -> S3Result<BucketPolicy> {
@@ -832,7 +947,16 @@ pub(super) async fn authorize_express_iam(
     Err(s3_error!(AccessDenied, "Access Denied"))
 }
 
-fn caller_principal(envelope: &RequestEnvelope) -> (String, Option<String>, bool, Option<i64>) {
+type CallerSessionIdentity = (
+    String,
+    Option<String>,
+    bool,
+    Option<i64>,
+    Option<Vec<String>>,
+    Option<HashMap<String, serde_json::Value>>,
+);
+
+fn caller_session_identity(envelope: &RequestEnvelope) -> CallerSessionIdentity {
     match envelope.req_info() {
         Some(info) => {
             let principal = info
@@ -846,10 +970,19 @@ fn caller_principal(envelope: &RequestEnvelope) -> (String, Option<String>, bool
                 .map(|c| c.parent_user.clone())
                 .filter(|pu| !pu.is_empty() && pu != &principal);
             let exp = info.cred.as_ref().and_then(|c| c.expiration.map(|t| t.unix_timestamp()));
-            (principal, parent_user, info.is_owner, exp)
+            let groups = info.cred.as_ref().and_then(|c| c.groups.clone());
+            let claims = info.cred.as_ref().and_then(|c| c.claims.clone());
+            let has_boundary = claims.as_ref().is_some_and(rustfs_iam::sys::claims_have_policy_boundary);
+            let is_direct_root = info.is_owner && parent_user.is_none() && !has_boundary;
+            (principal, parent_user, is_direct_root, exp, groups, claims)
         }
-        None => ("anonymous".to_owned(), None, false, None),
+        None => ("anonymous".to_owned(), None, false, None, None, None),
     }
+}
+
+fn caller_principal(envelope: &RequestEnvelope) -> (String, Option<String>, bool, Option<i64>) {
+    let (principal, parent_user, is_root, exp, _, _) = caller_session_identity(envelope);
+    (principal, parent_user, is_root, exp)
 }
 
 // ============================================================================
@@ -874,7 +1007,7 @@ impl Served for dto::CreateSession {
             let input = request.into_input();
             let ctx_ref = context.as_deref();
             let bucket_or_ap = input.bucket.as_str();
-            let (principal, parent_user, is_root, parent_exp) = caller_principal(&envelope);
+            let (principal, parent_user, is_root, parent_exp, parent_groups, parent_claims) = caller_session_identity(&envelope);
 
             let requested_mode = input
                 .session_mode
@@ -938,6 +1071,8 @@ impl Served for dto::CreateSession {
                 &principal,
                 parent_user,
                 is_root,
+                parent_groups,
+                parent_claims,
                 parent_exp,
                 requested_mode,
                 can_rw,
@@ -2300,7 +2435,17 @@ pub(super) async fn execute_put_object(
         .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
         .transpose()
         .map_err(express_err_to_s3_error)?;
-    authorize_express_write_kms(context, &envelope, &target.bucket_name, requested_sse, input.ssekms_key_id.as_deref()).await?;
+    let session_enc = resolve_request_session_encryption(context, &envelope, input.bucket.as_str()).await?;
+    authorize_express_write_kms(
+        context,
+        &envelope,
+        &target.bucket_name,
+        requested_sse,
+        input.ssekms_key_id.as_deref(),
+        input.bucket_key_enabled,
+        session_enc.as_ref(),
+    )
+    .await?;
 
     let (body, trailers, _body_lease) = read_express_body(input.body, Some(input.content_length)).await?;
     let body_len = body.len() as u64;
@@ -2528,11 +2673,7 @@ pub(super) async fn execute_get_object(
         .await
         .map_err(express_err_to_s3_error)?;
     let entry = &snapshot.entry;
-    if entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms
-        && let Some(key_id) = entry.kms_key_id.as_deref()
-    {
-        authorize_express_kms(&envelope, KmsAction::DecryptAction, key_id).await?;
-    }
+    authorize_directory_entry_kms_decrypt(&envelope, entry).await?;
 
     if let Some(304) = evaluate_read_preconditions(
         entry,
@@ -2987,7 +3128,17 @@ pub(super) async fn execute_create_multipart_upload(
         .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
         .transpose()
         .map_err(express_err_to_s3_error)?;
-    authorize_express_write_kms(context, &envelope, &target.bucket_name, requested_sse, input.ssekms_key_id.as_deref()).await?;
+    let session_enc = resolve_request_session_encryption(context, &envelope, input.bucket.as_str()).await?;
+    authorize_express_write_kms(
+        context,
+        &envelope,
+        &target.bucket_name,
+        requested_sse,
+        input.ssekms_key_id.as_deref(),
+        input.bucket_key_enabled,
+        session_enc.as_ref(),
+    )
+    .await?;
     let (checksum_alg, checksum_type, _) = extract_checksum_request(
         envelope.headers(),
         &HeaderMap::new(),
@@ -3003,7 +3154,6 @@ pub(super) async fn execute_create_multipart_upload(
             "SHA1 and SHA256 checksums only support COMPOSITE checksum type for multipart uploads"
         ));
     }
-    let session_enc = resolve_request_session_encryption(context, &envelope, input.bucket.as_str()).await?;
     let content_type = input.content_type.unwrap_or_else(|| "application/octet-stream".to_owned());
     let user_metadata: BTreeMap<String, String> = input.metadata.into_iter().collect();
     let (upload_id, eff_sse, eff_kms, eff_bkey) = ExpressUsecase::create_multipart_upload(
@@ -3050,7 +3200,13 @@ impl RecordedUpload for ExpressRecordedUpload {
     }
 }
 
-type ResolvedUploadMeta = (String, Option<ExpressChecksumAlgorithm>, Option<ExpressChecksumType>);
+struct ResolvedUploadMeta {
+    upload_id: String,
+    checksum_algorithm: Option<ExpressChecksumAlgorithm>,
+    checksum_type: Option<ExpressChecksumType>,
+    encryption_algorithm: DirectorySseAlgorithm,
+    kms_key_id: Option<String>,
+}
 
 async fn resolve_express_upload_meta(
     context: Option<&AppContext>,
@@ -3060,13 +3216,19 @@ async fn resolve_express_upload_meta(
     claim: &UploadIdClaim,
 ) -> S3Result<ResolvedUploadMeta> {
     ExpressUsecase::select_active_bucket(context, &target.bucket_name, |b| {
-        let id = resolve_upload_id_in_snapshot(&b.uploads, request_bucket, key, claim)?;
-        let (alg, ty) = b
+        let upload_id = resolve_upload_id_in_snapshot(&b.uploads, request_bucket, key, claim)?;
+        let (checksum_algorithm, checksum_type, encryption_algorithm, kms_key_id) = b
             .uploads
-            .get(&id)
-            .map(|u| (u.checksum_algorithm, u.checksum_type))
-            .unwrap_or((None, None));
-        Ok((id, alg, ty))
+            .get(&upload_id)
+            .map(|u| (u.checksum_algorithm, u.checksum_type, u.encryption_algorithm, u.kms_key_id.clone()))
+            .unwrap_or((None, None, DirectorySseAlgorithm::Aes256, None));
+        Ok(ResolvedUploadMeta {
+            upload_id,
+            checksum_algorithm,
+            checksum_type,
+            encryption_algorithm,
+            kms_key_id,
+        })
     })
     .await
     .map_err(express_err_to_s3_error)?
@@ -3081,7 +3243,7 @@ async fn resolve_express_upload_id(
 ) -> S3Result<String> {
     Ok(resolve_express_upload_meta(context, target, request_bucket, key, claim)
         .await?
-        .0)
+        .upload_id)
 }
 
 fn resolve_upload_id_in_snapshot(
@@ -3113,8 +3275,10 @@ pub(super) async fn execute_upload_part(
         .ok()
         .filter(|&n| (1..=10_000).contains(&n))
         .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
-    // Resolve upload existence BEFORE buffering up to 5 GiB of part payload.
-    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    // Resolve upload existence and enforce KMS GenerateDataKey BEFORE buffering up to 5 GiB of part payload.
+    let upload_meta = resolve_express_upload_meta(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    authorize_express_upload_kms(&envelope, upload_meta.encryption_algorithm, upload_meta.kms_key_id.as_deref()).await?;
+    let upload_id = upload_meta.upload_id;
     let (body, trailers, _body_lease) = read_express_body(input.body, Some(input.content_length)).await?;
     let (algorithm, _, expected_cs) =
         extract_checksum_request(envelope.headers(), &trailers, input.checksum_algorithm.as_ref().map(|a| a.as_str()), None)?;
@@ -3213,8 +3377,12 @@ pub(super) async fn execute_complete_multipart_upload(
         ..Default::default()
     };
 
-    let (upload_id, upload_alg, upload_ty) =
-        resolve_express_upload_meta(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    let ResolvedUploadMeta {
+        upload_id,
+        checksum_algorithm: upload_alg,
+        checksum_type: upload_ty,
+        ..
+    } = resolve_express_upload_meta(context, target, &input.bucket, &input.key, &input.upload_id).await?;
     if let Some(alg) = upload_alg {
         let default_ty = if alg.supports_full_object_combine() {
             ExpressChecksumType::FullObject
@@ -3542,9 +3710,7 @@ pub(super) async fn execute_copy_object(
     authorize_copy_source_for_directory_dest(context, &mut envelope, dest_target, input.bucket.as_str(), source).await?;
 
     let (principal, _, _, _) = caller_principal(&envelope);
-    let payload = ExpressUsecase::read_copy_source_bytes(context, source.bucket, source.key, source.version_id, None, &principal)
-        .await
-        .map_err(express_err_to_s3_error)?;
+    let payload = read_authorized_copy_source_bytes(context, &envelope, source, None, &principal).await?;
     let copy_source_version_id = payload.source_version_id.or_else(|| source.version_id.map(str::to_owned));
 
     evaluate_copy_source_preconditions(
@@ -3576,12 +3742,15 @@ pub(super) async fn execute_copy_object(
         .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
         .transpose()
         .map_err(express_err_to_s3_error)?;
+    let session_enc = resolve_request_session_encryption(context, &envelope, input.bucket.as_str()).await?;
     authorize_express_write_kms(
         context,
         &envelope,
         &dest_target.bucket_name,
         requested_sse,
         input.ssekms_key_id.as_deref(),
+        input.bucket_key_enabled,
+        session_enc.as_ref(),
     )
     .await?;
     let checksum_alg = input
@@ -3660,17 +3829,20 @@ pub(super) async fn execute_copy_from_directory_to_general(
     use crate::storage_api::server::directory_copy::{ObjectIO, StoragePutObjReader};
 
     let (principal, _, _, _) = caller_principal(&envelope);
-    let (entry, bytes) = ExpressUsecase::get_object(context, &source_target.bucket_name, source_key, None, &principal)
+    let snapshot = ExpressUsecase::read_snapshot(context, &source_target.bucket_name, source_key)
         .await
         .map_err(express_err_to_s3_error)?;
+    authorize_directory_entry_kms_decrypt(&envelope, &snapshot.entry).await?;
     evaluate_copy_source_preconditions(
-        &entry.etag,
-        entry.last_modified_unix,
+        &snapshot.entry.etag,
+        snapshot.entry.last_modified_unix,
         input.copy_source_if_match.as_deref(),
         input.copy_source_if_none_match.as_deref(),
         input.copy_source_if_modified_since.as_ref().map(|t| t.secs()),
         input.copy_source_if_unmodified_since.as_ref().map(|t| t.secs()),
     )?;
+    let bytes = snapshot.collect(None, &principal).await.map_err(express_err_to_s3_error)?;
+    let entry = snapshot.entry;
 
     let store = current_object_store_handle_for_context(context)
         .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
@@ -3762,17 +3934,19 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     let upload_id = resolved_id.id().to_owned();
 
     let (principal, _, _, _) = caller_principal(&envelope);
-    let (entry, bytes) = ExpressUsecase::get_object(context, &source_target.bucket_name, source_key, range, &principal)
+    let snapshot = ExpressUsecase::read_snapshot(context, &source_target.bucket_name, source_key)
         .await
         .map_err(express_err_to_s3_error)?;
+    authorize_directory_entry_kms_decrypt(&envelope, &snapshot.entry).await?;
     evaluate_copy_source_preconditions(
-        &entry.etag,
-        entry.last_modified_unix,
+        &snapshot.entry.etag,
+        snapshot.entry.last_modified_unix,
         input.copy_source_if_match.as_deref(),
         input.copy_source_if_none_match.as_deref(),
         input.copy_source_if_modified_since.as_ref().map(|t| t.secs()),
         input.copy_source_if_unmodified_since.as_ref().map(|t| t.secs()),
     )?;
+    let bytes = snapshot.collect(range, &principal).await.map_err(express_err_to_s3_error)?;
     let mut reader = StoragePutObjReader::from_vec(bytes);
     let part_info = store
         .put_object_part(input.bucket.as_str(), input.key.as_str(), &upload_id, part_num, &mut reader, &dst_opts)
@@ -3824,17 +3998,16 @@ pub(super) async fn execute_upload_part_copy(
         .filter(|&n| (1..=10_000).contains(&n))
         .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
 
-    // Resolve destination upload ID BEFORE authorizing/buffering up to 5 GiB of copy source bytes.
-    let upload_id = resolve_express_upload_id(context, dest_target, &input.bucket, &input.key, &input.upload_id).await?;
+    // Resolve destination upload ID & enforce destination KMS GenerateDataKey BEFORE authorizing/buffering up to 5 GiB of copy source bytes.
+    let upload_meta = resolve_express_upload_meta(context, dest_target, &input.bucket, &input.key, &input.upload_id).await?;
+    authorize_express_upload_kms(&envelope, upload_meta.encryption_algorithm, upload_meta.kms_key_id.as_deref()).await?;
+    let upload_id = upload_meta.upload_id;
     authorize_copy_source_for_directory_dest(context, &mut envelope, dest_target, input.bucket.as_str(), source).await?;
 
     let (principal, _, _, _) = caller_principal(&envelope);
     let range = parse_copy_source_range(input.copy_source_range.as_deref())?;
 
-    let payload =
-        ExpressUsecase::read_copy_source_bytes(context, source.bucket, source.key, source.version_id, range, &principal)
-            .await
-            .map_err(express_err_to_s3_error)?;
+    let payload = read_authorized_copy_source_bytes(context, &envelope, source, range, &principal).await?;
     let copy_source_version_id = payload.source_version_id.or_else(|| source.version_id.map(str::to_owned));
     evaluate_copy_source_preconditions(
         &payload.etag,
