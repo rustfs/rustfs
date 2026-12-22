@@ -1463,7 +1463,9 @@ impl SetDisks {
             }
         };
         let metadata_fanout_complete = metadata_read.is_complete();
-        let metadata_read_needs_repair = !opts.suppress_read_repair && metadata_read.has_disk_error();
+        // Keep the original cache exclusion even when only admission failed.
+        let bypass_error_snapshot = !opts.suppress_read_repair && metadata_read.has_disk_error();
+        let observed_disk_failure = bypass_error_snapshot && metadata_read.has_repair_evidence();
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
@@ -1652,7 +1654,17 @@ impl SetDisks {
             && allow_early_stop
             && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
             && late_materialization_candidate_is_safe(&fi);
-        let mut snapshot = if metadata_read_needs_repair {
+        // A returning drive can answer successfully with an older version.
+        // Unlike a busy or cancelled slot, its exclusion by quorum selection
+        // is positive repair evidence even if no shard reader was opened.
+        let stale_replica = !opts.suppress_read_repair
+            && op_online_disks.iter().enumerate().any(|(i, selected)| {
+                selected.is_none()
+                    && disks[i].is_some()
+                    && errs[i].is_none()
+                    && super::file_info_is_valid_for_metadata(&parts_metadata[i])
+            });
+        let mut snapshot = if observed_disk_failure || stale_replica {
             let version_id = resolved_read_repair_version_id(&fi, opts.version_id.as_deref());
             let has_metadata_corruption = errs.iter().any(|err| {
                 matches!(
@@ -1684,6 +1696,7 @@ impl SetDisks {
             snapshot.set_verified_inline_body(verified_inline_body);
             snapshot
         } else if use_metadata_cache
+            && !bypass_error_snapshot
             && (metadata_fanout_complete
                 || condition_stopped
                 || (read_data
@@ -2896,7 +2909,7 @@ impl SetDisks {
                 "Shard availability check"
             );
 
-            if !suppress_read_repair && missing_shards > 0 && available_shards >= erasure.data_shards {
+            if !suppress_read_repair && reader_setup.shard_open_failed && available_shards >= erasure.data_shards {
                 // We have missing shards but enough to read - trigger background heal
                 debug!(
                     bucket,
@@ -3350,8 +3363,7 @@ impl SetDisks {
                     quorum_window_bytes,
                 );
 
-                let missing_shards = reader_setup.completed_failed_shards();
-                if !suppress_read_repair && missing_shards > 0 && available_shards >= erasure.data_shards {
+                if !suppress_read_repair && reader_setup.shard_open_failed && available_shards >= erasure.data_shards {
                     let version_id = fi.version_id.as_ref().map(ToString::to_string);
                     submit_read_repair_heal(
                         bucket,
@@ -5524,6 +5536,66 @@ mod metadata_cache_tests {
             get_object_metadata_cache_request_bypass_reason("bucket", &opts, true),
             Some(GET_METADATA_CACHE_REASON_RAW_DATA_MOVEMENT_READ)
         );
+    }
+
+    #[test]
+    fn stale_metadata_after_overwrite_requests_read_repair() {
+        use crate::object_api::{PutObjReader, WriteCompletion};
+        use crate::storage_api_contracts::object::ObjectIO;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let recorder = crate::test_metrics::CapturingRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                let (dirs, set) = crate::ecstore_validation_blackbox::make_local_set_disks_with_ctx(4, 2, ctx).await;
+                let bucket = format!("stale-{}", Uuid::new_v4());
+                let object = "overwrite";
+                for disk in set.disks.read().await.iter().flatten() {
+                    disk.make_volume(&bucket).await.expect("bucket");
+                }
+                let opts = ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                };
+                let path = dirs[0].path().join(&bucket).join(object).join("xl.meta");
+                set.put_object(&bucket, object, &mut PutObjReader::from_vec(vec![1; 1024]), &opts)
+                    .await
+                    .expect("first put");
+                let stale = tokio::fs::read(&path).await.expect("older metadata");
+                let written = set
+                    .put_object(&bucket, object, &mut PutObjReader::from_vec(vec![2; 2048]), &opts)
+                    .await
+                    .expect("overwrite");
+                tokio::fs::write(path, stale).await.expect("restore stale drive");
+                let version = written.version_id.map(|id| id.to_string());
+                let reservation = reserve_read_repair_heal(&bucket, object, version.as_deref(), 0, 0)
+                    .await
+                    .expect("reservation");
+                let lookup = set
+                    .get_object_fileinfo(
+                        &bucket,
+                        object,
+                        &ObjectOptions {
+                            include_part_checksums: true,
+                            ..Default::default()
+                        },
+                        true,
+                        false,
+                    )
+                    .await
+                    .expect("latest quorum");
+                assert_eq!(lookup.fi().size, 2048);
+                assert_eq!(
+                    recorder.counter_value("rustfs_heal_read_repair_dedup_total", &[("reason", "duplicate")]),
+                    1
+                );
+                release_read_repair_heal_reservation(&reservation).await;
+            })
+        });
     }
 
     #[test]
@@ -9648,9 +9720,10 @@ mod tests {
     #[tokio::test]
     async fn codec_streaming_fileinfo_builds_lazy_multipart_reader_from_inline_shards() {
         let part_data = b"abcdefgh";
-        let erasure = coding::Erasure::new(4, 2, part_data.len());
+        // Each part crosses a padded block boundary. The eighth byte must come from the next block (#10777).
+        let erasure = coding::Erasure::new(4, 2, 7);
         let mut fi = codec_streaming_test_fileinfo(16, 2);
-        fi.erasure.block_size = part_data.len();
+        fi.erasure.block_size = erasure.block_size;
         fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
         for part in &mut fi.parts {
             part.size = part_data.len();
@@ -9771,11 +9844,15 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn mid_size_reader_restores_plain_objects_without_duplex() {
-        for size in [256_usize * 1024, 1024_usize * 1024] {
+        for (size, block_size) in [
+            (256_usize * 1024, 1024 * 1024),
+            (1024 * 1024, 1024 * 1024),
+            (256 * 1024, 128 * 1024 - 1),
+        ] {
             let payload = (0..size)
                 .map(|index| u8::try_from(index % 251).expect("pattern byte fits u8"))
                 .collect::<Vec<_>>();
-            let erasure = coding::Erasure::new(4, 2, 1024 * 1024);
+            let erasure = coding::Erasure::new(4, 2, block_size);
             let mut fi = codec_streaming_test_fileinfo(i64::try_from(size).expect("test size fits i64"), 1);
             fi.erasure.block_size = erasure.block_size;
             fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
@@ -10682,14 +10759,19 @@ mod tests {
     }
 
     async fn codec_streaming_inline_files(erasure: &coding::Erasure, part_data: &[u8]) -> Vec<FileInfo> {
-        let shards = erasure.encode_data(part_data).expect("test part should encode");
         let distribution = (1..=erasure.total_shard_count()).collect::<Vec<_>>();
-        let mut files = Vec::with_capacity(shards.len());
+        let mut writers = (0..erasure.total_shard_count())
+            .map(|_| BitrotWriter::new(Cursor::new(Vec::new()), erasure.shard_size(), HashAlgorithm::HighwayHash256S))
+            .collect::<Vec<_>>();
+        for block in part_data.chunks(erasure.block_size) {
+            let shards = erasure.encode_data(block).expect("test block should encode");
+            for (writer, shard) in writers.iter_mut().zip(shards) {
+                writer.write(&shard).await.expect("test shard should write with bitrot hash");
+            }
+        }
 
-        for shard in shards {
-            let mut writer = BitrotWriter::new(Cursor::new(Vec::new()), erasure.shard_size(), HashAlgorithm::HighwayHash256S);
-            writer.write(&shard).await.expect("test shard should write with bitrot hash");
-
+        let mut files = Vec::with_capacity(writers.len());
+        for writer in writers {
             let mut fi = FileInfo::new(CODEC_STREAMING_TEST_OBJECT, erasure.data_shards, erasure.parity_shards);
             fi.volume = CODEC_STREAMING_TEST_BUCKET.to_string();
             fi.name = CODEC_STREAMING_TEST_OBJECT.to_string();
