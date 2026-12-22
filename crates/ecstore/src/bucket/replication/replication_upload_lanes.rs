@@ -22,7 +22,7 @@
 //! the fast one.
 
 use super::replication_logging::{LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
-use crate::bucket::endpoint_upload_slots::UploadClaim;
+use crate::bucket::endpoint_upload_slots::{EndpointUploadSlots, UploadClaims};
 use futures::future::BoxFuture;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,9 +31,9 @@ use tracing::error;
 
 const EVENT_REPLICATION_UPLOAD_LANE_TASK_FAILED: &str = "replication_upload_lane_task_failed";
 
-/// Keys one lane runs at once. It only has to keep the endpoint's slots busy:
-/// workers start an operation themselves whenever the cap has room.
-const LANE_CONCURRENCY: usize = 32;
+/// Keys a lane runs beyond the slots of its tightest endpoint, so that uploads
+/// always wait there to take over a slot that becomes free.
+const LANE_SPARE: usize = 32;
 
 /// Operations one lane holds. Past this the worker waits for room, which fills
 /// its queue and sends further work to the MRF journal like any other backlog.
@@ -46,10 +46,10 @@ pub(super) type ObjectKey = (String, String);
 pub(super) type LaneId = Arc<[String]>;
 
 pub(super) enum Admission {
-    /// Run now. The claims are held until the operation is done.
-    Run(Vec<UploadClaim>),
-    /// An endpoint of the lane has no slot to spare.
-    Park(LaneId),
+    /// Run now, with a share of every endpoint's cap.
+    Run(UploadClaims),
+    /// One of these endpoints, sorted by name, has no slot to spare.
+    Park(Vec<Arc<EndpointUploadSlots>>),
 }
 
 pub(super) trait LaneOperation: Send + 'static {
@@ -70,9 +70,17 @@ struct KeyQueue<T> {
 }
 
 struct Lane {
+    endpoints: Vec<Arc<EndpointUploadSlots>>,
     ready: VecDeque<ObjectKey>,
     running: usize,
     room: Arc<Semaphore>,
+}
+
+impl Lane {
+    fn concurrency(&self) -> usize {
+        let limit = self.endpoints.iter().map(|slots| slots.limit()).min();
+        limit.unwrap_or_default().saturating_add(LANE_SPARE)
+    }
 }
 
 struct State<T> {
@@ -115,30 +123,27 @@ impl<T: LaneOperation> UploadLanes<T> {
     /// An operation on a key that already has one parked or running in a lane is
     /// parked behind it, whatever it needs: one worker used to run them in that
     /// order. Waits only while the lane is full.
-    pub(super) async fn submit(self: &Arc<Self>, operation: T) -> Option<(T, Vec<UploadClaim>)> {
+    pub(super) async fn submit(self: &Arc<Self>, operation: T) -> Option<(T, UploadClaims)> {
         let key = operation.key();
         loop {
-            let occupied = self.lock().keys.get(&key).map(|queue| Arc::clone(&queue.lane));
+            let occupied = {
+                let state = self.lock();
+                state.keys.get(&key).and_then(|queue| {
+                    let lane = state.lanes.get(&queue.lane)?;
+                    Some((Arc::clone(&queue.lane), Arc::clone(&lane.room)))
+                })
+            };
             let behind_key = occupied.is_some();
-            let lane_id = match occupied {
-                Some(lane_id) => lane_id,
+            let (lane_id, room) = match occupied {
+                Some(occupied) => occupied,
                 None => match operation.admission().await {
                     Admission::Run(claims) => return Some((operation, claims)),
-                    Admission::Park(lane_id) => lane_id,
+                    Admission::Park(endpoints) => self.lane(endpoints),
                 },
-            };
-            let room = {
-                let mut state = self.lock();
-                let lane = state.lanes.entry(Arc::clone(&lane_id)).or_insert_with(|| Lane {
-                    ready: VecDeque::new(),
-                    running: 0,
-                    room: Arc::new(Semaphore::new(self.capacity)),
-                });
-                Arc::clone(&lane.room)
             };
             // Acquiring fails only on a closed semaphore, and these are never closed.
             let Ok(room) = room.acquire_owned().await else {
-                return Some((operation, Vec::new()));
+                return Some((operation, UploadClaims::default()));
             };
 
             let mut state = self.lock();
@@ -165,11 +170,26 @@ impl<T: LaneOperation> UploadLanes<T> {
         }
     }
 
+    /// The lane for `endpoints` and its room for parked operations.
+    fn lane(&self, endpoints: Vec<Arc<EndpointUploadSlots>>) -> (LaneId, Arc<Semaphore>) {
+        let lane_id: LaneId = endpoints.iter().map(|slots| slots.endpoint().to_string()).collect();
+        let mut state = self.lock();
+        let lane = state.lanes.entry(Arc::clone(&lane_id)).or_insert_with(|| Lane {
+            endpoints: Vec::new(),
+            ready: VecDeque::new(),
+            running: 0,
+            room: Arc::new(Semaphore::new(self.capacity)),
+        });
+        // An endpoint gets new slots after its last target was removed.
+        lane.endpoints = endpoints;
+        (lane_id, Arc::clone(&lane.room))
+    }
+
     fn start_ready(self: &Arc<Self>, state: &mut State<T>, lane_id: &LaneId) {
         let Some(lane) = state.lanes.get_mut(lane_id) else {
             return;
         };
-        while lane.running < LANE_CONCURRENCY
+        while lane.running < lane.concurrency()
             && let Some(key) = lane.ready.pop_front()
         {
             lane.running += 1;
@@ -215,12 +235,13 @@ impl<T: LaneOperation> UploadLanes<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bucket::endpoint_upload_slots::EndpointUploadSlots;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::mpsc;
 
     const WAIT: Duration = Duration::from_secs(60);
+    /// Keys that a lane to an endpoint with one slot runs at once.
+    const ONE_SLOT_CONCURRENCY: usize = LANE_SPARE + 1;
 
     /// Uploads to `endpoints`, or needs no slot when there are none.
     struct Operation {
@@ -236,14 +257,9 @@ mod tests {
 
         fn admission(&self) -> BoxFuture<'_, Admission> {
             Box::pin(async move {
-                match self
-                    .endpoints
-                    .iter()
-                    .map(EndpointUploadSlots::try_claim)
-                    .collect::<Option<Vec<_>>>()
-                {
+                match UploadClaims::try_new(&self.endpoints) {
                     Some(claims) => Admission::Run(claims),
-                    None => Admission::Park(self.endpoints.iter().map(|slots| slots.endpoint().to_string()).collect()),
+                    None => Admission::Park(self.endpoints.clone()),
                 }
             })
         }
@@ -298,7 +314,7 @@ mod tests {
             .submit(operation("to-fast", "c", &[&fast]))
             .await
             .expect("the other endpoint has a slot, so the worker runs it");
-        assert_eq!(claims.len(), 1);
+        assert!(claims.share(Some(&fast)).is_some());
         assert!(
             lanes.submit(operation("no-upload", "d", &[])).await.is_some(),
             "an operation that uploads nothing needs no slot"
@@ -349,7 +365,7 @@ mod tests {
         let slot = slow.acquire().await.expect("the only slot");
 
         // Fill the lane's tasks, which leaves its one place for a parked operation.
-        for index in 0..LANE_CONCURRENCY {
+        for index in 0..ONE_SLOT_CONCURRENCY {
             let submit = lanes.submit(operation("running", &format!("running-{index}"), &[&slow]));
             assert!(tokio::time::timeout(WAIT, submit).await.expect("the lane has room").is_none());
         }
@@ -367,14 +383,23 @@ mod tests {
             "the operation is parked once there is room"
         );
         let mut finished = Vec::new();
-        for _ in 0..LANE_CONCURRENCY + 2 {
+        for _ in 0..ONE_SLOT_CONCURRENCY + 2 {
             finished.push(next(&mut reports).await);
         }
         assert!(finished.contains(&"parked") && finished.contains(&"blocked"));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_lane_runs_a_bounded_number_of_keys() {
+    async fn a_lane_keeps_the_slots_of_its_tightest_endpoint_busy() {
+        for (limits, expected) in [(vec![1], 33), (vec![100], 132), (vec![100, 4], 36)] {
+            assert_eq!(peak_of_lane_to(&limits).await, expected, "{limits:?}");
+        }
+    }
+
+    /// The most operations that a lane to endpoints with `limits` ran at once
+    /// while it drained a backlog.
+    async fn peak_of_lane_to(limits: &[usize]) -> usize {
+        const BACKLOG: usize = 400;
         let peak = Arc::new(AtomicUsize::new(0));
         let running = Arc::new(AtomicUsize::new(0));
         let (finished, mut reports) = mpsc::unbounded_channel();
@@ -390,20 +415,26 @@ mod tests {
                 })
             }
         });
-        let slow = endpoint("slow", 1);
-        let _running = slow.try_claim().expect("claims the cap");
-        for index in 0..LANE_CONCURRENCY * 3 {
+        let endpoints: Vec<_> = limits.iter().map(|limit| endpoint(&limit.to_string(), *limit)).collect();
+        let targets: Vec<_> = endpoints.iter().collect();
+        // The workers' operations claim every share, and are done long before the backlog is.
+        let claimed: Vec<_> = endpoints
+            .iter()
+            .flat_map(|slots| (0..slots.limit()).map(|_| slots.claim()))
+            .collect();
+        for index in 0..BACKLOG {
             assert!(
                 lanes
-                    .submit(operation("parked", &index.to_string(), &[&slow]))
+                    .submit(operation("parked", &index.to_string(), &targets))
                     .await
                     .is_none()
             );
         }
-        for _ in 0..LANE_CONCURRENCY * 3 {
+        drop(claimed);
+        for _ in 0..BACKLOG {
             next(&mut reports).await;
         }
-        assert_eq!(peak.load(Ordering::SeqCst), LANE_CONCURRENCY);
+        peak.load(Ordering::SeqCst)
     }
 
     #[tokio::test(start_paused = true)]
@@ -411,17 +442,17 @@ mod tests {
         let (lanes, mut reports) = reporting_lanes(LANE_CAPACITY);
         let slow = endpoint("slow", 1);
         let _running = slow.try_claim().expect("claims the cap");
-        for index in 0..LANE_CONCURRENCY {
+        for index in 0..ONE_SLOT_CONCURRENCY {
             let object = format!("panics-{index}");
             assert!(lanes.submit(operation("panics", &object, &[&slow])).await.is_none());
             assert!(lanes.submit(operation("behind", &object, &[])).await.is_none());
         }
         assert!(lanes.submit(operation("next key", "next", &[&slow])).await.is_none());
         let mut finished = Vec::new();
-        for _ in 0..LANE_CONCURRENCY + 1 {
+        for _ in 0..ONE_SLOT_CONCURRENCY + 1 {
             finished.push(next(&mut reports).await);
         }
-        assert_eq!(finished.iter().filter(|name| **name == "behind").count(), LANE_CONCURRENCY);
+        assert_eq!(finished.iter().filter(|name| **name == "behind").count(), ONE_SLOT_CONCURRENCY);
         assert!(finished.contains(&"next key"));
     }
 }
