@@ -147,6 +147,46 @@ impl Intercept for ExpressControlHostInterceptor {
     }
 }
 
+#[derive(Debug)]
+struct ExpressZonalHostInterceptor {
+    bucket: &'static str,
+    zone_id: &'static str,
+}
+
+impl Intercept for ExpressZonalHostInterceptor {
+    fn name(&self) -> &'static str {
+        "express-zonal-host"
+    }
+
+    fn modify_before_signing(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let req = context.request_mut();
+        let host = format!("{}.s3express-{}.us-east-1.amazonaws.com", self.bucket, self.zone_id);
+        req.headers_mut().insert("host", host);
+        let bucket_prefix = format!("/{}", self.bucket);
+        let current_uri = req.uri().to_owned();
+        if let Some(scheme_end) = current_uri.find("://")
+            && let Some(path_rel) = current_uri[scheme_end + 3..].find('/')
+        {
+            let path_start = scheme_end + 3 + path_rel;
+            let (origin, path_and_query) = current_uri.split_at(path_start);
+            if let Some(rest) = path_and_query.strip_prefix(&bucket_prefix) {
+                let rewritten = if rest.is_empty() || rest.starts_with('?') {
+                    format!("{origin}/{rest}")
+                } else {
+                    format!("{origin}{rest}")
+                };
+                req.set_uri(rewritten)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn create_directory_bucket(client: &Client, bucket: &str, zone: &str) {
     let cfg = CreateBucketConfiguration::builder()
         .location(
@@ -374,6 +414,10 @@ fn rename_object<'a>(client: &'a Client, _bucket: &'a str) -> BoxFuture<'a, Outc
                 .rename_source(RENAME_SRC_KEY)
                 .customize()
                 .config_override(disable_express_auto_session())
+                .interceptor(ExpressZonalHostInterceptor {
+                    bucket: MATRIX_BUCKET,
+                    zone_id: MATRIX_ZONE_ID,
+                })
                 .send()
                 .await,
         )
@@ -642,6 +686,10 @@ async fn verify_adapter_route_floors_controls_and_session_mode(server: RustFSSer
             .rename_source("readable.txt")
             .customize()
             .config_override(disable_express_auto_session())
+            .interceptor(ExpressZonalHostInterceptor {
+                bucket: LIVE_DIR,
+                zone_id: MATRIX_ZONE_ID,
+            })
             .send()
             .await,
     )
@@ -1747,6 +1795,371 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         fed_ctrl_body.contains("ListAccessPointsForDirectoryBucketsResult"),
         "expected S3 Control XML payload: {fed_ctrl_body}"
     );
+
+    // 10. Boundary intersection & parent Principal Deny enforcement on live Express stack:
+    //     (a) Scoped SA, STS session, and bounded federated SA MUST NOT escape sessionPolicy /
+    //         FEDERATED_POLICY_BOUNDARY_CLAIM via a directory bucket policy `Allow *`.
+    //     (b) Inherited SA and STS session MUST NOT bypass explicit parent `Principal` `Deny`
+    //         in either a directory bucket policy or a directory Access Point policy.
+    let bp_allow_all = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "AWS": ["*"] },
+            "Action": ["s3express:CreateSession"],
+            "Resource": [&dir_arn]
+        }]
+    })
+    .to_string();
+    root.put_bucket_policy()
+        .bucket(KMS_DIR)
+        .policy(bp_allow_all)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("attach Allow * directory bucket policy");
+
+    let narrow_session_pol = rustfs_policy::policy::Policy::parse_config(
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": ["s3express:ListAllMyDirectoryBuckets"],
+                "Resource": ["*"]
+            }]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("narrow session policy");
+    let (narrow_sa, _) = iam
+        .new_service_account(
+            "parentkmsuser",
+            None,
+            rustfs_iam::sys::NewServiceAccountOpts {
+                session_policy: Some(narrow_session_pol.clone()),
+                access_key: "narrowsa01".to_owned(),
+                secret_key: USER_SECRET_KEY.to_owned(),
+                name: None,
+                description: None,
+                expiration: None,
+                allow_site_replicator_account: false,
+                claims: None,
+                status: None,
+            },
+        )
+        .await
+        .expect("create narrow scoped SA");
+    let narrow_sa_client = s3_client(&endpoint, &narrow_sa.access_key, USER_SECRET_KEY);
+    let narrow_sa_err = outcome(
+        narrow_sa_client
+            .create_session()
+            .bucket(KMS_DIR)
+            .session_mode(SessionMode::ReadWrite)
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("scoped SA excluding CreateSession must not escape via directory bucket policy");
+    assert_eq!(narrow_sa_err.status, Some(403));
+    assert_eq!(narrow_sa_err.code.as_deref(), Some("AccessDenied"));
+
+    // Bounded federated SA carrying x-rustfs-internal-federated-boundary excluding CreateSession.
+    let narrow_boundary_b64 =
+        base64_simd::URL_SAFE_NO_PAD.encode_to_string(serde_json::to_vec(&narrow_session_pol).expect("serialize boundary"));
+    let bounded_fed_claims = std::collections::HashMap::from([
+        ("iss".to_owned(), serde_json::json!("rustfs-oidc")),
+        ("oidc_provider".to_owned(), serde_json::json!("test-idp")),
+        ("sub".to_owned(), serde_json::json!("oidc-subject-bounded")),
+        ("x-rustfs-internal-oidc-virtual-parent".to_owned(), serde_json::json!(virtual_parent)),
+        ("x-rustfs-internal-federated-policy".to_owned(), serde_json::json!(true)),
+        ("policy".to_owned(), serde_json::json!("fed-express-pol")),
+        ("x-rustfs-internal-federated-boundary".to_owned(), serde_json::json!(narrow_boundary_b64)),
+    ]);
+    let (bounded_fed_sa, _) = iam
+        .new_service_account(
+            virtual_parent,
+            None,
+            rustfs_iam::sys::NewServiceAccountOpts {
+                session_policy: None,
+                access_key: "boundedfedsa01".to_owned(),
+                secret_key: USER_SECRET_KEY.to_owned(),
+                name: None,
+                description: None,
+                expiration: None,
+                allow_site_replicator_account: false,
+                claims: Some(bounded_fed_claims),
+                status: None,
+            },
+        )
+        .await
+        .expect("create bounded federated SA");
+    let bounded_fed_client = s3_client(&endpoint, &bounded_fed_sa.access_key, USER_SECRET_KEY);
+    let bounded_fed_err = outcome(
+        bounded_fed_client
+            .create_session()
+            .bucket(KMS_DIR)
+            .session_mode(SessionMode::ReadWrite)
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("bounded federated SA must not escape FEDERATED_POLICY_BOUNDARY_CLAIM via bucket policy");
+    assert_eq!(bounded_fed_err.status, Some(403));
+    assert_eq!(bounded_fed_err.code.as_deref(), Some("AccessDenied"));
+
+    // STS session carrying narrow sessionPolicy excluding CreateSession (bound to parent's live sts_generation).
+    let root_creds = context.action_credentials().get().expect("root creds");
+    let sts_secret = root_creds.secret_key.as_str();
+    let parent_identity = iam
+        .check_key("parentkmsuser")
+        .await
+        .expect("lookup parentkmsuser")
+        .0
+        .expect("parentkmsuser exists");
+    let exp_ts = (time::OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp();
+    let mut narrow_sts_meta = std::collections::HashMap::from([
+        ("parent".to_owned(), serde_json::json!("parentkmsuser")),
+        ("exp".to_owned(), serde_json::json!(exp_ts)),
+        (rustfs_iam::sys::SESSION_POLICY_NAME.to_owned(), serde_json::json!(narrow_boundary_b64)),
+    ]);
+    let mut narrow_sts =
+        rustfs_policy::auth::get_new_credentials_with_metadata(&narrow_sts_meta, sts_secret).expect("mint narrow STS");
+    narrow_sts.parent_user = "parentkmsuser".to_owned();
+    iam.set_temp_user_from_parent(&narrow_sts, &parent_identity.credentials)
+        .await
+        .expect("store narrow STS");
+    let narrow_sts_client = aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::Config::builder()
+            .endpoint_url(&endpoint)
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .force_path_style(true)
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                &narrow_sts.access_key,
+                &narrow_sts.secret_key,
+                Some(narrow_sts.session_token.clone()),
+                None,
+                "sts-narrow",
+            ))
+            .build(),
+    );
+    let narrow_sts_err = outcome(
+        narrow_sts_client
+            .create_session()
+            .bucket(KMS_DIR)
+            .session_mode(SessionMode::ReadWrite)
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("STS session excluding CreateSession must not escape via directory bucket policy");
+    assert_eq!(narrow_sts_err.status, Some(403));
+    assert_eq!(narrow_sts_err.code.as_deref(), Some("AccessDenied"));
+
+    // Inherited SA and unbounded STS session of `parentkmsuser` MUST honor parent Principal Deny
+    // in BOTH directory bucket policy AND directory access point policy.
+    let (inherited_sa, _) = iam
+        .new_service_account(
+            "parentkmsuser",
+            None,
+            rustfs_iam::sys::NewServiceAccountOpts {
+                session_policy: None,
+                access_key: "inhersa01".to_owned(),
+                secret_key: USER_SECRET_KEY.to_owned(),
+                name: None,
+                description: None,
+                expiration: None,
+                allow_site_replicator_account: false,
+                claims: None,
+                status: None,
+            },
+        )
+        .await
+        .expect("create inherited SA");
+    let inherited_sa_client = s3_client(&endpoint, &inherited_sa.access_key, USER_SECRET_KEY);
+
+    narrow_sts_meta.remove(rustfs_iam::sys::SESSION_POLICY_NAME);
+    let mut open_sts =
+        rustfs_policy::auth::get_new_credentials_with_metadata(&narrow_sts_meta, sts_secret).expect("mint unbounded STS");
+    open_sts.parent_user = "parentkmsuser".to_owned();
+    iam.set_temp_user_from_parent(&open_sts, &parent_identity.credentials)
+        .await
+        .expect("store unbounded STS");
+    let open_sts_client = aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::Config::builder()
+            .endpoint_url(&endpoint)
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .force_path_style(true)
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                &open_sts.access_key,
+                &open_sts.secret_key,
+                Some(open_sts.session_token.clone()),
+                None,
+                "sts-open",
+            ))
+            .build(),
+    );
+
+    // Attach directory bucket policy explicitly denying `parentkmsuser`.
+    let bp_deny_parent = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny",
+            "Principal": { "AWS": ["parentkmsuser"] },
+            "Action": ["s3express:*"],
+            "Resource": [&dir_arn]
+        }]
+    })
+    .to_string();
+    root.put_bucket_policy()
+        .bucket(KMS_DIR)
+        .policy(bp_deny_parent)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("attach parent Deny directory bucket policy");
+
+    let sa_bp_deny = outcome(
+        inherited_sa_client
+            .create_session()
+            .bucket(KMS_DIR)
+            .session_mode(SessionMode::ReadWrite)
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("inherited SA must honor directory bucket policy Deny naming parent");
+    assert_eq!(sa_bp_deny.status, Some(403));
+    assert_eq!(sa_bp_deny.code.as_deref(), Some("AccessDenied"));
+
+    let sts_bp_deny = outcome(
+        open_sts_client
+            .create_session()
+            .bucket(KMS_DIR)
+            .session_mode(SessionMode::ReadWrite)
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("STS session must honor directory bucket policy Deny naming parent");
+    assert_eq!(sts_bp_deny.status, Some(403));
+    assert_eq!(sts_bp_deny.code.as_deref(), Some("AccessDenied"));
+
+    // Remove bucket policy -> positive control: both inherited SA and STS session now succeed.
+    root.delete_bucket_policy()
+        .bucket(KMS_DIR)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("delete directory bucket policy");
+    inherited_sa_client
+        .create_session()
+        .bucket(KMS_DIR)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("inherited SA succeeds once parent bucket Deny is removed");
+    open_sts_client
+        .create_session()
+        .bucket(KMS_DIR)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("STS session succeeds once parent bucket Deny is removed");
+
+    // Create a directory Access Point with an AP policy explicitly denying `parentkmsuser`.
+    let ap_name = format!("denyparentap--{MATRIX_ZONE_ID}--xa-s3");
+    let create_ap_xml: &'static [u8] = Box::leak(
+        format!("<CreateAccessPointRequest><Bucket>{KMS_DIR}</Bucket></CreateAccessPointRequest>")
+            .into_bytes()
+            .into_boxed_slice(),
+    );
+    let (ap_status, ap_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/v20180820/accesspoint/{ap_name}"),
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        create_ap_xml,
+    )
+    .await;
+    assert_eq!(ap_status, 200, "create directory AP: {ap_body}");
+    let ap_arn = format!("arn:aws:s3express:us-east-1:123456789012:accesspoint/{ap_name}");
+    let ap_policy_json = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Principal": { "AWS": ["*"] },
+                "Action": ["s3express:CreateSession"],
+                "Resource": [&ap_arn]
+            },
+            {
+                "Effect": "Deny",
+                "Principal": { "AWS": ["parentkmsuser"] },
+                "Action": ["s3express:*"],
+                "Resource": [&ap_arn]
+            }
+        ]
+    })
+    .to_string();
+    let put_ap_pol_xml: &'static [u8] = Box::leak(
+        format!("<PutAccessPointPolicyRequest><Policy>{ap_policy_json}</Policy></PutAccessPointPolicyRequest>")
+            .into_bytes()
+            .into_boxed_slice(),
+    );
+    let (ap_pol_status, ap_pol_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/v20180820/accesspoint/{ap_name}/policy"),
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        put_ap_pol_xml,
+    )
+    .await;
+    assert_eq!(ap_pol_status, 200, "put AP policy: {ap_pol_body}");
+
+    let sa_ap_deny = outcome(
+        inherited_sa_client
+            .create_session()
+            .bucket(&ap_name)
+            .session_mode(SessionMode::ReadWrite)
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("inherited SA must honor AP policy Deny naming parent");
+    assert_eq!(sa_ap_deny.status, Some(403));
+    assert_eq!(sa_ap_deny.code.as_deref(), Some("AccessDenied"));
+
+    let sts_ap_deny = outcome(
+        open_sts_client
+            .create_session()
+            .bucket(&ap_name)
+            .session_mode(SessionMode::ReadWrite)
+            .customize()
+            .config_override(disable_express_auto_session())
+            .send()
+            .await,
+    )
+    .expect_err("STS session must honor AP policy Deny naming parent");
+    assert_eq!(sts_ap_deny.status, Some(403));
+    assert_eq!(sts_ap_deny.code.as_deref(), Some("AccessDenied"));
 
     server.shutdown().await;
 }

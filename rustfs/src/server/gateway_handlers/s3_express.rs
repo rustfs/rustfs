@@ -30,7 +30,8 @@ use crate::app::express_usecase::{
     acquire_express_memory_lease, configured_account_id, express_err_to_s3_error, get_or_init_express_engine, now_unix_secs,
 };
 use crate::runtime_sources::{
-    AppContext, ServerContextSlot, current_iam_handle, current_object_store_handle_for_context, current_region,
+    AppContext, ServerContextSlot, current_action_credentials, current_iam_handle, current_object_store_handle_for_context,
+    current_region,
 };
 use crate::storage_api::server::directory_copy::{SseKmsPrincipal, SseKmsPrincipalExt as _};
 use crate::storage_api::server::http::access::ReqInfo;
@@ -772,6 +773,21 @@ fn envelope_secure_transport(envelope: &RequestEnvelope) -> bool {
         .unwrap_or_else(|| envelope.native_tls_transport().unwrap_or(false))
 }
 
+fn extract_directory_bucket_policy(
+    res: Result<(String, Option<String>), ExpressError>,
+) -> S3Result<Option<(String, BucketPolicy)>> {
+    match res {
+        Ok((arn, Some(policy_json))) => {
+            let policy = serde_json::from_str::<BucketPolicy>(&policy_json).map_err(|err| {
+                s3_error!(AccessDenied, "Stored directory bucket policy could not be parsed (failing closed): {err}")
+            })?;
+            Ok(Some((arn, policy)))
+        }
+        Ok((_, None)) | Err(ExpressError::NoSuchBucket(_)) => Ok(None),
+        Err(err) => Err(express_err_to_s3_error(err)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn authorize_express_iam(
     app_context: Option<&AppContext>,
@@ -787,12 +803,18 @@ pub(super) async fn authorize_express_iam(
     let Some(info) = envelope.req_info() else {
         return Err(s3_error!(AccessDenied, "Missing caller identity"));
     };
-    if info.is_owner {
-        return Ok(());
-    }
     let Some(cred) = info.cred.as_ref() else {
+        if info.is_owner {
+            return Ok(());
+        }
         return Err(s3_error!(AccessDenied, "Anonymous access is not allowed on S3 Express directory buckets"));
     };
+    let claims = cred.claims.clone().unwrap_or_default();
+    let is_direct_root =
+        info.is_owner && cred.parent_user.is_empty() && claims.is_empty() && !cred.is_service_account() && !cred.is_temp();
+    if is_direct_root {
+        return Ok(());
+    }
     let Some(iam) = current_iam_handle() else {
         return Err(s3_error!(AccessDenied, "IAM subsystem unavailable"));
     };
@@ -820,126 +842,60 @@ pub(super) async fn authorize_express_iam(
         ap_record.map(|ap| ap.arn.as_str()),
         session_mode,
     );
-    let claims = cred.claims.clone().unwrap_or_default();
 
-    // 1. Evaluate IAM explicit Deny first (IAM Deny ALWAYS overrides bucket/AP policy Allow!)
-    let iam_deny_args = Args {
-        account: &cred.access_key,
-        groups: &cred.groups,
-        action,
-        bucket: &canonical_target,
-        conditions: &conditions,
-        is_owner: false,
-        object,
-        claims: &claims,
-        deny_only: true,
+    // Load directory bucket policy fail-closed: only `NoSuchBucket` means no bucket policy exists;
+    // storage/sync/quorum errors or corrupt stored JSON must never drop an explicit Deny.
+    let bucket_policy_doc = if !bucket_name.is_empty() && bucket_name != "*" {
+        extract_directory_bucket_policy(
+            ExpressUsecase::get_bucket_settings(app_context, bucket_name)
+                .await
+                .map(|rec| (rec.arn, rec.policy_json)),
+        )?
+    } else {
+        None
     };
-    if !iam.is_allowed(&iam_deny_args).await {
-        return Err(s3_error!(AccessDenied, "Access Denied"));
-    }
 
-    let iam_allow_args = Args {
-        account: &cred.access_key,
-        groups: &cred.groups,
-        action,
-        bucket: &canonical_target,
-        conditions: &conditions,
-        is_owner: false,
-        object,
-        claims: &claims,
-        deny_only: false,
-    };
-    let iam_allowed = iam.is_allowed(&iam_allow_args).await;
-
-    // 2. Evaluate Directory Bucket Policy across ALL bucket-scoped actions (bidirectional Deny + CreateSession Allow).
-    //    Fail closed if a persisted policy cannot be parsed so a corrupt policy can never drop an explicit Deny.
-    let mut bp_denied = false;
-    let mut bp_allowed = false;
-    if !bucket_name.is_empty()
-        && bucket_name != "*"
-        && let Ok(bucket_rec) = ExpressUsecase::get_bucket_settings(app_context, bucket_name).await
-        && let Some(ref policy_json) = bucket_rec.policy_json
-    {
-        let policy = serde_json::from_str::<BucketPolicy>(policy_json).map_err(|err| {
-            s3_error!(AccessDenied, "Stored directory bucket policy could not be parsed (failing closed): {err}")
-        })?;
-        let bp_deny_args = rustfs_policy::policy::BucketPolicyArgs {
-            account: &cred.access_key,
-            groups: &cred.groups,
-            action,
-            bucket: &bucket_rec.arn,
-            conditions: &conditions,
-            is_owner: true, // evaluates Effect::Deny statements ONLY
-            object,
-        };
-        if !policy.is_allowed(&bp_deny_args).await {
-            bp_denied = true;
-        } else {
-            let bp_allow_args = rustfs_policy::policy::BucketPolicyArgs {
-                account: &cred.access_key,
-                groups: &cred.groups,
-                action,
-                bucket: &bucket_rec.arn,
-                conditions: &conditions,
-                is_owner: false,
-                object,
-            };
-            bp_allowed = policy.is_allowed(&bp_allow_args).await;
-        }
-    }
-    if bp_denied {
-        return Err(s3_error!(AccessDenied, "Access Denied by directory bucket policy"));
-    }
-
-    // 3. Evaluate Access Point Policy when addressed via a directory bucket Access Point!
-    //    Fail closed on corrupt persisted policy documents.
-    let mut has_ap_policy = false;
-    let mut ap_allowed = false;
-    if let Some(ap) = ap_record
+    let ap_policy_doc = if let Some(ap) = ap_record
         && let Some(ref ap_policy_json) = ap.policy_json
     {
         let ap_policy = serde_json::from_str::<BucketPolicy>(ap_policy_json)
             .map_err(|err| s3_error!(AccessDenied, "Stored access point policy could not be parsed (failing closed): {err}"))?;
-        has_ap_policy = true;
-        let ap_deny_args = rustfs_policy::policy::BucketPolicyArgs {
-            account: &cred.access_key,
-            groups: &cred.groups,
-            action,
-            bucket: &ap.arn,
-            conditions: &conditions,
-            is_owner: true, // evaluates Effect::Deny statements ONLY
-            object,
-        };
-        if !ap_policy.is_allowed(&ap_deny_args).await {
-            return Err(s3_error!(AccessDenied, "Access Denied by access point policy"));
-        }
-        let ap_allow_args = rustfs_policy::policy::BucketPolicyArgs {
-            account: &cred.access_key,
-            groups: &cred.groups,
-            action,
-            bucket: &ap.arn,
-            conditions: &conditions,
-            is_owner: false,
-            object,
-        };
-        ap_allowed = ap_policy.is_allowed(&ap_allow_args).await;
-    }
-
-    // 4. Combine decisions:
-    //    - Control-plane actions (`action != CreateSessionAction`) require IAM Allow (never solely granted by bucket policy).
-    //    - Data-plane `CreateSession` permits `iam_allowed || bp_allowed`.
-    //    - When accessed through an AP that has a policy, AP policy must also delegate (`ap_allowed`).
-    let ap_ok = !has_ap_policy || ap_allowed;
-    let allowed = if action == Action::S3ExpressAction(S3ExpressAction::CreateSessionAction) {
-        (iam_allowed || bp_allowed) && ap_ok
+        Some((ap.arn.as_str(), ap_policy))
     } else {
-        iam_allowed && ap_ok
+        None
     };
-    if allowed {
-        return Ok(());
-    }
 
-    Err(s3_error!(AccessDenied, "Access Denied"))
+    let root_ak = app_context
+        .and_then(|c| c.action_credentials().get())
+        .or_else(current_action_credentials)
+        .map(|r| r.access_key);
+    let is_federated_or_oidc = rustfs_iam::sys::is_rustfs_oidc_claims(&claims)
+        || rustfs_iam::sys::is_verified_federated_service_account(&claims, &cred.parent_user);
+    let is_owner = (info.is_owner
+        || root_ak.as_deref() == Some(cred.access_key.as_str())
+        || root_ak.as_deref() == Some(cred.parent_user.as_str()))
+        && !is_federated_or_oidc;
+
+    let iam_args = Args {
+        account: &cred.access_key,
+        groups: &cred.groups,
+        action,
+        bucket: &canonical_target,
+        conditions: &conditions,
+        is_owner,
+        object,
+        claims: &claims,
+        deny_only: false,
+    };
+    let bp_ref = bucket_policy_doc.as_ref().map(|(arn, pol)| (arn.as_str(), pol));
+    let ap_ref = ap_policy_doc.as_ref().map(|(arn, pol)| (*arn, pol));
+
+    match iam.is_allowed_with_express_policies(&iam_args, bp_ref, ap_ref).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(s3_error!(AccessDenied, "Access Denied")),
+        Err(rustfs_iam::error::Error::IamSysNotInitialized) => Err(s3_error!(ServiceUnavailable, "IAM subsystem unavailable")),
+        Err(_) => Err(s3_error!(AccessDenied, "Access Denied")),
+    }
 }
 
 type CallerSessionIdentity = (
@@ -4760,5 +4716,47 @@ mod projected_read_tests {
             .collect();
         assert_eq!(bk_values, vec!["true"]);
         assert!(encoded.headers.get("x-amz-checksum-sha512").is_none());
+    }
+
+    #[test]
+    fn directory_bucket_policy_lookup_fails_closed_on_storage_and_parse_errors() {
+        // 1. Missing bucket (`NoSuchBucket`) legitimately means no bucket policy exists yet.
+        assert!(
+            extract_directory_bucket_policy(Err(ExpressError::NoSuchBucket("dir--use1-az4--x-s3".into())))
+                .expect("NoSuchBucket must map to Ok(None)")
+                .is_none()
+        );
+
+        // 2. Transient quorum/sync/storage errors MUST fail closed rather than dropping explicit Deny.
+        let unavailable = extract_directory_bucket_policy(Err(ExpressError::ServiceUnavailable("quorum lost".into())))
+            .expect_err("ServiceUnavailable must fail closed");
+        assert_eq!(unavailable.code(), &S3ErrorCode::ServiceUnavailable);
+
+        let internal = extract_directory_bucket_policy(Err(ExpressError::InternalError("metadata read error".into())))
+            .expect_err("InternalError must fail closed");
+        assert_eq!(internal.code(), &S3ErrorCode::InternalError);
+
+        // 3. Corrupt stored policy JSON MUST fail closed with AccessDenied.
+        let bucket_arn = "arn:aws:s3express:us-east-1:123456789012:bucket/dir--use1-az4--x-s3".to_owned();
+        let corrupt = extract_directory_bucket_policy(Ok((bucket_arn.clone(), Some("{not-valid-json".to_owned()))))
+            .expect_err("corrupt policy JSON must fail closed");
+        assert_eq!(corrupt.code(), &S3ErrorCode::AccessDenied);
+
+        // 4. Valid stored policy JSON parses cleanly.
+        let valid_json = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny",
+                "Principal": { "AWS": ["*"] },
+                "Action": ["s3express:*"],
+                "Resource": [&bucket_arn]
+            }]
+        })
+        .to_string();
+        let (arn, parsed) = extract_directory_bucket_policy(Ok((bucket_arn.clone(), Some(valid_json))))
+            .expect("valid policy must parse")
+            .expect("policy present");
+        assert_eq!(arn, bucket_arn);
+        assert_eq!(parsed.statements.len(), 1);
     }
 }
