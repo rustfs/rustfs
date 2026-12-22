@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::io_support::rio::{HardLimitReader, HashReader};
 use crate::storage_api_contracts::{
     lifecycle::{ExpirationOptions, TransitionedObject},
-    range::HTTPRangeSpec,
+    range::{HTTPRangeSpec, PartSlice},
 };
 use crate::{bucket::lifecycle::bucket_lifecycle_audit::LcAuditEvent, bucket::lifecycle::lifecycle::TransitionOptions};
 use bytes::Bytes;

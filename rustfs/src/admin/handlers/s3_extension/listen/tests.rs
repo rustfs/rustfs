@@ -62,7 +62,7 @@ fn validate_listen_notification_query_rejects_invalid_event_or_duplicate_filters
 #[test]
 fn listen_notification_keepalive_plan_defaults_to_space_keepalive() {
     let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:Put".parse().expect("uri should parse");
-    let (interval, payload) = listen_notification_keepalive_plan(&uri);
+    let (interval, payload) = listen_notification_keepalive_plan(&uri).expect("default keepalive plan should succeed");
     assert_eq!(interval, Duration::from_millis(500));
     assert_eq!(payload, Bytes::from_static(b" "));
 }
@@ -72,9 +72,20 @@ fn listen_notification_keepalive_plan_uses_empty_record_payload_when_ping_is_pre
     let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:Put&ping=3"
         .parse()
         .expect("uri should parse");
-    let (interval, payload) = listen_notification_keepalive_plan(&uri);
+    let (interval, payload) = listen_notification_keepalive_plan(&uri).expect("positive ping keepalive plan should succeed");
     assert_eq!(interval, Duration::from_secs(3));
     assert_eq!(payload, Bytes::from_static(b"{\"Records\":[]}\n"));
+}
+
+#[test]
+fn listen_notification_keepalive_plan_never_returns_zero_duration_for_ping_zero() {
+    let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:Put&ping=0"
+        .parse()
+        .expect("uri should parse");
+    let err =
+        listen_notification_keepalive_plan(&uri).expect_err("ping=0 must return 400 InvalidArgument instead of zero duration");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+    assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
 }
 
 #[test]

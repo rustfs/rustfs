@@ -3101,7 +3101,16 @@ fn check_batch_delete_condition(object: &ObjectToDelete, snapshot: &ConditionalD
             "invalid current-object delete condition".to_owned(),
         ));
     }
-    if !condition.matches(snapshot.current.etag.as_deref().unwrap_or_default()) {
+    let actual_size = if condition.expected_size().is_some() {
+        Some(snapshot.current.get_actual_size()?)
+    } else {
+        None
+    };
+    if !condition.matches_object(
+        snapshot.current.etag.as_deref().unwrap_or_default(),
+        snapshot.current.mod_time,
+        actual_size,
+    ) {
         return Err(StorageError::PreconditionFailed);
     }
     Ok(())

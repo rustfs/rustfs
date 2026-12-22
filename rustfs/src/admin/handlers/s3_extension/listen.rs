@@ -172,12 +172,22 @@ const LISTEN_NOTIFICATION_PEER_BATCH_LIMIT: u32 = 128;
 
 const LISTEN_NOTIFICATION_PEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-fn listen_notification_keepalive_plan(uri: &Uri) -> (Duration, Bytes) {
-    if let Some(ping_seconds) = query_value_exact(uri, "ping").and_then(|v| v.parse::<u64>().ok()) {
-        return (Duration::from_secs(ping_seconds), Bytes::from_static(b"{\"Records\":[]}\n"));
+fn listen_notification_keepalive_plan(uri: &Uri) -> S3Result<(Duration, Bytes)> {
+    if let Some(ping_raw) = query_value_exact(uri, "ping") {
+        let ping_seconds = ping_raw.parse::<u64>().map_err(|_| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, "ping query parameter must be a positive integer")
+        })?;
+        let duration = Duration::from_secs(ping_seconds);
+        if duration.is_zero() {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                "ping query parameter must be greater than zero",
+            ));
+        }
+        return Ok((duration, Bytes::from_static(b"{\"Records\":[]}\n")));
     }
 
-    (Duration::from_millis(500), Bytes::from_static(b" "))
+    Ok((Duration::from_millis(500), Bytes::from_static(b" ")))
 }
 
 fn event_matches_listen_notification(event: &NotificationEvent, filter: &ListenNotificationFilter) -> bool {
@@ -499,7 +509,13 @@ fn build_listen_notification_response(
     bucket: Option<&str>,
     mut authorization: ListenNotificationAuthorization,
 ) -> S3Result<AdminResponse> {
-    let (interval_duration, payload) = listen_notification_keepalive_plan(uri);
+    let (interval_duration, payload) = listen_notification_keepalive_plan(uri)?;
+    if interval_duration.is_zero() {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            "ping query parameter must be greater than zero",
+        ));
+    }
     let filter = parse_listen_notification_filter(uri, bucket)?;
     let mut live_events = notification_system().map(|system| system.subscribe_live_events());
     let mut peer_live_events = list_remote_live_event_peers();

@@ -184,7 +184,8 @@ pub struct AddServiceAccountReq {
         rename = "expiration",
         skip_serializing_if = "Option::is_none",
         default,
-        with = "time::serde::rfc3339::option"
+        serialize_with = "serialize_optional_service_account_expiration",
+        deserialize_with = "deserialize_optional_service_account_expiration"
     )]
     pub expiration: Option<OffsetDateTime>,
 
@@ -1432,5 +1433,40 @@ mod tests {
 
         let svc: SRSvcAccCreate = serde_json::from_str(payload).unwrap();
         assert_eq!(svc.expiration, Some(datetime!(9999-01-01 00:00:00 UTC)));
+    }
+
+    #[test]
+    fn test_add_service_account_req_normalizes_epoch_zero_expiration_to_none() {
+        let req: AddServiceAccountReq = serde_json::from_str(
+            r#"{
+                "accessKey":"AKIAIOSFODNN7EXAMPLE",
+                "secretKey":"secretKey12345",
+                "expiration":"1970-01-01T00:00:00Z"
+            }"#,
+        )
+        .expect("epoch-0 sentinel should deserialize");
+
+        assert_eq!(req.expiration, None, "create request epoch-0 sentinel must normalize to no expiration");
+        assert!(req.validate().is_ok());
+    }
+
+    #[test]
+    fn test_update_service_account_req_accepts_epoch_zero_and_rejects_past_nonzero_expiration() {
+        let clear_req: UpdateServiceAccountReq = serde_json::from_str(
+            r#"{
+                "newExpiration":"1970-01-01T00:00:00Z"
+            }"#,
+        )
+        .expect("epoch-0 clear sentinel should deserialize");
+        assert_eq!(clear_req.new_expiration, Some(OffsetDateTime::UNIX_EPOCH));
+        assert!(clear_req.validate().is_ok());
+
+        let past_req: UpdateServiceAccountReq = serde_json::from_str(
+            r#"{
+                "newExpiration":"2020-01-01T00:00:00Z"
+            }"#,
+        )
+        .expect("past timestamp should deserialize");
+        assert!(past_req.validate().is_err(), "past non-zero expiration must be rejected");
     }
 }

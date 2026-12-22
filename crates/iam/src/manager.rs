@@ -1062,11 +1062,17 @@ where
             cr.description = opts.description;
         }
 
+        let normalized_expiration = match opts.expiration {
+            Some(expiration) if expiration.unix_timestamp() == 0 => Some(None),
+            Some(expiration) if expiration < OffsetDateTime::now_utc() => return Err(Error::InvalidArgument),
+            Some(expiration) => Some(Some(expiration)),
+            None => None,
+        };
+
         let token_without_expiration = cr.expiration.is_none();
 
-        if opts.expiration.is_some() {
-            // TODO: check expiration
-            cr.expiration = opts.expiration;
+        if let Some(expiration) = normalized_expiration {
+            cr.expiration = expiration;
         }
 
         if let Some(status) = opts.status {
@@ -1110,8 +1116,15 @@ where
             }
         }
 
-        if let Some(expiration) = opts.expiration {
-            m.insert("exp".to_owned(), Value::Number(serde_json::Number::from(expiration.unix_timestamp())));
+        if let Some(expiration) = normalized_expiration {
+            match expiration {
+                Some(exp) => {
+                    m.insert("exp".to_owned(), Value::Number(serde_json::Number::from(exp.unix_timestamp())));
+                }
+                None => {
+                    m.remove("exp");
+                }
+            }
         }
 
         m.insert("accessKey".to_owned(), Value::String(name.to_owned()));
@@ -1185,24 +1198,25 @@ where
         let direct_policies = mapped_policy.to_slice();
         let has_identity_mapping = !direct_policies.is_empty();
         // An uncached group mapping can contain a Deny even when a direct policy exists.
-        let mut policies = direct_policies;
-        policies.extend(self.policy_db_get_with_groups(Vec::new(), groups).await?);
+        let policies = self.policy_db_get_with_groups(direct_policies, groups).await?;
         Ok((policies, has_identity_mapping))
     }
 
     async fn policy_db_get_with_groups(&self, mut policies: Vec<String>, groups: &Option<Vec<String>>) -> Result<Vec<String>> {
-        let present = !policies.is_empty();
-
         if let Some(groups) = groups {
             for group in groups.iter() {
-                let (gp, _) = match self.policy_db_get_internal(group, true, present).await {
+                // Always load uncached group policies from store even when a direct policy
+                // already exists, because a group policy may contain an explicit Deny.
+                let (gp, _) = match self.policy_db_get_internal(group, true, false).await {
                     Ok(result) => result,
                     Err(err) if is_err_no_such_group(&err) => continue,
                     Err(err) => return Err(err),
                 };
-                gp.iter().for_each(|v| {
-                    policies.push(v.clone());
-                });
+                for policy in gp {
+                    if !policies.contains(&policy) {
+                        policies.push(policy);
+                    }
+                }
             }
         }
 
@@ -1213,7 +1227,7 @@ where
         &self,
         name: &str,
         is_group: bool,
-        policy_present: bool,
+        _policy_present: bool,
     ) -> Result<(Vec<String>, OffsetDateTime)> {
         if is_group {
             let cache = self.cache.snapshot();
@@ -1244,19 +1258,15 @@ where
                 return Ok((policy.to_slice(), policy.update_at));
             }
 
-            if !policy_present {
-                let mut m = HashMap::new();
-                if let Err(err) = self.api.load_mapped_policy(name, UserType::Reg, true, &mut m).await
-                    && !is_err_no_such_policy(&err)
-                {
-                    return Err(err);
-                }
-                if let Some(p) = m.get(name) {
-                    self.cache.add_or_update_group_policy(name, p, OffsetDateTime::now_utc());
-                    return Ok((p.to_slice(), p.update_at));
-                }
-
-                return Ok((Vec::new(), OffsetDateTime::now_utc()));
+            let mut m = HashMap::new();
+            if let Err(err) = self.api.load_mapped_policy(name, UserType::Reg, true, &mut m).await
+                && !is_err_no_such_policy(&err)
+            {
+                return Err(err);
+            }
+            if let Some(p) = m.get(name) {
+                self.cache.add_or_update_group_policy(name, p, OffsetDateTime::now_utc());
+                return Ok((p.to_slice(), p.update_at));
             }
 
             return Ok((Vec::new(), OffsetDateTime::now_utc()));
@@ -4258,6 +4268,273 @@ mod tests {
         assert!(
             cache.cache.snapshot().policy_docs.contains_key("permissive-policy"),
             "cache must not evict a policy whose backend delete failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_db_get_loads_uncached_group_deny_policy_when_user_has_direct_policy() {
+        #[derive(Clone)]
+        struct UncachedGroupDenyStore {
+            group_policy: MappedPolicy,
+            group_info: GroupInfo,
+        }
+
+        #[async_trait::async_trait]
+        impl Store for UncachedGroupDenyStore {
+            fn has_watcher(&self) -> bool {
+                false
+            }
+            async fn save_iam_config<Item: Serialize + Send>(&self, _: Item, _: impl AsRef<str> + Send) -> Result<()> {
+                Ok(())
+            }
+            async fn load_iam_config<Item: serde::de::DeserializeOwned>(&self, _: impl AsRef<str> + Send) -> Result<Item> {
+                Err(Error::ConfigNotFound)
+            }
+            async fn delete_iam_config(&self, _: impl AsRef<str> + Send) -> Result<()> {
+                Ok(())
+            }
+            async fn save_user_identity(&self, _: &str, _: UserType, _: UserIdentity, _: Option<usize>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_user_identity(&self, _: &str, _: UserType) -> Result<()> {
+                Ok(())
+            }
+            async fn load_user_identity(&self, name: &str, _: UserType) -> Result<UserIdentity> {
+                Err(Error::NoSuchUser(name.to_string()))
+            }
+            async fn load_user(&self, name: &str, _: UserType, _: &mut HashMap<String, UserIdentity>) -> Result<()> {
+                Err(Error::NoSuchUser(name.to_string()))
+            }
+            async fn load_users(&self, _: UserType, _: &mut HashMap<String, UserIdentity>) -> Result<()> {
+                Ok(())
+            }
+            async fn load_secret_key(&self, _: &str, _: UserType) -> Result<String> {
+                Err(Error::ConfigNotFound)
+            }
+            async fn save_group_info(&self, _: &str, _: GroupInfo) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_group_info(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn load_group(&self, name: &str, m: &mut HashMap<String, GroupInfo>) -> Result<()> {
+                if name == "deny-group" {
+                    m.insert(name.to_string(), self.group_info.clone());
+                    Ok(())
+                } else {
+                    Err(Error::NoSuchGroup(name.to_string()))
+                }
+            }
+            async fn load_groups(&self, _: &mut HashMap<String, GroupInfo>) -> Result<()> {
+                Ok(())
+            }
+            async fn save_policy_doc(&self, _: &str, _: PolicyDoc) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_policy_doc(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn load_policy(&self, _: &str) -> Result<PolicyDoc> {
+                Err(Error::NoSuchPolicy)
+            }
+            async fn load_policy_doc(&self, _: &str, _: &mut HashMap<String, PolicyDoc>) -> Result<()> {
+                Err(Error::NoSuchPolicy)
+            }
+            async fn load_policy_docs(&self, _: &mut HashMap<String, PolicyDoc>) -> Result<()> {
+                Ok(())
+            }
+            async fn save_mapped_policy(&self, _: &str, _: UserType, _: bool, _: MappedPolicy, _: Option<usize>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_mapped_policy(&self, _: &str, _: UserType, _: bool) -> Result<()> {
+                Ok(())
+            }
+            async fn load_mapped_policy(
+                &self,
+                name: &str,
+                _: UserType,
+                is_group: bool,
+                m: &mut HashMap<String, MappedPolicy>,
+            ) -> Result<()> {
+                if is_group && name == "deny-group" {
+                    m.insert(name.to_string(), self.group_policy.clone());
+                    Ok(())
+                } else {
+                    Err(Error::NoSuchPolicy)
+                }
+            }
+            async fn load_mapped_policies(&self, _: UserType, _: bool, _: &mut HashMap<String, MappedPolicy>) -> Result<()> {
+                Ok(())
+            }
+            async fn load_all(&self, _: &Cache) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let store = UncachedGroupDenyStore {
+            group_policy: MappedPolicy::new("group-deny-policy"),
+            group_info: GroupInfo {
+                status: STATUS_ENABLED.to_string(),
+                members: vec!["alice".to_string()],
+                ..Default::default()
+            },
+        };
+        let iam = build_test_iam_cache(store);
+        let now = OffsetDateTime::now_utc();
+        let allow_doc: Policy = serde_json::from_str(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .expect("parse allow policy");
+        let deny_doc: Policy = serde_json::from_str(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .expect("parse deny policy");
+        iam.cache.add_or_update_policy_doc(
+            "direct-allow-policy",
+            &PolicyDoc {
+                version: 1,
+                policy: allow_doc,
+                create_date: Some(now),
+                update_date: Some(now),
+            },
+            now,
+        );
+        iam.cache.add_or_update_policy_doc(
+            "group-deny-policy",
+            &PolicyDoc {
+                version: 1,
+                policy: deny_doc,
+                create_date: Some(now),
+                update_date: Some(now),
+            },
+            now,
+        );
+        let user = UserIdentity::new(Credentials {
+            access_key: "alice".to_string(),
+            secret_key: "alice-secret-key".to_string(),
+            status: STATUS_ENABLED.to_string(),
+            ..Default::default()
+        });
+        iam.cache.add_or_update_user("alice", &user, now);
+        iam.cache
+            .add_or_update_user_policy("alice", &MappedPolicy::new("direct-allow-policy"), now);
+        // Intentionally leave `deny-group` and its mapped policy uncached.
+
+        let resolved = iam
+            .policy_db_get("alice", &Some(vec!["deny-group".to_string()]))
+            .await
+            .expect("policy_db_get should load uncached group policies");
+        assert!(
+            resolved.contains(&"group-deny-policy".to_string()),
+            "policy_db_get must load uncached group Deny policy even when direct policy exists; got {resolved:?}"
+        );
+        assert!(resolved.contains(&"direct-allow-policy".to_string()));
+
+        let (_, merged) = iam.merge_policies(&resolved.join(",")).await;
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let allowed = merged
+            .is_allowed(&rustfs_policy::policy::Args {
+                account: "alice",
+                groups: &Some(vec!["deny-group".to_string()]),
+                action: rustfs_policy::policy::action::Action::S3Action(rustfs_policy::policy::action::S3Action::GetObjectAction),
+                bucket: "demo",
+                conditions: &conditions,
+                is_owner: false,
+                object: "secret.txt",
+                claims: &claims,
+                deny_only: false,
+            })
+            .await;
+        assert!(!allowed, "uncached group Deny policy must override direct Allow policy");
+    }
+
+    #[tokio::test]
+    async fn update_service_account_clears_expiration_on_epoch_zero_and_rejects_past_nonzero() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("TESTROOTAK".to_string()),
+            Some("TESTROOTSK123456".to_string()),
+        );
+        let store = DelayedTempUserVisibilityStore::new(0);
+        let iam = build_test_iam_cache(store);
+        let now = OffsetDateTime::now_utc();
+        let future = now + time::Duration::hours(2);
+        let secret = "serviceAccountSecretKey123";
+        let claims = HashMap::from([
+            ("parent".to_string(), Value::String("parent-user".to_string())),
+            ("accessKey".to_string(), Value::String("svc-exp-key".to_string())),
+            (iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.to_owned())),
+            ("exp".to_string(), Value::Number(serde_json::Number::from(future.unix_timestamp()))),
+        ]);
+        let session_token = jwt_sign(&claims, secret).expect("sign initial service account JWT");
+        let cred = Credentials {
+            access_key: "svc-exp-key".to_string(),
+            secret_key: secret.to_string(),
+            session_token,
+            expiration: Some(future),
+            status: STATUS_ENABLED.to_string(),
+            parent_user: "parent-user".to_string(),
+            claims: Some(claims),
+            ..Default::default()
+        };
+        iam.cache.add_or_update_user("svc-exp-key", &UserIdentity::new(cred), now);
+
+        let past_err = iam
+            .update_service_account(
+                "svc-exp-key",
+                UpdateServiceAccountOpts {
+                    session_policy: None,
+                    secret_key: None,
+                    name: None,
+                    description: None,
+                    expiration: Some(now - time::Duration::hours(1)),
+                    status: None,
+                    parent_user: None,
+                    allow_site_replicator_account: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(past_err, Err(Error::InvalidArgument)),
+            "past non-zero expiration must be rejected with InvalidArgument, got {past_err:?}"
+        );
+
+        iam.update_service_account(
+            "svc-exp-key",
+            UpdateServiceAccountOpts {
+                session_policy: None,
+                secret_key: None,
+                name: None,
+                description: None,
+                expiration: Some(OffsetDateTime::UNIX_EPOCH),
+                status: None,
+                parent_user: None,
+                allow_site_replicator_account: false,
+            },
+        )
+        .await
+        .expect("epoch-0 sentinel should clear service account expiration");
+
+        let updated = iam
+            .cache
+            .snapshot()
+            .users
+            .get("svc-exp-key")
+            .cloned()
+            .expect("updated service account should stay cached");
+        assert_eq!(
+            updated.credentials.expiration, None,
+            "epoch-0 sentinel must clear cr.expiration instead of storing 1970-01-01"
+        );
+        assert!(
+            !updated.credentials.is_expired(),
+            "cleared expiration must not mark service account expired"
+        );
+        let decoded_claims = get_claims_from_token_with_secret_allow_missing_exp(&updated.credentials.session_token, secret)
+            .expect("cleared service account JWT should decode without exp");
+        assert!(
+            !decoded_claims.contains_key("exp"),
+            "epoch-0 sentinel must remove exp claim from JWT; got {decoded_claims:?}"
         );
     }
 }
