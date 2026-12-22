@@ -25,7 +25,7 @@
 //! ```
 //! Then synchronize `contracts/golden/*.json` into Console's `tests/contracts/golden/*.json`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -82,8 +82,23 @@ fn fixed_utc(year: i32, month: Month, day: u8, hour: u8, minute: u8, second: u8)
     .assume_utc()
 }
 
+fn canonicalize_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map.into_iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_json).collect()),
+        other => other,
+    }
+}
+
 fn assert_golden_bytes(fixture_name: &str, raw_wire_json: &[u8]) -> (String, Value) {
-    let actual_value: Value = serde_json::from_slice(raw_wire_json).expect("wire bytes must be valid JSON");
+    let actual_value: Value = canonicalize_json(serde_json::from_slice(raw_wire_json).expect("wire bytes must be valid JSON"));
     let mut actual_pretty = serde_json::to_string_pretty(&actual_value).expect("pretty-print JSON value");
     actual_pretty.push('\n');
 
@@ -100,7 +115,8 @@ fn assert_golden_bytes(fixture_name: &str, raw_wire_json: &[u8]) -> (String, Val
             path.display()
         )
     });
-    let expected_value: Value = serde_json::from_str(&expected_pretty).expect("checked-in golden fixture must be valid JSON");
+    let expected_value: Value =
+        canonicalize_json(serde_json::from_str(&expected_pretty).expect("checked-in golden fixture must be valid JSON"));
 
     assert_eq!(
         actual_value, expected_value,
