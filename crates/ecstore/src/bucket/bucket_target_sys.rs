@@ -2398,15 +2398,22 @@ impl TargetRequestTimeouts {
     }
 }
 
-/// Tell the endpoint when an upload ran out of its budget, or the SDK gave up a
-/// body that the connection stopped taking.
-fn report_slow_upload<T, E>(meter: Option<&UploadMeter>, result: &Result<T, SdkError<E>>) {
+/// Tell the endpoint when an upload succeeded, ran out of its budget, or was
+/// given up by the SDK because the connection stopped taking its body.
+fn report_upload<T, E>(meter: Option<&UploadMeter>, result: &Result<T, SdkError<E>>) {
+    let Some(meter) = meter else {
+        return;
+    };
     let slow = match result {
+        Ok(_) => {
+            meter.completed();
+            false
+        }
         Err(SdkError::TimeoutError(_)) => true,
         Err(SdkError::DispatchFailure(failure)) => failure.is_timeout(),
         _ => false,
     };
-    if slow && let Some(meter) = meter {
+    if slow {
         meter.gave_up();
     }
 }
@@ -2445,17 +2452,18 @@ impl TargetClient {
     }
 
     /// Follow an upload request of `size` bytes, so that the endpoint's limit can
-    /// adapt to its rate. A target with a bandwidth limit is left out: its
-    /// uploads are slow by request, whatever their number.
+    /// adapt to its rate. That of a target with a bandwidth limit is left out:
+    /// its uploads are slow by request, whatever the link carries.
     fn meter_upload(&self, size: i64, body: ByteStream) -> Result<(Option<UploadMeter>, ByteStream), S3ClientError> {
         let Some(slots) = self.upload_slots.as_ref() else {
             return Ok((None, body));
         };
-        if runtime_sources::bucket_monitor().is_some_and(|monitor| monitor.is_throttled(&self.source_bucket, &self.arn)) {
-            return Ok((None, body));
-        }
         let budget = self.timeouts.upload_timeout(size)?;
-        let meter = slots.start_upload(u64::try_from(size).unwrap_or_default(), budget);
+        let size = u64::try_from(size).unwrap_or_default();
+        if runtime_sources::bucket_monitor().is_some_and(|monitor| monitor.is_throttled(&self.source_bucket, &self.arn)) {
+            return Ok((Some(slots.start_throttled_upload(size, budget)), body));
+        }
+        let meter = slots.start_upload(size, budget);
         let body = meter.body(body);
         Ok((Some(meter), body))
     }
@@ -3481,7 +3489,7 @@ impl TargetClient {
             }
             operation = operation.config_override(config);
             let result = operation.send().await;
-            report_slow_upload(meter.as_ref(), &result);
+            report_upload(meter.as_ref(), &result);
             match result {
                 Ok(output) => {
                     // Under SSE-KMS/DSSE or SSE-C the target's ETag is not the MD5
@@ -3658,7 +3666,7 @@ impl TargetClient {
                 .config_override(config)
                 .send()
                 .await;
-            report_slow_upload(meter.as_ref(), &result);
+            report_upload(meter.as_ref(), &result);
             match result {
                 Ok(res) => Ok(res),
                 Err(e) => {
@@ -4368,11 +4376,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn uploads_report_their_progress_and_timeouts_to_the_endpoint_slots() {
-        let body = vec![b'x'; 2 * 1024 * 1024];
+        let body = vec![b'x'; 128 * 1024];
         let size = i64::try_from(body.len()).expect("size");
         for operation in ["put", "part"] {
             // A prompt upload, and one that outlasts any budget.
-            for (upload_delay, gives_up) in [(4, false), (3600, true)] {
+            for (upload_delay, gives_up) in [(1, false), (3600, true)] {
                 let (mut target, _, _) =
                     timed_response_target(Duration::from_secs(upload_delay), Duration::from_millis(100), 5, b"");
                 let slots = Arc::new(EndpointUploadSlots::new("http://target".to_string(), 500));
@@ -4391,6 +4399,7 @@ mod tests {
                         .is_ok()
                 };
                 assert_eq!(succeeded, !gives_up, "{operation}");
+                assert_eq!(slots.completed(), usize::from(succeeded), "{operation}");
                 let (counted, given_up) = slots.window_report();
                 assert!(counted > 0, "{operation}: the body is counted as it leaves");
                 assert_eq!(given_up, gives_up, "{operation}");
@@ -4463,22 +4472,27 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_bandwidth_limited_target_tells_nothing_about_its_endpoint() {
+    #[tokio::test(start_paused = true)]
+    async fn a_bandwidth_limited_target_tells_nothing_of_the_link() {
         // Ignored when another test of the process got there first.
         crate::runtime::global::init_global_bucket_monitor(1);
         let monitor = runtime_sources::bucket_monitor().expect("the monitor is installed");
-        let (mut target, _, _) = timed_response_target(Duration::ZERO, Duration::ZERO, 0, b"");
-        target.source_bucket = "bandwidth-limited-source".to_string();
-        target.upload_slots = Some(Arc::new(EndpointUploadSlots::new("http://target".to_string(), 500)));
-
-        let metered = |target: &TargetClient| {
-            let (meter, _) = target.meter_upload(1024, ByteStream::from_static(b"")).expect("valid size");
-            meter.is_some()
-        };
-        assert!(metered(&target));
-        monitor.set_bandwidth_limit(&target.source_bucket, &target.arn, 1024 * 1024);
-        assert!(!metered(&target), "its uploads are slow by request");
+        for throttled in [false, true] {
+            let (mut target, _, _) = timed_response_target(Duration::ZERO, Duration::ZERO, 0, b"");
+            let slots = Arc::new(EndpointUploadSlots::new("http://target".to_string(), 500));
+            target.source_bucket = "bandwidth-limited-source".to_string();
+            target.upload_slots = Some(Arc::clone(&slots));
+            if throttled {
+                monitor.set_bandwidth_limit(&target.source_bucket, &target.arn, 1024 * 1024);
+            }
+            target
+                .put_object("bucket", "key", 4, ByteStream::from_static(b"body"), &PutObjectOptions::default())
+                .await
+                .expect("the target takes it");
+            let (counted, _) = slots.window_report();
+            assert_eq!(counted > 0, !throttled, "a rate held down by request is not that of the link");
+            assert_eq!(slots.completed(), 1, "but a target that took an upload early may get more");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -54,8 +54,9 @@ const HOLD: Duration = Duration::from_secs(60);
 /// SDK gives up a body that the connection reads nothing of for a while, which a
 /// connection at a few KB/s runs into while its send buffer drains.
 const MIN_UPLOAD_RATE: f64 = 16.0 * 1024.0;
-/// What a new connection may take into its send buffer at once. The rate of an
-/// upload shows only after that; a smaller body never gets to wait for long.
+/// What a new connection may take into its send buffer at once, and it may take
+/// far more. The rate of an upload shows only after both this and [`LINGERING`];
+/// a smaller body never gets to wait for long.
 const SEND_BUFFER: u64 = 256 * 1024;
 
 /// Rates are multiples of the rate the budgets call for. Below this the limit
@@ -68,6 +69,8 @@ const COMFORTABLE: f64 = 2.0;
 const RECOVERED: f64 = 1.6;
 /// From here on there is room for more uploads.
 const FAST: f64 = 3.0;
+/// The least a new limit may leave an upload.
+const IN_TIME: f64 = 1.1;
 
 /// What the uploads to one endpoint did during a window.
 #[derive(Debug, Clone, Copy)]
@@ -80,6 +83,10 @@ struct Window {
     /// link about evenly, so a large object fails at a rate that small ones
     /// beside it live on.
     needed: f64,
+    /// Mean bytes per second of an upload while it was sending.
+    upload_rate: f64,
+    /// Mean number of uploads sending.
+    sending: f64,
     /// Mean number of slots in use.
     used: f64,
     /// An upload had to wait for a slot.
@@ -90,6 +97,7 @@ struct Window {
     unconnected: bool,
     /// A body took longer than [`LINGERING`] to leave.
     lingering: bool,
+    trial_room: Option<TrialRoom>,
 }
 
 /// A higher limit on trial, after a window with the total rate `rate`.
@@ -97,7 +105,12 @@ struct Window {
 struct Probe {
     from: usize,
     rate: f64,
+    upload_rate: f64,
+    /// The window in which the added uploads start has passed.
     settled: bool,
+    /// Only one upload was added, and none takes its place: more would miss their
+    /// budgets if the link is full.
+    single: bool,
 }
 
 /// The state before the limit was lowered.
@@ -115,8 +128,16 @@ struct Controller {
     slow_windows: u32,
     probe: Option<Probe>,
     lowered: Option<Lowered>,
+    /// No trial before this: the last one showed that the link is full.
     raise_after: Option<Instant>,
+    /// No higher limit at all before this: uploads failed at a good rate, so
+    /// something other than the link does not keep up.
+    failing_until: Option<Instant>,
     lower_after: Option<Instant>,
+}
+
+fn is_pending(until: Option<Instant>, now: Instant) -> bool {
+    until.is_some_and(|until| now < until)
 }
 
 impl Controller {
@@ -128,13 +149,31 @@ impl Controller {
             probe: None,
             lowered: None,
             raise_after: None,
+            failing_until: None,
             lower_after: None,
         }
     }
 
-    /// Uploads queue although every body leaves at once: more can run.
-    fn double(&mut self) {
-        self.limit = self.limit.saturating_mul(2).min(self.ceiling);
+    /// Slots to hand out again and again. A trial with one upload adds none.
+    fn slots(&self) -> usize {
+        match self.probe {
+            Some(probe) if probe.single => probe.from,
+            _ => self.limit,
+        }
+    }
+
+    /// Nothing can be told from the trial.
+    fn drop_trial(&mut self) {
+        self.limit = self.slots();
+        self.probe = None;
+    }
+
+    /// Uploads queue although every body leaves at once and a full round of them
+    /// finished early: more can run.
+    fn double(&mut self, now: Instant) {
+        if !is_pending(self.raise_after, now) && !is_pending(self.failing_until, now) {
+            self.limit = self.limit.saturating_mul(2).min(self.ceiling);
+        }
     }
 
     fn observe(&mut self, window: Window, now: Instant) {
@@ -142,34 +181,49 @@ impl Controller {
             // The target does not answer or nothing moves at all. An outage says
             // nothing about how many uploads the link carries.
             self.slow_windows = 0;
-            self.probe = None;
+            self.drop_trial();
+            return;
+        }
+        if window.needed <= 0.0 {
+            // No body took long enough to show a rate.
+            self.slow_windows = 0;
+            self.drop_trial();
+            if window.failed {
+                self.back_off(window, now);
+            }
             return;
         }
         let rate = window.sent / window.elapsed.as_secs_f64();
-        let ratio = if window.needed > 0.0 {
-            window.sent / window.needed
-        } else {
-            f64::INFINITY
-        };
+        let ratio = window.sent / window.needed;
 
-        if let Some(probe) = self.probe.as_mut() {
+        if let Some(probe) = self.probe {
             if !probe.settled && !window.failed {
-                probe.settled = true;
+                self.probe = Some(Probe { settled: true, ..probe });
                 return;
             }
-            let probe = *probe;
             self.probe = None;
             let added = self.limit as f64 / probe.from as f64 - 1.0;
-            // Without a queue the new limit is not what bounds the rate.
-            if window.queued && ratio < FAST && rate < probe.rate * (1.0 + added / 2.0) {
-                // The uploads only share the same rate among more of them.
+            let full = if probe.single {
+                // Unless the added upload was sending beside the others and all kept
+                // their rate, more uploads only share the same rate.
+                window.sending < probe.from as f64 + 0.5
+                    || window.upload_rate < probe.upload_rate * (1.0 + added / 2.0) / (1.0 + added)
+            } else {
+                // Without a queue the new limit is not what bounds the rate.
+                window.queued && ratio < FAST && rate < probe.rate * (1.0 + added / 2.0)
+            };
+            if full {
                 self.limit = probe.from;
                 self.raise_after = Some(now + HOLD);
                 return;
             }
         }
 
-        if ratio < SLOW || window.failed {
+        if window.failed && ratio >= SLOW {
+            self.back_off(window, now);
+            return;
+        }
+        if ratio < SLOW {
             self.slow_windows += 1;
             if self.slow_windows >= 2 || window.failed {
                 self.lower(window, ratio, now);
@@ -181,17 +235,30 @@ impl Controller {
             self.lowered = None;
         }
         if window.queued {
-            self.raise(rate, ratio, now);
+            self.raise(window, rate, ratio, now);
+        }
+    }
+
+    /// Uploads fail although their bodies leave fast enough, such as when the
+    /// target answers late. Fewer may help; how fast they go tells nothing.
+    fn back_off(&mut self, window: Window, now: Instant) {
+        self.slow_windows = 0;
+        self.failing_until = Some(now + HOLD);
+        if !is_pending(self.lower_after, now) {
+            self.limit = self.limit.min(whole_uploads(window.used / 2.0));
         }
     }
 
     fn lower(&mut self, window: Window, ratio: f64, now: Instant) {
-        if self.lower_after.is_some_and(|after| now < after) {
+        if is_pending(self.lower_after, now) {
             return;
         }
+        // Slots that were free for part of the window were not withheld.
+        let used = window.used.max(self.limit as f64);
         if let Some(lowered) = self.lowered
-            && window.used <= lowered.used * 0.75
-            && ratio < lowered.ratio * (1.0 + (lowered.used / window.used - 1.0) / 2.0)
+            && window.queued
+            && used <= lowered.used * 0.75
+            && ratio < lowered.ratio * (1.0 + (lowered.used / used - 1.0) / 2.0)
         {
             // Fewer uploads are hardly faster each, so their number is not what
             // holds them back.
@@ -211,7 +278,10 @@ impl Controller {
         }
     }
 
-    fn raise(&mut self, rate: f64, ratio: f64, now: Instant) {
+    fn raise(&mut self, window: Window, rate: f64, ratio: f64, now: Instant) {
+        if is_pending(self.failing_until, now) {
+            return;
+        }
         let current = self.limit as f64;
         if ratio >= FAST {
             // Room is left even if the link is full.
@@ -219,7 +289,7 @@ impl Controller {
             self.limit = room.max(self.limit + 1).min(self.ceiling);
             return;
         }
-        if self.raise_after.is_some_and(|after| now < after) {
+        if is_pending(self.raise_after, now) {
             return;
         }
         // The link may be full, or each upload may be held back by itself, such
@@ -227,15 +297,53 @@ impl Controller {
         let limit = whole_uploads(current * (ratio / SLOW).min(1.5))
             .max(self.limit + 1)
             .min(self.ceiling);
-        let worst_ratio = ratio * current / limit as f64;
-        if limit > self.limit && worst_ratio >= 1.1 {
+        let single = ratio * current / (limit as f64) < IN_TIME;
+        if limit > self.limit && (!single || window.trial_room.is_some_and(|room| room.fits_one_more(ratio, current))) {
             self.probe = Some(Probe {
                 from: self.limit,
                 rate,
-                settled: false,
+                upload_rate: window.upload_rate,
+                settled: single,
+                single,
             });
             self.limit = limit;
         }
+    }
+}
+
+/// The time that running uploads leave for a trial, in seconds.
+#[derive(Debug, Clone, Copy)]
+struct TrialRoom {
+    /// Until the first of their bodies is gone.
+    first_gone: f64,
+    /// The least that one of them can lose and still finish in time.
+    spare: f64,
+    /// The shortest budget among them.
+    budget: f64,
+    last: Finished,
+}
+
+/// How the last finished upload went.
+#[derive(Debug, Clone, Copy)]
+struct Finished {
+    /// Seconds from the end of its body, when the send buffer still had to
+    /// drain, to the response.
+    tail: f64,
+    /// The part of its budget that it took.
+    spent: f64,
+}
+
+impl TrialRoom {
+    /// Whether one upload beyond the `current` ones finishes in time, as do they,
+    /// if a full link has to carry it until the first of them is done. That one
+    /// must stay for the window in which the trial is judged, and not much
+    /// longer: connections do not share a link quite evenly.
+    fn fits_one_more(&self, ratio: f64, current: f64) -> bool {
+        let window = (WINDOW + TICK).as_secs_f64();
+        // Each upload loses this much until then.
+        let lost = (self.first_gone + self.last.tail) / current;
+        let took = self.budget * self.last.spent.max(1.0 / ratio);
+        (window..2.0 * window).contains(&self.first_gone) && lost <= self.spare && took + lost <= self.budget / IN_TIME
     }
 }
 
@@ -249,7 +357,11 @@ fn whole_uploads(uploads: f64) -> usize {
 #[derive(Debug)]
 struct Upload {
     size: u64,
+    budget: Duration,
     needed_rate: f64,
+    /// Held to a bandwidth limit of its target, so its rate does not tell of the
+    /// link. Its body is not counted.
+    throttled: bool,
     started: Instant,
     /// The connection first asked for the body.
     connected: OnceLock<Instant>,
@@ -286,19 +398,26 @@ impl Upload {
         if self.filling == 0 {
             self.filled.get_or_init(|| connected);
         }
+        if self.size == 0 {
+            self.finish();
+        }
+    }
+
+    fn finish(&self) {
+        self.finished.get_or_init(Instant::now);
     }
 
     /// Count `bytes` as sent and return how many of them tell of the rate.
     fn record(&self, bytes: u64) -> u64 {
-        let before = self.sent.fetch_add(bytes, Ordering::Relaxed);
-        let after = before + bytes;
-        if after >= self.filling {
+        let after = self.sent.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let tells = self.filled.get().is_some();
+        if !tells && after >= self.filling && self.connected.get().is_some_and(|at| at.elapsed() >= LINGERING) {
             self.filled.get_or_init(Instant::now);
         }
         if after >= self.size {
-            self.finished.get_or_init(Instant::now);
+            self.finish();
         }
-        after.saturating_sub(before.max(self.filling))
+        if tells { bytes } else { 0 }
     }
 
     fn is_unconnected(&self, now: Instant) -> bool {
@@ -319,6 +438,11 @@ struct State {
     /// The limit came down at this time; uploads started before it ran under the
     /// higher one.
     lowered_at: Option<Instant>,
+    /// When the limit last changed, and how many uploads since started and
+    /// finished well within their budget.
+    limit_since: Instant,
+    completed: usize,
+    last: Option<Finished>,
     ticking: bool,
 
     // The current window.
@@ -342,15 +466,47 @@ impl State {
     }
 
     fn account_upload(&mut self, upload: &Upload, now: Instant) {
+        if upload.throttled {
+            return;
+        }
         let sending = upload.sending(self.window_start, now);
         self.sending_seconds += sending;
-        if upload.is_lingering(now) {
+        // A body that left with its first frames is not held up any more.
+        if upload.is_lingering(now) && (sending > 0.0 || upload.finished.get().is_none()) {
             self.lingering = true;
             if sending > 0.0 {
                 self.needed_rate = self.needed_rate.max(upload.needed_rate);
             }
         }
         self.unconnected |= upload.is_unconnected(now);
+    }
+
+    /// What the uploads that are sending leave for a trial if each goes at `rate`.
+    fn trial_room(&self, rate: f64, now: Instant) -> Option<TrialRoom> {
+        if self.waiting == 0 {
+            return None;
+        }
+        let last = self.last?;
+        self.uploads
+            .values()
+            .filter(|upload| !upload.throttled && upload.filled.get().is_some() && upload.finished.get().is_none())
+            .map(|upload| {
+                let left = upload.size.saturating_sub(upload.sent.load(Ordering::Relaxed)) as f64 / rate;
+                let budget = upload.budget.as_secs_f64();
+                let age = now.saturating_duration_since(upload.started).as_secs_f64();
+                TrialRoom {
+                    first_gone: left,
+                    spare: budget / IN_TIME - age - left - last.tail,
+                    budget,
+                    last,
+                }
+            })
+            .reduce(|a, b| TrialRoom {
+                first_gone: a.first_gone.min(b.first_gone),
+                spare: a.spare.min(b.spare),
+                budget: a.budget.min(b.budget),
+                last,
+            })
     }
 
     fn start_window(&mut self, now: Instant) {
@@ -403,6 +559,9 @@ impl EndpointUploadSlots {
                 uploads: HashMap::new(),
                 next_upload: 0,
                 lowered_at: None,
+                limit_since: now,
+                completed: 0,
+                last: None,
                 ticking: false,
                 window_start: now,
                 held_since: now,
@@ -446,7 +605,7 @@ impl EndpointUploadSlots {
         if !state.ticking {
             state.ticking = true;
             // A trial that was cut short compares with nothing.
-            state.controller.probe = None;
+            state.controller.drop_trial();
             self.sent.store(0, Ordering::Relaxed);
             state.start_window(now);
             tokio::spawn(follow_rate(Arc::downgrade(self)));
@@ -480,9 +639,21 @@ impl EndpointUploadSlots {
 
     /// Follow the request that sends `size` bytes and must finish within `budget`.
     pub(crate) fn start_upload(self: &Arc<Self>, size: u64, budget: Duration) -> UploadMeter {
+        self.follow(size, budget, false)
+    }
+
+    /// [`Self::start_upload`] for a target with a bandwidth limit of its own.
+    /// Only an upload that finishes well within its budget tells anything then.
+    pub(crate) fn start_throttled_upload(self: &Arc<Self>, size: u64, budget: Duration) -> UploadMeter {
+        self.follow(size, budget, true)
+    }
+
+    fn follow(self: &Arc<Self>, size: u64, budget: Duration, throttled: bool) -> UploadMeter {
         let needed_rate = size as f64 / budget.as_secs_f64();
         let upload = Arc::new(Upload {
             size,
+            budget,
+            throttled,
             needed_rate: if size < SEND_BUFFER {
                 needed_rate
             } else {
@@ -516,40 +687,56 @@ impl EndpointUploadSlots {
             state.account_upload(upload, now);
         }
         let elapsed = now.saturating_duration_since(state.window_start);
-        let before = state.controller.limit;
-        if state.queued && !state.lingering && !state.failed && !state.unconnected && state.controller.probe.is_none() {
-            state.controller.double();
+        let before = state.controller.slots();
+        // Slots in use alone prove nothing: their attempts may still wait for the
+        // target to answer a first request, or find nothing to upload.
+        let proven = state.completed >= before;
+        if proven && state.queued && !state.lingering && !state.failed && !state.unconnected && state.controller.probe.is_none() {
+            state.controller.double(now);
             self.sent.store(0, Ordering::Relaxed);
             state.start_window(now);
         } else if elapsed >= WINDOW {
             state.account_held(now);
+            let sent = self.sent.swap(0, Ordering::Relaxed) as f64;
+            let upload_rate = sent / state.sending_seconds;
+            let trial_room = state.trial_room(upload_rate, now);
             let window = Window {
                 elapsed,
-                sent: self.sent.swap(0, Ordering::Relaxed) as f64,
+                sent,
                 needed: state.sending_seconds * state.needed_rate,
+                upload_rate,
+                sending: state.sending_seconds / elapsed.as_secs_f64(),
                 used: state.held_seconds / elapsed.as_secs_f64(),
                 queued: state.queued,
                 failed: state.failed,
                 unconnected: state.unconnected,
                 lingering: state.lingering,
+                trial_room,
             };
             state.controller.observe(window, now);
+            if state.controller.probe.is_some_and(|probe| probe.single) {
+                self.slots.add_permits(1);
+                state.surplus += 1;
+            }
             state.start_window(now);
         } else {
             // Uploads still running are accounted when the window closes.
             state.sending_seconds = closed_seconds;
         }
-        if state.controller.limit != before {
+        let slots = state.controller.slots();
+        if slots != before {
             self.apply_limit(&mut state, before, now);
-            self.log_change(before, state.controller.limit);
+            self.log_change(before, slots);
         }
         state.ticking = state.held > 0 || state.waiting > 0;
         state.ticking
     }
 
     fn apply_limit(&self, state: &mut State, before: usize, now: Instant) {
-        let limit = state.controller.limit;
+        let limit = state.controller.slots();
         self.limit.store(limit, Ordering::Release);
+        state.limit_since = now;
+        state.completed = 0;
         if limit > before {
             let kept = state.surplus.min(limit - before);
             state.surplus -= kept;
@@ -605,6 +792,12 @@ impl EndpointUploadSlots {
     #[cfg(test)]
     pub(crate) fn ceiling(&self) -> usize {
         self.lock().controller.ceiling
+    }
+
+    /// Uploads that finished well within their budget since the limit changed.
+    #[cfg(test)]
+    pub(crate) fn completed(&self) -> usize {
+        self.lock().completed
     }
 
     /// Bytes sent in the current window, and whether an upload was given up.
@@ -723,6 +916,22 @@ impl UploadMeter {
         }))
     }
 
+    /// The target took the upload.
+    pub(crate) fn completed(&self) {
+        let mut state = self.slots.lock();
+        let spent = self.upload.started.elapsed().as_secs_f64() / self.upload.budget.as_secs_f64();
+        if !self.upload.throttled {
+            let gone = self.upload.finished.get();
+            state.last = gone.map(|gone| Finished {
+                tail: gone.elapsed().as_secs_f64(),
+                spent,
+            });
+        }
+        if self.upload.started >= state.limit_since && spent * FAST <= 1.0 {
+            state.completed += 1;
+        }
+    }
+
     /// The request was given up for being too slow. An upload that sent nothing
     /// tells of an unreachable target, and one from before the limit came down
     /// tells what is known already.
@@ -756,9 +965,15 @@ impl Body for MeteredBody {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         self.upload.connect();
         let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
-        if let Some(data) = frame.as_ref().and_then(|frame| frame.as_ref().ok()).and_then(Frame::data_ref) {
-            let counted = self.upload.record(data.len() as u64);
-            self.slots.sent.fetch_add(counted, Ordering::Relaxed);
+        match frame.as_ref() {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let counted = self.upload.record(data.len() as u64);
+                    self.slots.sent.fetch_add(counted, Ordering::Relaxed);
+                }
+            }
+            Some(Err(_)) => {}
+            None => self.upload.finish(),
         }
         Poll::Ready(frame)
     }
@@ -904,6 +1119,7 @@ mod tests {
                         continue;
                     }
                     tokio::time::sleep(link.round_trip).await;
+                    meter.completed();
                 }
             });
         }
@@ -1044,9 +1260,7 @@ mod tests {
         let mut link = Link::new(125e6);
         link.per_upload = 1.15 * size as f64 / budget(size).as_secs_f64();
         let slots = slots(500);
-        slots.lock().controller.limit = 64;
-        slots.slots.add_permits(64 - START_LIMIT);
-        slots.limit.store(64, Ordering::Relaxed);
+        slots.set_limit(64);
         let outcome = run(&slots, Arc::new(link), vec![size; 1500], |_| {}).await;
         assert!(outcome.typical_limit() >= 32, "{outcome:?}");
     }
@@ -1097,6 +1311,216 @@ mod tests {
         assert_eq!(slots.limit.load(Ordering::Relaxed), START_LIMIT);
     }
 
+    /// Every attempt holds its slot, but none gets as far as its upload.
+    #[tokio::test(start_paused = true)]
+    async fn slots_held_without_an_upload_do_not_raise_the_limit() {
+        // The target never answers the first request, or finds a replica in place.
+        for attempt in [Duration::MAX, Duration::from_millis(20)] {
+            let slots = slots(500);
+            let mut attempts = JoinSet::new();
+            for _ in 0..50 {
+                let slots = Arc::clone(&slots);
+                attempts.spawn(async move {
+                    loop {
+                        let _slot = slots.acquire().await.expect("slot");
+                        tokio::time::sleep(attempt).await;
+                    }
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(slots.limit.load(Ordering::Relaxed), START_LIMIT, "{attempt:?}");
+        }
+    }
+
+    /// The target answers at most 8 uploads in time, whose bodies are gone at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_target_that_answers_late_is_not_sent_more_uploads_right_away() {
+        let slots = slots(500);
+        let limits = Arc::new(Mutex::new(Vec::new()));
+        let mut uploads = JoinSet::new();
+        for _ in 0..132 {
+            let slots = Arc::clone(&slots);
+            uploads.spawn(async move {
+                loop {
+                    let _slot = slots.acquire().await.expect("slot");
+                    let meter = slots.start_upload(16 * KIB, budget(16 * KIB));
+                    meter
+                        .body(ByteStream::from(vec![0; 16 * KIB as usize]))
+                        .collect()
+                        .await
+                        .expect("body");
+                    if slots.lock().held > 8 {
+                        tokio::time::sleep(budget(16 * KIB)).await;
+                        meter.gave_up();
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        meter.completed();
+                    }
+                }
+            });
+        }
+        for _ in 0..600 {
+            tokio::time::sleep(TICK).await;
+            limits.lock().expect("limits").push(slots.limit.load(Ordering::Relaxed));
+        }
+        let limits = limits.lock().expect("limits");
+        for (second, pair) in limits.windows(2).enumerate() {
+            if pair[1] < pair[0] {
+                let hold = &limits[second + 1..(second + 60).min(limits.len())];
+                assert!(hold.iter().all(|limit| *limit <= pair[1]), "raised within a minute: {limits:?}");
+            }
+        }
+        assert!(limits.windows(2).any(|pair| pair[1] < pair[0]), "{limits:?}");
+        assert!(limits.iter().all(|limit| *limit <= 16), "{limits:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_objects_over_a_long_round_trip_reach_full_concurrency() {
+        let slots = slots(500);
+        let mut uploads = JoinSet::new();
+        for _ in 0..200 {
+            let slots = Arc::clone(&slots);
+            uploads.spawn(async move {
+                loop {
+                    let _slot = slots.acquire().await.expect("slot");
+                    let meter = slots.start_upload(0, budget(0));
+                    // An empty stream announces no length to the connection, which polls it.
+                    let chunks = futures::stream::empty::<Result<Frame<Bytes>, std::io::Error>>();
+                    let empty = SdkBody::from_body_1_x(http_body_util::StreamBody::new(chunks));
+                    meter.body(ByteStream::new(empty)).collect().await.expect("body");
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    meter.completed();
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(slots.limit.load(Ordering::Relaxed) >= 100);
+    }
+
+    /// A target's own bandwidth limit bounds the rate of its uploads together.
+    #[tokio::test(start_paused = true)]
+    async fn throttled_uploads_get_more_slots_only_while_they_finish_early() {
+        for (rate, size, expected) in [(12.5e6, 16 * KIB, 64..=500), (1.6e6, 16 * MIB, START_LIMIT..=8)] {
+            let slots = slots(500);
+            let mut uploads = JoinSet::new();
+            for _ in 0..132 {
+                let slots = Arc::clone(&slots);
+                uploads.spawn(async move {
+                    loop {
+                        let _slot = slots.acquire().await.expect("slot");
+                        let meter = slots.start_throttled_upload(size, budget(size));
+                        let share = rate / slots.lock().held as f64;
+                        tokio::time::sleep(Duration::from_secs_f64(0.2 + size as f64 / share)).await;
+                        meter.completed();
+                    }
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            let limit = slots.limit.load(Ordering::Relaxed);
+            assert!(expected.contains(&limit), "{size} bytes at {rate}/s: {limit}");
+        }
+    }
+
+    fn window(ratio: f64, used: f64) -> Window {
+        Window {
+            elapsed: WINDOW,
+            sent: ratio * 1e6,
+            needed: 1e6,
+            upload_rate: ratio * 1e5,
+            sending: used,
+            used,
+            queued: true,
+            failed: false,
+            unconnected: false,
+            lingering: true,
+            trial_room: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_without_a_rate_or_a_queue_does_not_undo_a_lowered_limit() {
+        let now = Instant::now();
+        let mut controller = Controller::new(500);
+        controller.limit = 64;
+
+        // Uploads of small bodies ran out of time. That is no rate to compare with.
+        controller.observe(
+            Window {
+                sent: 0.0,
+                needed: 0.0,
+                lingering: false,
+                failed: true,
+                ..window(0.0, 64.0)
+            },
+            now,
+        );
+        assert_eq!(controller.limit, 32);
+        assert!(controller.lowered.is_none());
+        controller.double(now + HOLD / 2);
+        assert_eq!(controller.limit, 32, "the target gets time to recover");
+
+        for _ in 0..2 {
+            controller.observe(window(1.0, 32.0), now);
+        }
+        assert_eq!(controller.limit, 16);
+        // The backlog tapers off: fewer uploads, but not because of the limit.
+        for used in [1.0, 0.0] {
+            for _ in 0..2 {
+                let tapering = Window {
+                    queued: false,
+                    ..window(1.0, used)
+                };
+                controller.observe(tapering, now);
+            }
+            assert!(controller.limit <= 16 && controller.lower_after.is_none(), "{controller:?}");
+        }
+    }
+
+    /// Upload `count` objects of `size` bytes with a limit of `limit` at first over
+    /// `link`, which gets the rate that the uploads need times `ratio`.
+    async fn run_from(limit: usize, ratio: f64, size: u64, count: usize, link: impl Fn(f64) -> Link) -> Outcome {
+        let slots = slots(500);
+        slots.set_limit(limit);
+        let link = link(ratio * size as f64 / budget(size).as_secs_f64());
+        run(&slots, Arc::new(link), vec![size; count], |_| {}).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_low_limit_is_left_again_when_the_link_has_room() {
+        for size in [4 * MIB, 16 * MIB] {
+            for (ratio, limit, expected) in [(1.35, 1, 12), (1.6, 1, 32), (2.0, 1, 32), (1.35, 2, 12)] {
+                let outcome = run_from(limit, ratio, size, 200, |rate| Link {
+                    per_upload: rate,
+                    ..Link::new(125e6)
+                })
+                .await;
+                assert_eq!(outcome.failed, 0, "{size} bytes at {ratio}: {outcome:?}");
+                let peak = outcome.limits.iter().max().copied().unwrap_or_default();
+                assert!(peak >= expected, "{size} bytes at {ratio} from {limit}: {outcome:?}");
+            }
+        }
+    }
+
+    /// Two uploads at once would both miss their budgets.
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_of_one_on_a_full_link_is_tested_without_failed_uploads() {
+        for size in [4 * MIB, 16 * MIB] {
+            for ratio in [1.35, 1.6, 2.0] {
+                for (unevenness, buffer) in [(0.0, 256 * KIB), (0.4, 64 * KIB), (0.0, MIB)] {
+                    let outcome = run_from(1, ratio, size, 12, |rate| Link {
+                        unevenness,
+                        buffer: buffer as f64,
+                        ..Link::new(rate)
+                    })
+                    .await;
+                    assert_eq!(outcome.failed, 0, "{size} bytes at {ratio}: {outcome:?}");
+                    let ideal = 12.0 * budget(size).as_secs_f64() / ratio;
+                    assert!(outcome.elapsed.as_secs_f64() < ideal * 1.05, "ideal {ideal}: {outcome:?}");
+                }
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_limit_never_passes_its_ceiling() {
         let outcome = run(&slots(6), Arc::new(Link::new(125e6)), vec![16 * KIB; 5000], |_| {}).await;
@@ -1110,19 +1534,13 @@ mod tests {
         for _ in 0..START_LIMIT {
             held.push(slots.acquire().await.expect("slot"));
         }
-        let mut state = slots.lock();
-        state.controller.limit = 1;
-        slots.apply_limit(&mut state, START_LIMIT, Instant::now());
-        drop(state);
+        slots.set_limit(1);
         held.truncate(1);
         assert_eq!(slots.available(), 0, "one upload still runs under a limit of 1");
         held.clear();
         assert_eq!(slots.available(), 1);
 
-        let mut state = slots.lock();
-        state.controller.limit = 3;
-        slots.apply_limit(&mut state, 1, Instant::now());
-        drop(state);
+        slots.set_limit(3);
         assert_eq!(slots.available(), 3);
     }
 
