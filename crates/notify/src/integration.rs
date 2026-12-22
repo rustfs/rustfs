@@ -18,7 +18,7 @@ use crate::{
     Event,
     error::NotificationError,
     lifecycle::{NotificationLifecycleTransition, NotificationRuntimeState},
-    pipeline::LiveEventHistory,
+    pipeline::{LiveEventHead, LiveEventHistory},
     registry::TargetRegistry,
     rule_engine::NotifyRuleEngine,
     rules::BucketNotificationConfig,
@@ -52,11 +52,15 @@ pub struct LiveEventBatch {
     pub next_sequence: u64,
     pub truncated: bool,
     /// Set when the consumer's cursor is older than the oldest event still
-    /// retained in the ring buffer: events between the cursor and the oldest
-    /// retained sequence were evicted and can never be delivered. Consumers
-    /// must treat a `gap` as lost events (e.g. trigger a full re-sync/alert)
-    /// instead of assuming the returned batch is contiguous with their cursor.
+    /// retained in the ring buffer, or when the cursor belongs to a restarted
+    /// history (incarnation change or cursor ahead of the head). Consumers must
+    /// treat a `gap` as lost events (e.g. trigger a full re-sync/alert) instead
+    /// of assuming the batch is contiguous with their cursor.
     pub gap: bool,
+    /// Per-process incarnation of the history this batch came from. Consumers
+    /// echo the last observed value on the next request so a restarted producer
+    /// is detectable even when its new head has passed the old cursor.
+    pub incarnation_id: String,
 }
 
 /// Notify the system of monitoring indicators
@@ -279,8 +283,22 @@ impl NotificationSystem {
         self.services.pipeline.subscribe_live_events()
     }
 
-    pub async fn recent_live_events_since(&self, after_sequence: u64, limit: usize) -> LiveEventBatch {
-        self.services.pipeline.recent_live_events_since(after_sequence, limit).await
+    pub async fn recent_live_events_since(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+        supports_reset_replay: bool,
+        expected_incarnation_id: Option<&str>,
+    ) -> LiveEventBatch {
+        self.services
+            .pipeline
+            .recent_live_events_since(after_sequence, limit, supports_reset_replay, expected_incarnation_id)
+            .await
+    }
+
+    /// Returns the current history head and incarnation without events.
+    pub async fn live_event_head(&self) -> LiveEventHead {
+        self.services.pipeline.live_event_head().await
     }
 
     /// Accurately remove a Target and its related resources through TargetID.
@@ -548,13 +566,14 @@ mod tests {
         history.record(Arc::new(Event::new_test_event("bucket", "one", EventName::ObjectCreatedPut)));
         history.record(Arc::new(Event::new_test_event("bucket", "two", EventName::ObjectCreatedPut)));
 
-        let batch = history.snapshot_since(1, 16);
+        let batch = history.snapshot_since(1, 16, false, None);
 
         assert_eq!(batch.next_sequence, 2);
         assert!(!batch.truncated);
         assert!(!batch.gap);
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.events[0].s3.object.key, "two");
+        assert_eq!(batch.incarnation_id, history.incarnation_id());
     }
 
     #[test]
@@ -563,7 +582,7 @@ mod tests {
         history.record(Arc::new(Event::new_test_event("bucket", "one", EventName::ObjectCreatedPut)));
         history.record(Arc::new(Event::new_test_event("bucket", "two", EventName::ObjectCreatedPut)));
 
-        let batch = history.snapshot_since(0, 1);
+        let batch = history.snapshot_since(0, 1, false, None);
 
         assert_eq!(batch.next_sequence, 1);
         assert!(batch.truncated);
@@ -619,11 +638,16 @@ mod tests {
             .send_event(Arc::new(Event::new_test_event("bucket", "object", EventName::ObjectCreatedPut)))
             .await;
 
-        let batch = system.recent_live_events_since(0, 16).await;
+        let head = system.live_event_head().await;
+        assert_eq!(head.next_sequence, 1);
+        assert!(!head.incarnation_id.is_empty());
+
+        let batch = system.recent_live_events_since(0, 16, false, None).await;
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.events[0].s3.object.key, "object");
         assert_eq!(batch.next_sequence, 1);
         assert!(!batch.truncated);
         assert!(!batch.gap);
+        assert_eq!(batch.incarnation_id, head.incarnation_id);
     }
 }
