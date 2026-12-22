@@ -454,6 +454,12 @@ where
         })
     }
 
+    #[cfg(test)]
+    fn with_test_adapter(mut self, adapter: TlsReloadAdapter<Pulsar<TokioExecutor>>) -> Self {
+        self.tls_adapter = Some(adapter);
+        self
+    }
+
     fn client_epoch_is_current(&self, epoch: u64) -> bool {
         self.client.lock().epoch == epoch
     }
@@ -589,12 +595,11 @@ where
         // client only if it is at least as new as the published generation, and
         // otherwise seed from published material so a failed-delivery cleanup
         // that raced pre-publication cannot pin a retired client.
-        if let Some(adapter) = &self.tls_adapter {
-            let published = adapter.runtime_state().current.load_full();
-            let mut cache = self.client.lock();
-            if adapter_client_needs_refresh(cache.client.is_some(), cache.tls_generation, published.generation) {
-                cache.replace((*published.material).clone(), published.generation);
-            }
+        if self.tls_adapter.is_some() {
+            // Refresh through the producer-ordered sync path so replacing the
+            // client clears any producer bound to the retired client atomically.
+            self.sync_adapter_client_generation().await;
+            let cache = self.client.lock();
             let epoch = cache.epoch;
             let client = cache.client.clone().ok_or(TargetError::NotConnected)?;
             return Ok((client, epoch));
@@ -1322,6 +1327,149 @@ mod tests {
             epoch_before + 1,
             "the client cache advances exactly once inside the producer critical section"
         );
+    }
+
+    struct FakePulsarMaterialSource {
+        args: PulsarArgs,
+        label: String,
+    }
+
+    #[async_trait]
+    impl ReloadableTargetTls for FakePulsarMaterialSource {
+        type Material = Pulsar<TokioExecutor>;
+
+        fn tls_input_set(&self) -> TargetTlsInputSet {
+            TargetTlsInputSet {
+                ca_path: String::new(),
+                client_cert_path: String::new(),
+                client_key_path: String::new(),
+                target_label: self.label.clone(),
+            }
+        }
+
+        async fn build_tls_material(&self) -> Result<Self::Material, TargetError> {
+            connect_pulsar(&self.args).await
+        }
+
+        async fn apply_tls_material(
+            &self,
+            _generation: TargetTlsGeneration,
+            _material: Arc<Self::Material>,
+            _mode: ReloadApplyMode,
+        ) -> Result<(), TargetError> {
+            Ok(())
+        }
+    }
+
+    /// Minimal Pulsar handshake responder: reads the CONNECT frame and replies
+    /// with a CONNECTED command so `connect_pulsar` yields a real client without
+    /// an external broker.
+    async fn spawn_fake_pulsar_broker() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind fake broker");
+        let addr = listener.local_addr().expect("fake broker address");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(total_size) = stream.read_u32().await else {
+                        return;
+                    };
+                    let mut request = vec![0u8; total_size as usize];
+                    if stream.read_exact(&mut request).await.is_err() {
+                        return;
+                    }
+                    // BaseCommand { r#type: Connected(3), connected: CommandConnected {
+                    // server_version: "test", protocol_version: 12 } }.
+                    const CONNECTED: [u8; 12] = [0x08, 0x03, 0x1a, 0x08, 0x0a, 0x04, b't', b'e', b's', b't', 0x10, 0x0c];
+                    let mut response = Vec::with_capacity(8 + CONNECTED.len());
+                    response.extend_from_slice(&((CONNECTED.len() as u32) + 4).to_be_bytes());
+                    response.extend_from_slice(&(CONNECTED.len() as u32).to_be_bytes());
+                    response.extend_from_slice(&CONNECTED);
+                    if stream.write_all(&response).await.is_err() {
+                        return;
+                    }
+                    let mut sink = [0u8; 1024];
+                    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (format!("pulsar://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn adapter_client_refresh_is_producer_ordered_and_clears_retired_producer() {
+        use crate::runtime::tls::{TargetTlsPublishedState, config::TlsReloadOptions};
+
+        let (broker, broker_handle) = spawn_fake_pulsar_broker().await;
+        let args = PulsarArgs {
+            broker: broker.clone(),
+            ..base_args()
+        };
+        let coordinator = crate::runtime::tls::TargetTlsReloadCoordinator::new();
+        let source = Arc::new(FakePulsarMaterialSource {
+            args: args.clone(),
+            label: "pulsar:adapter-refresh-test".to_string(),
+        });
+        let adapter = TlsReloadAdapter::try_register(source, TlsReloadOptions::default(), &coordinator)
+            .await
+            .expect("fake Pulsar handshake registers a TLS adapter");
+
+        let target = Arc::new(
+            PulsarTarget::<String>::new("pulsar:adapter-refresh".to_string(), args.clone())
+                .expect("target should build")
+                .with_test_adapter(adapter.clone()),
+        );
+        let (_, epoch_gen1) = target
+            .get_or_connect_client()
+            .await
+            .expect("initial adapter client is cached");
+        assert_eq!(target.client.lock().tls_generation, TargetTlsGeneration(1));
+        target.producer_cached_for_test.store(true, Ordering::SeqCst);
+
+        let next_material = connect_pulsar(&args).await.expect("second client connects");
+        let published = adapter.runtime_state().current.load_full();
+        adapter.runtime_state().current.store(Arc::new(TargetTlsPublishedState {
+            generation: TargetTlsGeneration(2),
+            fingerprint: published.fingerprint.clone(),
+            material: Arc::new(next_material),
+            loaded_at_unix_ms: published.loaded_at_unix_ms,
+        }));
+
+        let producer_guard = target.producer.lock().await;
+        let refresh = {
+            let target = Arc::clone(&target);
+            tokio::spawn(async move { target.get_or_connect_client().await })
+        };
+        let mut refresh = refresh;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut refresh).await.is_err(),
+            "adapter refresh must wait for the producer lock before advancing the client cache"
+        );
+        {
+            let cache = target.client.lock();
+            assert_eq!(
+                cache.tls_generation,
+                TargetTlsGeneration(1),
+                "cache must stay on the producer's generation while the producer lock is held"
+            );
+            assert!(target.producer_cached_for_test.load(Ordering::SeqCst));
+        }
+
+        drop(producer_guard);
+        let (_, epoch_gen2) = refresh.await.expect("refresh task joins").expect("refresh succeeds");
+        assert!(epoch_gen2 > epoch_gen1, "replacing the client advances the epoch");
+        assert_eq!(target.client.lock().tls_generation, TargetTlsGeneration(2));
+        assert!(
+            !target.producer_cached_for_test.load(Ordering::SeqCst),
+            "the producer bound to the retired client must be cleared with the client replacement"
+        );
+
+        coordinator.shutdown().await;
+        broker_handle.abort();
     }
 
     #[test]
