@@ -139,8 +139,8 @@ async fn test_sse_kms_writes_are_refused_with_400_when_kms_was_never_configured(
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
     let mut env = RustFSTestEnvironment::new().await?;
-    // base64 of 32 zero bytes: a valid master key shape for the SSE-S3 fallback.
-    env.start_rustfs_server_with_env(vec![], &[("RUSTFS_SSE_S3_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")])
+    let master_key = base64_simd::STANDARD.encode_to_string([0x42u8; 32]);
+    env.start_rustfs_server_with_env(vec![], &[("RUSTFS_SSE_S3_MASTER_KEY", master_key.as_str())])
         .await?;
     let client = env.create_s3_client();
     env.create_test_bucket(TEST_BUCKET).await?;
