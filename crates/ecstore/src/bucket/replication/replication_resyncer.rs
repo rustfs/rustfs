@@ -11133,7 +11133,7 @@ mod tests {
             (None, DRIFTED_ASSIGNED_VERSION_ID, false),
             (Some(format!("2:{write_id}:{baseline}")), DRIFTED_ASSIGNED_VERSION_ID, true),
             (Some(format!("2:{write_id}:{baseline}")), OTHER_BYTES_ID, false),
-            (Some(baseline.clone()), DRIFTED_ASSIGNED_VERSION_ID, true),
+            (Some(baseline), DRIFTED_ASSIGNED_VERSION_ID, true),
             (Some(format!("2:{write_id}:unknown")), DRIFTED_ASSIGNED_VERSION_ID, false),
             (Some("unknown".to_owned()), DRIFTED_ASSIGNED_VERSION_ID, false),
             (Some(REPLICA_WRITE_DEFERRED.to_owned()), DRIFTED_ASSIGNED_VERSION_ID, true),
