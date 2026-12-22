@@ -74,6 +74,11 @@ pub use storage_ranges::{fuzz_erasure_range_decode, fuzz_multipart_read_ranges};
 #[cfg(feature = "core")]
 pub use stream_integrity::{fuzz_compression_stream, fuzz_multipart_checksum};
 
+#[cfg(feature = "rustfs-data-usage")]
+mod usage_observation;
+#[cfg(feature = "rustfs-data-usage")]
+pub use usage_observation::fuzz_usage_observation;
+
 use std::sync::OnceLock;
 
 fn shared_runtime() -> &'static tokio::runtime::Runtime {
