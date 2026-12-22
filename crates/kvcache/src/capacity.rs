@@ -31,16 +31,26 @@ pub trait FsStats: Send + Sync {
     fn usage(&self, dir: &Path) -> io::Result<DiskUsage>;
 }
 
-/// `statvfs` of the filesystem holding the directory.
+/// Filesystem capacity available to the caller at the given directory.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StatvfsFs;
 
 impl FsStats for StatvfsFs {
+    #[cfg(unix)]
     fn usage(&self, dir: &Path) -> io::Result<DiskUsage> {
         let stats = rustix::fs::statvfs(dir)?;
         Ok(DiskUsage {
             total_bytes: stats.f_blocks.saturating_mul(stats.f_frsize),
             available_bytes: stats.f_bavail.saturating_mul(stats.f_frsize),
+        })
+    }
+
+    #[cfg(windows)]
+    fn usage(&self, dir: &Path) -> io::Result<DiskUsage> {
+        let stats = rustfs_utils::os::get_info(dir)?;
+        Ok(DiskUsage {
+            total_bytes: stats.total,
+            available_bytes: stats.free,
         })
     }
 }
@@ -101,12 +111,17 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn statvfs_reports_the_filesystem_of_a_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let usage = StatvfsFs.usage(dir.path()).expect("statvfs");
+        let usage = StatvfsFs.usage(dir.path()).expect("query filesystem capacity");
         assert!(usage.total_bytes > 0);
         assert!(usage.available_bytes <= usage.total_bytes);
+    }
+
+    #[test]
+    fn missing_directory_has_no_capacity_estimate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(StatvfsFs.usage(&dir.path().join("missing")).is_err());
     }
 }

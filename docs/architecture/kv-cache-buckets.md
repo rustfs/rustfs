@@ -2,7 +2,13 @@
 
 **Use this when:** you design, implement, or review storage for an LLM KV cache (an inference engine's offloaded attention and state pages) in RustFS, change the lockless cache-bucket path, or need to know which object-store guarantees a cache bucket gives up and what replaces them.
 
-Status: the `kv-cache` bucket engine, the first engine on the [bucket engine framework](bucket-engines.md), implements this design in `crates/kvcache` (store core) and `rustfs/src/kvcache_engine` (routing, batch operations, peers), built with the `bucket-engines` feature. The lockless mode (`RUSTFS_LOCKLESS_CACHE_BUCKETS`, `crates/ecstore/src/bucket/lockless_cache.rs`) is a separate, lighter option that keeps the erasure-coded object layout.
+The `kv-cache` bucket engine implements this design in `crates/kvcache` (store core) and `rustfs/src/kvcache_engine` (routing, batch operations, peers). The lockless mode (`RUSTFS_LOCKLESS_CACHE_BUCKETS`, `crates/ecstore/src/bucket/lockless_cache.rs`) is a separate, lighter option that keeps the erasure-coded object layout.
+
+## Build and deployment
+
+The default and `full` server builds include the `bucket-engines` Cargo feature. A node with local drives registers `kv-cache` at startup. Creating a cache bucket still requires the explicit `x-rustfs-bucket-engine: kv-cache` header. Ordinary buckets keep their existing storage, and the test-only `memory` engine remains opt-in. See [Bucket Engines](bucket-engines.md) for binding and authorization.
+
+Upgrade every node before creating a KV cache bucket. To omit KV support while retaining the other default features, use `cargo build --release --locked -p rustfs --bin rustfs --no-default-features --features ftps,webdav,gcs`. For a custom feature set, add `bucket-engines` to enable KV support. Before rolling back to a build without the engine, retire any KV cache buckets that clients still use. A node without the engine refuses requests to bound buckets and cannot serve those entries from the ordinary object store.
 
 ## Why a separate engine
 
