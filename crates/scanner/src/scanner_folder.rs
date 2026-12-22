@@ -919,6 +919,7 @@ pub struct FolderScanner {
     failed_by_age: Option<BTreeSet<(u64, String)>>,
     failed_object_paths_seen: HashSet<String>,
     resolved_failed_object_paths: HashSet<String>,
+    orphan_erasure_paths_seen: HashSet<String>,
 
     sleeper: DynamicSleeper,
     pacing_debt: PacingDebt,
@@ -926,6 +927,7 @@ pub struct FolderScanner {
     // should_heal: Arc<dyn Fn() -> bool + Send + Sync>,
     disks: Vec<Arc<Disk>>,
     disks_quorum: usize,
+    set_drive_count: Option<usize>,
 
     usage_updates: Option<ScannerUsageUpdates>,
     checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
@@ -970,6 +972,12 @@ pub struct FolderScanner {
     partial_heal_candidate_limit: Option<usize>,
     #[cfg(test)]
     partial_heal_discovery_observer: Option<mpsc::UnboundedSender<(usize, usize)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MissingErasureMetadataDisposition {
+    RepairableDebt,
+    ProvenUnhealableOrphan,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1385,6 +1393,11 @@ impl FolderScanner {
 
         let seen = &self.failed_object_paths_seen;
         self.new_cache.info.failed_objects.retain(|path, _| seen.contains(path));
+        let orphan_seen = &self.orphan_erasure_paths_seen;
+        self.new_cache
+            .info
+            .orphan_erasure_objects
+            .retain(|path, _| orphan_seen.contains(path));
     }
 
     /// Drop stale `size_reconciliation` entries whose objects no longer exist
@@ -2153,6 +2166,225 @@ impl FolderScanner {
         }
     }
 
+    fn erasure_metadata_paths_for_folder(&self, folder: &CachedFolder) -> Vec<String> {
+        let mut paths = Vec::with_capacity(self.disks.len().saturating_add(1));
+        paths.push(path_join_buf(&[&self.root, &folder.name, STORAGE_FORMAT_FILE]));
+        for disk in std::iter::once(&self.local_disk).chain(self.disks.iter()) {
+            let disk_path = disk.path();
+            let disk_root = disk_path.to_string_lossy();
+            let candidate = path_join_buf(&[disk_root.as_ref(), &folder.name, STORAGE_FORMAT_FILE]);
+            if !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
+        }
+        paths
+    }
+
+    pub(super) fn orphan_observed_past_grace_across_roots(
+        &self,
+        candidate_paths: &[String],
+        now_secs: u64,
+        grace_secs: u64,
+    ) -> bool {
+        candidate_paths.iter().any(|path| {
+            self.old_cache.info.orphan_erasure_objects.contains_key(path)
+                || self
+                    .old_cache
+                    .info
+                    .failed_objects
+                    .get(path)
+                    .is_some_and(|&first_seen| now_secs.saturating_sub(first_seen) >= grace_secs)
+        })
+    }
+
+    pub(super) async fn classify_missing_erasure_metadata(
+        &self,
+        ctx: &CancellationToken,
+        folder: &CachedFolder,
+    ) -> Result<MissingErasureMetadataDisposition, ScannerError> {
+        /// Minimum age an erasure object directory without `xl.meta` must reach
+        /// before it can be certified as an unhealable orphan, protecting in-flight
+        /// `LocalDisk::rename_data_inner` windows where `<data_dir>` is renamed
+        /// into `<bucket>/<object>/` shortly before `xl.meta` is committed.
+        const ORPHAN_INFLIGHT_RENAME_GRACE: Duration = Duration::from_secs(30);
+
+        let (bucket, object) = path2_bucket_object_with_base_path(&self.root, &folder.name);
+        if bucket.is_empty() || object.is_empty() {
+            return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+        }
+        let meta_rel = path_join_buf(&[&object, STORAGE_FORMAT_FILE]);
+        let candidate_paths = self.erasure_metadata_paths_for_folder(folder);
+
+        // 1. Verify full configured set membership before concluding no peer holds `xl.meta`.
+        // `DriveMembershipSnapshot::from_optional_disks` omits offline `None` slots, so an
+        // offline drive shrinks `self.disks.len()` and MUST fail closed to `RepairableDebt`.
+        let endpoint_of = |disk: &Arc<Disk>| crate::storage_api::owner::EcstoreDiskAPI::endpoint(disk.as_ref()).to_string();
+        let peers = match self.set_drive_count {
+            Some(1) => Vec::new(),
+            Some(expected) if expected > 1 => {
+                if self.disks.len() != expected {
+                    return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+                }
+                let local_endpoint = endpoint_of(&self.local_disk);
+                let peers: Vec<_> = self
+                    .disks
+                    .iter()
+                    .filter(|disk| !Arc::ptr_eq(disk, &self.local_disk) && endpoint_of(disk) != local_endpoint)
+                    .cloned()
+                    .collect();
+                if peers.len().saturating_add(1) != expected {
+                    return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+                }
+                peers
+            }
+            Some(_) => return Ok(MissingErasureMetadataDisposition::RepairableDebt),
+            None => {
+                if !self.is_erasure_mode
+                    && (self.disks.is_empty() || (self.disks.len() == 1 && Arc::ptr_eq(&self.disks[0], &self.local_disk)))
+                {
+                    Vec::new()
+                } else {
+                    // Without explicit configured `set_drive_count`, never assume `self.disks`
+                    // represents full set membership in erasure mode: an offline drive omitted
+                    // from `DriveMembershipSnapshot` could hold the surviving `xl.meta`.
+                    return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+                }
+            }
+        };
+
+        // 2. Guard against transient in-flight `rename_data_inner` windows where `<data_dir>`
+        // was just moved into `<bucket>/<object>/` and `xl.meta` has not been renamed yet.
+        let past_inflight_grace = if self.local_disk.is_local() {
+            let object_dir = self.local_disk.path().join(&bucket).join(&object);
+            match tokio::fs::metadata(&object_dir).await {
+                Ok(meta) => meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age >= ORPHAN_INFLIGHT_RENAME_GRACE),
+                Err(_) => false,
+            }
+        } else {
+            self.orphan_observed_past_grace_across_roots(
+                &candidate_paths,
+                self.current_unix_secs(),
+                ORPHAN_INFLIGHT_RENAME_GRACE.as_secs(),
+            )
+        };
+        if !past_inflight_grace {
+            return Ok(MissingErasureMetadataDisposition::RepairableDebt);
+        }
+
+        // 3. Unanimously verify every peer drive in the set also reports `ObjectNotFound`.
+        for batch in peers.chunks(4) {
+            if ctx.is_cancelled() {
+                return Err(ScannerError::Other("Operation cancelled".to_string()));
+            }
+            let probes = batch.iter().map(|disk| {
+                let disk = disk.clone();
+                let bucket_ref = bucket.clone();
+                let meta_ref = meta_rel.clone();
+                let probe_ctx = ctx.clone();
+                async move {
+                    crate::storage_api::ecstore_with_background_disk_io(probe_ctx, async move {
+                        disk.read_metadata(&bucket_ref, &meta_ref).await
+                    })
+                    .await
+                }
+            });
+            for res in futures::future::join_all(probes).await {
+                match res {
+                    Err(err) if DiskError::is_err_object_not_found(&err) => continue,
+                    _ => return Ok(MissingErasureMetadataDisposition::RepairableDebt),
+                }
+            }
+        }
+
+        // 4. Re-check local `xl.meta` after the grace window and peer probes to catch any
+        // concurrent write that committed `xl.meta` between directory listing and classification.
+        if ctx.is_cancelled() {
+            return Err(ScannerError::Other("Operation cancelled".to_string()));
+        }
+        let local_recheck = crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), async {
+            self.local_disk.read_metadata(&bucket, &meta_rel).await
+        })
+        .await;
+        match local_recheck {
+            Err(err) if DiskError::is_err_object_not_found(&err) => Ok(MissingErasureMetadataDisposition::ProvenUnhealableOrphan),
+            _ => Ok(MissingErasureMetadataDisposition::RepairableDebt),
+        }
+    }
+
+    pub(super) fn record_unhealable_orphan_erasure_data(&mut self, folder: &CachedFolder) {
+        let metadata_paths = self.erasure_metadata_paths_for_folder(folder);
+        let metadata_path = metadata_paths[0].clone();
+        // Clear any prior repairable-debt entries recorded on this disk OR any
+        // peer disk in the erasure set while this orphan was within the in-flight
+        // rename grace window (or on a prior remote walk) so resumed, prefix-scoped,
+        // and mixed-coverage scans across disk switches never deadlock on 24h
+        // `failed_objects` debt when `reconcile_failed_objects_after_full_scan`
+        // returns early.
+        for path in &metadata_paths {
+            if let Some(previous_ts) = self.new_cache.info.failed_objects.remove(path)
+                && let Some(by_age) = &mut self.failed_by_age
+            {
+                by_age.remove(&(previous_ts, path.clone()));
+            }
+            self.failed_object_paths_seen.remove(path);
+            self.resolved_failed_object_paths.insert(path.clone());
+        }
+        let (bucket, object) = path2_bucket_object_with_base_path(&self.root, &folder.name);
+        if !bucket.is_empty() && !object.is_empty() {
+            let before_pending = self.new_cache.info.pending_heals.len();
+            self.new_cache.info.pending_heals.retain(|entry| {
+                !(entry.kind == PendingScannerHealKind::Object
+                    && entry.bucket == bucket
+                    && entry.object.as_deref() == Some(object.as_str()))
+            });
+            if self.new_cache.info.pending_heals.len() != before_pending {
+                self.pending_heals_changed = true;
+            }
+        }
+        let now = self.current_unix_secs();
+        let mut is_new = !self.new_cache.info.orphan_erasure_objects.contains_key(&metadata_path);
+        for path in &metadata_paths {
+            if path != &metadata_path && self.new_cache.info.orphan_erasure_objects.remove(path).is_some() {
+                is_new = false;
+            }
+        }
+        if is_new
+            && self.failed_objects_max > 0
+            && self.new_cache.info.orphan_erasure_objects.len() >= self.failed_objects_max
+            && let Some(evict_key) = self
+                .new_cache
+                .info
+                .orphan_erasure_objects
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.new_cache.info.orphan_erasure_objects.remove(&evict_key);
+        }
+        self.new_cache.info.orphan_erasure_objects.insert(metadata_path.clone(), now);
+        self.orphan_erasure_paths_seen.insert(metadata_path.clone());
+        if is_new {
+            metrics::counter!("rustfs_scanner_orphan_erasure_data_total").increment(1);
+            let orphan_count = self.new_cache.info.orphan_erasure_objects.len();
+            if should_log_failed_object(orphan_count) {
+                warn!(
+                    target: "rustfs::scanner::folder",
+                    event = EVENT_SCANNER_FOLDER_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_FOLDER,
+                    path = %metadata_path,
+                    orphan_erasure_objects = orphan_count,
+                    state = "orphan_erasure_data_unhealable",
+                    "Scanner recorded unhealable orphan erasure payload without xl.meta"
+                );
+            }
+        }
+    }
+
     async fn record_missing_erasure_metadata(
         &mut self,
         folder: &CachedFolder,
@@ -2181,7 +2413,7 @@ impl FolderScanner {
             }
         }
 
-        if !retry_suppressed && self.is_erasure_mode {
+        if !retry_suppressed && (self.is_erasure_mode || self.disks.len() > 1) {
             let (bucket, object) = path2_bucket_object_with_base_path(&self.root, &folder.name);
             if !bucket.is_empty() && !object.is_empty() {
                 self.send_required_scanner_heal_request(
@@ -3360,6 +3592,38 @@ pub(crate) async fn scan_data_folder_scoped(
     budget: Arc<ScannerCycleBudget>,
     disks: Vec<Arc<Disk>>,
     local_disk: Arc<Disk>,
+    cache: DataUsageCache,
+    updates: Option<mpsc::Sender<DataUsageEntry>>,
+    scan_mode: HealScanMode,
+    sleeper: DynamicSleeper,
+    prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
+    checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
+    local_stop: Option<Arc<crate::scanner_io::ScannerLocalStop>>,
+) -> Result<DataUsageCache, ScannerError> {
+    scan_data_folder_scoped_with_set_width(
+        ctx,
+        budget,
+        disks,
+        None,
+        local_disk,
+        cache,
+        updates,
+        scan_mode,
+        sleeper,
+        prefix_scan_scope,
+        checkpoint_tx,
+        local_stop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scan_data_folder_scoped_with_set_width(
+    ctx: CancellationToken,
+    budget: Arc<ScannerCycleBudget>,
+    disks: Vec<Arc<Disk>>,
+    set_drive_count: Option<usize>,
+    local_disk: Arc<Disk>,
     mut cache: DataUsageCache,
     updates: Option<mpsc::Sender<DataUsageEntry>>,
     scan_mode: HealScanMode,
@@ -3499,11 +3763,13 @@ pub(crate) async fn scan_data_folder_scoped(
         failed_by_age: None,
         failed_object_paths_seen: HashSet::new(),
         resolved_failed_object_paths: HashSet::new(),
+        orphan_erasure_paths_seen: HashSet::new(),
         sleeper,
         pacing_debt: PacingDebt::default(),
         node_admission: crate::workload_admission::scanner_node_admission(),
         disks,
         disks_quorum,
+        set_drive_count,
         usage_updates,
         checkpoint_tx,
         checkpoint_ancestors: Vec::new(),
@@ -3951,11 +4217,13 @@ mod size_reconciliation_reconcile_tests {
             failed_by_age: None,
             failed_object_paths_seen: HashSet::new(),
             resolved_failed_object_paths: HashSet::new(),
+            orphan_erasure_paths_seen: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
             pacing_debt: PacingDebt::default(),
             node_admission: None,
             disks: Vec::new(),
             disks_quorum: 0,
+            set_drive_count: None,
             notification_bucket_incarnation: None,
             usage_updates: None,
             checkpoint_tx: None,

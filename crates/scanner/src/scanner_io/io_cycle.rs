@@ -767,6 +767,133 @@ where
     }
 }
 
+const MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE: usize = 8;
+const DIVERGENT_BUCKET_HEAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+// A degraded bucket deletion or creation can leave a minority bucket directory
+// on < write_quorum drives even when every drive is online and healthy. That
+// persistent divergence marks `topology_complete = false` on every cycle and
+// blocks scanner certification indefinitely unless healed. Invoke a bounded,
+// fail-closed `heal_bucket` pass only after `settle_bucket_listing` confirms
+// the divergence is persistent, then re-read the inventory once.
+async fn heal_divergent_scanner_buckets<H, HFut, R, RFut>(
+    initial: crate::storage_api::ScannerBucketListing,
+    want_cycle: u64,
+    ctx: &CancellationToken,
+    mut heal: H,
+    mut relist: R,
+) -> crate::storage_api::ScannerBucketListing
+where
+    H: FnMut(String) -> HFut,
+    HFut: std::future::Future<Output = crate::storage_api::EcstoreResultType<bool>>,
+    R: FnMut() -> RFut,
+    RFut: std::future::Future<Output = Option<crate::storage_api::ScannerBucketListing>>,
+{
+    if initial.topology_complete || initial.divergent_buckets.is_empty() || ctx.is_cancelled() {
+        return initial;
+    }
+
+    let total = initial.divergent_buckets.len();
+    let window = total.min(MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE);
+    let start = usize::try_from(want_cycle)
+        .unwrap_or(0)
+        .wrapping_mul(MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE)
+        % total;
+
+    warn!(
+        target: "rustfs::scanner::io",
+        event = EVENT_SCANNER_SET_STATE,
+        component = LOG_COMPONENT_SCANNER,
+        subsystem = LOG_SUBSYSTEM_IO,
+        state = "divergent_bucket_inventory_heal",
+        divergent_count = total,
+        window_start = start,
+        window_len = window,
+        divergent_buckets = ?initial.divergent_buckets,
+        "Scanner detected persistent minority divergent bucket volumes; running bounded bucket heal"
+    );
+
+    let mut healed_any = false;
+    for bucket in initial.divergent_buckets.iter().cycle().skip(start).take(window) {
+        if ctx.is_cancelled() {
+            break;
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => break,
+            res = tokio::time::timeout(DIVERGENT_BUCKET_HEAL_TIMEOUT, heal(bucket.clone())) => res,
+        };
+        match outcome {
+            Ok(Ok(true)) => {
+                healed_any = true;
+                tracing::info!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_healed",
+                    bucket = %bucket,
+                    "Scanner completed bounded heal for divergent bucket volume"
+                );
+            }
+            Ok(Ok(false)) => {
+                debug!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_heal_unchanged",
+                    bucket = %bucket,
+                    "Scanner bounded heal made no drive-state change for divergent bucket volume"
+                );
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_heal_failed",
+                    bucket = %bucket,
+                    error = %err,
+                    "Scanner bounded heal for divergent bucket volume failed"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "divergent_bucket_heal_timed_out",
+                    bucket = %bucket,
+                    timeout_secs = DIVERGENT_BUCKET_HEAL_TIMEOUT.as_secs(),
+                    "Scanner bounded heal for divergent bucket volume timed out"
+                );
+            }
+        }
+    }
+
+    if healed_any && !ctx.is_cancelled() {
+        let refreshed = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => None,
+            res = relist() => res,
+        };
+        // Accept an incomplete relist only if it still observes the non-empty
+        // divergence set shrinking; an offline drive during relist can return
+        // `topology_complete = false` with an empty `divergent_buckets` vec.
+        if let Some(refreshed) = refreshed
+            && (refreshed.topology_complete
+                || (!refreshed.divergent_buckets.is_empty()
+                    && refreshed.divergent_buckets.len() < initial.divergent_buckets.len()))
+        {
+            return refreshed;
+        }
+    }
+    initial
+}
+
 fn degraded_post_walk_activity_status(publication_blocked: bool) -> (ScannerCycleActivityStatus, Vec<(String, String, u64)>) {
     let status = if publication_blocked {
         ScannerCycleActivityStatus::Changed
@@ -998,7 +1125,7 @@ where
     let dirty_usage_cutoff = dirty_usage_listing_cutoff();
     let listing_options = BucketOptions::default();
     let bucket_listing = store.list_bucket_for_scanner(&listing_options).await?;
-    let bucket_listing = if distributed && activity_verified {
+    let bucket_listing = if activity_verified && (distributed || !bucket_listing.divergent_buckets.is_empty()) {
         settle_bucket_listing(bucket_listing, &child_token, budget.remaining_config().max_duration, || async {
             store.list_bucket_for_scanner(&listing_options).await.ok()
         })
@@ -1006,9 +1133,24 @@ where
     } else {
         bucket_listing
     };
+    let bucket_listing = if !bucket_listing.topology_complete && !bucket_listing.divergent_buckets.is_empty() && activity_verified
+    {
+        heal_divergent_scanner_buckets(
+            bucket_listing,
+            want_cycle,
+            &child_token,
+            |bucket| async move { store.heal_divergent_bucket_for_scanner(&bucket).await },
+            || async { store.list_bucket_for_scanner(&listing_options).await.ok() },
+        )
+        .await
+    } else {
+        bucket_listing
+    };
     #[cfg(test)]
     run_bucket_listing_window_hook_for_tests();
-    let mut bucket_plan_complete = bucket_listing.topology_complete;
+    let listing_topology_complete = bucket_listing.topology_complete;
+    let listing_divergent_buckets = bucket_listing.divergent_buckets;
+    let mut bucket_plan_complete = listing_topology_complete;
     let all_buckets = Arc::new(bucket_listing.buckets);
     let set_disks = store.all_set_disks();
     let expected_sources = Arc::new(
@@ -1827,6 +1969,8 @@ where
             expected_sources = expected_sources.len(),
             collector_slots = results.len(),
             bucket_plan_complete,
+            listing_topology_complete,
+            listing_divergent_buckets = ?listing_divergent_buckets,
             scan_scope_matches,
             completed_candidate_present = completed_usage.is_some(),
             structurally_complete_snapshot,
@@ -2673,7 +2817,136 @@ mod inventory_settle_tests {
             }],
             set_buckets: Vec::new(),
             topology_complete,
+            divergent_buckets: Vec::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heal_divergent_scanner_buckets_heals_bounded_and_refreshes_complete_listing() {
+        let token = CancellationToken::new();
+        let healthy = listing("healthy", true);
+        let unchanged = heal_divergent_scanner_buckets(
+            healthy,
+            1,
+            &token,
+            |_| async { panic!("healthy listing must never invoke bucket heal") },
+            || async { panic!("healthy listing must never re-list") },
+        )
+        .await;
+        assert!(unchanged.topology_complete);
+
+        let mut initial = listing("live", false);
+        initial.divergent_buckets = (0..12).map(|idx| format!("remnant-{idx}")).collect();
+        let mut healed = Vec::new();
+        let mut relists = 0usize;
+        let recovered = heal_divergent_scanner_buckets(
+            initial,
+            0,
+            &token,
+            |bucket| {
+                healed.push(bucket);
+                std::future::ready(Ok(true))
+            },
+            || {
+                relists += 1;
+                std::future::ready(Some(listing("live", true)))
+            },
+        )
+        .await;
+        assert!(recovered.topology_complete);
+        assert_eq!(healed.len(), MAX_DIVERGENT_BUCKET_HEALS_PER_CYCLE);
+        assert_eq!(relists, 1);
+
+        // Unchanged heals (e.g. VolumeNotEmpty preserving a non-empty bucket) must not relist,
+        // and advancing `want_cycle` must rotate past the first 8 remnants so later buckets never starve.
+        let mut rotated_initial = listing("live", false);
+        rotated_initial.divergent_buckets = (0..12).map(|idx| format!("remnant-{idx:02}")).collect();
+        let mut cycle0_healed = Vec::new();
+        let mut cycle0_relists = 0usize;
+        let unchanged_cycle0 = heal_divergent_scanner_buckets(
+            rotated_initial.clone(),
+            0,
+            &token,
+            |bucket| {
+                cycle0_healed.push(bucket);
+                std::future::ready(Ok(false))
+            },
+            || {
+                cycle0_relists += 1;
+                std::future::ready(Some(listing("live", true)))
+            },
+        )
+        .await;
+        assert!(!unchanged_cycle0.topology_complete);
+        assert_eq!(cycle0_relists, 0, "no-op VolumeNotEmpty heals must skip relist");
+        assert_eq!(cycle0_healed.first().map(String::as_str), Some("remnant-00"));
+
+        let mut cycle1_healed = Vec::new();
+        let _ = heal_divergent_scanner_buckets(
+            rotated_initial,
+            1,
+            &token,
+            |bucket| {
+                cycle1_healed.push(bucket);
+                std::future::ready(Ok(false))
+            },
+            || std::future::ready(None),
+        )
+        .await;
+        assert!(
+            cycle1_healed.iter().any(|b| b == "remnant-08") && cycle1_healed.iter().any(|b| b == "remnant-11"),
+            "next cycle must rotate past the first 8 remnants so later healable buckets are not starved: {cycle1_healed:?}"
+        );
+
+        // An incomplete relist whose `divergent_buckets` dropped to empty (e.g., an offline drive
+        // interrupted relist) must be rejected instead of masking the known divergence.
+        let mut offline_relist_initial = listing("live", false);
+        offline_relist_initial.divergent_buckets = vec!["remnant-a".to_string(), "remnant-b".to_string()];
+        let kept_after_offline_relist = heal_divergent_scanner_buckets(
+            offline_relist_initial,
+            0,
+            &token,
+            |_| std::future::ready(Ok(true)),
+            || std::future::ready(Some(listing("live", false))),
+        )
+        .await;
+        assert!(!kept_after_offline_relist.topology_complete);
+        assert_eq!(
+            kept_after_offline_relist.divergent_buckets,
+            vec!["remnant-a".to_string(), "remnant-b".to_string()],
+            "degraded relist with empty divergent_buckets must not overwrite known divergent inventory"
+        );
+
+        let mut failed_initial = listing("live", false);
+        failed_initial.divergent_buckets = vec!["remnant-err".to_string()];
+        let mut relist_called = false;
+        let kept = heal_divergent_scanner_buckets(
+            failed_initial,
+            0,
+            &token,
+            |_| std::future::ready(Err(crate::storage_api::EcstoreErrorType::other("heal refused"))),
+            || {
+                relist_called = true;
+                std::future::ready(Some(listing("live", true)))
+            },
+        )
+        .await;
+        assert!(!kept.topology_complete);
+        assert!(!relist_called);
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mut cancelled_initial = listing("live", false);
+        cancelled_initial.divergent_buckets = vec!["remnant-cancel".to_string()];
+        let kept_cancelled = heal_divergent_scanner_buckets(
+            cancelled_initial,
+            0,
+            &cancelled,
+            |_| async { panic!("cancelled token must not invoke heal") },
+            || async { panic!("cancelled token must not re-list") },
+        )
+        .await;
+        assert!(!kept_cancelled.topology_complete);
     }
 
     #[tokio::test(start_paused = true)]

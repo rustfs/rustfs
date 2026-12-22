@@ -377,11 +377,13 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         failed_by_age: None,
         failed_object_paths_seen: HashSet::new(),
         resolved_failed_object_paths: HashSet::new(),
+        orphan_erasure_paths_seen: HashSet::new(),
         sleeper: SCANNER_SLEEPER.clone(),
         pacing_debt: PacingDebt::default(),
         node_admission: None,
         disks: Vec::new(),
         disks_quorum: 0,
+        set_drive_count: None,
         notification_bucket_incarnation: None,
         usage_updates: None,
         checkpoint_tx: None,
@@ -5083,4 +5085,516 @@ fn force_compact_limit_for_interrupted_sweep_keeps_frontier_above_ordinary_limit
     let root_entry = cache.find("bucket").expect("root retained");
     assert!(!root_entry.compacted);
     assert_eq!(root_entry.children.len(), PREFIXES);
+}
+
+#[tokio::test]
+async fn single_drive_dist_erasure_set_classifies_missing_xl_meta_as_unhealable_orphan() {
+    let (mut scanner, temp_dir) = build_test_scanner().await;
+    scanner.is_erasure_mode = true;
+    let object_dir = temp_dir.join("bucket").join("orphan");
+    let data_dir = object_dir.join("00000000-0000-0000-0000-000000000001");
+    tokio::fs::create_dir_all(&data_dir).await.expect("create orphan dir");
+    tokio::fs::write(data_dir.join("part.1"), b"orphan")
+        .await
+        .expect("write part.1");
+
+    let folder = CachedFolder {
+        name: "bucket/orphan".to_string(),
+        parent: None,
+        object_heal_prob_div: 1,
+    };
+    let ctx = CancellationToken::new();
+
+    // 1. Freshly written `<bucket>/<object>` without `xl.meta` must remain `RepairableDebt`
+    // even in a 1-drive set (`set_drive_count = Some(1)`) to protect in-flight `rename_data_inner`.
+    scanner.set_drive_count = Some(1);
+    scanner.disks = Vec::new();
+    assert_eq!(
+        scanner
+            .classify_missing_erasure_metadata(&ctx, &folder)
+            .await
+            .expect("fresh 1-drive orphan should classify safely"),
+        MissingErasureMetadataDisposition::RepairableDebt,
+        "freshly modified object directory without xl.meta must remain protected during in-flight rename grace"
+    );
+
+    // Age `<bucket>/<object>` past the in-flight rename grace window.
+    let aged = SystemTime::now() - Duration::from_secs(120);
+    std::fs::File::open(&object_dir)
+        .expect("open orphan object dir")
+        .set_modified(aged)
+        .expect("backdate orphan object dir mtime");
+
+    // 2. Standalone erasure fixture without `set_drive_count` must fail closed even when
+    // `disks.len() == 1` OR `disks.len() > 1` (e.g. 3 online drives of a 4-drive set).
+    scanner.set_drive_count = None;
+    scanner.disks = vec![scanner.local_disk.clone()];
+    assert_eq!(
+        scanner
+            .classify_missing_erasure_metadata(&ctx, &folder)
+            .await
+            .expect("unknown set width must fail closed"),
+        MissingErasureMetadataDisposition::RepairableDebt,
+        "erasure mode without explicit set_drive_count=Some(1) must never assume single-drive membership"
+    );
+    let peer_dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().expect("create peer temp dir")).collect();
+    let mut shrunk_disks = vec![scanner.local_disk.clone()];
+    for (idx, dir) in peer_dirs.iter().enumerate() {
+        let mut ep = Endpoint::try_from(dir.path().to_string_lossy().as_ref()).expect("peer endpoint");
+        ep.set_pool_index(0);
+        ep.set_set_index(0);
+        ep.set_disk_index(idx + 1);
+        let peer_disk = new_disk(
+            &ep,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create peer disk");
+        shrunk_disks.push(peer_disk);
+    }
+    scanner.disks = shrunk_disks;
+    assert_eq!(
+        scanner
+            .classify_missing_erasure_metadata(&ctx, &folder)
+            .await
+            .expect("unknown set width with >1 online drives must fail closed"),
+        MissingErasureMetadataDisposition::RepairableDebt,
+        "erasure mode with set_drive_count=None and disks.len()>1 must fail closed instead of assuming full set membership"
+    );
+
+    // 3. Offline drives in a multi-drive set (`set_drive_count = Some(4)`) shrinking `disks.len()` to 1
+    // MUST fail closed to `RepairableDebt` instead of certifying a false orphan.
+    scanner.set_drive_count = Some(4);
+    scanner.disks = vec![scanner.local_disk.clone()];
+    assert_eq!(
+        scanner
+            .classify_missing_erasure_metadata(&ctx, &folder)
+            .await
+            .expect("degraded 4-drive set must fail closed"),
+        MissingErasureMetadataDisposition::RepairableDebt,
+        "offline peer drives reducing online disk snapshot to 1 must never return ProvenUnhealableOrphan"
+    );
+
+    // 4. `1x1 + 1x1` `DistErasure` passes empty `current_set_disks` (`heal_disk_inventory = None`)
+    // alongside `set_drive_count = Some(1)` and must classify aged missing `xl.meta` as unhealable orphan.
+    scanner.set_drive_count = Some(1);
+    scanner.disks = Vec::new();
+    assert_eq!(
+        scanner
+            .classify_missing_erasure_metadata(&ctx, &folder)
+            .await
+            .expect("aged 1-drive DistErasure set should classify without peer probes"),
+        MissingErasureMetadataDisposition::ProvenUnhealableOrphan,
+        "aged 1-drive DistErasure sets (1x1+1x1, W=1, M=0) have zero peer drives and must classify missing xl.meta as unhealable orphan"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+#[tokio::test]
+async fn resumed_scan_clears_orphan_failed_object_debt_after_grace_without_24h_deadlock() {
+    let (scanner, temp_dir) = build_test_scanner().await;
+    let bucket = "resumed-orphan-bucket";
+    let bucket_dir = temp_dir.join(bucket);
+    tokio::fs::create_dir_all(&bucket_dir).await.expect("create bucket dir");
+
+    // Seed healthy objects under lexicographically ordered prefixes before and after the orphan.
+    for name in ["a-dir/item-1", "b-dir/item-2", "z-dir/item-3"] {
+        let dir = bucket_dir.join(name);
+        tokio::fs::create_dir_all(&dir).await.expect("create healthy object dir");
+        tokio::fs::write(dir.join(STORAGE_FORMAT_FILE), metadata_for_object_version(bucket, name, None))
+            .await
+            .expect("write healthy xl.meta");
+    }
+
+    // Create a fresh (<30s) orphan `<bucket>/m-orphan/<uuid>/part.1` without `xl.meta`.
+    let orphan_obj_dir = bucket_dir.join("m-orphan");
+    let orphan_data_dir = orphan_obj_dir.join(Uuid::new_v4().to_string());
+    tokio::fs::create_dir_all(&orphan_data_dir).await.expect("create orphan dir");
+    tokio::fs::write(orphan_data_dir.join("part.1"), b"orphan")
+        .await
+        .expect("write orphan part.1");
+
+    let disk = scanner.local_disk.clone();
+    let source = DataUsageCacheSource::new(0, 0);
+    let plan = crate::DataUsageScanPlanDigest([3; 32]);
+    let mut identity = crate::DataUsageScanIdentity {
+        version: 1,
+        bucket_incarnation: Uuid::from_u128(42),
+        set_layout: crate::DataUsageScanPlanDigest([4; 32]),
+        publication_epoch: 1,
+        tier_registry_generation: 0,
+        scan_mode: HealScanMode::Normal,
+    };
+
+    // Cycle 1 (fresh orphan < 30s): records `m-orphan/xl.meta` in `failed_objects` (24h TTL)
+    // and leaves `snapshot_complete = false`.
+    let mut cache_1 = DataUsageCache::default();
+    cache_1.prepare_bucket_checkpoint(bucket, 1, 1, source, plan, identity);
+    let ctx_1 = CancellationToken::new();
+    let budget_1 = ScannerCycleBudget::new(&ctx_1, Default::default());
+    let ScannerError::PartialCache(mut partial_1) = scan_data_folder_scoped_with_set_width(
+        ctx_1,
+        budget_1,
+        Vec::new(),
+        Some(1),
+        disk.clone(),
+        cache_1,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("fresh orphan must keep cycle 1 partial") else {
+        panic!("expected PartialCache from fresh orphan");
+    };
+    if let Some(generation) = partial_1.info.tier_registry_generation {
+        identity.tier_registry_generation = generation;
+        if let Some(saved) = &mut partial_1.info.scan_identity {
+            saved.tier_registry_generation = generation;
+        }
+    }
+    let expected_meta_path = path_join_buf(&[&disk.path().to_string_lossy(), bucket, "m-orphan", STORAGE_FORMAT_FILE]);
+    assert!(
+        partial_1.info.failed_objects.contains_key(&expected_meta_path),
+        "cycle 1 must persist fresh orphan in failed_objects: expected={expected_meta_path:?}, got={:?}",
+        partial_1.info.failed_objects
+    );
+    // Also attach a stale pending object heal entry matching the fresh orphan to verify cleanup.
+    partial_1.info.pending_heals.push(PendingScannerHeal {
+        kind: PendingScannerHealKind::Object,
+        bucket: bucket.to_string(),
+        object: Some("m-orphan".to_string()),
+        version_id: None,
+        scan_mode: HealScanMode::Normal,
+        first_seen: FolderScanner::now_secs(),
+        last_attempt: FolderScanner::now_secs(),
+        attempts: 1,
+        last_admission_result: "full".to_string(),
+        last_admission_reason: "queue_full".to_string(),
+    });
+
+    // Age `m-orphan` past the 30s in-flight rename grace window.
+    let aged = SystemTime::now() - Duration::from_secs(120);
+    std::fs::File::open(&orphan_obj_dir)
+        .expect("open orphan object dir")
+        .set_modified(aged)
+        .expect("backdate orphan object dir mtime");
+
+    // Cycle 2 Turn A: adopt Cycle 1's EOF cache (`Reused`, preserving 24h `failed_objects`
+    // and `pending_heals` debt) and stop after 2 objects (`a-dir/item-1`, `b-dir/item-2`) to establish a real
+    // `resume_frontier` (`resume_frontier.is_some() == true`), simulating a multi-deadline walk.
+    let mut cache_2a = *partial_1;
+    let outcome_2a = cache_2a.prepare_bucket_checkpoint_with_coverage(bucket, 2, 1, source, plan, plan, identity);
+    assert_eq!(outcome_2a, crate::DataUsageCachePrepareOutcome::Reused);
+    assert!(
+        cache_2a.info.failed_objects.contains_key(&expected_meta_path),
+        "adopted cache must retain 24h failed_objects debt across cycles"
+    );
+    let ctx_2a = CancellationToken::new();
+    let budget_2a = ScannerCycleBudget::new(
+        &ctx_2a,
+        crate::scanner_budget::ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    let ScannerError::PartialCache(partial_2a) = scan_data_folder_scoped_with_set_width(
+        budget_2a.token(),
+        budget_2a,
+        Vec::new(),
+        Some(1),
+        disk.clone(),
+        cache_2a,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("budgeted turn 2a must stop partially with resume frontier") else {
+        panic!("expected PartialCache from budgeted turn 2a");
+    };
+    assert!(
+        partial_2a.validated_scan_frontier().is_some(),
+        "turn 2a must persist a validated resume_frontier so turn 2b exercises the resumed path"
+    );
+    assert!(
+        partial_2a.info.failed_objects.contains_key(&expected_meta_path),
+        "turn 2a stopped before reaching m-orphan so failed_objects still carries prior debt"
+    );
+
+    // Cycle 2 Turn B (resumed scan where `reconcile_failed_objects_after_full_scan` returns early!):
+    // revisiting aged `m-orphan` MUST directly clear `failed_objects` and `pending_heals` so
+    // certification succeeds immediately without a 24h TTL deadlock.
+    let mut cache_2b = *partial_2a;
+    let outcome_2b = cache_2b.prepare_bucket_checkpoint_with_coverage(bucket, 3, 1, source, plan, plan, identity);
+    assert_eq!(outcome_2b, crate::DataUsageCachePrepareOutcome::Reused);
+    assert!(cache_2b.validated_scan_frontier().is_some());
+    let ctx_2b = CancellationToken::new();
+    let budget_2b = ScannerCycleBudget::new(&ctx_2b, Default::default());
+    let certified = scan_data_folder_scoped_with_set_width(
+        ctx_2b,
+        budget_2b,
+        Vec::new(),
+        Some(1),
+        disk,
+        cache_2b,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("resumed turn 2b must clear aged orphan debt and certify cleanly");
+
+    assert!(certified.info.snapshot_complete, "resumed turn must complete snapshot");
+    assert!(
+        certified.info.failed_objects.is_empty(),
+        "aged orphan classified during resumed scan must be removed from failed_objects: {:?}",
+        certified.info.failed_objects
+    );
+    assert!(
+        certified.info.pending_heals.is_empty(),
+        "aged orphan classified during resumed scan must clear stale pending_heals: {:?}",
+        certified.info.pending_heals
+    );
+    assert_eq!(certified.info.orphan_erasure_objects.len(), 1);
+    let flat = certified
+        .checked_flatten_complete_scope(bucket)
+        .expect("complete resumed bucket scope");
+    assert_eq!(flat.objects, 3);
+    assert_eq!(flat.size, 3);
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+#[tokio::test]
+async fn cross_disk_resumed_scan_clears_orphan_failed_object_debt_across_set_disks() {
+    let bucket = "cross-disk-orphan-bucket";
+    let disk_dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().expect("create set disk dir")).collect();
+    let mut all_disks = Vec::with_capacity(4);
+    let orphan_uuid = Uuid::new_v4().to_string();
+
+    for (idx, dir) in disk_dirs.iter().enumerate() {
+        let bucket_dir = dir.path().join(bucket);
+        tokio::fs::create_dir_all(&bucket_dir).await.expect("create bucket dir");
+        for name in ["a-dir/item-1", "b-dir/item-2", "z-dir/item-3"] {
+            let obj_dir = bucket_dir.join(name);
+            tokio::fs::create_dir_all(&obj_dir).await.expect("create healthy object dir");
+            tokio::fs::write(obj_dir.join(STORAGE_FORMAT_FILE), metadata_for_object_version(bucket, name, None))
+                .await
+                .expect("write healthy xl.meta");
+        }
+        let orphan_data_dir = bucket_dir.join("m-orphan").join(&orphan_uuid);
+        tokio::fs::create_dir_all(&orphan_data_dir).await.expect("create orphan dir");
+        tokio::fs::write(orphan_data_dir.join("part.1"), b"orphan")
+            .await
+            .expect("write orphan part.1");
+
+        let mut ep = Endpoint::try_from(dir.path().to_string_lossy().as_ref()).expect("disk endpoint");
+        ep.set_pool_index(0);
+        ep.set_set_index(0);
+        ep.set_disk_index(idx);
+        let disk = new_disk(
+            &ep,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create set disk");
+        all_disks.push(disk);
+    }
+
+    let disk0 = all_disks[0].clone();
+    let disk1 = all_disks[1].clone();
+    let disk0_meta_path = path_join_buf(&[&disk0.path().to_string_lossy(), bucket, "m-orphan", STORAGE_FORMAT_FILE]);
+    let disk1_meta_path = path_join_buf(&[&disk1.path().to_string_lossy(), bucket, "m-orphan", STORAGE_FORMAT_FILE]);
+    assert_ne!(disk0_meta_path, disk1_meta_path, "disks must have distinct mount paths");
+
+    let source = DataUsageCacheSource::new(0, 0);
+    let plan = crate::DataUsageScanPlanDigest([7; 32]);
+    let mut identity = crate::DataUsageScanIdentity {
+        version: 1,
+        bucket_incarnation: Uuid::from_u128(99),
+        set_layout: crate::DataUsageScanPlanDigest([8; 32]),
+        publication_epoch: 1,
+        tier_registry_generation: 0,
+        scan_mode: HealScanMode::Normal,
+    };
+
+    // Cycle 1 on Disk 0 while `m-orphan` is fresh (<30s): records Disk 0's mount-path key in `failed_objects`.
+    let mut cache_1 = DataUsageCache::default();
+    cache_1.prepare_bucket_checkpoint(bucket, 1, 1, source, plan, identity);
+    let ctx_1 = CancellationToken::new();
+    let budget_1 = ScannerCycleBudget::new(&ctx_1, Default::default());
+    let ScannerError::PartialCache(mut partial_1) = scan_data_folder_scoped_with_set_width(
+        ctx_1,
+        budget_1,
+        all_disks.clone(),
+        Some(4),
+        disk0.clone(),
+        cache_1,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("fresh orphan on disk 0 must keep cycle 1 partial") else {
+        panic!("expected PartialCache from disk 0 cycle 1");
+    };
+    if let Some(generation) = partial_1.info.tier_registry_generation {
+        identity.tier_registry_generation = generation;
+        if let Some(saved) = &mut partial_1.info.scan_identity {
+            saved.tier_registry_generation = generation;
+        }
+    }
+    assert!(
+        partial_1.info.failed_objects.contains_key(&disk0_meta_path),
+        "cycle 1 on disk 0 must persist disk 0 mount-path key: {disk0_meta_path:?} in {:?}",
+        partial_1.info.failed_objects
+    );
+    partial_1.info.pending_heals.push(PendingScannerHeal {
+        kind: PendingScannerHealKind::Object,
+        bucket: bucket.to_string(),
+        object: Some("m-orphan".to_string()),
+        version_id: None,
+        scan_mode: HealScanMode::Normal,
+        first_seen: FolderScanner::now_secs(),
+        last_attempt: FolderScanner::now_secs(),
+        attempts: 1,
+        last_admission_result: "full".to_string(),
+        last_admission_reason: "queue_full".to_string(),
+    });
+
+    // Verify remote-grace cross-disk helper recognizes Disk 0's aged `failed_objects` timestamp when Disk 1 checks it.
+    let (mut remote_grace_scanner, remote_grace_tmp) = build_test_scanner().await;
+    remote_grace_scanner.root = disk1.path().to_string_lossy().to_string();
+    remote_grace_scanner.local_disk = disk1.clone();
+    remote_grace_scanner.disks = all_disks.clone();
+    remote_grace_scanner
+        .old_cache
+        .info
+        .failed_objects
+        .insert(disk0_meta_path.clone(), 1_000);
+    let candidate_paths = remote_grace_scanner.erasure_metadata_paths_for_folder(&CachedFolder {
+        name: format!("{bucket}/m-orphan"),
+        parent: None,
+        object_heal_prob_div: 1,
+    });
+    assert!(
+        !remote_grace_scanner.orphan_observed_past_grace_across_roots(&candidate_paths, 1_010, 30),
+        "remote cross-disk grace check must stay RepairableDebt before 30s"
+    );
+    assert!(
+        remote_grace_scanner.orphan_observed_past_grace_across_roots(&candidate_paths, 1_035, 30),
+        "remote cross-disk grace check must match peer Disk 0's failed_objects entry once past 30s"
+    );
+    let _ = tokio::fs::remove_dir_all(&remote_grace_tmp).await;
+
+    // Backdate `m-orphan` mtime on all 4 disks past the 30s in-flight rename grace window.
+    let aged = SystemTime::now() - Duration::from_secs(120);
+    for dir in &disk_dirs {
+        std::fs::File::open(dir.path().join(bucket).join("m-orphan"))
+            .expect("open orphan object dir")
+            .set_modified(aged)
+            .expect("backdate orphan object dir mtime");
+    }
+
+    // Cycle 2 Turn A switches to Disk 1 and stops after 2 objects to establish a real `resume_frontier`.
+    let mut cache_2a = *partial_1;
+    let outcome_2a = cache_2a.prepare_bucket_checkpoint_with_coverage(bucket, 2, 1, source, plan, plan, identity);
+    assert_eq!(outcome_2a, crate::DataUsageCachePrepareOutcome::Reused);
+    let ctx_2a = CancellationToken::new();
+    let budget_2a = ScannerCycleBudget::new(
+        &ctx_2a,
+        crate::scanner_budget::ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    let ScannerError::PartialCache(partial_2a) = scan_data_folder_scoped_with_set_width(
+        budget_2a.token(),
+        budget_2a,
+        all_disks.clone(),
+        Some(4),
+        disk1.clone(),
+        cache_2a,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("budgeted turn 2a on disk 1 must stop partially with resume frontier") else {
+        panic!("expected PartialCache from disk 1 turn 2a");
+    };
+    assert!(
+        partial_2a.validated_scan_frontier().is_some(),
+        "disk 1 turn 2a must persist a validated resume_frontier"
+    );
+    assert!(
+        partial_2a.info.failed_objects.contains_key(&disk0_meta_path),
+        "turn 2a stopped before m-orphan so Disk 0's failed_objects key must still be present"
+    );
+
+    // Cycle 2 Turn B resumes on Disk 1 (`resume_frontier.is_some()`): proving `ProvenUnhealableOrphan`
+    // MUST clear Disk 0's `<disk0>/.../xl.meta` key from `failed_objects` and certify immediately.
+    let mut cache_2b = *partial_2a;
+    let outcome_2b = cache_2b.prepare_bucket_checkpoint_with_coverage(bucket, 3, 1, source, plan, plan, identity);
+    assert_eq!(outcome_2b, crate::DataUsageCachePrepareOutcome::Reused);
+    assert!(cache_2b.validated_scan_frontier().is_some());
+    let ctx_2b = CancellationToken::new();
+    let budget_2b = ScannerCycleBudget::new(&ctx_2b, Default::default());
+    let certified = scan_data_folder_scoped_with_set_width(
+        ctx_2b,
+        budget_2b,
+        all_disks,
+        Some(4),
+        disk1,
+        cache_2b,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("resumed disk 1 turn 2b must clear Disk 0's cross-disk failed_objects key and certify");
+
+    assert!(certified.info.snapshot_complete, "cross-disk resumed turn must complete snapshot");
+    assert!(
+        certified.info.failed_objects.is_empty(),
+        "Disk 0's failed_objects entry must be removed when Disk 1 proves ProvenUnhealableOrphan: {:?}",
+        certified.info.failed_objects
+    );
+    assert!(
+        certified.info.pending_heals.is_empty(),
+        "stale pending_heals entry must be cleared across disk switch: {:?}",
+        certified.info.pending_heals
+    );
+    assert_eq!(certified.info.orphan_erasure_objects.len(), 1);
+    let flat = certified
+        .checked_flatten_complete_scope(bucket)
+        .expect("complete cross-disk resumed bucket scope");
+    assert_eq!(flat.objects, 3);
+    assert_eq!(flat.size, 3);
 }

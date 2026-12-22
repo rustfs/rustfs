@@ -1130,6 +1130,7 @@ struct MemoryConfigStore {
     cancel_after_deletes: Mutex<HashMap<String, CancellationToken>>,
     pause_next_publication_admission: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     put_counts: Mutex<HashMap<String, usize>>,
+    get_counts: Mutex<HashMap<String, usize>>,
     publication_admission_blocked: AtomicBool,
     block_publication_after_admissions: AtomicUsize,
 }
@@ -1173,6 +1174,7 @@ impl crate::storage_api::scanner_io::ObjectIO for MemoryConfigStore {
             .await
             .push(crate::storage_api::ecstore_diagnostic::current_read_version_entry_source());
         let key = memory_config_key(bucket, object);
+        *self.get_counts.lock().await.entry(key.clone()).or_default() += 1;
         let _serial_page_read = if object.contains(".pages/") {
             restore_deadline::admit_page(object).await
         } else {

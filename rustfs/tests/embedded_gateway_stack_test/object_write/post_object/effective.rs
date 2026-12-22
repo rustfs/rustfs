@@ -468,7 +468,12 @@ fn gateway_post_form_checksum_validates_before_publication() {
             form.extend(fields);
             let answer = root.post_form(BUCKET, &form, &headers, true, true).await;
             assert_eq!(answer.status, 400, "{key}: {}", answer.body);
-            assert!(answer.body.contains("<Code>InvalidRequest</Code>"), "{key}: {}", answer.body);
+            let code = match key {
+                "empty" | "malformed" | "short" | "multipart-suffix" => "InvalidDigest",
+                "algorithm-mismatch" | "header-algorithm-mismatch" => "BadDigest",
+                _ => "InvalidRequest",
+            };
+            assert!(answer.body.contains(&format!("<Code>{code}</Code>")), "{key}: {}", answer.body);
             assert_eq!(
                 root.request("GET", &format!("/{BUCKET}/{key}"), b"", &[], Some(0))
                     .await
@@ -599,12 +604,11 @@ fn gateway_post_checks_expected_bucket_owner_in_form() {
 #[test]
 #[serial_test::serial]
 fn gateway_post_empty_file_checks_checksum_before_publication() {
-    stack::with_stack(stack::GATEWAY, empty_post_refuses_before_publication);
+    stack::with_stack(stack::GATEWAY, verify_empty_post_before_publication);
 }
 
-async fn empty_post_refuses_before_publication(server: rustfs::embedded::RustFSServer) {
-    // Legacy rejects an empty POST before checksum validation; non-empty checksum
-    // success and failure are exercised by gateway_post_form_checksum_validates_before_publication.
+async fn verify_empty_post_before_publication(server: rustfs::embedded::RustFSServer) {
+    // A present empty file must pass the same checksum gate as a nonempty file.
     const BUCKET: &str = "browser-post-empty-checksum";
     stack::create_bucket_in_the_store(BUCKET).await;
     let endpoint = server.endpoint();
@@ -619,8 +623,15 @@ async fn empty_post_refuses_before_publication(server: rustfs::embedded::RustFSS
             let answer = root
                 .post_form_contents(BUCKET, &[("key", &key), ("x-amz-checksum-crc32", checksum)], &[], "", known, true)
                 .await;
+            if suffix == "valid" {
+                assert_eq!(answer.status, 204, "{key}: {}", answer.body);
+                let object = root.request("GET", &format!("/{BUCKET}/{key}"), b"", &[], Some(0)).await;
+                assert_eq!(object.status, 200);
+                assert!(object.body.is_empty());
+                continue;
+            }
             assert_eq!(answer.status, 400, "{key}: {}", answer.body);
-            assert!(answer.body.contains("<Code>UnexpectedContent</Code>"), "{key}: {}", answer.body);
+            assert!(answer.body.contains("<Code>BadDigest</Code>"), "{key}: {}", answer.body);
             assert_eq!(
                 root.request("GET", &format!("/{BUCKET}/{key}"), b"", &[], Some(0))
                     .await

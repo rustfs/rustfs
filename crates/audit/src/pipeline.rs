@@ -14,12 +14,12 @@
 
 use crate::{AuditEntry, AuditResult, observability, system::AuditTargetMetricSnapshot};
 use rustfs_targets::{
-    BuiltinPluginRuntimeAdapter, PluginRuntimeAdapter, ReplayEvent, ReplayWorkerManager, RuntimeActivation, SharedTarget, Target,
-    target::EntityTarget,
+    BuiltinPluginRuntimeAdapter, OpenedActivation, PluginRuntimeAdapter, PreparedActivation, ReplayEvent, ReplayWorkerManager,
+    RuntimeActivation, SharedTarget, Target, TargetRuntimeManager, target::EntityTarget,
 };
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedRwLockWriteGuard, RwLock};
 use tracing::{debug, error, info, warn};
 
 const LOG_COMPONENT_AUDIT: &str = "audit";
@@ -35,6 +35,16 @@ const EVENT_AUDIT_REPLAY_RETRY_SCHEDULED: &str = "audit_replay_retry_scheduled";
 const EVENT_AUDIT_REPLAY_RETRY_EXHAUSTED: &str = "audit_replay_retry_exhausted";
 const EVENT_AUDIT_REPLAY_DROPPED: &str = "audit_replay_dropped";
 const EVENT_AUDIT_REPLAY_STREAM_STATUS: &str = "audit_replay_stream_status";
+const EVENT_AUDIT_RUNTIME_LIFECYCLE: &str = "audit_runtime_lifecycle";
+
+pub(crate) fn merge_failure_summaries(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}; {second}")),
+        (Some(first), None) => Some(first),
+        (None, Some(second)) => Some(second),
+        (None, None) => None,
+    }
+}
 
 fn into_shared_entity_target(entry: Arc<AuditEntry>) -> Arc<EntityTarget<AuditEntry>> {
     let data = Arc::try_unwrap(entry).unwrap_or_else(|arc| (*arc).clone());
@@ -49,11 +59,22 @@ fn into_shared_entity_target(entry: Arc<AuditEntry>) -> Arc<EntityTarget<AuditEn
 #[derive(Clone)]
 pub struct AuditPipeline {
     registry: Arc<Mutex<crate::AuditRegistry>>,
+    /// Shared with `AuditRuntimeFacade`. Dispatch holds a read guard for the
+    /// whole fan-out so a lifecycle writer can drain in-flight saves before
+    /// stopping the old generation's replay workers and opening new stores.
+    dispatch_gate: Arc<RwLock<()>>,
 }
 
 impl AuditPipeline {
     pub fn new(registry: Arc<Mutex<crate::AuditRegistry>>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            dispatch_gate: Arc::new(RwLock::new(())),
+        }
+    }
+
+    pub(crate) fn with_dispatch_gate(registry: Arc<Mutex<crate::AuditRegistry>>, dispatch_gate: Arc<RwLock<()>>) -> Self {
+        Self { registry, dispatch_gate }
     }
 
     /// Fans an audit entry out to every configured target concurrently.
@@ -63,6 +84,11 @@ impl AuditPipeline {
     /// a single target is preserved by that target's own store/queue, not by
     /// this fan-out.
     pub async fn dispatch(&self, entry: Arc<AuditEntry>) -> AuditResult<()> {
+        let _dispatch_guard = self.dispatch_gate.clone().read_owned().await;
+        self.dispatch_with_gate_held(entry).await
+    }
+
+    pub(crate) async fn dispatch_with_gate_held(&self, entry: Arc<AuditEntry>) -> AuditResult<()> {
         let start_time = std::time::Instant::now();
 
         let targets: Vec<SharedTarget<AuditEntry>> = {
@@ -164,6 +190,11 @@ impl AuditPipeline {
     }
 
     pub async fn dispatch_batch(&self, entries: Vec<Arc<AuditEntry>>) -> AuditResult<()> {
+        let _dispatch_guard = self.dispatch_gate.clone().read_owned().await;
+        self.dispatch_batch_with_gate_held(entries).await
+    }
+
+    pub(crate) async fn dispatch_batch_with_gate_held(&self, entries: Vec<Arc<AuditEntry>>) -> AuditResult<()> {
         let start_time = std::time::Instant::now();
 
         let targets: Vec<SharedTarget<AuditEntry>> = {
@@ -361,19 +392,34 @@ impl AuditRuntimeView {
     }
 
     pub async fn remove_target(&self, target_id: &str) -> AuditResult<()> {
-        let mut registry = self.registry.lock().await;
-        if registry.remove_target(target_id).await.is_some() {
-            info!(
-                event = EVENT_AUDIT_TARGET_STATE_CHANGED,
-                component = LOG_COMPONENT_AUDIT,
-                subsystem = LOG_SUBSYSTEM_PIPELINE,
-                target_id = %target_id,
-                state = "removed",
-                "audit target state"
-            );
-            Ok(())
-        } else {
-            Err(crate::AuditError::Configuration(format!("Target not found: {target_id}"), None))
+        let target = {
+            let mut registry = self.registry.lock().await;
+            registry.detach_target(target_id)
+        };
+        match target {
+            Some(target) => {
+                if let Err(err) = target.close().await {
+                    error!(
+                        event = EVENT_AUDIT_TARGET_STATE_CHANGED,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_PIPELINE,
+                        target_id = %target_id,
+                        state = "close_failed",
+                        error = %err,
+                        "Failed to close target during removal"
+                    );
+                }
+                info!(
+                    event = EVENT_AUDIT_TARGET_STATE_CHANGED,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_PIPELINE,
+                    target_id = %target_id,
+                    state = "removed",
+                    "audit target state"
+                );
+                Ok(())
+            }
+            None => Err(crate::AuditError::Configuration(format!("Target not found: {target_id}"), None)),
         }
     }
 
@@ -383,9 +429,25 @@ impl AuditRuntimeView {
         }
 
         let shared_target: SharedTarget<AuditEntry> = Arc::from(target);
-        let mut registry = self.registry.lock().await;
-        let _ = registry.remove_target(&target_id).await;
-        registry.add_shared_target(target_id.clone(), shared_target);
+        let replaced = {
+            let mut registry = self.registry.lock().await;
+            let replaced = registry.detach_target(&target_id);
+            registry.add_shared_target(target_id.clone(), shared_target);
+            replaced
+        };
+        if let Some(replaced) = replaced
+            && let Err(err) = replaced.close().await
+        {
+            error!(
+                event = EVENT_AUDIT_TARGET_STATE_CHANGED,
+                component = LOG_COMPONENT_AUDIT,
+                subsystem = LOG_SUBSYSTEM_PIPELINE,
+                target_id = %target_id,
+                state = "close_failed",
+                error = %err,
+                "Failed to close replaced target"
+            );
+        }
         info!(
             event = EVENT_AUDIT_TARGET_STATE_CHANGED,
             component = LOG_COMPONENT_AUDIT,
@@ -398,15 +460,47 @@ impl AuditRuntimeView {
     }
 }
 
+/// Runtime state detached during a lifecycle handoff or shutdown. It must be
+/// torn down outside the registry and replay-worker locks.
+pub(crate) struct DetachedAuditRuntime {
+    runtime: TargetRuntimeManager<AuditEntry>,
+    replay_workers: ReplayWorkerManager,
+}
+
+pub(crate) enum CommitPreparedOutcome {
+    Replaced {
+        detached: DetachedAuditRuntime,
+        rejected: PreparedActivation<AuditEntry>,
+        failures: Option<String>,
+        installed_targets: usize,
+    },
+    RolledBack {
+        rejected: PreparedActivation<AuditEntry>,
+        failures: Option<String>,
+    },
+}
+
+// Lock order: `dispatch_gate` (write) -> `registry` -> `replay_workers`.
+// Dispatch holds `dispatch_gate` (read) while cloning targets. No lock is held
+// across replay-worker joins or target closes.
 #[derive(Clone)]
 pub struct AuditRuntimeFacade {
     registry: Arc<Mutex<crate::AuditRegistry>>,
     replay_workers: Arc<RwLock<ReplayWorkerManager>>,
-    runtime_adapter: Arc<dyn PluginRuntimeAdapter<AuditEntry>>,
+    runtime_adapter: Arc<BuiltinPluginRuntimeAdapter<AuditEntry>>,
+    dispatch_gate: Arc<RwLock<()>>,
 }
 
 impl AuditRuntimeFacade {
     pub fn new(registry: Arc<Mutex<crate::AuditRegistry>>, replay_workers: Arc<RwLock<ReplayWorkerManager>>) -> Self {
+        Self::with_dispatch_gate(registry, replay_workers, Arc::new(RwLock::new(())))
+    }
+
+    pub(crate) fn with_dispatch_gate(
+        registry: Arc<Mutex<crate::AuditRegistry>>,
+        replay_workers: Arc<RwLock<ReplayWorkerManager>>,
+        dispatch_gate: Arc<RwLock<()>>,
+    ) -> Self {
         let runtime_adapter = BuiltinPluginRuntimeAdapter::new(
             Arc::new(move |event: ReplayEvent<AuditEntry>| {
                 Box::pin(async move {
@@ -527,17 +621,253 @@ impl AuditRuntimeFacade {
             registry,
             replay_workers,
             runtime_adapter: Arc::new(runtime_adapter),
+            dispatch_gate,
         }
     }
 
-    pub async fn replace_targets(&self, activation: RuntimeActivation<AuditEntry>) -> AuditResult<()> {
+    pub(crate) async fn pause_dispatch(&self) -> OwnedRwLockWriteGuard<()> {
+        self.dispatch_gate.clone().write_owned().await
+    }
+
+    /// Detaches the active replay-worker manager without holding its lock
+    /// while workers join.
+    pub(crate) async fn stop_active_replay_workers(&self) {
+        let mut replay_workers = {
+            let mut guard = self.replay_workers.write().await;
+            std::mem::take(&mut *guard)
+        };
+        self.runtime_adapter.stop_replay_workers(&mut replay_workers).await;
+    }
+
+    /// Starts fresh replay workers for the targets still installed in the
+    /// registry. Used only to restore the previous generation after it was
+    /// quiesced and the replacement cannot activate any target.
+    pub(crate) async fn restore_workers_for_current_targets(&self) -> AuditResult<()> {
+        let registry = self.registry.lock().await;
+        let mut replay_workers = self.replay_workers.write().await;
+        let targets = registry.runtime_manager().values();
+        let (restored, rejected) = self.runtime_adapter.try_activate_existing_targets(targets);
+        *replay_workers = restored.replay_workers;
+        let failures = rejected.failure_summary();
+        drop(replay_workers);
+        drop(registry);
+        match failures {
+            Some(summary) => Err(crate::AuditError::Target(rustfs_targets::TargetError::Initialization(summary))),
+            None => Ok(()),
+        }
+    }
+
+    /// Atomically takes the runtime target manager and replay workers out of
+    /// the system. The detached state is torn down by the caller without locks.
+    pub(crate) async fn detach_runtime(&self) -> DetachedAuditRuntime {
         let mut registry = self.registry.lock().await;
         let mut replay_workers = self.replay_workers.write().await;
-        self.runtime_adapter
-            .replace_runtime_targets(registry.runtime_manager_mut(), &mut replay_workers, activation)
-            .await
-            .map_err(crate::AuditError::Target)?;
+        let runtime = std::mem::replace(registry.runtime_manager_mut(), TargetRuntimeManager::new());
+        let replay_workers = std::mem::replace(&mut *replay_workers, ReplayWorkerManager::new());
+        DetachedAuditRuntime { runtime, replay_workers }
+    }
+
+    pub(crate) async fn stop_detached_workers(&self, detached: &mut DetachedAuditRuntime) {
+        let mut replay_workers = std::mem::take(&mut detached.replay_workers);
+        self.runtime_adapter.stop_replay_workers(&mut replay_workers).await;
+    }
+
+    pub(crate) async fn close_detached_targets(&self, mut detached: DetachedAuditRuntime) -> AuditResult<()> {
+        self.stop_detached_workers(&mut detached).await;
+        let close_errors = detached.runtime.clear_and_close().await;
+        if !close_errors.is_empty() {
+            let targets = close_errors
+                .into_iter()
+                .map(|(target_id, _)| target_id)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(crate::AuditError::Target(rustfs_targets::TargetError::Storage(format!(
+                "Failed to close {targets}"
+            ))));
+        }
         Ok(())
+    }
+
+    /// Starts replay workers for already-open targets and swaps them into the
+    /// registry atomically. If no target activates while an older runtime is
+    /// installed and `restore_on_empty` is set, the older runtime's replay
+    /// workers are restarted and kept so a failed handoff never leaves
+    /// workerless targets visible.
+    pub(crate) async fn commit_prepared(
+        &self,
+        opened: OpenedActivation<AuditEntry>,
+        restore_on_empty: bool,
+    ) -> CommitPreparedOutcome {
+        let mut registry = self.registry.lock().await;
+        let mut replay_workers = self.replay_workers.write().await;
+        let (activation, activation_rejected) = self.runtime_adapter.try_activate_prepared(opened);
+        let failures = activation_rejected.failure_summary();
+
+        if restore_on_empty && activation.targets.is_empty() && !registry.runtime_manager().is_empty() {
+            let old_targets = registry.runtime_manager().values();
+            let (restored, restore_rejected) = self.runtime_adapter.try_activate_existing_targets(old_targets);
+            *replay_workers = restored.replay_workers;
+            let restore_failures = restore_rejected.failure_summary();
+            if let Some(summary) = &restore_failures {
+                error!(
+                    event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_PIPELINE,
+                    state = "workers_restore_failed",
+                    failures = %summary,
+                    "Failed to restore previous audit replay workers"
+                );
+            }
+            drop(replay_workers);
+            drop(registry);
+            return CommitPreparedOutcome::RolledBack {
+                rejected: activation_rejected,
+                failures: merge_failure_summaries(failures, restore_failures),
+            };
+        }
+
+        let installed_targets = activation.targets.len();
+        let mut replacement = TargetRuntimeManager::new();
+        for target in activation.targets {
+            replacement.add_arc(target);
+        }
+        let old_runtime = std::mem::replace(registry.runtime_manager_mut(), replacement);
+        let old_workers = std::mem::replace(&mut *replay_workers, activation.replay_workers);
+        drop(replay_workers);
+        drop(registry);
+        CommitPreparedOutcome::Replaced {
+            detached: DetachedAuditRuntime {
+                runtime: old_runtime,
+                replay_workers: old_workers,
+            },
+            rejected: activation_rejected,
+            failures,
+            installed_targets,
+        }
+    }
+
+    pub async fn replace_targets(&self, mut activation: RuntimeActivation<AuditEntry>) -> AuditResult<()> {
+        // Any workers supplied with the activation are stopped so the
+        // replacement is dormant until old workers have joined and stores open.
+        self.runtime_adapter.stop_replay_workers(&mut activation.replay_workers).await;
+        let restore_on_empty = !activation.targets.is_empty();
+        let prepared = self.runtime_adapter.into_prepared_compat_activation(activation);
+        let dispatch_guard = self.pause_dispatch().await;
+        self.stop_active_replay_workers().await;
+        let (opened, open_rejected) = match self.open_prepared_stores(prepared).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Err(restore_err) = self.restore_workers_for_current_targets().await {
+                    error!(
+                        event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_PIPELINE,
+                        state = "workers_restore_failed",
+                        error = %restore_err,
+                        "Failed to restore previous audit replay workers"
+                    );
+                }
+                drop(dispatch_guard);
+                return Err(err);
+            }
+        };
+        let open_failures = open_rejected.failure_summary();
+        match self.commit_prepared(opened, restore_on_empty).await {
+            CommitPreparedOutcome::Replaced {
+                detached,
+                rejected,
+                failures,
+                installed_targets,
+            } => {
+                drop(dispatch_guard);
+                let combined = merge_failure_summaries(open_failures, failures);
+                let mut first_error = None;
+
+                if let Err(err) = self.close_detached_targets(detached).await {
+                    error!(
+                        event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_PIPELINE,
+                        state = "replaced_targets_close_failed",
+                        error = %err,
+                        "Failed to close replaced audit targets"
+                    );
+                    first_error = Some(err);
+                }
+                if let Err(err) = self.close_prepared(open_rejected).await {
+                    error!(
+                        event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_PIPELINE,
+                        state = "rejected_targets_close_failed",
+                        error = %err,
+                        "Failed to close rejected audit targets"
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                if let Err(err) = self.close_prepared(rejected).await {
+                    error!(
+                        event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_PIPELINE,
+                        state = "rejected_targets_close_failed",
+                        error = %err,
+                        "Failed to close rejected audit targets"
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
+                match combined {
+                    Some(summary) if installed_targets == 0 => {
+                        return Err(crate::AuditError::Target(rustfs_targets::TargetError::Initialization(summary)));
+                    }
+                    Some(summary) => {
+                        warn!(
+                            event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                            component = LOG_COMPONENT_AUDIT,
+                            subsystem = LOG_SUBSYSTEM_PIPELINE,
+                            state = "degraded",
+                            failures = %summary,
+                            "Audit targets degraded during runtime replacement"
+                        );
+                    }
+                    None => {}
+                }
+                Ok(())
+            }
+            CommitPreparedOutcome::RolledBack { rejected, failures } => {
+                drop(dispatch_guard);
+                let combined = merge_failure_summaries(open_failures, failures)
+                    .unwrap_or_else(|| "audit runtime activation failed".to_string());
+                if let Err(err) = self.close_prepared(open_rejected).await {
+                    error!(
+                        event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_PIPELINE,
+                        state = "rejected_targets_close_failed",
+                        error = %err,
+                        "Failed to close rejected audit targets"
+                    );
+                }
+                if let Err(err) = self.close_prepared(rejected).await {
+                    error!(
+                        event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                        component = LOG_COMPONENT_AUDIT,
+                        subsystem = LOG_SUBSYSTEM_PIPELINE,
+                        state = "rejected_targets_close_failed",
+                        error = %err,
+                        "Failed to close rejected audit targets"
+                    );
+                }
+                Err(crate::AuditError::Target(rustfs_targets::TargetError::Initialization(combined)))
+            }
+        }
     }
 
     pub async fn shutdown_runtime(
@@ -555,12 +885,74 @@ impl AuditRuntimeFacade {
         &self,
         targets: Vec<Box<dyn Target<AuditEntry> + Send + Sync>>,
     ) -> RuntimeActivation<AuditEntry> {
-        self.runtime_adapter.activate_with_replay(targets).await
+        // Keep the compatibility pair dormant until ordered replace has stopped
+        // and joined the current generation.
+        self.runtime_adapter.prepare_dormant_compat_activation(targets).await
+    }
+
+    pub async fn prepare_targets(
+        &self,
+        targets: Vec<Box<dyn Target<AuditEntry> + Send + Sync>>,
+    ) -> PreparedActivation<AuditEntry> {
+        self.runtime_adapter.prepare_targets(targets).await
+    }
+
+    pub async fn open_prepared_stores(
+        &self,
+        prepared: PreparedActivation<AuditEntry>,
+    ) -> AuditResult<(OpenedActivation<AuditEntry>, PreparedActivation<AuditEntry>)> {
+        let runtime_adapter = self.runtime_adapter.clone();
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Ok(runtime_adapter.open_prepared_stores(prepared));
+        }
+        match tokio::task::spawn_blocking(move || runtime_adapter.open_prepared_stores(prepared)).await {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                error!(
+                    event = EVENT_AUDIT_RUNTIME_LIFECYCLE,
+                    component = LOG_COMPONENT_AUDIT,
+                    subsystem = LOG_SUBSYSTEM_PIPELINE,
+                    state = "store_open_task_failed",
+                    reason = if err.is_cancelled() { "cancelled" } else { "panicked" },
+                    "Failed to open staged audit queue stores"
+                );
+                Err(crate::AuditError::Target(rustfs_targets::TargetError::Initialization(
+                    "target queue store open task failed".to_string(),
+                )))
+            }
+        }
+    }
+
+    pub fn try_activate_prepared(
+        &self,
+        opened: OpenedActivation<AuditEntry>,
+    ) -> (RuntimeActivation<AuditEntry>, PreparedActivation<AuditEntry>) {
+        self.runtime_adapter.try_activate_prepared(opened)
+    }
+
+    pub async fn close_prepared(&self, prepared: PreparedActivation<AuditEntry>) -> AuditResult<()> {
+        self.runtime_adapter
+            .close_prepared(prepared)
+            .await
+            .map_err(crate::AuditError::Target)
+    }
+
+    pub async fn close_opened(&self, opened: OpenedActivation<AuditEntry>) -> AuditResult<()> {
+        self.runtime_adapter
+            .close_opened(opened)
+            .await
+            .map_err(crate::AuditError::Target)
+    }
+
+    pub async fn close_activation(&self, activation: RuntimeActivation<AuditEntry>) -> AuditResult<()> {
+        self.runtime_adapter
+            .close_compat_activation(activation)
+            .await
+            .map_err(crate::AuditError::Target)
     }
 
     pub async fn stop_replay_workers(&self) {
-        let mut replay_workers = self.replay_workers.write().await;
-        self.runtime_adapter.stop_replay_workers(&mut replay_workers).await;
+        self.stop_active_replay_workers().await;
     }
 }
 
