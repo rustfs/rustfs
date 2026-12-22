@@ -167,7 +167,7 @@ fn is_object_zip_download_path(path: &str) -> bool {
 fn is_oidc_sensitive_query_path(path: &str) -> bool {
     path.strip_prefix(ADMIN_PREFIX)
         .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
-        .is_some_and(|path| path.starts_with("/v3/oidc/callback/") || path == "/v3/oidc/logout")
+        .is_some_and(|path| path.starts_with("/v3/oidc/callback/") || has_path_prefix(path, "/v3/oidc/logout"))
 }
 
 /// Tower middleware layer that creates a canonical [`RequestContext`] from HTTP headers
@@ -4283,6 +4283,18 @@ pub(in crate::server) mod tests {
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
             ),
             (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/extra?logout_token=signed-logout-token&code=secret-code&state=secret-state",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/extra?logout_token=redacted&code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logoutish?logout_token=visible-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logoutish?logout_token=visible-token",
+            ),
+            (
                 "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
                 "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
             ),
@@ -4317,6 +4329,10 @@ pub(in crate::server) mod tests {
             (
                 "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
                 "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/rustfs/admin/v3/oidc/logout%2F?logout_token=signed-logout-token",
+                "/rustfs/admin/v3/oidc/logout%2F?logout_token=redacted",
             ),
             (
                 "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
