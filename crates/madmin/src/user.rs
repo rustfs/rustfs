@@ -1491,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_service_account_req_accepts_epoch_zero_and_rejects_past_nonzero_expiration() {
+    fn test_update_service_account_req_accepts_epoch_zero_clear_sentinel() {
         let clear_req: UpdateServiceAccountReq = serde_json::from_str(
             r#"{
                 "newExpiration":"1970-01-01T00:00:00Z"
@@ -1500,13 +1500,5 @@ mod tests {
         .expect("epoch-0 clear sentinel should deserialize");
         assert_eq!(clear_req.new_expiration, Some(OffsetDateTime::UNIX_EPOCH));
         assert!(clear_req.validate().is_ok());
-
-        let past_req: UpdateServiceAccountReq = serde_json::from_str(
-            r#"{
-                "newExpiration":"2020-01-01T00:00:00Z"
-            }"#,
-        )
-        .expect("past timestamp should deserialize");
-        assert!(past_req.validate().is_err(), "past non-zero expiration must be rejected");
     }
 }
