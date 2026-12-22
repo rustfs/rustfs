@@ -9109,7 +9109,12 @@ mod tests {
                     fs::remove_file(data.join(&old)).await.expect("replace marker");
                     fs::create_dir(data.join(&old)).await.expect("marker is not a regular file");
                 }
-                "child" => fs::create_dir(data.join("child")).await.expect("UUID-prefix descendant"),
+                "child" => {
+                    fs::create_dir(data.join("child")).await.expect("UUID-prefix descendant");
+                    fs::write(data.join("child").join(STORAGE_FORMAT_FILE), b"descendant metadata")
+                        .await
+                        .expect("descendant object");
+                }
                 "metadata" => fs::write(data.join(STORAGE_FORMAT_FILE), b"child metadata")
                     .await
                     .expect("UUID-prefix object"),
@@ -9134,6 +9139,28 @@ mod tests {
                 "shape={shape}"
             );
             assert!(data.join(old).exists(), "reservation survives failed preflight");
+            if shape != "no-proof" {
+                assert!(
+                    data.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"))
+                        .is_file(),
+                    "current proof survives failed preflight: {shape}"
+                );
+            }
+            match shape {
+                "child" => assert_eq!(
+                    fs::read(data.join("child").join(STORAGE_FORMAT_FILE))
+                        .await
+                        .expect("descendant survives"),
+                    b"descendant metadata"
+                ),
+                "metadata" => assert_eq!(
+                    fs::read(data.join(STORAGE_FORMAT_FILE))
+                        .await
+                        .expect("prefix object survives"),
+                    b"child metadata"
+                ),
+                _ => {}
+            }
         }
     }
 
