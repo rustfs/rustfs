@@ -54,6 +54,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -84,6 +85,10 @@ pub const NIXL_BYTES_HEADER: &str = "x-rustfs-nixl-bytes";
 pub const ABANDONED_BUFFER_HOLD: Duration = Duration::from_secs(120);
 /// Request timeout when the caller sets no stall timeout.
 const DEFAULT_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum chunk size requested per read RPC when the receive pool is running
+/// with low spare headroom (`NixlRecvPool::low_headroom`), bounding transient
+/// copy-out memory while healthy pools stream full zero-copy `chunk_bytes`.
+const TIGHT_POOL_READ_CHUNK_BYTES: usize = 1024 * 1024;
 const LOG_COMPONENT_INTERNODE: &str = "internode";
 const LOG_SUBSYSTEM_NIXL: &str = "nixl";
 
@@ -99,6 +104,15 @@ pub trait NixlRecvPool: Send + Sync + 'static {
     fn chunk_bytes(&self) -> usize;
     /// One free buffer, waiting for one when the pool is busy.
     fn reserve(&self) -> BoxFuture<'static, io::Result<Box<dyn NixlRecvBuffer>>>;
+    /// One free buffer immediately if available without blocking.
+    fn try_reserve(&self) -> Option<Box<dyn NixlRecvBuffer>> {
+        None
+    }
+    /// Whether the pool has too few free buffers left to pin full-sized
+    /// zero-copy chunks inside idle `NixlChunkReader` state across EC barriers.
+    fn low_headroom(&self) -> bool {
+        false
+    }
 }
 
 /// One registered buffer, back in the pool when dropped. Reads land in it;
@@ -115,6 +129,11 @@ pub trait NixlRecvBuffer: Send + Sync + 'static {
     }
     /// The whole buffer, writable.
     fn spare_mut(&mut self) -> &mut [u8];
+    /// Whether this buffer was reserved while the pool still had enough free
+    /// headroom to pin the full chunk zero-copy across parallel shard opens.
+    fn has_zero_copy_headroom(&self) -> bool {
+        true
+    }
     /// The first `len` bytes as an owned, zero-copy `Bytes`.
     fn into_bytes(self: Box<Self>, len: usize) -> io::Result<Bytes>;
 }
@@ -150,9 +169,17 @@ impl NixlInternodeDataTransport {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "NIXL shard reads require a bounded range").into());
         }
         let pool = recv_pool().ok_or_else(|| io::Error::other("NIXL receive pool unavailable"))?;
-        let mut reader = NixlChunkReader::new(pool, request, self.depth);
+        self.open_nixl_with_pool(pool, request).await
+    }
+
+    async fn open_nixl_with_pool(&self, pool: Arc<dyn NixlRecvPool>, request: ReadStreamRequest) -> Result<NixlChunkReader> {
+        // Fetch only the initial chunk during `open_read` so prefetched `inflight`
+        // chunks do not hold pool buffers while sibling EC shards are still opening.
+        let mut reader = NixlChunkReader::new(pool, request, 1);
         if let Some(first) = futures::future::poll_fn(|cx| reader.state_mut().poll_chunk(cx, usize::MAX)).await? {
-            reader.state_mut().current = first;
+            let state = reader.state_mut();
+            state.current = first;
+            state.depth = self.depth;
         }
         Ok(reader)
     }
@@ -244,11 +271,29 @@ impl Drop for LentBuffer {
 }
 
 /// Fetches one chunk: the requested length and the bytes that landed.
-async fn fetch_chunk(pool: Arc<dyn NixlRecvPool>, request: ReadStreamRequest, timeout: Duration) -> io::Result<(usize, Bytes)> {
-    let buffer = LentBuffer {
-        buffer: Some(pool.reserve().await?),
+async fn fetch_chunk(
+    pool: Arc<dyn NixlRecvPool>,
+    pre_reserved: Option<Box<dyn NixlRecvBuffer>>,
+    request: ReadStreamRequest,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> io::Result<(usize, Bytes)> {
+    let raw_buffer = match pre_reserved {
+        Some(buf) => {
+            if cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "nixl read cancelled"));
+            }
+            buf
+        }
+        None => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "nixl read cancelled"));
+            }
+            res = pool.reserve() => res?,
+        },
     };
-    let descriptor = buffer.buffer.as_ref().map(|buffer| buffer.descriptor()).unwrap_or_default();
+    let descriptor = raw_buffer.descriptor();
     let mut url = build_read_file_stream_url(&request).replacen(READ_FILE_STREAM_PATH, READ_FILE_NIXL_PATH, 1);
     url.push_str(&format!(
         "&{NIXL_AGENT_QUERY}={}&{NIXL_BUFFER_QUERY}={}&{NIXL_METADATA_SHA256_QUERY}={}",
@@ -263,8 +308,43 @@ async fn fetch_chunk(pool: Arc<dyn NixlRecvPool>, request: ReadStreamRequest, ti
             .map_err(|_| io::Error::other("nixl agent metadata is not a header value"))?,
     );
     build_auth_headers(&url, &Method::GET, &mut headers)?;
+    if cancel.is_cancelled() {
+        drop(raw_buffer);
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "nixl read cancelled"));
+    }
+    let buffer = LentBuffer {
+        buffer: Some(raw_buffer),
+    };
     let (status, response_headers, body) = rustfs_rio::internode_http_request(&url, Method::GET, headers, Some(timeout)).await?;
+    if cancel.is_cancelled() {
+        if is_confirmed_peer_completion(request.length, status, &response_headers, &body) {
+            buffer.release();
+        }
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "nixl read cancelled"));
+    }
     finish_read_chunk(buffer, request.length, status, &response_headers, &body)
+}
+
+fn is_confirmed_peer_completion(
+    requested: usize,
+    status: http::StatusCode,
+    response_headers: &http::HeaderMap,
+    body: &[u8],
+) -> bool {
+    if status.is_success() {
+        return response_headers
+            .get(NIXL_BYTES_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|landed| landed <= requested);
+    }
+    if status == http::StatusCode::NOT_FOUND {
+        return match response_headers.get(rustfs_rio::INTERNODE_DISK_ERROR_HEADER) {
+            Some(marker) => marker == rustfs_rio::INTERNODE_FILE_NOT_FOUND,
+            None => body == b"file not found",
+        };
+    }
+    false
 }
 
 fn finish_read_chunk(
@@ -307,7 +387,32 @@ fn finish_read_chunk(
     Ok((requested, buffer.complete(landed)?))
 }
 
-type ChunkFuture = BoxFuture<'static, io::Result<(usize, Bytes)>>;
+struct SpawnedChunk {
+    handle: tokio::task::JoinHandle<io::Result<(usize, Bytes)>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for SpawnedChunk {
+    fn drop(&mut self) {
+        // Cooperatively cancel without aborting an already-dispatched HTTP+NIXL
+        // read so a healthy peer's imminent 200/FileNotFound reply releases the
+        // buffer immediately instead of triggering a 120s `ABANDONED_BUFFER_HOLD`
+        // quarantine whenever `ParallelReader` cancels a latency-hedged stream.
+        self.cancel.cancel();
+    }
+}
+
+impl std::future::Future for SpawnedChunk {
+    type Output = io::Result<(usize, Bytes)>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.handle).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(result)) => Poll::Ready(result),
+            Poll::Ready(Err(join_err)) => Poll::Ready(Err(io::Error::other(join_err))),
+        }
+    }
+}
 
 struct ReaderState {
     pool: Arc<dyn NixlRecvPool>,
@@ -317,7 +422,7 @@ struct ReaderState {
     chunk: usize,
     depth: usize,
     timeout: Duration,
-    inflight: FuturesOrdered<ChunkFuture>,
+    inflight: FuturesOrdered<SpawnedChunk>,
     current: Bytes,
     done: bool,
 }
@@ -325,13 +430,37 @@ struct ReaderState {
 impl ReaderState {
     fn refill(&mut self) {
         while !self.done && self.inflight.len() < self.depth && self.next < self.end {
-            let len = self.chunk.min(self.end - self.next);
+            // Always try `try_reserve()` synchronously first so concurrent EC
+            // shard opens decrement outbound permits before deciding headroom.
+            // Only the leading chunk (`inflight.is_empty()`) falls back to
+            // blocking `pool.reserve()` inside `fetch_chunk`; deeper prefetch
+            // slots break without queueing ahead of another shard's stripe.
+            let pre_reserved = self.pool.try_reserve();
+            if pre_reserved.is_none() && !self.inflight.is_empty() {
+                break;
+            }
+            let tight = match &pre_reserved {
+                Some(buf) => !buf.has_zero_copy_headroom(),
+                None => self.pool.low_headroom(),
+            };
+            let step = if tight {
+                self.chunk.min(TIGHT_POOL_READ_CHUNK_BYTES)
+            } else {
+                self.chunk
+            };
+            let len = step.min(self.end - self.next);
             let mut request = self.base.clone();
             request.offset = self.next;
             request.length = len;
             self.next += len;
-            self.inflight
-                .push_back(Box::pin(fetch_chunk(Arc::clone(&self.pool), request, self.timeout)));
+            let pool = Arc::clone(&self.pool);
+            let timeout = self.timeout;
+            let cancel = CancellationToken::new();
+            let task_cancel = cancel.clone();
+            self.inflight.push_back(SpawnedChunk {
+                handle: tokio::spawn(fetch_chunk(pool, pre_reserved, request, timeout, task_cancel)),
+                cancel,
+            });
         }
     }
 
@@ -1463,5 +1592,416 @@ mod tests {
             let error = writer.shutdown().await.expect_err("mismatched declared size must fail");
             assert!(error.to_string().contains("does not match declared size"));
         }
+    }
+
+    struct ReadLimitedBuffer {
+        bytes: [u8; 8],
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    }
+
+    impl NixlRecvBuffer for ReadLimitedBuffer {
+        fn descriptor(&self) -> String {
+            self.descriptor_for(self.bytes.len())
+        }
+
+        fn descriptor_for(&self, len: usize) -> String {
+            format!("dram:0:0x3000:{len}")
+        }
+
+        fn spare_mut(&mut self) -> &mut [u8] {
+            &mut self.bytes
+        }
+
+        fn into_bytes(self: Box<Self>, len: usize) -> io::Result<Bytes> {
+            Ok(Bytes::copy_from_slice(&self.bytes[..len]))
+        }
+    }
+
+    struct ReadLimitedPool(Arc<tokio::sync::Semaphore>);
+
+    impl NixlRecvPool for ReadLimitedPool {
+        fn agent_name(&self) -> &str {
+            "test-agent"
+        }
+
+        fn metadata_base64(&self) -> &str {
+            ""
+        }
+
+        fn metadata_sha256_hex(&self) -> &str {
+            ""
+        }
+
+        fn chunk_bytes(&self) -> usize {
+            8
+        }
+
+        fn reserve(&self) -> BoxFuture<'static, io::Result<Box<dyn NixlRecvBuffer>>> {
+            let permits = Arc::clone(&self.0);
+            Box::pin(async move {
+                let permit = permits.acquire_owned().await.map_err(io::Error::other)?;
+                Ok(Box::new(ReadLimitedBuffer {
+                    bytes: [0u8; 8],
+                    _permit: permit,
+                }) as Box<dyn NixlRecvBuffer>)
+            })
+        }
+
+        fn try_reserve(&self) -> Option<Box<dyn NixlRecvBuffer>> {
+            let permit = Arc::clone(&self.0).try_acquire_owned().ok()?;
+            Some(Box::new(ReadLimitedBuffer {
+                bytes: [0u8; 8],
+                _permit: permit,
+            }))
+        }
+
+        fn low_headroom(&self) -> bool {
+            self.0.available_permits() <= 4
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_ec_shard_readers_complete_without_deadlock_on_tight_pool() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        const SHARDS: usize = 12;
+        const SHARD_LEN: usize = 20; // 3 chunks of 8 bytes (8 + 8 + 4) per shard
+
+        for chunks in [1usize, 3] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ec read listener");
+            let address = listener.local_addr().expect("ec read address");
+            let server = tokio::spawn(async move {
+                let mut served = 0usize;
+                while served < SHARDS * SHARD_LEN {
+                    let (mut socket, _) = listener.accept().await.expect("read connection");
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let mut bytes = [0; 1024];
+                        let n = socket.read(&mut bytes).await.expect("read req");
+                        assert!(n > 0 && request.len() < 16384);
+                        request.extend_from_slice(&bytes[..n]);
+                    }
+                    let text = std::str::from_utf8(&request).expect("utf8");
+                    let target = text.split_whitespace().nth(1).expect("target");
+                    let url = url::Url::parse(&format!("http://{address}{target}")).expect("url");
+                    let len: usize = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "length")
+                        .expect("length")
+                        .1
+                        .parse()
+                        .expect("numeric len");
+                    served += len;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: {len}\r\n\r\n"
+                    );
+                    socket.write_all(resp.as_bytes()).await.expect("read ack");
+                }
+                served
+            });
+
+            let pool = Arc::new(ReadLimitedPool(Arc::new(tokio::sync::Semaphore::new(chunks))));
+            let transport = NixlInternodeDataTransport {
+                tcp: TcpHttpInternodeDataTransport,
+                depth: 4,
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut readers = futures::future::try_join_all((0..SHARDS).map(|idx| {
+                    transport.open_nixl_with_pool(
+                        pool.clone(),
+                        ReadStreamRequest {
+                            endpoint: format!("http://{address}"),
+                            disk: "disk".to_owned(),
+                            volume: "volume".to_owned(),
+                            path: format!("shard-{idx}"),
+                            offset: 0,
+                            length: SHARD_LEN,
+                            stall_timeout: Some(Duration::from_secs(3)),
+                        },
+                    )
+                }))
+                .await
+                .expect("parallel open_nixl across 12 shards");
+
+                let bodies = futures::future::try_join_all(readers.iter_mut().map(|r| async move {
+                    let mut out = Vec::new();
+                    r.read_to_end(&mut out).await?;
+                    Ok::<usize, io::Error>(out.len())
+                }))
+                .await
+                .expect("parallel shard reads");
+                assert_eq!(bodies, vec![SHARD_LEN; SHARDS]);
+            })
+            .await
+            .expect("parallel 12-shard EC readers with depth=4 must not deadlock on tight pool");
+
+            assert_eq!(server.await.expect("read server"), SHARDS * SHARD_LEN);
+            assert_eq!(pool.0.available_permits(), chunks);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_hedged_readers_with_inflight_chunks_reclaims_pool_without_120s_quarantine() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("hedge read listener");
+        let address = listener.local_addr().expect("hedge read address");
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let mut bytes = [0; 1024];
+                        let Ok(n) = socket.read(&mut bytes).await else { return };
+                        if n == 0 || request.len() >= 16384 {
+                            return;
+                        }
+                        request.extend_from_slice(&bytes[..n]);
+                    }
+                    let Ok(text) = std::str::from_utf8(&request) else { return };
+                    let Some(target) = text.split_whitespace().nth(1) else { return };
+                    let Ok(url) = url::Url::parse(&format!("http://{address}{target}")) else { return };
+                    let len: usize = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "length")
+                        .and_then(|(_, v)| v.parse().ok())
+                        .unwrap_or(0);
+                    // Simulate a 15ms peer read+DMA so `reader` is dropped while Chunk 1 is on the wire.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: {len}\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(ReadLimitedPool(Arc::new(tokio::sync::Semaphore::new(4))));
+        let transport = NixlInternodeDataTransport {
+            tcp: TcpHttpInternodeDataTransport,
+            depth: 4,
+        };
+
+        // Drop 20 multi-chunk readers mid-flight (5x the 4-chunk pool capacity!):
+        // without cooperative completion drain, all 4 permits would be locked in
+        // `ABANDONED_BUFFER_HOLD` (120s) after the first 4 drops.
+        for idx in 0..20 {
+            let mut reader = transport
+                .open_nixl_with_pool(
+                    pool.clone(),
+                    ReadStreamRequest {
+                        endpoint: format!("http://{address}"),
+                        disk: "disk".to_owned(),
+                        volume: "volume".to_owned(),
+                        path: format!("hedged-{idx}"),
+                        offset: 0,
+                        length: 24, // 3 x 8-byte chunks
+                        stall_timeout: Some(Duration::from_secs(2)),
+                    },
+                )
+                .await
+                .expect("open hedged reader");
+            // Consume Chunk 0 (8 bytes) and start polling Chunk 1 so `inflight` is on the wire, then drop!
+            let mut first = [0u8; 8];
+            reader.read_exact(&mut first).await.expect("chunk 0");
+            let mut second = [0u8; 8];
+            let _ = tokio::time::timeout(Duration::from_millis(2), reader.read_exact(&mut second)).await;
+            drop(reader);
+        }
+
+        // Within well under 1 second (vs 120s `ABANDONED_BUFFER_HOLD`), all 4 permits must be back!
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.0.available_permits() != 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped hedged readers must release all pool permits upon peer HTTP completion");
+
+        server.abort();
+    }
+
+    struct HeadroomCapBuffer {
+        zero_copy: bool,
+        _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    }
+
+    impl NixlRecvBuffer for HeadroomCapBuffer {
+        fn descriptor(&self) -> String {
+            self.descriptor_for(16 * 1024 * 1024)
+        }
+
+        fn descriptor_for(&self, len: usize) -> String {
+            format!("dram:0:0x4000:{len}")
+        }
+
+        fn spare_mut(&mut self) -> &mut [u8] {
+            &mut []
+        }
+
+        fn has_zero_copy_headroom(&self) -> bool {
+            self.zero_copy
+        }
+
+        fn into_bytes(mut self: Box<Self>, len: usize) -> io::Result<Bytes> {
+            if !self.zero_copy {
+                assert!(
+                    len <= TIGHT_POOL_READ_CHUNK_BYTES,
+                    "tight-headroom copy-out must never exceed 1 MiB, got {len}"
+                );
+                // Drop permit immediately to model copy-out pool return across EC barriers.
+                let _ = self._permit.take();
+                return Ok(Bytes::from(vec![0u8; len]));
+            }
+            // Model `Bytes::from_owner`: keep `_permit` pinned inside the returned `Bytes`!
+            struct PinnedOwner {
+                bytes: Box<[u8]>,
+                _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+            }
+            impl AsRef<[u8]> for PinnedOwner {
+                fn as_ref(&self) -> &[u8] {
+                    &self.bytes
+                }
+            }
+            Ok(Bytes::from_owner(PinnedOwner {
+                bytes: vec![0u8; len].into_boxed_slice(),
+                _permit: self._permit.take(),
+            }))
+        }
+    }
+
+    struct HeadroomCapPool(Arc<tokio::sync::Semaphore>);
+
+    impl NixlRecvPool for HeadroomCapPool {
+        fn agent_name(&self) -> &str {
+            "test-agent"
+        }
+
+        fn metadata_base64(&self) -> &str {
+            ""
+        }
+
+        fn metadata_sha256_hex(&self) -> &str {
+            ""
+        }
+
+        fn chunk_bytes(&self) -> usize {
+            16 * 1024 * 1024
+        }
+
+        fn reserve(&self) -> BoxFuture<'static, io::Result<Box<dyn NixlRecvBuffer>>> {
+            let permits = Arc::clone(&self.0);
+            Box::pin(async move {
+                let permit = Arc::clone(&permits).acquire_owned().await.map_err(io::Error::other)?;
+                let zero_copy = permits.available_permits() > 4;
+                Ok(Box::new(HeadroomCapBuffer {
+                    zero_copy,
+                    _permit: Some(permit),
+                }) as Box<dyn NixlRecvBuffer>)
+            })
+        }
+
+        fn try_reserve(&self) -> Option<Box<dyn NixlRecvBuffer>> {
+            let permit = Arc::clone(&self.0).try_acquire_owned().ok()?;
+            let zero_copy = self.0.available_permits() > 4;
+            Some(Box::new(HeadroomCapBuffer {
+                zero_copy,
+                _permit: Some(permit),
+            }))
+        }
+
+        fn low_headroom(&self) -> bool {
+            self.0.available_permits() <= 4
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_ec_opens_enforce_1mib_headroom_cap_without_toctou() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        const SHARDS: usize = 12;
+        const FULL_CHUNK: usize = 16 * 1024 * 1024;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("headroom listener");
+        let address = listener.local_addr().expect("headroom address");
+        let observed_lengths = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server_lengths = Arc::clone(&observed_lengths);
+        let server = tokio::spawn(async move {
+            for _ in 0..SHARDS {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let lengths = Arc::clone(&server_lengths);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let mut bytes = [0; 1024];
+                        let n = socket.read(&mut bytes).await.expect("read req");
+                        assert!(n > 0 && request.len() < 16384);
+                        request.extend_from_slice(&bytes[..n]);
+                    }
+                    let text = std::str::from_utf8(&request).expect("utf8");
+                    let target = text.split_whitespace().nth(1).expect("target");
+                    let url = url::Url::parse(&format!("http://{address}{target}")).expect("url");
+                    let len: usize = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "length")
+                        .expect("length")
+                        .1
+                        .parse()
+                        .expect("numeric len");
+                    lengths.lock().push(len);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: {len}\r\n\r\n"
+                    );
+                    socket.write_all(resp.as_bytes()).await.expect("ack");
+                });
+            }
+        });
+
+        // 6 permits with headroom=4: only the very first synchronous `try_reserve()`
+        // sees 5 (> 4) remaining permits; the other 11 concurrent shard opens must
+        // all step down to `TIGHT_POOL_READ_CHUNK_BYTES` (1 MiB) without TOCTOU.
+        let pool = Arc::new(HeadroomCapPool(Arc::new(tokio::sync::Semaphore::new(6))));
+        let transport = NixlInternodeDataTransport {
+            tcp: TcpHttpInternodeDataTransport,
+            depth: 4,
+        };
+        let readers = tokio::time::timeout(
+            Duration::from_secs(5),
+            futures::future::try_join_all((0..SHARDS).map(|idx| {
+                transport.open_nixl_with_pool(
+                    pool.clone(),
+                    ReadStreamRequest {
+                        endpoint: format!("http://{address}"),
+                        disk: "disk".to_owned(),
+                        volume: "volume".to_owned(),
+                        path: format!("shard-{idx}"),
+                        offset: 0,
+                        length: FULL_CHUNK,
+                        stall_timeout: Some(Duration::from_secs(3)),
+                    },
+                )
+            })),
+        )
+        .await
+        .expect("12-shard open wave must not deadlock")
+        .expect("open_nixl_with_pool");
+
+        server.await.expect("server join");
+        let lengths = observed_lengths.lock().clone();
+        assert_eq!(lengths.len(), SHARDS);
+        let full_count = lengths.iter().filter(|&&l| l == FULL_CHUNK).count();
+        let capped_count = lengths.iter().filter(|&&l| l == TIGHT_POOL_READ_CHUNK_BYTES).count();
+        assert_eq!(full_count, 1, "only 1 shard had > 4 spare permits: {lengths:?}");
+        assert_eq!(capped_count, SHARDS - 1, "remaining 11 shards must cap to 1 MiB: {lengths:?}");
+        // Only the 1 zero-copy reader keeps its permit pinned across the open barrier; 5 remain free.
+        assert_eq!(pool.0.available_permits(), 5);
+        drop(readers);
+        assert_eq!(pool.0.available_permits(), 6);
     }
 }

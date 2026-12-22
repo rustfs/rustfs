@@ -136,9 +136,8 @@ fn put_enabled_bucket_versioning<'a>(client: &'a Client, bucket: &'a str) -> Box
     Box::pin(async move { outcome(put_versioning(client, bucket, BucketVersioningStatus::Enabled).send().await) })
 }
 
-/// A policy that grants nobody anything the matrix exercises, so GetBucketPolicy has a document to
-/// answer without changing what any other row is admitted for.
-const INERT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["nobody"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::gateway-stack-matrix/*"]}]}"#;
+/// Use an unassigned local access key so the stored policy grants no matrix caller access.
+const INERT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["gatewaystackunused"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::gateway-stack-matrix/*"]}]}"#;
 
 fn get_bucket_policy<'a>(client: &'a Client, bucket: &'a str) -> BoxFuture<'a, Outcome> {
     Box::pin(async move {

@@ -360,6 +360,14 @@ pub fn must_get_local_ips() -> std::io::Result<Vec<IpAddr>> {
     }
 }
 
+/// Returns `(interface_name, ip)` pairs for all up local network interfaces.
+pub fn must_get_local_interface_ips() -> std::io::Result<Vec<(String, IpAddr)>> {
+    match netif::up() {
+        Ok(up) => Ok(up.map(|x| (x.name().to_owned(), *x.address())).collect()),
+        Err(err) => Err(Error::other(format!("Unable to get IP addresses of this host: {err}"))),
+    }
+}
+
 pub fn get_default_location(_u: Url, _region_override: &str) -> String {
     if !_region_override.is_empty() {
         return _region_override.to_string();
@@ -886,5 +894,13 @@ mod test {
         assert!(!is_socket_addr("fe80::1%en0:9000"));
         assert!(!is_socket_addr("fe80::1%en0 "));
         assert!(!is_socket_addr("fe80::1%\t"));
+    }
+
+    #[test]
+    fn test_must_get_local_interface_ips_returns_named_loopback() {
+        let pairs = must_get_local_interface_ips().expect("list local interface IPs");
+        assert!(!pairs.is_empty());
+        assert!(pairs.iter().all(|(name, _)| !name.is_empty()));
+        assert!(pairs.iter().any(|(_, ip)| ip.is_loopback()));
     }
 }

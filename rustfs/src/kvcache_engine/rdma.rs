@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use rustfs_bucket_engine::{EngineError, EngineResult, RdmaTransfer};
 
-use crate::bucket_engine::rdma::{server, token};
+use crate::bucket_engine::rdma::{reserve, server, token};
 
 /// How long to wait for a free staging chunk before giving up.
 const STAGING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,7 +46,7 @@ pub(super) async fn push(key: &str, transfer: &RdmaTransfer, value: &[u8]) -> En
     let chunk_bytes = server.chunk_bytes().max(1);
     let mut moved = 0u64;
     for piece in value.chunks(chunk_bytes) {
-        let mut chunk = server.reserve(STAGING_TIMEOUT).await.map_err(transport_error)?;
+        let mut chunk = reserve(STAGING_TIMEOUT).await.map_err(transport_error)?;
         chunk.append(piece).map_err(transport_error)?;
         let (written, _chunk) = server
             .write_to_client_owned(key, &token, moved, chunk)
@@ -72,7 +72,7 @@ pub(super) async fn pull(key: &str, transfer: &RdmaTransfer, max_bytes: u64) -> 
     let mut value = Vec::with_capacity(len);
     while value.len() < len {
         let piece = chunk_bytes.min(len - value.len());
-        let chunk = server.reserve(STAGING_TIMEOUT).await.map_err(transport_error)?;
+        let chunk = reserve(STAGING_TIMEOUT).await.map_err(transport_error)?;
         let chunk = server
             .read_from_client_owned(key, &token, value.len() as u64, piece, chunk)
             .await
