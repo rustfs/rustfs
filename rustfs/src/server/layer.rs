@@ -1532,16 +1532,19 @@ async fn resolve_s3_options_cors_headers(bucket: &str, cors_request: &cors::Cors
     apply_cors_headers(bucket, &http::Method::OPTIONS, cors_request).await
 }
 
-fn forbidden_preflight<B: From<Bytes>>(request_id: Option<rustfs_gateway::RequestId>) -> Response<B> {
-    use rustfs_gateway::{ErrorContext, HostId, RequestId, RequestTrace, ResponseKind, S3Error, document, resolve};
+fn preflight_error<B: From<Bytes>>(
+    request_id: Option<rustfs_gateway::RequestId>,
+    context: rustfs_gateway::ErrorContext,
+) -> Response<B> {
+    use rustfs_gateway::{HostId, RequestId, RequestTrace, ResponseKind, S3Error, document, resolve};
 
     let trace = RequestTrace::new(
         request_id.unwrap_or_else(|| RequestId::uuid_from_bits(uuid::Uuid::new_v4().as_u128())),
         HostId::from_bits(uuid::Uuid::new_v4().as_u128()),
     );
-    let error = S3Error::from(resolve(ErrorContext::cors_forbidden(), ResponseKind::Other));
+    let error = S3Error::from(resolve(context, ResponseKind::Other));
     let mut response = Response::new(B::from(Bytes::from(document(&error, &trace))));
-    *response.status_mut() = StatusCode::FORBIDDEN;
+    *response.status_mut() = error.status();
     response
         .headers_mut()
         .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
@@ -1677,14 +1680,16 @@ where
             Box::pin(async move {
                 let has_acrm = cors_request.requested_method.is_some();
                 if is_s3 && (!has_acrm || !has_origin) {
-                    return Ok(Response::builder()
-                        .status(StatusCode::BAD_REQUEST)
-                        .body(ResBody::default())
-                        .expect("valid response body"));
+                    let context = rustfs_gateway::ErrorContext::ordinary(rustfs_gateway::HandlerError::new(
+                        rustfs_gateway_types::ErrorCode::BAD_REQUEST,
+                        "S3 OPTIONS requires Origin and Access-Control-Request-Method headers",
+                    ))
+                    .expect("BadRequest accepts a static message without additional context");
+                    return Ok(preflight_error(request_id, context));
                 }
 
                 if malformed {
-                    return Ok(forbidden_preflight(request_id));
+                    return Ok(preflight_error(request_id, rustfs_gateway::ErrorContext::cors_forbidden()));
                 }
                 if is_s3 && !is_root {
                     let bucket = vh_bucket
@@ -1692,7 +1697,7 @@ where
                         .unwrap_or_else(|| uri.path().trim_start_matches('/').split('/').next().unwrap_or(""));
                     if let Some(cors_headers) = resolve_s3_options_cors_headers(bucket, &cors_request).await {
                         if !cors_headers.contains_key(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN) {
-                            return Ok(forbidden_preflight(request_id));
+                            return Ok(preflight_error(request_id, rustfs_gateway::ErrorContext::cors_forbidden()));
                         }
                         let mut response = Response::builder()
                             .status(StatusCode::OK)
@@ -4944,6 +4949,27 @@ pub(in crate::server) mod tests {
         }
     }
 
+    async fn assert_preflight_error(response: Response<Full<Bytes>>, code: &str) {
+        assert!(
+            !response
+                .headers()
+                .keys()
+                .any(|key| key.as_str().starts_with("access-control-"))
+        );
+        assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/xml");
+        let expected_id = response.headers()["x-amz-request-id"]
+            .to_str()
+            .expect("request id")
+            .to_owned();
+        assert!(!expected_id.is_empty());
+        let host_id = response.headers()["x-amz-id-2"].to_str().expect("host id").to_owned();
+        let body = response.into_body().collect().await.expect("body").to_bytes();
+        let xml = std::str::from_utf8(&body).expect("XML");
+        assert!(xml.contains(&format!("<Code>{code}</Code>")));
+        assert!(xml.contains(&format!("<RequestId>{expected_id}</RequestId>")));
+        assert!(xml.contains(&format!("<HostId>{host_id}</HostId>")));
+    }
+
     #[tokio::test]
     async fn malformed_s3_preflights_cannot_use_the_global_cors_fallback() {
         let mut service = ConditionalCorsLayer {
@@ -4979,20 +5005,8 @@ pub(in crate::server) mod tests {
             let response = service.call(request).await.expect("response");
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
             assert_eq!(cors_vary_tokens(response.headers()), expected_cors_vary(true, true));
-            assert!(
-                !response
-                    .headers()
-                    .keys()
-                    .any(|key| key.as_str().starts_with("access-control-"))
-            );
-            assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/xml");
             assert_eq!(response.headers()["x-amz-request-id"], expected_id);
-            let host_id = response.headers()["x-amz-id-2"].to_str().expect("host id").to_owned();
-            let body = response.into_body().collect().await.expect("body").to_bytes();
-            let xml = std::str::from_utf8(&body).expect("XML");
-            assert!(xml.contains("<Code>AccessForbidden</Code>"));
-            assert!(xml.contains(&format!("<RequestId>{expected_id}</RequestId>")));
-            assert!(xml.contains(&format!("<HostId>{host_id}</HostId>")));
+            assert_preflight_error(response, "AccessForbidden").await;
         }
     }
 
@@ -5031,6 +5045,9 @@ pub(in crate::server) mod tests {
                             }
                         );
                         assert_eq!(cors_vary_tokens(response.headers()), expected_cors_vary(true, true));
+                        if origin.is_none() || requested_method.is_none() {
+                            assert_preflight_error(response, "BadRequest").await;
+                        }
                     }
                 }
             }
