@@ -1482,7 +1482,10 @@ impl Job {
                     Err(stop) => Err(stop),
                 },
                 Err(err) => {
-                    // Storage hiccup: keep going, the next tick retries.
+                    // Storage hiccup: restart the normal save cadence instead of
+                    // retrying the failed write on every subsequent key.
+                    self.keys_since_save = 0;
+                    self.last_save = Instant::now();
                     warn!(
                         event = EVENT_ODM_BACKFILL_CHECKPOINT,
                         component = LOG_COMPONENT_ECSTORE,
@@ -1866,6 +1869,8 @@ mod tests {
         checkpoints: Mutex<HashMap<String, (Vec<u8>, String)>>,
         lease_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
         etag_seq: AtomicU64,
+        fail_writes: AtomicBool,
+        write_attempts: AtomicU64,
     }
 
     struct MockBackfillStorage {
@@ -1880,6 +1885,8 @@ mod tests {
                     checkpoints: Mutex::new(HashMap::new()),
                     lease_locks: Mutex::new(HashMap::new()),
                     etag_seq: AtomicU64::new(0),
+                    fail_writes: AtomicBool::new(false),
+                    write_attempts: AtomicU64::new(0),
                 }),
             })
         }
@@ -1889,6 +1896,14 @@ mod tests {
             self.state.incarnations.lock().insert(bucket.to_string(), id);
             self.state.checkpoints.lock().remove(bucket);
             id
+        }
+
+        fn set_fail_writes(&self, fail: bool) {
+            self.state.fail_writes.store(fail, Ordering::SeqCst);
+        }
+
+        fn write_attempts(&self) -> u64 {
+            self.state.write_attempts.load(Ordering::SeqCst)
         }
     }
 
@@ -1920,6 +1935,10 @@ mod tests {
                 let current = self.state.incarnations.lock().get(&self.bucket).copied();
                 if current != Some(self.incarnation_id) {
                     return Err(OdmStorageError::BucketNotFound(self.bucket.clone()));
+                }
+                self.state.write_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.state.fail_writes.load(Ordering::SeqCst) {
+                    return Err(OdmStorageError::other("injected checkpoint write failure"));
                 }
                 let mut checkpoints = self.state.checkpoints.lock();
                 match (expected.as_deref(), checkpoints.get(&self.bucket)) {
@@ -2576,5 +2595,70 @@ mod tests {
         assert_eq!(cp.state, BackfillState::Cancelled, "the owner must not overwrite the remote cancel");
         let keys: BTreeSet<String> = context.enqueued_keys().into_iter().collect();
         assert!(keys.len() < 3000, "the owner stopped before the listing ended");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_save_failure_retries_on_cadence_not_every_key() {
+        let bucket = "backfill-save-retry";
+        let context = MockContext::new(1, 10);
+        let store = MockBackfillStorage::new();
+        let incarnation = store.create_bucket(bucket);
+        *context.incarnation_id.lock() = Some(incarnation);
+        let storage: Arc<dyn BackfillStorage> = store.clone();
+        let checkpoint = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_700_000_000), "node-a", ts(1_700_000_000));
+        let etag = write_checkpoint(&storage, bucket, incarnation, &checkpoint, None)
+            .await
+            .expect("seed checkpoint");
+        let handle = Arc::new(JobHandle {
+            job_id: checkpoint.job_id,
+            cancel: CancellationToken::new(),
+            snapshot: Mutex::new(checkpoint.clone()),
+            done: watch::channel(false).0,
+        });
+        let job_context: Arc<dyn BackfillContext> = context.clone();
+        let mut job = Job {
+            storage: Arc::clone(&storage),
+            bucket: bucket.to_string(),
+            node: "node-a".to_string(),
+            context: job_context,
+            handle,
+            checkpoint: checkpoint.clone(),
+            etag,
+            keys_since_save: BACKFILL_SAVE_EVERY_KEYS,
+            last_save: Instant::now(),
+            outstanding: FuturesUnordered::new(),
+        };
+
+        store.set_fail_writes(true);
+        let seeded_attempts = store.write_attempts();
+        assert!(job.tick(false).await.is_ok(), "a failed checkpoint save is tolerated");
+        assert_eq!(store.write_attempts(), seeded_attempts + 1);
+        assert_eq!(job.keys_since_save, 0, "a failed save restarts the key cadence");
+        assert!(job.last_save.elapsed() < BACKFILL_SAVE_INTERVAL);
+
+        for _ in 0..100 {
+            job.keys_since_save += 1;
+            assert!(job.tick(false).await.is_ok(), "tick before the next save deadline");
+        }
+        assert_eq!(
+            store.write_attempts(),
+            seeded_attempts + 1,
+            "a failed save must not be retried on every subsequent key"
+        );
+
+        assert!(job.tick(true).await.is_ok(), "a forced page-end save failure is tolerated");
+        assert_eq!(store.write_attempts(), seeded_attempts + 2);
+        assert_eq!(job.keys_since_save, 0);
+
+        store.set_fail_writes(false);
+        job.keys_since_save = BACKFILL_SAVE_EVERY_KEYS;
+        assert!(job.tick(false).await.is_ok(), "save succeeds once storage recovers");
+        assert_eq!(store.write_attempts(), seeded_attempts + 3);
+        assert_eq!(job.keys_since_save, 0);
+        let stored = read_checkpoint(storage.as_ref(), bucket)
+            .await
+            .expect("read checkpoint")
+            .expect("checkpoint exists");
+        assert_eq!(stored.checkpoint.job_id, checkpoint.job_id);
     }
 }

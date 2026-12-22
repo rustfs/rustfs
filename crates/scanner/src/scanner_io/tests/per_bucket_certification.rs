@@ -562,3 +562,223 @@ async fn run_remote_certification_cycle(empty_ack: bool) {
     assert_eq!(next.usage_snapshot_converged, Some(true));
     clear_dirty_usage_buckets_for_tests();
 }
+
+#[tokio::test]
+#[serial]
+async fn single_disk_and_unanimous_erasure_orphan_parts_certify_healthy_objects_while_partial_missing_metadata_stays_debt() {
+    // Case 1: 1x1 single-disk (ErasureSD) with healthy objects + an unhealable orphan UUID part.1 dir lacking xl.meta (#10746).
+    {
+        let (_temp_dir, store) = setup_local_scanner_store(1, 1).await;
+        clear_dirty_usage_buckets_for_tests();
+        store
+            .make_bucket("hdd-bucket", &MakeBucketOptions::default())
+            .await
+            .expect("bucket should be created");
+        for idx in 0..3 {
+            put_fixture_object(&store, "hdd-bucket", &format!("healthy-{idx}")).await;
+        }
+        record_dirty_usage_bucket("hdd-bucket");
+        wait_for_namespace_commit_tails(store.as_ref()).await;
+
+        let disk_root = store.pools[0].disk_set[0].disks.read().await[0]
+            .as_ref()
+            .expect("single disk")
+            .path();
+        let orphan_obj_dir = disk_root.join("hdd-bucket").join("orphan-object");
+        let orphan_dir = orphan_obj_dir.join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&orphan_dir)
+            .await
+            .expect("create orphan payload dir");
+        tokio::fs::write(orphan_dir.join("part.1"), b"orphan-bytes")
+            .await
+            .expect("write orphan part.1 without xl.meta");
+
+        // Fresh orphan directory (age < 30s) must stay protected as repairable debt so an
+        // in-flight `rename_data_inner` window cannot be misclassified as an unhealable orphan.
+        let fresh_ctx = CancellationToken::new();
+        let fresh_budget = ScannerCycleBudget::new(&fresh_ctx, ScannerCycleBudgetConfig::default());
+        let (fresh_tx, mut fresh_rx) = mpsc::channel(2);
+        let fresh_result = nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: fresh_ctx.clone(),
+                ctx: fresh_ctx,
+                budget: fresh_budget,
+                updates: fresh_tx,
+                want_cycle: 1,
+                leader_epoch: 11,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: None,
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        )
+        .await
+        .expect("fresh cycle should finish cleanly");
+        assert_ne!(
+            fresh_result.status,
+            ScannerCycleStatus::Complete,
+            "fresh orphan payload dir within in-flight rename grace must remain repairable debt"
+        );
+        if let Some(fresh_snapshot) = fresh_rx.recv().await {
+            assert_ne!(fresh_snapshot.usage_snapshot_converged, Some(true));
+        }
+        let mut fresh_cache = DataUsageCache::default();
+        fresh_cache
+            .load(store.pools[0].disk_set[0].clone(), &path_join_buf(&["hdd-bucket", DATA_USAGE_CACHE_NAME]))
+            .await
+            .expect("load fresh partial bucket cache");
+        assert!(!fresh_cache.info.snapshot_complete);
+        assert!(!fresh_cache.info.failed_objects.is_empty());
+        assert!(fresh_cache.info.orphan_erasure_objects.is_empty());
+
+        // Once the object directory ages past the in-flight rename grace window, the single-disk
+        // set certifies healthy objects and records the orphan separately.
+        let aged = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::open(&orphan_obj_dir)
+            .expect("open single-disk orphan object dir")
+            .set_modified(aged)
+            .expect("backdate single-disk orphan object dir mtime");
+
+        let (result, snapshot) = run_cycle(
+            &store,
+            2,
+            None,
+            true,
+            CycleHooks {
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        )
+        .await;
+        assert_eq!(result.status, ScannerCycleStatus::Complete);
+        assert_eq!(
+            snapshot.usage_snapshot_converged,
+            Some(true),
+            "aged 1x1 single-disk unhealable orphan payload dir without xl.meta must not block cycle certification"
+        );
+        assert!(!snapshot.usage_snapshot_observational);
+        assert_eq!(snapshot.buckets_usage["hdd-bucket"].objects_count, 3);
+
+        let mut bucket_cache = DataUsageCache::default();
+        bucket_cache
+            .load(store.pools[0].disk_set[0].clone(), &path_join_buf(&["hdd-bucket", DATA_USAGE_CACHE_NAME]))
+            .await
+            .expect("load certified bucket cache");
+        assert!(bucket_cache.info.snapshot_complete);
+        assert!(bucket_cache.info.failed_objects.is_empty());
+        assert_eq!(bucket_cache.info.orphan_erasure_objects.len(), 1);
+    }
+
+    // Case 2: 1x4 Erasure set — aged unanimous orphan part.1 across drives certifies, while 1-of-4 missing xl.meta remains repairable debt.
+    {
+        let (_temp_dir, store) = setup_local_scanner_store(1, 4).await;
+        clear_dirty_usage_buckets_for_tests();
+        for bucket in ["unanimous-orphan", "partial-missing"] {
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("bucket should be created");
+            put_fixture_object(&store, bucket, "healthy").await;
+            record_dirty_usage_bucket(bucket);
+        }
+        // Write a non-inline (512 KiB) object so `<uuid>/part.1` exists on all 4 drives alongside `xl.meta`.
+        let mut large_reader = ScannerPutObjReader::from_vec(vec![9; 512 * 1024]);
+        store
+            .put_object("partial-missing", "damaged", &mut large_reader, &ScannerObjectOptions::default())
+            .await
+            .expect("non-inline erasure object should persist");
+        wait_for_namespace_commit_tails(store.as_ref()).await;
+
+        let all_disks: Vec<_> = store.pools[0].disk_set[0]
+            .disks
+            .read()
+            .await
+            .iter()
+            .filter_map(Clone::clone)
+            .collect();
+        assert_eq!(all_disks.len(), 4);
+        let orphan_uuid = uuid::Uuid::new_v4().to_string();
+        let orphan_obj_disk0 = all_disks[0].path().join("unanimous-orphan").join("ghost");
+        let orphan_disk0 = orphan_obj_disk0.join(&orphan_uuid);
+        tokio::fs::create_dir_all(&orphan_disk0).await.expect("create disk0 orphan");
+        tokio::fs::write(orphan_disk0.join("part.1"), b"orphan-shard")
+            .await
+            .expect("write orphan shard with zero xl.meta on all 4 drives");
+        let aged = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::open(&orphan_obj_disk0)
+            .expect("open erasure orphan object dir")
+            .set_modified(aged)
+            .expect("backdate erasure orphan object dir mtime");
+
+        let (result, snapshot) = run_cycle(
+            &store,
+            1,
+            None,
+            true,
+            CycleHooks {
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        )
+        .await;
+        assert_eq!(result.status, ScannerCycleStatus::Complete);
+        assert_eq!(snapshot.usage_snapshot_converged, Some(true));
+        assert_eq!(snapshot.buckets_usage["unanimous-orphan"].objects_count, 1);
+
+        // Now remove `xl.meta` on disk 0 only for `partial-missing/damaged` (drives 1..3 retain `xl.meta`),
+        // backdate the directory past the grace window, and verify peer probing still keeps it as repairable debt.
+        let damaged_obj_dir = all_disks[0].path().join("partial-missing").join("damaged");
+        let damaged_xl = damaged_obj_dir.join("xl.meta");
+        tokio::fs::remove_file(&damaged_xl)
+            .await
+            .expect("remove single-drive xl.meta above external part.1");
+        std::fs::File::open(&damaged_obj_dir)
+            .expect("open damaged object dir")
+            .set_modified(aged)
+            .expect("backdate damaged object dir mtime");
+
+        let mut old_cache = DataUsageCache::default();
+        old_cache.info.name = "partial-missing".to_string();
+        let ctx = CancellationToken::new();
+        let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
+        let partial_err = crate::scanner_folder::scan_data_folder_scoped_with_set_width(
+            ctx,
+            budget,
+            all_disks.clone(),
+            Some(all_disks.len()),
+            all_disks[0].clone(),
+            old_cache,
+            None,
+            HealScanMode::Normal,
+            crate::sleeper::SCANNER_SLEEPER.clone(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("single-drive missing xl.meta with surviving peer replicas must return PartialCache");
+        let crate::ScannerError::PartialCache(partial_cache) = partial_err else {
+            panic!("expected PartialCache for repairable missing xl.meta, got {partial_err:?}");
+        };
+        assert!(
+            !partial_cache.info.snapshot_complete,
+            "single-drive missing xl.meta with surviving peer replicas must remain uncertified repairable debt"
+        );
+        assert!(partial_cache.info.orphan_erasure_objects.is_empty());
+        assert!(!partial_cache.info.failed_objects.is_empty());
+        assert!(!partial_cache.info.pending_heals.is_empty());
+    }
+    clear_dirty_usage_buckets_for_tests();
+}
