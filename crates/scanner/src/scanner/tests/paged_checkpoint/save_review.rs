@@ -437,3 +437,245 @@ async fn blocked_rotation_reports_why_reclaim_failed() {
     }
     panic!("persistent retirement failure never blocked rotation");
 }
+
+#[tokio::test(start_paused = true)]
+async fn incremental_checkpoint_skips_verified_backup_page_rereads_and_converges_on_slow_hdd() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut cache = seeded();
+    let initial = DataUsageCache::read_revisions(store.clone(), NAME)
+        .await
+        .expect("empty heads");
+    let mut revisions = cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &initial, 0, CancellationToken::new())
+        .await
+        .expect("seed primary and backup")
+        .expect("committed initial revisions");
+    assert!(revisions.has_backup(), "initial save must commit backup");
+
+    // Simulate slow rotational HDD random reads (1.5s per page GET). Across a
+    // multi-page bundle, re-reading every unchanged `.bkp.pages/` block on an
+    // active walk's 15s checkpoint would exceed the 5s backup budget and leave
+    // `.bkp` permanently stale, whereas delta-only staging skips all unchanged leaves.
+    let unchanged_bkp_leaves: Vec<String> = store
+        .objects
+        .lock()
+        .await
+        .iter()
+        .filter(|(k, v)| k.contains(".bkp.pages/") && v.len() > 8192)
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert!(
+        unchanged_bkp_leaves.len() >= 8,
+        "fixture must span many backup leaf pages, got {}",
+        unchanged_bkp_leaves.len()
+    );
+    store.checkpoint_page_delay_ms.store(1_500, Ordering::Relaxed);
+    let gets_before = store.get_counts.lock().await.clone();
+
+    cache.cache.get_mut("bucket/prefix-04095").expect("last leaf").size += 77;
+    revisions = cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &revisions, 0, CancellationToken::new())
+        .await
+        .expect("incremental checkpoint commit")
+        .expect("committed incremental revisions");
+    assert!(
+        revisions.has_backup(),
+        "incremental checkpoint on active walk must commit `.bkp` without timing out on slow HDD page reads"
+    );
+
+    let gets_after = store.get_counts.lock().await.clone();
+    let reread_leaves: usize = unchanged_bkp_leaves
+        .iter()
+        .filter(|k| gets_after.get(*k).copied().unwrap_or(0) > gets_before.get(*k).copied().unwrap_or(0))
+        .count();
+    assert_eq!(
+        reread_leaves, 0,
+        "active walk checkpoint must not re-read already-verified unchanged `.bkp.pages/` leaf blocks"
+    );
+
+    // Delete primary and verify cold backup recovery reflects the incremental delta.
+    store.checkpoint_page_delay_ms.store(0, Ordering::Relaxed);
+    let main = memory_config_key(RUSTFS_META_BUCKET, &format!("{BUCKET_META_PREFIX}/{NAME}"));
+    store.objects.lock().await.remove(&main);
+    let mut recovered = DataUsageCache::default();
+    recovered
+        .load(store, NAME)
+        .await
+        .expect("recover updated checkpoint from `.bkp`");
+    assert_eq!(recovered.checked_flatten("bucket").expect("backup totals").size, 4096 * 4097 / 2 + 77);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_save_bypasses_backup_retry_cooldown_after_midwalk_backup_timeout() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut cache = seeded();
+    let initial = DataUsageCache::read_revisions(store.clone(), NAME)
+        .await
+        .expect("empty heads");
+    let revisions = cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &initial, 0, CancellationToken::new())
+        .await
+        .expect("seed primary and backup")
+        .expect("committed initial revisions");
+    assert!(revisions.has_backup());
+
+    // Force the mid-walk backup commit to time out on a slow `.bkp` write, activating the 60s
+    // mid-walk retry cooldown (`revisions.backup = None`, `backup_retry_not_before = Some(..)`).
+    store.checkpoint_page_delay_ms.store(60_000, Ordering::Relaxed);
+    cache.cache.get_mut("bucket/prefix-04095").expect("last leaf").size += 11;
+    let mut after_timeout = cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &revisions, 0, CancellationToken::new())
+        .await
+        .expect("primary save succeeds even when backup times out")
+        .expect("committed main revision");
+    assert!(!after_timeout.has_backup(), "timed-out backup leaves backup revision unknown");
+
+    // Immediately restore normal storage latency (still well inside the 60s cooldown window).
+    store.checkpoint_page_delay_ms.store(0, Ordering::Relaxed);
+
+    // Mid-walk `refresh_unknown_backup` respects the 60s cooldown to avoid thrashing mid-walk.
+    after_timeout.refresh_unknown_backup(store.clone(), NAME).await;
+    assert!(!after_timeout.has_backup(), "mid-walk refresh must honor the 60s retry cooldown");
+
+    // Final certified/shutdown save MUST bypass the cooldown inside `save_encoded`
+    // AFTER primary durability succeeds so `.bkp` is not silently skipped.
+    cache.cache.get_mut("bucket/prefix-04095").expect("last leaf").size += 22;
+    let committed_final = cache
+        .save_final_with_revisions_for_epoch(store.clone(), NAME, &after_timeout, 0, CancellationToken::new())
+        .await
+        .expect("final save commits primary and backup")
+        .expect("committed final revisions");
+    assert!(committed_final.has_backup(), "final save must commit `.bkp` durability");
+
+    // Drop primary and prove `.bkp` holds the final updated totals (+11 +22 = +33).
+    let main = memory_config_key(RUSTFS_META_BUCKET, &format!("{BUCKET_META_PREFIX}/{NAME}"));
+    store.objects.lock().await.remove(&main);
+    let mut recovered = DataUsageCache::default();
+    recovered.load(store, NAME).await.expect("recover final save from `.bkp`");
+    assert_eq!(recovered.checked_flatten("bucket").expect("backup totals").size, 4096 * 4097 / 2 + 33);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_backup_probe_on_shutdown_final_save_preserves_primary_checkpoint() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut cache = seeded();
+    let initial = DataUsageCache::read_revisions(store.clone(), NAME)
+        .await
+        .expect("empty heads");
+    let revisions = cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &initial, 0, CancellationToken::new())
+        .await
+        .expect("seed primary and backup")
+        .expect("committed initial revisions");
+
+    // Simulate a prior mid-walk backup timeout leaving backup revision unknown.
+    store.checkpoint_page_delay_ms.store(60_000, Ordering::Relaxed);
+    cache.cache.get_mut("bucket/prefix-04095").expect("last leaf").size += 11;
+    let after_timeout = cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &revisions, 0, CancellationToken::new())
+        .await
+        .expect("primary save succeeds despite backup timeout")
+        .expect("committed main revision");
+    assert!(!after_timeout.has_backup());
+
+    // Resume real time before wrapping the shutdown save in `timeout(1s)` so Tokio's
+    // paused-clock auto-advance does not expire the timeout while `encode_checkpoint`
+    // runs on `spawn_blocking`. Stall `.bkp` revision probing for 60s while primary
+    // storage is fast (mirroring `timeout_at(shutdown_deadline(), ...)`).
+    tokio::time::resume();
+    store.checkpoint_page_delay_ms.store(0, Ordering::Relaxed);
+    let backup = memory_config_key(RUSTFS_META_BUCKET, &format!("{BUCKET_META_PREFIX}/{NAME}.bkp"));
+    store.delayed_gets.lock().await.insert(backup, Duration::from_secs(60));
+    cache.cache.get_mut("bucket/prefix-04095").expect("last leaf").size += 44;
+
+    let shutdown_result = tokio::time::timeout(
+        Duration::from_secs(1),
+        cache.save_final_with_revisions_for_epoch(store.clone(), NAME, &after_timeout, 0, CancellationToken::new()),
+    )
+    .await;
+    assert!(
+        shutdown_result.is_err(),
+        "stalled `.bkp` probe should hit the tight 1s shutdown deadline after primary commits"
+    );
+
+    // Primary `.usage-cache.bin` MUST already be durably persisted on disk with +11 +44 = +55.
+    store.delayed_gets.lock().await.clear();
+    let mut loaded = DataUsageCache::default();
+    loaded
+        .load(store, NAME)
+        .await
+        .expect("primary checkpoint must survive stalled `.bkp` probe on shutdown");
+    assert_eq!(loaded.checked_flatten("bucket").expect("primary totals").size, 4096 * 4097 / 2 + 55);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_reload_verifies_and_repairs_corrupted_backup_leaf_despite_process_staging_cache() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let cache = seeded();
+    let initial = DataUsageCache::read_revisions(store.clone(), NAME)
+        .await
+        .expect("empty heads");
+    let _committed = cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &initial, 0, CancellationToken::new())
+        .await
+        .expect("seed primary and backup populates process-global Staging")
+        .expect("committed initial revisions");
+
+    // Corrupt every multi-kilobyte `.bkp.pages/` leaf on disk AFTER it was recorded in
+    // process-global `Staging` so every reused leaf (not just a HashMap-order-dependent
+    // pick) must be re-verified and repaired on cold reload.
+    let victims = {
+        let mut objects = store.objects.lock().await;
+        let victims: Vec<String> = objects
+            .iter()
+            .filter(|(path, data)| path.contains(".bkp.pages/") && data.len() > 8192)
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert!(!victims.is_empty(), "seeded backup must contain multi-kilobyte leaf pages");
+        for victim in &victims {
+            objects.insert(victim.clone(), b"corrupted-after-staging".to_vec());
+        }
+        victims
+    };
+
+    // Perform a cold `load_with_revisions` in the same process (same `store` key in global `Staging`,
+    // fresh empty `VerifiedBackupPages`) and commit a delta checkpoint.
+    let mut reloaded = DataUsageCache::default();
+    let reloaded_revisions = reloaded
+        .load_with_revisions(store.clone(), NAME)
+        .await
+        .expect("cold reload from healthy primary");
+    reloaded.cache.get_mut("bucket/prefix-04095").expect("last leaf").size += 55;
+    let saved = reloaded
+        .save_with_revisions_for_epoch(store.clone(), NAME, &reloaded_revisions, 0, CancellationToken::new())
+        .await
+        .expect("cold-reload save must verify and repair corrupted backup leaf")
+        .expect("committed repaired revisions");
+    assert!(saved.has_backup());
+
+    // Verify reused corrupted leaves were actually repaired on disk (not skipped via stale `Staging`)
+    // and that deleting primary still recovers the full cache from `.bkp`.
+    let repaired_count = {
+        let objects = store.objects.lock().await;
+        victims
+            .iter()
+            .filter(|victim| {
+                objects
+                    .get(*victim)
+                    .is_some_and(|data| data.as_slice() != b"corrupted-after-staging")
+            })
+            .count()
+    };
+    assert!(
+        repaired_count > 0,
+        "cold reload must not allow process-global Staging to bypass backup page integrity verification"
+    );
+    let main = memory_config_key(RUSTFS_META_BUCKET, &format!("{BUCKET_META_PREFIX}/{NAME}"));
+    store.objects.lock().await.remove(&main);
+    let mut recovered = DataUsageCache::default();
+    recovered
+        .load(store, NAME)
+        .await
+        .expect("backup must be fully intact after cold-reload repair");
+    assert_eq!(recovered.checked_flatten("bucket").expect("backup totals").size, 4096 * 4097 / 2 + 55);
+}

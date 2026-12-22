@@ -219,6 +219,7 @@ impl ScannerIODisk for Disk {
             prefix_scan_scope,
             checkpoint_tx,
             local_stop,
+            set_drive_count,
         } = options;
         let local_stop = local_stop.unwrap_or_default();
         let retirement = self.local_retirement_token();
@@ -304,10 +305,11 @@ impl ScannerIODisk for Disk {
         .flatten();
 
         let result = crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), async {
-            let scan = scan_data_folder_scoped(
+            let scan = scan_data_folder_scoped_with_set_width(
                 ctx.clone(),
                 budget,
                 set_disks,
+                set_drive_count,
                 self.clone(),
                 cache,
                 updates,
