@@ -57,17 +57,17 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
-const OLD_SECRET: &str = "rotation-test-old-rpc-secret";
-const NEW_SECRET: &str = "rotation-test-new-rpc-secret";
+pub(super) const OLD_SECRET: &str = "rotation-test-old-rpc-secret";
+pub(super) const NEW_SECRET: &str = "rotation-test-new-rpc-secret";
 /// Stored inline with the object metadata.
 const SMALL_OBJECT: usize = 1024;
 /// Stored in part files, which a writer sends to its peers as data streams.
 const LARGE_OBJECT: usize = 2 * 1024 * 1024 + 17;
 const CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Logged at error level by a server that rejects the signature of an internode call.
-const REJECTED_SIGNATURE_LOG: &str = "RPC signature verification failed";
+pub(super) const REJECTED_SIGNATURE_LOG: &str = "RPC signature verification failed";
 
-fn secret_file(signing: &str, accept_only: Option<&str>) -> String {
+pub(super) fn secret_file(signing: &str, accept_only: Option<&str>) -> String {
     match accept_only {
         Some(accept_only) => format!(r#"{{"version":1,"signing":"{signing}","accept_only":"{accept_only}"}}"#),
         None => format!(r#"{{"version":1,"signing":"{signing}"}}"#),
