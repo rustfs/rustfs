@@ -105,10 +105,12 @@ async fn build_get_live_events_response(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::build_get_live_events_response;
     use rustfs_config::server_config::Config;
-    use rustfs_notify::Event;
+    use rustfs_notify::{Event, NotificationSystem};
+    use rustfs_protos::proto_gen::node_service::{GetLiveEventsRequest, GetLiveEventsResponse};
     use rustfs_s3_types::EventName;
+    use std::sync::Arc;
 
     async fn test_system(event_count: usize) -> Arc<NotificationSystem> {
         let system = Arc::new(NotificationSystem::new(Config::default()));
