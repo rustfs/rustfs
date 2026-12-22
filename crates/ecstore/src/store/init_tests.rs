@@ -8297,11 +8297,21 @@ fn verify_decommission_inline_layout_change(mode: crate::object_api::ShardIntegr
 #[test]
 #[serial_test::serial(storage_class_env)]
 fn data_movement_real_copies_keep_historical_publication_and_converge() {
+    run_historical_copy_migration(None);
+}
+
+#[test]
+#[serial_test::serial(storage_class_env)]
+fn data_movement_rejects_claimed_copy_and_preserves_source() {
+    run_historical_copy_migration(Some(Uuid::new_v4()));
+}
+
+fn run_historical_copy_migration(requested_version: Option<Uuid>) {
     use crate::data_movement::{DataMovementCopy, is_equivalent_data_movement_object_identity};
     use crate::disk::DiskAPI as _;
     use crate::disk::multipart_source::publication_identity_from_metadata;
 
-    run_large_stack_async_test("dm-historical-copy", || async {
+    run_large_stack_async_test("dm-historical-copy", move || async move {
         let temp = tempfile::tempdir().expect("real Copy/migration store roots");
         let (ctx, store, shutdown) =
             without_storage_class_env(build_isolated_test_store(temp.path(), "native-historical-copy-migration", &[4, 4])).await;
@@ -8407,16 +8417,19 @@ fn data_movement_real_copies_keep_historical_publication_and_converge() {
             rustfs_rio::HashReader::from_stream(reader.stream, actual_size, actual_size, None, None, false)
                 .expect("real materialized Copy body"),
         ));
-        let copied_version = uuid::Uuid::new_v4();
-        let copied_opts = ObjectOptions {
-            version_id: Some(copied_version.to_string()),
+        // A caller-selected version reserves its original set. A server-assigned version can move.
+        let mut copied_opts = ObjectOptions {
+            version_id: requested_version.map(|id| id.to_string()),
             write_completion: crate::object_api::WriteCompletion::TailDrained,
             ..versioned.clone()
         };
-        store
+        let copied = store
             .copy_object(&bucket, object, &copied_bucket, copied_object, &mut copy_info, &exact, &copied_opts)
             .await
             .expect("actual cross-bucket/key full Copy producer");
+        let copied_version = copied.version_id.expect("versioned Copy assigns a version ID");
+        assert!(!copied_version.is_nil());
+        copied_opts.version_id = Some(copied_version.to_string());
         let full_copy = store.pools[0]
             .get_object_info(&copied_bucket, copied_object, &copied_opts)
             .await
@@ -8445,6 +8458,40 @@ fn data_movement_real_copies_keep_historical_publication_and_converge() {
         *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
         assert!(store.is_pool_rebalancing(0).await);
         assert!(!store.is_pool_rebalancing(1).await);
+
+        if let Some(claimed) = requested_version {
+            assert_eq!(copied_version, claimed);
+            let raw = ObjectOptions {
+                raw_data_movement_read: true,
+                ..copied_opts.clone()
+            };
+            for _ in 0..2 {
+                let reader = store.pools[0]
+                    .get_object_reader(&copied_bucket, copied_object, None, HeaderMap::new(), &raw)
+                    .await
+                    .expect("read the claimed version for migration");
+                assert_eq!(reader.object_info.version_id, Some(claimed));
+                let err = crate::data_movement::migrate_object(
+                    store.clone(),
+                    0,
+                    copied_bucket.clone(),
+                    reader,
+                    None,
+                    "test_claimed_copy_migration",
+                )
+                .await
+                .expect_err("a second set cannot publish the claimed version, even on retry");
+                assert!(crate::data_movement::data_movement_error_is_stage(&err, "put_object"), "{err:?}");
+                assert!(
+                    matches!(crate::data_movement::data_movement_stage_source(&err), Some(StorageError::FileCorrupt)),
+                    "{err:?}"
+                );
+                assert_pool_object_absent(&store.pools[1], &copied_bucket, copied_object).await;
+                assert_eq!(read_store_body(&store, &copied_bucket, copied_object, None, &copied_opts).await, body);
+            }
+            shutdown.cancel();
+            return;
+        }
 
         for source in [metadata_copy, full_copy] {
             let bucket = source.bucket.as_str();
