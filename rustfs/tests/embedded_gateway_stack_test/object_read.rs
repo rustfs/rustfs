@@ -428,7 +428,14 @@ fn gateway_head_range_and_if_range_match_get_semantics() {
             .await;
         assert_eq!(weak_range.status, 206, "a weak tag is compared by its opaque value");
 
-        let unsatisfiable = wire.request("HEAD", &path, b"", &[("range", "bytes=99-100")], Some(0)).await;
-        assert_eq!(unsatisfiable.status, 416);
+        for method in ["HEAD", "GET"] {
+            let unsatisfiable = wire.request(method, &path, b"", &[("range", "bytes=99-100")], Some(0)).await;
+            assert_eq!(unsatisfiable.status, 416, "{method}");
+            assert_eq!(
+                unsatisfiable.headers.get("content-range").map(String::as_str),
+                Some("bytes */12"),
+                "{method}"
+            );
+        }
     });
 }

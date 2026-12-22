@@ -15,7 +15,7 @@
 use crate::data_usage_define::clone_cache_value;
 use crate::data_usage_define::{DATA_USAGE_CACHE_KEY_FORMAT, DataUsageCacheRevisions};
 use crate::scanner_budget::{ScannerCycleBudget, ScannerCycleBudgetConfig};
-use crate::scanner_folder::{ScannerBucketPrefixScanScope, ScannerItem, scan_data_folder_scoped};
+use crate::scanner_folder::{ScannerBucketPrefixScanScope, ScannerItem, scan_data_folder_scoped_with_set_width};
 use crate::sleeper::SCANNER_SLEEPER;
 use crate::{
     DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, DataUsageBucketServiceLedger, DataUsageCache, DataUsageCacheInfo,
@@ -1869,6 +1869,8 @@ pub struct ScannerDiskScanOptions {
     pub checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
     /// Local interruption state shared with the coordinator; not part of RPC or cache formats.
     pub local_stop: Option<Arc<ScannerLocalStop>>,
+    /// Configured drive count of the owning erasure set, independent of transient offline slots.
+    pub set_drive_count: Option<usize>,
 }
 
 #[async_trait::async_trait]

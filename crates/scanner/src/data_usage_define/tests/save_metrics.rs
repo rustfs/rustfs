@@ -90,6 +90,8 @@ fn revisions(backup: bool) -> DataUsageCacheRevisions {
         main: DataUsageCacheRevision::Missing,
         damaged_pages: DamagedPages::default(),
         backup: backup.then_some(DataUsageCacheRevision::Missing),
+        verified_backup_pages: VerifiedBackupPages::default(),
+        backup_retry_not_before: None,
     }
 }
 

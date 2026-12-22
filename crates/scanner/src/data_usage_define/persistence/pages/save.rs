@@ -76,6 +76,7 @@ async fn backup_revision<S: ScannerObjectIO>(
     Ok(Some(DataUsageCacheRevision::Etag(etag)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stage<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     store: Arc<S>,
     name: &str,
@@ -84,30 +85,45 @@ pub(super) async fn stage<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     manifest: &Manifest,
     archive: &Archive,
     known: &HashSet<Digest>,
+    verified_backup: Option<&VerifiedBackupPages>,
 ) -> StorageResult<()> {
     let verify_backup = name.ends_with(".bkp");
     let staging = staging::Staging::open(&store, name, manifest.bundle, epoch, revision);
     let mut writes = Vec::with_capacity(IO_CONCURRENCY);
     for (key, bytes) in &archive.blocks {
         let staged = staging.contains(key);
-        if !verify_backup && (known.contains(key) || staged) {
+        let verified_in_walk = verified_backup.is_some_and(|verified| verified.contains(manifest.bundle, key));
+        let skip = if !verify_backup {
+            known.contains(key) || staged
+        } else {
+            verified_in_walk && (known.contains(key) || staged)
+        };
+        if skip {
             continue;
         }
         let path = block_path(name, manifest.bundle, key);
         let store = store.clone();
         let bytes = bytes.clone();
         let key = *key;
+        let bundle = manifest.bundle;
         let receipts = &staging;
         writes.push(async move {
             let needed = if verify_backup && (manifest.bundle_commits > 1 || staged) {
                 // A healthy primary load does not establish the integrity of its
-                // independent backup. Check reused bytes and repair only damaged pages.
+                // independent backup. Check reused bytes once per cold baseline load
+                // and repair only damaged pages; active walks skip already-verified keys.
                 match timeout(DataUsageCache::cache_save_timeout(), backup_revision(store.as_ref(), &path, &bytes))
                     .await
                     .map_err(|_| Error::other("scanner backup page validation timed out"))??
                 {
                     Some(revision) => revision,
-                    None => return Ok(()),
+                    None => {
+                        receipts.record(key);
+                        if let Some(verified) = verified_backup {
+                            verified.record(bundle, key);
+                        }
+                        return Ok(());
+                    }
                 }
             } else {
                 DataUsageCacheRevision::Missing
@@ -123,10 +139,14 @@ pub(super) async fn stage<S: ScannerObjectIO + ScannerConfigObjectDelete>(
             )
             .await?;
             receipts.record(key);
+            if verify_backup && let Some(verified) = verified_backup {
+                verified.record(bundle, key);
+            }
             Ok::<(), Error>(())
         });
         if writes.len() == IO_CONCURRENCY {
             try_join_all(std::mem::take(&mut writes)).await?;
+            tokio::task::yield_now().await;
         }
     }
     try_join_all(writes).await?;

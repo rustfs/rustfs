@@ -62,6 +62,7 @@ async fn disk_scan_withdraws_persisted_lifecycle_policy() {
                     prefix_scan_scope: None,
                     checkpoint_tx: None,
                     local_stop: None,
+                    set_drive_count: Some(disks.len()),
                 },
             )
             .await
@@ -137,6 +138,7 @@ async fn check_compacted_expiration(hourly: bool) {
                     prefix_scan_scope: None,
                     checkpoint_tx: None,
                     local_stop: None,
+                    set_drive_count: Some(disks.len()),
                 },
             )
             .await

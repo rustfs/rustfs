@@ -1058,6 +1058,15 @@ async fn abort_multipart_upload_three_of_four_stays_terminal_after_aborted_disk_
             guard[3] = all_disks[3].clone();
         }
 
+        // The returning disk still has the directory. A surviving committed
+        // abort proves that this one-copy leftover cannot stall retirement.
+        assert!(
+            set.first_multipart_upload_path_for_decommission(&bucket)
+                .await
+                .expect("degraded sweep must consult committed abort evidence")
+                .is_none()
+        );
+
         // New binary: ListMultipartUploads, UploadPart, CompleteMultipartUpload, ListParts,
         // GetMultipartInfo, and re-Abort all agree the upload is terminally aborted.
         let listed = store
@@ -1549,13 +1558,38 @@ fn multipart_aborted_record_codec_validates_commit_evidence() {
 }
 
 #[tokio::test]
+async fn decommission_multipart_quorum_distinguishes_prepared_and_committed_aborts() {
+    // A six-disk set can have a default write quorum of five and a four-disk abort.
+    // Two clean disks cannot rule out that abort when the remaining evidence is incomplete.
+    let prepared = |slot| match slot {
+        0 | 1 => AbortedMarkerProbe::Absent,
+        _ => AbortedMarkerProbe::Staged,
+    };
+    let quorum = min_multipart_write_quorum(6);
+    let incomplete = probe_multipart_aborted_marker_quorum(6, 5, 5, quorum, |slot| async move { prepared(slot) }).await;
+    assert!(matches!(incomplete, Err(Error::ErasureReadQuorum)));
+    let complete = probe_multipart_aborted_marker_quorum(6, 6, 5, quorum, |slot| async move { prepared(slot) }).await;
+    assert!(matches!(complete, Ok(false)));
+    let committed = probe_multipart_aborted_marker_quorum(6, 6, 5, quorum, |slot| async move {
+        if slot == 5 {
+            tokio::task::yield_now().await;
+            AbortedMarkerProbe::Committed
+        } else {
+            prepared(slot)
+        }
+    })
+    .await;
+    assert!(matches!(committed, Ok(true)));
+}
+
+#[tokio::test]
 async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_slow_disk() {
     // 4-disk set (write_quorum = 3): healthy upload returns false after 2 fast clean
     // replies even when 1 disk stalls for 60s.
     let started = Instant::now();
     let healthy_4 = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(4, 4, 3, |idx| async move {
+        probe_multipart_aborted_marker_quorum(4, 4, 3, 3, |idx| async move {
             if idx == 3 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -1564,14 +1598,14 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("healthy 4-disk probe must not wait on stalled disk");
-    assert!(!healthy_4);
+    assert!(matches!(healthy_4, Ok(false)));
     assert!(started.elapsed() < Duration::from_millis(500));
 
     // 4-disk set with 1 minority legacy marker + 2 fast clean disks + 1 stalled disk:
     // returns false immediately without waiting on the stalled disk.
     let minority_4 = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(4, 4, 3, |idx| async move {
+        probe_multipart_aborted_marker_quorum(4, 4, 3, 3, |idx| async move {
             if idx == 3 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -1584,13 +1618,13 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("minority-marker 4-disk probe must not wait on stalled disk");
-    assert!(!minority_4);
+    assert!(matches!(minority_4, Ok(false)));
 
     // 4-disk set with 1 uncommitted Phase-1 staged marker + 2 fast clean disks + 1 stalled disk:
     // returns false immediately without waiting on the stalled disk.
     let staged_minority_4 = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(4, 4, 3, |idx| async move {
+        probe_multipart_aborted_marker_quorum(4, 4, 3, 3, |idx| async move {
             if idx == 3 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -1603,12 +1637,12 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("minority-staged 4-disk probe must not wait on stalled disk");
-    assert!(!staged_minority_4);
+    assert!(matches!(staged_minority_4, Ok(false)));
 
     // 4-disk set with 3 quorum legacy markers + 1 stalled disk: returns true immediately.
     let aborted_legacy_4 = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(4, 4, 3, |idx| async move {
+        probe_multipart_aborted_marker_quorum(4, 4, 3, 3, |idx| async move {
             if idx == 3 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -1617,14 +1651,14 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("quorum-aborted legacy 4-disk probe must return early without waiting on stalled disk");
-    assert!(aborted_legacy_4);
+    assert!(matches!(aborted_legacy_4, Ok(true)));
 
     // 4-disk set after 3-of-4 committed abort + loss of 1 marker-bearing disk (online = 3:
     // 1 fast Absent disk + 1 Committed disk + 1 stalled disk): returns true immediately
     // without falsely early-returning false on the single Absent reply.
     let committed_after_1_loss = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(4, 3, 3, |idx| async move {
+        probe_multipart_aborted_marker_quorum(4, 3, 3, 3, |idx| async move {
             match idx {
                 0 => AbortedMarkerProbe::Absent,
                 1 => {
@@ -1640,13 +1674,13 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("committed 3/4 abort with 1 lost disk must return true without waiting on stalled disk");
-    assert!(committed_after_1_loss);
+    assert!(matches!(committed_after_1_loss, Ok(true)));
 
     // 4-disk set after 3-of-4 committed abort + loss of 2 marker-bearing disks (online = 2:
     // 1 fast Absent disk + 1 slower Committed disk): waits for Committed and returns true.
     let committed_after_2_loss = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(4, 2, 3, |idx| async move {
+        probe_multipart_aborted_marker_quorum(4, 2, 3, 3, |idx| async move {
             if idx == 0 {
                 AbortedMarkerProbe::Absent
             } else {
@@ -1657,13 +1691,13 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("committed 3/4 abort with 2 lost disks must still detect surviving committed record");
-    assert!(committed_after_2_loss);
+    assert!(matches!(committed_after_2_loss, Ok(true)));
 
     // Mid-Phase-2 crash (2 Staged + 1 fast Absent + 1 slower Committed): Staged does not
     // increment confirmed_absent, so the probe waits for Committed and returns true.
     let mid_phase2_crash = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(4, 4, 3, |idx| async move {
+        probe_multipart_aborted_marker_quorum(4, 4, 3, 3, |idx| async move {
             match idx {
                 0 => AbortedMarkerProbe::Absent,
                 1 | 2 => AbortedMarkerProbe::Staged,
@@ -1676,13 +1710,13 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("mid-Phase-2 crash must still recognize surviving Committed record");
-    assert!(mid_phase2_crash);
+    assert!(matches!(mid_phase2_crash, Ok(true)));
 
     // 16-disk EC(12+4) set (write_quorum = 12): healthy upload returns false as soon
     // as 5 fast disks confirm absence, even with an entire 4-drive peer stalled.
     let healthy_16 = tokio::time::timeout(
         Duration::from_millis(500),
-        probe_multipart_aborted_marker_quorum(16, 16, 12, |idx| async move {
+        probe_multipart_aborted_marker_quorum(16, 16, 12, 12, |idx| async move {
             if idx >= 12 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -1691,5 +1725,5 @@ async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_
     )
     .await
     .expect("healthy 16-disk probe must not wait on 4 stalled peer drives");
-    assert!(!healthy_16);
+    assert!(matches!(healthy_16, Ok(false)));
 }

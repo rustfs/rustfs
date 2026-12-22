@@ -1235,6 +1235,8 @@ pub enum MultipartCommitPause {
     ListPartsAfterMetadata,
     #[cfg(test)]
     PartBindingAfterMetadata,
+    #[cfg(test)]
+    DecommissionBeforeUploadLock,
     PutPartBeforeLockAcquire,
     PutPartBeforeLockLost,
     PutPartAfterCapacityAdmission,
@@ -2007,53 +2009,110 @@ async fn multipart_upload_paths_on_disk(disk: DiskStore, bucket: &str, root_pref
     Ok(upload_paths)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MultipartDiscovery {
+    Quorum,
+    Decommission,
+    AllDisks,
+}
+
+struct MultipartUploadPaths {
+    disks: Vec<Option<DiskStore>>,
+    candidates: Vec<String>,
+    minorities: Vec<(String, usize)>,
+    quorum: usize,
+    unknown: usize,
+}
+
 struct MultipartUploadListScope<'a> {
     bucket: &'a str,
     prefix: &'a str,
     exact_key: bool,
 }
 
+fn decommission_upload_path_present(probes: &[disk::error::Result<Vec<String>>], discovery_quorum: usize) -> Result<bool> {
+    let mut present = 0;
+    let mut missing = 0;
+    for probe in probes {
+        match probe {
+            // Even an empty staging directory is physical evidence of a residual.
+            Ok(_) => present += 1,
+            Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => missing += 1,
+            Err(_) => {}
+        }
+    }
+    if present >= discovery_quorum {
+        Ok(true)
+    } else if probes.len() - missing < discovery_quorum {
+        // Even if every unreachable disk had the path, it would be below the discovery threshold.
+        Ok(false)
+    } else {
+        Err(Error::ErasureReadQuorum)
+    }
+}
+
+#[test]
+fn decommission_upload_recheck_distinguishes_minority_and_unknown_directories() {
+    let mut probes = [
+        Ok(Vec::new()),
+        Err(DiskError::FileNotFound),
+        Err(DiskError::PathNotFound),
+        Err(DiskError::VolumeNotFound),
+    ];
+    assert!(matches!(decommission_upload_path_present(&probes, 2), Ok(false)));
+    probes[3] = Err(DiskError::Timeout);
+    assert!(matches!(decommission_upload_path_present(&probes, 2), Err(Error::ErasureReadQuorum)));
+    probes[2] = Ok(Vec::new());
+    assert!(matches!(decommission_upload_path_present(&probes, 2), Ok(true)));
+}
+
 async fn probe_multipart_aborted_marker_quorum<F, Fut>(
     total_disks: usize,
     online_count: usize,
-    write_quorum: usize,
+    legacy_quorum: usize,
+    minimum_quorum: usize,
     mut probe: F,
-) -> bool
+) -> Result<bool>
 where
     F: FnMut(usize) -> Fut,
     Fut: Future<Output = AbortedMarkerProbe>,
 {
-    if total_disks == 0 || online_count == 0 || write_quorum == 0 || write_quorum > total_disks {
-        return false;
+    if minimum_quorum == 0 || minimum_quorum > legacy_quorum || legacy_quorum > total_disks {
+        return Err(Error::ErasureReadQuorum);
     }
-    let max_absent_for_committed = total_disks - write_quorum;
     let mut in_flight = FuturesUnordered::new();
     for idx in 0..online_count {
         in_flight.push(probe(idx));
     }
-    let mut legacy_count = 0usize;
-    let mut confirmed_absent = 0usize;
-    let mut remaining = online_count;
+    let mut legacy_count = 0;
+    let mut confirmed_absent = 0;
+    let mut staged = 0;
     while let Some(outcome) = in_flight.next().await {
-        remaining = remaining.saturating_sub(1);
         match outcome {
-            AbortedMarkerProbe::Committed => return true,
+            AbortedMarkerProbe::Committed => return Ok(true),
             AbortedMarkerProbe::Legacy => {
                 legacy_count += 1;
-                if legacy_count >= write_quorum {
-                    return true;
+                if legacy_count >= legacy_quorum {
+                    return Ok(true);
                 }
             }
             AbortedMarkerProbe::Absent => {
                 confirmed_absent += 1;
-                if confirmed_absent > max_absent_for_committed && legacy_count + remaining < write_quorum {
-                    return false;
+                if confirmed_absent > total_disks - minimum_quorum {
+                    return Ok(false);
                 }
             }
-            AbortedMarkerProbe::Staged | AbortedMarkerProbe::Unreadable => {}
+            AbortedMarkerProbe::Staged => staged += 1,
+            AbortedMarkerProbe::Unreadable => {}
         }
     }
-    legacy_count >= write_quorum
+    // With every slot readable we can rule out a surviving commit among
+    // staged records. A missing layout can still leave legacy votes ambiguous.
+    if confirmed_absent + legacy_count + staged == total_disks && legacy_count < minimum_quorum {
+        Ok(false)
+    } else {
+        Err(Error::ErasureReadQuorum)
+    }
 }
 
 impl SetDisks {
@@ -2368,10 +2427,10 @@ impl SetDisks {
         orig_bucket: &str,
         error_path: &str,
         root_prefix: &str,
-        require_all_disks: bool,
-    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, usize, bool)> {
+        mode: MultipartDiscovery,
+    ) -> Result<MultipartUploadPaths> {
         let disks = self.disks.read().await.clone();
-        self.discover_multipart_upload_paths_on_disks(disks, orig_bucket, error_path, root_prefix, require_all_disks)
+        self.discover_multipart_upload_paths_on_disks(disks, orig_bucket, error_path, root_prefix, mode)
             .await
     }
 
@@ -2381,23 +2440,8 @@ impl SetDisks {
         orig_bucket: &str,
         error_path: &str,
         root_prefix: &str,
-        require_all_disks: bool,
-    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, usize, bool)> {
-        let (disks, candidate_paths, minority_paths, discovery_quorum) = self
-            .discover_multipart_upload_paths_with_minorities(disks, orig_bucket, error_path, root_prefix, require_all_disks)
-            .await?;
-        let has_minority_candidate = !minority_paths.is_empty();
-        Ok((disks, candidate_paths, discovery_quorum, has_minority_candidate))
-    }
-
-    async fn discover_multipart_upload_paths_with_minorities(
-        &self,
-        disks: Vec<Option<DiskStore>>,
-        orig_bucket: &str,
-        error_path: &str,
-        root_prefix: &str,
-        require_all_disks: bool,
-    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, Vec<String>, usize)> {
+        mode: MultipartDiscovery,
+    ) -> Result<MultipartUploadPaths> {
         if disks.len() != self.set_drive_count || self.set_drive_count == 0 {
             return Err(Error::ErasureReadQuorum);
         }
@@ -2407,7 +2451,13 @@ impl SetDisks {
         let mut discovery_tasks = JoinSet::new();
         for (index, disk) in disks.iter().enumerate() {
             let disk = disk.clone();
-            let orig_bucket = orig_bucket.to_string();
+            // The staging root spans all buckets. A missing user volume on this
+            // disk says nothing about the contents of that shared namespace.
+            let orig_bucket = if mode == MultipartDiscovery::Decommission {
+                String::new()
+            } else {
+                orig_bucket.to_owned()
+            };
             let root_prefix = root_prefix.to_string();
             discovery_tasks.spawn(async move {
                 let result = match disk {
@@ -2433,36 +2483,133 @@ impl SetDisks {
             }
         }
 
-        let required_discoveries = if require_all_disks { disks.len() } else { discovery_quorum };
+        let unknown = discovery_errors.iter().flatten().count();
+        if mode == MultipartDiscovery::Decommission && disks.len() - unknown < discovery_quorum {
+            return Err(Error::ErasureReadQuorum);
+        }
+        let required_discoveries = if mode == MultipartDiscovery::AllDisks {
+            disks.len()
+        } else {
+            discovery_quorum
+        };
         if let Some(err) = reduce_read_quorum_errs(&discovery_errors, OBJECT_OP_IGNORED_ERRS, required_discoveries) {
             return Err(to_object_err(err.into(), vec![orig_bucket, error_path]));
         }
 
-        let mut candidate_paths = Vec::new();
-        let mut minority_paths = Vec::new();
+        let mut candidates = Vec::new();
+        let mut minorities = Vec::new();
         for (path, count) in candidate_counts {
             if count >= discovery_quorum {
-                candidate_paths.push(path);
+                candidates.push(path);
             } else {
-                minority_paths.push(path);
+                minorities.push((path, count));
             }
         }
-        candidate_paths.sort_unstable();
-        minority_paths.sort_unstable();
-        Ok((disks, candidate_paths, minority_paths, discovery_quorum))
+        candidates.sort_unstable();
+        minorities.sort_unstable();
+        Ok(MultipartUploadPaths {
+            disks,
+            candidates,
+            minorities,
+            quorum: discovery_quorum,
+            unknown,
+        })
     }
 
-    pub(crate) async fn first_multipart_upload_path_for_decommission(&self, bucket: &str) -> Result<Option<String>> {
-        let (disks, paths, _, _) = self
-            .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "", false)
+    pub(crate) async fn first_multipart_upload_path_for_decommission(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let MultipartUploadPaths {
+            disks,
+            candidates,
+            minorities,
+            quorum,
+            unknown,
+        } = self
+            .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "", MultipartDiscovery::Decommission)
             .await?;
-        let write_quorum = self.default_write_quorum();
-        for path in paths {
-            if !Self::has_multipart_aborted_marker(&disks, &path, write_quorum).await {
-                return Ok(Some(path));
+
+        // Unknown disks can hide an entire path. For observed minorities they
+        // only justify a recheck: a committed abort may already cover the path.
+        let mut inconclusive = unknown >= quorum;
+        let ambiguous = minorities
+            .into_iter()
+            .filter_map(|(path, count)| (count + unknown >= quorum).then_some(path));
+        for path in candidates.into_iter().chain(ambiguous) {
+            // The staging root spans buckets. Follow the lifecycle -> upload lock order
+            // and let a concurrent Complete/Abort in another bucket finish its cleanup.
+            #[cfg(test)]
+            pause_multipart_commit(bucket, &path, MultipartCommitPause::DecommissionBeforeUploadLock).await;
+            let guard = self
+                .acquire_read_lock_diag("decommission_multipart_drain", RUSTFS_META_MULTIPART_BUCKET, &path)
+                .await?;
+            fence_commit_on_lock_loss(Some(&guard), "decommission_multipart_drain", &path)?;
+            let (owner, upload_quorum) = self.decommission_upload_identity(&disks, &path).await.unzip();
+            let remaining = self.recheck_decommission_upload(&disks, &path, quorum, upload_quorum).await;
+            fence_commit_on_lock_loss(Some(&guard), "decommission_multipart_drain", &path)?;
+            match remaining {
+                Ok(true) => return Ok(Some((path, owner))),
+                Ok(false) => {}
+                // Retry only if no other path proves that the operator must drain an upload.
+                Err(Error::ErasureReadQuorum) => inconclusive = true,
+                Err(err) => return Err(err),
             }
         }
+        if inconclusive {
+            return Err(Error::ErasureReadQuorum);
+        }
         Ok(None)
+    }
+
+    async fn recheck_decommission_upload(
+        &self,
+        disks: &[Option<DiskStore>],
+        path: &str,
+        discovery_quorum: usize,
+        upload_quorum: Option<usize>,
+    ) -> Result<bool> {
+        // Match S3 lookup: legacy markers can satisfy the default quorum or a
+        // verified lower upload quorum. Without metadata, exclude every possible
+        // higher-parity abort before declaring a residual.
+        let default = self.default_write_quorum();
+        let (legacy_quorum, minimum_quorum) = match upload_quorum {
+            Some(quorum) => (default.min(quorum), default.min(quorum)),
+            None => (default, default.min(min_multipart_write_quorum(disks.len()))),
+        };
+        if Self::read_multipart_aborted_marker(disks, path, legacy_quorum, minimum_quorum, &[]).await? {
+            return Ok(false);
+        }
+        let probes = join_all(disks.iter().map(|disk| async move {
+            let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+            disk.list_dir("", RUSTFS_META_MULTIPART_BUCKET, path, 1).await
+        }))
+        .await;
+        decommission_upload_path_present(&probes, discovery_quorum)
+    }
+
+    // Use the upload's own write quorum for legacy abort markers only when quorum
+    // metadata identifies this path. Unattributed orphans still require a physical recheck.
+    async fn decommission_upload_identity(&self, disks: &[Option<DiskStore>], path: &str) -> Option<(String, usize)> {
+        let (sha_dir, _) = path.rsplit_once('/')?;
+        let (metadata, errors) = Self::read_all_fileinfo(disks, "", RUSTFS_META_MULTIPART_BUCKET, path, "", false, false, false)
+            .await
+            .ok()?;
+        let quorum = multipart_metadata_read_quorum(disks.len(), self.default_parity_count);
+        let (_, modified, etag) = Self::list_online_disks(disks, &metadata, &errors, quorum);
+        let file = Self::pick_valid_fileinfo(&metadata, modified, etag, quorum).ok()?;
+        let bucket = get_consistent_str(&file.metadata, "multipart-bucket")?;
+        let object = get_consistent_str(&file.metadata, "multipart-object")?;
+        crate::bucket::utils::check_valid_bucket_name(bucket).ok()?;
+        if object.is_empty() || Self::get_multipart_sha_dir(bucket, object) != sha_dir {
+            return None;
+        }
+        if !file.has_valid_erasure_geometry()
+            || file.erasure.data_blocks.checked_add(file.erasure.parity_blocks) != Some(disks.len())
+        {
+            return None;
+        }
+        Some((bucket.to_owned(), file.write_quorum(self.default_write_quorum())))
     }
 
     /// Returns `true` when any reachable disk carries a verified Phase-2
@@ -2485,16 +2632,24 @@ impl SetDisks {
         write_quorum: usize,
         required_slots: &[usize],
     ) -> bool {
+        // Ordinary callers only ask whether a terminal abort was positively observed.
+        matches!(
+            Self::read_multipart_aborted_marker(disks, upload_id_path, write_quorum, write_quorum, required_slots).await,
+            Ok(true)
+        )
+    }
+
+    async fn read_multipart_aborted_marker(
+        disks: &[Option<DiskStore>],
+        upload_id_path: &str,
+        write_quorum: usize,
+        minimum_quorum: usize,
+        required_slots: &[usize],
+    ) -> Result<bool> {
         let total_disks = disks.len();
-        if total_disks == 0 || write_quorum == 0 || write_quorum > total_disks {
-            return false;
-        }
         let online: Vec<DiskStore> = disks.iter().flatten().cloned().collect();
-        if online.is_empty() {
-            return false;
-        }
         let record_path = multipart_aborted_record_path(upload_id_path);
-        probe_multipart_aborted_marker_quorum(total_disks, online.len(), write_quorum, |idx| {
+        probe_multipart_aborted_marker_quorum(total_disks, online.len(), write_quorum, minimum_quorum, |idx| {
             let disk = Arc::clone(&online[idx]);
             let record_path = record_path.clone();
             let upload_id_path = upload_id_path.to_owned();
@@ -3008,10 +3163,14 @@ impl SetDisks {
         upload_identity: &str,
     ) -> Result<Vec<String>> {
         let expected_parent = format!("{DATA_MOVEMENT_MULTIPART_PREFIX}/{}", Self::get_multipart_sha_dir(bucket, object));
-        let (_, candidate_paths, _, has_minority_candidate) = self
-            .discover_multipart_upload_paths(bucket, object, &expected_parent, false)
+        let MultipartUploadPaths {
+            candidates: candidate_paths,
+            minorities,
+            ..
+        } = self
+            .discover_multipart_upload_paths(bucket, object, &expected_parent, MultipartDiscovery::Quorum)
             .await?;
-        if has_minority_candidate {
+        if !minorities.is_empty() {
             return Err(Error::DecommissionCapacityBlocked {
                 message: "data movement multipart cleanup found an upload path on fewer than the discovery quorum of disks"
                     .to_string(),
@@ -3805,11 +3964,15 @@ impl SetDisks {
         // remove catalog protection from the bucket.
         let authority = self.multipart_proof_verification_context();
         for root_prefix in ["", DATA_MOVEMENT_MULTIPART_PREFIX] {
-            let disks = self.disks.read().await.clone();
-            let (disks, paths, minority_paths, _) = self
-                .discover_multipart_upload_paths_with_minorities(disks, bucket, "", root_prefix, true)
+            let MultipartUploadPaths {
+                disks,
+                candidates: paths,
+                minorities,
+                ..
+            } = self
+                .discover_multipart_upload_paths(bucket, "", root_prefix, MultipartDiscovery::AllDisks)
                 .await?;
-            for upload_path in minority_paths {
+            for (upload_path, _) in minorities {
                 let (sha_dir, _) = upload_path
                     .rsplit_once('/')
                     .filter(|(directory, upload_id)| !directory.is_empty() && !upload_id.is_empty())
@@ -4203,7 +4366,7 @@ impl SetDisks {
         } else {
             self.multipart_index_roots(bucket).await
         };
-        let (disks, candidate_paths, _, _) = if let Some((disks, mut roots, quorum)) = covered {
+        let (disks, candidate_paths) = if let Some((disks, mut roots, _)) = covered {
             // Legacy no-incarnation callers can list an exact-prefix orphan after
             // completion moved xl.meta. Its SHA is known without foreign scanning.
             if expected_incarnation_id.is_none() && !prefix.is_empty() {
@@ -4213,19 +4376,21 @@ impl SetDisks {
             let mut discoveries = futures::stream::iter(roots.into_iter().map(|root| {
                 let disks = disks.clone();
                 async move {
-                    self.discover_multipart_upload_paths_on_disks(disks, bucket, prefix, &root, false)
+                    self.discover_multipart_upload_paths_on_disks(disks, bucket, prefix, &root, MultipartDiscovery::Quorum)
                         .await
                 }
             }))
             .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY);
             while let Some(discovered) = discoveries.next().await {
-                let (_, paths, _, _) = discovered?;
-                candidates.extend(paths);
+                candidates.extend(discovered?.candidates);
             }
             drop(discoveries);
-            (disks, candidates, quorum, false)
+            (disks, candidates)
         } else {
-            self.discover_multipart_upload_paths(bucket, prefix, &root, false).await?
+            let paths = self
+                .discover_multipart_upload_paths(bucket, prefix, &root, MultipartDiscovery::Quorum)
+                .await?;
+            (paths.disks, paths.candidates)
         };
         let default_write_quorum = self.default_write_quorum();
         let bucket_created = tokio::sync::OnceCell::new();
