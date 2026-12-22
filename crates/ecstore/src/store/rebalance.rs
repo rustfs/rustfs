@@ -940,56 +940,59 @@ impl ECStore {
     /// staging. Take the ordinary placement read locks on the first fanout,
     /// retaining the stricter conditional-write error policy. Do not carry
     /// this observation across staging as a commit proof.
-    pub(super) async fn directory_checkpoint_preflight(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: &ObjectOptions,
-    ) -> Result<Option<usize>> {
-        let mut lookup = opts.clone();
-        lookup.http_preconditions = None;
-        lookup.version_id = None;
-        lookup.no_lock = false;
-        lookup.metadata_cache_safe = false;
-        lookup.metadata_cache_fence_proof = None;
-        lookup.suppress_read_repair = true;
-        lookup.skip_decommissioned = false;
-        lookup.skip_rebalancing = false;
-        let current = self
-            .internal_get_pool_info_existing_with_opts(bucket, object, &lookup, ExistingPoolLookup::CheckpointMatch, &[])
-            .await
-            .and_then(|result| lookup.precondition_check(&result.0.object_info).map(|()| result));
-        if let Some(pre) = &opts.http_preconditions
-            && let Some(error) = crate::set_disk::SetDisks::evaluate_write_precondition(
-                current.as_ref().map(|(winner, _)| &winner.object_info).map_err(Clone::clone),
-                pre,
-                bucket,
-                object,
-                opts,
-            )
-        {
-            return Err(error);
-        }
-        let (winner, present) = current?;
-        let info = winner.object_info;
+    #[inline(never)]
+    pub(super) fn directory_checkpoint_preflight<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a ObjectOptions,
+    ) -> futures::future::BoxFuture<'a, Result<Option<usize>>> {
+        Box::pin(async move {
+            let mut lookup = opts.clone();
+            lookup.http_preconditions = None;
+            lookup.version_id = None;
+            lookup.no_lock = false;
+            lookup.metadata_cache_safe = false;
+            lookup.metadata_cache_fence_proof = None;
+            lookup.suppress_read_repair = true;
+            lookup.skip_decommissioned = false;
+            lookup.skip_rebalancing = false;
+            let current = self
+                .internal_get_pool_info_existing_with_opts(bucket, object, &lookup, ExistingPoolLookup::CheckpointMatch, &[])
+                .await
+                .and_then(|result| lookup.precondition_check(&result.0.object_info).map(|()| result));
+            if let Some(pre) = &opts.http_preconditions
+                && let Some(error) = crate::set_disk::SetDisks::evaluate_write_precondition(
+                    current.as_ref().map(|(winner, _)| &winner.object_info).map_err(Clone::clone),
+                    pre,
+                    bucket,
+                    object,
+                    opts,
+                )
+            {
+                return Err(error);
+            }
+            let (winner, present) = current?;
+            let info = winner.object_info;
 
-        // Read ties and placement ties have different precedence. Only one
-        // healthy, live, strictly positive-time copy yields the same target
-        // under both rules. Otherwise repeat normal placement, including
-        // decommission and rebalance handling.
-        let idx = winner.index;
-        let target = if matches!(present.as_slice(), [entry] if entry.index == Some(idx) && entry.err.is_none())
-            && info.mod_time.is_some_and(|t| t > OffsetDateTime::UNIX_EPOCH)
-            && info.version_id.is_none_or(|id| id.is_nil())
-            && !info.delete_marker
-            && !self.is_suspended(idx).await
-            && !self.is_pool_rebalancing(idx).await
-        {
-            Some(idx)
-        } else {
-            None
-        };
-        Ok(target)
+            // Read ties and placement ties have different precedence. Only one
+            // healthy, live, strictly positive-time copy yields the same target
+            // under both rules. Otherwise repeat normal placement, including
+            // decommission and rebalance handling.
+            let idx = winner.index;
+            let target = if matches!(present.as_slice(), [entry] if entry.index == Some(idx) && entry.err.is_none())
+                && info.mod_time.is_some_and(|t| t > OffsetDateTime::UNIX_EPOCH)
+                && info.version_id.is_none_or(|id| id.is_nil())
+                && !info.delete_marker
+                && !self.is_suspended(idx).await
+                && !self.is_pool_rebalancing(idx).await
+            {
+                Some(idx)
+            } else {
+                None
+            };
+            Ok(target)
+        })
     }
 
     // Run only after the fixed domain and every physical domain are locked.

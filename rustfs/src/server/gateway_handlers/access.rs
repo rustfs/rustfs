@@ -75,14 +75,14 @@ pub(super) fn admit<'a>(
             let credentials = envelope.credentials();
             let access_key_ref = credentials.map(|cred| cred.access_key());
             let session_token_ref = credentials.and_then(|cred| cred.session_token()).unwrap_or_default();
-            if let Some((express_info, _payload)) = super::s3_express::try_admit_express_session(
+            if let Some((express_info, _payload)) = Box::pin(super::s3_express::try_admit_express_session(
                 server_ctx,
                 &envelope,
                 access_key_ref,
                 target_bucket.as_deref(),
                 operation,
                 target_key.as_deref(),
-            )
+            ))
             .await?
             {
                 express_info

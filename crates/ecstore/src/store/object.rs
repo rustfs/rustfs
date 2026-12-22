@@ -5669,7 +5669,7 @@ impl ECStore {
         let mut selected_pool = selected_pool;
         if multipool_commit && opts.http_preconditions.is_some() {
             if selected_pool.is_none() && SetDisks::is_directory_checkpoint_match(bucket, object, opts) {
-                selected_pool = self.directory_checkpoint_preflight(bucket, object, opts).boxed().await?;
+                selected_pool = self.directory_checkpoint_preflight(bucket, object, opts).await?;
             } else {
                 self.read_current_for_put(bucket, object, opts).boxed().await?;
             }

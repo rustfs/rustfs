@@ -616,6 +616,35 @@ impl Drop for DeleteSourceRepair {
     }
 }
 
+#[inline(never)]
+fn observed_absence_cutoff(slots: &[super::core::metadata_quorum::MetadataDiskObservation]) -> (bool, u64) {
+    let mut unanswered = 0u64;
+    let mut saw_missing = false;
+    let mut all_missing = !slots.is_empty();
+    for (idx, slot) in slots.iter().enumerate() {
+        match &slot.result {
+            None => {
+                if idx < u64::BITS as usize {
+                    unanswered |= 1u64 << idx;
+                }
+            }
+            Some(Err(err)) => {
+                if matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound) {
+                    saw_missing = true;
+                } else if !matches!(err, DiskError::DiskNotFound) && !OBJECT_OP_IGNORED_ERRS.contains(err) {
+                    all_missing = false;
+                    break;
+                }
+            }
+            Some(Ok(_)) => {
+                all_missing = false;
+                break;
+            }
+        }
+    }
+    (all_missing && saw_missing, unanswered)
+}
+
 /// Upper bound on exact-version reads a latest read spends looking past
 /// dangling versions before it keeps the read-quorum error; each read is one
 /// metadata fan-out.
@@ -1194,37 +1223,39 @@ impl SetDisks {
 
     // Preserve the full object-info lookup and proven dangling verdict. Only
     // ordinary disk misses need extra evidence before a create can proceed.
-    #[tracing::instrument(level = "trace", skip(self))]
-    pub(in crate::set_disk) async fn get_object_info_for_create_only(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: &ObjectOptions,
-    ) -> Result<ObjectInfo> {
-        crate::hp_guard!("SetDisks::get_object_info");
-        debug_assert!(opts.no_lock && !opts.metadata_cache_safe);
-        let read = self.get_object_fileinfo_gated_inner(
-            bucket,
-            object,
-            opts,
-            true,
-            false,
-            MetadataReadPurpose::CreateOnly,
-            DanglingRead::ReportNotFound,
-        );
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let read = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectInfoRead,
-            async {
-                crate::cluster::rpc::runtime_sources::observe_read_version_context_boundary(
-                    rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::ObjectInfoRead,
-                );
-                read.await
-            },
-        );
-        read.await
-            .map(|snapshot| snapshot.into_object_info(bucket, object, false))
-            .map_err(|err| to_object_err(err, vec![bucket, object]))
+    #[inline(never)]
+    pub(in crate::set_disk) fn get_object_info_for_create_only<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a ObjectOptions,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo>> {
+        Box::pin(async move {
+            crate::hp_guard!("SetDisks::get_object_info");
+            debug_assert!(opts.no_lock && !opts.metadata_cache_safe);
+            let read = self.get_object_fileinfo_gated_inner(
+                bucket,
+                object,
+                opts,
+                true,
+                false,
+                MetadataReadPurpose::CreateOnly,
+                DanglingRead::ReportNotFound,
+            );
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let read = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectInfoRead,
+                async {
+                    crate::cluster::rpc::runtime_sources::observe_read_version_context_boundary(
+                        rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::ObjectInfoRead,
+                    );
+                    read.await
+                },
+            );
+            read.await
+                .map(|snapshot| snapshot.into_object_info(bucket, object, false))
+                .map_err(|err| to_object_err(err, vec![bucket, object]))
+        })
     }
 
     pub(crate) fn get_object_info_for_replication_proxy<'a>(
@@ -1566,34 +1597,10 @@ impl SetDisks {
         // them as Timeout; capture observed absence before that conversion so
         // the undecided-delete read guard still sees all-missing cutoffs and
         // any cut-off local drive retaining a prepared delete gate.
-        let mut absence_cutoff_unanswered = 0u64;
-        let observed_all_not_found = if allow_absence_cutoff && !metadata_fanout_complete {
-            let mut saw_missing = false;
-            let mut all_missing = !metadata_read.slots.is_empty();
-            for (idx, slot) in metadata_read.slots.iter().enumerate() {
-                match &slot.result {
-                    None => {
-                        if idx < u64::BITS as usize {
-                            absence_cutoff_unanswered |= 1u64 << idx;
-                        }
-                    }
-                    Some(Err(err)) => {
-                        if matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound) {
-                            saw_missing = true;
-                        } else if !matches!(err, DiskError::DiskNotFound) && !OBJECT_OP_IGNORED_ERRS.contains(err) {
-                            all_missing = false;
-                            break;
-                        }
-                    }
-                    Some(Ok(_)) => {
-                        all_missing = false;
-                        break;
-                    }
-                }
-            }
-            all_missing && saw_missing
+        let (observed_all_not_found, absence_cutoff_unanswered) = if allow_absence_cutoff && !metadata_fanout_complete {
+            observed_absence_cutoff(&metadata_read.slots)
         } else {
-            false
+            (false, 0)
         };
         // Keep the original cache exclusion even when only admission failed.
         let bypass_error_snapshot = !opts.suppress_read_repair && metadata_read.has_disk_error();
@@ -1665,9 +1672,7 @@ impl SetDisks {
                     && crate::set_disk::DELETE_INFO_LOOKUP.try_with(|_| ()).is_err()
                     && crate::set_disk::get_object_read_policy() != crate::set_disk::GetObjectReadPolicy::CopySource
                     && Self::local_miss_has_mutation_hint(&disks, &errs, absence_cutoff_unanswered, bucket, object)
-                    && Self::local_miss_may_rollback(&disks, bucket, object, opts.expected_bucket_incarnation_id)
-                        .boxed()
-                        .await
+                    && Self::local_miss_may_rollback(&disks, bucket, object, opts.expected_bucket_incarnation_id).await
                 {
                     let error = to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object, vid]);
                     rustfs_io_metrics::record_get_object_metadata_quorum_result(

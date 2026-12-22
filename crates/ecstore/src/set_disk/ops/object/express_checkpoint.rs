@@ -101,6 +101,50 @@ impl SetDisks {
         eligible(bucket, object, opts)
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_directory_checkpoint_put<'a>(
+        &'a self,
+        store: Option<&'a crate::store::ECStore>,
+        multipool_store: Option<&'a crate::store::ECStore>,
+        multipool_locks: Option<&'a crate::store::ECStore>,
+        has_single_pool_lock: bool,
+        has_multipool_locks: bool,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a ObjectOptions,
+        shuffle_disks: &'a [Option<DiskStore>],
+        parts_metadatas: &'a mut [FileInfo],
+    ) -> futures::future::BoxFuture<'a, Result<(bool, Option<Box<crate::store::PutPredecessors>>)>> {
+        Box::pin(async move {
+            let mut checked = false;
+            let mut predecessors = None;
+            if store.is_some_and(crate::store::ECStore::single_pool)
+                && multipool_store.is_none()
+                && !self.ctx.lock_manager().is_disabled()
+                && has_single_pool_lock
+            {
+                checked = self
+                    .try_bind_checkpoint_match(bucket, object, opts, shuffle_disks, parts_metadatas)
+                    .await?;
+            } else if let Some(store) = multipool_locks
+                && has_multipool_locks
+            {
+                predecessors = store
+                    .try_directory_checkpoint_predecessors(self, bucket, object, opts, shuffle_disks, parts_metadatas)
+                    .await?;
+            }
+            if !checked && predecessors.is_none() {
+                // Capture physical parents before the existing logical precondition.
+                // A writer delayed after checking an old ETag cannot rebind to new heads.
+                let (parents, errors) =
+                    Self::read_all_fileinfo(shuffle_disks, bucket, bucket, object, "", false, false, false).await?;
+                express_checkpoint::bind(parts_metadatas, &parents, &errors)?;
+            }
+            Ok((checked, predecessors))
+        })
+    }
+
     // Called under the single-pool object commit guard. A miss leaves writes
     // untouched so the original per-member read and logical check both run.
     pub(super) async fn try_bind_checkpoint_match(

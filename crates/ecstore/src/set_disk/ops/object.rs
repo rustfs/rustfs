@@ -6885,35 +6885,26 @@ impl SetDisks {
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
             let opts = commit_opts.as_ref();
-            let mut checkpoint_checked = false;
-            let mut checkpoint_predecessors = None;
-            if opts.http_preconditions.is_some() && crate::disk::local::express_checkpoint::is_checkpoint(bucket, object) {
-                if store.is_some_and(ECStore::single_pool)
-                    && multipool_store.is_none()
-                    && !self.ctx.lock_manager().is_disabled()
-                    && object_lock_guard.as_ref().is_some_and(|guard| !guard.is_lock_lost())
-                {
-                    checkpoint_checked = self
-                        .try_bind_checkpoint_match(bucket, object, opts, &shuffle_disks, &mut parts_metadatas)
-                        .boxed()
-                        .await?;
-                } else if let Some(store) = multipool_locks
-                    && !decommission_object_lock_guard.is_empty()
-                    && decommission_object_lock_guard.iter().all(|guard| !guard.is_lock_lost())
-                {
-                    checkpoint_predecessors = store
-                        .try_directory_checkpoint_predecessors(self, bucket, object, opts, &shuffle_disks, &mut parts_metadatas)
-                        .boxed()
-                        .await?;
-                }
-                if !checkpoint_checked && checkpoint_predecessors.is_none() {
-                    // Capture physical parents before the existing logical precondition.
-                    // A writer delayed after checking an old ETag cannot rebind to new heads.
-                    let (parents, errors) =
-                        Self::read_all_fileinfo(&shuffle_disks, bucket, bucket, object, "", false, false, false).await?;
-                    crate::disk::local::express_checkpoint::bind(&mut parts_metadatas, &parents, &errors)?;
-                }
-            }
+            let (checkpoint_checked, checkpoint_predecessors) = if opts.http_preconditions.is_some()
+                && crate::disk::local::express_checkpoint::is_checkpoint(bucket, object)
+            {
+                self.prepare_directory_checkpoint_put(
+                    store,
+                    multipool_store,
+                    multipool_locks,
+                    object_lock_guard.as_ref().is_some_and(|guard| !guard.is_lock_lost()),
+                    !decommission_object_lock_guard.is_empty()
+                        && decommission_object_lock_guard.iter().all(|guard| !guard.is_lock_lost()),
+                    bucket,
+                    object,
+                    opts,
+                    &shuffle_disks,
+                    &mut parts_metadatas,
+                )
+                .await?
+            } else {
+                (false, None)
+            };
             let (put_predecessors, local_head) = if checkpoint_predecessors.is_some() {
                 (checkpoint_predecessors, None)
             } else if let Some(store) = multipool_store {

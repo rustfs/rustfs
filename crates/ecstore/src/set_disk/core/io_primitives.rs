@@ -8863,7 +8863,7 @@ impl SetDisks {
                 // Never take a second lock or trust an earlier metadata snapshot.
                 lookup_opts.metadata_cache_safe = false;
                 lookup_opts.metadata_cache_fence_proof = None;
-                self.get_object_info_for_create_only(bucket, object, &lookup_opts).boxed()
+                self.get_object_info_for_create_only(bucket, object, &lookup_opts)
             } else {
                 self.get_object_info(bucket, object, &lookup_opts)
             };

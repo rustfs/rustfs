@@ -69,11 +69,16 @@ use rustfs_s3_types::S3Result;
 use std::future::Future;
 use std::sync::Arc;
 
-async fn resolve_directory_target(context: Option<&AppContext>, bucket: &str) -> S3Result<Option<DirectoryTarget>> {
-    ExpressUsecase::resolve_directory_target(context, bucket)
-        .await
-        .transpose()
-        .map_err(express_err_to_s3_error)
+fn resolve_directory_target<'a>(
+    context: Option<&'a AppContext>,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<Option<DirectoryTarget>>> {
+    Box::pin(async move {
+        ExpressUsecase::resolve_directory_target(context, bucket)
+            .await
+            .transpose()
+            .map_err(express_err_to_s3_error)
+    })
 }
 
 /// The backend every gateway operation is served by: the server whose use cases answer.
@@ -105,14 +110,14 @@ impl GatewayBackend {
                     None => None,
                 };
                 let authorized = if let Some(ref target) = dir_target {
-                    s3_express::authorize_directory_operation(
+                    Box::pin(s3_express::authorize_directory_operation(
                         app_context.as_deref(),
                         &mut envelope,
                         target,
                         O::NAME,
                         request.context().key().map(|k| k.as_str()),
                         request.context().express_endpoint(),
-                    )
+                    ))
                     .await
                 } else if request.context().express_endpoint().is_some()
                     && !matches!(O::NAME, "CreateBucket" | "ListDirectoryBuckets")

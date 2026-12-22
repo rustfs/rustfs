@@ -1268,52 +1268,55 @@ impl SetDisks {
     /// Read-only guard for one undecided, unversioned delete. Only validated
     /// on-disk evidence can change the reply. Leave multi-transaction histories
     /// to the existing fenced recovery path.
-    pub(in crate::set_disk) async fn local_miss_may_rollback(
-        disks: &[Option<DiskStore>],
-        bucket: &str,
-        object: &str,
+    #[inline(never)]
+    pub(in crate::set_disk) fn local_miss_may_rollback<'a>(
+        disks: &'a [Option<DiskStore>],
+        bucket: &'a str,
+        object: &'a str,
         incarnation: Option<Uuid>,
-    ) -> bool {
-        let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
-        let mut transactions = BTreeSet::new();
-        // No peer discovery unless a local drive reports an exact-key transaction.
-        for local in [true, false] {
-            let participants = disks.iter().flatten().filter(|disk| disk.is_local() == local);
-            let pages = join_all(participants.map(|disk| discover_bounded(disk, bucket, object, &budget))).await;
-            for page in pages.into_iter().flatten() {
-                transactions.extend(page.into_iter().map(|id| id.transaction));
+    ) -> futures::future::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
+            let mut transactions = BTreeSet::new();
+            // No peer discovery unless a local drive reports an exact-key transaction.
+            for local in [true, false] {
+                let participants = disks.iter().flatten().filter(|disk| disk.is_local() == local);
+                let pages = join_all(participants.map(|disk| discover_bounded(disk, bucket, object, &budget))).await;
+                for page in pages.into_iter().flatten() {
+                    transactions.extend(page.into_iter().map(|id| id.transaction));
+                }
+                if transactions.len() != 1 {
+                    return false;
+                }
             }
-            if transactions.len() != 1 {
-                return false;
+            let Some(transaction) = transactions.pop_first() else { return false };
+            let copies = inspect(disks, bucket, object, transaction, Some(&budget)).await;
+            let mut pending = false;
+            for copy in copies.into_iter().flatten() {
+                let Some(journal) = copy.journal else { continue };
+                if journal.transaction != transaction
+                    || journal.volume != bucket
+                    || journal.object != object
+                    || journal.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
+                    || incarnation.is_some_and(|id| journal.bucket_incarnation != Some(id))
+                {
+                    continue;
+                }
+                // A published same-transaction decision on any participant wins,
+                // including a finished receipt whose peers have yet to clean up.
+                if receipt(copy.state) {
+                    return false;
+                }
+                pending |= copy.state == DeleteRecoveryState::NewPrepared
+                    && copy.current_digest.is_none()
+                    && copy.rollback_data_complete
+                    && journal.target_digest.is_none()
+                    && journal.original_digest.is_some()
+                    && journal.deleted_versions.as_slice() == [Uuid::nil()]
+                    && matches!(journal.original_versions.as_slice(), [v] if !v.deleted && v.version_id.is_none_or(|id| id.is_nil()));
             }
-        }
-        let Some(transaction) = transactions.pop_first() else { return false };
-        let copies = inspect(disks, bucket, object, transaction, Some(&budget)).await;
-        let mut pending = false;
-        for copy in copies.into_iter().flatten() {
-            let Some(journal) = copy.journal else { continue };
-            if journal.transaction != transaction
-                || journal.volume != bucket
-                || journal.object != object
-                || journal.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
-                || incarnation.is_some_and(|id| journal.bucket_incarnation != Some(id))
-            {
-                continue;
-            }
-            // A published same-transaction decision on any participant wins,
-            // including a finished receipt whose peers have yet to clean up.
-            if receipt(copy.state) {
-                return false;
-            }
-            pending |= copy.state == DeleteRecoveryState::NewPrepared
-                && copy.current_digest.is_none()
-                && copy.rollback_data_complete
-                && journal.target_digest.is_none()
-                && journal.original_digest.is_some()
-                && journal.deleted_versions.as_slice() == [Uuid::nil()]
-                && matches!(journal.original_versions.as_slice(), [v] if !v.deleted && v.version_id.is_none_or(|id| id.is_nil()));
-        }
-        pending
+            pending
+        })
     }
 
     /// With the lifecycle fence held by the caller, check the exact set without

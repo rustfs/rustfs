@@ -130,7 +130,7 @@ impl Served for dto::CopyObject {
                     legal_hold: input.object_lock_legal_hold_status.is_some(),
                     retention: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
                 };
-                return authorize_copy_object_destination_for_directory_source(envelope, &server, facts).await;
+                return Box::pin(authorize_copy_object_destination_for_directory_source(envelope, &server, facts)).await;
             }
             let source = match &source {
                 Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
@@ -251,7 +251,7 @@ impl Served for dto::UploadPartCopy {
                     None,
                 ))
                 .await?;
-                authorize_upload_part_copy_destination_for_directory_source(
+                Box::pin(authorize_upload_part_copy_destination_for_directory_source(
                     envelope,
                     &server,
                     input.bucket.as_str(),
@@ -261,7 +261,7 @@ impl Served for dto::UploadPartCopy {
                         key: src_k,
                         version_id: src_ver.as_deref(),
                     },
-                )
+                ))
                 .await?;
                 return check_copy_source_owner(envelope.headers());
             }
