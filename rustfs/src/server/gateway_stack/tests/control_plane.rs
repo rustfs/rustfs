@@ -1068,12 +1068,52 @@ async fn assert_typed_admin_target_replication_and_heal_writes(stack: &GatewaySt
     assert_eq!(root_heal_read.load(Ordering::SeqCst), heal_payload.len());
 }
 
+async fn assert_typed_admin_delete_residue(stack: &GatewayStack) {
+    use serde_json::{Value, json};
+
+    let bucket = TYPED_ADMIN_ALLOWED_BUCKET;
+    let proof = json!({"bucket": bucket, "object": "key", "pool": 0, "set": 0, "expectedFingerprint": "0".repeat(64)});
+    let payload = Bytes::from(proof.to_string());
+    for prefix in ["/rustfs/admin", "/minio/admin"] {
+        let base = format!("{prefix}/v4/heal/delete-residue");
+        for (path, query) in [
+            (base.clone(), format!("bucket={bucket}")),
+            (format!("{base}/inspect"), format!("bucket={bucket}&object=key&pool=0&set=0")),
+        ] {
+            let denied = signed_request(Signed::Header, Method::GET, &path, &query, TYPED_ADMIN_USER, TYPED_ADMIN_SECRET);
+            let (status, _, body) = Box::pin(answer_request(stack, denied)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} unauthorized: {body}");
+
+            let presigned = signed_request(Signed::Query, Method::GET, &path, &query, ROOT_ACCESS_KEY, ROOT_SECRET_KEY);
+            let (status, _, body) = Box::pin(answer_request(stack, presigned)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} presigned: {body}");
+
+            let (status, _, body) = Box::pin(answer_request(stack, signed(Method::GET, &path, &query))).await;
+            assert_eq!(status, StatusCode::OK, "{path} root: {body}");
+            let result: Value = serde_json::from_str(&body).expect("delete residue response");
+            assert_eq!(result["bucket"], bucket);
+            assert_eq!(result["complete"], true);
+        }
+
+        let path = format!("{base}/discard");
+        let denied = signed_body_request(Method::POST, &path, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET, payload.clone());
+        let (counted, read) = CountedBody::new(payload.len());
+        let response = Box::pin(stack.call(denied.map(|_| counted))).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} unauthorized");
+        assert_eq!(read.load(Ordering::SeqCst), 0, "{path} must authorize before reading the body");
+
+        let root = signed_body_request(Method::POST, &path, "", ROOT_ACCESS_KEY, ROOT_SECRET_KEY, payload.clone());
+        let (status, _, body) = Box::pin(answer_request_full(stack, root)).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{path} unmatched fingerprint: {body}");
+    }
+}
+
 async fn assert_typed_admin_gets_and_object_lambda_fallback(stack: &GatewayStack) {
     use rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
     use serde_json::{Value, json};
 
     // 6. Mounted GET native routes enforce header-only floor and IAM while Object Lambda (#1577)
-    // routes through object_lambda_fallback on all 5 overlapping GET paths.
+    // routes through object_lambda_fallback on overlapping GET paths.
     let expected = json!({"contractVersion":2,"durableCleanup":true});
     for prefix in ["/rustfs/admin", "/minio/admin"] {
         let capabilities_path = format!("{prefix}/v3/site-replication/remove-v2/capabilities");
@@ -1148,6 +1188,8 @@ async fn assert_typed_admin_gets_and_object_lambda_fallback(stack: &GatewayStack
         let overlapping_paths = [
             capabilities_path.clone(),
             format!("{prefix}/v3/bucket-etag/{TYPED_ADMIN_ALLOWED_BUCKET}"),
+            format!("{prefix}/v4/heal/delete-residue"),
+            format!("{prefix}/v4/heal/delete-residue/inspect"),
             format!("{prefix}/v4/heal/mrf/cluster"),
             format!("{prefix}/v4/heal/mrf/cluster/responsibilities"),
             format!("{prefix}/v4/heal/mrf/cluster/responsibilities/node1/id1"),
@@ -1204,7 +1246,7 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
 
     let (_env, stack) = Box::pin(build_typed_admin_fixture()).await;
 
-    // All 8 extension rows and these 14 native claimed routes are registered on the primary service,
+    // All extension rows and the selected native claimed routes are registered on the primary service,
     // while the companion Object Lambda fallback service omits native claimed routes.
     let fallback = stack.object_lambda_fallback.as_ref().expect("object lambda fallback");
     for row in extensions::control_plane::ROWS {
@@ -1217,17 +1259,20 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
         native_ops::get_v3_bucket_etag_by_bucket::NAME,
         native_ops::get_v3_storage_units::NAME,
         native_ops::get_v3_site_replication_remove_v2_capabilities::NAME,
+        native_ops::get_v4_heal_delete_residue::NAME,
+        native_ops::get_v4_heal_delete_residue_inspect::NAME,
         native_ops::get_v4_heal_mrf_cluster::NAME,
         native_ops::get_v4_heal_mrf_cluster_responsibilities::NAME,
         native_ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME,
         native_ops::post_v4_account_permissions::NAME,
+        native_ops::post_v4_heal_delete_residue_discard::NAME,
         native_ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME,
         native_ops::put_v3_bucket_etag_by_bucket::NAME,
         native_ops::put_v3_site_replication_peer_remove_v2::NAME,
         native_ops::put_v3_site_replication_remove_v2::NAME,
         native_ops::put_v3_storage_units::NAME,
     ];
-    assert_eq!(all_native_ops.len(), 14);
+    assert_eq!(all_native_ops.len(), 17);
     for mounted in all_native_ops {
         assert!(stack.service.operations().any(|registered| registered == mounted), "{mounted}");
         assert!(
@@ -1238,6 +1283,7 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
 
     Box::pin(assert_typed_admin_permissions_and_etag(&stack)).await;
     Box::pin(assert_typed_admin_target_replication_and_heal_writes(&stack)).await;
+    Box::pin(assert_typed_admin_delete_residue(&stack)).await;
     Box::pin(assert_typed_admin_gets_and_object_lambda_fallback(&stack)).await;
 }
 

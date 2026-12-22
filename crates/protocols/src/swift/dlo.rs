@@ -109,6 +109,18 @@ fn parse_dlo_manifest(manifest: &str) -> Result<(String, String), SwiftError> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
+/// Registration, COPY and GET all require read access to the referenced segments.
+pub(super) async fn authorize_dlo_manifest(
+    account: &str,
+    manifest: &str,
+    creds: &Credentials,
+    headers: &HeaderMap,
+) -> Result<(String, String), SwiftError> {
+    let (container, prefix) = parse_dlo_manifest(manifest)?;
+    super::handler::check_container_acl(account, &container, creds, false, headers).await?;
+    Ok((container, prefix))
+}
+
 /// Generate transaction ID for response headers
 fn generate_trans_id() -> String {
     format!("tx{}", uuid::Uuid::new_v4().as_simple())
@@ -177,8 +189,11 @@ pub async fn handle_dlo_get(
     credentials: &Option<Credentials>,
     manifest_value: String, // "container/prefix"
 ) -> Result<Response<Body>, SwiftError> {
-    // 1. Parse manifest value to get segment container and prefix
-    let (segment_container, prefix) = parse_dlo_manifest(&manifest_value)?;
+    // 1. Authorize the segment container independently of the manifest container.
+    let creds = credentials
+        .as_ref()
+        .ok_or_else(|| SwiftError::Unauthorized("Credentials required for DLO operations".to_string()))?;
+    let (segment_container, prefix) = authorize_dlo_manifest(account, &manifest_value, creds, headers).await?;
 
     // 2. List segments
     let segments = list_dlo_segments(account, &segment_container, &prefix, credentials).await?;
@@ -312,15 +327,15 @@ pub async fn handle_dlo_register(
     container: &str,
     object: &str,
     manifest_value: &str,
+    headers: &HeaderMap,
     credentials: &Option<Credentials>,
 ) -> Result<Response<Body>, SwiftError> {
     // Require credentials for DLO write operations (consistent with handle_slo_put)
-    if credentials.is_none() {
-        return Err(SwiftError::Unauthorized("Credentials required for DLO operations".to_string()));
-    }
+    let creds = credentials
+        .as_ref()
+        .ok_or_else(|| SwiftError::Unauthorized("Credentials required for DLO operations".to_string()))?;
 
-    // Validate manifest format
-    let _ = parse_dlo_manifest(manifest_value)?;
+    authorize_dlo_manifest(account, manifest_value, creds, headers).await?;
 
     // Create/update object with DLO manifest metadata
     // For DLO, we store a zero-byte marker object with metadata

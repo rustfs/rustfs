@@ -44,7 +44,7 @@
 //!
 //!   * Parity reconstruction: one data disk is taken offline
 //!     (`take_disk_offline`) and the SAME object matrix is GET both ways while
-//!     the EC 2+2 set rebuilds each large object from the surviving shards. The
+//!     the EC set rebuilds each large object from the surviving shards. The
 //!     eager first/single-part setup may keep its conservative whole-request
 //!     fallback when shard placement makes codec streaming unsafe, so this phase
 //!     asserts byte- and header-equality vs the legacy path rather than requiring
@@ -53,10 +53,12 @@
 //!     to prove the error semantics (HTTP status + S3 error code) are identical
 //!     — the codec env must not perturb the NoSuchKey negative path.
 //!
-//! Topology: single-node 4-disk EC set (default 2 data + 2 parity) via the
-//! in-process `DiskFaultHarness` (see `chaos.rs`). Small objects are inlined
-//! into `xl.meta` (served identically on both paths); large objects span one or
-//! more 1 MiB EC blocks so real shard reconstruction runs.
+//! Topology: single-node 4-disk EC set via the in-process `DiskFaultHarness`
+//! (see `chaos.rs`), run twice: EC 2+2 (the default; 1 MiB blocks split into
+//! shards with no padding) and EC 3+1 (every full 1 MiB block carries 2 bytes
+//! of shard padding that must not reach the response, #10777). Small objects
+//! are inlined into `xl.meta` (served identically on both paths); large
+//! objects span one or more 1 MiB EC blocks so real shard reconstruction runs.
 
 #[cfg(test)]
 mod tests {
@@ -275,18 +277,66 @@ mod tests {
         expect_large: bool,
     }
 
+    /// One erasure layout for the codec/legacy A/B run on 4 disks.
+    struct Topology {
+        name: &'static str,
+        /// `RUSTFS_STORAGE_CLASS_STANDARD` for the run, or `None` for the
+        /// default parity.
+        standard_parity: Option<&'static str>,
+        /// The data and parity shard counts that `xl.meta` must record.
+        data_blocks: usize,
+        parity_blocks: usize,
+        /// The smallest object whose shards exceed the 128 KiB inline limit,
+        /// so the object is stored as real EC shards and stays in the mid-size
+        /// range.
+        non_inline_size: usize,
+    }
+
+    /// EC 2+2: each 1 MiB block splits into 2 shards with no padding.
+    const EC_2_2: Topology = Topology {
+        name: "ec-2-2",
+        standard_parity: None,
+        data_blocks: 2,
+        parity_blocks: 2,
+        non_inline_size: 256 * 1024 + 1,
+    };
+
+    /// EC 3+1: each 1 MiB block splits into 3 shards of 349,526 bytes, so every
+    /// full block carries 2 bytes of shard padding (#10777).
+    const EC_3_1: Topology = Topology {
+        name: "ec-3-1",
+        standard_parity: Some("EC:1"),
+        data_blocks: 3,
+        parity_blocks: 1,
+        non_inline_size: 384 * 1024 + 1,
+    };
+
     #[tokio::test]
     async fn codec_streaming_matches_legacy_duplex_body_and_headers() -> TestResult {
+        assert_codec_streaming_matches_legacy(&EC_2_2).await
+    }
+
+    #[tokio::test]
+    async fn codec_streaming_matches_legacy_duplex_with_padded_shards() -> TestResult {
+        assert_codec_streaming_matches_legacy(&EC_3_1).await
+    }
+
+    async fn assert_codec_streaming_matches_legacy(topology: &Topology) -> TestResult {
         init_logging();
 
         let scratch = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
         let run_id = uuid::Uuid::new_v4();
-        let base_log = format!("{scratch}/codec_compat_baseline_{run_id}.log");
-        let codec_log = format!("{scratch}/codec_compat_codec_{run_id}.log");
+        let base_log = format!("{scratch}/codec_compat_baseline_{}_{run_id}.log", topology.name);
+        let codec_log = format!("{scratch}/codec_compat_codec_{}_{run_id}.log", topology.name);
 
         let mut harness = DiskFaultHarness::with_live_removable_disk(4).await?;
         // Capture ecstore debug logs so we can count the legacy duplex marker.
         harness.set_env("RUST_LOG", "rustfs=info,rustfs_ecstore=debug");
+        // The parity is fixed when the disks are formatted, so it stays set for
+        // every restart below.
+        if let Some(parity) = topology.standard_parity {
+            harness.set_env("RUSTFS_STORAGE_CLASS_STANDARD", parity);
+        }
 
         // ---- Phase A: baseline (default env → legacy duplex) ----
         harness.env.capture_log_path = Some(base_log.clone());
@@ -313,10 +363,10 @@ mod tests {
             ),
             (
                 Shape {
-                    key: "small-non-inline-256kib-plus",
+                    key: "small-non-inline",
                     expect_large: true,
                 },
-                payload(256 * 1024 + 1, 6),
+                payload(topology.non_inline_size, 6),
             ),
             (
                 Shape {
@@ -345,6 +395,16 @@ mod tests {
         }
         let multipart_key = "multipart-2x5mib";
         let multipart_body = put_multipart(&client, multipart_key, 5 * MIB, 40).await?;
+
+        // Prove the layout from `xl.meta`, so a parity setting that stops
+        // applying cannot turn this run into another EC 2+2 run.
+        let census = harness.census_object_version(0, BUCKET, "large-3mib", None)?;
+        assert_eq!(
+            (census.data_blocks, census.parity_blocks),
+            (Some(topology.data_blocks), Some(topology.parity_blocks)),
+            "{}: unexpected erasure layout for large-3mib",
+            topology.name
+        );
 
         // Full-object baseline GETs.
         let mut baseline: BTreeMap<String, GetView> = BTreeMap::new();
@@ -384,7 +444,7 @@ mod tests {
         );
 
         // ---- Phase A degraded: pull one data disk, force parity reconstruction ----
-        // With disk0 offline the EC 2+2 set must rebuild every large object's
+        // With disk0 offline the EC set must rebuild every large object's
         // data from the surviving data+parity shards. Record the legacy-duplex
         // bytes and headers produced under reconstruction so Phase B can prove
         // the codec path reconstructs the same bytes and headers. The duplex
@@ -521,6 +581,7 @@ mod tests {
 
         info!(
             objects = baseline.len(),
+            topology = topology.name,
             "codec streaming produced byte- and header-identical GET responses vs legacy duplex (healthy + parity-reconstructed + NoSuchKey)"
         );
 

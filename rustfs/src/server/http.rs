@@ -2264,7 +2264,7 @@ macro_rules! external_service_stack {
             // Pre-computed in ConnectionContext to avoid per-connection is_enabled() check.
             .option_layer(trusted_proxy_layer)
             .map_request(move |mut request: HttpRequest<_>| {
-                if request.version() == Version::HTTP_3 {
+                if connection_is_tls || request.version() == Version::HTTP_3 {
                     if let Some(info) = request.extensions_mut().get_mut::<ClientInfo>() {
                         if !info.is_from_trusted_proxy {
                             info.forwarded_proto = Some("https".to_owned());
@@ -2539,6 +2539,7 @@ async fn start_http_server_inner(
     } else {
         None
     };
+    rustfs_protos::ReadStreamMode::configured()?;
     let tls_enabled = tls_acceptor.is_some();
     let protocol = if tls_enabled { "https" } else { "http" };
 
@@ -3510,6 +3511,28 @@ fn build_tcp_internode_stack(
     )
 }
 
+// Keep the server watcher alive through the drain. On HTTP/2 a graceful
+// shutdown sends GOAWAY so cached Tonic channels redial on the next RPC,
+// while accepted unary calls can finish on the original connection.
+async fn serve_rotating_h2<C: hyper_util::server::graceful::GracefulConnection>(
+    conn: C,
+    watcher: Watcher,
+    rotation: &tokio_util::sync::CancellationToken,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> C::Output {
+    tokio::pin!(conn);
+    tokio::select! {
+        biased;
+        () = rotation.cancelled() => {},
+        () = shutdown.cancelled() => {},
+        result = &mut conn => return result,
+    }
+    conn.as_mut().graceful_shutdown();
+    let result = conn.await;
+    drop(watcher);
+    result
+}
+
 /// Process a single incoming TCP connection.
 ///
 /// This function is executed in a new Tokio task, and it will:
@@ -3556,7 +3579,8 @@ fn process_connection(
             // Whether this listener terminated TLS for this connection; the SSE-C
             // transport policy needs the connection's own answer, not a
             // deployment-wide setting.
-            let connection_is_tls = tls_acceptor.is_some();
+            let tls_handshake = tls_acceptor.as_ref().map(|holder| holder.handshake_snapshot());
+            let connection_is_tls = tls_handshake.is_some();
 
             // Build the hybrid service per-connection.
             // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
@@ -3589,12 +3613,25 @@ fn process_connection(
                 .max_encoding_message_size(tier_mutation_control_max_message_size),
                 check_auth,
             );
-            let controls = Routes::new(InterceptedService::new(
+            let mut controls = Routes::new(InterceptedService::new(
                 storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
                 check_auth,
             ))
             .add_service(heal_control_service)
             .add_service(tier_mutation_control_service);
+            let stream_enabled = matches!(
+                rustfs_protos::ReadStreamMode::configured(),
+                Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
+            );
+            if let Some((_, rotation)) = &tls_handshake
+                && stream_enabled
+            {
+                controls = controls.add_service(InterceptedService::new(
+                    make_server_for_slot(Arc::clone(&server_ctx))
+                        .into_read_version_service(internode_rpc_shutdown.clone(), rotation.clone()),
+                    check_auth,
+                ));
+            }
             let rpc_service = RpcRequestPathService::new(node_rpc_routes(node_service, controls));
 
             #[cfg(feature = "swift")]
@@ -3703,13 +3740,12 @@ fn process_connection(
             };
 
             // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
-            if let Some(holder) = tls_acceptor {
+            if let Some((acceptor, rotation)) = tls_handshake {
                 trace!("TLS handshake start");
                 let peer_addr = socket
                     .peer_addr()
                     .ok()
                     .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
-                let acceptor = holder.get();
                 #[cfg(test)]
                 if let Some(control) = task_owner.test_control() {
                     control.tls_handshake_started.cancel();
@@ -3722,9 +3758,15 @@ fn process_connection(
                 match accepted {
                     Ok(tls_socket) => {
                         trace!("TLS handshake successful");
+                        let rotate_h2 = stream_enabled && tls_socket.get_ref().1.alpn_protocol() == Some(b"h2");
                         let stream = TokioIo::new(tls_socket);
                         let conn = conn_server().serve_connection(stream, hybrid_service);
-                        if let Err(err) = graceful.watch(conn).await {
+                        let result = if rotate_h2 {
+                            serve_rotating_h2(conn, graceful, &rotation, &tls_handshake_stop).await
+                        } else {
+                            graceful.watch(conn).await
+                        };
+                        if let Err(err) = result {
                             handle_connection_error(Some(peer_addr.as_str()), &*err);
                         }
                     }
@@ -3981,6 +4023,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         .path()
         .strip_prefix(TONIC_RPC_PREFIX)
         .and_then(|suffix| suffix.strip_prefix('/'))
+        .or_else(|| (target.uri.path() == rustfs_protos::READ_STREAM_PATH).then_some("ReadVersionStream"))
         .or_else(|| (target.uri.path() == HEAL_CONTROL_TONIC_RPC_PATH).then_some("HealControl"))
         .or_else(|| (target.uri.path() == SCANNER_SCOPED_DIRTY_USAGE_ACK_TONIC_RPC_PATH).then_some("ScannerScopedDirtyUsageAck"))
         .or_else(|| (target.uri.path() == SCANNER_USAGE_WATCH_TONIC_RPC_PATH).then_some("ScannerUsageWatch"))
@@ -4100,6 +4143,9 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
     })?;
     mark_rpc_signature_verified(&req, &audience);
 
+    if rpc_method == "ReadVersionStream" && storage::rpc_background_admission(req.metadata().as_ref()).unwrap_or(true) {
+        return Err(Status::permission_denied("foreground read stream required"));
+    }
     if storage::rpc_background_admission(req.metadata().as_ref())
         .map_err(|_| Status::unauthenticated("Invalid background admission request"))?
         && req.extensions().get::<RpcBackgroundAdmissionReady>().is_none()
@@ -7250,6 +7296,7 @@ mod tests {
     fn rate_limited_external_stack(
         peer: SocketAddr,
         proxy_layer: Option<rustfs_trusted_proxies::TrustedProxyLayer>,
+        connection_is_tls: bool,
         inner: RateLimitTestCore,
     ) -> RateLimitTestStack {
         use crate::server::rate_limit::RateLimitQuota;
@@ -7269,7 +7316,7 @@ mod tests {
                 None,
                 vec![]
             )),
-            false,
+            connection_is_tls,
             readiness,
             None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
             HttpCompressionConfig::default(),
@@ -7864,7 +7911,7 @@ mod tests {
                         ))
                     }
                 });
-                let mut service = rate_limited_external_stack(peer, None, RateLimitTestCore::new(inner));
+                let mut service = rate_limited_external_stack(peer, None, false, RateLimitTestCore::new(inner));
 
                 for (forwarded, expected) in [
                     ("203.0.113.1", StatusCode::OK),
@@ -7897,6 +7944,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ghsa_h3hj_external_stack_preserves_the_verified_client_scheme() {
+        use crate::server::hybrid::HybridBody;
+        use rustfs_trusted_proxies::{TrustedProxy, TrustedProxyLayer};
+        use tower::ServiceExt;
+
+        let peer: SocketAddr = "192.0.2.100:51000".parse().expect("peer");
+        for (version, tls, trusted, expected) in [
+            (Version::HTTP_11, true, false, Some("https")),
+            (Version::HTTP_2, true, false, Some("https")),
+            (Version::HTTP_3, false, false, Some("https")),
+            (Version::HTTP_11, false, false, None),
+            (Version::HTTP_2, true, true, Some("http")),
+        ] {
+            let proxy = trusted.then(|| TrustedProxyLayer::with_trusted_proxies(vec![TrustedProxy::Single(peer.ip())]));
+            let inner = tower::service_fn(move |request: HttpRequest<s3s::Body>| {
+                let info = request.extensions().get::<ClientInfo>();
+                assert_eq!(info.and_then(|client| client.forwarded_proto.as_deref()), expected);
+                async {
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Response::new(
+                        HybridBody::<s3s::Body, Empty<Bytes>>::Rest {
+                            rest_body: s3s::Body::empty(),
+                        },
+                    ))
+                }
+            });
+            let service = rate_limited_external_stack(peer, proxy, tls, RateLimitTestCore::new(inner));
+            let request = HttpRequest::builder()
+                .uri("/bucket/object")
+                .version(version)
+                .header("x-forwarded-proto", if trusted { "http" } else { "https" })
+                .body(s3s::Body::empty())
+                .expect("request");
+            assert_eq!(service.oneshot(request).await.expect("response").status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
     async fn external_stack_limits_validated_proxy_clients_independently() {
         use crate::server::hybrid::HybridBody;
         use rustfs_trusted_proxies::{
@@ -7924,7 +8008,7 @@ mod tests {
                     ))
                 }
             });
-            let mut service = rate_limited_external_stack(peer, Some(proxy_layer), RateLimitTestCore::new(inner));
+            let mut service = rate_limited_external_stack(peer, Some(proxy_layer), false, RateLimitTestCore::new(inner));
 
             for (client, expected) in [
                 ("203.0.113.1", StatusCode::OK),
@@ -10119,6 +10203,213 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.message(), "Invalid RPC request method");
         rustfs_common::set_global_local_node_name(&previous_node_name).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_version_stream_signed_handshake_and_shutdown() {
+        check_read_stream_retirement(false).await;
+        check_read_stream_retirement(true).await;
+    }
+
+    async fn check_read_stream_retirement(rotate: bool) {
+        use rustfs_protos::proto_gen::node_service::{
+            ReadVersionRequest, ReadVersionStreamRequest, read_version_service_client::ReadVersionServiceClient,
+            read_version_stream_response::Result as Outcome,
+        };
+        use tokio_stream::wrappers::ReceiverStream;
+        let _ = rustfs_credentials::set_global_rpc_secret(uuid::Uuid::new_v4().to_string());
+        let old = rustfs_common::get_global_local_node_name().await;
+        let audience = "127.0.0.1:9000";
+        rustfs_common::set_global_local_node_name(audience).await;
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let rotation = tokio_util::sync::CancellationToken::new();
+        let service =
+            InterceptedService::new(make_server().into_read_version_service(shutdown.clone(), rotation.clone()), check_auth);
+        let routes = RpcRequestPathService::new(node_rpc_routes(NodeServiceServer::new(make_server()), Routes::new(service)));
+        let mut client = ReadVersionServiceClient::with_origin(routes, format!("https://{audience}").parse().expect("origin"));
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let request = signed_read_stream(audience, ReceiverStream::new(rx));
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let unsigned = client.read_version_stream(tokio_stream::empty()).await.expect_err("unsigned");
+            assert_eq!(unsigned.code(), tonic::Code::Unauthenticated);
+            let mut inbound = client.read_version_stream(request).await.expect("open stream").into_inner();
+            let first = inbound.message().await.expect("handshake").expect("frame");
+            assert_eq!(first.request_id, 0);
+            assert_eq!(first.result, Some(Outcome::ReadyVersion(rustfs_protos::READ_STREAM_VERSION)));
+            for id in 1..=2 {
+                tx.send(ReadVersionStreamRequest {
+                    request_id: id,
+                    timeout_ms: 1000,
+                    request: Some(ReadVersionRequest {
+                        disk: "missing-drive".into(),
+                        volume: "bucket".into(),
+                        path: "object".into(),
+                        opts_bin: Bytes::from_static(&[0x93, 0xc2, 0xc3, 0xc2]),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .expect("send item");
+                let frame = inbound.message().await.expect("item status").expect("item");
+                assert_eq!(frame.request_id, id);
+                assert!(matches!(frame.result,Some(Outcome::Response(r)) if !r.success && r.error.is_some()));
+            }
+            if rotate {
+                rotation.cancel();
+                assert_eq!(inbound.message().await.expect_err("TLS retired").code(), tonic::Code::Aborted);
+            } else {
+                shutdown.cancel();
+                assert!(inbound.message().await.expect("clean shutdown").is_none());
+            }
+        })
+        .await;
+        rustfs_common::set_global_local_node_name(&old).await;
+        result.expect("bounded stream test");
+    }
+
+    fn signed_read_stream<T>(audience: &str, body: T) -> Request<T> {
+        let mut request = Request::new(body);
+        let challenge = uuid::Uuid::new_v4();
+        let proof = storage::tonic_boot_epoch_response_headers(audience, challenge).expect("signed epoch");
+        let epoch = storage::verify_tonic_boot_epoch_response(audience, challenge, &proof).expect("epoch");
+        let mut headers =
+            storage::gen_tonic_signature_headers(audience, "node_service.ReadVersionService", "ReadVersionStream", None)
+                .expect("signature");
+        let replay = storage::gen_tonic_replay_scope_headers(
+            audience,
+            "/node_service.ReadVersionService/ReadVersionStream",
+            headers["x-rustfs-timestamp"].to_str().expect("timestamp"),
+            headers["x-rustfs-content-sha256"].to_str().expect("digest"),
+            epoch,
+        )
+        .expect("scope");
+        headers.extend(replay);
+        request.metadata_mut().as_mut().extend(headers);
+        request
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_version_stream_control_pool_redials_after_leaf_swap() {
+        use crate::startup_runtime_sources::{current_outbound_tls_state, publish_outbound_tls_state};
+        use rustfs_protos::{
+            ChannelClass, get_internode_channel_for_class,
+            proto_gen::node_service::{
+                read_version_service_client::ReadVersionServiceClient, read_version_stream_response::Result as Outcome,
+            },
+        };
+        use rustfs_tls_runtime::{OutboundTlsMaterial, TlsGeneration};
+        use tokio_util::sync::CancellationToken;
+        rustfs_tls_runtime::ensure_crypto_provider().expect("TLS provider");
+        let _ = rustfs_credentials::set_global_rpc_secret(uuid::Uuid::new_v4().to_string());
+        let dir = tempfile::tempdir().expect("TLS directory");
+        let make_holder = || async {
+            let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("leaf");
+            let pem = pair.cert.pem();
+            std::fs::write(dir.path().join(rustfs_config::RUSTFS_TLS_CERT), &pem).expect("write leaf");
+            std::fs::write(dir.path().join(rustfs_config::RUSTFS_TLS_KEY), pair.signing_key.serialize_pem()).expect("write key");
+            let material = crate::server::tls_material::load_tls_material(dir.path().to_str().expect("path"))
+                .await
+                .expect("snapshot");
+            (
+                PreparedServerTls::from_snapshot(&material)
+                    .expect("prepare")
+                    .expect("TLS")
+                    .tcp_acceptor()
+                    .expect("acceptor"),
+                pem,
+            )
+        };
+        let (holder, first) = make_holder().await;
+        let (replacement, second) = make_holder().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let audience = listener.local_addr().expect("addr").to_string();
+        let addr = format!("https://{audience}");
+        let previous = current_outbound_tls_state().await;
+        let generation = TlsGeneration(previous.generation.0 + 1);
+        let old = rustfs_common::get_global_local_node_name().await;
+        rustfs_common::set_global_local_node_name(&audience).await;
+        publish_outbound_tls_state(
+            generation,
+            &OutboundTlsMaterial {
+                root_ca_pem: format!("{first}\n{second}").into_bytes(),
+                mtls_identity: None,
+            },
+        )
+        .await;
+        let shutdown = CancellationToken::new();
+        let serve = {
+            let holder = holder.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.expect("control dial");
+                    let (acceptor, rotation) = holder.handshake_snapshot();
+                    let stream = acceptor.accept(socket).await.expect("handshake");
+                    let service = InterceptedService::new(
+                        make_server().into_read_version_service(shutdown.clone(), rotation.clone()),
+                        check_auth,
+                    );
+                    let routes =
+                        RpcRequestPathService::new(node_rpc_routes(NodeServiceServer::new(make_server()), Routes::new(service)));
+                    let builder = ConnBuilder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(routes));
+                    let graceful = GracefulShutdown::new();
+                    serve_rotating_h2(conn, graceful.watcher(), &rotation, &shutdown)
+                        .await
+                        .expect("drain HTTP/2");
+                }
+            }
+        };
+        let client = async {
+            let mut last = None;
+            for step in 0..2 {
+                let channel = get_internode_channel_for_class(&addr, ChannelClass::Control)
+                    .await
+                    .expect("pooled control");
+                let snapshot = channel.connection_snapshot().expect("physical generation");
+                assert_ne!(last, Some(snapshot));
+                last = Some(snapshot);
+                let cached = get_internode_channel_for_class(&addr, ChannelClass::Control)
+                    .await
+                    .expect("cached");
+                assert_eq!(cached.connection_snapshot(), last);
+                let state = channel.connection_state().expect("tracked");
+                let mut client = ReadVersionServiceClient::new(channel);
+                let mut responses = client
+                    .read_version_stream(signed_read_stream(&audience, futures::stream::pending()))
+                    .await
+                    .expect("open")
+                    .into_inner();
+                let ready = responses.message().await.expect("ready").expect("frame");
+                assert_eq!(ready.result, Some(Outcome::ReadyVersion(rustfs_protos::READ_STREAM_VERSION)));
+                assert_eq!(current_outbound_tls_state().await.generation, generation);
+                if step == 0 {
+                    holder.swap(&replacement);
+                    assert_eq!(responses.message().await.expect_err("rotation").code(), tonic::Code::Aborted);
+                    drop(responses);
+                    while !state.transport_closed() {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    shutdown.cancel();
+                    assert!(responses.message().await.expect("end").is_none());
+                }
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, client) }).await;
+        rustfs_protos::evict_failed_connection(&addr).await;
+        publish_outbound_tls_state(
+            TlsGeneration(generation.0 + 1),
+            &OutboundTlsMaterial {
+                root_ca_pem: previous.root_ca_pem.unwrap_or_default(),
+                mtls_identity: previous.mtls_identity,
+            },
+        )
+        .await;
+        rustfs_common::set_global_local_node_name(&old).await;
+        result.expect("pooled channel replacement");
     }
 
     #[tokio::test]

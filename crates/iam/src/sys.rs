@@ -1126,7 +1126,7 @@ where
             let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
                 return Err(IamError::NoSuchUser(name.to_string()));
             };
-            if u.credentials.is_temp() {
+            if u.credentials.is_temp() && !u.credentials.is_service_account() {
                 Ok((true, u.credentials.parent_user.clone()))
             } else {
                 Ok((false, String::new()))
@@ -6766,6 +6766,81 @@ mod tests {
             .await
             .expect("service-account lookup remains available");
         assert_eq!(service.access_key, created.access_key);
+    }
+
+    #[tokio::test]
+    async fn service_accounts_are_not_classified_or_listed_as_temp_users() {
+        ensure_test_global_credentials();
+
+        let iam_sys = test_iam_sys().await;
+        let parent_user = "sts-fallback-test-parent";
+        let (service_account, _) = iam_sys
+            .new_service_account(parent_user, None, NewServiceAccountOpts::default())
+            .await
+            .expect("non-expiring service account should be created");
+        let service_account = iam_sys
+            .get_user(&service_account.access_key)
+            .await
+            .expect("created service account should be cached")
+            .credentials;
+        assert!(
+            service_account.is_service_account(),
+            "fixture must be a non-expiring service account with a session token"
+        );
+        assert!(
+            service_account.is_temp(),
+            "Credentials::is_temp still describes session-token shape; callers must pair it with is_service_account"
+        );
+
+        let (is_temp, resolved_parent) = iam_sys
+            .is_temp_user(&service_account.access_key)
+            .await
+            .expect("service account temp classification should resolve");
+        assert!(!is_temp, "service account must not be classified as a temporary user");
+        assert!(resolved_parent.is_empty());
+        let (manager_is_temp, manager_parent) = iam_sys
+            .store
+            .is_temp_user(&service_account.access_key)
+            .await
+            .expect("manager service account temp classification should resolve");
+        assert!(!manager_is_temp, "manager is_temp_user must exclude service accounts");
+        assert!(manager_parent.is_empty());
+        let listed = iam_sys
+            .list_temp_accounts(parent_user)
+            .await
+            .expect("parent temp account listing should resolve");
+        assert!(listed.is_empty(), "service accounts must not be listed as temporary accounts");
+
+        // Control: an actual STS temporary account under the same parent is still reported and listed.
+        let token_secret = crate::root_credentials::token_signing_key()
+            .expect("global action credentials should be initialized for STS token signing");
+        let mut claims = HashMap::new();
+        claims.insert("parent".to_string(), Value::String(parent_user.to_string()));
+        claims.insert(
+            "exp".to_string(),
+            Value::Number(serde_json::Number::from(
+                (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp(),
+            )),
+        );
+        let mut temp_cred = get_new_credentials_with_metadata(&claims, &token_secret).expect("STS credentials should be created");
+        temp_cred.parent_user = parent_user.to_string();
+        iam_sys
+            .set_temp_user(&temp_cred.access_key, &temp_cred, None)
+            .await
+            .expect("STS credentials should be persisted in the temp-user cache");
+
+        let (is_temp, resolved_parent) = iam_sys
+            .is_temp_user(&temp_cred.access_key)
+            .await
+            .expect("STS temp classification should resolve");
+        assert!(is_temp, "STS credentials must remain classified as temporary");
+        assert_eq!(resolved_parent, parent_user);
+        let listed = iam_sys
+            .list_temp_accounts(parent_user)
+            .await
+            .expect("parent temp account listing should resolve");
+        assert_eq!(listed.len(), 1, "only the STS temporary account should be listed");
+        assert_eq!(listed[0].credentials.access_key, temp_cred.access_key);
     }
 
     #[tokio::test]

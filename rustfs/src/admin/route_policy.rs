@@ -42,7 +42,6 @@ const DELETE_POLICY: AdminActionRef = AdminActionRef::new("DeletePolicyAdminActi
 const DELETE_TABLE: AdminActionRef = AdminActionRef::new("DeleteTableAction");
 const DELETE_TABLE_NAMESPACE: AdminActionRef = AdminActionRef::new("DeleteTableNamespaceAction");
 const DELETE_USER: AdminActionRef = AdminActionRef::new("DeleteUserAdminAction");
-const ENABLE_GROUP: AdminActionRef = AdminActionRef::new("EnableGroupAdminAction");
 const ENABLE_USER: AdminActionRef = AdminActionRef::new("EnableUserAdminAction");
 const EXPORT_BUCKET_METADATA: AdminActionRef = AdminActionRef::new("ExportBucketMetadataAction");
 const EXPORT_IAM: AdminActionRef = AdminActionRef::new("ExportIAMAction");
@@ -186,7 +185,6 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         REMOVE_USER_FROM_GROUP,
         RouteRiskLevel::High,
     ),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/set-group-status", ENABLE_GROUP, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v3/temporary-account-info",
@@ -414,6 +412,19 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(
         HttpMethod::Post,
         "/rustfs/admin/v4/heal/mrf/responsibilities/actions",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue", HEAL, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v4/heal/delete-residue/inspect",
+        HEAL,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v4/heal/delete-residue/discard",
         HEAL,
         RouteRiskLevel::High,
     ),
@@ -1961,6 +1972,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Put,
+        "/rustfs/admin/v3/set-group-status",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Put,
         "/rustfs/admin/v3/update-group-members",
         DeferredRoutePolicyReason::MultipleActions,
     ),
@@ -2688,6 +2704,16 @@ mod tests {
     }
 
     #[test]
+    fn delete_residue_routes_require_heal_admin() {
+        assert_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue", HEAL);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue", SERVER_INFO);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue/inspect", HEAL);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue/inspect", SERVER_INFO);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", HEAL);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", SERVER_INFO);
+    }
+
+    #[test]
     fn route_policy_requires_config_update_for_scanner_cycle_reset() {
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/scanner/cycle-state/reset", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v3/scanner/cycle-state/reset", SERVER_INFO);
@@ -2780,6 +2806,11 @@ mod tests {
 
     #[test]
     fn route_policy_keeps_contextual_auth_deferred() {
+        assert_deferred(
+            HttpMethod::Put,
+            "/rustfs/admin/v3/set-group-status",
+            DeferredRoutePolicyReason::MultipleActions,
+        );
         assert_deferred(
             HttpMethod::Get,
             "/rustfs/admin/v3/info-service-account",

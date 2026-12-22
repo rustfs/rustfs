@@ -35,10 +35,10 @@ use tower::ServiceExt;
 
 type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
 
-fn keystone_credentials(project_id: &str) -> Credentials {
+fn keystone_credentials(project_id: &str, role: &str) -> Credentials {
     let mut claims = HashMap::new();
     claims.insert("keystone_project_id".to_string(), json!(project_id));
-    claims.insert("keystone_roles".to_string(), json!(["member"]));
+    claims.insert("keystone_roles".to_string(), json!([role]));
 
     Credentials {
         access_key: format!("keystone:{project_id}"),
@@ -118,7 +118,8 @@ fn versioned_delete_restores_the_previous_version() {
         let env = TestECStoreEnv::builder().prefix("swift_versioning_delete").build().await;
         let project_id = "versiondelproj";
         let account = format!("AUTH_{project_id}");
-        let creds = keystone_credentials(project_id);
+        let creds = keystone_credentials(project_id, "member");
+        let admin = keystone_credentials(project_id, "admin");
         let mapper = ContainerMapper::default();
         for container in [
             "ver-live",
@@ -297,7 +298,7 @@ fn versioned_delete_restores_the_previous_version() {
             &acl_write_archive,
             &[("x-container-write", "AUTH_a_different_project")],
             Vec::new(),
-            creds.clone(),
+            admin.clone(),
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
@@ -324,7 +325,7 @@ fn versioned_delete_restores_the_previous_version() {
             &acl_write_archive,
             &[("x-container-write", account.as_str())],
             Vec::new(),
-            creds.clone(),
+            admin.clone(),
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "grant archive write access to the owner");
@@ -363,7 +364,7 @@ fn versioned_delete_restores_the_previous_version() {
             &acl_read_archive,
             &[("x-container-read", "AUTH_a_different_project")],
             Vec::new(),
-            creds.clone(),
+            admin.clone(),
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
@@ -394,7 +395,7 @@ fn versioned_delete_restores_the_previous_version() {
             &acl_read_archive,
             &[("x-container-read", account.as_str())],
             Vec::new(),
-            creds.clone(),
+            admin,
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "grant archive read access to the owner");

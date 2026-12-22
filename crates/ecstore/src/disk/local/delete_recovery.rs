@@ -1262,6 +1262,26 @@ pub(super) fn inspection_with_markers_bounded(
     transaction: Uuid,
     budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
 ) -> Result<(DeleteRecoveryInspection, bool)> {
+    inspection_with_discard_projection(root, volume, object, transaction, budget, None)
+}
+
+/// A legacy fingerprint includes sibling directory entries. Derive each later
+/// fingerprint from the original snapshot, subtracting only the roots that
+/// earlier, independently authorized plans will remove on this same disk.
+#[derive(Default)]
+struct LegacyDiscardProjection {
+    removed: HashSet<String>,
+    checks: Vec<(Uuid, DeleteRecoveryDigest)>,
+}
+
+fn inspection_with_discard_projection(
+    root: &Path,
+    volume: &str,
+    object: &str,
+    transaction: Uuid,
+    budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    mut projection: Option<&mut LegacyDiscardProjection>,
+) -> Result<(DeleteRecoveryInspection, bool)> {
     let rollback = root.join(transaction.to_string());
     let before = regular_metadata_bytes(&rollback.join(STORAGE_FORMAT_FILE_BACKUP))?;
     let prepared = regular_bytes(&rollback.join(PREPARED))?;
@@ -1469,6 +1489,18 @@ pub(super) fn inspection_with_markers_bounded(
         }
     }
     descriptions.sort_unstable();
+    if let Some(projection) = projection.as_deref_mut() {
+        let mut expected = fingerprint.clone();
+        let remaining = descriptions
+            .iter()
+            .filter(|(name, _, _)| {
+                let top = name.split_once('/').map_or(name.as_str(), |(top, _)| top);
+                !projection.removed.contains(top)
+            })
+            .collect::<Vec<_>>();
+        expected.update(serde_json::to_vec(&remaining)?);
+        projection.checks.push((transaction, expected.finalize().into()));
+    }
     fingerprint.update(serde_json::to_vec(&descriptions)?);
     let mut rollback_data_complete = false;
     let mut commit_data_safe = false;
@@ -1575,8 +1607,30 @@ pub(super) fn inspection_with_markers_bounded(
                 .is_some_and(|referenced| !referenced.contains(&transaction))
         }
         DeleteRecoveryState::LegacyAmbiguous | DeleteRecoveryState::NewPrepared => {
-            explicit_delete_plan_bounded(root, transaction, before_meta.as_ref(), journal.as_ref(), current.is_none(), budget)?
-                .is_some()
+            let plan = explicit_delete_plan_bounded(
+                root,
+                transaction,
+                before_meta.as_ref(),
+                journal.as_ref(),
+                current.is_none(),
+                budget,
+            )?;
+            if let (Some(plan), Some(projection)) = (&plan, projection) {
+                if !projection.removed.insert(transaction.to_string()) {
+                    return Err(DiskError::FileCorrupt);
+                }
+                // Only whole top-level data directories selected by the plan may
+                // disappear. Staged directories lie inside the rollback root.
+                for dir in &plan.data_dirs {
+                    if dir.parent() == Some(root) && dir != &rollback {
+                        let name = dir.file_name().and_then(|name| name.to_str()).ok_or(DiskError::InvalidPath)?;
+                        if !projection.removed.insert(name.to_owned()) {
+                            return Err(DiskError::FileCorrupt);
+                        }
+                    }
+                }
+            }
+            plan.is_some()
         }
         _ => false,
     };
@@ -3012,6 +3066,24 @@ impl LocalDisk {
         })
     }
 
+    /// Read the format through the owning disk's pinned mount, bypassing cached IDs.
+    pub(in crate::disk) async fn delete_residue_disk_id(&self, expected: Option<Uuid>) -> Result<Uuid> {
+        let bytes = self.read_format_json().await?;
+        let format = FormatV3::try_from(bytes.as_slice()).map_err(|_| DiskError::CorruptedBackend)?;
+        let id = format.erasure.this;
+        let (set, slot) = format.find_disk_index_by_disk_id(id)?;
+        if id.is_nil()
+            || usize::try_from(self.endpoint.set_idx).ok() != Some(set)
+            || usize::try_from(self.endpoint.disk_idx).ok() != Some(slot)
+        {
+            return Err(DiskError::InconsistentDisk);
+        }
+        if expected.is_some_and(|expected| expected != id) {
+            return Err(DiskError::OutdatedXLMeta);
+        }
+        Ok(id)
+    }
+
     pub(crate) async fn delete_recovery_settle(
         &self,
         volume: &str,
@@ -3026,12 +3098,134 @@ impl LocalDisk {
         if !safe_path(object, false) || transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
+        if matches!(&action, DeleteRecoveryAction::DiscardLegacyGroupOnDisk { .. })
+            && !action.valid_residue_target(transaction, recovery_operation_scope().is_some())
+        {
+            return Err(DiskError::InvalidPath);
+        }
         let object_path = self.get_object_path(volume, object)?;
+        // Keep the metadata lease, then the volume reader, through every group member.
         let metadata_owner = os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?;
         let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
+        if let DeleteRecoveryAction::DiscardLegacyGroupOnDisk { disk_id, siblings } = action {
+            let requests = std::iter::once((transaction, expected_fingerprint)).chain(siblings).collect();
+            return Box::pin(self.discard_legacy_group_owned(volume, object, disk_id, requests, owner)).await;
+        }
         self.delete_recovery_settle_owned(volume, object, transaction, expected_fingerprint, action, owner)
             .await
+    }
+
+    pub(in crate::disk) async fn probe_legacy_discard_group(
+        &self,
+        volume: &str,
+        request: super::super::BoundedDeleteRecoverySettlement,
+    ) -> Result<u32> {
+        let disk_id = request.residue_group_disk_id().ok_or(DiskError::InvalidPath)?;
+        let DeleteRecoveryAction::DiscardLegacyGroupOnDisk { siblings, .. } = request.action else {
+            return Err(DiskError::InvalidPath);
+        };
+        self.reject_multipart_delete_recovery_mutation(volume, &request.object)?;
+        if !safe_path(&request.object, false) {
+            return Err(DiskError::InvalidPath);
+        }
+        let path = self.get_object_path(volume, &request.object)?;
+        let requests = std::iter::once((request.transaction, request.expected_fingerprint))
+            .chain(siblings)
+            .collect();
+        let budget = Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(request.max_entries));
+        // A probe must never hand over a logged delete or acquire the mutation lease.
+        let observation = os::acquire_metadata_observation_lease(&path).await;
+        self.preflight_legacy_group(volume, &request.object, disk_id, requests, Some(observation.clone()), Arc::clone(&budget))
+            .await?;
+        observation.validate_delete_observation(request.transaction, false)?;
+        self.delete_residue_disk_id(Some(disk_id)).await?;
+        Ok(request.max_entries - budget.remaining())
+    }
+
+    async fn preflight_legacy_group(
+        &self,
+        volume: &str,
+        object: &str,
+        disk_id: Uuid,
+        requests: Vec<(Uuid, DeleteRecoveryDigest)>,
+        owner: Option<Arc<dyn Send + Sync>>,
+        budget: Arc<crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> Result<Vec<(Uuid, DeleteRecoveryDigest)>> {
+        self.delete_residue_disk_id(Some(disk_id)).await?;
+        let root = self.io_get_object_path(volume, object)?;
+        for (transaction, _) in &requests {
+            self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
+        }
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
+        let bucket = volume.to_owned();
+        let key = object.to_owned();
+        // Preflight every original fingerprint before the first mutation. The
+        // scheduled checks never adopt evidence read after a sibling was deleted.
+        os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+            Ok((|| -> Result<_> {
+                let mut projection = LegacyDiscardProjection::default();
+                let initial = budget.remaining();
+                for (transaction, original) in requests {
+                    let (state, _) = inspection_with_discard_projection(
+                        &root,
+                        &bucket,
+                        &key,
+                        transaction,
+                        Some(&budget),
+                        Some(&mut projection),
+                    )?;
+                    if state.fingerprint != original
+                        || state.state != DeleteRecoveryState::LegacyAmbiguous
+                        || !state.explicit_delete_safe
+                        || state.current_digest.is_some()
+                        || state.journal.is_some()
+                    {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                }
+                // Leave room for the single-copy checks, planning and terminal
+                // inspections before starting any work that may change the disk.
+                let remaining = budget.remaining();
+                if remaining < (initial - remaining).saturating_mul(3) {
+                    return Err(DiskError::DeleteRecoveryWorkLimit);
+                }
+                Ok(projection.checks)
+            })())
+        })
+        .await
+        .map_err(to_file_error)?
+    }
+
+    async fn discard_legacy_group_owned(
+        &self,
+        volume: &str,
+        object: &str,
+        disk_id: Uuid,
+        requests: Vec<(Uuid, DeleteRecoveryDigest)>,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<DeleteRecoveryInspection> {
+        let scope = recovery_operation_scope().ok_or(DiskError::MethodNotAllowed)?;
+        let primary = requests.first().ok_or(DiskError::InvalidPath)?.0;
+        let checks = self
+            .preflight_legacy_group(volume, object, disk_id, requests, owner.clone(), Arc::clone(&scope.budget))
+            .await?;
+        for (transaction, expected) in checks {
+            let state = self
+                .delete_recovery_settle_owned(
+                    volume,
+                    object,
+                    transaction,
+                    expected,
+                    DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id },
+                    owner.clone(),
+                )
+                .await?;
+            if state.state != DeleteRecoveryState::Absent || state.current_digest.is_some() {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+        }
+        self.delete_recovery_inspect_owned(volume, object, primary, owner).await
     }
 
     pub(super) async fn rollback_prepared_delete(
@@ -3064,6 +3258,9 @@ impl LocalDisk {
     ) -> Result<DeleteRecoveryInspection> {
         let owner = self.usage_watch_binding.owner(volume, owner);
         self.reject_multipart_delete_recovery_mutation(volume, object)?;
+        if let DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id } = action {
+            self.delete_residue_disk_id(Some(disk_id)).await?;
+        }
         if let Ok(root) = self.io_get_object_path(volume, object) {
             let tx_dir = root.join(transaction.to_string());
             let _ = take_prepared_delete_receipt(&tx_dir);
@@ -3301,12 +3498,20 @@ impl LocalDisk {
                 return Ok(observed);
             }
         }
-        if action == DeleteRecoveryAction::DiscardLegacy {
-            let superseded_write_backup = observed.journal.is_none() && observed.commit_data_safe;
+        if matches!(
+            action,
+            DeleteRecoveryAction::DiscardLegacy | DeleteRecoveryAction::DiscardLegacyOnDisk { .. }
+        ) {
+            // A superseded write backup is only reclaimable by internal recovery.
+            let superseded_write_backup =
+                action == DeleteRecoveryAction::DiscardLegacy && observed.journal.is_none() && observed.commit_data_safe;
             if observed.state != DeleteRecoveryState::LegacyAmbiguous
                 || !(observed.explicit_delete_safe || superseded_write_backup)
             {
                 return Err(DiskError::FileCorrupt);
+            }
+            if let DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id } = action {
+                self.delete_residue_disk_id(Some(disk_id)).await?;
             }
             let root = self.io_get_object_path(volume, object)?;
             let rollback = root.join(transaction.to_string());
@@ -4010,7 +4215,11 @@ impl LocalDisk {
             | DeleteRecoveryAction::AdoptHistoricalMarker { .. } => {
                 return Err(DiskError::MethodNotAllowed);
             }
-            DeleteRecoveryAction::DiscardLegacy => return Err(DiskError::MethodNotAllowed),
+            DeleteRecoveryAction::DiscardLegacy
+            | DeleteRecoveryAction::DiscardLegacyOnDisk { .. }
+            | DeleteRecoveryAction::DiscardLegacyGroupOnDisk { .. } => {
+                return Err(DiskError::MethodNotAllowed);
+            }
         }
         self.delete_recovery_inspect_owned(volume, object, transaction, owner).await
     }
@@ -6304,7 +6513,7 @@ mod tests {
             "missing-version",
             "delete-evidence",
         ] {
-            let (_temp, disk, _, _) = fixture().await;
+            let (_temp, mut disk, _, _) = fixture().await;
             let root = disk.io_get_object_path("recovery", "object").expect("object path");
             let transaction = Uuid::new_v4();
             let id = if shape == "versioned" { Uuid::new_v4() } else { Uuid::nil() };
@@ -6395,6 +6604,20 @@ mod tests {
                 "{shape}: the residue stays discoverable until the set decides"
             );
 
+            if shape == "superseded" {
+                let disk_id = format_delete_residue_fixture(&mut disk).await;
+                let rejected = disk
+                    .settle_delete_transaction(
+                        "recovery",
+                        "object",
+                        transaction,
+                        state.fingerprint,
+                        DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id },
+                    )
+                    .await;
+                assert!(matches!(rejected, Err(DiskError::FileCorrupt)));
+                assert_eq!(fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP)).await.unwrap(), backup_bytes);
+            }
             let discarded = disk
                 .settle_delete_transaction(
                     "recovery",
@@ -8004,6 +8227,203 @@ mod tests {
         }
     }
 
+    async fn format_delete_residue_fixture(disk: &mut LocalDisk) -> Uuid {
+        disk.endpoint.set_idx = 0;
+        disk.endpoint.disk_idx = 0;
+        let mut format = FormatV3::new(1, 1);
+        format.erasure.this = format.erasure.sets[0][0];
+        fs::create_dir_all(disk.io_format_path.parent().expect("format directory"))
+            .await
+            .unwrap();
+        fs::write(&disk.io_format_path, format.to_json().expect("disk format"))
+            .await
+            .unwrap();
+        format.erasure.this
+    }
+
+    #[tokio::test]
+    async fn delete_residue_group_projects_only_unambiguous_external_data_directories() {
+        for shared in [false, true] {
+            let (_temp, mut disk, _, inline) = fixture().await;
+            let disk_id = format_delete_residue_fixture(&mut disk).await;
+            let first = Uuid::from_u128(1);
+            let second = Uuid::from_u128(2);
+            let data_id = Uuid::new_v4();
+            let external = test_meta(test_file_info("object", Uuid::nil(), Some(data_id), None));
+            let root = legacy_fixture(&disk, &external, first).await;
+            let sibling = root.join(second.to_string());
+            fs::create_dir(&sibling).await.unwrap();
+            fs::write(sibling.join(STORAGE_FORMAT_FILE_BACKUP), if shared { &external } else { &inline })
+                .await
+                .unwrap();
+            let selected = root.join(data_id.to_string());
+            let unrelated = root.join(Uuid::new_v4().to_string());
+            for dir in [&selected, &unrelated] {
+                fs::create_dir(dir).await.unwrap();
+                fs::write(dir.join("part.1"), b"x").await.unwrap();
+            }
+            let head = disk.inspect_delete_transaction("recovery", "object", first).await.unwrap();
+            let tail = disk.inspect_delete_transaction("recovery", "object", second).await.unwrap();
+            assert!(head.explicit_delete_safe && tail.explicit_delete_safe);
+            let request = crate::disk::BoundedDeleteRecoverySettlement {
+                object: "object".to_owned(),
+                transaction: first,
+                expected_fingerprint: head.fingerprint,
+                action: DeleteRecoveryAction::DiscardLegacyGroupOnDisk {
+                    disk_id,
+                    siblings: vec![(second, tail.fingerprint)],
+                },
+                max_entries: 65536,
+            };
+            let preview = disk.probe_legacy_discard_group("recovery", request.clone()).await;
+            assert_eq!(fs::read(selected.join("part.1")).await.unwrap(), b"x");
+            let result = disk.settle_delete_transaction_bounded("recovery", request, None).await;
+            if shared {
+                assert!(matches!(preview, Err(DiskError::FileCorrupt)));
+                assert!(matches!(result, Err(DiskError::FileCorrupt)));
+                assert_eq!(fs::read(selected.join("part.1")).await.unwrap(), b"x");
+            } else {
+                assert!(preview.expect("unique owners can be previewed") > 0);
+                result.expect("unique data ownership");
+                assert!(!selected.exists());
+            }
+            assert_eq!(fs::read(unrelated.join("part.1")).await.unwrap(), b"x");
+            for tx in [first, second] {
+                assert_eq!(root.join(tx.to_string()).join(STORAGE_FORMAT_FILE_BACKUP).exists(), shared);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_residue_group_preflights_all_members_and_rejects_unbound_or_stale_work() {
+        let (_temp, mut disk, _, original) = fixture().await;
+        let disk_id = format_delete_residue_fixture(&mut disk).await;
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let root = legacy_fixture(&disk, &original, first).await;
+        let sibling = root.join(second.to_string());
+        fs::create_dir(&sibling).await.unwrap();
+        fs::write(sibling.join(STORAGE_FORMAT_FILE_BACKUP), &original).await.unwrap();
+        let head = disk.inspect_delete_transaction("recovery", "object", first).await.unwrap();
+        let tail = disk.inspect_delete_transaction("recovery", "object", second).await.unwrap();
+        assert!(head.explicit_delete_safe && tail.explicit_delete_safe);
+        let request = |disk_id, siblings, max_entries| crate::disk::BoundedDeleteRecoverySettlement {
+            object: "object".to_owned(),
+            transaction: first,
+            expected_fingerprint: head.fingerprint,
+            action: DeleteRecoveryAction::DiscardLegacyGroupOnDisk { disk_id, siblings },
+            max_entries,
+        };
+        let valid = || request(disk_id, vec![(second, tail.fingerprint)], 65536);
+        let unbounded = disk
+            .settle_delete_transaction("recovery", "object", first, head.fingerprint, valid().action)
+            .await;
+        assert!(matches!(unbounded, Err(DiskError::InvalidPath)));
+        for siblings in [
+            vec![],
+            vec![(first, head.fingerprint)],
+            vec![(Uuid::nil(), tail.fingerprint)],
+            vec![(second, tail.fingerprint); 2],
+            (2_u128..258).map(|id| (Uuid::from_u128(id), tail.fingerprint)).collect(),
+        ] {
+            let result = disk
+                .settle_delete_transaction_bounded("recovery", request(disk_id, siblings, 65536), None)
+                .await;
+            assert!(matches!(result, Err(DiskError::InvalidPath)));
+        }
+        let mut stale = tail.fingerprint;
+        stale[0] ^= 1;
+        for refused in [
+            request(Uuid::new_v4(), vec![(second, tail.fingerprint)], 65536),
+            request(disk_id, vec![(second, stale)], 65536),
+            request(disk_id, vec![(second, tail.fingerprint), (Uuid::from_u128(3), [0; 32])], 65536),
+        ] {
+            let result = disk.settle_delete_transaction_bounded("recovery", refused, None).await;
+            assert!(matches!(result, Err(DiskError::OutdatedXLMeta)));
+        }
+        let limited = request(disk_id, vec![(second, tail.fingerprint)], 1);
+        assert!(matches!(
+            disk.probe_legacy_discard_group("recovery", limited.clone()).await,
+            Err(DiskError::DeleteRecoveryWorkLimit)
+        ));
+        assert!(matches!(
+            disk.settle_delete_transaction_bounded("recovery", limited, None).await,
+            Err(DiskError::DeleteRecoveryWorkLimit)
+        ));
+        let extra = root.join(Uuid::from_u128(3).to_string());
+        fs::create_dir(&extra).await.unwrap();
+        fs::write(extra.join(STORAGE_FORMAT_FILE_BACKUP), &original).await.unwrap();
+        assert!(matches!(
+            disk.settle_delete_transaction_bounded("recovery", valid(), None).await,
+            Err(DiskError::OutdatedXLMeta)
+        ));
+        for id in [first, second, Uuid::from_u128(3)] {
+            assert_eq!(
+                fs::read(root.join(id.to_string()).join(STORAGE_FORMAT_FILE_BACKUP))
+                    .await
+                    .unwrap(),
+                original
+            );
+        }
+        fs::remove_dir_all(extra).await.unwrap();
+        let reply = disk
+            .settle_delete_transaction_bounded("recovery", valid(), None)
+            .await
+            .expect("complete group");
+        assert!(reply.visited > 0 && reply.visited <= 65536);
+        assert!(!root.join(first.to_string()).exists());
+        assert!(!sibling.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_residue_discard_rechecks_format_and_fingerprint_before_mutation() {
+        let (_temp, mut disk, _info, original) = fixture().await;
+        let previous = format_delete_residue_fixture(&mut disk).await;
+        let transaction = Uuid::new_v4();
+        let root = legacy_fixture(&disk, &original, transaction).await;
+        let rollback = root.join(transaction.to_string());
+        fs::write(rollback.join(DELETE_QUORUM_COMMITTED_FILE), []).await.unwrap();
+        let state = disk
+            .inspect_delete_transaction("recovery", "object", transaction)
+            .await
+            .unwrap();
+        assert!(state.explicit_delete_safe);
+        assert_eq!(disk.delete_residue_disk_id(None).await.unwrap(), previous);
+        let current = format_delete_residue_fixture(&mut disk).await;
+        let mut stale = state.fingerprint;
+        stale[0] ^= 1;
+        for (disk_id, fingerprint) in [
+            (previous, state.fingerprint),
+            (Uuid::nil(), state.fingerprint),
+            (current, stale),
+        ] {
+            let rejected = disk
+                .settle_delete_transaction(
+                    "recovery",
+                    "object",
+                    transaction,
+                    fingerprint,
+                    DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id },
+                )
+                .await;
+            assert!(matches!(rejected, Err(DiskError::OutdatedXLMeta)));
+            assert_eq!(fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP)).await.unwrap(), original);
+            assert!(rollback.join(DELETE_QUORUM_COMMITTED_FILE).is_file());
+        }
+        let cleared = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                state.fingerprint,
+                DeleteRecoveryAction::DiscardLegacyOnDisk { disk_id: current },
+            )
+            .await
+            .expect("current disk and fingerprint");
+        assert_eq!(cleared.state, DeleteRecoveryState::Absent);
+        assert!(!rollback.exists());
+    }
+
     #[tokio::test]
     async fn delete_recovery_explicit_legacy_discard_accepts_old_empty_receipt() {
         let (_temp, disk, _info, original) = fixture().await;
@@ -8689,7 +9109,12 @@ mod tests {
                     fs::remove_file(data.join(&old)).await.expect("replace marker");
                     fs::create_dir(data.join(&old)).await.expect("marker is not a regular file");
                 }
-                "child" => fs::create_dir(data.join("child")).await.expect("UUID-prefix descendant"),
+                "child" => {
+                    fs::create_dir(data.join("child")).await.expect("UUID-prefix descendant");
+                    fs::write(data.join("child").join(STORAGE_FORMAT_FILE), b"descendant metadata")
+                        .await
+                        .expect("descendant object");
+                }
                 "metadata" => fs::write(data.join(STORAGE_FORMAT_FILE), b"child metadata")
                     .await
                     .expect("UUID-prefix object"),
@@ -8714,6 +9139,28 @@ mod tests {
                 "shape={shape}"
             );
             assert!(data.join(old).exists(), "reservation survives failed preflight");
+            if shape != "no-proof" {
+                assert!(
+                    data.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"))
+                        .is_file(),
+                    "current proof survives failed preflight: {shape}"
+                );
+            }
+            match shape {
+                "child" => assert_eq!(
+                    fs::read(data.join("child").join(STORAGE_FORMAT_FILE))
+                        .await
+                        .expect("descendant survives"),
+                    b"descendant metadata"
+                ),
+                "metadata" => assert_eq!(
+                    fs::read(data.join(STORAGE_FORMAT_FILE))
+                        .await
+                        .expect("prefix object survives"),
+                    b"child metadata"
+                ),
+                _ => {}
+            }
         }
     }
 

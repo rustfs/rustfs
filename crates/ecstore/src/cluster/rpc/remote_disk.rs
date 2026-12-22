@@ -315,6 +315,39 @@ fn validate_and_charge_prepared_batch_reply<T>(
     Ok(results)
 }
 
+// Older peers reject unknown residue operations while decoding the request.
+// Apply this only after any compatible, identity-bound retry has been exhausted.
+fn delete_residue_rpc_error(error: Error) -> Error {
+    match error {
+        Error::MethodNotAllowed => Error::UnsupportedDisk,
+        Error::Io(source)
+            if embedded_tonic_status(&source)
+                .is_some_and(|status| matches!(status.code(), Code::Unimplemented | Code::InvalidArgument)) =>
+        {
+            Error::UnsupportedDisk
+        }
+        error => error,
+    }
+}
+
+fn validate_delete_residue_page(reply: DeleteRecoveryRpcReply, expected: Uuid, limit: u32) -> Result<DeleteRecoveryPage> {
+    let DeleteRecoveryRpcReply::ListedResidueOnDisk { disk_id, page } = reply else {
+        return Err(Error::FileCorrupt);
+    };
+    if disk_id != expected
+        || disk_id.is_nil()
+        || page.transactions.len() > usize::try_from(limit).map_err(|_| Error::InvalidPath)?
+        || page.next.as_ref().is_some_and(|cursor| cursor.token.is_nil())
+        || page
+            .transactions
+            .iter()
+            .any(|id| id.transaction.is_nil() || id.object.is_empty() || id.object.starts_with('/'))
+    {
+        return Err(Error::FileCorrupt);
+    }
+    Ok(page)
+}
+
 fn validate_delete_recovery_inspection(
     volume: &str,
     object: &str,
@@ -1738,6 +1771,7 @@ impl Drop for QuorumProbeFlightGuard<'_> {
 
 #[derive(Debug)]
 pub(crate) struct PeerHealthState {
+    reads: super::read_version_stream::PeerReads,
     progress_atomic: AtomicU64,
     degraded_flag: AtomicBool,
     inner: std::sync::Mutex<PeerTimeoutInner>,
@@ -1748,6 +1782,7 @@ impl Default for PeerHealthState {
     fn default() -> Self {
         let (recovery_probe_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
+            reads: Default::default(),
             progress_atomic: AtomicU64::new(0),
             degraded_flag: AtomicBool::new(false),
             inner: std::sync::Mutex::new(PeerTimeoutInner::default()),
@@ -2464,7 +2499,7 @@ impl RemoteDisk {
             // Release the encoded journals before waiting for the peer.
             drop(pending.nth(chunk_len - 1));
             match self
-                .send_delete_recovery_payload(volume, DELETE_RECOVERY_PROTOCOL_VERSION, payload, recovery_timeout)
+                .send_delete_recovery_payload(volume, DELETE_RECOVERY_PROTOCOL_VERSION, payload, recovery_timeout, None)
                 .await
             {
                 Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
@@ -2517,6 +2552,93 @@ impl RemoteDisk {
         }
     }
 
+    pub(crate) async fn probe_delete_residue_disk(&self, volume: &str) -> Result<Uuid> {
+        match self
+            .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::ProbeLegacyDiscard)
+            .await
+            .map_err(delete_residue_rpc_error)?
+        {
+            DeleteRecoveryRpcReply::LegacyDiscardDisk { disk_id } if !disk_id.is_nil() => Ok(disk_id),
+            _ => Err(Error::FileCorrupt),
+        }
+    }
+
+    pub(crate) async fn probe_delete_residue_group_disk(
+        &self,
+        volume: &str,
+        request: crate::disk::BoundedDeleteRecoverySettlement,
+    ) -> Result<(Uuid, u32)> {
+        let expected = request.residue_group_disk_id().ok_or(Error::InvalidPath)?;
+        let limit = request.max_entries;
+        match self
+            .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::ProbeLegacyDiscardGroup(request))
+            .await
+            .map_err(delete_residue_rpc_error)?
+        {
+            DeleteRecoveryRpcReply::LegacyDiscardGroupDisk { disk_id, visited }
+                if disk_id == expected && (1..=limit).contains(&visited) =>
+            {
+                Ok((disk_id, visited))
+            }
+            _ => Err(Error::FileCorrupt),
+        }
+    }
+
+    pub(crate) async fn list_delete_residue_on_disk(
+        &self,
+        volume: &str,
+        disk_id: Uuid,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        let operation = DeleteRecoveryRpcOperation::ListResidueOnDisk { disk_id, cursor, limit };
+        let reply = self.recover_delete_transaction(volume, operation).await?;
+        validate_delete_residue_page(reply, disk_id, limit)
+    }
+
+    pub(crate) async fn read_delete_residue_on_disk(
+        &self,
+        volume: &str,
+        object: &str,
+        disk_id: Uuid,
+        transaction: Option<Uuid>,
+        max_entries: u32,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        let read = |max_entries| {
+            self.recover_delete_transaction(
+                volume,
+                DeleteRecoveryRpcOperation::ReadResidueOnDisk {
+                    object: object.to_owned(),
+                    disk_id,
+                    transaction,
+                    max_entries,
+                },
+            )
+        };
+        // The first identity-bound implementation accepts at most 4096 discovery entries.
+        // Retry only the same bounded operation. Never downgrade to an unbound read.
+        const LEGACY_DISCOVERY_LIMIT: u32 = 4096;
+        let (reply, admitted) = match read(max_entries).await {
+            Err(Error::Io(source))
+                if transaction.is_none()
+                    && max_entries > LEGACY_DISCOVERY_LIMIT
+                    && embedded_tonic_status(&source).is_some_and(|status| status.code() == Code::InvalidArgument) =>
+            {
+                (read(LEGACY_DISCOVERY_LIMIT).await, LEGACY_DISCOVERY_LIMIT)
+            }
+            result => (result, max_entries),
+        };
+        let reply = reply.map_err(delete_residue_rpc_error)?;
+        match (&reply, transaction) {
+            (DeleteRecoveryRpcReply::DiscoveredBounded(page), None) if page.visited <= admitted => {}
+            (DeleteRecoveryRpcReply::InspectedBounded(page), Some(id)) if page.visited <= admitted => {
+                validate_delete_recovery_inspection(volume, object, id, &page.inspection)?;
+            }
+            _ => return Err(Error::FileCorrupt),
+        }
+        Ok(reply)
+    }
+
     async fn recover_delete_transaction(
         &self,
         volume: &str,
@@ -2549,7 +2671,14 @@ impl RemoteDisk {
         } else {
             None
         };
-        self.send_delete_recovery_payload(volume, protocol_version, payload, recovery_timeout)
+        let reply_limit = matches!(
+            operation,
+            DeleteRecoveryRpcOperation::ListResidueOnDisk { .. }
+                | DeleteRecoveryRpcOperation::ProbeLegacyDiscard
+                | DeleteRecoveryRpcOperation::ProbeLegacyDiscardGroup(_)
+        )
+        .then_some(rustfs_protos::DELETE_RECOVERY_MAX_CONTROL_PAYLOAD_BYTES);
+        self.send_delete_recovery_payload(volume, protocol_version, payload, recovery_timeout, reply_limit)
             .await
     }
 
@@ -2559,6 +2688,7 @@ impl RemoteDisk {
         protocol_version: u32,
         payload: Vec<u8>,
         recovery_timeout: Option<Duration>,
+        reply_limit: Option<usize>,
     ) -> Result<DeleteRecoveryRpcReply> {
         self.execute_with_timeout(
             || async {
@@ -2575,6 +2705,9 @@ impl RemoteDisk {
                 } else {
                     self.get_client().await?
                 };
+                if let Some(limit) = reply_limit {
+                    client = client.max_decoding_message_size(limit);
+                }
                 let mut request = Request::new(RecoverDeleteTransactionRequest {
                     disk: self.endpoint.to_string(),
                     volume: volume.to_owned(),
@@ -6466,6 +6599,20 @@ impl DiskAPI for RemoteDisk {
         let encoding = encode_read_version_options(opts)?;
         record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_ENCODE, encode_started);
 
+        let timeout = get_drive_metadata_timeout();
+        let stream = super::read_version_stream::GET_MODE
+            .try_with(|mode| *mode)
+            .ok()
+            .filter(|_| !current_rpc_background_request())
+            .map(|mode| {
+                let budget = if timeout.is_zero() {
+                    rustfs_protos::READ_STREAM_LIFETIME
+                } else {
+                    timeout.min(rustfs_protos::READ_STREAM_LIFETIME)
+                };
+                (mode, tokio::time::Instant::now() + budget)
+            });
+
         // Idempotent version read: eligible for the bounded transient-network retry so a single
         // reset-by-peer during the read-after-write window does not erode the metadata read
         // quorum (see issue #2761). The request payload is rebuilt (cloned) per attempt so the
@@ -6475,53 +6622,76 @@ impl DiskAPI for RemoteDisk {
             || async {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
-                let mut retried_dual_write = false;
-                let response = loop {
-                    let opts_str = if policy.omit_eligible_json() {
-                        String::new()
-                    } else {
-                        encoding.json.clone()
-                    };
-                    let request_payload_bytes = read_version_attribution_enabled.then(|| {
-                        disk.len()
-                            .saturating_add(volume.len())
-                            .saturating_add(path.len())
-                            .saturating_add(version_id.len())
-                            .saturating_add(opts_str.len())
-                            .saturating_add(encoding.msgpack.len())
-                    });
-                    let mut request = Request::new(ReadVersionRequest {
-                        disk: disk.as_ref().to_owned(),
-                        volume: volume.to_string(),
-                        path: path.to_string(),
-                        version_id: version_id.to_string(),
-                        opts: opts_str,
-                        opts_bin: encoding.msgpack.clone(),
-                    });
-                    policy.guard_request(&mut request);
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
-                    if let Some(request_payload_bytes) = request_payload_bytes {
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_sent_bytes(
-                            request_payload_bytes,
-                        );
+                let streamed = if let Some((mode, deadline)) = stream {
+                    if let Some(err) = self.offline_bypass_error() {
+                        return Err(err);
                     }
-                    let rpc_started = read_version_stage_timer(read_version_attribution_enabled);
-                    match client.read_version(request).await {
-                        Ok(response) => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            break response.into_inner();
-                        }
-                        Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            retried_dual_write = true;
-                        }
-                        Err(err) => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
-                                crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RpcStatus,
+                    let request = ReadVersionRequest {
+                        disk: disk.as_ref().to_owned(),
+                        volume: volume.to_owned(),
+                        path: path.to_owned(),
+                        version_id: version_id.to_owned(),
+                        opts: String::new(),
+                        opts_bin: encoding.msgpack.clone(),
+                    };
+                    let started = read_version_stage_timer(read_version_attribution_enabled);
+                    let result = self.peer_health.reads.read(&self.addr, mode, request, deadline).await;
+                    record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, started);
+                    result?
+                } else {
+                    None
+                };
+                let response = if let Some(response) = streamed {
+                    response
+                } else {
+                    let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
+                    let mut retried_dual_write = false;
+                    loop {
+                        let opts_str = if policy.omit_eligible_json() {
+                            String::new()
+                        } else {
+                            encoding.json.clone()
+                        };
+                        let request_payload_bytes = read_version_attribution_enabled.then(|| {
+                            disk.len()
+                                .saturating_add(volume.len())
+                                .saturating_add(path.len())
+                                .saturating_add(version_id.len())
+                                .saturating_add(opts_str.len())
+                                .saturating_add(encoding.msgpack.len())
+                        });
+                        let mut request = Request::new(ReadVersionRequest {
+                            disk: disk.as_ref().to_owned(),
+                            volume: volume.to_string(),
+                            path: path.to_string(),
+                            version_id: version_id.to_string(),
+                            opts: opts_str,
+                            opts_bin: encoding.msgpack.clone(),
+                        });
+                        policy.guard_request(&mut request);
+                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
+                        if let Some(request_payload_bytes) = request_payload_bytes {
+                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_sent_bytes(
+                                request_payload_bytes,
                             );
-                            return Err(err.into());
+                        }
+                        let rpc_started = read_version_stage_timer(read_version_attribution_enabled);
+                        match client.read_version(request).await {
+                            Ok(response) => {
+                                record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                break response.into_inner();
+                            }
+                            Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
+                                record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                retried_dual_write = true;
+                            }
+                            Err(err) => {
+                                record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
+                                    crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RpcStatus,
+                                );
+                                return Err(err.into());
+                            }
                         }
                     }
                 };
@@ -6557,7 +6727,7 @@ impl DiskAPI for RemoteDisk {
 
                 Ok(file_info)
             },
-            get_drive_metadata_timeout(),
+            timeout,
         )
         .await
     }
@@ -7967,6 +8137,156 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn delete_residue_rpc_page_rejects_malformed_replies(
+            limit in 1u32..=crate::disk::MAX_DELETE_RESIDUE_PAGE_SIZE,
+            count in 0usize..=65,
+            wrong_disk in proptest::bool::ANY,
+            bad_cursor in proptest::bool::ANY,
+            bad_transaction in proptest::bool::ANY,
+            cut in 1usize..128,
+        ) {
+            let expected = Uuid::from_u128(1);
+            let disk_id = if wrong_disk { Uuid::from_u128(2) } else { expected };
+            let page = DeleteRecoveryPage {
+                transactions: (0..count).map(|i| crate::disk::DeleteTransactionId {
+                    object: format!("key/{i}"),
+                    transaction: if bad_transaction { Uuid::nil() } else { Uuid::from_u128(3) },
+                }).collect(),
+                next: Some(DeleteRecoveryCursor { token: if bad_cursor { Uuid::nil() } else { Uuid::from_u128(4) } }),
+            };
+            let reply = DeleteRecoveryRpcReply::ListedResidueOnDisk { disk_id, page };
+            let wire = rmp_serde::to_vec_named(&reply).expect("encode page");
+            let partial = &wire[..wire.len().saturating_sub(cut)];
+            proptest::prop_assert!(rustfs_protos::decode_delete_recovery_payload::<DeleteRecoveryRpcReply>(partial).is_err());
+            let decoded = rustfs_protos::decode_delete_recovery_payload(&wire).expect("decode page");
+            let valid = !wrong_disk && !bad_cursor && (!bad_transaction || count == 0) && count <= usize::try_from(limit).unwrap();
+            proptest::prop_assert_eq!(validate_delete_residue_page(decoded, expected, limit).is_ok(), valid);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_residue_rpc_rejects_old_peer_without_unbound_fallback() {
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
+            .await
+            .expect("old peer must bind");
+        let remote = remote_disk_for_addr(&peer.addr).await;
+        let disk_id = Uuid::new_v4();
+        assert!(matches!(
+            remote
+                .probe_delete_residue_group_disk(
+                    "bucket",
+                    crate::disk::BoundedDeleteRecoverySettlement {
+                        object: "key".to_owned(),
+                        transaction: Uuid::from_u128(1),
+                        expected_fingerprint: [0; 32],
+                        action: DeleteRecoveryAction::DiscardLegacyGroupOnDisk {
+                            disk_id,
+                            siblings: vec![(Uuid::from_u128(2), [0; 32])],
+                        },
+                        max_entries: 128,
+                    }
+                )
+                .await,
+            Err(DiskError::UnsupportedDisk)
+        ));
+        assert!(matches!(
+            remote.probe_delete_residue_disk("bucket").await,
+            Err(DiskError::UnsupportedDisk)
+        ));
+        assert!(matches!(
+            remote.list_delete_residue_on_disk("bucket", disk_id, None, 1).await,
+            Err(DiskError::UnsupportedDisk)
+        ));
+        assert!(matches!(
+            remote
+                .read_delete_residue_on_disk("bucket", "key", disk_id, None, crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)
+                .await,
+            Err(DiskError::UnsupportedDisk)
+        ));
+        assert_eq!(
+            *peer.peer.unsupported_methods.lock().expect("observed methods"),
+            vec!["/node_service.NodeService/RecoverDeleteTransaction"; 4]
+        );
+        peer.stop().await;
+    }
+
+    #[tokio::test]
+    async fn delete_residue_rpc_retries_only_identity_bound_discovery_at_legacy_limit() {
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new()).await.expect("peer must bind");
+        let directory = tempfile::tempdir().expect("temporary disk");
+        let endpoint = Endpoint::try_from(directory.path().to_str().expect("disk path")).expect("endpoint");
+        let disk = Arc::new(
+            crate::disk::local::LocalDisk::new(&endpoint, false)
+                .await
+                .expect("local disk"),
+        );
+        disk.make_volume("bucket").await.expect("bucket");
+        std::fs::create_dir(directory.path().join("bucket/key")).expect("key directory");
+        let disk_id = Uuid::new_v4();
+        let install_peer = |residue_disk| {
+            let fixture = Arc::new(TestBoundedDiscovery {
+                disk: Arc::clone(&disk),
+                response_gate: TestFormatReadGate::default(),
+                residue_disk,
+            });
+            fixture.response_gate.release.cancel();
+            *peer.peer.bounded_discovery.lock().expect("bounded fixture") = Some(fixture);
+        };
+        install_peer(Some(disk_id));
+        let remote = remote_disk_for_addr(&peer.addr).await;
+        let reply = remote
+            .read_delete_residue_on_disk("bucket", "key", disk_id, None, crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)
+            .await
+            .expect("legacy discovery");
+        let DeleteRecoveryRpcReply::DiscoveredBounded(page) = reply else {
+            panic!("expected a bounded inventory");
+        };
+        assert!(page.complete && page.transactions.is_empty());
+        assert!(
+            remote
+                .read_delete_residue_on_disk("bucket", "key", Uuid::new_v4(), None, 4096)
+                .await
+                .is_err()
+        );
+
+        // This peer accepts unbound discovery but rejects identity-bound reads
+        // with InvalidArgument, including the smaller discovery request.
+        install_peer(None);
+        for (transaction, limit) in [
+            (None, crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES),
+            (None, 4096),
+            (Some(Uuid::new_v4()), crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES),
+        ] {
+            assert!(matches!(
+                remote
+                    .read_delete_residue_on_disk("bucket", "key", disk_id, transaction, limit)
+                    .await,
+                Err(DiskError::UnsupportedDisk)
+            ));
+        }
+        peer.stop().await;
+    }
+
+    #[test]
+    fn delete_residue_rpc_error_distinguishes_capability_from_other_failures() {
+        assert!(matches!(
+            delete_residue_rpc_error(DiskError::MethodNotAllowed),
+            DiskError::UnsupportedDisk
+        ));
+        assert!(matches!(delete_residue_rpc_error(DiskError::OutdatedXLMeta), DiskError::OutdatedXLMeta));
+        for status in [Status::permission_denied("denied"), Status::resource_exhausted("limit")] {
+            let code = status.code();
+            let DiskError::Io(source) = delete_residue_rpc_error(status.into()) else {
+                panic!("the original RPC status must survive");
+            };
+            assert_eq!(embedded_tonic_status(&source).map(Status::code), Some(code));
+        }
+    }
+
     #[tokio::test]
     async fn bounded_delete_discovery_lost_remote_reply_leaves_no_cursor() {
         runtime_sources::ensure_test_rpc_secret();
@@ -7989,6 +8309,7 @@ mod tests {
         let fixture = Arc::new(TestBoundedDiscovery {
             disk: Arc::clone(&disk),
             response_gate: TestFormatReadGate::default(),
+            residue_disk: None,
         });
         *peer.peer.bounded_discovery.lock().expect("bounded fixture") = Some(Arc::clone(&fixture));
         let remote = remote_disk_for_addr(&peer.addr).await;
@@ -9923,6 +10244,7 @@ mod tests {
     struct TestBoundedDiscovery {
         disk: Arc<crate::disk::local::LocalDisk>,
         response_gate: TestFormatReadGate,
+        residue_disk: Option<Uuid>,
     }
 
     #[derive(Debug, Default)]
@@ -10358,8 +10680,20 @@ mod tests {
                                 let operation: DeleteRecoveryRpcOperation =
                                     rustfs_protos::decode_delete_recovery_payload(&request.operation)
                                         .map_err(|_| Status::invalid_argument("invalid bounded request"))?;
-                                let DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } = operation else {
-                                    return Err(Status::invalid_argument("unexpected fallback"));
+                                let (object, max_entries) = match (fixture.residue_disk, operation) {
+                                    (None, DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries }) => {
+                                        (object, max_entries)
+                                    }
+                                    (
+                                        Some(expected),
+                                        DeleteRecoveryRpcOperation::ReadResidueOnDisk {
+                                            object,
+                                            disk_id,
+                                            transaction: None,
+                                            max_entries: 4096,
+                                        },
+                                    ) if disk_id == expected => (object, 4096),
+                                    _ => return Err(Status::invalid_argument("unexpected fallback or budget")),
                                 };
                                 let page = fixture
                                     .disk

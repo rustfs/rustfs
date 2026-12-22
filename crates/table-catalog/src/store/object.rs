@@ -221,7 +221,7 @@ pub fn validate_table_entry_object(
     Ok(namespace)
 }
 
-fn validate_table_rename_intent_object(
+pub(super) fn validate_table_rename_intent_object(
     paths: &TableCatalogObjectPaths,
     object: &str,
     intent: &TableRenameIntent,
@@ -332,7 +332,7 @@ pub(super) fn validate_commit_idempotency_entry_object(
     Ok(())
 }
 
-fn validate_external_catalog_bridge_entry_object(
+pub(super) fn validate_external_catalog_bridge_entry_object(
     paths: &TableCatalogObjectPaths,
     object: &str,
     entry: &ExternalCatalogBridgeEntry,

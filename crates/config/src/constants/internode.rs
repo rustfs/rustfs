@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// Experimental TLS-only streaming for foreground GET metadata reads.
+pub const ENV_GET_READ_VERSION_STREAM: &str = "RUSTFS_GET_READ_VERSION_STREAM";
+
 /// Timeout for establishing a new internode gRPC connection.
 pub const ENV_INTERNODE_CONNECT_TIMEOUT_SECS: &str = "RUSTFS_INTERNODE_CONNECT_TIMEOUT_SECS";
 pub const DEFAULT_INTERNODE_CONNECT_TIMEOUT_SECS: u64 = 3;

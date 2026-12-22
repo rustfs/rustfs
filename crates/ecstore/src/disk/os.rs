@@ -2868,7 +2868,9 @@ pub(crate) fn disk_file_sync_limiter(root: &Path) -> Arc<Semaphore> {
 // on the same drive do not thrash Tokio's `BlockingPool` (`futex_wake`/`futex_wait`),
 // while allowing concurrent fsync callers to enter the kernel simultaneously and
 // coalesce in the filesystem journal (`jbd2`/`xfs` group commit).
-const MAX_NAMESPACE_WORKERS_PER_DISK: usize = 1;
+// Only mutations holding a path lease may overlap. Raw foreground operations
+// include in-place writes and retain their single worker.
+const MAX_NAMESPACE_WORKERS_PER_DISK: usize = 4;
 pub(crate) const MAX_FSYNC_WORKERS_PER_DISK: usize = 8;
 pub(crate) const MAX_METADATA_READ_WORKERS_PER_DISK: usize = 8;
 // Return busy workers to the shared pool so other disks can acquire a slot.
@@ -2966,6 +2968,7 @@ enum DiskBlockingLane {
     Isolated,
     Fsync,
     MetadataRead,
+    LeasedMutation,
 }
 
 impl DiskBlockingLane {
@@ -2976,6 +2979,7 @@ impl DiskBlockingLane {
             Self::Isolated => 1,
             Self::Fsync => 2,
             Self::MetadataRead => 3,
+            Self::LeasedMutation => 4,
         }
     }
 }
@@ -3001,7 +3005,7 @@ struct DiskBlockingQueueLane {
 }
 
 pub(crate) struct DiskBlockingQueue {
-    lanes: [DiskBlockingQueueLane; 4],
+    lanes: [DiskBlockingQueueLane; 5],
     fsync_worker_policy: FsyncWorkerPolicy,
     #[cfg(test)]
     before_idle_spin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -3095,7 +3099,8 @@ impl DiskBlockingQueue {
     #[inline]
     fn lane_max_workers(&self, lane: DiskBlockingLane) -> usize {
         match lane {
-            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => MAX_NAMESPACE_WORKERS_PER_DISK,
+            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => 1,
+            DiskBlockingLane::LeasedMutation => MAX_NAMESPACE_WORKERS_PER_DISK,
             DiskBlockingLane::Fsync => self.fsync_worker_policy.max_workers,
             DiskBlockingLane::MetadataRead => MAX_METADATA_READ_WORKERS_PER_DISK,
         }
@@ -3201,10 +3206,13 @@ impl DiskBlockingQueue {
             CURRENT_DISK_BLOCKING_QUEUE.with(|slot| {
                 *slot.borrow_mut() = Some((Arc::clone(&queue), lane));
             });
-            let mut remaining_jobs = if lane == DiskBlockingLane::MetadataRead {
-                MAX_METADATA_READ_JOBS_PER_WORKER
-            } else {
-                MAX_BLOCKING_JOBS_PER_WORKER
+            let mut remaining_jobs = match lane {
+                DiskBlockingLane::MetadataRead => MAX_METADATA_READ_JOBS_PER_WORKER,
+                // Share one disk batch across workers before yielding to other disks.
+                DiskBlockingLane::LeasedMutation => MAX_BLOCKING_JOBS_PER_WORKER / MAX_NAMESPACE_WORKERS_PER_DISK,
+                DiskBlockingLane::Foreground | DiskBlockingLane::Isolated | DiskBlockingLane::Fsync => {
+                    MAX_BLOCKING_JOBS_PER_WORKER
+                }
             };
             let mut idle_polled = false;
             let mut counted_idle = true;
@@ -3408,7 +3416,7 @@ impl DiskBlockingQueue {
         match lane {
             DiskBlockingLane::Fsync => ("disk_fsync_worker_dispatch_wait", "disk_fsync_worker_execute"),
             DiskBlockingLane::MetadataRead => ("disk_metadata_read_worker_dispatch_wait", "disk_metadata_read_worker_execute"),
-            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => {
+            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated | DiskBlockingLane::LeasedMutation => {
                 ("disk_namespace_worker_dispatch_wait", "disk_namespace_worker_execute")
             }
         }
@@ -6258,11 +6266,21 @@ pub(crate) async fn run_cancellable_blocking_namespace_operation<T: Send + 'stat
     operation: impl FnOnce(&dyn Fn() -> bool) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     let queue = Arc::clone(&lease.blocking_queue);
+    let lane = if is_isolated_io_thread() {
+        DiskBlockingLane::Isolated
+    } else {
+        DiskBlockingLane::LeasedMutation
+    };
     queue
-        .run_cancellable(move |is_cancelled| {
-            let _lease = lease;
-            operation(is_cancelled)
-        })
+        .run_on_lane(
+            lane,
+            "blocking namespace operation failed",
+            ("disk_namespace_worker_dispatch_wait", "disk_namespace_worker_execute"),
+            move |is_cancelled| {
+                let _lease = lease;
+                operation(is_cancelled)
+            },
+        )
         .await
 }
 
@@ -14690,11 +14708,11 @@ mod tests {
     async fn resource_native_dispatch_retains_each_unit_after_caller_cancellation() {
         use crate::disk::io_admission::{test_resource_units, with_optional_resource_unit};
 
-        let mut retained = Vec::new();
         for physical_count in [1, 2] {
             for lane in [
                 None,
                 Some(DiskBlockingLane::Foreground),
+                Some(DiskBlockingLane::LeasedMutation),
                 Some(DiskBlockingLane::Isolated),
                 Some(DiskBlockingLane::Fsync),
                 Some(DiskBlockingLane::MetadataRead),
@@ -14727,7 +14745,7 @@ mod tests {
                 started_rx.await.expect("native operation started");
                 worker.abort();
                 assert!(worker.await.expect_err("caller cancelled").is_cancelled());
-                retained.push(gates.iter().map(|gate| gate.snapshot().active).collect::<Vec<_>>());
+                let retained = gates.iter().map(|gate| gate.snapshot().active).collect::<Vec<_>>();
                 // Drain native work before assertions, including in the negative control.
                 release_tx.send(()).expect("release native operation");
                 finished_rx.await.expect("native operation finished");
@@ -14738,24 +14756,9 @@ mod tests {
                 })
                 .await
                 .expect("native completion returns the unit");
+                assert_eq!(retained, vec![1; physical_count], "native dispatch must retain every producer unit");
             }
         }
-        assert_eq!(
-            retained,
-            [
-                vec![1],
-                vec![1],
-                vec![1],
-                vec![1],
-                vec![1],
-                vec![1, 1],
-                vec![1, 1],
-                vec![1, 1],
-                vec![1, 1],
-                vec![1, 1]
-            ],
-            "native dispatch and all queue lanes must retain their own producer's units"
-        );
     }
 
     #[tokio::test]
@@ -14906,6 +14909,12 @@ mod tests {
 
     #[tokio::test]
     async fn disk_blocking_queue_yields_to_other_disks_in_shared_pool() {
+        for lane in [DiskBlockingLane::Foreground, DiskBlockingLane::LeasedMutation] {
+            assert_hot_lane_yields_to_other_disks(lane).await;
+        }
+    }
+
+    async fn assert_hot_lane_yields_to_other_disks(lane: DiskBlockingLane) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -14914,7 +14923,7 @@ mod tests {
             .build()
             .expect("constrained blocking pool");
         let result = runtime
-            .spawn(async {
+            .spawn(async move {
                 let hot = DiskBlockingQueue::new();
                 let cold = DiskBlockingQueue::new();
                 let completed = Arc::new(AtomicUsize::new(0));
@@ -14922,7 +14931,7 @@ mod tests {
                 let (release_tx, release_rx) = oneshot::channel();
                 let first_completed = Arc::clone(&completed);
                 hot.enqueue_on_lane(
-                    DiskBlockingLane::Foreground,
+                    lane,
                     Box::new(move || {
                         let _ = started_tx.send(());
                         let _ = release_rx.blocking_recv();
@@ -14936,7 +14945,7 @@ mod tests {
                     let completed = Arc::clone(&completed);
                     let done = if index == 255 { done_tx.take() } else { None };
                     hot.enqueue_on_lane(
-                        DiskBlockingLane::Foreground,
+                        lane,
                         Box::new(move || {
                             completed.fetch_add(1, Ordering::Relaxed);
                             if let Some(done) = done {
@@ -15017,8 +15026,9 @@ mod tests {
             temp_env::with_var(ENV_FSYNC_WORKERS_PER_DISK, input, || {
                 let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy::from_env());
                 assert_eq!(queue.lane_max_workers(DiskBlockingLane::Fsync), expected, "input={input:?}");
-                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Foreground), MAX_NAMESPACE_WORKERS_PER_DISK);
-                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Isolated), MAX_NAMESPACE_WORKERS_PER_DISK);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Foreground), 1);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Isolated), 1);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::LeasedMutation), MAX_NAMESPACE_WORKERS_PER_DISK);
                 assert_eq!(queue.lane_max_workers(DiskBlockingLane::MetadataRead), MAX_METADATA_READ_WORKERS_PER_DISK);
             });
         }
@@ -15032,6 +15042,7 @@ mod tests {
                 DiskBlockingLane::Foreground,
                 DiskBlockingLane::Fsync,
                 DiskBlockingLane::MetadataRead,
+                DiskBlockingLane::LeasedMutation,
             ] {
                 let queue = DiskBlockingQueue::with_fsync_worker_policy(policy);
                 let completed = Arc::new(AtomicUsize::new(0));
@@ -15093,6 +15104,7 @@ mod tests {
             DiskBlockingLane::Isolated,
             DiskBlockingLane::Fsync,
             DiskBlockingLane::MetadataRead,
+            DiskBlockingLane::LeasedMutation,
         ] {
             for fail in [false, true] {
                 let queue = DiskBlockingQueue::new();
@@ -15545,6 +15557,36 @@ mod tests {
         fg_handle.await.expect("foreground join").expect("foreground ok");
     }
 
+    #[tokio::test]
+    async fn disjoint_namespace_mutations_progress_after_waiter_cancellation() {
+        let queue = DiskBlockingQueue::new();
+        let path = Path::new("namespace-cancellation/bucket-a/key");
+        let lease = acquire_namespace_mutation_lease_with_queue(path, queue.clone(), None).await;
+        let (started, entered) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let waiter = tokio::spawn(run_blocking_namespace_operation(lease, move || {
+            let _ = started.send(());
+            let _ = blocked.blocking_recv();
+            Ok(())
+        }));
+        entered.await.expect("first mutation entered");
+        waiter.abort();
+        assert!(waiter.await.expect_err("waiter cancelled").is_cancelled());
+        let mut retry = std::pin::pin!(acquire_namespace_mutation_lease_with_queue(path, queue.clone(), None));
+        assert!(futures::FutureExt::now_or_never(&mut retry).is_none());
+        let other =
+            acquire_namespace_mutation_lease_with_queue(Path::new("namespace-cancellation/bucket-b/key"), queue, None).await;
+        tokio::time::timeout(Duration::from_secs(5), run_blocking_namespace_operation(other, || Ok(())))
+            .await
+            .expect("a different bucket must progress on the same disk")
+            .expect("independent mutation");
+        assert!(futures::FutureExt::now_or_never(&mut retry).is_none());
+        release.send(()).expect("release first mutation");
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .expect("same path released");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disk_blocking_queue_bounds_concurrency_and_recovers_from_panic() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15563,7 +15605,8 @@ mod tests {
             let entered = Arc::clone(&entered);
             let barrier = Arc::clone(&barrier);
             handles.push(tokio::spawn(async move {
-                q.run(move || {
+                let lane = DiskBlockingLane::LeasedMutation;
+                q.run_on_lane(lane, "leased mutation", DiskBlockingQueue::test_stages_for_lane(lane), move |_| {
                     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_seen.fetch_max(cur, Ordering::SeqCst);
                     if entered.fetch_add(1, Ordering::SeqCst) < MAX_NAMESPACE_WORKERS_PER_DISK {
@@ -15592,8 +15635,8 @@ mod tests {
             }
         }
         assert!(
-            max_seen.load(Ordering::SeqCst) <= MAX_NAMESPACE_WORKERS_PER_DISK,
-            "active workers exceeded MAX_NAMESPACE_WORKERS_PER_DISK"
+            max_seen.load(Ordering::SeqCst) == MAX_NAMESPACE_WORKERS_PER_DISK,
+            "leased mutations must reach the worker limit without exceeding it"
         );
 
         // Verify Foreground and Fsync lanes execute independently without blocking each other.

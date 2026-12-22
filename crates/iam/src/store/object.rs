@@ -905,6 +905,7 @@ impl ObjectStore {
 
     /// Parameterized core of [`Store::load_user_identity`].
     async fn load_user_identity_with(&self, name: &str, user_type: UserType, mode: LoadMode) -> Result<UserIdentity> {
+        validate_iam_record_name(name)?;
         let mut u: UserIdentity = self
             .load_iam_config_with(get_user_identity_path(name, user_type), mode)
             .await
@@ -1388,6 +1389,7 @@ impl Store for ObjectStore {
         Ok(())
     }
     async fn load_secret_key(&self, name: &str, user_type: UserType) -> Result<String> {
+        validate_iam_record_name(name)?;
         let u: UserIdentity = self
             .load_iam_config(get_user_identity_path(name, user_type))
             .await
@@ -1980,6 +1982,38 @@ mod tests {
     fn missing_user_identity_delete_maps_to_no_such_user() {
         let err = map_delete_user_identity_error("missing-sts", Error::ConfigNotFound);
         assert!(matches!(err, Error::NoSuchUser(name) if name == "missing-sts"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ghsa_cxf5_identity_reads_require_a_single_record_name() {
+        use crate::store::{Store, UserType};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        for kind in [UserType::Reg, UserType::Svc, UserType::Sts] {
+            for name in ["", ".", "..", "team/member", r"team\member", "team\0member"] {
+                for mode in [LoadMode::Locked, LoadMode::BootstrapNoLock] {
+                    assert!(matches!(
+                        store.load_user_identity_with(name, kind, mode).await,
+                        Err(Error::InvalidArgument)
+                    ));
+                }
+                assert!(matches!(store.load_secret_key(name, kind).await, Err(Error::InvalidArgument)));
+            }
+        }
+
+        let entry = plugin_delegation_identity();
+        let name = &entry.credentials.access_key;
+        store
+            .save_iam_config(&entry, super::get_user_identity_path(name, UserType::Reg))
+            .await
+            .expect("seed valid identity");
+        let loaded = store
+            .load_user_identity(name, UserType::Reg)
+            .await
+            .expect("read valid identity");
+        assert_eq!(loaded.credentials.access_key, *name);
+        assert!(store.load_secret_key(name, UserType::Reg).await.is_ok());
     }
 
     #[tokio::test]

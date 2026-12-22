@@ -403,7 +403,7 @@ async fn read_dir_entries_skip_symlinks_without_truncating_listing() {
     symlink(dir.path().join("before"), dir.path().join("link")).expect("symlink should be created");
     std::fs::write(dir.path().join("after"), b"file").expect("file should be created");
 
-    let names = read_dir_entries_with_walk_stall(dir.path(), -1, None)
+    let names = read_dir_entries_with_walk_stall(dir.path(), -1, None, None)
         .await
         .expect("directory listing should complete");
 
@@ -411,6 +411,34 @@ async fn read_dir_entries_skip_symlinks_without_truncating_listing() {
     assert!(names.iter().any(|name| name == "before"));
     assert!(names.iter().any(|name| name == "after"));
     assert!(!names.iter().any(|name| name == "link"));
+}
+
+#[tokio::test]
+async fn completed_walk_batches_report_local_scan_progress() {
+    let dir = tempfile::tempdir().expect("scan directory");
+    for i in 0..(READ_DIR_BATCH_SIZE + 1) {
+        std::fs::write(dir.path().join(format!("object-{i}")), b"data").expect("scan fixture file");
+    }
+    let (progress, mut observed) = tokio::sync::watch::channel(());
+    let names = read_dir_entries_with_walk_stall(dir.path(), -1, Some(Duration::from_secs(5)), Some(&progress))
+        .await
+        .expect("multi-batch scan should complete");
+    assert_eq!(names.len(), READ_DIR_BATCH_SIZE + 1);
+    assert!(
+        observed.has_changed().expect("progress channel is open"),
+        "successful batches must report progress"
+    );
+    observed.borrow_and_update();
+
+    let empty = tempfile::tempdir().expect("empty scan directory");
+    let names = read_dir_entries_with_walk_stall(empty.path(), -1, Some(Duration::from_secs(5)), Some(&progress))
+        .await
+        .expect("empty scan should complete");
+    assert!(names.is_empty());
+    assert!(
+        !observed.has_changed().expect("progress channel is open"),
+        "empty reads must not manufacture progress"
+    );
 }
 
 #[tokio::test]
@@ -5414,6 +5442,282 @@ async fn stage_healing_collision(
 
     let new_fi = test_file_info(object, version_id, Some(data_dir), None);
     (disk, dir, dst_data_dir.join("part.1"), new_fi)
+}
+
+// GHSA-jgc7-6p8w-c944: an erasure payload and a user key can share a UUID directory.
+#[tokio::test]
+async fn ghsa_jgc7_heal_rejects_mixed_data_dir_without_moving_either_object() {
+    let (disk, _dir, part, mut fi) = stage_healing_collision("bucket", "parent", "tmp-heal").await;
+    let data_dir = part.parent().expect("payload directory");
+    let parent_meta = data_dir.parent().expect("parent object").join(STORAGE_FORMAT_FILE);
+    let original_meta = fs::read(&parent_meta).await.expect("parent metadata");
+    let child = data_dir.join("child");
+    fs::create_dir(&child).await.expect("child prefix");
+    fs::write(child.join(STORAGE_FORMAT_FILE), b"child metadata")
+        .await
+        .expect("child metadata");
+    fi.set_healing();
+    disk.rename_data(RUSTFS_META_TMP_BUCKET, "tmp-heal", fi, "bucket", "parent")
+        .await
+        .expect_err("a directory replacement would consume the child");
+
+    assert_eq!(fs::read(&part).await.expect("original shard"), b"stale-corrupt-shard");
+    assert_eq!(fs::read(parent_meta).await.expect("original metadata"), original_meta);
+    assert_eq!(
+        fs::read(child.join(STORAGE_FORMAT_FILE)).await.expect("child metadata"),
+        b"child metadata"
+    );
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_retired_data_dir_preserves_direct_and_nested_objects_after_snapshot_release() {
+    let (disk, dir, part, fi) = stage_healing_collision("bucket", "parent", "tmp-retire").await;
+    let data_dir = part.parent().expect("payload directory");
+    let relative = format!("parent/{}", fi.data_dir.expect("original directory"));
+    let token = disk.acquire_snapshot_lease("bucket", &relative).await.expect("snapshot pin");
+    let replacement = test_file_info("parent", Uuid::new_v4(), Some(Uuid::new_v4()), None);
+    fs::write(dir.path().join("bucket/parent").join(STORAGE_FORMAT_FILE), test_meta(replacement))
+        .await
+        .expect("replacement generation");
+    let options = DeleteOptions {
+        recursive: true,
+        immediate: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        disk.delete_data_dir("bucket", &relative, options)
+            .await
+            .expect("queue old data cleanup"),
+        DataDirDeleteStatus::Deferred
+    );
+
+    let direct = data_dir.join(STORAGE_FORMAT_FILE);
+    let nested = data_dir.join("child");
+    let witnesses = [
+        data_dir.join(STORAGE_FORMAT_FILE_BACKUP),
+        data_dir.join(DELETE_MARKER_ROLLBACK_FILE),
+        data_dir.join(format!("{DELETE_DATA_DIR_MARKER_PREFIX}{}", Uuid::new_v4())),
+    ];
+    for witness in &witnesses {
+        fs::write(witness, b"recovery record").await.expect("recovery evidence");
+    }
+    fs::write(&direct, b"direct metadata").await.expect("direct metadata");
+    fs::create_dir(&nested).await.expect("nested object");
+    fs::write(nested.join(STORAGE_FORMAT_FILE), b"nested metadata")
+        .await
+        .expect("nested metadata");
+    disk.release_snapshot_lease("bucket", &relative, token)
+        .await
+        .expect("reclaim retired payload");
+
+    assert!(!part.exists());
+    assert_eq!(fs::read(&direct).await.expect("direct child"), b"direct metadata");
+    for witness in witnesses {
+        assert_eq!(fs::read(witness).await.expect("retained recovery evidence"), b"recovery record");
+    }
+    assert_eq!(
+        fs::read(nested.join(STORAGE_FORMAT_FILE)).await.expect("nested child"),
+        b"nested metadata"
+    );
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_parent_delete_preserves_uuid_child_metadata() {
+    let (disk, _dir, part, fi) = stage_healing_collision("bucket", "parent", "tmp-delete").await;
+    let direct = part.parent().expect("payload directory").join(STORAGE_FORMAT_FILE);
+    fs::write(&direct, b"direct metadata").await.expect("direct child object");
+    disk.delete_version("bucket", "parent", fi, false, DeleteOptions::default())
+        .await
+        .expect("delete parent");
+    assert!(!part.exists());
+    assert_eq!(fs::read(direct).await.expect("retained child"), b"direct metadata");
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_child_publication_keeps_parent_guard_until_metadata_commit() {
+    let (disk, _dir, part, fi) = stage_healing_collision("bucket", "parent", "tmp-child").await;
+    let data_dir = fi.data_dir.expect("staged directory");
+    let child = format!("parent/{data_dir}/child");
+    let parent_path = disk.get_object_path("bucket", "parent").expect("parent path");
+    let (checked, mut observed) = tokio::sync::oneshot::channel();
+    set_rename_data_after_first_publication(&disk.root, "bucket", &child, move || {
+        let blocked = futures::FutureExt::now_or_never(os::acquire_metadata_observation_lease(&parent_path)).is_none();
+        checked.send(blocked).expect("publish check result");
+    });
+    let child_fi = test_file_info(&child, Uuid::new_v4(), Some(data_dir), None);
+    disk.rename_data(RUSTFS_META_TMP_BUCKET, "tmp-child", child_fi, "bucket", &child)
+        .await
+        .expect("publish the UUID-prefix child");
+    assert!(observed.try_recv().expect("publication checkpoint"), "parent replacement must wait");
+    assert_eq!(fs::read(&part).await.expect("parent shard"), b"stale-corrupt-shard");
+    let nested = part.parent().expect("parent data directory").join("child");
+    assert!(nested.join(STORAGE_FORMAT_FILE).is_file());
+    assert_eq!(
+        fs::read(nested.join(data_dir.to_string()).join("part.1"))
+            .await
+            .expect("child shard"),
+        b"healed-shard"
+    );
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_delete_rpc_preserves_child_in_retired_uuid_prefix() {
+    let (disk, dir, part, fi) = stage_healing_collision("bucket", "parent", "tmp-rpc").await;
+    let path = format!("parent/{}", fi.data_dir.expect("original directory"));
+    let replacement = test_file_info("parent", Uuid::new_v4(), Some(Uuid::new_v4()), None);
+    fs::write(dir.path().join("bucket/parent").join(STORAGE_FORMAT_FILE), test_meta(replacement))
+        .await
+        .expect("replacement generation");
+    let direct = part.parent().expect("retired data directory").join(STORAGE_FORMAT_FILE);
+    fs::write(&direct, b"direct metadata").await.expect("direct child");
+    disk.delete(
+        "bucket",
+        &path,
+        DeleteOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("clean up through the Delete RPC entry point");
+    assert!(!part.exists());
+    assert_eq!(fs::read(direct).await.expect("direct child"), b"direct metadata");
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_deferred_reclaim_rechecks_current_data_dir() {
+    let (disk, _dir, part, fi) = stage_healing_collision("bucket", "parent", "tmp-reused").await;
+    let path = format!("parent/{}", fi.data_dir.expect("data directory"));
+    let token = disk.acquire_snapshot_lease("bucket", &path).await.expect("snapshot pin");
+    let status = disk
+        .delete_data_dir(
+            "bucket",
+            &path,
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("defer cleanup");
+    assert_eq!(status, DataDirDeleteStatus::Deferred);
+    disk.release_snapshot_lease("bucket", &path, token)
+        .await
+        .expect_err("a current generation cannot be reclaimed");
+    assert_eq!(fs::read(&part).await.expect("live shard"), b"stale-corrupt-shard");
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_failed_snapshot_pin_can_finish_deferred_reclaim() {
+    let (disk, _dir, _part, _fi) = stage_healing_collision("bucket", "parent", "tmp-missing").await;
+    let path = format!("parent/{}", Uuid::new_v4());
+    let key = SnapshotLeaseKey {
+        volume: "bucket".to_string(),
+        path: path.clone(),
+    };
+    let pending = SnapshotPendingDelete::Ordinary(DeleteOptions {
+        recursive: true,
+        ..Default::default()
+    });
+    disk.snapshot_leases
+        .lock()
+        .entries
+        .entry(key.clone())
+        .or_default()
+        .pending_delete = Some(pending);
+    let result = timeout(Duration::from_secs(5), disk.acquire_snapshot_lease("bucket", &path))
+        .await
+        .expect("failed pin must release the namespace gate before retrying cleanup");
+    assert!(matches!(result, Err(DiskError::FileNotFound)));
+    assert!(!disk.snapshot_leases.lock().entries.contains_key(&key));
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_transaction_finishes_beside_live_uuid_children() {
+    for defer in [false, true] {
+        let root = tempfile::tempdir().expect("disk directory");
+        let endpoint = Endpoint::try_from(root.path().to_string_lossy().as_ref()).expect("local endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+        let bucket = "transaction-bucket";
+        let object = "parent";
+        ensure_test_volume(&disk, bucket).await;
+        let residue = write_committed_delete_residue(&disk, bucket, object).await;
+        let directory = residue.object_dir.join(residue.data_dir.to_string());
+        let direct = directory.join(STORAGE_FORMAT_FILE);
+        let nested = directory.join("child");
+        fs::write(&direct, b"direct child").await.expect("direct metadata");
+        fs::create_dir(&nested).await.expect("nested prefix");
+        fs::write(nested.join(STORAGE_FORMAT_FILE), b"nested child")
+            .await
+            .expect("nested metadata");
+        let rollback = format!("{object}/{}", residue.transaction);
+        let options = DeleteOptions {
+            recursive: true,
+            immediate: true,
+            old_data_dir: Some(residue.transaction),
+            ..Default::default()
+        };
+        if defer {
+            let path = format!("{object}/{}", residue.data_dir);
+            let pin = disk.acquire_snapshot_lease(bucket, &path).await.expect("snapshot pin");
+            assert!(matches!(
+                disk.delete(bucket, &rollback, options.clone()).await,
+                Err(DiskError::DiskOngoingReq)
+            ));
+            assert!(residue.marker().is_file() && residue.part().is_file());
+            disk.release_snapshot_lease(bucket, &path, pin)
+                .await
+                .expect("replay committed cleanup");
+        }
+        timeout(Duration::from_secs(5), disk.delete(bucket, &rollback, options))
+            .await
+            .expect("transaction must not reacquire its own metadata gate")
+            .expect("finish committed transaction");
+        assert!(!residue.marker().exists() && !residue.part().exists());
+        assert!(!residue.object_dir.join(residue.transaction.to_string()).exists());
+        assert_eq!(fs::read(&direct).await.expect("direct metadata"), b"direct child");
+        assert_eq!(fs::read(nested.join(STORAGE_FORMAT_FILE)).await.expect("nested child"), b"nested child");
+    }
+}
+
+#[tokio::test]
+async fn ghsa_jgc7_reclaim_prunes_only_empty_prefixes_below_the_bucket() {
+    let root = tempfile::tempdir().expect("disk directory");
+    let endpoint = Endpoint::try_from(root.path().to_string_lossy().as_ref()).expect("local endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "prune-bucket";
+    ensure_test_volume(&disk, bucket).await;
+    let bucket_dir = root.path().join(bucket);
+    for prefix in ["empty/parent", "live/parent"] {
+        let path = format!("{prefix}/{}", Uuid::new_v4());
+        disk.write_all(bucket, &format!("{path}/part.1"), Bytes::from_static(b"retired"))
+            .await
+            .expect("retired shard");
+        if prefix.starts_with("live/") {
+            fs::write(bucket_dir.join("live").join(STORAGE_FORMAT_FILE), b"ancestor")
+                .await
+                .expect("live ancestor");
+        }
+        disk.delete_data_dir(
+            bucket,
+            &path,
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reclaim shard");
+        assert!(!bucket_dir.join(prefix).exists());
+        assert!(bucket_dir.is_dir());
+    }
+    assert!(!bucket_dir.join("empty").exists());
+    assert_eq!(
+        fs::read(bucket_dir.join("live").join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("ancestor"),
+        b"ancestor"
+    );
 }
 
 // A healing commit must replace a still-existing destination data dir;
@@ -11774,8 +12078,8 @@ async fn delete_generic_uuid_backup_directory_does_not_publish_quorum_receipt() 
         .await
         .expect("non-delete rollback backup");
     let receipt = directory.join(DELETE_QUORUM_COMMITTED_FILE);
-    let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
-    let _hook = hooks::install_at(hooks::Stage::Rename, &directory, move || {
+    let (receipt_tx, mut receipt_rx) = tokio::sync::oneshot::channel();
+    let _hook = hooks::install_at(hooks::Stage::Remove, &directory.join("part.1"), move || {
         let _ = receipt_tx.send(receipt.exists());
     });
     disk.delete(
@@ -11790,7 +12094,7 @@ async fn delete_generic_uuid_backup_directory_does_not_publish_quorum_receipt() 
     .await
     .expect("generic directory deletion");
     assert!(
-        !receipt_rx.await.expect("inspect directory before deletion"),
+        !receipt_rx.try_recv().expect("inspect the receipt before removing the part"),
         "ordinary UUID data is not a transaction"
     );
 }
@@ -13223,11 +13527,208 @@ async fn listing_metadata_probe_distinguishes_data_dirs_from_namespace_children(
     assert!(parent.has_namespace_child_candidate);
 }
 
+#[test]
+fn ghsa_jgc7_data_dir_probe_is_shallow_and_cancellable() {
+    let dir = tempfile::tempdir().expect("disk");
+    let root = os::PublicationRoot::new(dir.path()).expect("publication root");
+    let data = dir.path().join(Uuid::new_v4().to_string());
+    std::fs::create_dir(&data).expect("payload directory");
+    for name in ["part.1", "part.1.meta", STORAGE_FORMAT_FILE_BACKUP] {
+        std::fs::write(data.join(name), b"internal").expect("internal file");
+    }
+    assert!(!listing_data_dir_has_candidate(&root, &data, || false).expect("parts only"));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let mut checks = 0;
+    let result = listing_data_dir_has_candidate(&root, &data, || {
+        checks += 1;
+        if checks == 2 {
+            rx.close();
+        }
+        tx.is_closed()
+    });
+    assert_eq!(result.expect_err("cancel an in-flight probe").kind(), ErrorKind::Interrupted);
+    std::fs::create_dir(data.join("empty")).expect("empty child directory");
+    assert!(
+        listing_data_dir_has_candidate(&root, &data, || false).expect("prefix candidate"),
+        "the probe leaves descendant visibility to the walker"
+    );
+}
+
+/// GHSA-jgc7-6p8w-c944: a data directory can itself be a key, a prefix, or both.
+#[tokio::test]
+async fn ghsa_jgc7_shared_data_dir_walk_preserves_keys_in_both_publication_orders() {
+    let dir = tempfile::tempdir().expect("disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+    let data_dir = Uuid::new_v4();
+    let exact = format!("parent/{data_dir}");
+    let nested = format!("{exact}/dir/key");
+    let parent_meta = test_meta(test_file_info("parent", Uuid::new_v4(), Some(data_dir), None));
+    let exact_meta = test_meta(test_file_info(&exact, Uuid::new_v4(), None, None));
+    let nested_meta = test_meta(test_file_info(&nested, Uuid::new_v4(), None, None));
+
+    for parent_first in [true, false] {
+        let bucket = if parent_first { "parent-first" } else { "child-first" };
+        let root = dir.path().join(bucket);
+        let data = root.join(&exact);
+        fs::create_dir_all(&data).await.expect("create shared directory");
+        let parent = root.join("parent").join(STORAGE_FORMAT_FILE);
+        let check_delimiter = async |visible: bool| {
+            for (incl_deleted, skip_hidden_prefix_check, hidden_entry_budget) in
+                [(true, false, 0), (false, true, 0), (false, false, 1)]
+            {
+                let mut bytes = Vec::new();
+                disk.walk_dir(
+                    WalkDirOptions {
+                        bucket: bucket.to_owned(),
+                        base_dir: "parent/".to_owned(),
+                        incl_deleted,
+                        skip_hidden_prefix_check,
+                        hidden_entry_budget,
+                        ..Default::default()
+                    },
+                    &mut bytes,
+                )
+                .await
+                .expect("walk the parent prefix");
+                let entries = rustfs_filemeta::MetacacheReader::new(bytes.as_slice())
+                    .read_all()
+                    .await
+                    .expect("delimiter listing");
+                if visible {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].name, format!("{exact}/"));
+                } else {
+                    assert!(entries.is_empty(), "an empty directory cannot establish a prefix");
+                }
+            }
+        };
+        let publish_parent = async || {
+            for name in ["part.1", "part.1.meta", STORAGE_FORMAT_FILE_BACKUP] {
+                fs::write(data.join(name), b"internal").await.expect("write internal file");
+            }
+            fs::write(&parent, &parent_meta).await.expect("publish parent");
+        };
+        if parent_first {
+            publish_parent().await;
+            // A directory without any logical object must not create a prefix.
+            fs::create_dir(data.join("empty")).await.expect("empty directory");
+            let plain = scan_entries_with(&disk, bucket, None, 0, false).await;
+            assert_eq!(plain, [("parent".to_owned(), parent_meta.clone())]);
+            check_delimiter(false).await;
+
+            // The same shape under an unrelated UUID keeps the ordinary fast-path behavior.
+            let sibling = format!("parent/{}", Uuid::new_v4());
+            let sibling_path = root.join(&sibling);
+            fs::create_dir_all(sibling_path.join("empty"))
+                .await
+                .expect("unrelated prefix");
+            let mut bytes = Vec::new();
+            disk.walk_dir(
+                WalkDirOptions {
+                    bucket: bucket.to_owned(),
+                    base_dir: "parent/".to_owned(),
+                    skip_hidden_prefix_check: true,
+                    ..Default::default()
+                },
+                &mut bytes,
+            )
+            .await
+            .expect("list mixed prefixes");
+            let entries = rustfs_filemeta::MetacacheReader::new(bytes.as_slice())
+                .read_all()
+                .await
+                .expect("decode mixed prefixes");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, format!("{sibling}/"));
+            fs::remove_dir(sibling_path.join("empty")).await.expect("remove empty child");
+            fs::remove_dir(sibling_path).await.expect("remove sibling");
+        }
+        fs::create_dir_all(root.join(&nested)).await.expect("child directory");
+        fs::write(root.join(&nested).join(STORAGE_FORMAT_FILE), &nested_meta)
+            .await
+            .expect("publish descendant");
+        if !parent_first {
+            publish_parent().await;
+        }
+        check_delimiter(true).await;
+        let entries = scan_entries_with(&disk, bucket, None, 0, true).await;
+        let objects = entries.into_iter().filter(|(_, bytes)| !bytes.is_empty()).collect::<Vec<_>>();
+        assert_eq!(
+            objects,
+            [
+                ("parent".to_owned(), parent_meta.clone()),
+                (nested.clone(), nested_meta.clone())
+            ]
+        );
+
+        let mut budget = 1;
+        let opts = WalkDirOptions {
+            bucket: bucket.to_owned(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            disk.probe_listing_prefix(&opts, "parent/", &mut budget)
+                .await
+                .expect("bounded prefix"),
+            PrefixListingProbe::Visible
+        ));
+
+        fs::write(data.join(STORAGE_FORMAT_FILE), &exact_meta)
+            .await
+            .expect("publish UUID key");
+        let entries = scan_entries_with(&disk, bucket, None, 0, true).await;
+        let objects = entries.into_iter().filter(|(_, bytes)| !bytes.is_empty()).collect::<Vec<_>>();
+        assert_eq!(
+            objects,
+            [
+                ("parent".to_owned(), parent_meta.clone()),
+                (exact.clone(), exact_meta.clone()),
+                (nested.clone(), nested_meta.clone()),
+            ]
+        );
+        let prefixes = scan_entries_with(&disk, bucket, None, 0, false).await;
+        assert_eq!(prefixes, [("parent".to_owned(), parent_meta.clone()), ("parent/".to_owned(), Vec::new())]);
+        let resumed = scan_entries_with(&disk, bucket, Some(&nested), 1, true).await;
+        assert!(resumed.iter().any(|(name, bytes)| name == &nested && bytes == &nested_meta));
+    }
+}
+
+/// GHSA-jgc7-6p8w-c944: an unreadable namespace cannot be counted as empty.
+#[tokio::test]
+async fn ghsa_jgc7_prefix_propagates_data_dir_probe_errors() {
+    let dir = tempfile::tempdir().expect("disk");
+    let bucket = "shared-dir-error";
+    let parent = dir.path().join(bucket).join("parent");
+    let data_dir = Uuid::new_v4();
+    fs::create_dir_all(&parent).await.expect("parent");
+    fs::write(
+        parent.join(STORAGE_FORMAT_FILE),
+        test_meta(test_file_info("parent", Uuid::new_v4(), Some(data_dir), None)),
+    )
+    .await
+    .expect("publish parent");
+    fs::write(parent.join(data_dir.to_string()), b"not a directory")
+        .await
+        .expect("malformed data directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+    let opts = WalkDirOptions {
+        bucket: bucket.to_owned(),
+        base_dir: "parent/".to_owned(),
+        recursive: true,
+        ..Default::default()
+    };
+    let result = disk.walk_dir(opts, &mut tokio::io::sink()).await;
+    assert!(matches!(result, Err(DiskError::FileAccessDenied)), "{result:?}");
+}
+
 fn listing_batch_fixture(bytes: Vec<u8>, has_namespace_child_candidate: bool) -> ListingMetadataRead {
     ListingMetadataRead {
         bytes,
         file_meta: None,
         data_dirs: Vec::new(),
+        shared_data_dirs: Vec::new(),
         has_namespace_child_candidate,
         counts_toward_limit: true,
     }
@@ -14131,8 +14632,7 @@ async fn assert_walk_dir_prefix_marker_entries(with_plain_object: bool) {
     let data_dir = Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").expect("data directory UUID should parse");
     if with_plain_object {
         write_metadata(&bucket_dir, "content", 19, Some(data_dir)).await;
-        // A storage data directory can contain metadata-bearing subdirectories.
-        // The entire directory must be skipped rather than exposed as objects.
+        // A child with its own metadata is a key even next to an erasure part.
         write_metadata(&bucket_dir, &format!("content/{data_dir}/segment"), 31, None).await;
         fs::write(bucket_dir.join("content").join(data_dir.to_string()).join("part.1"), b"part")
             .await
@@ -14158,20 +14658,24 @@ async fn assert_walk_dir_prefix_marker_entries(with_plain_object: bool) {
         .read_all()
         .await
         .expect("walk output should decode");
-    assert!(
-        entries
-            .iter()
-            .all(|entry| !entry.name.starts_with(&format!("content/{data_dir}"))),
-        "plain object storage directories must not appear in the walk"
-    );
+    assert!(entries.iter().all(|entry| !entry.name.contains("part.1")), "parts must stay hidden");
     let objects: Vec<_> = entries.into_iter().filter(MetaCacheEntry::is_object).collect();
+    let segment = format!("content/{data_dir}/segment");
+    let mut expected = vec!["content/", "content/child"];
+    if with_plain_object {
+        expected.insert(1, &segment);
+    }
     assert_eq!(
         objects.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
-        vec!["content/", "content/child"],
+        expected,
         "the marker and child must each appear exactly once"
     );
     assert_eq!(objects[0].metadata, marker_metadata, "the marker must retain its own metadata");
-    assert_eq!(objects[1].metadata, child_metadata, "the child must retain its own metadata");
+    assert_eq!(
+        objects.last().expect("child").metadata,
+        child_metadata,
+        "the child must retain its own metadata"
+    );
 }
 
 #[tokio::test]
@@ -17234,17 +17738,12 @@ async fn test_scan_dir_nonrecursive_object_with_children_emits_prefix() {
     fs::write(bucket_dir.join("plain").join(plain_data_dir).join("part.1"), b"data")
         .await
         .expect("plain part should be written");
-    // Data dirs can hold xl.meta-bearing subdirectories (multipart layout);
-    // the probe must skip the whole data dir, not just non-metadata files.
-    fs::create_dir_all(bucket_dir.join("plain").join(plain_data_dir).join("seg"))
+    // Multipart part metadata and rollback copies are not logical children.
+    fs::write(bucket_dir.join("plain").join(plain_data_dir).join("part.1.meta"), b"part metadata")
         .await
-        .expect("plain data subdir should be created");
+        .expect("plain part metadata should be written");
     fs::write(
-        bucket_dir
-            .join("plain")
-            .join(plain_data_dir)
-            .join("seg")
-            .join(STORAGE_FORMAT_FILE),
+        bucket_dir.join("plain").join(plain_data_dir).join(STORAGE_FORMAT_FILE_BACKUP),
         visible_object_metadata("plain-part", "88888888-8888-8888-8888-888888888888", None),
     )
     .await
@@ -20269,7 +20768,7 @@ async fn cancelled_data_dir_delete_releases_its_snapshot_lease_claim() {
     let data_path = disk.io_get_object_path(volume, &data_dir).expect("data dir IO path");
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release, release_rx) = std::sync::mpsc::channel::<()>();
-    let _hook = hooks::install_at(hooks::Stage::Rename, &data_path, move || {
+    let _hook = hooks::install_at(hooks::Stage::Remove, &data_path.join("part.1"), move || {
         let _ = entered_tx.send(());
         let _ = release_rx.recv();
     });
@@ -20284,12 +20783,12 @@ async fn cancelled_data_dir_delete_releases_its_snapshot_lease_claim() {
     ));
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
-            entered = entered_rx => entered.expect("delete should reach its physical rename"),
-            _ = delete.as_mut() => panic!("delete returned before its physical rename"),
+            entered = entered_rx => entered.expect("delete should reach its physical unlink"),
+            _ = delete.as_mut() => panic!("delete returned before its physical unlink"),
         }
     })
     .await
-    .expect("delete should start its physical rename");
+    .expect("delete should start its physical unlink");
     assert!(
         disk.snapshot_leases
             .lock()
