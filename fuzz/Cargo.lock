@@ -5991,6 +5991,7 @@ dependencies = [
  "quick-xml",
  "rustfs-common",
  "rustfs-concurrency",
+ "rustfs-data-usage",
  "rustfs-ecstore",
  "rustfs-filemeta",
  "rustfs-heal",
@@ -6005,6 +6006,7 @@ dependencies = [
  "rustfs-s3-ops",
  "rustfs-s3select-api",
  "rustfs-s3select-query",
+ "rustfs-scanner",
  "rustfs-security-governance",
  "rustfs-signer",
  "rustfs-sse",
@@ -6021,7 +6023,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.75.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=8bde503fc8f150fabb4597db0c742bc7d0cc98e4#8bde503fc8f150fabb4597db0c742bc7d0cc98e4"
+source = "git+https://github.com/rustfs/gateway.git?rev=e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674#e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6043,7 +6045,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=8bde503fc8f150fabb4597db0c742bc7d0cc98e4#8bde503fc8f150fabb4597db0c742bc7d0cc98e4"
+source = "git+https://github.com/rustfs/gateway.git?rev=e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674#e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674"
 dependencies = [
  "hmac 0.13.0",
  "http",
@@ -6062,7 +6064,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.19.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=8bde503fc8f150fabb4597db0c742bc7d0cc98e4#8bde503fc8f150fabb4597db0c742bc7d0cc98e4"
+source = "git+https://github.com/rustfs/gateway.git?rev=e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674#e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -6074,7 +6076,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=8bde503fc8f150fabb4597db0c742bc7d0cc98e4#8bde503fc8f150fabb4597db0c742bc7d0cc98e4"
+source = "git+https://github.com/rustfs/gateway.git?rev=e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674#e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6085,7 +6087,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.51.0+aws.2026-12-10"
-source = "git+https://github.com/rustfs/gateway.git?rev=8bde503fc8f150fabb4597db0c742bc7d0cc98e4#8bde503fc8f150fabb4597db0c742bc7d0cc98e4"
+source = "git+https://github.com/rustfs/gateway.git?rev=e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674#e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6109,7 +6111,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.5.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=8bde503fc8f150fabb4597db0c742bc7d0cc98e4#8bde503fc8f150fabb4597db0c742bc7d0cc98e4"
+source = "git+https://github.com/rustfs/gateway.git?rev=e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674#e7e092f0d31cbd58dcbfd343dbaa16d0a5fe7674"
 dependencies = [
  "quick-xml",
 ]
@@ -6598,6 +6600,51 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "rustfs-scanner"
+version = "1.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "hashbrown 0.17.2",
+ "hex-simd",
+ "hmac 0.13.0",
+ "hotpath",
+ "http",
+ "jiff",
+ "metrics",
+ "rand 0.10.5",
+ "rmp-serde",
+ "rustfs-common",
+ "rustfs-concurrency",
+ "rustfs-config",
+ "rustfs-credentials",
+ "rustfs-data-usage",
+ "rustfs-ecstore",
+ "rustfs-filemeta",
+ "rustfs-gateway-types",
+ "rustfs-heal-contracts",
+ "rustfs-lifecycle",
+ "rustfs-lock",
+ "rustfs-scanner-metrics",
+ "rustfs-storage-api",
+ "rustfs-utils",
+ "rustix",
+ "same-file",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "winapi-util",
 ]
 
 [[package]]

@@ -161,7 +161,7 @@ impl DefaultObjectUsecase {
         object: String,
         version_id: Option<String>,
         restore_request: Option<RestoreRequest>,
-    ) -> futures::future::BoxFuture<'_, S3Result<RestoreObjectOutput>> {
+    ) -> futures::future::BoxFuture<'_, S3Result<(RestoreObjectOutput, StatusCode)>> {
         let fut = async move {
             let helper =
                 OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectRestorePost, S3Operation::RestoreObject);
@@ -446,7 +446,7 @@ impl DefaultObjectUsecase {
                         .version_id(version_id_str.clone())
                         .suppress_event()
                         .complete_owned(&result, StatusCode::OK, &HeaderMap::new());
-                    return result;
+                    return result.map(|output| (output, StatusCode::OK));
                 }
             }
 
@@ -521,10 +521,10 @@ impl DefaultObjectUsecase {
             let result = Ok(restore_output());
             let _ = helper.object(event_object_info).version_id(version_id_str).complete_owned(
                 &result,
-                StatusCode::OK,
+                StatusCode::ACCEPTED,
                 &HeaderMap::new(),
             );
-            result
+            result.map(|output| (output, StatusCode::ACCEPTED))
         };
         tracing::Instrument::instrument(fut, tracing::debug_span!("execute_restore_object")).boxed()
     }

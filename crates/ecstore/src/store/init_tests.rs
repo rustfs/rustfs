@@ -6882,16 +6882,24 @@ async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance(
 }
 
 #[tokio::test]
+#[serial_test::serial]
 #[serial_test::serial(storage_class_env)]
 async fn suspended_decommission_source_multipart_remains_operable_until_drained() {
+    use crate::set_disk::{MultipartCommitBarrier, MultipartCommitPause};
+    use sha2::Digest;
+
     let temp_dir = tempfile::tempdir().expect("create decommission multipart drain store dir");
     let (_ctx, store, shutdown) =
         without_storage_class_env(build_isolated_test_store(temp_dir.path(), "decommission-multipart-drain", &[4, 4])).await;
     crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
 
-    let bucket = format!("decommission-mp-drain-{}", uuid::Uuid::new_v4());
-    let complete_object = "complete.bin";
-    let abort_object = "abort.bin";
+    let scan_bucket = format!("a-drain-{}", uuid::Uuid::new_v4());
+    let bucket = format!("b-drain-{}", uuid::Uuid::new_v4());
+    let object = "same-key.bin";
+    store
+        .make_bucket(&scan_bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create an empty bucket that sorts before the upload owner");
     store
         .make_bucket(&bucket, &MakeBucketOptions::default())
         .await
@@ -6907,15 +6915,20 @@ async fn suspended_decommission_source_multipart_remains_operable_until_drained(
         ..Default::default()
     };
     upload_opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
-    let complete_upload = store.pools[0]
-        .new_multipart_upload(&bucket, complete_object, &upload_opts)
-        .await
-        .expect("create source upload to complete");
-    let abort_upload = store.pools[0]
-        .new_multipart_upload(&bucket, abort_object, &upload_opts)
-        .await
-        .expect("create source upload to abort");
+    let sha = hex_simd::encode_to_string(sha2::Sha256::digest(format!("{bucket}/{object}")), hex_simd::AsciiCase::Lower);
+    let new_upload = || async {
+        let upload = store.pools[0]
+            .new_multipart_upload(&bucket, object, &upload_opts)
+            .await
+            .expect("create a source upload with its own staging directory");
+        let path = format!("{sha}/{}", crate::runtime::sources::upload_uuid_suffix(&upload.upload_id));
+        (path, upload.upload_id)
+    };
+    let mut uploads = [new_upload().await, new_upload().await];
     drop(lifecycle_guard);
+    // Complete the first discovered upload while its sibling still shares the same SHA directory.
+    uploads.sort_unstable();
+    let [(complete_path, complete_id), (abort_path, abort_id)] = &uploads;
 
     mark_test_pool_decommissioning(&store, 0).await;
     let err = store
@@ -6924,7 +6937,7 @@ async fn suspended_decommission_source_multipart_remains_operable_until_drained(
         .expect_err("an unresolved source multipart upload must block final decommission");
     let drain_error = err.to_string();
     assert!(
-        drain_error.contains("still contains multipart upload") && drain_error.contains(&bucket),
+        drain_error.contains(&format!("still contains multipart upload `{complete_path}` for bucket `{bucket}`")),
         "the drain error must identify both the upload path and user bucket: {drain_error}"
     );
 
@@ -6936,67 +6949,82 @@ async fn suspended_decommission_source_multipart_remains_operable_until_drained(
         listed
             .uploads
             .iter()
-            .any(|upload| upload.upload_id.as_str() == complete_upload.upload_id.as_str()),
+            .any(|upload| upload.upload_id.as_str() == complete_id.as_str()),
         "the upload selected before suspension must remain visible"
     );
     store
-        .get_multipart_info(&bucket, complete_object, &complete_upload.upload_id, &ObjectOptions::default())
+        .get_multipart_info(&bucket, object, complete_id, &ObjectOptions::default())
         .await
         .expect("read upload metadata from suspended decommission source");
 
     let mut part_reader = PutObjReader::from_vec(b"multipart body".to_vec());
     let part = store
-        .put_object_part(
-            &bucket,
-            complete_object,
-            &complete_upload.upload_id,
-            1,
-            &mut part_reader,
-            &ObjectOptions::default(),
-        )
+        .put_object_part(&bucket, object, complete_id, 1, &mut part_reader, &ObjectOptions::default())
         .await
         .expect("write part to suspended decommission source");
     let parts = store
-        .list_object_parts(&bucket, complete_object, &complete_upload.upload_id, None, 100, &ObjectOptions::default())
+        .list_object_parts(&bucket, object, complete_id, None, 100, &ObjectOptions::default())
         .await
         .expect("list parts from suspended decommission source");
     assert_eq!(parts.parts.len(), 1);
     assert_eq!(parts.parts[0].etag.as_deref(), part.etag.as_deref());
 
-    store
-        .clone()
-        .complete_multipart_upload(
+    // The scanner holds the empty bucket's lifecycle lock. A mutation in the owner bucket
+    // can retire the discovered path before the scanner acquires its upload lock.
+    let pause_drain = |path: &str| {
+        let barrier = MultipartCommitBarrier::install(&scan_bucket, path, MultipartCommitPause::DecommissionBeforeUploadLock);
+        let mut drain = Box::pin(store.ensure_decommission_multipart_uploads_drained_for_test(0));
+        async move {
+            tokio::select! {
+                () = barrier.wait_until_paused() => {},
+                result = &mut drain => panic!("drain returned before rechecking the upload: {result:?}"),
+            }
+            (barrier, drain)
+        }
+    };
+    let (barrier, drain) = pause_drain(complete_path).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        store.clone().complete_multipart_upload(
             &bucket,
-            complete_object,
-            &complete_upload.upload_id,
+            object,
+            complete_id,
             vec![crate::storage_api_contracts::multipart::CompletePart {
                 part_num: part.part_num,
                 etag: part.etag,
                 ..Default::default()
             }],
             &ObjectOptions::default(),
-        )
-        .await
-        .expect("complete upload on suspended decommission source");
-    store
-        .abort_multipart_upload(&bucket, abort_object, &abort_upload.upload_id, &ObjectOptions::default())
-        .await
-        .expect("abort upload on suspended decommission source");
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match store.ensure_decommission_multipart_uploads_drained_for_test(0).await {
-                Ok(()) => break,
-                Err(err) if err.to_string().contains("still contains multipart upload") => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(err) => panic!("unexpected final decommission drain error: {err:?}"),
-            }
-        }
-    })
+        ),
+    )
     .await
-    .expect("final decommission gate should open after upload cleanup converges");
-    assert_pool_object_present(&store.pools[0], &bucket, complete_object).await;
+    .expect("the scanner must not block completion in another bucket")
+    .expect("complete upload on suspended decommission source");
+    drop(barrier);
+    let err = tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .expect("drain should resume after completion")
+        .expect_err("the other upload for this key must still block retirement");
+    assert!(
+        err.to_string()
+            .contains(&format!("still contains multipart upload `{abort_path}` for bucket `{bucket}`")),
+        "drain must report the remaining upload and its actual bucket: {err}"
+    );
+
+    let (barrier, drain) = pause_drain(abort_path).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        store.abort_multipart_upload(&bucket, object, abort_id, &ObjectOptions::default()),
+    )
+    .await
+    .expect("the scanner must not block abort in another bucket")
+    .expect("abort upload on suspended decommission source");
+    drop(barrier);
+    tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .expect("drain should resume after abort")
+        .expect("the final gate should ignore both retired paths");
+    assert_pool_object_present(&store.pools[0], &bucket, object).await;
 
     shutdown.cancel();
 }
@@ -7061,7 +7089,16 @@ async fn repeated_abort_recovers_exact_orphan_before_decommission_drains() {
             .uploads
             .is_empty()
     );
-    assert!(store.ensure_decommission_multipart_uploads_drained_for_test(0).await.is_err());
+    let orphan = store
+        .ensure_decommission_multipart_uploads_drained_for_test(0)
+        .await
+        .expect_err("an unlisted physical orphan must block decommission")
+        .to_string();
+    assert!(orphan.contains(&format!("`{upload_sha}/{upload_uuid}`")), "{orphan}");
+    assert!(
+        !orphan.contains(&format!("for bucket `{bucket}`")),
+        "orphan has no verified owner: {orphan}"
+    );
     assert!(
         store
             .abort_multipart_upload(&bucket, "different-key", &upload.upload_id, &ObjectOptions::default())
@@ -8260,11 +8297,21 @@ fn verify_decommission_inline_layout_change(mode: crate::object_api::ShardIntegr
 #[test]
 #[serial_test::serial(storage_class_env)]
 fn data_movement_real_copies_keep_historical_publication_and_converge() {
+    run_historical_copy_migration(None);
+}
+
+#[test]
+#[serial_test::serial(storage_class_env)]
+fn data_movement_rejects_claimed_copy_and_preserves_source() {
+    run_historical_copy_migration(Some(Uuid::new_v4()));
+}
+
+fn run_historical_copy_migration(requested_version: Option<Uuid>) {
     use crate::data_movement::{DataMovementCopy, is_equivalent_data_movement_object_identity};
     use crate::disk::DiskAPI as _;
     use crate::disk::multipart_source::publication_identity_from_metadata;
 
-    run_large_stack_async_test("dm-historical-copy", || async {
+    run_large_stack_async_test("dm-historical-copy", move || async move {
         let temp = tempfile::tempdir().expect("real Copy/migration store roots");
         let (ctx, store, shutdown) =
             without_storage_class_env(build_isolated_test_store(temp.path(), "native-historical-copy-migration", &[4, 4])).await;
@@ -8370,16 +8417,19 @@ fn data_movement_real_copies_keep_historical_publication_and_converge() {
             rustfs_rio::HashReader::from_stream(reader.stream, actual_size, actual_size, None, None, false)
                 .expect("real materialized Copy body"),
         ));
-        let copied_version = uuid::Uuid::new_v4();
-        let copied_opts = ObjectOptions {
-            version_id: Some(copied_version.to_string()),
+        // A caller-selected version reserves its original set. A server-assigned version can move.
+        let mut copied_opts = ObjectOptions {
+            version_id: requested_version.map(|id| id.to_string()),
             write_completion: crate::object_api::WriteCompletion::TailDrained,
             ..versioned.clone()
         };
-        store
+        let copied = store
             .copy_object(&bucket, object, &copied_bucket, copied_object, &mut copy_info, &exact, &copied_opts)
             .await
             .expect("actual cross-bucket/key full Copy producer");
+        let copied_version = copied.version_id.expect("versioned Copy assigns a version ID");
+        assert!(!copied_version.is_nil());
+        copied_opts.version_id = Some(copied_version.to_string());
         let full_copy = store.pools[0]
             .get_object_info(&copied_bucket, copied_object, &copied_opts)
             .await
@@ -8408,6 +8458,40 @@ fn data_movement_real_copies_keep_historical_publication_and_converge() {
         *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
         assert!(store.is_pool_rebalancing(0).await);
         assert!(!store.is_pool_rebalancing(1).await);
+
+        if let Some(claimed) = requested_version {
+            assert_eq!(copied_version, claimed);
+            let raw = ObjectOptions {
+                raw_data_movement_read: true,
+                ..copied_opts.clone()
+            };
+            for _ in 0..2 {
+                let reader = store.pools[0]
+                    .get_object_reader(&copied_bucket, copied_object, None, HeaderMap::new(), &raw)
+                    .await
+                    .expect("read the claimed version for migration");
+                assert_eq!(reader.object_info.version_id, Some(claimed));
+                let err = crate::data_movement::migrate_object(
+                    store.clone(),
+                    0,
+                    copied_bucket.clone(),
+                    reader,
+                    None,
+                    "test_claimed_copy_migration",
+                )
+                .await
+                .expect_err("a second set cannot publish the claimed version, even on retry");
+                assert!(crate::data_movement::data_movement_error_is_stage(&err, "put_object"), "{err:?}");
+                assert!(
+                    matches!(crate::data_movement::data_movement_stage_source(&err), Some(StorageError::FileCorrupt)),
+                    "{err:?}"
+                );
+                assert_pool_object_absent(&store.pools[1], &copied_bucket, copied_object).await;
+                assert_eq!(read_store_body(&store, &copied_bucket, copied_object, None, &copied_opts).await, body);
+            }
+            shutdown.cancel();
+            return;
+        }
 
         for source in [metadata_copy, full_copy] {
             let bucket = source.bucket.as_str();
