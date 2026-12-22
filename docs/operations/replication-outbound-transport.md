@@ -53,8 +53,11 @@ Each node therefore adapts the number of uploads to each endpoint to the rate th
 | 1.25 to 3 times, uploads waiting | A higher number is tried. It is kept if the total rate rises with it, otherwise the earlier number is restored and kept for 60 seconds. When a higher number could bring the uploads close to the needed rate, one more upload is added shortly before a running one ends, and the number rises only if the others keep their rate. |
 | 3 times or more, uploads waiting | The number rises, at most doubling. |
 | 1.25 times or more, or not known because the bodies leave at once, but an upload ran out of its budget | The target itself does not keep up. The number is halved and does not rise for 60 seconds. |
+| An upload starts that needs more than each upload got in the last 5 seconds | The number is lowered within a second to where each upload should reach twice the new needed rate. |
 
 Objects small enough to leave at once show no rate. While uploads of such objects wait, the number doubles up to once per second, each time after as many uploads as the current number have finished within a third of their budget. A target that does not answer therefore gets no more uploads. Neither do attempts that find the object already in place raise the number, so a resync that finds mostly existing replicas checks about 4 objects at a time per node. After a start, a node reaches 128 concurrent uploads of small objects within about 5 seconds. The number is kept in memory and starts from 4 again after a restart.
+
+The number counts uploads, not bytes. When a queue of objects too small to show a rate turns into many large ones at once, the first of those can start together under a number that suited the small ones and miss their deadlines over a slow link. They are retried, and the number comes down. If that happens often, set the bound described below.
 
 Lowering is logged at `info` level with the event `replication_upload_limit_changed`, the endpoint and both numbers; raising is logged at `debug` level. The limit is per node and not shared, but nodes that replicate over one uplink each see the rate that the others leave them. Uploads to a target with a replication bandwidth limit are slow by request: their rate does not count as evidence about the link, and they raise the number only while they finish within a third of their budget.
 

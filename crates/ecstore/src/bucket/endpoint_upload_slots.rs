@@ -751,7 +751,9 @@ impl EndpointUploadSlots {
             let sent = self.sent.swap(0, Ordering::Relaxed) as f64;
             let upload_rate = sent / state.sending_seconds;
             let trial_room = state.trial_room(upload_rate, now);
-            state.pace = (state.needed_rate > 0.0).then_some((upload_rate, state.needed_rate));
+            // Uploads that have hardly begun may only have waited so far.
+            let tells = state.needed_rate > 0.0 && state.sending_seconds >= elapsed.as_secs_f64();
+            state.pace = tells.then_some((upload_rate, state.needed_rate));
             let window = Window {
                 elapsed,
                 sent,
@@ -1513,6 +1515,23 @@ mod tests {
         let sending = upload.sending(start, Instant::now());
         assert!((sending - 9.75).abs() < 0.01, "held up for {sending} seconds");
         assert_eq!(upload.record(MIB / 4), MIB / 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_has_hardly_begun_does_not_lower_the_limit_for_a_larger_one() {
+        let slots = slots(500);
+        slots.set_limit(64);
+        let _slots = [slots.acquire().await.expect("slot"), slots.acquire().await.expect("slot")];
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        // It waits for its send buffer to drain when the window closes.
+        let small = slots.start_upload(MIB, budget(MIB));
+        small.upload.connect();
+        small.upload.record(MIB / 2);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let large = slots.start_upload(16 * MIB, budget(16 * MIB));
+        large.upload.connect();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(slots.limit.load(Ordering::Relaxed), 64);
     }
 
     #[tokio::test]
