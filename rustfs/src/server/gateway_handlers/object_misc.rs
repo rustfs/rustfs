@@ -27,7 +27,6 @@ use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_delete_object, authorize_delete_objects, authorize_restore_object, authorize_select_object_content,
 };
 use futures::future::BoxFuture;
-use http::StatusCode;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{S3Result, s3_error};
@@ -106,7 +105,7 @@ impl Served for dto::RestoreObject {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            let output = DefaultObjectUsecase::with_context(context)
+            let (output, status) = DefaultObjectUsecase::with_context(context)
                 .execute_restore_object_owned(
                     envelope,
                     input.bucket.as_str().to_owned(),
@@ -115,8 +114,7 @@ impl Served for dto::RestoreObject {
                     Some(restore_request(input.restore_request)),
                 )
                 .await?;
-            // RustFS answers 200 for both a new restore and a renewal.
-            Ok(Resp::with_status(output, StatusCode::OK.as_u16()))
+            Ok(Resp::with_status(output, status.as_u16()))
         })
     }
 }
@@ -286,7 +284,7 @@ impl TryFrom<DeleteBatchOutput> for dto::DeleteObjectsOutput {
 mod tests {
     use super::*;
     use crate::app::RequestHead;
-    use crate::server::gateway_handlers::test_support::{Signed, signed_request};
+    use crate::server::gateway_handlers::test_support::{Signed, signed_request_with_headers};
     use crate::storage_api::server::http::access::test_support::ReqInfo;
     use bytes::Bytes;
     use http::{Extensions, HeaderMap, Method, StatusCode};
@@ -417,8 +415,12 @@ mod tests {
         );
         let second = "<Object><Key>second</Key><ETag>*</ETag><Size>0</Size></Object>";
         let body = format!("<Delete>{first}{second}{first}<Quiet>true</Quiet></Delete>");
-        let request = signed_request(Signed::Header, Method::POST, "/fixture-bucket", "delete", access, secret)
-            .map(|_| Full::new(Bytes::from(body)));
+        let mut headers = HeaderMap::new();
+        let checksum = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, body.as_bytes()).unwrap();
+        headers.insert("x-amz-checksum-crc32", checksum.encoded.parse().unwrap());
+        let request =
+            signed_request_with_headers(Signed::Header, Method::POST, "/fixture-bucket", "delete", access, secret, headers)
+                .map(|_| Full::new(Bytes::from(body)));
         let response = service.call(request).await;
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();

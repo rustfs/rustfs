@@ -110,8 +110,8 @@ impl PostObjectHandler for GatewayBackend {
             })
             .await
             .map_err(handler_error)?;
-            if let Some(expected) = expected_owner.as_deref().filter(|value| !value.is_empty())
-                && crate::app::dto_values::owner().id.as_deref() != Some(expected)
+            if let Some(expected) = expected_owner.as_deref()
+                && (expected.is_empty() || crate::app::dto_values::owner().id.as_deref() != Some(expected))
             {
                 return Err(handler_error(s3_error!(AccessDenied)));
             }
@@ -321,7 +321,18 @@ fn write_input<'a>(
                     let length = i64::try_from(length).map_err(|_| s3_error!(EntityTooLarge, "The object is too large"))?;
                     (body, length)
                 }
-                None => stage_post_body(envelope, bucket.as_str(), key.as_str(), body, None).await?,
+                None => {
+                    // An empty object writer can complete without polling the replay. Verify
+                    // claims on the original file stream before publication in that case too.
+                    let md5 = post_archive_content_md5(envelope, &fields)?;
+                    let headers = checksum_headers.unwrap_or_else(|| envelope.headers());
+                    let checked = if md5.is_some() || headers.keys().any(|name| name.as_str().starts_with("x-amz-checksum-")) {
+                        Some(PostBodyIntegrity::for_archive(headers.clone(), md5, None))
+                    } else {
+                        None
+                    };
+                    stage_post_body(envelope, bucket.as_str(), key.as_str(), body, checked).await?
+                }
             };
             (Some(body), Some(length), None)
         };
