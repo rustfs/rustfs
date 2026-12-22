@@ -63,7 +63,14 @@ async fn post_wire_observes_success_controls_and_storage(server: rustfs::embedde
         ),
         ("blank", Some(("success_action_redirect", "")), true, 400, Some("InvalidArgument"), true),
         ("unknown/file", None, false, 204, None, true),
-        ("etag-list", Some(("if-match", "\"first\", \"second\"")), true, 204, None, true),
+        (
+            "etag-list",
+            Some(("if-match", "\"first\", \"second\"")),
+            true,
+            400,
+            Some("InvalidArgument"),
+            false,
+        ),
         ("etag-wildcard", Some(("if-match", "*")), true, 204, None, true),
         (
             "etag-spaced-wildcard",
@@ -116,7 +123,7 @@ async fn post_wire_observes_success_controls_and_storage(server: rustfs::embedde
                     "relative" => "success_action_redirect must be a valid absolute URL",
                     "blank" => "Invalid redirect URL",
                     "kms" => "SSE-KMS is not supported for POST object uploads",
-                    "etag-spaced-wildcard" => "if-match",
+                    "etag-list" | "etag-spaced-wildcard" => "if-match",
                     _ => panic!("missing expected message"),
                 };
                 assert!(answer.body.contains(message), "{key}: {}", answer.body);
@@ -598,13 +605,7 @@ async fn post_wire_authorizes_form_values_before_success_status(server: rustfs::
     assert_eq!(get.headers.get("x-amz-meta-purpose").map(String::as_str), Some("form"));
 
     let specific_form_etag = caller
-        .post_form(
-            BUCKET,
-            &[("key", "etag-needs-read"), ("if-match", "\"first\", \"second\"")],
-            &[],
-            true,
-            true,
-        )
+        .post_form(BUCKET, &[("key", "etag-needs-read"), ("if-match", "\"specific\"")], &[], true, true)
         .await;
     assert_eq!(specific_form_etag.status, 403, "{}", specific_form_etag.body);
     assert!(specific_form_etag.body.contains("<Code>AccessDenied</Code>"));
