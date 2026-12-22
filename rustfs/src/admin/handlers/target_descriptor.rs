@@ -30,10 +30,13 @@ use rustfs_targets::{
     config::{
         TargetPluginInstanceCompatDescriptor, TargetPluginInstanceRecord, build_amqp_args, build_kafka_args, build_mysql_args,
         build_nats_args, build_postgres_args, build_pulsar_args, build_redis_args, format_outbound_http_url_error,
-        try_normalize_target_plugin_instances, validate_redis_config,
+        try_normalize_target_plugin_instances, validate_redis_config, validate_target_outbound_url_with_default_port,
     },
     manifest::builtin_target_manifest,
-    target::{TargetType, mqtt::MQTTTlsConfig},
+    target::{
+        TargetType,
+        mqtt::{MQTTTlsConfig, outbound_default_port as mqtt_outbound_default_port},
+    },
 };
 use rustfs_utils::egress::OutboundPolicy;
 use serde::Serialize;
@@ -724,6 +727,18 @@ fn collect_endpoint_snapshot(specs: &[AdminTargetSpec], route_prefix: &str, conf
     })
 }
 
+/// Applies the literal outbound URL guard to a non-HTTP target endpoint.
+///
+/// Broker-style protocols do not integrate the full HTTP(S) outbound policy or
+/// DNS resolver; loopback, private, link-local, unspecified, translation, and
+/// metadata literals are still rejected before any connectivity probe.
+fn validate_non_http_outbound_url(url: &Url, default_port: Option<u16>, field_label: &str) -> S3Result<()> {
+    validate_target_outbound_url_with_default_port(url, default_port, field_label).map_err(|err| match err {
+        TargetError::Configuration(message) => s3_error!(InvalidArgument, "{}", message),
+        other => s3_error!(InvalidArgument, "{} is not allowed: {}", field_label, other),
+    })
+}
+
 fn validate_webhook_request(kv_map: &HashMap<String, String>) -> BoxFuture<'_, S3Result<()>> {
     Box::pin(async move {
         let endpoint = kv_map
@@ -787,6 +802,7 @@ fn validate_mqtt_request(kv_map: &HashMap<String, String>) -> BoxFuture<'_, S3Re
         let parsed_broker = Url::parse(endpoint).map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
         rustfs_targets::target::mqtt::validate_mqtt_broker_url(&parsed_broker, &tls)
             .map_err(|e| s3_error!(InvalidArgument, "invalid broker URL: {}", e))?;
+        validate_non_http_outbound_url(&parsed_broker, mqtt_outbound_default_port(parsed_broker.scheme()), "broker URL")?;
         check_mqtt_broker_available_with_tls(parsed_broker.as_str(), topic, username, password, &tls)
             .await
             .map_err(|e| match e {
@@ -1060,6 +1076,51 @@ mod webhook_request_tests {
 }
 
 #[cfg(test)]
+mod non_http_target_egress_tests {
+    use super::{validate_mqtt_request, validate_non_http_outbound_url};
+    use rustfs_config::{MQTT_BROKER, MQTT_TOPIC};
+    use std::collections::HashMap;
+    use url::Url;
+
+    #[tokio::test]
+    async fn private_mqtt_broker_is_rejected_before_connectivity_check() {
+        let config = HashMap::from([
+            (MQTT_BROKER.to_string(), "mqtt://192.168.1.20:1883".to_string()),
+            (MQTT_TOPIC.to_string(), "events".to_string()),
+        ]);
+
+        let err = validate_mqtt_request(&config)
+            .await
+            .expect_err("a private broker literal must require an explicit exemption");
+        let message = err.message().expect("the validation error should explain the rejection");
+        assert!(message.contains("private address"), "unexpected message: {message}");
+        assert!(!message.contains("connectivity check failed"));
+    }
+
+    #[tokio::test]
+    async fn metadata_mqtt_broker_is_rejected_before_connectivity_check() {
+        let config = HashMap::from([
+            (MQTT_BROKER.to_string(), "mqtt://169.254.169.254:1883".to_string()),
+            (MQTT_TOPIC.to_string(), "events".to_string()),
+        ]);
+
+        let err = validate_mqtt_request(&config)
+            .await
+            .expect_err("a metadata endpoint must remain permanently blocked");
+        let message = err.message().expect("the validation error should explain the rejection");
+        assert!(message.contains("metadata endpoint"), "unexpected message: {message}");
+    }
+
+    #[test]
+    fn host_only_endpoints_parse_with_default_scheme_for_guard() {
+        let url = Url::parse("kafka://127.0.0.1:9092").expect("host:port parses");
+        assert!(validate_non_http_outbound_url(&url, None, "broker").is_err());
+        let public = Url::parse("kafka://broker.example.com:9092").expect("host:port parses");
+        assert!(validate_non_http_outbound_url(&public, None, "broker").is_ok());
+    }
+}
+
+#[cfg(test)]
 mod owned_response_tests {
     use super::owned_build_json_response;
 
@@ -1146,7 +1207,7 @@ mod queue_dir_resolution_tests {
 
     fn redis_config() -> KVS {
         let mut config = KVS::new();
-        config.insert(REDIS_URL.to_string(), "redis://127.0.0.1:6379/".to_string());
+        config.insert(REDIS_URL.to_string(), "redis://broker.example.com:6379/".to_string());
         config
     }
 
