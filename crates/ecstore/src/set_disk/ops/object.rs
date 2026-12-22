@@ -5476,6 +5476,18 @@ impl SetDisks {
             && (context.acquires_namespace() || context.has_borrowed_owner())
     }
 
+    async fn empty_local_index(disks: &[Option<DiskStore>], bucket: &str, object: &str) -> bool {
+        let [Some(disk)] = disks else { return false };
+        if disk.is_local()
+            && let Ok(mut reader) = disk
+                .read_file(bucket, &format!("{object}/{}", crate::disk::STORAGE_FORMAT_FILE))
+                .await
+        {
+            return matches!(tokio::io::AsyncReadExt::read(&mut reader, &mut [0; 1]).await, Ok(0));
+        }
+        false
+    }
+
     /// Under the namespace write lock, use one uncached head for both the
     /// condition and the clock floor. A delete marker is absent for If-None-Match
     /// but still orders the next write.
@@ -6515,7 +6527,23 @@ impl SetDisks {
             let (put_predecessors, local_head) = if let Some(store) = multipool_store {
                 (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
             } else if Self::orders_single_pool_versions(bucket, opts, &write_context) {
-                (None, Some(self.single_pool_put_predecessor(bucket, object, opts).boxed().await?))
+                let head = match self.single_pool_put_predecessor(bucket, object, opts).boxed().await {
+                    // A truncated single-drive index has no version records left to order.
+                    // Never discard a nonempty index: even unreadable metadata can hold inline data.
+                    Err(Error::FileCorrupt)
+                        if self.set_drive_count == 1
+                            && opts.versioned
+                            && !opts.version_suspended
+                            && opts.http_preconditions.is_none()
+                            && opts.expected_current_version_id.is_none()
+                            && opts.object_lock_config_snapshot.as_ref().is_some_and(|s| matches!(s.state(), ObjectLockConfigState::ConfirmedAbsent))
+                            && Self::empty_local_index(&shuffle_disks, bucket, object).await =>
+                    {
+                        SinglePoolPutHead { previous: None, version_id: None }
+                    }
+                    result => result?,
+                };
+                (None, Some(head))
             } else {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
