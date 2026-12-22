@@ -76,29 +76,33 @@ where
         if !table_bucket_enabled {
             return Err(s3_error!(InvalidRequest, "bucket {bucket} is not table-enabled"));
         }
+        let pending = || {
+            s3_error!(
+                ServiceUnavailable,
+                "table bucket {} is still being enabled: {}",
+                bucket,
+                TABLE_BUCKET_ENABLEMENT_PENDING
+            )
+        };
         match store.get_table_bucket(bucket).await.map_err(catalog_store_error)? {
             Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Active => return Ok(()),
-            Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {}
+            // The completer that the enablement or the startup scan started, with its server's
+            // context, finishes it.
+            Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => return Err(pending()),
             Some(_) => return Err(table_bucket_not_found(bucket)),
-            // A marker without an entry gets the drain of an enablement before its catalog is
-            // usable. `NotFound` means a concurrent request stored the entry first.
+            // A marker without an entry has no completer yet: start one with this process's
+            // context and try once inline. `NotFound` means a concurrent request stored the entry.
             None => match store.ensure_table_bucket(enabling_table_bucket_entry(bucket)).await {
                 Ok(()) | Err(crate::table_catalog::TableCatalogStoreError::NotFound(_)) => {}
                 Err(err) => return Err(catalog_store_error(err)),
             },
         }
-        // The completer finishes the enablement even if this request is dropped mid-drain.
         let context = TableBucketEnablementContext::current();
         spawn_table_bucket_enablement_completer(context.clone(), bucket.to_string());
         match complete_table_bucket_enablement(&context, store, bucket).await {
             TableBucketEnablement::Active => Ok(()),
             TableBucketEnablement::Inactive => Err(table_bucket_not_found(bucket)),
-            TableBucketEnablement::Pending(_) => Err(s3_error!(
-                ServiceUnavailable,
-                "table bucket {} is still being enabled: {}",
-                bucket,
-                TABLE_BUCKET_ENABLEMENT_PENDING
-            )),
+            TableBucketEnablement::Pending(_) => Err(pending()),
         }
     })
 }
@@ -289,7 +293,7 @@ where
     });
     if let Some(publication) = &publication {
         if let Err(err) = crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket).await {
-            return TableBucketEnablement::Pending(err.to_string());
+            return TableBucketEnablement::Pending(format!("the table-bucket publication fence was not granted: {err}"));
         }
         if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
             return TableBucketEnablement::Pending("the table-bucket publication fence was not granted".to_string());
@@ -298,6 +302,15 @@ where
     let _fence = publication
         .as_ref()
         .map(|publication| crate::table_catalog::TableCommitPublicationCompletion::new(publication));
+    // An entry left `Enabling` without its marker, which only a cancelled or failed enable leaves,
+    // is not activated: the drains above would not have waited for anything.
+    if let Some(object_store) = &context.object_store {
+        match object_store.table_bucket_enabled(bucket).await {
+            Ok(true) => {}
+            Ok(false) => return TableBucketEnablement::Inactive,
+            Err(err) => return TableBucketEnablement::Pending(err.to_string()),
+        }
+    }
     match store.activate_enabling_table_bucket(bucket, version.as_deref()).await {
         Ok(true) => TableBucketEnablement::Active,
         // Another enablement wrote the entry during the drain: it completes on its own drain.
@@ -614,6 +627,7 @@ pub(crate) fn restore_table_bucket_after_failed_delete<'a, S>(
     publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,
     object_store: &'a ECStore,
     bucket: &'a str,
+    was_active: bool,
 ) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
@@ -630,7 +644,13 @@ where
         if let Some(mut entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?
             && entry.state == crate::table_catalog::TableCatalogEntryState::Deleted
         {
-            entry.state = crate::table_catalog::TableCatalogEntryState::Active;
+            // An entry that was not active may have ordinary writes to drain, so it comes back as
+            // enabling, and the caller starts its completer.
+            entry.state = if was_active {
+                crate::table_catalog::TableCatalogEntryState::Active
+            } else {
+                crate::table_catalog::TableCatalogEntryState::Enabling
+            };
             store.put_table_bucket(entry).await.map_err(catalog_store_error)?;
         }
         table_bucket_response(store, bucket, true).await
@@ -745,12 +765,11 @@ where
     Ok(TableBucketDeleteFence { _completion: completion })
 }
 
-/// Retire the catalog entry for a table-bucket delete without clearing the
-/// marker: the marker keeps table data-plane authorization active until the
-/// physical delete removes it together with the bucket. The caller must hold
-/// the fence from [`begin_table_bucket_delete_fence`] across the delete.
 /// Refuses an S3 DeleteBucket of a bucket whose table-bucket enablement is pending: deleting it
-/// would leave the enablement's ordinary writes undrained. Disabling the bucket cancels it.
+/// would leave the enablement's ordinary writes undrained. Disabling the bucket cancels it. The
+/// check runs before the delete takes the publication fence, so an enable that slips in between
+/// is cancelled by the delete: its catalog entry goes with the bucket, its completer finds the
+/// entry gone, and a recreated bucket's entry has another version.
 pub(crate) async fn refuse_bucket_delete_while_enabling(object_store: std::sync::Arc<ECStore>, bucket: &str) -> S3Result<()> {
     // A bucket whose marker cannot be read, for example a missing one, is left to the delete path.
     if !object_store.table_bucket_enabled(bucket).await.unwrap_or(false) {
@@ -774,30 +793,34 @@ pub(crate) async fn refuse_bucket_delete_while_enabling(object_store: std::sync:
     Ok(())
 }
 
+/// Retire the catalog entry for a table-bucket delete without clearing the
+/// marker: the marker keeps table data-plane authorization active until the
+/// physical delete removes it together with the bucket. The caller must hold
+/// the fence from [`begin_table_bucket_delete_fence`] across the delete.
+/// Returns whether the entry was active, which decides how a failed delete restores it.
 pub(crate) fn retire_table_bucket_entry_for_delete<'a, S, B>(
     store: &'a S,
     publication: &'a TableCommitObjectBackend<B>,
     object_store: &'a ECStore,
     bucket: &'a str,
-) -> BoxFuture<'a, S3Result<()>>
+) -> BoxFuture<'a, S3Result<bool>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
     Box::pin(async move {
-        // Restoring a failed delete reactivates the entry without a drain, so only an active entry
-        // may be deleted: a missing, enabling or retired one may still have ordinary writes.
-        if !store
+        let state = store
             .get_table_bucket(bucket)
             .await
             .map_err(catalog_store_error)?
-            .is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Active)
-        {
+            .map(|entry| entry.state);
+        if state == Some(crate::table_catalog::TableCatalogEntryState::Enabling) {
             return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
                 "table bucket {bucket} is still being enabled; finish enabling it or disable it first"
             ))));
         }
-        retire_table_bucket_entry_locked(store, publication, object_store, bucket, false).await
+        retire_table_bucket_entry_locked(store, publication, object_store, bucket, false).await?;
+        Ok(state == Some(crate::table_catalog::TableCatalogEntryState::Active))
     })
 }
 

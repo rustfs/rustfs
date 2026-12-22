@@ -677,15 +677,30 @@ async fn content_mutations_hold_the_gate_or_the_fence_by_fleet_setting_and_bucke
             })
             .await
             .expect("store an enabling entry");
-        assert!(matches!(
-            enablement::complete_table_bucket_enablement(&context, &catalog, &fenced).await,
-            enablement::TableBucketEnablement::Pending(_)
-        ));
+        match enablement::complete_table_bucket_enablement(&context, &catalog, &fenced).await {
+            enablement::TableBucketEnablement::Pending(detail) => assert!(detail.contains("publication fence"), "{detail}"),
+            _ => panic!("activation must wait for the fenced write"),
+        }
         drop(write);
     }
     assert!(matches!(
         enablement::complete_table_bucket_enablement(&context, &catalog, &fenced).await,
         enablement::TableBucketEnablement::Active
+    ));
+
+    // An enabling entry whose marker is gone, as a cancelled or failed enable can leave, is never
+    // activated, because its drains waited for nothing.
+    let unmarked = anonymous_writable_bucket(&store, "enable-unmarked").await;
+    catalog
+        .ensure_table_bucket(crate::table_catalog::TableBucketEntry {
+            state: Enabling,
+            ..enablement::table_bucket_entry_from_metadata_marker(&unmarked)
+        })
+        .await
+        .expect("store an enabling entry");
+    assert!(matches!(
+        enablement::complete_table_bucket_enablement(&context, &catalog, &unmarked).await,
+        enablement::TableBucketEnablement::Inactive
     ));
 
     // A table bucket's write holds the fence and never the gate.
@@ -906,7 +921,7 @@ async fn failed_delete_restore_does_not_wait_for_ordinary_bucket_writes() {
     let (catalog, publication) = table_catalog_for(&store);
     let restored = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        enablement::restore_table_bucket_after_failed_delete(&catalog, &publication, store.as_ref(), &bucket),
+        enablement::restore_table_bucket_after_failed_delete(&catalog, &publication, store.as_ref(), &bucket, true),
     )
     .await
     .expect("the restore must not wait for ordinary-bucket writes")
