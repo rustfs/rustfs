@@ -144,6 +144,8 @@ impl Authorizer for EarlyAuthorizer {
 
 impl EarlyAuthorizer {
     async fn decide_route(&self, context: &GatewayRequestContext<'_>, request: &AuthzRequest<'_>) -> Decision {
+        // Some operations, including POST policies, defer authorization to the handler.
+        crate::server::gateway_stack::compatibility::observe(context, None);
         let operation = request.operation;
         let served = serves(self.table, operation)
             || metadata_listing::NAMES.contains(&operation)
