@@ -98,6 +98,8 @@ struct Window {
     /// A body took longer than [`LINGERING`] to leave.
     lingering: bool,
     trial_room: Option<TrialRoom>,
+    /// Budget of the last finished upload to the time that it took, 0 before one.
+    last_ratio: f64,
 }
 
 /// A higher limit on trial, after a window with the total rate `rate`.
@@ -282,6 +284,16 @@ impl Controller {
         if is_pending(self.failing_until, now) {
             return;
         }
+        // A connection takes a body in large pieces. With few uploads a window may
+        // hold one too many of them, which a whole upload evens out.
+        let ratio = if self.limit < START_LIMIT {
+            ratio.min(window.last_ratio)
+        } else {
+            ratio
+        };
+        if ratio < SLOW {
+            return;
+        }
         let current = self.limit as f64;
         if ratio >= FAST {
             // Room is left even if the link is full.
@@ -365,7 +377,8 @@ struct Upload {
     started: Instant,
     /// The connection first asked for the body.
     connected: OnceLock<Instant>,
-    /// Bytes that only fill the send buffer, and when they were gone.
+    /// Bytes that only fill the send buffer, and from when on the body tells of
+    /// the rate.
     filling: u64,
     filled: OnceLock<Instant>,
     sent: AtomicU64,
@@ -409,15 +422,22 @@ impl Upload {
 
     /// Count `bytes` as sent and return how many of them tell of the rate.
     fn record(&self, bytes: u64) -> u64 {
-        let after = self.sent.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let tells = self.filled.get().is_some();
-        if !tells && after >= self.filling && self.connected.get().is_some_and(|at| at.elapsed() >= LINGERING) {
-            self.filled.get_or_init(Instant::now);
+        let now = Instant::now();
+        let before = self.sent.fetch_add(bytes, Ordering::Relaxed);
+        let after = before + bytes;
+        if after >= self.filling {
+            // A pause that follows counts: it is how a slow link shows first.
+            self.filled
+                .get_or_init(|| self.connected.get().map_or(now, |connected| now.max(*connected + LINGERING)));
         }
         if after >= self.size {
             self.finish();
         }
-        if tells { bytes } else { 0 }
+        if self.filled.get().is_some_and(|filled| *filled <= now) {
+            after - before.max(self.filling)
+        } else {
+            0
+        }
     }
 
     fn is_unconnected(&self, now: Instant) -> bool {
@@ -712,6 +732,7 @@ impl EndpointUploadSlots {
                 unconnected: state.unconnected,
                 lingering: state.lingering,
                 trial_room,
+                last_ratio: state.last.map_or(0.0, |last| 1.0 / last.spent),
             };
             state.controller.observe(window, now);
             if state.controller.probe.is_some_and(|probe| probe.single) {
@@ -1049,7 +1070,9 @@ mod tests {
                 if share > 0.0 {
                     flow.meter.upload.connect();
                 }
-                if share > 0.0 && taken > before {
+                // The kernel asks for more once a third of the buffer has drained.
+                let wakes = (taken - before) as f64 >= self.buffer / 3.0 || taken == flow.size;
+                if share > 0.0 && taken > before && wakes {
                     let counted = flow.meter.upload.record(taken - before);
                     flow.meter.slots.sent.fetch_add(counted, Ordering::Relaxed);
                 }
@@ -1434,7 +1457,24 @@ mod tests {
             unconnected: false,
             lingering: true,
             trial_room: None,
+            last_ratio: f64::INFINITY,
         }
+    }
+
+    /// The kernel asks for more only after a good part of its buffer has drained.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_pause_of_a_connection_counts_towards_the_rate() {
+        let slots = slots(500);
+        let _slot = slots.acquire().await.expect("slot");
+        let meter = slots.start_upload(4 * MIB, budget(4 * MIB));
+        let upload = &meter.upload;
+        upload.connect();
+        assert_eq!(upload.record(MIB), 0, "a large buffer takes this at once");
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let sending = upload.sending(start, Instant::now());
+        assert!((sending - 9.75).abs() < 0.01, "held up for {sending} seconds");
+        assert_eq!(upload.record(MIB / 4), MIB / 4);
     }
 
     #[tokio::test]
