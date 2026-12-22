@@ -2039,11 +2039,11 @@ async fn matrix_mint_own_version_ids_readded_target_uploads_a_version_restored_b
 }
 
 /// Two versions with the same content, of which only the newer was
-/// replicated before the target was removed. In the full copy to the re-added
-/// target the older one, having no record, adopts the newer one's replica by
-/// content. The newer one must then not take the same replica through its
-/// former record: with two owners, a permanent delete of either source
-/// version would remove the replica of the other.
+/// replicated before the target was removed. The one replica matches the
+/// content of both and is recorded for the former ARN on the newer one. The
+/// older one must not take it, neither in the full copy to the re-added
+/// target nor when it is permanently deleted before that copy: with two
+/// owners, a delete of either source version removes the other's replica.
 #[tokio::test]
 async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_same_content_versions_apart() -> TestResult {
     init_logging();
@@ -2054,19 +2054,48 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_same_cont
 
     // Written before the bucket replicates: no status, no record.
     let key = "apart/same-content.bin";
+    let early_key = "apart/deleted-before-the-copy.bin";
     let unreplicated = fixture.put(key, 0x71).await?;
+    let early_unreplicated = fixture.put(early_key, 0x72).await?;
     let first_arn = fixture.add_target().await?;
-    fixture.put(key, 0x71).await?;
-    assert_eq!(
-        wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
-        "COMPLETED"
-    );
-    wait_until("the newer version replicated", || async {
-        Ok(fixture.target.stored_versions(&fixture.target_bucket, key).len() == 1)
-    })
-    .await?;
+    for (key, fill) in [(key, 0x71), (early_key, 0x72)] {
+        fixture.put(key, fill).await?;
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+            "COMPLETED"
+        );
+        wait_until("the newer version replicated", || async {
+            Ok(fixture.target.stored_versions(&fixture.target_bucket, key).len() == 1)
+        })
+        .await?;
+    }
+    let early_replica = fixture.target.stored_versions(&fixture.target_bucket, early_key);
 
     let second_arn = fixture.readd_target(&first_arn).await?;
+    let journaled = fixture.target.requests().len();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(early_key)
+        .version_id(&early_unreplicated)
+        .send()
+        .await?;
+    wait_until("the delete looked for a replica on the target", || async {
+        Ok(fixture
+            .target
+            .requests()
+            .iter()
+            .skip(journaled)
+            .any(|record| record.operation == FakeTargetOperation::ListObjectVersions))
+    })
+    .await?;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        fixture.target.stored_versions(&fixture.target_bucket, early_key),
+        early_replica,
+        "the surviving version must keep its replica"
+    );
+
     start_bucket_replication_reset(&fixture.env.rustfs, source_bucket).await?;
     wait_until("the full copy finished", || async {
         let status = get_replication_reset_status(&fixture.env.rustfs, source_bucket, &second_arn).await?;
