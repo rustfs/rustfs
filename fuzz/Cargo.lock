@@ -6000,6 +6000,7 @@ dependencies = [
  "quick-xml 0.43.0",
  "rustfs-common",
  "rustfs-concurrency",
+ "rustfs-data-usage",
  "rustfs-ecstore",
  "rustfs-filemeta",
  "rustfs-heal",

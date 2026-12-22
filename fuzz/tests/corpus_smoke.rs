@@ -51,6 +51,11 @@ fn replay_checked_in_corpus(target: &str, exercise: fn(&[u8])) {
 }
 
 #[test]
+fn smoke_fuzz_usage_observation() {
+    replay_checked_in_corpus("fuzz_usage_observation", rustfs_fuzz::fuzz_usage_observation);
+}
+
+#[test]
 fn smoke_fuzz_compression_stream() {
     replay_checked_in_corpus("fuzz_compression_stream", rustfs_fuzz::fuzz_compression_stream);
 }
