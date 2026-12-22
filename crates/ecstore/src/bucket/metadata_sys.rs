@@ -423,6 +423,9 @@ pub fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, 
         if api.endpoints().get_nodes().len() >= 16 {
             let sys = bucket_metadata_sys_of(&api.ctx)?;
             let sys = sys.read().await.clone();
+            // A lazy load in flight may have read the metadata before this reload's change, so
+            // wait for it: once it has published, the authoritative reload below replaces it.
+            let load_guard = sys.lazy_load_lock(bucket).lock_owned().await;
             let is_cached = sys.metadata_map.read().await.contains_key(bucket);
             if !is_cached {
                 sys.revoke_pending_bucket_creation(bucket).await;
@@ -431,6 +434,7 @@ pub fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, 
                 api.ctx.bucket_validation_caches.invalidate(bucket);
                 return Ok(());
             }
+            drop(load_guard);
         }
         let namespace_lock = api.new_ns_lock(bucket, bucket).await?;
         let namespace_guard = namespace_lock

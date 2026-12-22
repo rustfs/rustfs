@@ -5802,7 +5802,7 @@ where
         let Some((mut entry, etag)) = self.read_table_bucket_with_etag_unlocked(table_bucket).await? else {
             return Ok(false);
         };
-        if entry.state != TableCatalogEntryState::Enabling || expected_version.is_some_and(|expected| expected != etag) {
+        if entry.state != TableCatalogEntryState::Enabling || expected_version != Some(etag.as_str()) {
             return Ok(false);
         }
         entry.state = TableCatalogEntryState::Active;

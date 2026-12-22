@@ -658,6 +658,36 @@ async fn content_mutations_hold_the_gate_or_the_fence_by_fleet_setting_and_bucke
         assert!(!store.table_bucket_enabled(&bucket).await.expect("read table marker"));
     }
 
+    // A node that admits ordinary writes under the fence may hold one it admitted before it
+    // reloaded the marker; activation takes the fence exclusively, so it waits for that write.
+    let fenced = anonymous_writable_bucket(&store, "enable-fenced").await;
+    let (catalog, _) = table_catalog_for(&store);
+    let context = TableBucketEnablementContext::for_test(Arc::clone(&store), false);
+    {
+        let _fleet = crate::storage::authorization::ordinary_bucket_write_gate_for_test(false);
+        let (write, admitted) = admit_write(&server_ctx, &fenced, "object").await;
+        admitted.expect("an ordinary bucket admits the write");
+        enablement::enable_table_bucket_marker(store.as_ref(), &fenced)
+            .await
+            .expect("publish the table marker");
+        catalog
+            .ensure_table_bucket(crate::table_catalog::TableBucketEntry {
+                state: Enabling,
+                ..enablement::table_bucket_entry_from_metadata_marker(&fenced)
+            })
+            .await
+            .expect("store an enabling entry");
+        assert!(matches!(
+            enablement::complete_table_bucket_enablement(&context, &catalog, &fenced).await,
+            enablement::TableBucketEnablement::Pending(_)
+        ));
+        drop(write);
+    }
+    assert!(matches!(
+        enablement::complete_table_bucket_enablement(&context, &catalog, &fenced).await,
+        enablement::TableBucketEnablement::Active
+    ));
+
     // A table bucket's write holds the fence and never the gate.
     enablement::enable_table_bucket_marker(store.as_ref(), &bucket)
         .await
@@ -765,68 +795,79 @@ async fn cancelled_enablement_never_activates_a_later_one_before_its_own_drain()
         crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
     );
     let (catalog, _) = table_catalog_for(&store);
-    for cleanup in [false, true] {
-        let bucket = anonymous_writable_bucket(&store, "enable-cancel").await;
-        let (first, admitted) = admit_write(&server_ctx, &bucket, "object").await;
-        admitted.expect("an ordinary bucket admits the write");
-        assert!(
-            enable(&context, &store, &bucket)
-                .await
-                .expect("pending enablement")
-                .enablement_pending
-        );
-        let stale = catalog
-            .get_table_bucket_versioned(&bucket)
+    let bucket = anonymous_writable_bucket(&store, "enable-cancel").await;
+    let (first, admitted) = admit_write(&server_ctx, &bucket, "object").await;
+    admitted.expect("an ordinary bucket admits the write");
+    assert!(
+        enable(&context, &store, &bucket)
             .await
-            .expect("read entry")
-            .expect("entry")
-            .1;
-
-        // A failed delete reactivates its entry without a drain, so delete refuses a pending bucket.
-        let err = enablement::retire_table_bucket_entry_for_delete(
-            &catalog,
-            &TestPublication::preauthorized(backend.clone()),
-            store.as_ref(),
-            &bucket,
-        )
+            .expect("pending enablement")
+            .enablement_pending
+    );
+    let stale = catalog
+        .get_table_bucket_versioned(&bucket)
         .await
-        .expect_err("delete must refuse a pending table bucket");
-        assert!(err.to_string().contains("still being enabled"), "{err}");
+        .expect("read entry")
+        .expect("entry")
+        .1;
 
-        // Disable, with or without cleanup, cancels the enablement and clears the marker.
-        let disabled = if cleanup {
-            let publication = TestPublication::trusted(backend.clone());
-            enablement::cleanup_empty_table_bucket_response(&configured, &publication, store.as_ref(), &bucket).await
-        } else {
-            let publication = TestPublication::preauthorized(backend.clone());
-            enablement::disable_table_bucket_response(&configured, &publication, store.as_ref(), &bucket).await
-        };
-        assert!(!disabled.expect("disable a pending table bucket").enabled);
-        assert!(!store.table_bucket_enabled(&bucket).await.expect("read table marker"));
+    // A failed delete reactivates its entry without a drain, so neither delete takes a pending
+    // bucket, and cleanup, which does not drain either, refuses it too.
+    let err = enablement::retire_table_bucket_entry_for_delete(
+        &catalog,
+        &TestPublication::preauthorized(backend.clone()),
+        store.as_ref(),
+        &bucket,
+    )
+    .await
+    .expect_err("delete must refuse a pending table bucket");
+    assert!(err.to_string().contains("still being enabled"), "{err}");
+    enablement::refuse_bucket_delete_while_enabling(Arc::clone(&store), &bucket)
+        .await
+        .expect_err("S3 DeleteBucket must refuse a pending table bucket");
+    enablement::cleanup_empty_table_bucket_response(
+        &configured,
+        &TestPublication::trusted(backend.clone()),
+        store.as_ref(),
+        &bucket,
+    )
+    .await
+    .expect_err("cleanup must refuse a pending table bucket");
 
-        // A write admitted while the bucket has no marker, then two concurrent enablements.
-        let (second, admitted) = admit_write(&server_ctx, &bucket, "object").await;
-        admitted.expect("an ordinary bucket admits the write");
-        drop(first);
-        let (a, b) = tokio::join!(enable(&context, &store, &bucket), enable(&context, &store, &bucket));
-        assert!(a.expect("enable").enablement_pending && b.expect("enable").enablement_pending);
+    // Disable cancels the enablement and clears the marker.
+    let disabled = enablement::disable_table_bucket_response(
+        &configured,
+        &TestPublication::preauthorized(backend.clone()),
+        store.as_ref(),
+        &bucket,
+    )
+    .await
+    .expect("disable a pending table bucket");
+    assert!(!disabled.enabled);
+    assert!(!store.table_bucket_enabled(&bucket).await.expect("read table marker"));
 
-        // A completion that drained for the cancelled enablement must not activate this one,
-        // and no completer does while the second write may still publish.
-        assert!(
-            !catalog
-                .activate_enabling_table_bucket(&bucket, stale.as_deref())
-                .await
-                .expect("activation attempt")
-        );
-        assert!(matches!(
-            enablement::complete_table_bucket_enablement(&context, &catalog, &bucket).await,
-            enablement::TableBucketEnablement::Pending(_)
-        ));
-        assert_eq!(entry_state(&catalog, &bucket).await, Some(Enabling), "cleanup: {cleanup}");
-        drop(second);
-        wait_for_entry_state(&catalog, &bucket, Active).await;
-    }
+    // A write admitted while the bucket has no marker, then two concurrent enablements.
+    let (second, admitted) = admit_write(&server_ctx, &bucket, "object").await;
+    admitted.expect("an ordinary bucket admits the write");
+    drop(first);
+    let (a, b) = tokio::join!(enable(&context, &store, &bucket), enable(&context, &store, &bucket));
+    assert!(a.expect("enable").enablement_pending && b.expect("enable").enablement_pending);
+
+    // A completion that drained for the cancelled enablement must not activate this one,
+    // and no completer does while the second write may still publish.
+    assert!(
+        !catalog
+            .activate_enabling_table_bucket(&bucket, stale.as_deref())
+            .await
+            .expect("activation attempt")
+    );
+    assert!(matches!(
+        enablement::complete_table_bucket_enablement(&context, &catalog, &bucket).await,
+        enablement::TableBucketEnablement::Pending(_)
+    ));
+    assert_eq!(entry_state(&catalog, &bucket).await, Some(Enabling));
+    drop(second);
+    wait_for_entry_state(&catalog, &bucket, Active).await;
 }
 
 #[tokio::test]

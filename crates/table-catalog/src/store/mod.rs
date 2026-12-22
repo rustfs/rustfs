@@ -199,24 +199,17 @@ pub trait TableCatalogStore: Send + Sync {
     }
 
     /// Turns an `Enabling` table-bucket entry `Active`, only while it is still the entry version
-    /// `expected_version` read before the drain. Returns whether this call activated it: `false`
-    /// when the entry is missing, retired, already active, or was written again in the meantime.
+    /// `expected_version` read before the drain, in one conditional write. Returns whether this
+    /// call activated it: `false` when the entry is missing, retired, already active, or was
+    /// written again in the meantime. Stores without conditional writes cannot activate.
     async fn activate_enabling_table_bucket(
         &self,
         table_bucket: &str,
-        expected_version: Option<&str>,
+        _expected_version: Option<&str>,
     ) -> TableCatalogStoreResult<bool> {
-        let Some((mut entry, version)) = self.get_table_bucket_versioned(table_bucket).await? else {
-            return Ok(false);
-        };
-        if entry.state != TableCatalogEntryState::Enabling
-            || (expected_version.is_some() && version.as_deref() != expected_version)
-        {
-            return Ok(false);
-        }
-        entry.state = TableCatalogEntryState::Active;
-        self.put_table_bucket(entry).await?;
-        Ok(true)
+        Err(TableCatalogStoreError::Unsupported(format!(
+            "table bucket {table_bucket} needs a catalog store with conditional activation"
+        )))
     }
 
     /// Persists an inactive entry only when no namespace or retained resource exists,
