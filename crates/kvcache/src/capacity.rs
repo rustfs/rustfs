@@ -112,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn statvfs_reports_the_filesystem_of_a_directory() {
+    fn filesystem_usage_reports_the_filesystem_of_a_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         let usage = StatvfsFs.usage(dir.path()).expect("query filesystem capacity");
         assert!(usage.total_bytes > 0);

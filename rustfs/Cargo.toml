@@ -86,7 +86,8 @@ m-compatible = ["rustfs-ecstore/m-compatible", "rustfs-sse/m-compatible"]
 # Registers the node-local, non-durable `memory` bucket engine (tests and
 # benchmarks of the bucket engine framework; single-node deployments only).
 bucket-engine-memory = []
-# Registers the `kv-cache` bucket engine (rustfs-kvcache store core).
+# Registers the `kv-cache` bucket engine in default and full builds.
+# With --no-default-features, omit both bucket-engines and full to exclude it.
 bucket-engines = ["dep:rustfs-kvcache"]
 # Linux-only cuObject S3-over-RDMA GET into client (GPU) memory; needs libcuobjserver.
 cuobject = ["dep:rustfs-cuobject", "rustfs-cuobject/server"]

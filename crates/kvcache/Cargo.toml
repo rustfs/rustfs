@@ -36,8 +36,10 @@ parking_lot.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc.workspace = true
 rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 rustfs-utils = { workspace = true, features = ["os"] }
