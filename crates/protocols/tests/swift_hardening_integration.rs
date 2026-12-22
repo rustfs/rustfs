@@ -57,7 +57,7 @@ use tokio::sync::Barrier;
 use tower::ServiceExt;
 
 mod ecstore_test_compat;
-use ecstore_test_compat::{invalidate_data_usage_snapshot_cache, store_data_usage_in_backend};
+use ecstore_test_compat::{ObjectOptions, PutObjReader, invalidate_data_usage_snapshot_cache, store_data_usage_in_backend};
 
 fn keystone_credentials(project_id: &str) -> Credentials {
     let mut claims = HashMap::new();
@@ -236,6 +236,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             "quota-copy-dst",
             "quota-copy-overwrite",
             "acl-settings",
+            "copy-records",
             "acl-readonly",
             "acl-writable",
             "acl-user-scoped",
@@ -259,6 +260,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
         Box::pin(scenario_slo_put_atomic_two_object_quota(&account, &creds)).await;
         Box::pin(scenario_dlo_register_quota(&account, &creds)).await;
         Box::pin(scenario_copy_object_destination_quota(&account, &creds)).await;
+        Box::pin(scenario_copy_object_drops_source_replication_history(&env, project_id, &account, &creds)).await;
         Box::pin(ghsa_q8f2_container_and_account_mutations(project_id, &account)).await;
         Box::pin(ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id, &account, &creds)).await;
         Box::pin(ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id, &account, &creds)).await;
@@ -683,6 +685,63 @@ async fn scenario_dlo_register_quota(account: &str, creds: &Credentials) {
     .await
     .expect_err("second DLO registration must exceed count=1 quota");
     assert!(matches!(err, SwiftError::RequestEntityTooLarge(_)));
+}
+
+/// A Swift COPY writes a new object. The source's replication status and the
+/// version ids a target assigned to it belong to the source's replica.
+async fn scenario_copy_object_drops_source_replication_history(
+    env: &TestECStoreEnv,
+    project_id: &str,
+    account: &str,
+    creds: &Credentials,
+) {
+    use rustfs_storage_api::{ObjectIO as _, ObjectOperations as _};
+    use rustfs_utils::http::{
+        SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX, contains_key_str, insert_str,
+    };
+
+    const ARN: &str = "arn:rustfs:replication::target-1:bucket";
+    let bucket = ContainerMapper::default().swift_to_s3_bucket("copy-records", project_id);
+    let target_version = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{ARN}");
+    let mut user_defined = HashMap::from([("x-amz-meta-owner".to_string(), "source".to_string())]);
+    insert_str(&mut user_defined, SUFFIX_REPLICATION_STATUS, format!("{ARN}=COMPLETED;"));
+    insert_str(&mut user_defined, &target_version, "assigned-by-target".to_string());
+    env.ecstore
+        .put_object(
+            &bucket,
+            "source.bin",
+            &mut PutObjReader::from_vec(vec![0x33u8; 64]),
+            &ObjectOptions {
+                user_defined,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed replicated source");
+
+    for destination in ["copied.bin", "source.bin"] {
+        copy_object(
+            account,
+            "copy-records",
+            "source.bin",
+            account,
+            "copy-records",
+            destination,
+            creds,
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("COPY replicated source");
+        let copied = env
+            .ecstore
+            .get_object_info(&bucket, destination, &ObjectOptions::default())
+            .await
+            .expect("stat copied object");
+        assert_eq!(copied.user_defined.get("x-amz-meta-owner").map(String::as_str), Some("source"));
+        for suffix in [SUFFIX_REPLICATION_STATUS, target_version.as_str()] {
+            assert!(!contains_key_str(&copied.user_defined, suffix), "{destination} inherited {suffix}");
+        }
+    }
 }
 
 async fn scenario_copy_object_destination_quota(account: &str, creds: &Credentials) {
