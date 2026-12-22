@@ -282,7 +282,7 @@ fn strip_api_prefix_from_request<B>(req: &mut HttpRequest<B>, strip: impl FnOnce
         ApiPathMatch::Strip(remainder) => rewrite_console_api_prefixed_uri(req.uri(), remainder),
     };
     let Some(rewritten) = rewritten else {
-        return true;
+        return false;
     };
     *req.uri_mut() = rewritten;
     true
@@ -2333,6 +2333,14 @@ pub(in crate::server) mod tests {
         for uri in ["/%70/b/k", "/p%2Fb/k", "/%70", "/%70/?x=1"] {
             assert_eq!(strip_request(uri), (uri.to_string(), false), "{uri}");
         }
+    }
+
+    #[test]
+    fn console_api_prefix_fails_closed_when_rewritten_uri_is_invalid() {
+        let mut request = Request::builder().uri("/p/b/k").body(()).expect("request");
+        let accepted = strip_api_prefix_from_request(&mut request, |_| ApiPathMatch::Strip("bad path with spaces"));
+        assert!(!accepted, "an invalid rewritten URI must fail closed");
+        assert_eq!(request.uri().to_string(), "/p/b/k");
     }
 
     #[test]

@@ -31,9 +31,7 @@ use crate::auth::{check_key_valid, constant_time_eq, get_session_token, reject_u
 use crate::license::license_check;
 #[cfg(test)]
 use crate::server::is_table_catalog_path;
-use crate::server::{
-    ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, console_api_prefix, is_control_plane_route, is_sts_query_request,
-};
+use crate::server::{ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, is_control_plane_route, is_sts_query_request};
 use futures::future::BoxFuture;
 use http::HeaderValue;
 use http::header::HeaderName;
@@ -499,29 +497,7 @@ fn build_object_lambda_source_url(req: &RequestEnvelope) -> S3Result<String> {
         OffsetDateTime::now_utc(),
     );
 
-    let source_uri = object_lambda_source_uri_with_prefix(presigned.uri(), console_api_prefix())?;
-    Ok(source_uri.to_string())
-}
-
-// The webhook fetches the public URL through the external prefix, while the signature stays bound
-// to the unprefixed path RustFS routes after removing the prefix.
-fn object_lambda_source_uri_with_prefix(uri: &Uri, api_prefix: Option<&str>) -> S3Result<Uri> {
-    let Some(api_prefix) = api_prefix else {
-        return Ok(uri.clone());
-    };
-    let path = format!("{api_prefix}{}", uri.path());
-    let path_and_query = match uri.query() {
-        Some(query) => format!("{path}?{query}"),
-        None => path,
-    };
-    let mut parts = uri.clone().into_parts();
-    parts.path_and_query = Some(
-        path_and_query
-            .parse()
-            .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "failed to construct object lambda source URL"))?,
-    );
-    Uri::from_parts(parts)
-        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidRequest, "failed to construct object lambda source URL"))
+    Ok(presigned.uri().to_string())
 }
 
 fn build_object_lambda_event_payload(
@@ -2223,22 +2199,6 @@ mod tests {
         assert_eq!(expires, Some(3600));
         assert_eq!(query_pairs.get("X-Amz-Algorithm").map(|value| value.as_ref()), Some("AWS4-HMAC-SHA256"));
         assert!(query_pairs.contains_key("X-Amz-Signature"));
-    }
-
-    #[test]
-    fn ghsa_whc2_object_lambda_source_url_carries_console_api_prefix() {
-        let uri: Uri = "https://s3.example.test:9443/demo-bucket/a%20b/file.txt?versionId=v1"
-            .parse()
-            .expect("source uri");
-        let prefixed = super::object_lambda_source_uri_with_prefix(&uri, Some("/tools/rustfs/api")).expect("prefixed source uri");
-        assert_eq!(
-            prefixed.to_string(),
-            "https://s3.example.test:9443/tools/rustfs/api/demo-bucket/a%20b/file.txt?versionId=v1"
-        );
-        assert_eq!(
-            super::object_lambda_source_uri_with_prefix(&uri, None).expect("unprefixed source uri"),
-            uri
-        );
     }
 
     #[test]

@@ -125,6 +125,12 @@ fn classify_console_api_path<'a>(path: &'a str, api_prefix: &str, console_prefix
     if encoded_prefix_variant(path, api_prefix, console_prefix) {
         return ApiPathMatch::Reject;
     }
+    if has_path_prefix(path, api_prefix)
+        && !has_path_prefix(path, console_prefix)
+        && path.strip_prefix(api_prefix).unwrap_or_default().starts_with("//")
+    {
+        return ApiPathMatch::Reject;
+    }
     match strip_prefix_except(path, api_prefix, console_prefix) {
         Some(remainder) => ApiPathMatch::Strip(remainder),
         None => ApiPathMatch::PassThrough,
@@ -136,7 +142,7 @@ fn strip_prefix_except<'a>(path: &'a str, api_prefix: &str, console_prefix: &str
         return None;
     }
     let remainder = path.strip_prefix(api_prefix)?;
-    if is_internode_path(remainder) {
+    if remainder.starts_with("//") || has_path_prefix(remainder, console_prefix) || is_internode_path(remainder) {
         return None;
     }
     Some(remainder)
@@ -165,6 +171,12 @@ fn encoded_prefix_variant(path: &str, api_prefix: &str, console_prefix: &str) ->
     // The plain form of an internode path passes through unstripped, so its encoded form must not be stripped either.
     let raw_remainder = path.strip_prefix(api_prefix).unwrap_or_default();
     let decoded_remainder = decoded.strip_prefix(api_prefix).unwrap_or_default();
+    if raw_remainder.starts_with("//") || decoded_remainder.starts_with("//") {
+        return true;
+    }
+    if has_path_prefix(decoded_remainder, console_prefix) && !has_path_prefix(raw_remainder, console_prefix) {
+        return true;
+    }
     is_internode_path(decoded_remainder) && !is_internode_path(raw_remainder)
 }
 
@@ -495,6 +507,15 @@ mod console_prefix_tests {
         assert_eq!(strip("/tools/rustfs/apix/bucket"), None);
         assert_eq!(strip("/bucket/key"), None);
         assert_eq!(strip("/health"), None);
+
+        let sibling = |path| strip_prefix_except(path, "/api", "/console");
+        assert_eq!(
+            sibling("/api/console/x"),
+            None,
+            "sibling console prefix must not be stripped under the API prefix"
+        );
+        assert_eq!(sibling("/api//bucket/key"), None, "double slash after the API prefix is not stripped");
+        assert_eq!(sibling("/api/bucket/key"), Some("/bucket/key"));
     }
 
     #[test]
@@ -537,6 +558,11 @@ mod console_prefix_tests {
             "/tools/rustfs/api/node_service.ScannerControlService%2FScannerScopedDirtyUsageAck",
             "/tools/rustfs/api/node_service.TierMutationControl%53ervice/PrepareTierMutation",
             "/tools/rustfs/api/rustfs/%70eer/health",
+            "/tools/rustfs/api//bucket/key",
+            "/tools/rustfs/api//rustfs/rpc/read_file",
+            "/tools/rustfs/api//rustfs/console/x",
+            "/tools/rustfs/api/%2Frustfs/rpc/read_file",
+            "/tools/rustfs/api/%2F%2Fbucket/key",
         ] {
             assert_eq!(classify(path), ApiPathMatch::Reject, "{path}");
         }
@@ -552,6 +578,25 @@ mod console_prefix_tests {
             assert_eq!(classify(path), ApiPathMatch::PassThrough, "{path}");
         }
         assert_eq!(classify("/tools/rustfs/api/rustfs/rpc/x"), ApiPathMatch::PassThrough);
+    }
+
+    #[test]
+    fn classify_console_api_path_rejects_double_slash_and_keeps_sibling_console_prefix() {
+        let classify = |path| classify_console_api_path(path, "/api", "/console");
+        for path in [
+            "/api//bucket/key",
+            "/api//rustfs/rpc/read_file",
+            "/api//console/x",
+            "/api/%2Frustfs/rpc/read_file",
+            "/api/%2F%2Fbucket/key",
+            "/api/%2Fconsole/x",
+            "/api/%63onsole/x",
+        ] {
+            assert_eq!(classify(path), ApiPathMatch::Reject, "{path}");
+        }
+        assert_eq!(classify("/api/console/x"), ApiPathMatch::PassThrough);
+        assert_eq!(classify("/console/x"), ApiPathMatch::PassThrough);
+        assert_eq!(classify("/api/bucket/key"), ApiPathMatch::Strip("/bucket/key"));
     }
 
     #[test]

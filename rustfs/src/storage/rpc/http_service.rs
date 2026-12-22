@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::server::RPC_PREFIX;
+use crate::server::{RPC_PREFIX, has_path_prefix};
 use crate::storage::request_context::spawn_traced;
 use crate::storage::storage_api::rpc_consumer::http_service::{
     BackgroundPipeWriter, BackgroundReaderStream, DEFAULT_READ_BUFFER_SIZE, DeleteOptions, DiskStore,
@@ -710,7 +710,7 @@ where
 }
 
 fn is_internode_rpc_path(path: &str) -> bool {
-    path.starts_with(RPC_PREFIX)
+    has_path_prefix(path, RPC_PREFIX)
 }
 
 async fn handle_internode_rpc(
@@ -3731,9 +3731,11 @@ mod tests {
 
     #[test]
     fn internode_rpc_path_matches_rpc_prefix() {
+        assert!(is_internode_rpc_path("/rustfs/rpc"));
         assert!(is_internode_rpc_path("/rustfs/rpc/read_file_stream"));
         assert!(is_internode_rpc_path("/rustfs/rpc/walk_dir"));
         assert!(is_internode_rpc_path("/rustfs/rpc/ns_scanner"));
+        assert!(!is_internode_rpc_path("/rustfs/rpcx/k"));
         assert!(!is_internode_rpc_path("/rustfs/admin/v3/info"));
     }
 

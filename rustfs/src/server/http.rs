@@ -2234,6 +2234,10 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
     span
 }
 
+fn console_api_prefix_layer(is_console: bool) -> Option<ApiPrefixLayer> {
+    (is_console && crate::server::console_api_prefix().is_some()).then_some(ApiPrefixLayer)
+}
+
 // Keep TCP and QUIC on the same external request stack. A macro preserves the
 // concrete Tower types for each streaming request body without boxing TCP.
 macro_rules! external_service_stack {
@@ -2277,8 +2281,10 @@ macro_rules! external_service_stack {
                 }
                 request
             })
-            // Only present with RUSTFS_CONSOLE_API_PREFIX; must precede every layer that reads the path.
-            .option_layer(crate::server::console_api_prefix().map(|_| ApiPrefixLayer))
+            // Only present on the Console listener with RUSTFS_CONSOLE_API_PREFIX;
+            // must precede every layer that reads the path. The S3 listener must
+            // never strip a console API prefix from S3 keys or presigned URLs.
+            .option_layer(console_api_prefix_layer(is_console))
             .layer(ExternalRequestContextLayer::new(is_console))
             .layer(StsQueryApiCompatLayer)
             .layer(EmptyBodyContentLengthCompatLayer)
@@ -3672,7 +3678,7 @@ fn process_connection(
             //  2. AddExtensionLayer<SocketAddr>           — per-connection raw socket addr (TrustedProxy)
             //  3. TrustedProxyLayer                       — conditional, parses X-Forwarded-For
             //  4. MapRequest                              — HTTP/3 forwarded-proto normalization
-            //  5. ApiPrefixLayer                          — conditional, strips RUSTFS_CONSOLE_API_PREFIX before routing and signature verification
+            //  5. ApiPrefixLayer                          — Console listener only when configured, strips RUSTFS_CONSOLE_API_PREFIX before routing and signature verification
             //  6. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
             //  7. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
             //  8. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
@@ -8169,6 +8175,38 @@ mod tests {
         let span = make_http_trace_span(&request);
 
         assert!(span.is_disabled());
+    }
+
+    #[test]
+    fn console_api_prefix_layer_is_mounted_only_on_console_listener() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_CONSOLE_API_PREFIX_GATING_PROCESS";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["console_api_prefix_layer_is_mounted_only_on_console_listener", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated console API prefix gating test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert!(crate::server::console_api_prefix().is_some());
+        assert!(
+            super::console_api_prefix_layer(true).is_some(),
+            "the Console listener must install ApiPrefixLayer when configured"
+        );
+        assert!(
+            super::console_api_prefix_layer(false).is_none(),
+            "the S3 listener must never install ApiPrefixLayer"
+        );
     }
 
     #[test]
