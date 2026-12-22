@@ -200,11 +200,52 @@ pub(crate) async fn read_config_revision<S: ScannerObjectIO>(store: Arc<S>, path
     }
 }
 
+/// Walk-scoped receipts of backup bundle pages already verified or written during
+/// the current `DataUsageCacheRevisions` lineage. A fresh `load_with_revisions`
+/// starts empty so cold backup damage is still verified and repaired once, while
+/// repeated periodic checkpoints on an active walk stage only delta pages.
+type VerifiedBundleSet = Option<(uuid::Uuid, HashSet<[u8; 32]>)>;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VerifiedBackupPages(Arc<std::sync::Mutex<VerifiedBundleSet>>);
+
+impl Eq for VerifiedBackupPages {}
+
+impl PartialEq for VerifiedBackupPages {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl VerifiedBackupPages {
+    pub(crate) fn contains(&self, bundle: uuid::Uuid, key: &[u8; 32]) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|(active_bundle, keys)| *active_bundle == bundle && keys.contains(key))
+    }
+
+    pub(crate) fn record(&self, bundle: uuid::Uuid, key: [u8; 32]) {
+        let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some((active_bundle, keys)) if *active_bundle == bundle => {
+                keys.insert(key);
+            }
+            _ => {
+                *guard = Some((bundle, HashSet::from([key])));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq)]
 pub(crate) struct DataUsageCacheRevisions {
     main: DataUsageCacheRevision,
     backup: Option<DataUsageCacheRevision>,
     damaged_pages: DamagedPages,
+    verified_backup_pages: VerifiedBackupPages,
+    backup_retry_not_before: Option<Instant>,
 }
 
 // Admissions compare CAS tokens. A reader's local repair hint does not
@@ -1089,6 +1130,8 @@ pub struct DataUsageCacheInfo {
     pub replication: Option<Arc<ReplicationConfig>>,
     #[serde(default)]
     pub failed_objects: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub orphan_erasure_objects: HashMap<String, u64>,
     #[serde(default)]
     pub scan_resume_after: Option<String>,
     #[serde(default)]
@@ -1223,7 +1266,8 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(!self.scan_bucket_incarnations.is_empty())
             + usize::from(self.scan_bucket_service.is_some())
             + usize::from(!self.scan_bucket_observations.is_empty())
-            + usize::from(!self.scan_bucket_value_origins.is_empty());
+            + usize::from(!self.scan_bucket_value_origins.is_empty())
+            + usize::from(!self.orphan_erasure_objects.is_empty());
         let mut state = serializer.serialize_map(Some(field_count))?;
         state.serialize_entry("name", &self.name)?;
         state.serialize_entry("next_cycle", &self.next_cycle)?;
@@ -1318,6 +1362,9 @@ impl Serialize for DataUsageCacheInfo {
         }
         if let Some(origin) = self.scan_mutation_origin {
             state.serialize_entry("scan_mutation_origin", &origin)?;
+        }
+        if !self.orphan_erasure_objects.is_empty() {
+            state.serialize_entry("orphan_erasure_objects", &self.orphan_erasure_objects)?;
         }
         state.end()
     }
@@ -2531,6 +2578,8 @@ impl DataUsageCache {
 
 mod display_progress;
 mod persistence;
+#[cfg(feature = "fuzzing")]
+pub(crate) use persistence::fuzz_usage_cache_pages;
 mod source_tree;
 
 #[derive(Default, Clone)]

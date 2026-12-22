@@ -1408,6 +1408,23 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(TableCatalogStoreError::Conflict("maintenance dispatch lease changed".into()));
             }
             let prior_dispatch_jobs = self.maintenance_prior_dispatch_jobs(&job.job).await?;
+            self.lock_recovery_dispatch_set(lease, &job.job, lifecycle_owner, prior_dispatch_jobs)
+                .await
+        })
+    }
+
+    async fn lock_recovery_dispatch_set(
+        &self,
+        lease: &VectorMaintenanceLeaseToken,
+        job: &VectorMaintenanceJobV1,
+        lifecycle_owner: Arc<BucketIncarnationFenceGuard>,
+        mut prior_dispatch_jobs: BTreeSet<Uuid>,
+    ) -> TableCatalogStoreResult<VectorMaintenanceDispatchGuard> {
+        // A competing recovery may finish a target while we wait for its
+        // dispatch owner. Rebuild the entire ordered lock set before any
+        // side effect. Never extend a held set out of order.
+        let mut retries = 2;
+        let (dispatch_owner, prior_dispatch_owners) = loop {
             let mut ordered = prior_dispatch_jobs.clone();
             ordered.insert(lease.job_id);
             let mut prior_dispatch_owners = Vec::new();
@@ -1430,24 +1447,31 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     prior_dispatch_owners.extend(owners);
                 }
             }
-            if self.maintenance_prior_dispatch_jobs(&job.job).await? != prior_dispatch_jobs {
+            let observed = self.maintenance_prior_dispatch_jobs(job).await?;
+            if observed == prior_dispatch_jobs {
+                break (dispatch_owner, prior_dispatch_owners);
+            }
+            if retries == 0 {
                 return Err(TableCatalogStoreError::Conflict("maintenance recovery dispatch set changed".into()));
             }
-            let dispatch_owner = dispatch_owner.ok_or_else(|| maintenance_error("maintenance dispatch owner missing"))?;
-            let guard = VectorMaintenanceDispatchGuard {
-                inner: Arc::new(VectorMaintenanceDispatchInner {
-                    owner: self.vector_owner.clone(),
-                    lease: lease.clone(),
-                    lifecycle_owner,
-                    dispatch_owner,
-                    prior_dispatch_owners,
-                    prior_dispatch_jobs,
-                }),
-            };
-            self.check_vector_maintenance_lease(&guard).await?;
-            Ok(guard)
-        })
+            retries -= 1;
+            prior_dispatch_jobs = observed;
+        };
+        let dispatch_owner = dispatch_owner.ok_or_else(|| maintenance_error("maintenance dispatch owner missing"))?;
+        let guard = VectorMaintenanceDispatchGuard {
+            inner: Arc::new(VectorMaintenanceDispatchInner {
+                owner: self.vector_owner.clone(),
+                lease: lease.clone(),
+                lifecycle_owner,
+                dispatch_owner,
+                prior_dispatch_owners,
+                prior_dispatch_jobs,
+            }),
+        };
+        self.check_vector_maintenance_lease(&guard).await?;
+        Ok(guard)
     }
+
     pub fn read_vector_maintenance_job_with_guard<'a>(
         &'a self,
         guard: &'a VectorMaintenanceDispatchGuard,

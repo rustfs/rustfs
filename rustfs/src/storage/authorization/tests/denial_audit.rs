@@ -71,6 +71,14 @@ fn denial_request(request_id: &str, authenticated: bool) -> RequestEnvelope {
         .build()
 }
 
+fn denial_request_with_principal(request_id: &str, access_key: &str, parent_user: &str) -> RequestEnvelope {
+    let mut envelope = denial_request(request_id, true);
+    let cred = envelope.req_info_mut().unwrap().cred.as_mut().unwrap();
+    cred.access_key = access_key.to_owned();
+    cred.parent_user = parent_user.to_owned();
+    envelope
+}
+
 fn denial_context(auditor: &DenialAuditor, quiet: bool) -> DenialContext<'_> {
     DenialContext {
         quiet,
@@ -216,6 +224,64 @@ fn anonymous_denials_are_limited_separately_from_authenticated_ones() {
     let count = |id: &str| entries.iter().filter(|entry| entry.request_id.as_deref() == Some(id)).count();
     assert_eq!(count("denial-anonymous"), 1);
     assert_eq!(count("denial-authenticated"), 5);
+}
+
+/// STS sessions sign with distinct access keys but belong to one durable parent user, so
+/// rotating sessions shares that parent's bucket and reports the combined suppressed count.
+#[test]
+fn sts_sessions_under_one_parent_share_the_denial_budget_and_suppressed_count() {
+    let captured: CapturedAudit = Arc::default();
+    let sink = Arc::clone(&captured);
+    let t0 = Instant::now();
+    let now = Arc::new(Mutex::new(t0));
+    let clock = Arc::clone(&now);
+    let auditor = DenialAuditor::new(
+        DenialRateLimiter::new(1, 1, t0),
+        || true,
+        move |_, entry| sink.lock().unwrap().push(entry),
+    )
+    .with_clock(move || *clock.lock().unwrap());
+
+    let sessions: Vec<_> = (0..25)
+        .map(|index| denial_request_with_principal(&format!("sts-{index}"), &format!("session-{index}"), "durable-user"))
+        .collect();
+    for session in &sessions {
+        let _ = denial_context(&auditor, false).deny(session, "no_policy_allows_action", GET_OBJECT);
+    }
+    *now.lock().unwrap() = t0 + Duration::from_secs(1);
+    let _ = denial_context(&auditor, false).deny(&sessions[24], "no_policy_allows_action", GET_OBJECT);
+
+    let entries = captured.lock().unwrap();
+    assert_eq!(entries.len(), 2, "every STS session under one parent shares the parent's bucket");
+    assert_eq!(entries[0].access_key.as_deref(), Some("session-0"));
+    assert_eq!(entries[1].access_key.as_deref(), Some("session-24"));
+    assert_eq!(entries[1].parent_user.as_deref(), Some("durable-user"));
+    assert_eq!(
+        entries[1]
+            .tags
+            .as_ref()
+            .unwrap()
+            .get("suppressedDenials")
+            .and_then(|value| value.as_u64()),
+        Some(24)
+    );
+}
+
+/// Credentials without a parent user are keyed by their own access key, so unrelated
+/// static users do not share one authenticated bucket.
+#[test]
+fn static_access_keys_without_parent_user_keep_separate_denial_buckets() {
+    let (auditor, captured) = test_auditor(true, 1, 1);
+    let first = denial_request_with_principal("static-a-1", "static-a", "");
+    let second = denial_request_with_principal("static-b-1", "static-b", "");
+    let first_repeat = denial_request_with_principal("static-a-2", "static-a", "");
+    for req in [&first, &second, &first_repeat] {
+        let _ = denial_context(&auditor, false).deny(req, "no_policy_allows_action", GET_OBJECT);
+    }
+    let entries = captured.lock().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].access_key.as_deref(), Some("static-a"));
+    assert_eq!(entries[1].access_key.as_deref(), Some("static-b"));
 }
 
 /// Exits that have no `DenialContext` of their own audit through the request's own state
