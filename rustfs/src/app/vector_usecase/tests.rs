@@ -875,3 +875,204 @@ fn vector_resource_index_pages_follow_catalog_order_and_reject_recreated_anchor(
         );
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn vector_gateway_list_vectors_cancellation_aborts_scan_and_releases_node_memory_budget() {
+    use crate::table_catalog::TableCatalogObjectBackend as _;
+    use futures::FutureExt as _;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    run_large_stack_test("vector-gateway-list-vectors-cancel", || async {
+        let fixture = Fixture::new().await;
+        let budget = fixture.app.vector_numeric_proof_cache().list_vectors_budget();
+        let bucket = format!("lv-cancel-{}", Uuid::new_v4().simple());
+
+        let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+            fixture
+                .execute(Request::CreateVectorBucket(
+                    serde_json::from_value(json!({ "vectorBucketName": bucket })).expect("CreateVectorBucket input"),
+                ))
+                .await
+                .expect("create vector bucket");
+            let Response::CreateIndex(created_index) = fixture
+                .execute(Request::CreateIndex(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket,
+                        "indexName": "cancel.scan",
+                        "dataType": "float32",
+                        "dimension": 16,
+                        "distanceMetric": "euclidean",
+                        "metadataConfiguration": {
+                            "nonFilterableMetadataKeys": ["blob"]
+                        }
+                    }))
+                    .expect("CreateIndex input"),
+                ))
+                .await
+                .expect("create vector index")
+            else {
+                panic!("expected CreateIndex response");
+            };
+            let index_arn = created_index.index_arn;
+
+            // Populate 64 records (4 metadata scan batches of 16 rows: ordinals 0, 1, 2, 3).
+            let vectors: Vec<Value> = (0..64)
+                .map(|i| {
+                    json!({
+                        "key": format!("row-{i:03}"),
+                        "data": { "float32": vec![1.0_f32; 16] },
+                        "metadata": { "blob": "c".repeat(16 * 1024), "seq": i }
+                    })
+                })
+                .collect();
+            fixture
+                .execute(Request::PutVectors(
+                    serde_json::from_value(json!({
+                        "indexArn": index_arn,
+                        "vectors": vectors
+                    }))
+                    .expect("PutVectors input"),
+                ))
+                .await
+                .expect("populate 64 records");
+
+            // Cancel 5 consecutive large-page requests (5 * ~64 MiB = ~320 MiB > 256 MiB default node budget)
+            // plus 1 multi-page `maxResults = 32` request through `VectorGatewayService::execute`.
+            // If `execute_authorized` detached via `run_owned_mutation`, these cancelled requests would
+            // keep holding their permits, scan ordinals 2..3 in the background, exhaust the 256 MiB pool,
+            // and persist an orphaned pagination `.session` object.
+            for max_results in [1000, 1000, 1000, 1000, 1000, 32] {
+                let entered_batch_1 = Arc::new(tokio::sync::Notify::new());
+                let hold_batch_1 = Arc::new(tokio::sync::Notify::new());
+                let batches_seen = Arc::new(AtomicUsize::new(0));
+                let max_ordinal = Arc::new(AtomicUsize::new(0));
+                {
+                    let entered = Arc::clone(&entered_batch_1);
+                    let hold = Arc::clone(&hold_batch_1);
+                    let seen = Arc::clone(&batches_seen);
+                    let max_ord = Arc::clone(&max_ordinal);
+                    budget.set_batch_hook(move |ordinal| {
+                        let entered = Arc::clone(&entered);
+                        let hold = Arc::clone(&hold);
+                        let seen = Arc::clone(&seen);
+                        let max_ord = Arc::clone(&max_ord);
+                        Box::pin(async move {
+                            seen.fetch_add(1, Ordering::AcqRel);
+                            max_ord.fetch_max(ordinal, Ordering::AcqRel);
+                            if ordinal == 1 {
+                                entered.notify_one();
+                                hold.notified().await;
+                            }
+                        })
+                    });
+                }
+
+                let request = Request::ListVectors(
+                    serde_json::from_value(json!({
+                        "indexArn": index_arn,
+                        "maxResults": max_results,
+                        "returnData": true,
+                        "returnMetadata": true
+                    }))
+                    .expect("ListVectors input"),
+                );
+                let admitted = fixture
+                    .service
+                    .admit(fixture.verified(request.clone()))
+                    .await
+                    .expect("admit ListVectors");
+                {
+                    let mut exec_fut =
+                        <DefaultVectorUsecase as VectorGatewayService>::execute(&fixture.service, admitted, request);
+                    tokio::select! {
+                        res = &mut exec_fut => panic!("ListVectors unexpectedly finished before cancellation: {res:?}"),
+                        _ = entered_batch_1.notified() => {}
+                    }
+                    assert_eq!(budget.active_requests(), 1);
+                    assert_eq!(budget.active_streams(), 1);
+                    assert!(budget.reserved_bytes() > 0);
+                    assert!(budget.live_arrow_batch_bytes() > 0);
+                }
+
+                // Dropping the gateway execution future must immediately drop the stream, Arrow batch, and permit.
+                assert_eq!(budget.active_requests(), 0);
+                assert_eq!(budget.active_streams(), 0);
+                assert_eq!(budget.reserved_bytes(), 0);
+                assert_eq!(budget.live_arrow_batch_bytes(), 0);
+
+                // Unblock the gate and yield to prove no detached background task continues scanning ordinals 2..3.
+                hold_batch_1.notify_waiters();
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    batches_seen.load(Ordering::Acquire),
+                    2,
+                    "only ordinals 0 and 1 may run before cancellation"
+                );
+                assert_eq!(max_ordinal.load(Ordering::Acquire), 1, "remaining batches 2..3 must never be scanned");
+            }
+
+            budget.clear_batch_hook();
+
+            // Verify zero orphaned `.session` objects were persisted by the cancelled `maxResults = 32` scan.
+            let (_catalog, entry) = fixture.index_entry(&index_arn).await;
+            let resource = entry.head().resource_identity();
+            let storage_bucket_id = resource
+                .vector_bucket()
+                .expect("vector bucket handle")
+                .storage_bucket_id()
+                .as_str();
+            let session_prefix = format!(".rustfs-table/{}/query-results/", resource.table_id().as_str());
+            let persisted_sessions = Backend::new(fixture.app.object_store())
+                .list_objects(storage_bucket_id, &session_prefix)
+                .await
+                .expect("list query-results prefix");
+            assert!(
+                persisted_sessions.is_empty(),
+                "cancelled ListVectors scan must not persist orphaned sessions: {persisted_sessions:?}"
+            );
+
+            // Live request immediately succeeds with full 256 MiB node budget available.
+            let live_req = Request::ListVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "maxResults": 1000,
+                    "returnData": true,
+                    "returnMetadata": true
+                }))
+                .expect("live ListVectors input"),
+            );
+            let live_admitted = fixture
+                .service
+                .admit(fixture.verified(live_req.clone()))
+                .await
+                .expect("admit live ListVectors");
+            let Response::ListVectors(live_out) =
+                <DefaultVectorUsecase as VectorGatewayService>::execute(&fixture.service, live_admitted, live_req)
+                    .await
+                    .expect("live ListVectors after cancellations")
+            else {
+                panic!("expected ListVectors response");
+            };
+            assert_eq!(live_out.vectors.len(), 64);
+            assert!(live_out.next_token.is_none());
+            assert_eq!(budget.active_requests(), 0);
+            assert_eq!(budget.active_streams(), 0);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(budget.live_arrow_batch_bytes(), 0);
+        }))
+        .catch_unwind()
+        .await;
+
+        budget.clear_batch_hook();
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(elapsed)) => panic!("gateway ListVectors cancellation test timed out: {elapsed}"),
+            Err(panic_payload) => std::panic::resume_unwind(panic_payload),
+        }
+    });
+}

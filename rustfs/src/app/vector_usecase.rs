@@ -463,13 +463,26 @@ impl DefaultVectorUsecase {
 
     fn execute_authorized(
         &self,
-        authorization: AuthorizedVectorRequest,
+        mut authorization: AuthorizedVectorRequest,
         request: Request,
     ) -> BoxFuture<'_, Result<Response, ProtocolError>> {
+        if matches!(request, Request::ListVectors(_)) {
+            // Execute read-only ListVectors inline on the caller's request future so client
+            // disconnects or timeouts immediately drop the Lance scan stream, Arrow batch
+            // buffers, and ListVectorsMemoryBudget permit. `OperationHelper::drop` records a
+            // failure audit if cancelled mid-scan, while `ManagedLanceObjects::create_only`
+            // retains `run_owned_mutation` for any already-started session object write.
+            return async move {
+                let helper = authorization.audit.take().ok_or_else(unavailable)?;
+                let result = self.execute_owned(authorization, request).await;
+                complete_audit(helper, result.as_ref().err());
+                result
+            }
+            .boxed();
+        }
         async move {
             let owner = self.clone();
             crate::app::storage_api::vector_usecase::run_owned_mutation(async move {
-                let mut authorization = authorization;
                 let helper = authorization.audit.take().ok_or_else(|| OwnedExecutionError(unavailable()))?;
                 let result = owner.execute_owned(authorization, request).await;
                 complete_audit(helper, result.as_ref().err());
