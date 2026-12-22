@@ -109,6 +109,19 @@ fn assert_sorts_before_total_order(fm: &FileMeta) {
     }
 }
 
+fn assert_corrupt_predecessor(data: &[u8]) {
+    use rustfs_filemeta::Error;
+
+    // A damaged version history must not decode as a missing key or a delete marker.
+    let opts = FileInfoOpts {
+        data: false,
+        include_free_versions: false,
+        include_part_checksums: false,
+    };
+    assert!(matches!(get_file_info(data, "fuzz-bkt", "fuzz-obj", "", opts), Err(Error::FileCorrupt)));
+    assert!(matches!(FileMeta::load(data), Err(Error::FileCorrupt)));
+}
+
 pub fn fuzz_filemeta_decode(data: &[u8]) {
     if data.len() > 128 * 1024 {
         return;
@@ -119,10 +132,18 @@ pub fn fuzz_filemeta_decode(data: &[u8]) {
         assert_sorts_before_total_order(&fm);
         let _ = fm.data.validate();
         let _ = fm.data.entries();
-        if let Ok(encoded) = fm.marshal_msg() {
+        if let Ok(mut encoded) = fm.marshal_msg() {
             let reloaded = FileMeta::load(&encoded).expect("marshaled FileMeta must reload cleanly");
             assert_eq!(reloaded.versions.len(), fm.versions.len());
             assert_sorts_before_total_order(&reloaded);
+
+            // The checksum ends immediately before any inline data. Flip a stored
+            // checksum bit so the mismatch is guaranteed for every generated history.
+            let last = encoded.len() - fm.data.as_slice().len() - 1;
+            assert_corrupt_predecessor(&encoded[..0]);
+            assert_corrupt_predecessor(&encoded[..last]);
+            encoded[last] ^= 1;
+            assert_corrupt_predecessor(&encoded);
         }
     }
     let _ = FileMeta::load_with_borrowed_inline_data(data);

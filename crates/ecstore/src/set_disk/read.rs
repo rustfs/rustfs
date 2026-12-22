@@ -13902,6 +13902,48 @@ mod dangling_read_tests {
     }
 
     #[tokio::test]
+    async fn issue_10820_only_rebuild_empty_single_drive_history() {
+        use crate::bucket::metadata_sys::ObjectLockConfigState;
+        use crate::object_api::ObjectLockConfigSnapshot;
+        let bucket = "empty-history";
+        let key = "nested/key";
+        let (dirs, set) = dangling_test_set_with(bucket, 1, 0).await;
+        let old = put(&set, bucket, key, b"old", true).await;
+        let path = object_dir(&dirs, 0, bucket, key).join(STORAGE_FORMAT_FILE);
+        let mut opts = ObjectOptions {
+            versioned: true,
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        let replace = async |opts: &ObjectOptions| {
+            set.put_object(bucket, key, &mut PutObjReader::from_vec(b"new".to_vec()), opts)
+                .await
+        };
+        tokio::fs::write(&path, b"damaged").await.unwrap();
+        assert!(replace(&opts).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"damaged");
+        tokio::fs::write(&path, []).await.unwrap();
+        assert!(get(&set, bucket, key, None).await.is_err());
+        opts.expected_current_version_id = Some(old.version_id.unwrap().to_string());
+        assert!(replace(&opts).await.is_err());
+        opts.expected_current_version_id = None;
+        let snapshot = opts.object_lock_config_snapshot.take();
+        assert!(replace(&opts).await.is_err());
+        opts.object_lock_config_snapshot = snapshot;
+        assert_eq!(tokio::fs::metadata(&path).await.unwrap().len(), 0);
+        let new = replace(&opts).await.unwrap();
+        assert_ne!(new.version_id.unwrap(), old.version_id.unwrap());
+        assert_eq!(get(&set, bucket, key, None).await.unwrap(), b"new");
+        put(&set, bucket, key, b"next", true).await;
+        assert_eq!(
+            get(&set, bucket, key, Some(&new.version_id.unwrap().to_string()))
+                .await
+                .unwrap(),
+            b"new"
+        );
+    }
+
+    #[tokio::test]
     async fn versioned_put_requires_a_proven_head_or_absence() {
         let bucket = "versioned-put-head";
         let object = "torn/latest";
