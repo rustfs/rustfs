@@ -36,7 +36,7 @@ use crate::app::RequestEnvelope;
 use crate::auth::get_session_token;
 use crate::error::ApiError;
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use matchit::Params;
@@ -69,7 +69,7 @@ impl Operation for ListenNotification {
         }
         let uri = req.uri().clone();
         let authorization = ListenNotificationAuthorization::capture(req.into_envelope(), bucket, action).await?;
-        build_listen_notification_response(&uri, bucket, authorization)
+        build_listen_notification_response(&uri, bucket, authorization).await
     }
 }
 
@@ -163,14 +163,240 @@ fn parse_listen_notification_filter(uri: &Uri, bucket: Option<&str>) -> S3Result
     })
 }
 
-struct PeerLiveEventCursor {
-    client: PeerRestClient,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerLiveEventsQuery {
+    after_sequence: u64,
+    limit: u32,
+    supports_reset_replay: bool,
+    incarnation_id: String,
+    head_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteLiveEventBatch {
+    events: Vec<u8>,
     next_sequence: u64,
+    truncated: bool,
+    gap: bool,
+    incarnation_id: String,
+    supports_reset_replay: bool,
+}
+
+trait RemoteLiveEventSource: Send + Sync {
+    fn peer_label(&self) -> String;
+    fn fetch_live_events<'a>(&'a self, query: PeerLiveEventsQuery) -> BoxFuture<'a, Result<RemoteLiveEventBatch, String>>;
+}
+
+impl RemoteLiveEventSource for PeerRestClient {
+    fn peer_label(&self) -> String {
+        self.host.to_string()
+    }
+
+    fn fetch_live_events<'a>(&'a self, query: PeerLiveEventsQuery) -> BoxFuture<'a, Result<RemoteLiveEventBatch, String>> {
+        Box::pin(async move {
+            let batch = self
+                .get_live_events(
+                    query.after_sequence,
+                    query.limit,
+                    query.supports_reset_replay,
+                    query.incarnation_id,
+                    query.head_only,
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(RemoteLiveEventBatch {
+                events: batch.events,
+                next_sequence: batch.next_sequence,
+                truncated: batch.truncated,
+                gap: batch.gap,
+                incarnation_id: batch.incarnation_id,
+                supports_reset_replay: batch.supports_reset_replay,
+            })
+        })
+    }
+}
+
+trait ListenNotificationSink: Send {
+    fn sink_allowed(&mut self) -> BoxFuture<'_, bool>;
+    fn sink_send<'a>(&'a mut self, tx: &'a mpsc::Sender<Result<Bytes, StdError>>, bytes: Bytes) -> BoxFuture<'a, bool>;
+}
+
+impl ListenNotificationSink for ListenNotificationAuthorization {
+    fn sink_allowed(&mut self) -> BoxFuture<'_, bool> {
+        ListenNotificationAuthorization::still_allowed(self)
+    }
+
+    fn sink_send<'a>(&'a mut self, tx: &'a mpsc::Sender<Result<Bytes, StdError>>, bytes: Bytes) -> BoxFuture<'a, bool> {
+        ListenNotificationAuthorization::send(self, tx, bytes)
+    }
+}
+
+struct PeerLiveEventCursor<P: RemoteLiveEventSource> {
+    client: P,
+    state: PeerLiveEventCursorState,
+}
+
+#[derive(Debug, Default)]
+struct PeerLiveEventCursorState {
+    next_sequence: u64,
+    incarnation_id: Option<String>,
+    primed: bool,
+    deferred_prime_gap_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerBatchOutcome {
+    emit_gap: bool,
+    reset: bool,
+    deliver_events: bool,
+    retry_from_start: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerPrimeOutcome {
+    Primed,
+    Continue,
+    Stalled,
 }
 
 const LISTEN_NOTIFICATION_PEER_BATCH_LIMIT: u32 = 128;
 
+const LISTEN_NOTIFICATION_PEER_PRIME_LIMIT: u32 = 256;
+
+const LISTEN_NOTIFICATION_PEER_PRIME_MAX_PAGES: usize = 8;
+
+const LISTEN_NOTIFICATION_PEER_MAX_RESET_RETRIES: u8 = 2;
+
+const LISTEN_NOTIFICATION_PEER_MAX_PAGES_PER_TICK: usize = 8;
+
+const LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
 const LISTEN_NOTIFICATION_PEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+impl PeerLiveEventCursorState {
+    fn take_deferred_prime_gap(&mut self) -> bool {
+        if self.primed && self.deferred_prime_gap_pending {
+            self.deferred_prime_gap_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prime_query(&self) -> PeerLiveEventsQuery {
+        PeerLiveEventsQuery {
+            after_sequence: self.next_sequence,
+            limit: LISTEN_NOTIFICATION_PEER_PRIME_LIMIT,
+            supports_reset_replay: true,
+            incarnation_id: self.incarnation_id.clone().unwrap_or_default(),
+            head_only: true,
+        }
+    }
+
+    fn poll_query(&self) -> PeerLiveEventsQuery {
+        PeerLiveEventsQuery {
+            after_sequence: self.next_sequence,
+            limit: LISTEN_NOTIFICATION_PEER_BATCH_LIMIT,
+            supports_reset_replay: true,
+            incarnation_id: self.incarnation_id.clone().unwrap_or_default(),
+            head_only: false,
+        }
+    }
+
+    fn apply_prime_batch(&mut self, batch: &RemoteLiveEventBatch) -> PeerPrimeOutcome {
+        let reset_replay_supported = batch.supports_reset_replay && !batch.incarnation_id.is_empty();
+        if reset_replay_supported && batch.events.is_empty() {
+            self.next_sequence = batch.next_sequence;
+            self.incarnation_id = Some(batch.incarnation_id.clone());
+            self.primed = true;
+            return PeerPrimeOutcome::Primed;
+        }
+
+        // A pre-change peer ignores head_only and returns retained events from
+        // after_sequence. Discard them and page the legacy cursor to its head so
+        // a fresh stream never emits pre-subscription history or a false gap.
+        let previous_sequence = self.next_sequence;
+        self.next_sequence = batch.next_sequence.max(previous_sequence);
+        self.incarnation_id = None;
+        if !batch.truncated {
+            self.primed = true;
+            return PeerPrimeOutcome::Primed;
+        }
+        if self.next_sequence == previous_sequence {
+            return PeerPrimeOutcome::Stalled;
+        }
+        PeerPrimeOutcome::Continue
+    }
+
+    fn apply_batch(&mut self, batch: &RemoteLiveEventBatch) -> PeerBatchOutcome {
+        let previous_sequence = self.next_sequence;
+        if !batch.supports_reset_replay || batch.incarnation_id.is_empty() {
+            if self.incarnation_id.is_some() {
+                // The responder changed to a pre-change process that cannot
+                // negotiate reset replay. Signal one gap and resume polling
+                // from the retained history instead of trusting the old cursor.
+                self.incarnation_id = None;
+                self.next_sequence = 0;
+                return PeerBatchOutcome {
+                    emit_gap: true,
+                    reset: true,
+                    deliver_events: false,
+                    retry_from_start: true,
+                };
+            }
+            // Legacy cursor semantics: never move backwards and ignore reset/gap
+            // fields the pre-change responder does not implement.
+            self.next_sequence = batch.next_sequence.max(previous_sequence);
+            return PeerBatchOutcome {
+                emit_gap: false,
+                reset: false,
+                deliver_events: true,
+                retry_from_start: false,
+            };
+        }
+
+        let Some(previous_incarnation) = self.incarnation_id.as_deref() else {
+            // First reset-aware response after a legacy one: the peer restarted
+            // with the new protocol, so its sequence space no longer matches the
+            // old cursor. Replay from the retained history after reporting a gap.
+            self.incarnation_id = Some(batch.incarnation_id.clone());
+            self.next_sequence = 0;
+            return PeerBatchOutcome {
+                emit_gap: true,
+                reset: true,
+                deliver_events: false,
+                retry_from_start: true,
+            };
+        };
+
+        let incarnation_changed = previous_incarnation != batch.incarnation_id.as_str();
+        let sequence_reset = batch.next_sequence < previous_sequence;
+        let reset = incarnation_changed || sequence_reset;
+        if incarnation_changed {
+            self.incarnation_id = Some(batch.incarnation_id.clone());
+            if !batch.gap {
+                // The responder changed process but did not replay from the
+                // start. Discard the partial page and request sequence zero
+                // under the new incarnation so the new history's prefix is not
+                // silently skipped.
+                self.next_sequence = 0;
+                return PeerBatchOutcome {
+                    emit_gap: true,
+                    reset: true,
+                    deliver_events: false,
+                    retry_from_start: true,
+                };
+            }
+        }
+        self.next_sequence = batch.next_sequence;
+        PeerBatchOutcome {
+            emit_gap: batch.gap || reset,
+            reset,
+            deliver_events: true,
+            retry_from_start: false,
+        }
+    }
+}
 
 fn listen_notification_keepalive_plan(uri: &Uri) -> (Duration, Bytes) {
     if let Some(ping_seconds) = query_value_exact(uri, "ping").and_then(|v| v.parse::<u64>().ok()) {
@@ -210,6 +436,16 @@ fn event_matches_listen_notification(event: &NotificationEvent, filter: &ListenN
     true
 }
 
+fn serialize_listen_notification_gap(skipped: Option<u64>) -> Bytes {
+    let mut value = serde_json::json!({"Records": [], "gap": true});
+    if let Some(skipped) = skipped {
+        value["skipped"] = serde_json::Value::from(skipped);
+    }
+    let mut payload = serde_json::to_vec(&value).expect("gap document serializes");
+    payload.push(b'\n');
+    Bytes::from(payload)
+}
+
 fn serialize_listen_notification_event(event: &NotificationEvent) -> S3Result<Bytes> {
     #[derive(serde::Serialize)]
     struct ListenNotificationEnvelope<'a> {
@@ -225,7 +461,7 @@ fn serialize_listen_notification_event(event: &NotificationEvent) -> S3Result<By
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to serialize notification event: {e}")))
 }
 
-fn list_remote_live_event_peers() -> Vec<PeerLiveEventCursor> {
+fn list_remote_live_event_peers() -> Vec<PeerLiveEventCursor<PeerRestClient>> {
     current_notification_system()
         .map(|system| {
             system
@@ -235,7 +471,7 @@ fn list_remote_live_event_peers() -> Vec<PeerLiveEventCursor> {
                 .cloned()
                 .map(|client| PeerLiveEventCursor {
                     client,
-                    next_sequence: 0,
+                    state: PeerLiveEventCursorState::default(),
                 })
                 .collect()
         })
@@ -394,22 +630,159 @@ impl ListenNotificationAuthorization {
     }
 }
 
-fn fan_in_remote_live_events<'a>(
-    peers: &'a mut [PeerLiveEventCursor],
+async fn prime_remote_live_event_peer<P>(peer: &mut PeerLiveEventCursor<P>)
+where
+    P: RemoteLiveEventSource,
+{
+    for _ in 0..LISTEN_NOTIFICATION_PEER_PRIME_MAX_PAGES {
+        let batch = match tokio::time::timeout(
+            LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT,
+            peer.client.fetch_live_events(peer.state.prime_query()),
+        )
+        .await
+        {
+            Ok(Ok(batch)) => batch,
+            Ok(Err(err)) => {
+                peer.state.deferred_prime_gap_pending = true;
+                warn!(
+                    event = EVENT_ADMIN_ROUTER_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                    peer = %peer.client.peer_label(),
+                    result = "peer_prime_failed",
+                    error = %err,
+                    "admin router state"
+                );
+                return;
+            }
+            Err(_) => {
+                peer.state.deferred_prime_gap_pending = true;
+                warn!(
+                    event = EVENT_ADMIN_ROUTER_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                    peer = %peer.client.peer_label(),
+                    result = "peer_prime_timeout",
+                    error = "timeout",
+                    "admin router state"
+                );
+                return;
+            }
+        };
+        match peer.state.apply_prime_batch(&batch) {
+            PeerPrimeOutcome::Primed => return,
+            PeerPrimeOutcome::Stalled => {
+                peer.state.deferred_prime_gap_pending = true;
+                warn!(
+                    event = EVENT_ADMIN_ROUTER_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                    peer = %peer.client.peer_label(),
+                    previous_sequence = peer.state.next_sequence,
+                    result = "peer_prime_stalled",
+                    "admin router state"
+                );
+                return;
+            }
+            PeerPrimeOutcome::Continue => {}
+        }
+    }
+    // A pre-change peer under sustained production can still be truncated
+    // after the drain budget. The cursor has moved past more than a full ring
+    // (8 * 256 > 1024), so retained events after it are newer than the
+    // subscription window; switch to polling from that cursor instead of
+    // starving the fresh stream. Prime RPC failures above leave the cursor
+    // unprimed and retry on the next poll tick with the established backoff.
+    peer.state.primed = true;
+    warn!(
+        event = EVENT_ADMIN_ROUTER_STATE,
+        component = LOG_COMPONENT_ADMIN,
+        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+        peer = %peer.client.peer_label(),
+        previous_sequence = peer.state.next_sequence,
+        result = "peer_prime_incomplete",
+        "admin router state"
+    );
+}
+
+async fn prime_remote_live_event_peers_concurrently<P>(peers: &mut [PeerLiveEventCursor<P>])
+where
+    P: RemoteLiveEventSource,
+{
+    join_all(peers.iter_mut().map(|peer| async move {
+        if !peer.state.primed {
+            prime_remote_live_event_peer(peer).await;
+        }
+    }))
+    .await;
+}
+
+fn fan_in_remote_live_events<'a, P, S>(
+    peers: &'a mut [PeerLiveEventCursor<P>],
     filter: &'a ListenNotificationFilter,
     tx: &'a mpsc::Sender<Result<Bytes, StdError>>,
-    authorization: &'a mut ListenNotificationAuthorization,
-) -> BoxFuture<'a, bool> {
+    sink: &'a mut S,
+) -> BoxFuture<'a, bool>
+where
+    P: RemoteLiveEventSource,
+    S: ListenNotificationSink,
+{
     Box::pin(async move {
+        // Retry cursors whose initial subscription prime failed, concurrently so one
+        // slow peer does not stall local draining or the other peers, and report one
+        // gap when the deferred prime completes.
+        if peers.iter().any(|peer| !peer.state.primed) {
+            if !sink.sink_allowed().await {
+                return false;
+            }
+            prime_remote_live_event_peers_concurrently(peers).await;
+            for peer in peers.iter_mut() {
+                if peer.state.take_deferred_prime_gap() {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                        source = "remote_peer",
+                        peer = %peer.client.peer_label(),
+                        previous_sequence = peer.state.next_sequence,
+                        result = "peer_prime_resumed_gap",
+                        "admin router state"
+                    );
+                    if !sink.sink_send(tx, serialize_listen_notification_gap(None)).await {
+                        return false;
+                    }
+                }
+            }
+        }
+
         for peer in peers.iter_mut() {
+            if !peer.state.primed {
+                continue;
+            }
+            let mut reset_retries = 0_u8;
+            let mut fetched_pages = 0_usize;
             loop {
-                if !authorization.still_allowed().await {
+                if !sink.sink_allowed().await {
                     return false;
                 }
+                if fetched_pages >= LISTEN_NOTIFICATION_PEER_MAX_PAGES_PER_TICK {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                        source = "remote_peer",
+                        peer = %peer.client.peer_label(),
+                        previous_sequence = peer.state.next_sequence,
+                        fetched_pages,
+                        result = "peer_tick_page_limit",
+                        "admin router state"
+                    );
+                    break;
+                }
+                fetched_pages += 1;
                 let batch = match tokio::time::timeout(
-                    Duration::from_secs(2),
-                    peer.client
-                        .get_live_events(peer.next_sequence, LISTEN_NOTIFICATION_PEER_BATCH_LIMIT),
+                    LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT,
+                    peer.client.fetch_live_events(peer.state.poll_query()),
                 )
                 .await
                 {
@@ -419,7 +792,7 @@ fn fan_in_remote_live_events<'a>(
                             event = EVENT_ADMIN_ROUTER_STATE,
                             component = LOG_COMPONENT_ADMIN,
                             subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                            peer = %peer.client.host,
+                            peer = %peer.client.peer_label(),
                             result = "peer_fetch_failed",
                             error = %err,
                             "admin router state"
@@ -431,7 +804,7 @@ fn fan_in_remote_live_events<'a>(
                             event = EVENT_ADMIN_ROUTER_STATE,
                             component = LOG_COMPONENT_ADMIN,
                             subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                            peer = %peer.client.host,
+                            peer = %peer.client.peer_label(),
                             result = "peer_fetch_timeout",
                             error = "timeout",
                             "admin router state"
@@ -440,9 +813,27 @@ fn fan_in_remote_live_events<'a>(
                     }
                 };
 
-                peer.next_sequence = batch.next_sequence.max(peer.next_sequence);
+                let previous_sequence = peer.state.next_sequence;
+                let outcome = peer.state.apply_batch(&batch);
+                if outcome.emit_gap {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                        source = "remote_peer",
+                        peer = %peer.client.peer_label(),
+                        previous_sequence,
+                        next_sequence = peer.state.next_sequence,
+                        reset = outcome.reset,
+                        result = "peer_history_gap",
+                        "admin router state"
+                    );
+                    if !sink.sink_send(tx, serialize_listen_notification_gap(None)).await {
+                        return false;
+                    }
+                }
 
-                if !batch.events.is_empty() {
+                if outcome.deliver_events && !batch.events.is_empty() {
                     match deserialize_peer_live_events(&batch.events) {
                         Ok(events) => {
                             for event in events {
@@ -451,7 +842,7 @@ fn fan_in_remote_live_events<'a>(
                                 }
                                 match serialize_listen_notification_event(&event) {
                                     Ok(serialized) => {
-                                        if !authorization.send(tx, serialized).await {
+                                        if !sink.sink_send(tx, serialized).await {
                                             return false;
                                         }
                                     }
@@ -461,7 +852,7 @@ fn fan_in_remote_live_events<'a>(
                                             component = LOG_COMPONENT_ADMIN,
                                             subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
                                             source = "remote_peer",
-                                            peer = %peer.client.host,
+                                            peer = %peer.client.peer_label(),
                                             result = "event_serialize_failed",
                                             error = %err,
                                             "admin router state"
@@ -475,7 +866,7 @@ fn fan_in_remote_live_events<'a>(
                                 event = EVENT_ADMIN_ROUTER_STATE,
                                 component = LOG_COMPONENT_ADMIN,
                                 subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                                peer = %peer.client.host,
+                                peer = %peer.client.peer_label(),
                                 result = "peer_decode_failed",
                                 error = %err,
                                 "admin router state"
@@ -484,7 +875,40 @@ fn fan_in_remote_live_events<'a>(
                     }
                 }
 
+                if outcome.reset {
+                    reset_retries = reset_retries.saturating_add(1);
+                    if reset_retries > LISTEN_NOTIFICATION_PEER_MAX_RESET_RETRIES {
+                        warn!(
+                            event = EVENT_ADMIN_ROUTER_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                            source = "remote_peer",
+                            peer = %peer.client.peer_label(),
+                            previous_sequence,
+                            occurrences = reset_retries,
+                            result = "peer_reset_limit",
+                            "admin router state"
+                        );
+                        break;
+                    }
+                }
+                if outcome.retry_from_start {
+                    continue;
+                }
+
                 if !batch.truncated {
+                    break;
+                }
+                if !outcome.reset && peer.state.next_sequence == previous_sequence {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                        peer = %peer.client.peer_label(),
+                        previous_sequence,
+                        result = "peer_history_stalled",
+                        "admin router state"
+                    );
                     break;
                 }
             }
@@ -494,7 +918,7 @@ fn fan_in_remote_live_events<'a>(
     })
 }
 
-fn build_listen_notification_response(
+async fn build_listen_notification_response(
     uri: &Uri,
     bucket: Option<&str>,
     mut authorization: ListenNotificationAuthorization,
@@ -503,6 +927,16 @@ fn build_listen_notification_response(
     let filter = parse_listen_notification_filter(uri, bucket)?;
     let mut live_events = notification_system().map(|system| system.subscribe_live_events());
     let mut peer_live_events = list_remote_live_event_peers();
+
+    // Prime every remote peer concurrently before returning 200 OK so a write
+    // that arrives immediately after the response is never swallowed by a later
+    // head-only prime adopting a post-subscription cursor.
+    if !peer_live_events.is_empty() {
+        if !authorization.still_allowed().await {
+            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "subscription authorization revoked"));
+        }
+        prime_remote_live_event_peers_concurrently(&mut peer_live_events).await;
+    }
 
     let (tx, rx) = mpsc::channel(16);
     let body = Body::from_stream(ReceiverStream::new(rx));
@@ -514,6 +948,19 @@ fn build_listen_notification_response(
         // Skip the immediate first tick so behavior starts after interval duration.
         ticker.tick().await;
         peer_ticker.tick().await;
+        if !peer_live_events.is_empty() {
+            // The peers were primed before the response was returned; poll any
+            // unprimed peer (deferred prime after a failure) and the primed peers
+            // immediately so the first event tick does not wait for peer_ticker.
+            let primed = tokio::select! {
+                biased;
+                _ = tx.closed() => false,
+                result = fan_in_remote_live_events(&mut peer_live_events, &filter, &tx, &mut authorization) => result,
+            };
+            if !primed {
+                return;
+            }
+        }
         loop {
             if let Some(events_rx) = live_events.as_mut() {
                 tokio::select! {
@@ -560,6 +1007,9 @@ fn build_listen_notification_response(
                                     skipped,
                                     "admin router state"
                                 );
+                                if !authorization.send(&tx, serialize_listen_notification_gap(Some(skipped))).await {
+                                    break;
+                                }
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
