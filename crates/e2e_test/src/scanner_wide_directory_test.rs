@@ -428,3 +428,263 @@ async fn completes_wide_directory_across_multiple_deadlines_under_live_writes() 
         sleep(Duration::from_millis(500)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retains_hot_bucket_observed_usage_across_new_key_sweeps_and_certifies_when_quiet() -> TestResult {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    const HOT_BUCKET: &str = "hot-new-keys-usage";
+    const COLD_BUCKET: &str = "cold-control-usage";
+    const SEED_COUNT: usize = 2048;
+    const OBJECT_SIZE: usize = 512;
+    const HOT_SCAN_ENV: &[(&str, &str)] = &[
+        ("RUST_LOG", "warn,rustfs::scanner::io=debug,rustfs::scanner::data_usage=debug"),
+        ("RUSTFS_SCANNER_ENABLED", "true"),
+        ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
+        ("RUSTFS_SCANNER_CYCLE", "1"),
+        ("RUSTFS_SCANNER_CYCLE_MAX_DURATION_SECS", "21600"),
+        ("RUSTFS_SCANNER_SPEED", "fastest"),
+        ("RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS", "320"),
+        ("RUSTFS_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC", "off"),
+    ];
+
+    fn observed_millis(clock: &serde_json::Value) -> Option<u64> {
+        let secs = clock.get("secs_since_epoch")?.as_u64()?;
+        let nanos = clock.get("nanos_since_epoch")?.as_u64()?;
+        if nanos >= 1_000_000_000 {
+            return None;
+        }
+        secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+    }
+
+    async fn bucket_inventory(client: &Client, bucket: &str) -> TestResult<BTreeMap<String, u64>> {
+        let mut pages = client.list_objects_v2().bucket(bucket).max_keys(100).into_paginator().send();
+        let mut sizes = BTreeMap::new();
+        while let Some(page) = pages.next().await {
+            for object in page?.contents() {
+                let key = object.key().ok_or("S3 inventory omitted key")?;
+                let size = u64::try_from(object.size().ok_or("S3 inventory omitted size")?)?;
+                assert!(sizes.insert(key.to_owned(), size).is_none(), "duplicate inventory key {key}");
+            }
+        }
+        Ok(sizes)
+    }
+
+    let mut env = RustFSTestEnvironment::new().await?;
+    env.start_rustfs_server_without_cleanup_with_env(&[("RUSTFS_SCANNER_ENABLED", "false")])
+        .await?;
+    let client = env.create_s3_client();
+    client.create_bucket().bucket(HOT_BUCKET).send().await?;
+    client.create_bucket().bucket(COLD_BUCKET).send().await?;
+    client
+        .put_object()
+        .bucket(COLD_BUCKET)
+        .key("control-0")
+        .body(ByteStream::from(vec![3u8; OBJECT_SIZE]))
+        .send()
+        .await?;
+    stream::iter(0..SEED_COUNT)
+        .map(Ok)
+        .try_for_each_concurrent(16, |i| {
+            let client = &client;
+            async move {
+                client
+                    .put_object()
+                    .bucket(HOT_BUCKET)
+                    .key(format!("shard-000/seed-{i:06}"))
+                    .body(ByteStream::from(vec![5u8; OBJECT_SIZE]))
+                    .send()
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await?;
+
+    env.restart_server_preserving_data(vec![], HOT_SCAN_ENV).await?;
+
+    let stop_writes = Arc::new(AtomicBool::new(false));
+    let appended = Arc::new(AtomicU64::new(0));
+    let writer_stop = Arc::clone(&stop_writes);
+    let writer_appended = Arc::clone(&appended);
+    let writer_client = client.clone();
+    let writer = tokio::spawn(async move {
+        let mut seq = 0u64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            writer_client
+                .put_object()
+                .bucket(HOT_BUCKET)
+                .key(format!("shard-000/live-{seq:06}"))
+                .body(ByteStream::from(vec![9u8; OBJECT_SIZE]))
+                .send()
+                .await?;
+            seq += 1;
+            writer_appended.store(seq, Ordering::Relaxed);
+            sleep(Duration::from_millis(350)).await;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let mut first_obs: Option<(u64, u64, u64, u64, u64)> = None;
+    let mut last_obs: Option<(u64, u64, u64, u64, u64)> = None;
+    let mut distinct_cycles = 0u32;
+    let mut saw_smaller_progress = false;
+
+    while Instant::now() < deadline {
+        let before: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
+        let account: serde_json::Value = admin(&env, "accountinfo?view=snapshot").await?;
+        let after: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
+
+        // Bracket AccountInfo with two DataUsageInfo reads and discard torn samples across a publication.
+        if before["scanner_epoch"] != after["scanner_epoch"]
+            || before["scanner_cycle"] != after["scanner_cycle"]
+            || before["observed_buckets"].get(HOT_BUCKET) != after["observed_buckets"].get(HOT_BUCKET)
+            || before["buckets_usage"].get(HOT_BUCKET) != after["buckets_usage"].get(HOT_BUCKET)
+        {
+            continue;
+        }
+
+        let Some(epoch) = before["scanner_epoch"].as_u64() else {
+            sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        let Some(cycle) = before["scanner_cycle"].as_u64() else {
+            sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        let Some(obs_row) = before["observed_buckets"].get(HOT_BUCKET) else {
+            sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        let Some(cold_usage) = before["buckets_usage"].get(COLD_BUCKET) else {
+            sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        if cold_usage["objects_count"].as_u64() != Some(1)
+            || cold_usage["size"].as_u64() != Some(OBJECT_SIZE as u64)
+            || !matches!(cold_usage["usage_value_state"].as_str(), Some("certified" | "carried"))
+        {
+            sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+
+        assert!(
+            before["buckets_usage"].get(HOT_BUCKET).is_none(),
+            "continuously written hot bucket must stay unmeasured: {before}"
+        );
+        assert_eq!(before["usage_snapshot_converged"], false);
+        assert_eq!(
+            (before["objects_total_count"].as_u64(), before["objects_total_size"].as_u64()),
+            (Some(1), Some(OBJECT_SIZE as u64)),
+            "observed hot bucket must not leak into certified totals"
+        );
+
+        let obs_objects = obs_row["objects"].as_u64().ok_or("missing observed objects")?;
+        let obs_size = obs_row["size"].as_u64().ok_or("missing observed size")?;
+        let obs_ms = observed_millis(&obs_row["completed_at"]).ok_or("invalid observed completed_at")?;
+        let current_appended = appended.load(Ordering::Relaxed);
+        assert!(
+            obs_objects >= SEED_COUNT as u64 && obs_objects <= SEED_COUNT as u64 + current_appended,
+            "observed objects {obs_objects} outside [{SEED_COUNT}, {}]",
+            SEED_COUNT as u64 + current_appended
+        );
+        assert_eq!(obs_size, obs_objects * OBJECT_SIZE as u64);
+
+        let hot_account = account["buckets"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["name"] == HOT_BUCKET))
+            .ok_or("accountinfo omitted hot bucket")?;
+        for absent in ["objects", "size", "usage_value_state", "usage_updated_at"] {
+            assert!(
+                hot_account.get(absent).is_none(),
+                "unmeasured hot bucket promoted {absent} on accountinfo: {hot_account}"
+            );
+        }
+        assert_eq!(
+            hot_account["observed_usage"],
+            serde_json::json!({
+                "objects": obs_objects,
+                "size": obs_size,
+                "completed_at": obs_ms,
+            }),
+            "accountinfo observed_usage must match verified datausageinfo observation"
+        );
+
+        if let Some(progress) = hot_account.get("scan_progress")
+            && progress["partial"] == true
+            && progress["objects"].as_u64().is_some_and(|n| n < obs_objects)
+            && progress["updated_at"].as_u64().is_some_and(|ts| ts >= obs_ms)
+        {
+            saw_smaller_progress = true;
+        }
+
+        if let Some((prev_epoch, prev_cycle, prev_objects, prev_ms, prev_appended)) = last_obs {
+            assert_eq!(epoch, prev_epoch, "expected stable epoch during live sweeps");
+            assert!(cycle >= prev_cycle, "cycle regressed");
+            assert!(obs_objects >= prev_objects, "append-only observed count regressed");
+            assert!(obs_ms >= prev_ms, "observed completion time regressed");
+            if cycle > prev_cycle && obs_ms > prev_ms && current_appended > prev_appended {
+                distinct_cycles += 1;
+                last_obs = Some((epoch, cycle, obs_objects, obs_ms, current_appended));
+            }
+        } else if current_appended > 0 {
+            distinct_cycles = 1;
+            first_obs = Some((epoch, cycle, obs_objects, obs_ms, current_appended));
+            last_obs = first_obs;
+        }
+
+        if distinct_cycles >= 2 && saw_smaller_progress {
+            break;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    stop_writes.store(true, Ordering::Relaxed);
+    writer.await??;
+    assert!(
+        distinct_cycles >= 2,
+        "expected >= 2 distinct completed observations under live new-key writes, got {distinct_cycles} (first={first_obs:?}, last={last_obs:?})"
+    );
+    assert!(
+        saw_smaller_progress,
+        "expected to capture a smaller mid-cycle partial progress while observed_usage stayed intact"
+    );
+
+    // Verify paginated S3 inventory and exact post-write certification on both Admin views.
+    let hot_inv = bucket_inventory(&client, HOT_BUCKET).await?;
+    let cold_inv = bucket_inventory(&client, COLD_BUCKET).await?;
+    let expected_hot_count = u64::try_from(hot_inv.len())?;
+    let expected_hot_bytes: u64 = hot_inv.values().sum();
+    assert_eq!(expected_hot_count, SEED_COUNT as u64 + appended.load(Ordering::Relaxed));
+    assert_eq!(expected_hot_bytes, expected_hot_count * OBJECT_SIZE as u64);
+    assert_eq!(cold_inv.len(), 1);
+
+    let quiet_deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let snapshot: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
+        if let Some(hot_usage) = snapshot["buckets_usage"].get(HOT_BUCKET)
+            && matches!(hot_usage["usage_value_state"].as_str(), Some("certified" | "carried"))
+            && hot_usage["objects_count"].as_u64() == Some(expected_hot_count)
+            && hot_usage["size"].as_u64() == Some(expected_hot_bytes)
+        {
+            let account: serde_json::Value = admin(&env, "accountinfo?view=snapshot").await?;
+            let hot_row = account["buckets"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["name"] == HOT_BUCKET))
+                .ok_or("missing quiet hot bucket row")?;
+            assert_eq!(hot_row["objects"].as_u64(), Some(expected_hot_count));
+            assert_eq!(hot_row["size"].as_u64(), Some(expected_hot_bytes));
+            assert_eq!(hot_row["initial_scan"], false);
+            assert!(matches!(hot_row["usage_value_state"].as_str(), Some("certified" | "carried")));
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < quiet_deadline,
+            "hot bucket failed to certify exact S3 inventory after writes stopped: expected=({expected_hot_count}, {expected_hot_bytes}), snapshot={snapshot}"
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+}

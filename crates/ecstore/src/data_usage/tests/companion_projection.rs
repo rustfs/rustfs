@@ -265,6 +265,99 @@ async fn strict_snapshot_multisource_observation_requires_source_newer_than_cert
 
 #[tokio::test]
 #[serial_test::serial]
+async fn strict_snapshot_backup_recovery_preserves_observations_with_authz_and_quota_isolation() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let visible_hot = "backup-hot-visible";
+    let hidden_hot = "backup-hot-hidden";
+    let cold = "backup-cold-certified";
+    for bucket in [visible_hot, hidden_hot, cold] {
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+    }
+    let visible_id = store.bucket_incarnation_id_from_disk(visible_hot).await.unwrap();
+    let hidden_id = store.bucket_incarnation_id_from_disk(hidden_hot).await.unwrap();
+    let cold_id = store.bucket_incarnation_id_from_disk(cold).await.unwrap();
+
+    let mut backup = companion_snapshot(visible_hot, visible_id);
+    backup.buckets_usage.clear();
+    let mut cold_usage = BucketUsageInfo {
+        size: 1024,
+        objects_count: 1,
+        versions_count: 1,
+        bucket_incarnation: Some(cold_id.to_string()),
+        ..Default::default()
+    };
+    cold_usage.certify(BucketUsageCertification {
+        epoch: 2,
+        cycle: 9,
+        certified_at: SystemTime::UNIX_EPOCH + Duration::from_secs(45),
+    });
+    backup.buckets_usage.insert(cold.to_owned(), cold_usage);
+    backup.bucket_sizes = HashMap::from([(cold.to_owned(), 1024)]);
+    backup.buckets_count = 1;
+    backup.calculate_totals();
+    backup.usage_snapshot_pending_buckets = vec![hidden_hot.to_owned(), visible_hot.to_owned()];
+    backup.usage_snapshot_pending_bucket_count = 2;
+
+    let mut hidden_obs = backup.usage_snapshot_bucket_observations[visible_hot].clone();
+    hidden_obs.usage.bucket_incarnation = Some(hidden_id.to_string());
+    hidden_obs.usage.objects_count = 77;
+    hidden_obs.usage.size = 7700;
+    hidden_obs.sources[0].bucket_incarnation = hidden_id.to_string();
+    backup
+        .usage_snapshot_bucket_observations
+        .insert(hidden_hot.to_owned(), hidden_obs);
+
+    // Corrupt primary so load_admin_usage_snapshot must recover from backup.
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), b"{corrupt".to_vec())
+        .await
+        .unwrap();
+    save_config(store.clone(), DATA_USAGE_OBJ_BACKUP_PATH.as_str(), serde_json::to_vec(&backup).unwrap())
+        .await
+        .unwrap();
+    invalidate_data_usage_snapshot_cache().await;
+
+    let allowed = [visible_hot.to_owned(), cold.to_owned()];
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[cold].objects_count, 1);
+    assert_eq!(view.usage.buckets_usage[cold].size, 1024);
+    assert!(!view.usage.buckets_usage.contains_key(visible_hot));
+    assert_eq!(
+        (view.observed_buckets[visible_hot].objects, view.observed_buckets[visible_hot].size),
+        (25, 250)
+    );
+    assert_eq!(view.observed_buckets[visible_hot].completed_at_millis(), Some(40_000));
+    assert!(!view.observed_buckets.contains_key(hidden_hot), "unauthorized bucket must stay hidden");
+    assert_eq!(view.unmeasured_buckets, vec![visible_hot.to_owned()]);
+    assert!(
+        view.initial_scan_progress.is_empty(),
+        "backup recovery must not enable initial scan progress"
+    );
+    assert_eq!(
+        (view.usage.objects_total_count, view.usage.objects_total_size),
+        (1, 1024),
+        "observed unmeasured bucket must not leak into measured totals"
+    );
+    let quota_snapshot = UsageSnapshot::new(backup, false);
+    assert_eq!(
+        quota_snapshot.bucket_usage_certification(visible_hot, visible_id),
+        BucketUsageStatus::Pending(BucketUsagePendingReason::BucketPending),
+        "observed unmeasured bucket must not grant quota certification"
+    );
+    assert_eq!(
+        quota_snapshot.bucket_usage_certification(cold, cold_id),
+        BucketUsageStatus::Certified(1024),
+        "certified bucket retains exact quota certification"
+    );
+    invalidate_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn strict_snapshot_prefers_newer_source_generation_over_frozen_completion_time() {
     use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
     use crate::config::com::save_config;

@@ -424,6 +424,9 @@ pub struct BucketAccessInfo {
     /// Display-only accepted scan progress, never a replacement for total usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_progress: Option<BucketScanProgress>,
+    /// Display-only verified complete observation from all expected sources, independent of measured totals and quotas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_usage: Option<BucketObservedUsage>,
     /// Value provenance: certified, carried, observed or unknown. Preserve future labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_value_state: Option<String>,
@@ -468,6 +471,15 @@ pub struct BucketScanProgress {
     pub converged: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<String>,
+}
+
+/// Verified complete bucket observation from all expected sources, independent of measured totals and quotas.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BucketObservedUsage {
+    pub objects: u64,
+    pub size: u64,
+    /// Oldest contributing source completion time in Unix milliseconds.
+    pub completed_at: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -891,6 +903,41 @@ mod tests {
     }
 
     #[test]
+    fn bucket_access_info_exposes_observed_usage_additively_and_omits_when_absent() {
+        let legacy = BucketAccessInfo {
+            name: "legacy".to_owned(),
+            ..Default::default()
+        };
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(!legacy_json.as_object().unwrap().contains_key("observed_usage"));
+        let decoded_legacy: BucketAccessInfo = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded_legacy.observed_usage, None);
+
+        let observed = BucketAccessInfo {
+            name: "hot".to_owned(),
+            observed_usage: Some(BucketObservedUsage {
+                objects: 2070,
+                size: 2_119_680,
+                completed_at: 1_800_000_000_000,
+            }),
+            ..Default::default()
+        };
+        let observed_json = serde_json::to_value(&observed).unwrap();
+        assert!(observed_json.get("objects").is_none());
+        assert!(observed_json.get("size").is_none());
+        assert_eq!(
+            observed_json["observed_usage"],
+            serde_json::json!({
+                "objects": 2070,
+                "size": 2_119_680,
+                "completed_at": 1_800_000_000_000u64,
+            })
+        );
+        let decoded: BucketAccessInfo = serde_json::from_value(observed_json).unwrap();
+        assert_eq!(decoded.observed_usage, observed.observed_usage);
+    }
+
+    #[test]
     fn test_account_status_try_from_invalid() {
         let result = AccountStatus::try_from("invalid");
         assert!(result.is_err());
@@ -1194,6 +1241,7 @@ mod tests {
             name: "test-bucket".to_string(),
             initial_scan: None,
             scan_progress: None,
+            observed_usage: None,
             usage_value_state: None,
             usage_updated_at: None,
             size: Some(6000000),

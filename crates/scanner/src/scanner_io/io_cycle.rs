@@ -2109,8 +2109,43 @@ where
             )
             .await?
         }
-    } else if let Some(data_usage_info) = certified_buckets_update {
-        super::io_cache::pace_scanner_cache_save_for_foreground(&child_token, send_data_usage_update(&updates, data_usage_info))
+    } else if let Some(certified_update) = certified_buckets_update {
+        if !owner_ctx.is_cancelled()
+            && updates.max_capacity() >= 2
+            && let Some((mut observed_info, _)) = observational_usage
+            && observed_info
+                .usage_snapshot_bucket_observations
+                .keys()
+                .any(|bucket| !certified_update.buckets_usage.contains_key(bucket))
+        {
+            if !distributed
+                && result.is_ok()
+                && bucket_plan_complete
+                && scan_scope_matches
+                && !publication_blocked
+                && dirty_usage_status == DirtyUsageSnapshotStatus::Current
+                && activity_status == ScannerCycleActivityStatus::Unchanged
+            {
+                for (bucket, observation) in &mut observed_info.usage_snapshot_bucket_observations {
+                    if !uncertified_buckets.contains(bucket)
+                        && observation.completed_at >= walk_started_at
+                        && observation.sources.iter().all(|source| {
+                            (source.scanner_epoch, source.scanner_cycle) == (leader_epoch, want_cycle)
+                                && source.started_plan == source.requested_plan
+                        })
+                        && peer_certification::bucket_completed_in_all_sources(bucket, &expected_sources, &completions).is_some()
+                    {
+                        observation.local_walk_started_at = Some(walk_started_at);
+                    }
+                }
+            }
+            super::io_cache::pace_scanner_cache_save_for_foreground(
+                &child_token,
+                publish_observational_snapshot(&updates, observed_info),
+            )
+            .await?;
+        }
+        super::io_cache::pace_scanner_cache_save_for_foreground(&child_token, send_data_usage_update(&updates, certified_update))
             .await?;
         true
     } else if !owner_ctx.is_cancelled()

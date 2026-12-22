@@ -894,3 +894,144 @@ async fn issue_9629_cycle_deadline_with_unstopped_worker_records_runtime_partial
     assert_eq!(report.last_cycle_partial_reason, "runtime");
     assert_eq!(report.last_cycle_partial_stage.as_deref(), Some("cycle_state_not_durable"));
 }
+
+#[tokio::test]
+#[serial]
+async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_cold_bucket() {
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let cold = "aaa-cold-certified";
+    let hot = "zzz-hot-mixed";
+    for bucket in [cold, hot] {
+        store
+            .make_bucket(bucket, &crate::storage_api::scan::MakeBucketOptions::default())
+            .await
+            .expect("fixture bucket");
+    }
+    store.pools[0].disk_set[0]
+        .put_object(
+            cold,
+            "cold-1",
+            &mut PutObjReader::from_vec(b"cold".to_vec()),
+            &ObjectOptions {
+                write_completion: WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cold object");
+    for object in ["hot-1", "hot-2", "hot-3"] {
+        store.pools[0].disk_set[0]
+            .put_object(
+                hot,
+                object,
+                &mut PutObjReader::from_vec(b"value".to_vec()),
+                &ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("hot object");
+    }
+    let ctx = CancellationToken::new();
+    fence_scanner_usage_epoch_with_expected_epoch(&ctx, store.clone(), 1, None, false, || true)
+        .await
+        .expect("fence primary baseline to leader epoch 1");
+    let mut cycle = CurrentCycle {
+        next: 400,
+        ..Default::default()
+    };
+    let mut revision = DataUsageCacheRevision::Missing;
+    // First bounded pass finishes `cold` and leaves a checkpoint inside `hot`.
+    let partial_budget = ScannerCycleBudget::new_with_progress_tracking(
+        &ctx,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    let partial_outcome = run_data_scanner_cycle_with_budget(
+        &ctx,
+        &store,
+        &mut cycle,
+        &mut revision,
+        1,
+        Arc::clone(&partial_budget),
+        ScannerCycleScheduling {
+            requires_full_scan: true,
+            service_cohort: None,
+            scope_retry: None,
+        },
+    )
+    .await;
+    assert_eq!(partial_outcome, ScannerCycleOutcome::Partial);
+
+    // Simulate a restart/plan-change boundary on `hot`'s checkpoint so the
+    // resumed completion is a valid full-bucket mixed-plan observation while
+    // `cold` completes cleanly and produces a certified-buckets sidecar update.
+    let set = store.pools[0].disk_set[0].clone();
+    let cache_name = path_join_buf(&[hot, DATA_USAGE_CACHE_NAME]);
+    let mut checkpoint = DataUsageCache::default();
+    let revisions = checkpoint
+        .load_with_revisions(set.clone(), &cache_name)
+        .await
+        .expect("load hot bucket checkpoint");
+    let progress = checkpoint
+        .info
+        .scan_progress
+        .as_mut()
+        .expect("hot bucket checkpoint must have scan_progress");
+    progress.started_plan.0[0] ^= 1;
+    let epoch = checkpoint.info.scan_identity.expect("hot identity").publication_epoch;
+    checkpoint
+        .save_with_revisions_for_epoch(set, &cache_name, &revisions, epoch, CancellationToken::new())
+        .await
+        .expect("save mixed-plan hot checkpoint");
+
+    let tail_budget = ScannerCycleBudget::new_with_progress_tracking(&ctx, ScannerCycleBudgetConfig::default());
+    let tail_outcome = run_data_scanner_cycle_with_budget(
+        &ctx,
+        &store,
+        &mut cycle,
+        &mut revision,
+        1,
+        Arc::clone(&tail_budget),
+        ScannerCycleScheduling {
+            requires_full_scan: true,
+            service_cohort: None,
+            scope_retry: None,
+        },
+    )
+    .await;
+    assert_eq!(tail_outcome, ScannerCycleOutcome::Partial);
+
+    let certified: DataUsageInfo = serde_json::from_slice(
+        &read_config(store.clone(), DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("cold bucket certified sidecar should persist"),
+    )
+    .expect("certified sidecar JSON");
+    assert_eq!(certified.buckets_usage[cold].objects_count, 1);
+    assert!(!certified.buckets_usage.contains_key(hot));
+
+    let observed: DataUsageInfo = serde_json::from_slice(
+        &read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("hot bucket mixed observation must not be shadowed by certified sidecar"),
+    )
+    .expect("observed companion JSON");
+    let hot_obs = &observed.usage_snapshot_bucket_observations[hot];
+    assert_eq!(hot_obs.usage.objects_count, 3);
+    assert_eq!(hot_obs.usage.size, 15);
+
+    let view = crate::storage_api::ecstore_load_admin_usage_snapshot(store.clone(), &[cold.into(), hot.into()])
+        .await
+        .expect("strict admin snapshot");
+    assert_eq!(view.usage.buckets_usage[cold].objects_count, 1);
+    assert_eq!(view.usage.objects_total_count, 1, "hot observation must not leak into measured totals");
+    assert_eq!(view.observed_buckets[hot].objects, 3);
+    assert_eq!(view.observed_buckets[hot].size, 15);
+    assert_eq!(view.unmeasured_buckets, vec![hot.to_string()]);
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+}
