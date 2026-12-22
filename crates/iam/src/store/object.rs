@@ -1275,8 +1275,12 @@ impl Store for ObjectStore {
         if identity.credentials.access_key.is_empty() {
             identity.credentials.access_key = name.to_owned();
         }
-        if identity.credentials.claims.is_none() && !identity.credentials.session_token.is_empty() {
-            let claims = extract_jwt_claims_allow_expired(&identity)?;
+        let claims = match identity.credentials.claims.take() {
+            Some(claims) => Some(claims),
+            None if !identity.credentials.session_token.is_empty() => Some(extract_jwt_claims_allow_expired(&identity)?),
+            None => None,
+        };
+        if let Some(claims) = claims {
             crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
             identity.credentials.claims = Some(claims);
         }

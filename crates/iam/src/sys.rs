@@ -5750,8 +5750,16 @@ mod tests {
         }
 
         fn hydrate_service_account(mut identity: UserIdentity) -> Result<Option<UserIdentity>> {
-            if identity.credentials.claims.is_none() && !identity.credentials.session_token.is_empty() {
-                identity.credentials.claims = Some(crate::manager::extract_jwt_claims_allow_expired(&identity)?);
+            let claims = match identity.credentials.claims.take() {
+                Some(claims) => Some(claims),
+                None if !identity.credentials.session_token.is_empty() => {
+                    Some(crate::manager::extract_jwt_claims_allow_expired(&identity)?)
+                }
+                None => None,
+            };
+            if let Some(claims) = claims {
+                crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
+                identity.credentials.claims = Some(claims);
             }
             Ok(identity.credentials.is_service_account().then_some(identity))
         }
