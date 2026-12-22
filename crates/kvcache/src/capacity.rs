@@ -31,18 +31,50 @@ pub trait FsStats: Send + Sync {
     fn usage(&self, dir: &Path) -> io::Result<DiskUsage>;
 }
 
-/// `statvfs` of the filesystem holding the directory.
+/// Filesystem usage of the directory: `statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StatvfsFs;
 
 impl FsStats for StatvfsFs {
     fn usage(&self, dir: &Path) -> io::Result<DiskUsage> {
-        let stats = rustix::fs::statvfs(dir)?;
-        Ok(DiskUsage {
-            total_bytes: stats.f_blocks.saturating_mul(stats.f_frsize),
-            available_bytes: stats.f_bavail.saturating_mul(stats.f_frsize),
-        })
+        filesystem_usage(dir)
     }
+}
+
+#[cfg(unix)]
+fn filesystem_usage(dir: &Path) -> io::Result<DiskUsage> {
+    let stats = rustix::fs::statvfs(dir)?;
+    Ok(DiskUsage {
+        total_bytes: stats.f_blocks.saturating_mul(stats.f_frsize),
+        available_bytes: stats.f_bavail.saturating_mul(stats.f_frsize),
+    })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn filesystem_usage(dir: &Path) -> io::Result<DiskUsage> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains an interior NUL"));
+    }
+    wide.push(0);
+
+    let mut available_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path owned for the call, and the
+    // output pointers refer to initialized stack `u64`s.
+    unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut available_bytes), Some(&mut total_bytes), None)
+            .map_err(io::Error::other)?;
+    }
+    Ok(DiskUsage {
+        total_bytes,
+        available_bytes,
+    })
 }
 
 /// Usage fractions of a drive's filesystem.
@@ -101,11 +133,10 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn statvfs_reports_the_filesystem_of_a_directory() {
+    fn filesystem_usage_reports_the_filesystem_of_a_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let usage = StatvfsFs.usage(dir.path()).expect("statvfs");
+        let usage = StatvfsFs.usage(dir.path()).expect("filesystem usage");
         assert!(usage.total_bytes > 0);
         assert!(usage.available_bytes <= usage.total_bytes);
     }

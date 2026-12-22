@@ -32,10 +32,17 @@ workspace = true
 
 [dependencies]
 crc-fast.workspace = true
-libc.workspace = true
 parking_lot.workspace = true
-rustix = { workspace = true, features = ["fs"] }
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile.workspace = true
