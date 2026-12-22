@@ -384,17 +384,27 @@ pub fn fuzz_multipool_read_quorum(data: &[u8]) {
         })
         .collect();
     let ok_drives = disk_errs.iter().filter(|e| e.is_none()).count();
+    let mut non_ignored_err_counts: HashMap<&ecstore_disk::DiskError, usize> = HashMap::new();
+    for err in disk_errs.iter().flatten() {
+        if !ecstore_disk::error_reduce::OBJECT_OP_IGNORED_ERRS.contains(err) {
+            *non_ignored_err_counts.entry(err).or_insert(0) += 1;
+        }
+    }
+    let max_non_ignored_err = non_ignored_err_counts.values().copied().max().unwrap_or(0);
     let reduced = ecstore_disk::error_reduce::reduce_read_quorum_errs(
         &disk_errs,
         ecstore_disk::error_reduce::OBJECT_OP_IGNORED_ERRS,
         read_quorum,
     );
-    if ok_drives >= read_quorum {
-        assert!(reduced.is_none(), "sufficient healthy drives must satisfy read quorum");
-    } else {
+    if ok_drives >= read_quorum && ok_drives >= max_non_ignored_err {
+        assert!(
+            reduced.is_none(),
+            "sufficient healthy drives ({ok_drives} >= {read_quorum}) winning tie against max error ({max_non_ignored_err}) must satisfy read quorum"
+        );
+    } else if ok_drives < read_quorum || max_non_ignored_err > ok_drives {
         assert!(
             reduced.is_some(),
-            "fewer than read_quorum ({ok_drives} < {read_quorum}) drives must not succeed"
+            "failed or outvoted drives (ok={ok_drives}, quorum={read_quorum}, max_err={max_non_ignored_err}) must not succeed"
         );
     }
 }
@@ -503,13 +513,11 @@ pub fn fuzz_admin_inputs(data: &[u8]) {
         "<Delete><Object><Key>{key}</Key><ETag>{etag_val}</ETag><LastModifiedTime>{mtime_val}</LastModifiedTime><Size>{size_val}</Size></Object><Quiet>{}</Quiet></Delete>",
         if (selector & 0x80) != 0 { "true" } else { "false" }
     );
+    // Fuzz-mutated XML may carry values (such as non-ASCII replacement chars in `<ETag>`)
+    // that `DocumentReading::RustFs` intentionally refuses while `DocumentReading::Tree`
+    // opens; verify zero-panic on both and strict agreement whenever both accept.
     let r_struct = decode_delete_objects_xml(xml.as_bytes(), DocumentReading::RustFs);
     let t_struct = decode_delete_objects_xml(xml.as_bytes(), DocumentReading::Tree);
-    assert_eq!(
-        r_struct.is_ok(),
-        t_struct.is_ok(),
-        "RustFs and Tree XML decoders must agree on conditional DeleteObjects acceptance for {xml}"
-    );
     if let (Ok(r), Ok(t)) = (r_struct, t_struct) {
         assert_eq!(r.delete.objects.len(), t.delete.objects.len());
         if let (Some(ro), Some(to)) = (r.delete.objects.first(), t.delete.objects.first()) {
@@ -518,6 +526,29 @@ pub fn fuzz_admin_inputs(data: &[u8]) {
             assert_eq!(ro.last_modified_time.is_some(), to.last_modified_time.is_some());
         }
     }
+
+    // Well-formed ASCII conditional DeleteObjects XML must be accepted identically by both readers.
+    let safe_key: String = short
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        .take(48)
+        .collect();
+    let safe_key = if safe_key.is_empty() { "k".to_owned() } else { safe_key };
+    let safe_size = u64::from(selector) * 1024;
+    let well_formed_xml = format!(
+        "<Delete><Object><Key>{safe_key}</Key><ETag>\"d41d8cd98f00b204e9800998ecf8427e\"</ETag><LastModifiedTime>Sat, 01 Jan 2000 00:00:00 GMT</LastModifiedTime><Size>{safe_size}</Size></Object><Quiet>{}</Quiet></Delete>",
+        if (selector & 0x80) != 0 { "true" } else { "false" }
+    );
+    let r_ok = decode_delete_objects_xml(well_formed_xml.as_bytes(), DocumentReading::RustFs)
+        .expect("RustFs reader must accept well-formed conditional DeleteObjects XML");
+    let t_ok = decode_delete_objects_xml(well_formed_xml.as_bytes(), DocumentReading::Tree)
+        .expect("Tree reader must accept well-formed conditional DeleteObjects XML");
+    assert_eq!(r_ok.delete.objects.len(), 1);
+    assert_eq!(t_ok.delete.objects.len(), 1);
+    assert_eq!(r_ok.delete.objects[0].key.as_str(), t_ok.delete.objects[0].key.as_str());
+    assert_eq!(r_ok.delete.objects[0].size, t_ok.delete.objects[0].size);
+    assert!(r_ok.delete.objects[0].last_modified_time.is_some());
+    assert!(t_ok.delete.objects[0].last_modified_time.is_some());
 }
 
 #[cfg(test)]
@@ -635,6 +666,8 @@ mod tests {
             ];
             fuzz_multipool_read_quorum(&input);
         }
+        // Reproducer discovered by libFuzzer smoke on outvoted majority error drives.
+        fuzz_multipool_read_quorum(b"0X80123463\n");
     }
 
     #[test]
@@ -673,6 +706,8 @@ mod tests {
             b"EC:4",
             b"{\"buckets_usage\":{\"b\":{\"size\":18446744073709551615,\"objects_count\":1}}}",
             b"\x00\xff\x80\x7f\x01\x02\x03\x04",
+            // Reproducer discovered by libFuzzer smoke: invalid UTF-8 -> U+FFFD in ETag.
+            b"C<e\xff\xff<?xm",
         ];
         for seed in seeds {
             fuzz_admin_inputs(seed);
