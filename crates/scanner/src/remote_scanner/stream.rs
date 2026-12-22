@@ -1215,6 +1215,7 @@ async fn scan_and_persist_local_bucket_with_store(
                 prefix_scan_scope: None,
                 checkpoint_tx: Some(checkpoint_tx),
                 local_stop: None,
+                set_drive_count: Some(set.set_drive_count),
             },
         ),
     );
@@ -1411,13 +1412,8 @@ async fn scan_and_persist_local_bucket_with_store(
     // still persist checkpoints while disconnect or server shutdown aborts
     // persistence immediately instead of stalling graceful HTTP drain.
     let cache = Arc::new(cache);
-    let save_future = Box::pin(cache.save_checkpoint_for_epoch(
-        set.clone(),
-        &cache_name,
-        &revisions,
-        expected_publication_epoch,
-        abort.clone(),
-    ));
+    let save_future =
+        cache.save_final_checkpoint_for_epoch(set.clone(), &cache_name, &revisions, expected_publication_epoch, abort.clone());
     let save_result = tokio::select! {
         biased;
         _ = abort.cancelled() => Err(StorageError::Io(IoError::new(

@@ -319,6 +319,26 @@ pub(super) fn decoded_content_length_from_headers(headers: &HeaderMap) -> S3Resu
     }
 }
 
+/// Report the size of the same representation used for range selection. A second
+/// metadata lookup could instead see a concurrent overwrite or a delete marker.
+pub(super) fn read_range_offsets(range: &HTTPRangeSpec, size: i64) -> S3Result<(usize, i64)> {
+    range
+        .get_offset_length(size)
+        .map_err(|error| with_unsatisfied_range_size(ApiError::from(error).into(), Some(size)))
+}
+
+pub(super) fn with_unsatisfied_range_size(mut error: S3Error, size: Option<i64>) -> S3Error {
+    if error.code() == &S3ErrorCode::InvalidRange
+        && let Some(size) = size.filter(|size| *size >= 0)
+        && let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}"))
+    {
+        let mut headers = error.headers().cloned().unwrap_or_default();
+        headers.insert(http::header::CONTENT_RANGE, value);
+        error.set_headers(headers);
+    }
+    error
+}
+
 /// Converts a native range to storage's signed range representation.
 /// Zero suffixes are unsatisfiable; suffixes larger than `i64::MAX` cover the whole object.
 pub(super) fn byte_range_to_http_range_spec(range: rustfs_gateway_types::ByteRange) -> rustfs_s3_types::S3Result<HTTPRangeSpec> {
@@ -2505,6 +2525,31 @@ mod tests {
     // -- Range: u64 -> i64 lossless conversion (issue rustfs/backlog#1322) --
 
     const I64_MAX_AS_U64: u64 = i64::MAX as u64;
+
+    #[test]
+    fn unsatisfied_read_range_reports_only_known_representation_lengths() {
+        let range = HTTPRangeSpec {
+            is_suffix_length: false,
+            start: 20,
+            end: 25,
+        };
+        for size in [0, 12] {
+            let err = read_range_offsets(&range, size).expect_err("unsatisfied range");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRange);
+            assert_eq!(
+                err.headers()
+                    .and_then(|headers| headers.get(http::header::CONTENT_RANGE))
+                    .and_then(|value| value.to_str().ok()),
+                Some(format!("bytes */{size}").as_str())
+            );
+        }
+        let err = read_range_offsets(&range, -1).expect_err("unknown size");
+        assert!(
+            !err.headers()
+                .is_some_and(|headers| headers.contains_key(http::header::CONTENT_RANGE))
+        );
+        assert_eq!(read_range_offsets(&range, 23).expect("clamped range"), (20, 3));
+    }
 
     /// The conversion itself: native `ByteRange` (u64) -> internal `HTTPRangeSpec`
     /// (i64). This directly guards the suffix truncation fix. Reverting to

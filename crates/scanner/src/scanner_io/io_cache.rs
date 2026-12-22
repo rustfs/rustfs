@@ -1922,6 +1922,7 @@ impl ScannerIOCache for SetDisks {
                             prefix_scan_scope,
                             checkpoint_tx: Some(checkpoint_tx),
                             local_stop: Some(local_stop.clone()),
+                            set_drive_count: Some(store_clone_clone.set_drive_count),
                         },
                     ));
                     tokio::pin!(scan);
@@ -2302,16 +2303,16 @@ impl ScannerIOCache for SetDisks {
                         {
                             false
                         } else {
-                            let save_fut = Box::pin(pace_scanner_cache_save_for_foreground(
+                            let save_fut = pace_scanner_cache_save_for_foreground(
                                 &owner_ctx_clone,
-                                cache.save_checkpoint_for_epoch(
+                                cache.save_final_checkpoint_for_epoch(
                                     store_clone_clone.clone(),
                                     cache_name.as_str(),
                                     &revisions,
                                     expected_publication_epoch_clone,
                                     CancellationToken::new(),
                                 ),
-                            ));
+                            );
                             let save_result = if shutdown_checkpoint_save {
                                 match tokio::time::timeout_at(bucket_budget.shutdown_deadline(), save_fut).await {
                                     Ok(result) => result,
@@ -2471,7 +2472,7 @@ impl ScannerIOCache for SetDisks {
                     let done_save = Metrics::time(Metric::SaveUsage);
                     if let Err(e) = pace_scanner_cache_save_for_foreground(
                         &owner_ctx_clone,
-                        cache.save_checkpoint_for_epoch(
+                        cache.save_final_checkpoint_for_epoch(
                             store_clone_clone.clone(),
                             &cache_name,
                             &revisions,
