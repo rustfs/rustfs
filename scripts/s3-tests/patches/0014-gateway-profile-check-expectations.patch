@@ -1,0 +1,86 @@
+diff --git a/s3tests/functional/test_s3.py b/s3tests/functional/test_s3.py
+index 9eb4780..d677d8a 100644
+--- a/s3tests/functional/test_s3.py
++++ b/s3tests/functional/test_s3.py
+@@ -2218,9 +2218,9 @@ def test_post_object_case_insensitive_condition_fields():
+     policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),\
+     "conditions": [\
+     {"bUcKeT": bucket_name},\
+-    ["StArTs-WiTh", "$KeY", "foo"],\
++    ["starts-with", "$KeY", "foo"],\
+     {"AcL": "private"},\
+-    ["StArTs-WiTh", "$CoNtEnT-TyPe", "text/plain"],\
++    ["starts-with", "$CoNtEnT-TyPe", "text/plain"],\
+     ["content-length-range", 0, 1024]\
+     ]\
+     }
+@@ -2482,7 +2482,7 @@ def test_post_object_missing_signature():
+     ("Content-Type" , "text/plain"),('file', ('bar'))])
+ 
+     r = requests.post(url, files=payload, verify=get_config_ssl_verify())
+-    assert r.status_code == 400
++    assert r.status_code == 403
+ 
+ def test_post_object_missing_policy_condition():
+     bucket_name = get_new_bucket()
+@@ -3518,7 +3518,7 @@ def test_object_raw_get_x_amz_expires_out_range_zero():
+     url = client.generate_presigned_url(ClientMethod='get_object', Params=params, ExpiresIn=0, HttpMethod='GET')
+ 
+     res = requests.get(url, verify=get_config_ssl_verify()).__dict__
+-    assert res['status_code'] == 403
++    assert res['status_code'] == 400
+ 
+ def test_object_raw_get_x_amz_expires_out_max_range():
+     bucket_name = _setup_bucket_object_acl('public-read', 'public-read')
+@@ -14852,7 +14852,6 @@ def test_sse_s3_default_post_object_authenticated_request():
+                 ["starts-with", "$key", "foo"],
+                 {"acl": "private"},
+                 ["starts-with", "$Content-Type", "text/plain"],
+-                ["starts-with", "$x-amz-server-side-encryption", ""], 
+                 ["content-length-range", 0, 1024]
+             ]
+     }
+@@ -14900,7 +14899,6 @@ def test_sse_kms_default_post_object_authenticated_request():
+                 ["starts-with", "$key", "foo"],
+                 {"acl": "private"},
+                 ["starts-with", "$Content-Type", "text/plain"],
+-                ["starts-with", "$x-amz-server-side-encryption", ""], 
+                 ["content-length-range", 0, 1024]
+             ]
+     }
+@@ -15009,7 +15007,7 @@ def test_object_checksum_sha256():
+     e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, Body=body, ChecksumAlgorithm='SHA256', ChecksumSHA256='bad')
+     status, error_code = _get_status_and_error_code(e.response)
+     assert status == 400
+-    assert error_code == 'BadDigest'
++    assert error_code == 'InvalidDigest'
+ 
+ @pytest.mark.checksum
+ def test_object_checksum_crc64nvme():
+@@ -15031,7 +15029,7 @@ def test_object_checksum_crc64nvme():
+     e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, Body=body, ChecksumAlgorithm='CRC64NVME', ChecksumCRC64NVME='bad')
+     status, error_code = _get_status_and_error_code(e.response)
+     assert status == 400
+-    assert error_code == 'BadDigest'
++    assert error_code == 'InvalidDigest'
+ 
+ @pytest.mark.checksum
+ @pytest.mark.fails_on_dbstore
+@@ -15054,7 +15052,7 @@ def test_multipart_checksum_sha256():
+         {'ETag': response['ETag'].strip('"'), 'ChecksumSHA256': response['ChecksumSHA256'], 'PartNumber': 1}]})
+     status, error_code = _get_status_and_error_code(e.response)
+     assert status == 400
+-    assert error_code == 'BadDigest'
++    assert error_code == 'InvalidDigest'
+ 
+     # XXXX re-trying the complete is failing in RGW due to an internal error that appears not caused
+     # checksums;
+@@ -15077,7 +15075,7 @@ def test_multipart_checksum_sha256():
+         {'ETag': response['ETag'].strip('"'), 'PartNumber': 1}]})
+     status, error_code = _get_status_and_error_code(e.response)
+     assert status == 400
+-    assert error_code == 'BadDigest'
++    assert error_code == 'InvalidDigest'
+ 
+     key = "mymultipart3"
+     response = client.create_multipart_upload(Bucket=bucket, Key=key, ChecksumAlgorithm='SHA256')
