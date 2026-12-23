@@ -23,9 +23,10 @@
 //! still short of read quorum.
 //!
 //! The gate asks the peers in every erasure set this node serves how they
-//! currently see its drives, over the authenticated internode RPC channel, and
-//! holds the startup `FullReady` transition until a strict majority of each
-//! set's peers count all of this node's drives in that set as online.
+//! currently see its drives, over the authenticated internode RPC channel.
+//! For a set hosted entirely on this node, the other cluster members are
+//! its observers. Startup holds `FullReady` until a strict majority of each
+//! set's observers count all of this node's drives in that set as online.
 //!
 //! The gate is bounded and fails open. It publishes readiness when the startup
 //! budget elapses, immediately when older peers cannot answer and the majority
@@ -200,7 +201,7 @@ where
 // Restarting node: wait for a majority of each set's peers to re-admit us.
 // ---------------------------------------------------------------------------
 
-/// One erasure set that mixes this node's drives with peer drives.
+/// One erasure set served by this node and observed by remote hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReadmissionSet {
     pub(super) pool_index: i32,
@@ -248,15 +249,27 @@ pub(super) fn readmission_plan(endpoint_pools: &EndpointServerPools) -> Result<R
         return Err("local_topology_host_ambiguous");
     };
 
+    // A single-host set has no sibling host, but other members route GETs to
+    // it across pools. They can still see the entire set as offline after a
+    // rolling restart. Keep the original voter scope for every shared set.
+    let remote_hosts = sets
+        .values()
+        .flat_map(|(_, peers)| peers)
+        .filter(|host| host.as_str() != local_host.as_str())
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let sets = sets
         .into_iter()
-        .filter(|(_, (local_disks, peers))| !local_disks.is_empty() && !peers.is_empty())
-        .map(|((pool_index, set_index), (local_disks, peers))| ReadmissionSet {
-            pool_index,
-            set_index,
-            required_peers: exclusive_lock_quorum(peers.len()),
-            local_disks,
-            peers,
+        .filter(|(_, (local_disks, peers))| !local_disks.is_empty() && (!peers.is_empty() || !remote_hosts.is_empty()))
+        .map(|((pool_index, set_index), (local_disks, peers))| {
+            let peers = if peers.is_empty() { remote_hosts.clone() } else { peers };
+            ReadmissionSet {
+                pool_index,
+                set_index,
+                required_peers: exclusive_lock_quorum(peers.len()),
+                local_disks,
+                peers,
+            }
         })
         .collect::<Vec<_>>();
     if sets.is_empty() {
@@ -747,15 +760,19 @@ mod tests {
         }
     }
 
-    fn pools(set_count: usize, drives_per_set: usize, endpoints: Vec<Endpoint>) -> EndpointServerPools {
-        EndpointServerPools::from(vec![PoolEndpoints {
+    fn pool(set_count: usize, drives_per_set: usize, endpoints: Vec<Endpoint>) -> PoolEndpoints {
+        PoolEndpoints {
             legacy: false,
             set_count,
             drives_per_set,
             endpoints: Endpoints::from(endpoints),
             cmd_line: String::new(),
             platform: String::new(),
-        }])
+        }
+    }
+
+    fn pools(set_count: usize, drives_per_set: usize, endpoints: Vec<Endpoint>) -> EndpointServerPools {
+        EndpointServerPools::from(vec![pool(set_count, drives_per_set, endpoints)])
     }
 
     /// Three pods, one drive each, one set: the #8669 topology seen from node-2.
@@ -815,6 +832,69 @@ mod tests {
         assert_eq!(plan.sets.len(), 1, "sets without a local drive are not gated");
         assert_eq!(plan.sets[0].peers.len(), 3);
         assert_eq!(plan.sets[0].required_peers, 2);
+    }
+
+    #[test]
+    fn single_host_pools_require_the_other_node_to_see_every_local_drive() {
+        for (local_pool, observer) in [(0, "node-1:9000"), (1, "node-0:9000")] {
+            let make_pool = |index, host: &str| {
+                let drives = (0..4)
+                    .map(|disk| Endpoint {
+                        pool_idx: index,
+                        ..endpoint(host, index == local_pool, 0, disk)
+                    })
+                    .collect();
+                pool(1, 4, drives)
+            };
+            let topology = EndpointServerPools::from(vec![make_pool(0, "node-0"), make_pool(1, "node-1")]);
+            let plan = readmission_plan(&topology).expect("both pools have a remote observer");
+            assert_eq!(plan.sets.len(), 1);
+            let set = &plan.sets[0];
+            assert_eq!(set.pool_index, local_pool);
+            assert_eq!(set.peers, BTreeSet::from([observer.to_owned()]));
+            assert_eq!(set.required_peers, 1);
+            let observations = |pool_index, online: i32| {
+                PeerProbe::Answered(
+                    (0..4)
+                        .map(|disk_index| PeerDriveAdmissionView {
+                            pool_index,
+                            set_index: 0,
+                            disk_index,
+                            online: disk_index < online,
+                        })
+                        .collect(),
+                )
+            };
+            let mut round = ReadmissionRound::new(&plan);
+            round.observe(observer, observations(1 - local_pool, 4));
+            assert_eq!(round.sets[0].state(set), SetState::Waiting);
+            round.observe(observer, observations(local_pool, 3));
+            assert_eq!(round.sets[0].state(set), SetState::Waiting);
+            round.observe(observer, observations(local_pool, 4));
+            assert_eq!(round.sets[0].state(set), SetState::Admitted);
+        }
+    }
+
+    #[test]
+    fn only_single_host_sets_use_observers_outside_their_set() {
+        let topology = pools(
+            3,
+            2,
+            vec![
+                endpoint("node-0", true, 0, 0),
+                endpoint("node-0", true, 0, 1),
+                endpoint("node-0", true, 1, 0),
+                endpoint("node-1", false, 1, 1),
+                endpoint("node-2", false, 2, 0),
+                endpoint("node-3", false, 2, 1),
+            ],
+        );
+        let plan = readmission_plan(&topology).expect("mixed topology");
+        assert_eq!(plan.sets.len(), 2);
+        assert_eq!(plan.sets[0].peers.len(), 3);
+        assert_eq!(plan.sets[0].required_peers, 2);
+        assert_eq!(plan.sets[1].peers, BTreeSet::from(["node-1:9000".to_owned()]));
+        assert_eq!(plan.sets[1].required_peers, 1);
     }
 
     #[test]

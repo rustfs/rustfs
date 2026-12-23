@@ -58,9 +58,9 @@ pub(in crate::set_disk) use super::metadata_quorum::MetadataEarlyStopDecision;
 #[cfg(test)]
 use super::metadata_quorum::MetadataQuorumAccumulator;
 pub(in crate::set_disk) use super::metadata_quorum::metadata_early_stop_candidate_matches;
-use super::metadata_read::MetadataBatching;
 #[cfg(test)]
 use super::metadata_read::MetadataReadResult;
+use super::metadata_read::{AbsencePolicy, MetadataBatching};
 #[cfg(test)]
 use super::metadata_read::{
     ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE, ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS,
@@ -2705,7 +2705,7 @@ impl SetDisks {
             true,
             0,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await?;
         let (metadata, errors, _) = result.into_legacy();
@@ -2739,7 +2739,7 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
         .map(MetadataReadResult::into_legacy)
@@ -2771,7 +2771,7 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             MetadataBatching::Get,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
         .map(MetadataReadResult::into_legacy)
@@ -6110,10 +6110,12 @@ impl SetDisks {
                 }
 
                 let old_current_source_all_successful_checked = old_current_source_checked_count == success_count;
-                let all_online_local_succeeded = coordinator_disks.iter().zip(errs.iter()).all(|(disk, err)| match disk {
-                    Some(d) => d.is_local() && err.is_none(),
-                    None => true,
-                });
+                // A slot excluded after staging can still own a temporary shard.
+                // Only successful local renames on every slot prove the workspace is gone.
+                let all_online_local_succeeded = coordinator_disks
+                    .iter()
+                    .zip(errs.iter())
+                    .all(|(disk, err)| disk.as_ref().is_some_and(|disk| disk.is_local()) && err.is_none());
 
                 Some(RenameTailOutcome {
                     convergence: final_convergence,
@@ -8172,7 +8174,7 @@ impl SetDisks {
 
     #[cfg(test)]
     pub(in crate::set_disk) async fn delete_prefix(&self, bucket: &str, prefix: &str) -> disk::error::Result<()> {
-        self.delete_prefix_with_scanner_publication_lease(bucket, prefix, None, None)
+        Self::delete_prefix_with_scanner_publication_lease(&self.get_disks_internal().await, bucket, prefix, None, None, false)
             .await
     }
 
@@ -8180,15 +8182,15 @@ impl SetDisks {
     /// lease fence. The fence is transient and never reaches disk metadata;
     /// remote deletes without a matching token fail closed before the RPC.
     pub(in crate::set_disk) async fn delete_prefix_with_scanner_publication_lease(
-        &self,
+        disks: &[Option<DiskStore>],
         bucket: &str,
         prefix: &str,
         scanner_publication_lease_tokens: Option<&HashMap<String, Uuid>>,
         scanner_publication_commit_scope: Option<crate::object_api::ScannerPublicationCommitScope>,
+        require_all_disks: bool,
     ) -> disk::error::Result<()> {
-        let disks = self.get_disks_internal().await;
-        let write_quorum = disks.len() / 2 + 1;
-        let fanout_fence_tokens = Self::scanner_publication_lease_tokens_for_disks(&disks, scanner_publication_lease_tokens)?;
+        let write_quorum = if require_all_disks { disks.len() } else { disks.len() / 2 + 1 };
+        let fanout_fence_tokens = Self::scanner_publication_lease_tokens_for_disks(disks, scanner_publication_lease_tokens)?;
 
         let mut futures = Vec::with_capacity(disks.len());
 
@@ -12145,7 +12147,7 @@ mod tests {
                             allow_early_stop,
                             PARITY,
                             MetadataBatching::Disabled,
-                            true,
+                            AbsencePolicy::ReturnWhenDecided,
                         ),
                     )
                     .await
@@ -12188,7 +12190,7 @@ mod tests {
         drop(dirs);
     }
 
-    /// Without the cutoff (absence proofs such as versioned PUT heads), the
+    /// Without the cutoff (for example, replication proxy lookups), the
     /// full-wait fan-out keeps waiting for a hung drive and records its answer,
     /// and the early-stop fan-out keeps its post-quorum straggler grace.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12213,7 +12215,7 @@ mod tests {
                 false,
                 PARITY,
                 MetadataBatching::Disabled,
-                false,
+                AbsencePolicy::Wait,
             )
             .await
         });
@@ -12259,7 +12261,7 @@ mod tests {
                         true,
                         PARITY,
                         MetadataBatching::Disabled,
-                        false,
+                        AbsencePolicy::Wait,
                     ),
                 )
                 .await
@@ -12314,7 +12316,7 @@ mod tests {
                         false,
                         PARITY,
                         MetadataBatching::Disabled,
-                        true,
+                        AbsencePolicy::ReturnWhenDecided,
                     ),
                 )
                 .await
@@ -15297,6 +15299,7 @@ mod tests {
                 .expect("a committed early-ACK tail must return final convergence");
             assert!(tail_outcome.cleanup.is_empty(), "a fresh tail has no old data directory to reclaim");
             assert!(tail_outcome.old_current_source_all_successful_checked);
+            assert!(tail_outcome.all_online_local_succeeded, "all local slots finished their renames");
             let final_convergence = tail_outcome.convergence;
             assert_eq!(
                 final_convergence,
@@ -15317,6 +15320,88 @@ mod tests {
                     "disk {idx} must expose the same committed metadata after background tail success and reopen"
                 );
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn versioned_put_early_ack_cleans_staged_shard_on_skipped_predecessor_disk() {
+        use crate::object_api::PutObjReader;
+        use crate::storage_api_contracts::{bucket::BUCKET_LIFECYCLE_LOCK_OBJECT, namespace::NamespaceLocking, object::ObjectIO};
+
+        async fn staged_directory(parent: &std::path::Path) -> std::path::PathBuf {
+            let mut entries = tokio::fs::read_dir(parent).await.expect("list staging directory");
+            while let Some(entry) = entries.next_entry().await.expect("read staging entry") {
+                if Uuid::parse_str(&entry.file_name().to_string_lossy()).is_ok() {
+                    return entry.path();
+                }
+            }
+            panic!("no staged directory under {parent:?}");
+        }
+
+        temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("true"))], async {
+            let (dirs, disks, set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+            let bucket = "versioned-put-tail-cleanup";
+            let object = "skip-predecessor-disk";
+            for disk in &disks {
+                disk.make_volume(bucket).await.expect("create bucket volume");
+            }
+            let mut heals = set.capture_test_rename_tail_heals();
+            let incarnation = Uuid::new_v4();
+            // The isolated set has no ECStore to acquire a lifecycle fence for
+            // our fixture's incarnation. Hold the bucket read lock as its caller.
+            let lifecycle = set
+                .new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
+                .await
+                .expect("create bucket lifecycle lock")
+                .get_read_lock(BARRIER_PAUSE_GUARD)
+                .await
+                .expect("hold the bucket lifecycle lock through tail repair");
+            let mut opts = ObjectOptions {
+                versioned: true,
+                expected_bucket_incarnation_id: Some(incarnation),
+                ..Default::default()
+            };
+            opts.add_bucket_lifecycle_lock_guard(&lifecycle);
+            let mut reader = PutObjReader::from_vec(vec![0x53; 1 << 20]);
+            // Hold two reads so the three-disk write quorum cannot finish while
+            // inspecting the staged part on the disk that will remain excluded.
+            let skipped = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_READ_VERSION);
+            let late = rename_fanout_barrier::arm(object, 1, rename_fanout_barrier::PHASE_READ_VERSION);
+            let mut put = Box::pin(set.put_object(bucket, object, &mut reader, &opts));
+            let deadline = tokio::time::Instant::now() + BARRIER_PAUSE_GUARD;
+            tokio::select! {
+                () = async {
+                    skipped.wait_until_paused_before(deadline).await;
+                    late.wait_until_paused_before(deadline).await;
+                } => {}
+                result = put.as_mut() => panic!("PUT must check the predecessor after staging: {result:?}"),
+            }
+            let staging = staged_directory(&dirs[0].path().join(RUSTFS_META_TMP_BUCKET)).await;
+            let part = staged_directory(&staging).await.join("part.1");
+            assert!(tokio::fs::metadata(&part).await.expect("external shard must be staged").len() > 0);
+
+            late.release();
+            let created = tokio::time::timeout(BARRIER_PAUSE_GUARD, put)
+                .await
+                .expect("the fourth predecessor read must not block quorum")
+                .expect("three healthy disks must commit");
+            let version = created.version_id.expect("versioned PUT").to_string();
+            let heal = tokio::time::timeout(BARRIER_PAUSE_GUARD, heals.recv())
+                .await
+                .expect("the missing replica needs repair")
+                .expect("receive partial-write repair");
+            assert_eq!(heal.object_version_id.as_deref(), Some(version.as_str()));
+            assert_eq!(heal.expected_bucket_incarnation_id, Some(incarnation));
+            assert!(!dirs[0].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE).exists());
+            tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
+                while tokio::fs::try_exists(&staging).await.expect("stat temporary workspace") {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the rename tail must reclaim the excluded disk's staging directory");
         })
         .await;
     }

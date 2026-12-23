@@ -844,6 +844,7 @@ async fn cycle_budget_fence_accepts_bootstrap_pending_usage_marker() {
 }
 
 #[tokio::test]
+#[serial]
 async fn cycle_budget_deadline_handler_fences_and_releases_guard() {
     let (_temp_dir, lock_store) = setup_scanner_cycle_store().await;
     let lock = lock_store
@@ -884,7 +885,8 @@ async fn cycle_budget_deadline_handler_fences_and_releases_guard() {
     budget.mark_cycle_state_persisted();
 
     let service_cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
-    let continuation = handle_scanner_cycle_deadline(
+    global_metrics().record_scanner_leader_liveness("acquired", true, "").await;
+    let (continuation, outcome) = handle_scanner_cycle_deadline(
         &ctx,
         store.clone(),
         ScannerCycleDeadlineState {
@@ -898,8 +900,11 @@ async fn cycle_budget_deadline_handler_fences_and_releases_guard() {
         true,
         &mut guard,
     )
-    .await
-    .expect("a fully drained and fenced deadline retains the live cohort across supervisor iterations");
+    .await;
+    assert_eq!(outcome, ScannerIterationOutcome::Stopped);
+    assert!(!global_metrics().report().await.leader_lock_held_by_this_process);
+    let continuation =
+        continuation.expect("a fully drained and fenced deadline retains the live cohort across supervisor iterations");
     assert!(Arc::ptr_eq(&continuation.cohort, &service_cohort));
     assert!(continuation.matches_claim(&cycle_revision, 3));
     assert!(
