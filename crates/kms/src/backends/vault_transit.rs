@@ -473,7 +473,7 @@ impl VaultTransitKmsClient {
 
         metrics::describe_counter!(
             METRIC_BUCKET_KEY_REOPEN_TIMEOUTS,
-            "Vault Transit Bucket Key reopen deadlines exceeded, including time waiting for backend capacity"
+            "Vault Transit Bucket Key reopen attempts that timed out"
         );
         Ok(Self {
             credentials,
@@ -485,7 +485,7 @@ impl VaultTransitKmsClient {
                 .time_to_live(METADATA_CACHE_TTL)
                 .build(),
             own_metadata_writes: OwnWrites::new(),
-            reopen_retry: retry.isolated_single_attempt("bucket_key_reopen"),
+            reopen_retry: retry.isolated_single_attempt("bucket_key_reopen", BUCKET_KEY_REOPEN_DEADLINE),
             retry,
             cancel: CancellationToken::new(),
         })
@@ -1788,18 +1788,15 @@ impl KmsBackend for VaultTransitKmsBackend {
     }
 
     async fn reopen_bucket_key(&self, request: DecryptRequest) -> Result<Vec<u8>> {
-        // This budget includes backend admission. Timing out a speculative read
-        // isn't the same as Vault exceeding its normal connection timeout.
-        let (plaintext, _) = tokio::time::timeout(
-            BUCKET_KEY_REOPEN_DEADLINE,
-            self.client.decrypt_with_mode(&request, TransitDecryptMode::BucketKeyReopen),
-        )
-        .await
-        .map_err(|_| {
+        // Let the policy finish the attempt so its isolated breaker sees the timeout.
+        let result = self
+            .client
+            .decrypt_with_mode(&request, TransitDecryptMode::BucketKeyReopen)
+            .await;
+        if matches!(result, Err(KmsError::OperationTimedOut { .. })) {
             metrics::counter!(METRIC_BUCKET_KEY_REOPEN_TIMEOUTS).increment(1);
-            KmsError::operation_timed_out("Vault Transit Bucket Key reopen deadline exceeded")
-        })??;
-        Ok(plaintext)
+        }
+        result.map(|(plaintext, _)| plaintext)
     }
 
     async fn rewrap_data_key(&self, request: RewrapDataKeyRequest) -> Result<RewrapDataKeyResponse> {

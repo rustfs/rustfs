@@ -131,7 +131,7 @@ Every threshold in that file is a conservative default chosen without a producti
 
 The backend health alerts exclude the optional operation `vault_transit_reopen_bucket_key` and its circuit scope `bucket_key_reopen`. A write-only Vault token can return 403 for reopen while the PUT succeeds with a fresh parent key. This is not a reason to grant decrypt permission to a write-only token. A required Vault encrypt or decrypt failure still feeds the normal alerts.
 
-If later reads are issuing more Vault decrypts than expected, check `rustfs_kms_backend_operations_total{operation="vault_transit_reopen_bucket_key"}` by outcome and the circuit gauge for that scope. Use `rate(rustfs_kms_bucket_key_reopen_timeouts_total[5m])` for reopens that hit the 250 ms limit while waiting for Vault or backend capacity. That outer deadline cancels the optional request before the policy can record a terminal outcome; the write uses the fresh key instead. Reopen metrics do not count other reasons for selecting a fresh key, such as rotation.
+If later reads are issuing more Vault decrypts than expected, check `rustfs_kms_backend_operations_total{operation="vault_transit_reopen_bucket_key"}` by outcome and the circuit gauge for that scope. Use `rate(rustfs_kms_bucket_key_reopen_timeouts_total[5m])` for attempts that time out. These failures also appear in the operation outcome and count toward the isolated reopen breaker. A `backpressure_rejected` outcome means the optional limit or shared capacity was full. In either case the write uses its fresh key. Reopen metrics do not count other reasons for selecting a fresh key, such as rotation.
 
 ### KmsBackendFatalErrors
 

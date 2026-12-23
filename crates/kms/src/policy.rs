@@ -55,6 +55,8 @@ const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(100);
 /// Default upper bound for a single backoff sleep.
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_CONCURRENT_OPERATIONS: usize = 64;
+// Speculative work shares the normal pool but leaves room for required requests.
+const MAX_OPTIONAL_OPERATIONS: usize = 4;
 const RESERVED_CREDENTIAL_OPERATIONS: usize = 1;
 const DEFAULT_MAX_QUEUED_OPERATIONS: usize = 64;
 const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
@@ -207,15 +209,12 @@ impl RetryPolicy {
 
     /// Give an optional operation its own breaker without widening backend admission.
     #[cfg(feature = "vault")]
-    pub(crate) fn isolated_single_attempt(&self, scope: &'static str) -> Self {
-        let mut runtime = BackendRuntime::new(
-            self.runtime.backend,
-            scope,
-            Arc::clone(&self.runtime.capacity),
-            self.runtime.capacity_class,
-        );
+    pub(crate) fn isolated_single_attempt(&self, scope: &'static str, deadline: Duration) -> Self {
+        let mut runtime =
+            BackendRuntime::new(self.runtime.backend, scope, Arc::clone(&self.runtime.capacity), CapacityClass::Optional);
         runtime.queued = Arc::clone(&self.runtime.queued);
         Self {
+            op_deadline: self.op_deadline.min(deadline),
             max_attempts: 1,
             runtime: Arc::new(runtime),
             ..self.clone()
@@ -263,6 +262,7 @@ impl RetryPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapacityClass {
     Operations,
+    Optional,
     Credentials,
 }
 
@@ -270,6 +270,7 @@ static ACTIVE_REGISTRY: LazyLock<Mutex<HashMap<[u8; 32], Weak<BackendCapacity>>>
 
 #[derive(Debug)]
 struct BackendCapacity {
+    optional: Semaphore,
     total: Arc<Semaphore>,
     operations: Arc<Semaphore>,
 }
@@ -293,6 +294,7 @@ impl BackendRuntime {
         registry.retain(|_, active| active.strong_count() > 0);
         let active = registry.get(&identity).and_then(Weak::upgrade).unwrap_or_else(|| {
             Arc::new(BackendCapacity {
+                optional: Semaphore::new(MAX_OPTIONAL_OPERATIONS),
                 total: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_OPERATIONS)),
                 operations: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_OPERATIONS - RESERVED_CREDENTIAL_OPERATIONS)),
             })
@@ -318,7 +320,7 @@ impl BackendRuntime {
     }
 
     fn try_acquire_active(&self) -> std::result::Result<ActivePermits, TryAcquireError> {
-        let operations = matches!(self.capacity_class, CapacityClass::Operations)
+        let operations = (!matches!(self.capacity_class, CapacityClass::Credentials))
             .then(|| Arc::clone(&self.capacity.operations).try_acquire_owned())
             .transpose()?;
         match Arc::clone(&self.capacity.total).try_acquire_owned() {
@@ -335,7 +337,9 @@ impl BackendRuntime {
 
     async fn acquire_active(&self) -> std::result::Result<ActivePermits, AcquireError> {
         let operations = match self.capacity_class {
-            CapacityClass::Operations => Some(Arc::clone(&self.capacity.operations).acquire_owned().await?),
+            CapacityClass::Operations | CapacityClass::Optional => {
+                Some(Arc::clone(&self.capacity.operations).acquire_owned().await?)
+            }
             CapacityClass::Credentials => None,
         };
         let total = Arc::clone(&self.capacity.total).acquire_owned().await?;
@@ -816,6 +820,12 @@ async fn acquire_attempt(
                 KmsError::backend_error("KMS backend admission is unavailable"),
             ));
         }
+        Err(TryAcquireError::NoPermits) if runtime.capacity_class == CapacityClass::Optional => {
+            return Err((
+                Outcome::BackpressureRejected,
+                KmsError::backend_error("Optional KMS operation would block"),
+            ));
+        }
         Err(TryAcquireError::NoPermits) => {
             let queued = Arc::clone(&runtime.queued)
                 .try_acquire_owned()
@@ -958,6 +968,18 @@ where
             );
         }
 
+        // Take the optional limit first, then the shared operation and total permits.
+        let _optional = if policy.runtime.capacity_class == CapacityClass::Optional {
+            let Ok(permit) = policy.runtime.capacity.optional.try_acquire() else {
+                return (
+                    Outcome::BackpressureRejected,
+                    Err(KmsError::backend_error("Optional KMS capacity exhausted")),
+                );
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let mut runtime_permit = match acquire_attempt(Arc::clone(&policy.runtime), operation, cancel, deadline).await {
             Ok(permit) => permit,
             Err((outcome, error)) => return (outcome, Err(error)),
@@ -1043,6 +1065,7 @@ fn test_runtime(max_concurrent: usize, max_queued: usize) -> Arc<BackendRuntime>
 #[cfg(test)]
 fn named_test_runtime(backend: &'static str, max_concurrent: usize, max_queued: usize) -> Arc<BackendRuntime> {
     let capacity = Arc::new(BackendCapacity {
+        optional: Semaphore::new(MAX_OPTIONAL_OPERATIONS),
         total: Arc::new(Semaphore::new(max_concurrent)),
         operations: Arc::new(Semaphore::new(max_concurrent)),
     });
@@ -1087,6 +1110,88 @@ mod tests {
     use tokio::sync::Notify;
 
     type AttemptResult<T> = std::result::Result<T, AttemptError>;
+
+    #[cfg(feature = "vault")]
+    #[tokio::test(start_paused = true)]
+    async fn optional_reopens_leave_capacity_and_never_queue() {
+        let endpoint = unique_endpoint("reopen-capacity");
+        let make = || RetryPolicy::for_backend(&KmsConfig::default(), "vault", &endpoint, None, "operations");
+        let required = make();
+        let deadline = Duration::from_millis(250);
+        let optional = required.isolated_single_attempt("bucket_key_reopen", deadline);
+        let other = make().isolated_single_attempt("bucket_key_reopen", deadline);
+        let cancel = CancellationToken::new();
+        let mut pending = Vec::new();
+        for _ in 0..MAX_OPTIONAL_OPERATIONS {
+            let mut call = Box::pin(execute("optional", OpClass::ReadIdempotent, &optional, &cancel, || {
+                std::future::pending::<AttemptResult<()>>()
+            }));
+            assert!(
+                call.as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            pending.push(call);
+        }
+        let start = Instant::now();
+        let ready = || std::future::ready(Ok::<(), AttemptError>(()));
+        execute("optional", OpClass::ReadIdempotent, &other, &cancel, ready)
+            .await
+            .expect_err("shared optional cap");
+        execute("required", OpClass::ReadIdempotent, &required, &cancel, ready)
+            .await
+            .expect("required capacity");
+        drop(pending);
+        execute("optional", OpClass::ReadIdempotent, &other, &cancel, ready)
+            .await
+            .expect("cancel releases permits");
+        let slots = required.runtime.capacity.operations.available_permits();
+        assert_eq!(slots, DEFAULT_MAX_CONCURRENT_OPERATIONS - RESERVED_CREDENTIAL_OPERATIONS);
+        let _full = required
+            .runtime
+            .capacity
+            .operations
+            .try_acquire_many(u32::try_from(slots).expect("operation capacity fits u32"))
+            .expect("fill operations");
+        execute("optional", OpClass::ReadIdempotent, &optional, &cancel, ready)
+            .await
+            .expect_err("no queuing");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(required.runtime.queued.available_permits(), DEFAULT_MAX_QUEUED_OPERATIONS);
+    }
+
+    #[cfg(feature = "vault")]
+    #[tokio::test(start_paused = true)]
+    async fn optional_timeouts_trip_only_the_optional_breaker_and_recover() {
+        let required = policy_of(1000, 60000, 1, 1, 1);
+        let deadline = Duration::from_millis(250);
+        let optional = required.isolated_single_attempt("bucket_key_reopen", deadline);
+        let cancel = CancellationToken::new();
+        let ready = || std::future::ready(Ok::<(), AttemptError>(()));
+        for _ in 0..DEFAULT_CIRCUIT_FAILURE_THRESHOLD {
+            let start = Instant::now();
+            let result = execute(
+                "optional",
+                OpClass::ReadIdempotent,
+                &optional,
+                &cancel,
+                std::future::pending::<AttemptResult<()>>,
+            )
+            .await;
+            assert!(matches!(result, Err(KmsError::OperationTimedOut { .. })));
+            assert_eq!(start.elapsed(), deadline);
+        }
+        let rejected = execute("optional", OpClass::ReadIdempotent, &optional, &cancel, ready).await;
+        assert!(rejected.as_ref().is_err_and(is_circuit_open));
+        execute("required", OpClass::ReadIdempotent, &required, &cancel, ready)
+            .await
+            .expect("required circuit stays closed");
+        tokio::time::advance(DEFAULT_CIRCUIT_OPEN_DURATION).await;
+        execute("optional", OpClass::ReadIdempotent, &optional, &cancel, ready)
+            .await
+            .expect("half-open probe succeeds");
+        assert!(!optional.runtime.rejects(Instant::now()).expect("breaker state"));
+    }
 
     fn policy_of(attempt_timeout_ms: u64, op_deadline_ms: u64, max_attempts: u32, base_ms: u64, max_ms: u64) -> RetryPolicy {
         RetryPolicy::for_test(
@@ -1140,7 +1245,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn isolated_optional_bucket_key_attempts_cannot_reset_or_take_the_required_probe() {
         let required = policy_of(1_000, 60_000, 1, 1, 1);
-        let optional = required.isolated_single_attempt("fixture_optional");
+        let optional = required.isolated_single_attempt("fixture_optional", Duration::from_secs(1));
         assert!(required.shares_active_capacity_with(&optional));
         assert!(Arc::ptr_eq(&required.runtime.queued, &optional.runtime.queued));
         let cancel = CancellationToken::new();
