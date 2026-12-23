@@ -5530,7 +5530,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_writes_require_the_current_topology_and_every_peer_at_v8() {
+    fn directory_writes_require_the_current_topology_and_every_peer_at_v9() {
         let peers = BTreeMap::from([("node-b:9000".to_owned(), Uuid::new_v4())]);
         let mut expected = BTreeSet::from(["node-b:9000".to_owned()]);
         let now = Instant::now();
@@ -5540,7 +5540,9 @@ mod tests {
         assert!(directory_writer_policy_result(&Err(Error::other("unreachable"))).is_err());
         assert!(!directory_writer_proof_covers(&state, "active", &expected, now));
         assert!(directory_writer_policy_result(&Ok((peers.clone(), 7))).is_err());
-        let approved = directory_writer_policy_result(&Ok((peers, 8))).expect("all v8 peers");
+        assert!(directory_writer_policy_result(&Ok((peers.clone(), 8))).is_err());
+        let approved =
+            directory_writer_policy_result(&Ok((peers, DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION))).expect("all v9 peers");
         assert!(publish_fleet_capability_proof_ok_state(&mut state, "active", approved, now).is_none());
         assert!(directory_writer_proof_covers(&state, "active", &expected, now));
         assert!(!directory_writer_proof_covers(&state, "changed", &expected, now));
