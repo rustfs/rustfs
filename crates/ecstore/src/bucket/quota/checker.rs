@@ -71,7 +71,7 @@ impl BucketQuotaSnapshot {
         } else if let Some(bytes) = crate::data_usage::quota_snapshot_usage(&store, bucket, bucket_incarnation).await {
             Some(bytes)
         } else {
-            super::reservation::read_durable_accounted_usage(store, bucket, bucket_incarnation, quota_revision, &config).await
+            super::reservation::read_durable_settled_usage(store, bucket, bucket_incarnation, quota_revision, &config).await
         };
         Ok(Self {
             config,
