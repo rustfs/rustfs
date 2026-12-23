@@ -131,11 +131,15 @@ fn uses_base64(headers: HeaderView<'_>, query: &str, location: SigLocation) -> b
     if let Some(hash) = headers.get_str(&http::HeaderName::from_static(NAME)) {
         return base64(hash);
     }
-    // SigV4 preserves raw '+' in a digest. Form decoding is only for locating the field name.
+    // Skip unrelated values. RawQuery preserves '+' in the digest and rejects duplicate fields.
     location == SigLocation::Query
-        && url::form_urlencoded::parse(query.as_bytes())
-            .find(|(name, _)| name.eq_ignore_ascii_case(NAME))
-            .and_then(|(name, _)| RawQuery::new(query).decoded_value(&name).ok().flatten())
+        && query
+            .split('&')
+            .map(|field| field.split_once('=').map_or(field, |(name, _)| name))
+            .filter(|name| name.len() >= NAME.len())
+            .filter_map(|name| percent_encoding::percent_decode_str(name).decode_utf8().ok())
+            .find(|name| name.eq_ignore_ascii_case(NAME))
+            .and_then(|name| RawQuery::new(query).decoded_value(&name).ok().flatten())
             .is_some_and(|value| base64(&value))
 }
 
@@ -161,6 +165,22 @@ mod tests {
         for typo in ["region,", "all", "paths,,region", "regions"] {
             assert!(matches!(parse(typo), Err(GatewayAssemblyError::StrictChecks)));
         }
+    }
+
+    #[test]
+    fn payload_metric_decodes_only_the_selected_query_field() {
+        let mut headers = http::HeaderMap::new();
+        let value = "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let name = "X-Amz-Content-Sha256";
+        let encoded = format!("other=a%2Bb&%58-Amz-Content-Sha256={value}");
+        let query = |raw: &str| uses_base64(HeaderView::new(&headers), raw, SigLocation::Query);
+        assert!(query(&encoded));
+        assert!(!query(&format!("other={name}={value}")));
+        assert!(!query(&format!("%2558-Amz-Content-Sha256={value}")));
+        assert!(!query(&format!("{encoded}&{name}={value}")));
+        assert!(!query(&format!("{name}&{encoded}")));
+        headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
+        assert!(!uses_base64(HeaderView::new(&headers), &encoded, SigLocation::Query));
     }
 
     #[test]

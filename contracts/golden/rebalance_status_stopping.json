@@ -1,0 +1,56 @@
+{
+  "id": "01946a10-7c00-7000-8000-000000000001",
+  "pools": [
+    {
+      "cleanupWarnings": {
+        "count": 0,
+        "entries": [],
+        "lastAt": null,
+        "lastBucket": null,
+        "lastMsg": null,
+        "lastObject": null
+      },
+      "id": 0,
+      "lastError": "peer node-2:9000 timed out acknowledging rebalance stop",
+      "progress": {
+        "bucket": "analytics-lake",
+        "bytes": 2147483648,
+        "elapsed": 180,
+        "eta": 240,
+        "object": "2026/01/part-00042.parquet",
+        "objects": 320,
+        "remainingBuckets": 2,
+        "versions": 340
+      },
+      "status": "Started",
+      "stopping": true,
+      "used": 0.42
+    },
+    {
+      "cleanupWarnings": {
+        "count": 0,
+        "entries": [],
+        "lastAt": null,
+        "lastBucket": null,
+        "lastMsg": null,
+        "lastObject": null
+      },
+      "id": 1,
+      "lastError": null,
+      "progress": null,
+      "status": "None",
+      "stopping": false,
+      "used": 0.0
+    }
+  ],
+  "stopPropagation": {
+    "failedPeers": [
+      "node-2:9000"
+    ],
+    "lastAttemptAt": "2026-01-15T12:05:00Z",
+    "pendingTerminalReload": true,
+    "terminalReloadAttemptAt": null,
+    "terminalReloadFailedPeers": []
+  },
+  "stoppedAt": "2026-01-15T12:05:00Z"
+}

@@ -286,6 +286,7 @@ enum SnapshotCertification {
 struct UsageSnapshot {
     info: DataUsageInfo,
     certification: SnapshotCertification,
+    bootstrap_certified_identity: Option<rustfs_data_usage::DataUsageSnapshotIdentity>,
 }
 
 impl UsageSnapshot {
@@ -320,11 +321,19 @@ impl UsageSnapshot {
             }
             other => other,
         };
-        Self { info, certification }
+        Self {
+            info,
+            certification,
+            bootstrap_certified_identity: None,
+        }
     }
 
     fn clone_info(&self) -> DataUsageInfo {
         self.info.clone()
+    }
+
+    fn clone_admin_entry(&self) -> (DataUsageInfo, Option<rustfs_data_usage::DataUsageSnapshotIdentity>) {
+        (self.info.clone(), self.bootstrap_certified_identity)
     }
 
     fn bucket_usage_certification(&self, bucket: &str, incarnation: uuid::Uuid) -> BucketUsageStatus {
@@ -1700,9 +1709,27 @@ fn backfill_degraded_baseline_from_observed(degraded_baseline: &mut HashMap<Stri
     if observed.usage_snapshot_admin_projection {
         return;
     }
+    // A bucket can span multiple erasure sets. When a partial observation lacks
+    // a bucket-usage contribution from any live (non-tombstone) set — either
+    // because that set has not reported a cycle yet or only carries
+    // `observation_only` provenance — `observed.buckets_usage` reflects only a
+    // subset of sets and would under-report quota baselines (e.g. seeding `0`
+    // bytes when all objects hash to unfinished sets).
+    if observed_has_incomplete_live_set_bucket_usage(observed) {
+        return;
+    }
     for (bucket, usage) in &observed.buckets_usage {
         degraded_baseline.entry(bucket.clone()).or_insert(usage.size);
     }
+}
+
+fn observed_has_incomplete_live_set_bucket_usage(observed: &DataUsageInfo) -> bool {
+    observed.usage_snapshot_partial
+        && (observed.usage_snapshot_set_states.is_empty()
+            || observed
+                .usage_snapshot_set_states
+                .iter()
+                .any(|state| !state.tombstone && (state.scanner_cycle.is_none() || state.observation_only)))
 }
 
 /// `Ok(None)` means the observed snapshot is absent or invalid (a settled
@@ -1854,7 +1881,9 @@ fn merge_partial_observation_for_admin(mut authoritative: DataUsageInfo, observe
     authoritative
 }
 
-async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
+async fn load_admin_data_usage_from_backend(
+    store: Arc<ECStore>,
+) -> Result<(DataUsageInfo, Option<rustfs_data_usage::DataUsageSnapshotIdentity>), Error> {
     // Give both optional companions one deadline so a timeout cannot delay a
     // usable primary snapshot beyond the bounded admin refresh.
     let companion_deadline = tokio::time::Instant::now() + ADMIN_USAGE_COMPANION_TIMEOUT;
@@ -1864,23 +1893,99 @@ async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataU
     );
     let (authoritative, source) = authoritative?;
     let observed = observed.ok().and_then(Result::ok).flatten();
-    if observed.is_none()
-        && source.is_authoritative()
-        && authoritative.has_usage_bootstrap_marker_shape()
-        && tokio::time::Instant::now() < companion_deadline
-        && let Ok(Ok(Some(certified))) =
-            tokio::time::timeout_at(companion_deadline, snapshot_view::load_certified_buckets(store, &authoritative)).await
-    {
-        return snapshot_view::project_bootstrap_completed_buckets(authoritative, source, certified);
+    if source.is_authoritative() && authoritative.has_usage_bootstrap_marker_shape() {
+        let certified = if tokio::time::Instant::now() < companion_deadline {
+            tokio::time::timeout_at(companion_deadline, snapshot_view::load_certified_buckets(store, &authoritative))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(certified) = certified {
+            let certified_identity = certified.snapshot_identity();
+            let bootstrap_certified =
+                snapshot_view::project_bootstrap_completed_buckets(authoritative.clone(), source, certified)?;
+            let Some(observed) = observed else {
+                return Ok((bootstrap_certified, None));
+            };
+            let (selected, selected_is_current_format) =
+                select_admin_data_usage_snapshot(authoritative, source.is_authoritative(), Some(observed));
+            if !selected.usage_snapshot_observational && selected.has_usage_bootstrap_marker_shape() {
+                return Ok((bootstrap_certified, None));
+            }
+            let normalized = normalize_loaded_data_usage(selected, selected_is_current_format).await.0;
+            return Ok(merge_bootstrap_certified_into_admin_observation(
+                normalized,
+                bootstrap_certified,
+                certified_identity,
+            ));
+        }
     }
     let (selected, selected_is_current_format) =
         select_admin_data_usage_snapshot(authoritative, source.is_authoritative(), observed);
-    Ok(normalize_loaded_data_usage(selected, selected_is_current_format).await.0)
+    Ok((normalize_loaded_data_usage(selected, selected_is_current_format).await.0, None))
+}
+
+fn merge_bootstrap_certified_into_admin_observation(
+    mut normalized: DataUsageInfo,
+    bootstrap_certified: DataUsageInfo,
+    certified_identity: rustfs_data_usage::DataUsageSnapshotIdentity,
+) -> (DataUsageInfo, Option<rustfs_data_usage::DataUsageSnapshotIdentity>) {
+    let incomplete_sets = observed_has_incomplete_live_set_bucket_usage(&normalized);
+    if incomplete_sets {
+        normalized.buckets_usage.clear();
+    }
+    let effective_gen = std::cmp::max(
+        normalized.scanner_epoch.zip(normalized.scanner_cycle),
+        certified_identity.scanner_epoch.zip(certified_identity.scanner_cycle),
+    );
+    for (bucket, cert_row_ref) in &bootstrap_certified.buckets_usage {
+        let cert_gen = cert_row_ref
+            .usage_certification
+            .map(|c| (c.epoch, c.cycle))
+            .unwrap_or_default();
+        if !incomplete_sets
+            && normalized
+                .scanner_epoch
+                .zip(normalized.scanner_cycle)
+                .is_some_and(|g| g > cert_gen)
+            && normalized.buckets_usage.contains_key(bucket)
+        {
+            continue;
+        }
+        let mut cert_row = cert_row_ref.clone();
+        if effective_gen.is_some_and(|g| g > cert_gen) {
+            cert_row.mark_carried();
+        }
+        // Always insert the certified row; `project_bucket_observations_for_admin`
+        // supersedes it only if a newer companion observation passes full
+        // `matches_snapshot` and incarnation validation.
+        normalized.buckets_usage.insert(bucket.clone(), cert_row);
+    }
+    normalized.bucket_sizes = normalized
+        .buckets_usage
+        .iter()
+        .map(|(name, row)| (name.clone(), row.size))
+        .collect();
+    normalized.buckets_count = u64::try_from(normalized.buckets_usage.len()).unwrap_or(u64::MAX);
+    if !normalized.checked_calculate_totals() {
+        return (bootstrap_certified, None);
+    }
+    normalized.replication_info.clear();
+    normalized.tier_stats = None;
+    normalized.unknown_tier_stats = None;
+    if normalized.usage_snapshot_bucket_observations.is_empty() {
+        normalized.usage_snapshot_admin_projection = true;
+    }
+    (normalized, Some(certified_identity))
 }
 
 async fn project_admin_data_usage_for_current_buckets(
     store: Arc<ECStore>,
     mut response: DataUsageInfo,
+    bootstrap_certified_identity: Option<rustfs_data_usage::DataUsageSnapshotIdentity>,
     with_memory_overlay: bool,
 ) -> DataUsageInfo {
     if !(response.is_complete_bucket_usage_snapshot()
@@ -1890,8 +1995,10 @@ async fn project_admin_data_usage_for_current_buckets(
         return DataUsageInfo::default();
     }
 
-    let overlay_authoritative =
-        with_memory_overlay && !response.usage_snapshot_admin_projection && !runtime_sources::setup_is_dist_erasure().await;
+    let overlay_authoritative = with_memory_overlay
+        && !response.usage_snapshot_admin_projection
+        && bootstrap_certified_identity.is_none()
+        && !runtime_sources::setup_is_dist_erasure().await;
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let mut buckets = response
         .buckets_usage
@@ -1920,6 +2027,34 @@ async fn project_admin_data_usage_for_current_buckets(
         HashMap::new()
     };
     response.project_bucket_observations_for_admin(&incarnations);
+    if let Some(cert_id) = bootstrap_certified_identity {
+        let cert_marker = DataUsageInfo {
+            last_update: cert_id.last_update,
+            scanner_cycle: cert_id.scanner_cycle,
+            scanner_epoch: cert_id.scanner_epoch,
+            ..Default::default()
+        };
+        if rustfs_data_usage::data_usage_snapshot_is_newer(&cert_marker, &response) {
+            response.last_update = cert_id.last_update;
+            response.scanner_cycle = cert_id.scanner_cycle;
+            response.scanner_epoch = cert_id.scanner_epoch;
+            let final_gen = response.scanner_epoch.zip(response.scanner_cycle);
+            for row in response.buckets_usage.values_mut() {
+                if let Some(cert) = row.usage_certification
+                    && final_gen.is_some_and(|g| g > (cert.epoch, cert.cycle))
+                {
+                    row.mark_carried();
+                }
+            }
+        }
+        response.usage_snapshot_complete = false;
+        response.usage_snapshot_partial = true;
+        response.usage_snapshot_converged = Some(false);
+        response.usage_snapshot_admin_projection = true;
+        response.replication_info.clear();
+        response.tier_stats = None;
+        response.unknown_tier_stats = None;
+    }
     if apply_bucket_usage_memory_overlay_with_walks(&mut response, overlay_authoritative, &walk_starts).await {
         response.usage_snapshot_complete = false;
         response.usage_snapshot_partial = true;
@@ -2114,7 +2249,10 @@ fn project_data_usage_from_backend_cached<'a, T: Send + 'a>(
     })
 }
 
-fn recent_admin_snapshot(cache: &Option<CachedDataUsageSnapshot>, now: tokio::time::Instant) -> Option<DataUsageInfo> {
+fn recent_admin_snapshot(
+    cache: &Option<CachedDataUsageSnapshot>,
+    now: tokio::time::Instant,
+) -> Option<(DataUsageInfo, Option<rustfs_data_usage::DataUsageSnapshotIdentity>)> {
     cache
         .as_ref()
         .filter(|cached| {
@@ -2122,10 +2260,12 @@ fn recent_admin_snapshot(cache: &Option<CachedDataUsageSnapshot>, now: tokio::ti
         })?
         .snapshot
         .as_ref()
-        .map(UsageSnapshot::clone_info)
+        .map(UsageSnapshot::clone_admin_entry)
 }
 
-async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
+async fn load_admin_data_usage_snapshot_cached(
+    store: Arc<ECStore>,
+) -> Result<(DataUsageInfo, Option<rustfs_data_usage::DataUsageSnapshotIdentity>), Error> {
     match tokio::time::timeout(ADMIN_USAGE_REFRESH_TIMEOUT, refresh_admin_data_usage_snapshot(store)).await {
         Ok(result) => result,
         Err(_) => admin_data_usage_snapshot_cache()
@@ -2136,12 +2276,14 @@ async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<Da
     }
 }
 
-async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
+async fn refresh_admin_data_usage_snapshot(
+    store: Arc<ECStore>,
+) -> Result<(DataUsageInfo, Option<rustfs_data_usage::DataUsageSnapshotIdentity>), Error> {
     loop {
         {
             let cache = admin_data_usage_snapshot_cache().read().await;
             if let Some(result) =
-                fresh_cached_admin_data_usage_snapshot(&cache, tokio::time::Instant::now(), UsageSnapshot::clone_info)
+                fresh_cached_admin_data_usage_snapshot(&cache, tokio::time::Instant::now(), UsageSnapshot::clone_admin_entry)
             {
                 return result;
             }
@@ -2151,7 +2293,7 @@ async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<DataUs
         {
             let cache = admin_data_usage_snapshot_cache().read().await;
             if let Some(result) =
-                fresh_cached_admin_data_usage_snapshot(&cache, tokio::time::Instant::now(), UsageSnapshot::clone_info)
+                fresh_cached_admin_data_usage_snapshot(&cache, tokio::time::Instant::now(), UsageSnapshot::clone_admin_entry)
             {
                 return result;
             }
@@ -2167,14 +2309,14 @@ async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<DataUs
             }
             return recent_admin_snapshot(&cache, tokio::time::Instant::now()).ok_or(Error::ErasureReadQuorum);
         }
-        let result = load_admin_data_usage_from_backend(store.clone())
-            .await
-            .map(|info| LoadedUsageBaseline {
-                info,
-                degraded_baseline: HashMap::new(),
-                invalid_certification_claim: false,
-                observed_unavailable: false,
-            });
+        let loaded = load_admin_data_usage_from_backend(store.clone()).await;
+        let bootstrap_certified_identity = loaded.as_ref().ok().and_then(|(_, id)| *id);
+        let result = loaded.map(|(info, _)| LoadedUsageBaseline {
+            info,
+            degraded_baseline: HashMap::new(),
+            invalid_certification_claim: false,
+            observed_unavailable: false,
+        });
         let loaded_at = tokio::time::Instant::now();
         let mut cache = admin_data_usage_snapshot_cache().write().await;
         if refresh_generation == admin_data_usage_snapshot_generation()
@@ -2186,16 +2328,25 @@ async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<DataUs
             if let Some(previous) = recent_admin_snapshot(&cache, loaded_at) {
                 return Ok(previous);
             }
-            return result.map(|loaded| loaded.info);
+            return result.map(|loaded| (loaded.info, None));
         }
-        if let Some(result) = cache_data_usage_snapshot_result(
+        if let Some(mut result) = cache_data_usage_snapshot_result(
             &mut cache,
             result,
             loaded_at,
             refresh_generation,
             admin_data_usage_snapshot_generation(),
-            UsageSnapshot::clone_info,
+            UsageSnapshot::clone_admin_entry,
         ) {
+            if result.is_ok()
+                && let Some(cached) = cache.as_mut()
+                && let Some(snap) = cached.snapshot.as_mut()
+                && snap.bootstrap_certified_identity.is_none()
+                && bootstrap_certified_identity.is_some()
+            {
+                snap.bootstrap_certified_identity = bootstrap_certified_identity;
+                result = Ok(snap.clone_admin_entry());
+            }
             return result;
         }
         drop(cache);
@@ -2219,8 +2370,8 @@ async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<DataUs
 /// Returns the cached snapshot loading error when no baseline can be loaded.
 pub fn load_admin_data_usage_from_backend_cached(store: Arc<ECStore>) -> BoxFuture<'static, Result<DataUsageInfo, Error>> {
     Box::pin(async move {
-        let response = load_admin_data_usage_snapshot_cached(store.clone()).await?;
-        Ok(project_admin_data_usage_for_current_buckets(store, response, false).await)
+        let (response, cert_id) = load_admin_data_usage_snapshot_cached(store.clone()).await?;
+        Ok(project_admin_data_usage_for_current_buckets(store, response, cert_id, false).await)
     })
 }
 
@@ -2236,8 +2387,8 @@ pub fn load_admin_data_usage_from_backend_cached(store: Arc<ECStore>) -> BoxFutu
 /// Returns the cached snapshot loading error when no baseline can be loaded.
 pub fn load_admin_data_usage_with_memory_overlay(store: Arc<ECStore>) -> BoxFuture<'static, Result<DataUsageInfo, Error>> {
     Box::pin(async move {
-        let response = load_admin_data_usage_snapshot_cached(store.clone()).await?;
-        Ok(project_admin_data_usage_for_current_buckets(store, response, true).await)
+        let (response, cert_id) = load_admin_data_usage_snapshot_cached(store.clone()).await?;
+        Ok(project_admin_data_usage_for_current_buckets(store, response, cert_id, true).await)
     })
 }
 
@@ -3931,6 +4082,91 @@ mod tests {
         // a replica that never landed a converged cycle) is filled in.
         assert_eq!(baseline.get("covered"), Some(&111));
         assert_eq!(baseline.get("replica-only"), Some(&42));
+    }
+
+    #[test]
+    fn partial_observed_snapshot_without_full_live_set_coverage_does_not_seed_degraded_quota_baseline() {
+        let mut baseline = HashMap::new();
+        let incomplete_sets = DataUsageInfo {
+            usage_snapshot_partial: true,
+            usage_snapshot_set_states: vec![
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 0,
+                    set_index: 0,
+                    scanner_cycle: Some(3),
+                    ..Default::default()
+                },
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 0,
+                    set_index: 1,
+                    scanner_cycle: None,
+                    ..Default::default()
+                },
+            ],
+            buckets_usage: HashMap::from([(
+                "quota-bucket".to_string(),
+                BucketUsageInfo {
+                    size: 0,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        backfill_degraded_baseline_from_observed(&mut baseline, &incomplete_sets);
+        assert!(
+            !baseline.contains_key("quota-bucket"),
+            "partial set coverage must never seed a 0-byte quota baseline"
+        );
+
+        let observation_only_set = DataUsageInfo {
+            usage_snapshot_partial: true,
+            usage_snapshot_set_states: vec![rustfs_data_usage::DataUsageSnapshotSetState {
+                pool_index: 0,
+                set_index: 0,
+                scanner_cycle: Some(3),
+                observation_only: true,
+                ..Default::default()
+            }],
+            buckets_usage: HashMap::from([(
+                "quota-bucket".to_string(),
+                BucketUsageInfo {
+                    size: 128,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        backfill_degraded_baseline_from_observed(&mut baseline, &observation_only_set);
+        assert!(!baseline.contains_key("quota-bucket"));
+
+        let complete_live_sets = DataUsageInfo {
+            usage_snapshot_partial: true,
+            usage_snapshot_set_states: vec![
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 0,
+                    set_index: 0,
+                    scanner_cycle: Some(3),
+                    ..Default::default()
+                },
+                rustfs_data_usage::DataUsageSnapshotSetState {
+                    pool_index: 1,
+                    set_index: 0,
+                    tombstone: true,
+                    scanner_cycle: None,
+                    ..Default::default()
+                },
+            ],
+            buckets_usage: HashMap::from([(
+                "quota-bucket".to_string(),
+                BucketUsageInfo {
+                    size: 512,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        backfill_degraded_baseline_from_observed(&mut baseline, &complete_live_sets);
+        assert_eq!(baseline.get("quota-bucket"), Some(&512));
     }
 
     #[derive(Debug, Default)]
