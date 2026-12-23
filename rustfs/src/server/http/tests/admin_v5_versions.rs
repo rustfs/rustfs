@@ -1,0 +1,193 @@
+// Copyright 2024 RustFS Team
+// Licensed under the Apache License, Version 2.0.
+
+use super::admin_v5::{signed_json, v5_json};
+use super::*;
+use crate::app::storage_api::bucket::metadata_sys;
+use crate::app::storage_api::test::contract::object::{ObjectIO as _, ObjectOperations as _};
+use crate::app::storage_api::test::{StorageObjectOptions, StoragePutObjReader};
+use serde_json::{Value, json};
+
+const BUCKET: &str = "admin-v5-versions";
+const PATH: &str = "/rustfs/admin/v5/buckets/admin-v5-versions/objectVersions:search";
+const KEY: &str = "scope/+%2F目录/ 文件&=#";
+const READER: &str = "info-no-policy";
+const HOST: &str = "localhost:9001";
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_versions_pages_only_the_exact_key_and_rechecks_permissions() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-object-versions", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, true).await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let limited = json!({
+            "Effect":"Allow", "Action":"s3:ListBucketVersions", "Resource":"arn:aws:s3:::admin-v5-versions",
+            "Condition":{"StringEquals":{"s3:prefix":KEY},"NumericLessThanEquals":{"s3:max-keys":2}}
+        });
+        let mut delimited = limited.clone();
+        delimited["Condition"]["StringEquals"]["s3:delimiter"] = json!("/");
+        let deny = json!({"Effect":"Deny", "Action":"s3:ListBucketVersions", "Resource":"*"});
+        for (user, statements) in [
+            (READER, vec![limited.clone()]),
+            ("info-unrelated", vec![delimited]),
+            ("info-denied", vec![limited, deny]),
+        ] {
+            let policy = json!({"Version":"2012-10-17","Statement":statements});
+            iam.set_policy(user, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+                .await
+                .unwrap();
+            iam.policy_db_set(user, UserType::Reg, false, user).await.unwrap();
+        }
+        let versioned = StorageObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let first = env
+            .ecstore
+            .put_object(BUCKET, KEY, &mut StoragePutObjReader::from_vec(b"first".to_vec()), &versioned)
+            .await
+            .unwrap();
+        let deleted = env.ecstore.delete_object(BUCKET, KEY, versioned.clone()).await.unwrap();
+        let latest = env
+            .ecstore
+            .put_object(BUCKET, KEY, &mut StoragePutObjReader::from_vec(b"latest".to_vec()), &versioned)
+            .await
+            .unwrap();
+        for sibling in [format!("{KEY}-other"), format!("{KEY}/child"), "adjacent-other".to_owned()] {
+            env.ecstore
+                .put_object(BUCKET, &sibling, &mut StoragePutObjReader::from_vec(b"private".to_vec()), &versioned)
+                .await
+                .unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let post = |user, body: Value| answer(edge.clone(), signed_json(PATH, user, &serde_json::to_vec(&body).unwrap()));
+        let request = json!({"object":KEY, "pageSize":1});
+        for user in ["list-allowed", "info-unrelated", "info-denied"] {
+            v5_json(post(user, request.clone()).await, StatusCode::FORBIDDEN);
+        }
+        for body in [
+            json!({"object":KEY,"pageSize":3}),
+            json!({"object":format!("{KEY}-other"),"pageSize":1}),
+        ] {
+            v5_json(post(READER, body).await, StatusCode::FORBIDDEN);
+        }
+        let page = v5_json(post(READER, request.clone()).await, StatusCode::OK);
+        assert_eq!(page["objectVersions"].as_array().unwrap().len(), 1);
+        let head = &page["objectVersions"][0];
+        assert_eq!(head["object"], KEY);
+        assert_eq!(head["versionId"], latest.version_id.unwrap().to_string());
+        assert_eq!(head["latest"], true);
+        assert_eq!(head["deleteMarker"], false);
+        assert_eq!(head["sizeBytes"], "6");
+        assert!(head["lastModified"].as_str().unwrap().ends_with('Z'));
+        assert!(head["contentEtag"].is_string());
+        let token = page["nextPageToken"].as_str().unwrap();
+        assert!(!token.contains(KEY) && !token.contains(USER_SECRET));
+        let resume = json!({"object":KEY,"pageToken":token,"pageSize":2});
+        let tail = v5_json(post(READER, resume.clone()).await, StatusCode::OK);
+        assert!(tail.get("nextPageToken").is_none());
+        let rows = tail["objectVersions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["object"] == KEY && row["latest"] == false));
+        assert_eq!(rows[0]["versionId"], deleted.version_id.unwrap().to_string());
+        assert_eq!(rows[0]["deleteMarker"], true);
+        assert!(rows[0].get("sizeBytes").is_none() && rows[0].get("contentEtag").is_none());
+        assert_eq!(rows[1]["versionId"], first.version_id.unwrap().to_string());
+        assert_eq!(rows[1]["deleteMarker"], false);
+        assert_eq!(rows[1]["sizeBytes"], "5");
+        let missing = v5_json(post(ROOT, json!({"object":"adjacent","pageSize":1})).await, StatusCode::OK);
+        assert_eq!(missing, json!({"objectVersions":[]}));
+
+        let root_page = v5_json(post(ROOT, request).await, StatusCode::OK);
+        let root_token = root_page["nextPageToken"].as_str().unwrap();
+        for body in [
+            resume.clone(),
+            json!({"object":format!("{KEY}/child"),"pageToken":root_token}),
+            json!({"object":KEY,"pageToken":format!("{root_token}x")}),
+        ] {
+            let error = v5_json(post(ROOT, body).await, StatusCode::BAD_REQUEST);
+            assert_eq!(error["error"]["details"][0]["reason"], "INVALID_PAGE_TOKEN");
+        }
+        // A cursor carries no permission. Replacing the policy revokes the next page.
+        iam.policy_db_set(READER, UserType::Reg, false, "list-allowed").await.unwrap();
+        v5_json(post(READER, resume).await, StatusCode::FORBIDDEN);
+        env.ecstore
+            .delete_object(
+                BUCKET,
+                KEY,
+                StorageObjectOptions {
+                    version_id: Some(latest.version_id.unwrap().to_string()),
+                    ..versioned
+                },
+            )
+            .await
+            .unwrap();
+        let stale = v5_json(post(ROOT, json!({"object":KEY,"pageToken":root_token})).await, StatusCode::BAD_REQUEST);
+        assert_eq!(stale["error"]["details"][0]["reason"], "INVALID_PAGE_TOKEN");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_versions_preserves_null_and_rejects_malformed_or_disabled_search() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-object-versions-shape", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        env.put_object_bytes(BUCKET, KEY, b"plain".to_vec()).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
+        let body = serde_json::to_vec(&json!({"object":KEY})).unwrap();
+        let one = v5_json(answer(edge.clone(), signed_json(PATH, ROOT, &body)).await, StatusCode::OK);
+        assert_eq!(one["objectVersions"][0]["object"], KEY);
+        assert_eq!(one["objectVersions"][0]["versionId"], "null");
+        assert_eq!(one["objectVersions"][0]["latest"], true);
+        assert!(one.get("nextPageToken").is_none());
+        for raw in [
+            r#"{}"#,
+            r#"["key",1]"#,
+            r#"{"object":""}"#,
+            r#"{"object":"key","prefix":"other"}"#,
+            r#"{"object":"key","object":"other"}"#,
+            r#"{"object":"key","pageSize":-1}"#,
+            r#"{"object":"key","pageSize":"10"}"#,
+            r#"{"object":"key","pageToken":null}"#,
+        ] {
+            v5_json(
+                answer(edge.clone(), signed_json(PATH, ROOT, raw.as_bytes())).await,
+                StatusCode::BAD_REQUEST,
+            );
+        }
+        let mut query = crate::server::gateway_handlers::test_support::signed_body_request(
+            Method::POST,
+            PATH,
+            "prefix=other",
+            ROOT,
+            ROOT_SECRET,
+            Bytes::copy_from_slice(&body),
+        );
+        query
+            .headers_mut()
+            .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        v5_json(answer(edge.clone(), query).await, StatusCode::BAD_REQUEST);
+        let get = signed(PATH, "", HOST, ROOT, ROOT_SECRET, Signed::Header);
+        v5_json(answer(edge, get).await, StatusCode::METHOD_NOT_ALLOWED);
+        config.admin_v5_disabled_methods = vec!["SearchObjectVersions".into()];
+        let restricted = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        v5_json(answer(restricted.clone(), signed_json(PATH, ROOT, &body)).await, StatusCode::NOT_FOUND);
+        let discovery = signed("/rustfs/admin/v5/apiCapabilities", "", HOST, ROOT, ROOT_SECRET, Signed::Header);
+        let capabilities = v5_json(answer(restricted, discovery).await, StatusCode::OK);
+        assert!(
+            !capabilities["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|method| method == "SearchObjectVersions")
+        );
+    });
+}

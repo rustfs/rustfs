@@ -194,7 +194,7 @@ fn is_vector_storage_bucket(bucket: &str) -> bool {
     crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
 }
 
-fn quota_read_actions_for_bucket(bucket: &str) -> Vec<Action> {
+pub(super) fn quota_read_actions_for_bucket(bucket: &str) -> Vec<Action> {
     if is_vector_storage_bucket(bucket) {
         vec![Action::AdminAction(AdminAction::SetBucketQuotaAdminAction)]
     } else {
@@ -765,9 +765,9 @@ impl QuotaView {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BucketQuotaV5 {
+pub(super) struct BucketQuotaV5 {
     name: String,
-    etag: String,
+    pub(super) etag: String,
     mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reservation_protocol: Option<u32>,
@@ -824,7 +824,7 @@ impl BucketQuotaStatsV5 {
 }
 
 impl BucketQuotaV5 {
-    fn from_snapshot(bucket: &str, snapshot: BucketQuotaSnapshot) -> S3Result<Self> {
+    pub(super) fn from_snapshot(bucket: &str, snapshot: BucketQuotaSnapshot) -> S3Result<Self> {
         let usage = QuotaUsageV5::from_snapshot(&snapshot)?;
         let limit = snapshot.config.get_quota_limit();
         let name = format!("buckets/{bucket}/quota");

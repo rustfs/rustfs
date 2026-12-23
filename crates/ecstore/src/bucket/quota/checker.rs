@@ -83,8 +83,24 @@ impl BucketQuotaSnapshot {
         view: Option<LedgerView>,
     ) -> Result<Self, StorageError> {
         // Release the metadata locks before consulting the scanner or ledgers.
-        let (config, bucket_incarnation, quota_revision) =
-            crate::bucket::metadata_sys::read_scoped_quota_snapshot(&store, bucket).await?;
+        let config = crate::bucket::metadata_sys::read_scoped_quota_snapshot(&store, bucket).await?;
+        Ok(Self::project(store, bucket, config, view).await.0)
+    }
+
+    pub(crate) async fn from_settings(
+        store: Arc<crate::store::ECStore>,
+        bucket: &str,
+        config: (Option<BucketQuota>, uuid::Uuid, OffsetDateTime),
+    ) -> (Self, Option<std::time::SystemTime>) {
+        Self::project(store, bucket, config, Some(LedgerView::Settled)).await
+    }
+
+    async fn project(
+        store: Arc<crate::store::ECStore>,
+        bucket: &str,
+        (config, bucket_incarnation, quota_revision): (Option<BucketQuota>, uuid::Uuid, OffsetDateTime),
+        view: Option<LedgerView>,
+    ) -> (Self, Option<std::time::SystemTime>) {
         let mut snapshot = Self {
             config: config.unwrap_or_default(),
             bucket_incarnation,
@@ -92,8 +108,12 @@ impl BucketQuotaSnapshot {
             used_bytes: None,
             reserved_bytes: None,
         };
+        let mut sample_time = None;
         if let Some(view) = view {
-            snapshot.used_bytes = crate::data_usage::quota_snapshot_usage(&store, bucket, bucket_incarnation).await;
+            if let Some((bytes, time)) = crate::data_usage::quota_usage_sample(&store, bucket, bucket_incarnation).await {
+                snapshot.used_bytes = Some(bytes);
+                sample_time = time;
+            }
             if (view == LedgerView::Stats || snapshot.used_bytes.is_none())
                 && let Some(ledger) =
                     read_durable_usage(store, bucket, bucket_incarnation, quota_revision, &snapshot.config, view).await
@@ -102,7 +122,7 @@ impl BucketQuotaSnapshot {
                 snapshot.reserved_bytes = ledger.reserved_bytes;
             }
         }
-        Ok(snapshot)
+        (snapshot, sample_time)
     }
 }
 

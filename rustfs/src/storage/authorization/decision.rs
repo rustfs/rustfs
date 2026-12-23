@@ -40,6 +40,7 @@ use crate::auth::facts::{AuthzFacts, AuthzTarget, base_conditions, build_args};
 use crate::error::ApiError;
 use crate::storage::authorization_actions::versioned_read_action;
 use crate::storage::denial_audit::DenialAuditor;
+use crate::storage::storage_api::ecstore_bucket::metadata_sys::BucketSettingsSnapshot;
 use crate::storage::storage_api::ecstore_bucket::utils::is_meta_bucketname;
 use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
 use crate::storage::{ECStore, PolicySys, StorageError, is_err_bucket_not_found};
@@ -331,6 +332,38 @@ pub(crate) async fn authorize_bucket_request<R: AuthorizationRequest + ?Sized>(
     authorize_request(req, action).await
 }
 
+/// A signed, query-validated admin settings read uses the policy from the
+/// same authoritative metadata revision as its response. No caller-supplied
+/// policy or object, mutation, anonymous or probe action is accepted.
+pub(crate) async fn authorize_bucket_setting_read(
+    req: &mut dyn AuthorizationRequest,
+    bucket: &str,
+    action: S3Action,
+    snapshot: &BucketSettingsSnapshot,
+) -> S3Result<()> {
+    if !matches!(
+        action,
+        S3Action::GetBucketPolicyAction
+            | S3Action::GetBucketEncryptionAction
+            | S3Action::GetBucketCorsAction
+            | S3Action::GetBucketTaggingAction
+            | S3Action::GetBucketObjectLockConfigurationAction
+            | S3Action::GetBucketVersioningAction
+    ) || req.server_context().is_none()
+        || req.internal_object_authorization()
+        || req.permission_probe()
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    let info = req_info_mut(req)?;
+    if info.cred.is_none() || info.object.is_some() || info.version_id.is_some() {
+        return Err(s3_error!(AccessDenied));
+    }
+    info.bucket = Some(bucket.to_owned());
+    let facts = policy_request_facts(req, Action::S3Action(action), None)?;
+    authorize_request_with_facts(req, &facts, false, Some(snapshot)).await
+}
+
 /// Authorizes `action` on one object version for either edge: the whole access hook of an
 /// operation that names a bucket, a key and an optional version and asks one action, such as
 /// GetObjectAcl. A caller whose action depends on the version picks it first
@@ -409,7 +442,7 @@ pub(crate) async fn authorize_request_core<R: AuthorizationRequest + ?Sized>(
         return Ok(());
     }
     let facts = policy_request_facts(req, action, location_constraint.as_deref())?;
-    authorize_request_with_facts(req.as_dyn_mut(), &facts, internal_object_authorization).await
+    authorize_request_with_facts(req.as_dyn_mut(), &facts, internal_object_authorization, None).await
 }
 
 /// Checks whether a root/owner object read, multipart, or staged-part action can be decided
@@ -516,7 +549,7 @@ fn authorize_missing_object_disclosure_erased<'a>(
         let mut facts = policy_request_facts(req, Action::S3Action(S3Action::ListBucketAction), None)?;
         // The caller made an object read. Only actual listings supply prefix, delimiter and max-keys.
         facts.clear_list_query();
-        authorize_request_with_facts(req, &facts, false).await
+        authorize_request_with_facts(req, &facts, false, None).await
     })
 }
 
@@ -570,6 +603,7 @@ fn authorize_request_with_facts<'a>(
     req: &'a mut dyn AuthorizationRequest,
     facts: &'a AuthzFacts,
     internal_object_authorization: bool,
+    settings: Option<&'a BucketSettingsSnapshot>,
 ) -> futures::future::BoxFuture<'a, S3Result<()>> {
     Box::pin(with_request_root_credentials(req.server_context().cloned(), async move {
         let action = facts.action();
@@ -617,7 +651,16 @@ fn authorize_request_with_facts<'a>(
             let needs_tag_from_iam = prepared.needs_existing_object_tag;
 
             let deny_accounts = bucket_policy_deny_accounts(cred);
-            let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
+            let mut cached_bucket_policy = match settings {
+                Some(snapshot) => Some(
+                    snapshot
+                        .policy_for_authorization(&store, &bucket)
+                        .map_err(|_| s3_error!(ServiceUnavailable, "bucket policy unavailable"))?
+                        .cloned()
+                        .map_or(LoadedBucketPolicy::Missing, LoadedBucketPolicy::Present),
+                ),
+                None => None,
+            };
             let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
                 let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
                 cached_bucket_policy = Some(loaded);

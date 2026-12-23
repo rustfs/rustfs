@@ -313,6 +313,27 @@ struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
+    fn quota_sample(&self, bucket: &str, incarnation: uuid::Uuid) -> Option<(u64, Option<SystemTime>)> {
+        use rustfs_data_usage::BucketUsageValueState::{Carried, Certified};
+        let bytes = self.bucket_usage_certification(bucket, incarnation).certified_bytes()?;
+        // Publication time can advance while a bucket's sample is carried forward.
+        let usage = self.info.buckets_usage.get(bucket)?;
+        let certified_at = usage
+            .usage_certification
+            .filter(|proof| {
+                matches!(usage.usage_value_state, Some(Certified | Carried))
+                    && self
+                        .info
+                        .scanner_epoch
+                        .zip(self.info.scanner_cycle)
+                        .is_some_and(|position| (proof.epoch, proof.cycle) <= position)
+                    && self.info.last_update.is_some_and(|updated| proof.certified_at <= updated)
+                    && !rustfs_data_usage::usage_last_update_is_untrusted_future(proof.certified_at, SystemTime::now())
+            })
+            .map(|proof| proof.certified_at);
+        Some((bytes, certified_at))
+    }
+
     fn new(info: DataUsageInfo, invalid_certification_claim: bool) -> Self {
         let certification = if invalid_certification_claim
             || info.usage_snapshot_admin_projection
@@ -3410,7 +3431,11 @@ pub fn get_bucket_usage_memory(bucket: &str) -> BoxFuture<'_, Option<u64>> {
 /// A single-node PUT can commit after the last certified scanner sample. Only
 /// the published store owns the process-local usage caches, and a name alone
 /// cannot bind a mutation to the requested bucket generation.
-pub(crate) async fn quota_snapshot_usage(store: &Arc<ECStore>, bucket: &str, incarnation: uuid::Uuid) -> Option<u64> {
+pub(crate) async fn quota_usage_sample(
+    store: &Arc<ECStore>,
+    bucket: &str,
+    incarnation: uuid::Uuid,
+) -> Option<(u64, Option<SystemTime>)> {
     if incarnation.is_nil() {
         return None;
     }
@@ -3419,9 +3444,7 @@ pub(crate) async fn quota_snapshot_usage(store: &Arc<ECStore>, bucket: &str, inc
         // Embedded stores must neither consume nor populate the shared scanner cache.
         drop(topology);
         let loaded = load_data_usage_from_backend_with_baseline(Arc::clone(store)).await.ok()?;
-        return UsageSnapshot::new(loaded.info, loaded.invalid_certification_claim)
-            .bucket_usage_certification(bucket, incarnation)
-            .certified_bytes();
+        return UsageSnapshot::new(loaded.info, loaded.invalid_certification_claim).quota_sample(bucket, incarnation);
     }
 
     let single_node = store.ctx.is_erasure_sd().await || (store.ctx.is_erasure().await && !store.ctx.is_dist_erasure().await);
@@ -3437,10 +3460,10 @@ pub(crate) async fn quota_snapshot_usage(store: &Arc<ECStore>, bucket: &str, inc
             == Some(incarnation)
     {
         // Pending deletes remain charged for admission, not for usage reporting.
-        return Some(cached.usage.size);
+        return Some((cached.usage.size, Some(cached.usage_updated_at)));
     }
     drop(topology);
-    load_bucket_usage_from_backend_cached(Arc::clone(store), bucket, incarnation)
+    project_data_usage_from_backend_cached(Arc::clone(store), |snapshot| snapshot.quota_sample(bucket, incarnation))
         .await
         .ok()
         .flatten()
@@ -9842,6 +9865,40 @@ mod tests {
         assert_eq!(baseline.get("quota-bucket"), Some(&0));
     }
 
+    #[test]
+    fn quota_sample_time_uses_only_the_matching_bucket_certificate() {
+        let published = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let measured = published - Duration::from_secs(40);
+        let mut info = data_usage_info_for_test("sample", 1, 200, published);
+        info.scanner_epoch = Some(2);
+        info.scanner_cycle = Some(10);
+        info.usage_snapshot_converged = Some(true);
+        let id = uuid::Uuid::new_v4();
+        let usage = info.buckets_usage.get_mut("sample").unwrap();
+        usage.bucket_incarnation = Some(id.to_string());
+        usage.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 2,
+            cycle: 9,
+            certified_at: measured,
+        });
+        usage.usage_value_state = Some(rustfs_data_usage::BucketUsageValueState::Carried);
+        let mut snapshot = UsageSnapshot::new(info, false);
+        assert_eq!(snapshot.quota_sample("sample", id), Some((200, Some(measured))));
+        assert_eq!(snapshot.quota_sample("sample", uuid::Uuid::new_v4()), None);
+        snapshot
+            .info
+            .buckets_usage
+            .get_mut("sample")
+            .unwrap()
+            .usage_certification
+            .as_mut()
+            .unwrap()
+            .cycle = 11;
+        assert_eq!(snapshot.quota_sample("sample", id), Some((200, None)));
+        snapshot.info.buckets_usage.get_mut("sample").unwrap().usage_certification = None;
+        assert_eq!(snapshot.quota_sample("sample", id), Some((200, None)));
+    }
+
     #[tokio::test]
     #[serial]
     async fn quota_snapshot_uses_only_local_committed_usage_for_the_current_incarnation() {
@@ -9905,15 +9962,17 @@ mod tests {
 
         // Even a caller passing the published bucket's exact UUID cannot read
         // its process-local counters or cached scanner result through another store.
-        assert_eq!(quota_snapshot_usage(&other, &bucket, incarnation).await, None);
+        assert_eq!(quota_usage_sample(&other, &bucket, incarnation).await, None);
         for setup in [SetupType::DistErasure, SetupType::Unknown] {
             store.ctx.update_erasure_type(setup).await;
-            assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(0));
+            assert_eq!(quota_usage_sample(&store, &bucket, incarnation).await, Some((0, None)));
         }
         store.ctx.update_erasure_type(SetupType::ErasureSD).await;
-        assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(4096));
+        let updated = memory_cache().read().await[&bucket].usage_updated_at;
+        assert_eq!(quota_usage_sample(&store, &bucket, incarnation).await, Some((4096, Some(updated))));
         record_bucket_object_delete_memory(&bucket, 4096, true).await;
-        assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(0));
+        let deleted = memory_cache().read().await[&bucket].usage_updated_at;
+        assert_eq!(quota_usage_sample(&store, &bucket, incarnation).await, Some((0, Some(deleted))));
 
         for (authoritative, stamp) in [
             (false, Some(incarnation.to_string())),
@@ -9928,7 +9987,7 @@ mod tests {
                 entry.usage.bucket_incarnation = stamp;
                 entry.usage.size = 9999;
             }
-            assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(0));
+            assert_eq!(quota_usage_sample(&store, &bucket, incarnation).await, Some((0, None)));
         }
         memory_cache().write().await.remove(&bucket);
         invalidate_data_usage_snapshot_cache().await;

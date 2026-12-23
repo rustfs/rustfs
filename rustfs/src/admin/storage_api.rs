@@ -324,6 +324,7 @@ pub(crate) mod etag {
 }
 
 pub(crate) mod metadata_sys {
+    pub(crate) use super::ecstore_bucket::metadata_sys::BucketSettingsSnapshot;
     #[cfg(test)]
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
     pub(crate) use super::ecstore_bucket::metadata_sys::{

@@ -5,11 +5,14 @@
 
 use super::{
     account::GetAccountV5Handler,
+    bucket_settings_v5::GetBucketSettingsV5Handler,
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     health_report_v5::GetHealthReportV5Handler,
+    inspection_v5::InspectObjectV5Handler,
     kv_overview::GetKvOverviewV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
+    object_versions_v5::SearchObjectVersionsV5Handler,
     quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     storage_units::GetStorageUnitsV5Handler,
@@ -72,10 +75,55 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/objectEntries",
         AdminOperation(&ListObjectEntriesV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/settings",
+        AdminOperation(&GetBucketSettingsV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/objectVersions:search",
+        AdminOperation(&SearchObjectVersionsV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/objects:inspect",
+        AdminOperation(&InspectObjectV5Handler),
     )
 }
 
 struct GetApiCapabilitiesHandler;
+
+/// The edge verifies the signed payload before dispatch. Both read-only POST
+/// methods accept a single, bounded JSON object and no query overrides.
+pub(super) async fn read_json_body<T: serde::de::DeserializeOwned>(req: &mut AdminRequest) -> S3Result<T> {
+    let mut types = req.headers().get_all(header::CONTENT_TYPE).iter();
+    let media_type = types.next().and_then(|value| value.to_str().ok()).unwrap_or_default();
+    let mut parts = media_type.split(';').map(str::trim);
+    if req.uri().query().is_some_and(|query| !query.is_empty())
+        || types.next().is_some()
+        || !parts
+            .next()
+            .is_some_and(|value| value.eq_ignore_ascii_case("application/json"))
+        || parts.next().is_some_and(|value| !value.eq_ignore_ascii_case("charset=utf-8"))
+        || parts.next().is_some()
+        || req.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return Err(s3_error!(InvalidRequest));
+    }
+    let body = req
+        .take_body()
+        .store_all_limited(16 * 1024)
+        .await
+        .map_err(|_| s3_error!(InvalidRequest))?;
+    // serde also accepts a positional array for structs. Decode the named
+    // fields directly so duplicate names cannot be collapsed by a Value map.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(s3_error!(InvalidRequest));
+    }
+    serde_json::from_slice(&body).map_err(|_| s3_error!(InvalidRequest))
+}
 
 pub(crate) fn json_headers(headers: &mut HeaderMap) {
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -94,6 +142,7 @@ pub(crate) fn error_body(code: StatusCode) -> Bytes {
             "METHOD_NOT_ALLOWED",
             "The HTTP method is not supported for this resource.",
         ),
+        StatusCode::PAYLOAD_TOO_LARGE => ("RESOURCE_EXHAUSTED", "PAYLOAD_TOO_LARGE", "The request body is too large."),
         StatusCode::TOO_MANY_REQUESTS => ("RESOURCE_EXHAUSTED", "RATE_LIMITED", "Too many requests."),
         StatusCode::SERVICE_UNAVAILABLE => ("UNAVAILABLE", "SERVICE_UNAVAILABLE", "The service is temporarily unavailable."),
         _ => ("INTERNAL", "INTERNAL_ERROR", "The request could not be completed."),
@@ -126,10 +175,14 @@ pub(crate) fn response(result: Result<AdminResponse, StatusCode>) -> AdminRespon
         Err(status) => (status, HeaderMap::new(), Body::from(error_body(status))),
     };
     json_headers(&mut headers);
-    if status == StatusCode::METHOD_NOT_ALLOWED {
-        headers.insert(header::ALLOW, HeaderValue::from_static("GET"));
-    }
     AdminResponse::with_headers(status, body, headers)
+}
+
+pub(crate) fn method_not_allowed(allowed: &'static str) -> AdminResponse {
+    let status = StatusCode::METHOD_NOT_ALLOWED;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ALLOW, HeaderValue::from_static(allowed));
+    AdminResponse::with_headers(status, Body::from(error_body(status)), headers)
 }
 
 /// Replace only the wire body of an edge rejection. Preserve request IDs, CORS
@@ -175,6 +228,9 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetHealthReport",
         "ListBucketSummaries",
         "ListObjectEntries",
+        "GetBucketSettings",
+        "SearchObjectVersions",
+        "InspectObject",
     ];
     let supports_section = ["GetCluster", "GetStorage", "GetDataUsage"]
         .iter()
@@ -285,7 +341,8 @@ mod tests {
             .values()
             .map(|entry| {
                 assert_eq!(entry.as_object().unwrap().len(), 1);
-                entry["get"]["operationId"].as_str().unwrap()
+                let operation = entry.get("get").or_else(|| entry.get("post")).unwrap();
+                operation["operationId"].as_str().unwrap()
             })
             .collect();
         let local = capabilities(true, &[]);

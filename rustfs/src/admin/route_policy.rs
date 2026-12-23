@@ -1973,6 +1973,21 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(HttpMethod::Get, "/rustfs/admin/v5/bucketSummaries", DeferredRoutePolicyReason::S3Action),
     deferred(
         HttpMethod::Get,
+        "/rustfs/admin/v5/buckets/{bucket}/settings",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/objectVersions:search",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/objects:inspect",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Get,
         "/rustfs/admin/v5/buckets/{bucket}/objectEntries",
         DeferredRoutePolicyReason::S3Action,
     ),

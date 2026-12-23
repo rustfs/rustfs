@@ -1,0 +1,353 @@
+// Copyright 2024 RustFS Team
+// Licensed under the Apache License, Version 2.0.
+
+//! Independent projections and access checks over one immutable bucket revision.
+
+use super::quota::{BucketQuotaV5, quota_read_actions_for_bucket};
+use crate::admin::auth::{
+    AdminResourceScope, authenticate_envelope_credentials_with_context,
+    authorize_authenticated_admin_envelope_with_context_and_scope,
+};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::{current_region, object_store_from_envelope};
+use crate::admin::storage_api::bucket::{
+    metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict,
+};
+use crate::admin::utils::owned_json_response;
+use crate::storage::authorization::authorize_bucket_setting_read;
+use crate::storage::req_info::ReqInfo;
+use http::StatusCode;
+use matchit::Params;
+use rustfs_gateway_types::cors_tagging::parse_cors;
+use rustfs_gateway_types::persistence::{parse_bucket_encryption, parse_versioning};
+use rustfs_policy::policy::action::{Action, S3Action};
+use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use url::form_urlencoded;
+
+pub(crate) struct GetBucketSettingsV5Handler;
+
+type Section = (&'static str, S3Action);
+const SECTIONS: [Section; 7] = [
+    ("policy", S3Action::GetBucketPolicyAction),
+    ("encryption", S3Action::GetBucketEncryptionAction),
+    ("cors", S3Action::GetBucketCorsAction),
+    ("tags", S3Action::GetBucketTaggingAction),
+    ("objectLock", S3Action::GetBucketObjectLockConfigurationAction),
+    ("versioning", S3Action::GetBucketVersioningAction),
+    ("quota", S3Action::GetBucketQuotaAction),
+];
+
+fn sections(query: Option<&str>) -> S3Result<Vec<Section>> {
+    let Some(query) = query.filter(|raw| !raw.is_empty()) else {
+        return Ok(SECTIONS.to_vec());
+    };
+    if query.split('&').any(str::is_empty) {
+        return Err(s3_error!(InvalidArgument, "empty settings query parameter"));
+    }
+    let mut selected = Vec::new();
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        let Some(section) = SECTIONS.iter().find(|(name, _)| *name == value).copied() else {
+            return Err(s3_error!(InvalidArgument, "unknown bucket setting"));
+        };
+        if key != "sections" || selected.contains(&section) {
+            return Err(s3_error!(InvalidArgument, "expected distinct sections parameters"));
+        }
+        selected.push(section);
+    }
+    Ok(selected)
+}
+
+async fn iam_access(req: &AdminRequest, bucket: &str, actions: Vec<Action>) -> S3Result<()> {
+    let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
+    let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
+    authorize_authenticated_admin_envelope_with_context_and_scope(
+        req.envelope(),
+        cred,
+        info.is_owner,
+        actions,
+        AdminResourceScope::bucket(bucket),
+    )
+    .await
+}
+
+// A failed metadata or policy read cannot establish a grant. Only report the
+// failure to a caller independently entitled to at least one affected read.
+async fn unavailable(req: &AdminRequest, bucket: &str, failed: &[Section]) -> S3Result<AdminResponse> {
+    let actions = failed
+        .iter()
+        .flat_map(|&(_, action)| {
+            if action == S3Action::GetBucketQuotaAction {
+                quota_read_actions_for_bucket(bucket)
+            } else {
+                vec![Action::S3Action(action)]
+            }
+        })
+        .collect();
+    iam_access(req, bucket, actions).await?;
+    Err(s3_error!(ServiceUnavailable, "bucket settings unavailable"))
+}
+
+fn without_nulls(mut value: Value) -> Value {
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    value
+}
+
+const UNAVAILABLE: &str = "UNAVAILABLE";
+const UNSUPPORTED: &str = "UNSUPPORTED";
+
+fn encryption(bytes: &[u8]) -> Result<Value, &'static str> {
+    let config = parse_bucket_encryption(bytes).map_err(|_| UNAVAILABLE)?;
+    if config.rules.is_empty() {
+        return Err(UNAVAILABLE);
+    }
+    let mut rules = Vec::with_capacity(config.rules.len());
+    for (algorithm, key, bucket_key, blocked) in config.encryption_behavior() {
+        match algorithm.as_deref() {
+            Some("AES256" | "aws:kms" | "aws:kms:dsse") => {}
+            Some(_) => return Err(UNSUPPORTED),
+            None if blocked.is_none() || key.is_some() => return Err(UNAVAILABLE),
+            None => {}
+        }
+        rules.push(without_nulls(json!({
+            "sseAlgorithm": algorithm, "kmsMasterKeyId": key, "bucketKeyEnabled": bucket_key, "blockedEncryptionTypes": blocked
+        })));
+    }
+    Ok(json!({"rules":rules}))
+}
+
+fn cors(bytes: &[u8]) -> Result<Value, &'static str> {
+    let config = parse_cors(bytes).map_err(|_| UNAVAILABLE)?;
+    if config.cors_rules.is_empty() {
+        return Err(UNAVAILABLE);
+    }
+    let mut rules = Vec::with_capacity(config.cors_rules.len());
+    for rule in config.cors_rules {
+        if rule.allowed_origins.is_empty() || rule.allowed_methods.is_empty() || rule.max_age_seconds.is_some_and(|n| n < 0) {
+            return Err(UNAVAILABLE);
+        }
+        rules.push(without_nulls(json!({
+            "id":rule.id, "allowedOrigins":rule.allowed_origins, "allowedMethods":rule.allowed_methods,
+            "allowedHeaders":rule.allowed_headers, "exposeHeaders":rule.expose_headers, "maxAgeSeconds":rule.max_age_seconds
+        })));
+    }
+    Ok(json!({"rules":rules}))
+}
+
+fn object_lock(snapshot: &BucketSettingsSnapshot) -> Result<Value, &'static str> {
+    let lock = snapshot.object_lock().map_err(|_| UNAVAILABLE)?.ok_or(UNAVAILABLE)?;
+    let mut value = json!({"enabled":true});
+    if let Some(retention) = lock.rule.and_then(|rule| rule.default_retention) {
+        value["defaultRetention"] = without_nulls(json!({
+            "mode":retention.mode, "days":retention.days, "years":retention.years
+        }));
+    }
+    Ok(value)
+}
+
+fn config_section(
+    snapshot: &BucketSettingsSnapshot,
+    row: &BucketMetadata,
+    section: &str,
+) -> Result<(Value, Option<Value>), &'static str> {
+    let (raw, updated) = match section {
+        "policy" => (&row.policy_config_json, row.policy_config_updated_at),
+        "encryption" => (&row.encryption_config_xml, row.encryption_config_updated_at),
+        "cors" => (&row.cors_config_xml, row.cors_config_updated_at),
+        "tags" => (&row.tagging_config_xml, row.tagging_config_updated_at),
+        "objectLock" => (&row.object_lock_config_xml, row.object_lock_config_updated_at),
+        "versioning" => (&row.versioning_config_xml, row.versioning_config_updated_at),
+        _ => return Err(UNSUPPORTED),
+    };
+    // An absent section also has a revision, used to protect first-time edits.
+    let mut hash = Sha256::new();
+    hash.update(format!("buckets/{}/settings/{section}", row.name));
+    hash.update(row.bucket_incarnation_id.as_bytes());
+    hash.update(updated.unix_timestamp_nanos().to_be_bytes());
+    if section == "objectLock" {
+        hash.update([u8::from(row.lock_enabled)]);
+    }
+    hash.update(raw);
+    let etag = format!("\"{}\"", faster_hex::hex_string(&hash.finalize()));
+    if raw.is_empty() && !(section == "objectLock" && row.lock_enabled) {
+        return Ok((json!({"state":"NOT_CONFIGURED", "etag":etag}), None));
+    }
+    let value = match section {
+        // The policy was decoded and validated by the shared authorization gate.
+        // Project the original document to preserve AWS keys and ARN spelling.
+        "policy" => serde_json::from_slice(raw).map_err(|_| UNAVAILABLE)?,
+        "encryption" => encryption(raw)?,
+        "cors" => cors(raw)?,
+        "tags" => {
+            let tags = snapshot.s3_tags().map_err(|_| UNAVAILABLE)?;
+            Value::Array(
+                tags.tag_set
+                    .into_iter()
+                    .map(|tag| json!({"key":tag.key, "value":tag.value}))
+                    .collect(),
+            )
+        }
+        "objectLock" => object_lock(snapshot)?,
+        "versioning" => match parse_versioning(raw).map_err(|_| UNAVAILABLE)?.status.as_deref() {
+            Some("Enabled") => json!("ENABLED"),
+            Some("Suspended") => json!("SUSPENDED"),
+            Some(_) => return Err(UNSUPPORTED),
+            None => return Err(UNAVAILABLE),
+        },
+        _ => return Err(UNSUPPORTED),
+    };
+    Ok((json!({"state":"AVAILABLE", "etag":etag}), Some(value)))
+}
+
+async fn quota_section(snapshot: &BucketSettingsSnapshot, bucket: &str) -> Result<(Value, Option<Value>), &'static str> {
+    let (quota, sample_time) = snapshot.quota().await.map_err(|_| UNAVAILABLE)?;
+    if quota.config.has_unsupported_reservation_protocol() {
+        return Err(UNSUPPORTED);
+    }
+    let value = BucketQuotaV5::from_snapshot(bucket, quota).map_err(|_| UNAVAILABLE)?;
+    let mut status = json!({"state":"AVAILABLE", "etag":value.etag});
+    if let Some(time) = sample_time.and_then(|time| jiff::Timestamp::try_from(time).ok()) {
+        status["sampleTime"] = json!(time);
+    }
+    Ok((status, Some(serde_json::to_value(value).map_err(|_| UNAVAILABLE)?)))
+}
+
+#[cfg(feature = "bucket-engines")]
+fn settings_binding_etag(row: &BucketMetadata, store: &Arc<crate::admin::storage_api::runtime::ECStore>) -> Option<String> {
+    use crate::admin::runtime_sources::current_object_store_handle;
+    use crate::admin::storage_api::bucket::metadata_sys::BucketEngineSnapshot;
+    use crate::bucket_engine::dispatch;
+    use crate::kvcache_engine::KV_CACHE_ENGINE;
+
+    let (binding, updated_at) = row.engine_config()?;
+    if !Arc::ptr_eq(store, &current_object_store_handle()?) {
+        return None;
+    }
+    let bound = dispatch::bound_bucket(&row.name).ok()??;
+    if bound.context.binding.engine.as_str() != KV_CACHE_ENGINE {
+        return None;
+    }
+    let snapshot = BucketEngineSnapshot {
+        binding: binding.to_vec(),
+        bucket_incarnation: row.bucket_incarnation_id,
+        updated_at,
+    };
+    super::kv_overview::verify_binding(&row.name, &snapshot, &bound).ok()?;
+    Some(super::kv_overview::binding_etag(&row.name, &snapshot))
+}
+
+#[async_trait::async_trait]
+impl Operation for GetBucketSettingsV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+        let selected = sections(req.uri().query())?;
+        if req.envelope().server_context().is_none() {
+            return Err(s3_error!(ServiceUnavailable, "request context unavailable"));
+        }
+        let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+        let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner,
+            region: current_region(),
+            ..Default::default()
+        });
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let Ok(snapshot) = BucketSettingsSnapshot::read(Arc::clone(&store), bucket).await else {
+            return unavailable(&req, bucket, &selected).await;
+        };
+        let mut result = json!({"name":format!("buckets/{bucket}/settings"), "sections":{}});
+        let mut granted = false;
+        let mut failed = Vec::new();
+        for (name, action) in selected {
+            let access = if action == S3Action::GetBucketQuotaAction {
+                iam_access(&req, bucket, quota_read_actions_for_bucket(bucket)).await
+            } else {
+                authorize_bucket_setting_read(req.envelope_mut(), bucket, action, &snapshot).await
+            };
+            if let Err(error) = access {
+                let state = if error.code() == &S3ErrorCode::AccessDenied {
+                    "PERMISSION_DENIED"
+                } else {
+                    failed.push((name, action));
+                    UNAVAILABLE
+                };
+                result["sections"][name] = json!({"state":state});
+                continue;
+            }
+            granted = true;
+            let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+            let projection = if name == "quota" {
+                quota_section(&snapshot, bucket).await
+            } else {
+                config_section(&snapshot, row, name)
+            };
+            match projection {
+                Ok((status, value)) => {
+                    result["sections"][name] = status;
+                    if let Some(value) = value {
+                        result[name] = value;
+                    }
+                }
+                Err(state) => result["sections"][name] = json!({"state":state}),
+            }
+        }
+        if !granted {
+            if !failed.is_empty() {
+                return unavailable(&req, bucket, &failed).await;
+            }
+            return Err(s3_error!(AccessDenied));
+        }
+        #[cfg(feature = "bucket-engines")]
+        if ["policy", "tags"]
+            .iter()
+            .any(|section| result["sections"][*section]["etag"].is_string())
+            && let Some(etag) = snapshot.metadata().and_then(|row| settings_binding_etag(row, &store))
+        {
+            result["bindingEtag"] = Value::String(etag);
+        }
+        owned_json_response(StatusCode::OK, &result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn settings_query_requires_distinct_known_sections(
+            value in "[a-zA-Z0-9_ %,+.-]{0,42}",
+            index in 0usize..SECTIONS.len()
+        ) {
+            let (first, _) = SECTIONS[index];
+            let mut query = form_urlencoded::Serializer::new(String::new());
+            query.append_pair("sections", first).append_pair("sections", &value);
+            let query = query.finish();
+            let valid = first != value && SECTIONS.iter().any(|&(name, _)| name == value);
+            proptest::prop_assert_eq!(sections(Some(&query)).is_ok(), valid);
+            let trailing = format!("{query}&");
+            proptest::prop_assert!(sections(Some(&trailing)).is_err());
+        }
+    }
+
+    #[test]
+    fn settings_query_keeps_aws_names_out_of_section_identifiers() {
+        assert_eq!(sections(None).unwrap(), SECTIONS);
+        assert_eq!(sections(Some("sections=objectLock&sections=tags")).unwrap(), [SECTIONS[4], SECTIONS[3]]);
+        for invalid in [
+            "sections=Policy",
+            "sections=tags,quota",
+            "sections=%FF",
+            "sections=tags&sect%69ons=tags",
+            "section=tags",
+        ] {
+            assert!(sections(Some(invalid)).is_err(), "{invalid}");
+        }
+    }
+}

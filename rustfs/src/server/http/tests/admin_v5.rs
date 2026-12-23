@@ -11,6 +11,22 @@ const ACCOUNT: &str = "/rustfs/admin/v5/account";
 const UNITS: &str = "/rustfs/admin/v5/storageUnits";
 const QUOTA: &str = "/rustfs/admin/v5/buckets/quota-test/quota";
 
+pub(super) fn signed_json(path: &str, key: &str, body: &[u8]) -> HttpRequest<http_body_util::Full<Bytes>> {
+    let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+    let mut request = crate::server::gateway_handlers::test_support::signed_body_request(
+        Method::POST,
+        path,
+        "",
+        key,
+        secret,
+        Bytes::copy_from_slice(body),
+    );
+    request
+        .headers_mut()
+        .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    request
+}
+
 pub(super) fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), expected: StatusCode) -> Value {
     assert_eq!(status, expected, "unexpected Admin v5 response: {body:?}");
     assert_eq!(headers[CONTENT_TYPE], "application/json");
@@ -167,11 +183,14 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetHealthReport",
             "ListBucketSummaries",
             "ListObjectEntries",
+            "GetBucketSettings",
+            "SearchObjectVersions",
+            "InspectObject",
         ] {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
         assert_eq!(methods.iter().any(|m| m == "GetKvOverview"), cfg!(feature = "bucket-engines"));
-        assert_eq!(methods.len(), 14 + usize::from(cfg!(feature = "bucket-engines")));
+        assert_eq!(methods.len(), 17 + usize::from(cfg!(feature = "bucket-engines")));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));

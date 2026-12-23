@@ -241,6 +241,69 @@
           "default": { "$ref": "#/components/responses/Error" }
         }
       }
+    },
+    "/buckets/{bucket}/settings": {
+      "get": {
+        "operationId": "GetBucketSettings",
+        "description": "Reads the selected settings from one bucket metadata revision. Omit sections for all seven or repeat sections for distinct names. Each section checks its S3 read action independently. Quota uses the same access and projection as GetBucketQuota FULL. No eligible section returns 403.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
+          {
+            "name": "sections", "in": "query", "style": "form", "explode": true,
+            "schema": {
+              "type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 7,
+              "items": { "type": "string", "enum": ["policy", "encryption", "cors", "tags", "objectLock", "versioning", "quota"] }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Only requested sections have a status. Only AVAILABLE sections have a value. AVAILABLE and NOT_CONFIGURED sections carry per-incarnation configuration etags.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/buckets/{bucket}/objectVersions:search": {
+      "post": {
+        "operationId": "SearchObjectVersions",
+        "description": "Read-only search requiring s3:ListBucketVersions on every page. The effective prefix is the exact key and no delimiter is set. A missing key yields an empty page even when other keys share its prefix. The JSON request body is limited to 16 KiB.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchObjectVersionsRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Versions and delete markers for one exact key in native newest-first order, with the storage order retained for ties.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchObjectVersionsResponse" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/buckets/{bucket}/objects:inspect": {
+      "post": {
+        "operationId": "InspectObject",
+        "description": "Read one local object generation without listing its bucket. Requires s3:GetObject or s3:GetObjectVersion. Tags, retention and legal hold are authorized independently. Explicit versions use the corresponding version actions. Supply a signed UTF-8 JSON body of up to 16 KiB. No object content is returned.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/InspectObjectRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Authorized fields for the exact key and generation. A denied or unavailable section carries no value or revision.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ObjectInspection" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
     }
   },
   "components": {
@@ -638,6 +701,162 @@
           "contentEtag": { "type": "string", "description": "An object content tag. Never use it as a resource generation or a configuration precondition." },
           "versionId": { "type": "string", "description": "Available only for version-authorized listings with a known version ID." },
           "deleteMarker": { "type": "boolean" }
+        }
+      },
+      "BucketSettings": {
+        "type": "object",
+        "required": ["name", "sections"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
+          "sections": { "$ref": "#/components/schemas/SettingsStatus" },
+          "policy": { "type": "object", "description": "Original policy document with AWS key spelling preserved.", "additionalProperties": true },
+          "encryption": {
+            "type": "object", "required": ["rules"],
+            "properties": { "rules": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/BucketEncryptionRule" } } }
+          },
+          "cors": {
+            "type": "object", "required": ["rules"],
+            "properties": { "rules": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/BucketCorsRule" } } }
+          },
+          "tags": { "type": "array", "items": { "$ref": "#/components/schemas/Tag" } },
+          "objectLock": { "$ref": "#/components/schemas/BucketSettingsObjectLock" },
+          "versioning": { "type": "string", "enum": ["ENABLED", "SUSPENDED"] },
+          "quota": { "$ref": "#/components/schemas/BucketQuota" },
+          "bindingEtag": { "$ref": "#/components/schemas/Etag", "description": "Persisted KV binding revision, present only when policy or tags is readable on a verified KV binding." }
+        }
+      },
+      "SettingsStatus": {
+        "type": "object", "minProperties": 1,
+        "properties": {
+          "policy": { "$ref": "#/components/schemas/SectionStatus" },
+          "encryption": { "$ref": "#/components/schemas/SectionStatus" },
+          "cors": { "$ref": "#/components/schemas/SectionStatus" },
+          "tags": { "$ref": "#/components/schemas/SectionStatus" },
+          "objectLock": { "$ref": "#/components/schemas/SectionStatus" },
+          "versioning": { "$ref": "#/components/schemas/SectionStatus" },
+          "quota": { "$ref": "#/components/schemas/SectionStatus", "description": "sampleTime identifies the independently measured usage when its source supplies a trustworthy timestamp." }
+        }
+      },
+      "BucketEncryptionRule": {
+        "type": "object",
+        "properties": {
+          "sseAlgorithm": { "type": "string", "enum": ["AES256", "aws:kms", "aws:kms:dsse"] },
+          "kmsMasterKeyId": { "type": "string" },
+          "bucketKeyEnabled": { "type": "boolean" },
+          "blockedEncryptionTypes": { "type": "array", "items": { "type": "string" } }
+        },
+        "anyOf": [{ "required": ["sseAlgorithm"] }, { "required": ["blockedEncryptionTypes"] }]
+      },
+      "BucketCorsRule": {
+        "type": "object", "required": ["allowedOrigins", "allowedMethods"],
+        "properties": {
+          "id": { "type": "string" },
+          "allowedOrigins": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "allowedMethods": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "allowedHeaders": { "type": "array", "items": { "type": "string" } },
+          "exposeHeaders": { "type": "array", "items": { "type": "string" } },
+          "maxAgeSeconds": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "BucketSettingsObjectLock": {
+        "type": "object", "required": ["enabled"],
+        "properties": {
+          "enabled": { "type": "boolean", "const": true },
+          "defaultRetention": {
+            "type": "object", "required": ["mode"],
+            "properties": {
+              "mode": { "type": "string", "enum": ["GOVERNANCE", "COMPLIANCE"] },
+              "days": { "type": "integer", "minimum": 1, "maximum": 36500 },
+              "years": { "type": "integer", "minimum": 1, "maximum": 100 }
+            },
+            "oneOf": [{ "required": ["days"] }, { "required": ["years"] }]
+          }
+        }
+      },
+      "Tag": {
+        "type": "object", "required": ["key", "value"],
+        "properties": { "key": { "type": "string", "minLength": 1 }, "value": { "type": "string" } }
+      },
+      "SearchObjectVersionsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object"],
+        "properties": {
+          "object": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Full key of up to 1024 UTF-8 bytes, passed literally once. Preserve slashes, spaces, plus signs and percent signs without URL encoding." },
+          "pageSize": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 50, "description": "Zero or omitted selects 50. Values above 500 are limited to 500." },
+          "pageToken": { "type": "string", "minLength": 1, "description": "Opaque cursor for the same caller, bucket instance, exact key and table scope. Page size may change. A removed or replaced marker invalidates the cursor." }
+        }
+      },
+      "SearchObjectVersionsResponse": {
+        "type": "object",
+        "required": ["objectVersions"],
+        "properties": {
+          "objectVersions": { "type": "array", "items": { "$ref": "#/components/schemas/ObjectVersion" }, "maxItems": 500 },
+          "nextPageToken": { "type": "string", "minLength": 1, "description": "Omitted on the final page." }
+        }
+      },
+      "ObjectVersion": {
+        "type": "object",
+        "required": ["object", "versionId", "latest", "deleteMarker", "lastModified"],
+        "properties": {
+          "object": { "type": "string", "description": "The exact original key from the request." },
+          "versionId": { "type": "string", "minLength": 1, "description": "S3 version ID, including the literal string null for a null version." },
+          "latest": { "type": "boolean" },
+          "deleteMarker": { "type": "boolean" },
+          "lastModified": { "type": "string", "format": "date-time" },
+          "sizeBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "Decimal object size. Omitted for delete markers." },
+          "contentEtag": { "type": "string", "description": "Content tag only. Omitted for delete markers or when only an encryption fingerprint is available." }
+        }
+      },
+      "InspectObjectRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object"],
+        "properties": {
+          "object": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding." },
+          "versionId": { "type": "string", "minLength": 1, "description": "Omit for the current version, or supply a version UUID or the literal string null." }
+        }
+      },
+      "ObjectInspection": {
+        "type": "object",
+        "required": ["object", "revision", "metadata", "tags", "retention", "legalHold"],
+        "properties": {
+          "object": { "type": "string" },
+          "versionId": { "type": "string" },
+          "revision": { "type": "string", "description": "Opaque object generation. A tag edit requires a separate durable revision. Tags are read-only until all writers advance it." },
+          "metadata": { "$ref": "#/components/schemas/SectionStatus" },
+          "tags": { "$ref": "#/components/schemas/SectionStatus" },
+          "retention": { "$ref": "#/components/schemas/SectionStatus" },
+          "legalHold": { "$ref": "#/components/schemas/SectionStatus" },
+          "info": { "$ref": "#/components/schemas/ObjectMetadata" },
+          "tagSet": { "type": "array", "items": { "$ref": "#/components/schemas/Tag" } },
+          "retentionValue": { "$ref": "#/components/schemas/ObjectRetention" },
+          "legalHoldEnabled": { "type": "boolean" }
+        }
+      },
+      "ObjectMetadata": {
+        "type": "object",
+        "required": ["sizeBytes"],
+        "properties": {
+          "sizeBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "contentType": { "type": "string" },
+          "contentEtag": { "type": "string", "description": "The content ETag visible through S3, never an update precondition for tags." },
+          "lastModified": { "type": "string", "format": "date-time" },
+          "userMetadata": { "type": "object", "additionalProperties": { "type": "string" } },
+          "storageClass": { "type": "string" },
+          "cacheControl": { "type": "string" },
+          "contentDisposition": { "type": "string" },
+          "contentEncoding": { "type": "string" },
+          "contentLanguage": { "type": "string" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ObjectRetention": {
+        "type": "object",
+        "required": ["mode", "retainUntilTime"],
+        "properties": {
+          "mode": { "type": "string", "enum": ["GOVERNANCE", "COMPLIANCE"] },
+          "retainUntilTime": { "type": "string", "format": "date-time" }
         }
       },
       "ErrorEnvelope": {

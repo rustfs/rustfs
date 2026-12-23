@@ -1,0 +1,205 @@
+use super::admin_v5::v5_json;
+use super::*;
+use crate::admin::storage_api::bucket::metadata::{
+    BUCKET_CORS_CONFIG, BUCKET_POLICY_CONFIG, BUCKET_SSECONFIG, BUCKET_TAGGING_CONFIG, BUCKET_VERSIONING_CONFIG,
+    OBJECT_LOCK_CONFIG,
+};
+use crate::app::storage_api::bucket::metadata_sys;
+use crate::app::storage_api::bucket_usecase::contract::bucket::{BucketOperations as _, DeleteBucketOptions};
+use serde_json::json;
+
+const BUCKET: &str = "settings-test";
+const SETTINGS: &str = "/rustfs/admin/v5/buckets/settings-test/settings";
+const QUOTA: &str = "/rustfs/admin/v5/buckets/settings-test/quota";
+const MISSING: &str = "/rustfs/admin/v5/buckets/settings-missing/settings";
+const READER: &str = "info-no-policy";
+const AUTHORITY: &str = "localhost:9001";
+const TAGS: &[u8] = br#"<Tagging><TagSet>
+    <Tag><Key>team</Key><Value>images</Value></Tag>
+    <Tag><Key>!rustfs-swift-metadata</Key><Value>1</Value></Tag>
+    <Tag><Key>swift-meta-hidden</Key><Value>private</Value></Tag>
+</TagSet></Tagging>"#;
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-settings-auth", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_TAGGING_CONFIG, TAGS.to_vec())
+            .await
+            .unwrap();
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetBucketTagging","Resource":"arn:aws:s3:::settings-*"},
+            {"Effect":"Allow","Action":"s3:GetBucketVersioning","Resource":"arn:aws:s3:::settings-test",
+                "Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}},
+            {"Effect":"Deny","Action":"s3:GetBucketPolicy","Resource":"arn:aws:s3:::settings-test"}
+        ]}"#,
+        )
+        .unwrap();
+        iam.set_policy("settings-reader", policy).await.unwrap();
+        iam.policy_db_set(READER, UserType::Reg, false, "settings-reader")
+            .await
+            .unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |key: &str, path: &str, query: &str| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            answer(edge.clone(), signed(path, query, AUTHORITY, key, secret, Signed::Header))
+        };
+
+        for path in [SETTINGS, MISSING] {
+            v5_json(get("list-allowed", path, "").await, StatusCode::FORBIDDEN);
+        }
+        v5_json(get(READER, MISSING, "sections=tags").await, StatusCode::NOT_FOUND);
+        v5_json(get(READER, SETTINGS, "sections=policy").await, StatusCode::FORBIDDEN);
+        v5_json(get("quota-writer", SETTINGS, "sections=quota").await, StatusCode::FORBIDDEN);
+        v5_json(get("quota-denied", SETTINGS, "sections=quota").await, StatusCode::FORBIDDEN);
+        for invalid in [
+            "sections=",
+            "sections=Tags",
+            "sections=tags&sections=tags",
+            "sections=tags&view=FULL",
+        ] {
+            v5_json(get(READER, SETTINGS, invalid).await, StatusCode::BAD_REQUEST);
+        }
+        let partial = v5_json(get(READER, SETTINGS, "sections=tags&sections=policy").await, StatusCode::OK);
+        assert_eq!(partial["sections"].as_object().unwrap().len(), 2);
+        assert_eq!(partial["sections"]["tags"]["state"], "AVAILABLE");
+        assert_eq!(partial["sections"]["policy"], json!({"state":"PERMISSION_DENIED"}));
+        assert_eq!(partial["tags"], json!([{"key":"team","value":"images"}]));
+        assert!(partial.get("policy").is_none() && partial.get("quota").is_none() && partial.get("bindingEtag").is_none());
+        assert_eq!(get(READER, "/settings-test", "tagging=").await.0, StatusCode::OK);
+
+        for (client, peer, status) in [
+            ("10.1.2.3:4123", "203.0.113.1:1234", StatusCode::OK),
+            ("203.0.113.1:1234", "10.1.2.3:4123", StatusCode::FORBIDDEN),
+        ] {
+            let mut request = signed(SETTINGS, "sections=versioning", AUTHORITY, READER, USER_SECRET, Signed::Header);
+            request.extensions_mut().insert(Some(RemoteAddr(peer.parse().unwrap())));
+            request
+                .extensions_mut()
+                .insert(rustfs_trusted_proxies::ClientInfo::direct(client.parse().unwrap()));
+            v5_json(answer(edge.clone(), request).await, status);
+        }
+
+        let deny = json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Deny","Principal":{"AWS":["*"]},"Action":"s3:GetBucketTagging","Resource":"arn:aws:s3:::settings-test"},
+            {"Effect":"Allow","Principal":{"AWS":["*"]},"Action":"s3:GetBucketPolicy","Resource":"arn:aws:s3:::settings-test"}
+        ]});
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_POLICY_CONFIG, serde_json::to_vec(&deny).unwrap())
+            .await
+            .unwrap();
+        // An IAM grant cannot override bucket Deny, and a bucket Allow cannot override IAM Deny.
+        for key in [READER, ROOT] {
+            assert_eq!(get(key, "/settings-test", "tagging=").await.0, StatusCode::FORBIDDEN);
+            v5_json(get(key, SETTINGS, "sections=tags").await, StatusCode::FORBIDDEN);
+        }
+        v5_json(get(READER, SETTINGS, "sections=policy").await, StatusCode::FORBIDDEN);
+        let via_policy = v5_json(get("list-allowed", SETTINGS, "sections=policy").await, StatusCode::OK);
+        assert_eq!(via_policy["policy"], deny);
+        let owner = v5_json(get(ROOT, SETTINGS, "sections=tags&sections=policy").await, StatusCode::OK);
+        assert_eq!(owner["policy"], deny);
+        assert_eq!(owner["sections"]["tags"], json!({"state":"PERMISSION_DENIED"}));
+        assert!(owner.get("tags").is_none());
+
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_POLICY_CONFIG, b"{bad-policy".to_vec())
+            .await
+            .unwrap();
+        v5_json(get(READER, SETTINGS, "sections=tags").await, StatusCode::SERVICE_UNAVAILABLE);
+        v5_json(get("list-allowed", SETTINGS, "sections=tags").await, StatusCode::FORBIDDEN);
+        let partial = v5_json(get("quota-allowed", SETTINGS, "sections=policy&sections=quota").await, StatusCode::OK);
+        assert_eq!(partial["sections"]["policy"], json!({"state":"UNAVAILABLE"}));
+        assert_eq!(partial["quota"], v5_json(get("quota-allowed", QUOTA, "").await, StatusCode::OK));
+        assert!(partial.get("policy").is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_settings_project_only_selected_sections_and_bind_each_revision() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-settings-values", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get =
+            |path: &str, query: &str| answer(edge.clone(), signed(path, query, AUTHORITY, ROOT, ROOT_SECRET, Signed::Header));
+        let empty = v5_json(get(SETTINGS, "").await, StatusCode::OK);
+        assert_eq!(empty["name"], "buckets/settings-test/settings");
+        assert_eq!(empty["sections"].as_object().unwrap().len(), 7);
+        for section in ["policy", "encryption", "cors", "tags", "objectLock", "versioning"] {
+            assert_eq!(empty["sections"][section]["state"], "NOT_CONFIGURED", "{section}");
+            assert!(empty["sections"][section]["etag"].as_str().unwrap().starts_with('"'));
+            assert!(empty.get(section).is_none());
+        }
+        assert_eq!(empty["quota"], v5_json(get(QUOTA, "").await, StatusCode::OK));
+        assert_eq!(empty["sections"]["quota"]["etag"], empty["quota"]["etag"]);
+        assert!(empty["sections"]["quota"].get("sampleTime").is_none());
+        assert!(empty.get("bindingEtag").is_none());
+
+        env.ecstore
+            .delete_bucket(BUCKET, &DeleteBucketOptions::default())
+            .await
+            .unwrap();
+        env.make_bucket(BUCKET, false).await;
+        let recreated = v5_json(get(SETTINGS, "").await, StatusCode::OK);
+        for key in empty["sections"].as_object().unwrap().keys() {
+            assert_ne!(empty["sections"][key]["etag"], recreated["sections"][key]["etag"], "{key}");
+        }
+
+        let configs: [(&str, &[u8]); 6] = [
+            (BUCKET_SSECONFIG, br#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>settings-key-id</KMSMasterKeyID></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>true</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>"#),
+            (BUCKET_CORS_CONFIG, br#"<CORSConfiguration><CORSRule><ID>console</ID><AllowedOrigin>https://example.test</AllowedOrigin><AllowedMethod>GET</AllowedMethod><MaxAgeSeconds>42</MaxAgeSeconds></CORSRule></CORSConfiguration>"#),
+            (BUCKET_TAGGING_CONFIG, TAGS),
+            (BUCKET_VERSIONING_CONFIG, br#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#),
+            (OBJECT_LOCK_CONFIG, br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>7</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#),
+            (rustfs_config::QUOTA_CONFIG_FILE, br#"{"quota":9007199254740993}"#),
+        ];
+        for (key, raw) in configs {
+            env.ecstore
+                .update_bucket_metadata_config(BUCKET, key, raw.to_vec())
+                .await
+                .unwrap();
+        }
+        let full = v5_json(get(SETTINGS, "").await, StatusCode::OK);
+        assert_eq!(
+            full["encryption"],
+            json!({"rules":[{"sseAlgorithm":"aws:kms","kmsMasterKeyId":"settings-key-id","bucketKeyEnabled":true}]})
+        );
+        assert_eq!(
+            full["cors"],
+            json!({"rules":[{"id":"console","allowedMethods":["GET"],"allowedOrigins":["https://example.test"],"maxAgeSeconds":42}]})
+        );
+        assert_eq!(
+            full["objectLock"],
+            json!({"enabled":true,"defaultRetention":{"mode":"GOVERNANCE","days":7}})
+        );
+        assert_eq!(full["versioning"], "ENABLED");
+        assert_eq!(full["quota"]["limitBytes"], "9007199254740993");
+        assert_eq!(full["quota"], v5_json(get(QUOTA, "").await, StatusCode::OK));
+        assert!(full["quota"].get("reservationProtocol").is_none());
+        assert_eq!(full["sections"]["policy"], recreated["sections"]["policy"]);
+        assert_ne!(full["sections"]["tags"]["etag"], recreated["sections"]["tags"]["etag"]);
+
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_SSECONFIG, b"<bad".to_vec())
+            .await
+            .unwrap();
+        let partial = v5_json(get(SETTINGS, "sections=encryption&sections=tags").await, StatusCode::OK);
+        assert_eq!(partial["sections"]["encryption"], json!({"state":"UNAVAILABLE"}));
+        assert!(partial.get("encryption").is_none());
+        assert_eq!(partial["sections"]["tags"], full["sections"]["tags"]);
+        assert_eq!(partial["tags"], full["tags"]);
+        assert!(partial.get("quota").is_none() && partial["sections"].get("quota").is_none());
+    });
+}

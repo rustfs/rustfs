@@ -35,13 +35,25 @@ fn include_sample(query: Option<&str>) -> S3Result<bool> {
     }
 }
 
-fn binding_etag(bucket: &str, snapshot: &BucketEngineSnapshot) -> String {
+pub(super) fn binding_etag(bucket: &str, snapshot: &BucketEngineSnapshot) -> String {
     let mut hash = Sha256::new();
     hash.update(bucket.as_bytes());
     hash.update(snapshot.bucket_incarnation.as_bytes());
     hash.update(snapshot.updated_at.unix_timestamp_nanos().to_be_bytes());
     hash.update(&snapshot.binding);
     format!("\"{}\"", faster_hex::hex_string(&hash.finalize()))
+}
+
+pub(super) fn verify_binding(bucket: &str, snapshot: &BucketEngineSnapshot, bound: &BoundBucket) -> S3Result<()> {
+    let binding =
+        BucketEngineBinding::from_slice(&snapshot.binding).map_err(|_| s3_error!(ServiceUnavailable, "KV binding unreadable"))?;
+    if bound.context.bucket != bucket
+        || bound.context.incarnation != snapshot.bucket_incarnation.as_u128()
+        || bound.context.binding != binding
+    {
+        return Err(s3_error!(ServiceUnavailable, "KV binding changed"));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "bucket-engines")]
@@ -135,15 +147,8 @@ impl Operation for GetKvOverviewV5Handler {
                 _ => s3_error!(ServiceUnavailable, "KV binding unavailable"),
             })?
             .ok_or_else(|| s3_error!(InvalidArgument, "bucket has no KV binding"))?;
-        let binding = BucketEngineBinding::from_slice(&snapshot.binding)
-            .map_err(|_| s3_error!(ServiceUnavailable, "KV binding unreadable"))?;
         let bound = attached?.ok_or_else(|| s3_error!(ServiceUnavailable, "KV binding not attached"))?;
-        if bound.context.bucket != bucket
-            || bound.context.incarnation != snapshot.bucket_incarnation.as_u128()
-            || bound.context.binding != binding
-        {
-            return Err(s3_error!(ServiceUnavailable, "KV binding changed"));
-        }
+        verify_binding(bucket, &snapshot, &bound)?;
         let mut result = json!({
             "name": format!("buckets/{bucket}/kvOverview"),
             "bindingEtag": binding_etag(bucket, &snapshot),

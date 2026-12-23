@@ -1907,7 +1907,11 @@ fn swift_manages_bucket_tags(tagging: &Tagging) -> bool {
 
 /// Read the S3 tag set while keeping Swift's internal tags private.
 pub async fn get_s3_tagging_config(bucket: &str) -> Result<(Tagging, OffsetDateTime)> {
-    let (mut tagging, updated) = get_tagging_config(bucket).await?;
+    let (tagging, updated) = get_tagging_config(bucket).await?;
+    Ok((s3_tagging(tagging), updated))
+}
+
+fn s3_tagging(mut tagging: Tagging) -> Tagging {
     if swift_manages_bucket_tags(&tagging) {
         tagging.tag_set.retain(|tag| {
             !tag.key
@@ -1915,7 +1919,7 @@ pub async fn get_s3_tagging_config(bucket: &str) -> Result<(Tagging, OffsetDateT
                 .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
         });
     }
-    Ok((tagging, updated))
+    tagging
 }
 
 /// Replace or clear S3 tags atomically while retaining Swift metadata.
@@ -2531,6 +2535,105 @@ pub(crate) fn read_scoped_quota_snapshot<'a>(
         let authority = read_scoped_authority(store, bucket, "bucket_quota_read").await?;
         quota_config_and_incarnation_from_authority(bucket, authority)
     })
+}
+
+/// One immutable settings revision. A confirmed missing bucket is retained so
+/// its existence is disclosed only after the same bucket-level IAM decision.
+pub struct BucketSettingsSnapshot {
+    store: Arc<ECStore>,
+    bucket: String,
+    metadata: Option<Arc<BucketMetadata>>,
+    policy: std::sync::OnceLock<std::result::Result<BucketPolicy, ()>>,
+}
+
+impl BucketSettingsSnapshot {
+    /// Read without repairing or creating missing identity records.
+    ///
+    /// # Errors
+    /// Refuses unverifiable identities and stores that no longer own the metadata.
+    pub async fn read(store: Arc<ECStore>, bucket: &str) -> Result<Self> {
+        let metadata = match read_scoped_authority(&store, bucket, "bucket_settings_read").await? {
+            BucketMetadataAuthority::Authoritative(row)
+                if row.name == bucket
+                    && row.bucket_incarnation_sidecar
+                    && !row.bucket_incarnation_id.is_nil()
+                    && !row.bucket_retirement_committed
+                    && !row.is_uncommitted_creation_intent()
+                    && !row.needs_bucket_creation_commit() =>
+            {
+                Some(row)
+            }
+            BucketMetadataAuthority::MissingBucket => None,
+            _ => return Err(Error::PreconditionFailed),
+        };
+        Ok(Self {
+            store,
+            bucket: bucket.to_owned(),
+            metadata,
+            policy: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub fn metadata(&self) -> Option<&BucketMetadata> {
+        self.metadata.as_deref()
+    }
+
+    /// Resolve the policy once, only for a request on this exact store and bucket.
+    ///
+    /// # Errors
+    /// An unreadable policy must never grant the permissions of an absent policy.
+    pub fn policy_for_authorization(&self, store: &Arc<ECStore>, bucket: &str) -> Result<Option<&BucketPolicy>> {
+        use rustfs_policy::policy::Validator as _;
+        if !Arc::ptr_eq(store, &self.store) || bucket != self.bucket {
+            return Err(Error::PreconditionFailed);
+        }
+        let Some(row) = self.metadata().filter(|row| !row.policy_config_json.is_empty()) else {
+            return Ok(None);
+        };
+        self.policy
+            .get_or_init(|| {
+                let policy: BucketPolicy = serde_json::from_slice(&row.policy_config_json).map_err(|_| ())?;
+                policy.is_valid().map_err(|_| ())?;
+                Ok(policy)
+            })
+            .as_ref()
+            .map(Some)
+            .map_err(|_| unreadable_config_error(bucket, super::metadata::BUCKET_POLICY_CONFIG, row.policy_config_json.len()))
+    }
+
+    /// # Errors
+    /// Returns an error if the stored tags cannot be decoded.
+    pub fn s3_tags(&self) -> Result<Tagging> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let unreadable = || unreadable_config_error(&self.bucket, BUCKET_TAGGING_CONFIG, row.tagging_config_xml.len());
+        let tags = super::utils::deserialize(&row.tagging_config_xml)
+            .map(s3_tagging)
+            .map_err(|_| unreadable())?;
+        super::metadata::validate_tag_set_entries(&tags.tag_set).map_err(|_| unreadable())?;
+        Ok(tags)
+    }
+
+    /// # Errors
+    /// Rejects unreadable retention rules using the storage admission validator.
+    pub fn object_lock(&self) -> Result<Option<ObjectLockConfiguration>> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        match object_lock_config_state_from_authoritative_metadata(row)? {
+            ObjectLockConfigState::Configured { config, .. } => Ok(Some(config)),
+            ObjectLockConfigState::ConfirmedAbsent => Ok(None),
+            ObjectLockConfigState::Fabricated => Err(Error::PreconditionFailed),
+        }
+    }
+
+    /// Sample usage only after authorization and after releasing metadata locks.
+    ///
+    /// # Errors
+    /// Returns an error for a missing bucket or invalid persisted quota.
+    pub async fn quota(&self) -> Result<(super::quota::checker::BucketQuotaSnapshot, Option<std::time::SystemTime>)> {
+        let row = self.metadata.as_ref().ok_or(Error::PreconditionFailed)?;
+        let config =
+            quota_config_and_incarnation_from_authority(&self.bucket, BucketMetadataAuthority::Authoritative(Arc::clone(row)))?;
+        Ok(super::quota::checker::BucketQuotaSnapshot::from_settings(Arc::clone(&self.store), &self.bucket, config).await)
+    }
 }
 
 /// Identity and authorized versioning projection for an ordinary object listing.
@@ -5955,6 +6058,34 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[serial]
+    async fn settings_snapshot_policy_is_pinned_to_the_original_store_bucket_and_revision() {
+        let (_one, store) = isolated_store_over_temp_disks().await;
+        let (_two, other) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "pinned-settings";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let before = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(before.policy_for_authorization(&store, bucket).unwrap().is_none());
+        assert!(before.policy_for_authorization(&other, bucket).is_err());
+        assert!(before.policy_for_authorization(&store, "other").is_err());
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_POLICY_CONFIG, br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec())
+            .await
+            .unwrap();
+        let valid = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_POLICY_CONFIG, b"bad".to_vec())
+            .await
+            .unwrap();
+        let unreadable = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(before.policy_for_authorization(&store, bucket).unwrap().is_none());
+        assert!(valid.policy_for_authorization(&store, bucket).unwrap().is_some());
+        assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
+        assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
+    }
+
     #[tokio::test]
     #[serial]
     async fn summary_index_rejects_another_store_and_uncommitted_generations() {

@@ -74,6 +74,30 @@ fn admin_v5_kv_overview_scopes_placement_and_each_optional_sample() {
         let bare = v5_json(get("info-no-policy", "").await, StatusCode::OK);
         assert_eq!(bare["placement"]["version"], version);
         assert_eq!(bare["placement"]["nodes"], json!([{"node":"local","drives":1}]));
+        let settings = |key, secret, query| {
+            answer(
+                edge.clone(),
+                signed(
+                    "/rustfs/admin/v5/buckets/kv-overview-test/settings",
+                    query,
+                    "localhost:9001",
+                    key,
+                    secret,
+                    Signed::Header,
+                ),
+            )
+        };
+        let configured = v5_json(settings(ROOT, ROOT_SECRET, "sections=policy&sections=tags").await, StatusCode::OK);
+        assert!(bare["bindingEtag"].is_string());
+        assert_eq!(configured["bindingEtag"], bare["bindingEtag"]);
+        let restricted = v5_json(
+            settings("quota-allowed", USER_SECRET, "sections=tags&sections=quota").await,
+            StatusCode::OK,
+        );
+        assert_eq!(restricted["sections"]["tags"], json!({"state":"PERMISSION_DENIED"}));
+        assert!(restricted.get("bindingEtag").is_none());
+        let unrelated = v5_json(settings(ROOT, ROOT_SECRET, "sections=versioning").await, StatusCode::OK);
+        assert!(unrelated.get("bindingEtag").is_none());
         assert!(bare.get("sample").is_none() && bare.get("sampleState").is_none());
         assert_eq!(bare, v5_json(get("info-no-policy", "includeSample=false").await, StatusCode::OK));
         let empty = v5_json(get("info-no-policy", "includeSample=true").await, StatusCode::OK);
@@ -97,6 +121,8 @@ fn admin_v5_kv_overview_scopes_placement_and_each_optional_sample() {
             task.await.unwrap();
         }
         v5_json(get("info-no-policy", "includeSample=true").await, StatusCode::SERVICE_UNAVAILABLE);
+        let changed = v5_json(settings(ROOT, ROOT_SECRET, "sections=tags").await, StatusCode::OK);
+        assert!(changed.get("bindingEtag").is_none());
         if let Some(task) = registry.publish(BUCKET, None) {
             task.await.unwrap();
         }

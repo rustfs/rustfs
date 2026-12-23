@@ -1035,11 +1035,16 @@ impl<T> S3Router<T> {
             if method == "GetApiCapabilities" {
                 return Err(std::io::Error::other("Admin v5 discovery must remain available"));
             }
-            let (path, _) = paths
+            let (path, verb) = paths
                 .iter()
-                .find(|(_, item)| item["get"]["operationId"] == method.as_str())
+                .find_map(|(path, item)| {
+                    [("get", Method::GET), ("post", Method::POST)]
+                        .into_iter()
+                        .find(|(key, _)| item[*key]["operationId"] == method.as_str())
+                        .map(|(_, verb)| (path, verb))
+                })
                 .ok_or_else(|| std::io::Error::other(format!("unknown Admin v5 method {method}")))?;
-            if !self.table.remove(&Method::GET, &format!("/rustfs/admin/v5{path}")) {
+            if !self.table.remove(&verb, &format!("/rustfs/admin/v5{path}")) {
                 return Err(std::io::Error::other(format!("unregistered Admin v5 method {method}")));
             }
         }
@@ -1309,8 +1314,10 @@ pub(crate) fn dispatch<T: OwnedOperation>(
                     .call(request, mat.params)
                     .await
                     .or_else(super::handlers::admin_v5::handler_error)
-            } else if envelope.method() != Method::GET && router.table.at(&route_key(&Method::GET, path)).is_ok() {
-                Err(StatusCode::METHOD_NOT_ALLOWED)
+            } else if router.table.at(&route_key(&Method::GET, path)).is_ok() {
+                Ok(super::handlers::admin_v5::method_not_allowed("GET"))
+            } else if router.table.at(&route_key(&Method::POST, path)).is_ok() {
+                Ok(super::handlers::admin_v5::method_not_allowed("POST"))
             } else {
                 Err(StatusCode::NOT_FOUND)
             };
