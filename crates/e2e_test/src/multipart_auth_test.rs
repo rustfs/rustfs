@@ -2390,7 +2390,7 @@ async fn test_anonymous_post_object_allows_sse_c_fields_outside_policy_condition
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_https().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let bucket = "anon-post-sse-c-ignore";
@@ -2423,7 +2423,9 @@ async fn test_anonymous_post_object_allows_sse_c_fields_outside_policy_condition
                 .mime_str("text/plain")?,
         );
 
-    let post_resp = local_http_client()
+    let post_resp = env
+        .http_client_builder()
+        .build()?
         .post(format!("{}/{}", env.url, bucket))
         .multipart(post_form)
         .send()
@@ -4485,7 +4487,7 @@ async fn test_signed_put_object_extract_rejects_bucket_default_sse_kms() -> Resu
 async fn test_signed_put_object_extract_preserves_sse_c() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_https().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let bucket = "extract-sse-c";

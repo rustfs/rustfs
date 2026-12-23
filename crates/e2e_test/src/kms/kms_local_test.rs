@@ -32,7 +32,7 @@ async fn test_local_kms_end_to_end() -> Result<(), Box<dyn std::error::Error + S
     info!("Starting Local KMS End-to-End Test");
 
     // Create LocalKMS test environment
-    let mut kms_env = LocalKMSTestEnvironment::new()
+    let mut kms_env = LocalKMSTestEnvironment::new_https()
         .await
         .expect("Failed to create LocalKMS test environment");
 
@@ -48,7 +48,7 @@ async fn test_local_kms_end_to_end() -> Result<(), Box<dyn std::error::Error + S
     info!("RustFS started with KMS auto-configuration, default_key_id: {}", default_key_id);
 
     // Verify KMS status
-    match get_kms_status(&kms_env.base_env.url, &kms_env.base_env.access_key, &kms_env.base_env.secret_key).await {
+    match get_kms_status(&kms_env.base_env).await {
         Ok(status) => {
             info!("KMS Status after auto-configuration: {}", status);
         }
@@ -67,7 +67,7 @@ async fn test_local_kms_end_to_end() -> Result<(), Box<dyn std::error::Error + S
         .expect("Failed to create test bucket");
 
     // Test KMS Key Management APIs
-    test_kms_key_management(&kms_env.base_env.url, &kms_env.base_env.access_key, &kms_env.base_env.secret_key)
+    test_kms_key_management(&kms_env.base_env)
         .await
         .expect("KMS key management test failed");
 
@@ -81,7 +81,7 @@ async fn test_local_kms_end_to_end() -> Result<(), Box<dyn std::error::Error + S
     // TEMPORARILY COMMENTED OUT FOR DEBUGGING:
     // // Wait a moment and verify KMS is ready for SSE-S3
     // tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-    // match get_kms_status(&kms_env.base_env.url, &kms_env.base_env.access_key, &kms_env.base_env.secret_key).await {
+    // match get_kms_status(&kms_env.base_env).await {
     //     Ok(status) => info!("KMS Status before SSE-S3 test: {}", status),
     //     Err(e) => warn!("Failed to get KMS status before SSE-S3 test: {}", e),
     // }
@@ -113,7 +113,7 @@ async fn test_local_kms_key_isolation() {
     init_logging();
     info!("Starting Local KMS Key Isolation Test");
 
-    let mut kms_env = LocalKMSTestEnvironment::new()
+    let mut kms_env = LocalKMSTestEnvironment::new_https()
         .await
         .expect("Failed to create LocalKMS test environment");
 
@@ -301,7 +301,7 @@ async fn test_local_kms_multipart_upload() {
     init_logging();
     info!("Starting Local KMS Multipart Upload Test");
 
-    let mut kms_env = LocalKMSTestEnvironment::new()
+    let mut kms_env = LocalKMSTestEnvironment::new_https()
         .await
         .expect("Failed to create LocalKMS test environment");
 

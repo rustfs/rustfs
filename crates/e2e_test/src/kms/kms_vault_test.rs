@@ -33,19 +33,17 @@ struct VaultKmsTestContext {
 }
 
 impl VaultKmsTestContext {
-    async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut env = VaultTestEnvironment::new().await?;
-
+    async fn start(mut env: VaultTestEnvironment) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         env.start_vault().await?;
         env.setup_vault_transit().await?;
 
         env.start_rustfs_for_vault().await?;
         env.configure_vault_transit_kms().await?;
 
-        start_kms(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+        start_kms(&env.base_env).await?;
 
         // Wait for KMS to finish initialising.
-        super::common::wait_for_kms_ready(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+        super::common::wait_for_kms_ready(&env.base_env).await?;
 
         Ok(Self { env })
     }
@@ -64,9 +62,9 @@ async fn test_vault_kms_end_to_end() -> Result<(), Box<dyn std::error::Error + S
     init_logging();
     info!("Starting Vault KMS End-to-End Test with default key {}", VAULT_KEY_NAME);
 
-    let context = VaultKmsTestContext::new().await?;
+    let context = VaultKmsTestContext::start(VaultTestEnvironment::new_https().await?).await?;
 
-    match get_kms_status(&context.base_env().url, &context.base_env().access_key, &context.base_env().secret_key).await {
+    match get_kms_status(context.base_env()).await {
         Ok(status) => info!("Vault KMS status after startup: {}", status),
         Err(err) => {
             error!("Failed to query Vault KMS status: {}", err);
@@ -81,7 +79,7 @@ async fn test_vault_kms_end_to_end() -> Result<(), Box<dyn std::error::Error + S
         .await
         .expect("Failed to create test bucket");
 
-    test_kms_key_management(&context.base_env().url, &context.base_env().access_key, &context.base_env().secret_key)
+    test_kms_key_management(context.base_env())
         .await
         .expect("Vault KMS key management test failed");
 
@@ -116,7 +114,7 @@ async fn test_vault_kms_key_isolation() -> Result<(), Box<dyn std::error::Error 
     init_logging();
     info!("Starting Vault KMS SSE-C key isolation test");
 
-    let context = VaultKmsTestContext::new().await?;
+    let context = VaultKmsTestContext::start(VaultTestEnvironment::new_https().await?).await?;
 
     let s3_client = context.s3_client();
     context
@@ -205,7 +203,7 @@ async fn test_vault_kms_large_file() -> Result<(), Box<dyn std::error::Error + S
     init_logging();
     info!("Starting Vault KMS large file SSE-S3 test");
 
-    let context = VaultKmsTestContext::new().await?;
+    let context = VaultKmsTestContext::start(VaultTestEnvironment::new().await?).await?;
     let s3_client = context.s3_client();
     context
         .base_env()
@@ -266,7 +264,7 @@ async fn test_vault_kms_multipart_upload() -> Result<(), Box<dyn std::error::Err
     init_logging();
     info!("Starting Vault KMS multipart upload encryption suite");
 
-    let context = VaultKmsTestContext::new().await?;
+    let context = VaultKmsTestContext::start(VaultTestEnvironment::new_https().await?).await?;
     let s3_client = context.s3_client();
     context
         .base_env()
@@ -293,7 +291,7 @@ async fn test_vault_kms_key_operations() -> Result<(), Box<dyn std::error::Error
     init_logging();
     info!("Starting Vault KMS key operations test (CRUD)");
 
-    let context = VaultKmsTestContext::new().await?;
+    let context = VaultKmsTestContext::start(VaultTestEnvironment::new().await?).await?;
     test_vault_kms_key_crud(&context.base_env().url, &context.base_env().access_key, &context.base_env().secret_key).await?;
 
     info!("Vault KMS key operations test completed successfully");
