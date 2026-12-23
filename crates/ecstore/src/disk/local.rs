@@ -287,10 +287,10 @@ pub(crate) fn delete_recovery_part_file(entry: &str) -> bool {
 /// Classify the entire leaf before unlinking anything. UUID-shaped S3 prefixes
 /// and transaction witnesses share this namespace with erasure data dirs.
 fn orphan_data_dir_parts(path: &Path) -> std::io::Result<Vec<PathBuf>> {
-    data_dir_parts(path, false)
+    data_dir_parts(path, false).map(|(parts, _)| parts)
 }
 
-fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<Vec<PathBuf>> {
+fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<(Vec<PathBuf>, Option<PathBuf>)> {
     let protected = || std::io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
     if !std::fs::symlink_metadata(path)?.file_type().is_dir() {
         return Err(protected());
@@ -298,6 +298,7 @@ fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<Vec<PathBuf>> {
     let mut parts = Vec::new();
     let mut rollback = Vec::new();
     let mut committed = Vec::new();
+    let mut receipt = None;
     let mut shared = false;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
@@ -305,6 +306,10 @@ fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<Vec<PathBuf>> {
         let name = entry.file_name();
         if retired && (kind.is_dir() || (kind.is_file() && name == STORAGE_FORMAT_FILE)) {
             shared = true;
+            continue;
+        }
+        if retired && kind.is_file() && name == super::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE {
+            receipt = Some(entry.path());
             continue;
         }
         if retired && kind.is_file() && (name == STORAGE_FORMAT_FILE_BACKUP || name == DELETE_MARKER_ROLLBACK_FILE) {
@@ -331,7 +336,7 @@ fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<Vec<PathBuf>> {
         parts.extend(rollback);
         parts.extend(committed);
     }
-    Ok(parts)
+    Ok((parts, receipt))
 }
 
 // A snapshot or a detached quorum tail can outlive the original write.
@@ -11565,7 +11570,10 @@ impl LocalDisk {
                 None => false,
             };
 
-            let parts = match data_dir_parts(&path, true) {
+            let (parts, receipt) = match data_dir_parts(&path, true) {
+                // A receipt alone never authorizes cleanup. Only the caller
+                // that checked the retired generation can consume it.
+                Ok((_, Some(_))) if retired.is_none() => return Err(ErrorKind::InvalidData.into()),
                 Ok(parts) => parts,
                 Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
                 Err(err) => return Err(err),
@@ -11577,6 +11585,13 @@ impl LocalDisk {
             }
             if sync {
                 os::fsync_dir_std(&path)?;
+            }
+            // Keep restart evidence until the payload unlinks have been synced.
+            if let Some(receipt) = receipt {
+                remove_file_if_exists(&receipt)?;
+                if sync {
+                    os::fsync_dir_std(&path)?;
+                }
             }
             // Use only rmdir, stopping at the first occupied prefix and never
             // reaching the bucket. Keep this in the same disk job as unlink.

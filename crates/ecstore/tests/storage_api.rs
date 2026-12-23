@@ -111,12 +111,14 @@ pub(crate) mod dst_production_ecstore {
         BucketOperations, CompletePart, DeletedObject, HealOperations, MakeBucketOptions, MultipartOperations, ObjectIO,
         ObjectOperations, ObjectToDelete,
     };
-    pub(crate) use super::{DiskAPI, Error, ObjectOptions, PutObjReader, STORAGE_FORMAT_FILE};
+    pub(crate) use super::{DiskAPI, ECStore, Error, ObjectOptions, PutObjReader, STORAGE_FORMAT_FILE};
     pub(crate) use rustfs_ecstore::api::{
         disk::ReadOptions,
         dst::{
-            CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CrashPoint, CrashSemantics, DiskIo as SimDiskIoTrait, DstSimSetFixture,
-            HealOpts, HealScanMode, RngSource, SimRng, dst_object_options, load_format_erasure, make_dst_sim_set_disks,
+            Buggify, CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, Clock, CrashPoint, CrashSemantics, DiskIo as SimDiskIoTrait,
+            DstSimMultiPoolFixture, DstSimSetFixture, HealOpts, HealScanMode, LinkFaultProfile, ProbeRegistry, RngSource,
+            SimClock, SimDiskError, SimNetwork, SimRng, dst_object_options, load_format_erasure, make_dst_sim_ecstore,
+            make_dst_sim_set_disks,
         },
         error::{Result as EcstoreResult, is_err_object_not_found, is_err_version_not_found},
         object::BLOCK_SIZE_V2,

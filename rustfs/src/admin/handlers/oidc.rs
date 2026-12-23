@@ -222,36 +222,66 @@ pub fn is_oidc_path(path: &str) -> bool {
 }
 
 #[derive(Debug, Serialize)]
-struct OidcConfigListResponse {
-    providers: Vec<OidcConfigView>,
-    restart_required: bool,
+pub struct OidcConfigListResponse {
+    pub providers: Vec<OidcConfigView>,
+    pub restart_required: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct OidcConfigView {
-    provider_id: String,
-    source: rustfs_iam::oidc::OidcProviderConfigSource,
-    editable: bool,
-    enabled: bool,
-    display_name: String,
-    config_url: String,
-    issuer: Option<String>,
-    client_id: String,
-    client_secret_configured: bool,
-    scopes: Vec<String>,
-    other_audiences: Vec<String>,
-    redirect_uri: Option<String>,
-    redirect_uri_dynamic: bool,
-    claim_name: String,
-    claim_prefix: String,
-    role_policy: String,
-    groups_claim: String,
-    allowed_groups: Vec<String>,
-    allowed_groups_claim: String,
-    roles_claim: String,
-    email_claim: String,
-    username_claim: String,
-    hide_from_ui: bool,
+pub struct OidcConfigView {
+    pub provider_id: String,
+    pub source: rustfs_iam::oidc::OidcProviderConfigSource,
+    pub editable: bool,
+    pub enabled: bool,
+    pub display_name: String,
+    pub config_url: String,
+    pub issuer: Option<String>,
+    pub client_id: String,
+    pub client_secret_configured: bool,
+    pub scopes: Vec<String>,
+    pub other_audiences: Vec<String>,
+    pub redirect_uri: Option<String>,
+    pub redirect_uri_dynamic: bool,
+    pub claim_name: String,
+    pub claim_prefix: String,
+    pub role_policy: String,
+    pub groups_claim: String,
+    pub allowed_groups: Vec<String>,
+    pub allowed_groups_claim: String,
+    pub roles_claim: String,
+    pub email_claim: String,
+    pub username_claim: String,
+    pub hide_from_ui: bool,
+}
+
+impl From<rustfs_iam::oidc::SourcedOidcProviderConfig> for OidcConfigView {
+    fn from(provider: rustfs_iam::oidc::SourcedOidcProviderConfig) -> Self {
+        Self {
+            provider_id: provider.config.id,
+            source: provider.source,
+            editable: provider.source != rustfs_iam::oidc::OidcProviderConfigSource::Env,
+            enabled: provider.config.enabled,
+            display_name: provider.config.display_name,
+            config_url: provider.config.config_url,
+            issuer: provider.config.issuer,
+            client_id: provider.config.client_id,
+            client_secret_configured: provider.config.client_secret.is_some(),
+            scopes: provider.config.scopes,
+            other_audiences: provider.config.other_audiences,
+            redirect_uri: provider.config.redirect_uri,
+            redirect_uri_dynamic: provider.config.redirect_uri_dynamic,
+            claim_name: provider.config.claim_name,
+            claim_prefix: provider.config.claim_prefix,
+            role_policy: provider.config.role_policy,
+            groups_claim: provider.config.groups_claim,
+            allowed_groups: provider.config.allowed_groups,
+            allowed_groups_claim: provider.config.allowed_groups_claim,
+            roles_claim: provider.config.roles_claim,
+            email_claim: provider.config.email_claim,
+            username_claim: provider.config.username_claim,
+            hide_from_ui: provider.config.hide_from_ui,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -301,31 +331,7 @@ impl Operation for GetOidcConfigHandler {
             .snapshot
             .into_providers()
             .into_iter()
-            .map(|provider| OidcConfigView {
-                provider_id: provider.config.id.clone(),
-                source: provider.source,
-                editable: provider.source != rustfs_iam::oidc::OidcProviderConfigSource::Env,
-                enabled: provider.config.enabled,
-                display_name: provider.config.display_name.clone(),
-                config_url: provider.config.config_url.clone(),
-                issuer: provider.config.issuer.clone(),
-                client_id: provider.config.client_id.clone(),
-                client_secret_configured: provider.config.client_secret.is_some(),
-                scopes: provider.config.scopes.clone(),
-                other_audiences: provider.config.other_audiences.clone(),
-                redirect_uri: provider.config.redirect_uri.clone(),
-                redirect_uri_dynamic: provider.config.redirect_uri_dynamic,
-                claim_name: provider.config.claim_name.clone(),
-                claim_prefix: provider.config.claim_prefix.clone(),
-                role_policy: provider.config.role_policy.clone(),
-                groups_claim: provider.config.groups_claim.clone(),
-                allowed_groups: provider.config.allowed_groups.clone(),
-                allowed_groups_claim: provider.config.allowed_groups_claim.clone(),
-                roles_claim: provider.config.roles_claim.clone(),
-                email_claim: provider.config.email_claim.clone(),
-                username_claim: provider.config.username_claim,
-                hide_from_ui: provider.config.hide_from_ui,
-            })
+            .map(OidcConfigView::from)
             .collect();
 
         owned_json_response(
@@ -689,7 +695,8 @@ fn derive_callback_uri_with_redirect_policy(
         return Ok(uri.clone());
     }
 
-    if let Some(url) = browser_redirect_url(&oidc_callback_path(provider_id))? {
+    let callback_path = oidc_callback_path_under(req.console_api_prefix(), provider_id);
+    if let Some(url) = browser_redirect_url(&callback_path)? {
         return Ok(url);
     }
 
@@ -703,11 +710,13 @@ fn derive_callback_uri_with_redirect_policy(
     let scheme = extract_request_scheme(req)?;
     let host = extract_request_host(req)?;
 
-    Ok(format!("{scheme}://{host}{}", oidc_callback_path(provider_id)))
+    Ok(format!("{scheme}://{host}{callback_path}"))
 }
 
-fn oidc_callback_path(provider_id: &str) -> String {
-    format!("{ADMIN_PREFIX}{OIDC_CALLBACK_SUFFIX}{provider_id}")
+// The identity provider redirects the browser. Console-listener requests must carry the external
+// console API prefix, while the S3 listener serves the same callback route unprefixed.
+fn oidc_callback_path_under(api_prefix: &str, provider_id: &str) -> String {
+    format!("{api_prefix}{ADMIN_PREFIX}{OIDC_CALLBACK_SUFFIX}{provider_id}")
 }
 
 /// Extract a query parameter from the URI.
@@ -1173,6 +1182,15 @@ mod tests {
     }
 
     fn build_oidc_request(uri: &'static str, host: Option<&'static str>, forwarded_proto: Option<&'static str>) -> AdminRequest {
+        build_oidc_request_on_listener(uri, host, forwarded_proto, false)
+    }
+
+    fn build_oidc_request_on_listener(
+        uri: &'static str,
+        host: Option<&'static str>,
+        forwarded_proto: Option<&'static str>,
+        console_enabled: bool,
+    ) -> AdminRequest {
         let mut headers = HeaderMap::new();
         if let Some(host) = host {
             headers.insert(http::header::HOST, HeaderValue::from_static(host));
@@ -1185,6 +1203,7 @@ mod tests {
             .headers(headers)
             .extensions(Extensions::new())
             .body(Body::empty())
+            .console_enabled(console_enabled)
             .build()
     }
 
@@ -1383,6 +1402,175 @@ mod tests {
         assert!(validate_browser_redirect_base("https://console.example.com/proxy").is_err());
         assert!(validate_browser_redirect_base("https://console.example.com?next=/").is_err());
         assert!(validate_browser_redirect_base("https://console.example.com/#fragment").is_err());
+    }
+
+    #[test]
+    fn oidc_callback_path_includes_console_api_prefix() {
+        assert_eq!(oidc_callback_path_under("", "default"), "/rustfs/admin/v3/oidc/callback/default");
+        assert_eq!(
+            oidc_callback_path_under("/tools/rustfs/api", "default"),
+            "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default"
+        );
+    }
+
+    #[test]
+    fn derive_callback_uri_uses_console_api_prefix_only_on_console_listener() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_CONSOLE_LISTENER_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "derive_callback_uri_uses_console_api_prefix_only_on_console_listener",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated OIDC callback prefix test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+        let s3_request = build_oidc_request_on_listener(
+            "http://internal/rustfs/admin/v3/oidc/authorize/default",
+            Some("internal:9000"),
+            None,
+            false,
+        );
+        let console_request = build_oidc_request_on_listener(
+            "http://internal/rustfs/admin/v3/oidc/authorize/default",
+            Some("internal:9000"),
+            None,
+            true,
+        );
+
+        with_var(ENV_RUSTFS_BROWSER_REDIRECT_URL, None::<&str>, || {
+            assert_eq!(
+                derive_callback_uri_with_redirect_policy(&s3_request, "default", None)
+                    .expect("S3 listener callback URI should use the unprefixed route"),
+                "http://internal:9000/rustfs/admin/v3/oidc/callback/default"
+            );
+            assert_eq!(
+                derive_callback_uri_with_redirect_policy(&console_request, "default", None)
+                    .expect("Console listener callback URI should carry the API prefix"),
+                "http://internal:9000/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn prefixed_oidc_callback_reverse_proxy_preserves_query_and_listener_scope() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_PREFIXED_CALLBACK_PROXY_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "prefixed_oidc_callback_reverse_proxy_preserves_query_and_listener_scope",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated prefixed OIDC callback reverse proxy test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::server::ApiPrefixLayer;
+        use crate::shared_types::NativeTlsTransport;
+        use rustfs_trusted_proxies::{TrustedProxy, TrustedProxyLayer};
+        use std::net::SocketAddr;
+        use tower::{ServiceBuilder, ServiceExt, service_fn};
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+        let trusted_peer = SocketAddr::from(([10, 0, 0, 5], 9000));
+        let trusted_proxy = TrustedProxyLayer::with_trusted_proxies(vec![TrustedProxy::Single(trusted_peer.ip())]);
+        let query = "code=code-1&state=state-1&redirect_after=%2Fdashboard";
+        let callback_path = "/rustfs/admin/v3/oidc/callback/default";
+        let prefixed_path = format!("/tools/rustfs/api{callback_path}");
+
+        for (is_console, request_path, expected_path, expected_callback_path) in [
+            (true, prefixed_path.as_str(), callback_path, prefixed_path.as_str()),
+            (false, callback_path, callback_path, callback_path),
+            (false, prefixed_path.as_str(), prefixed_path.as_str(), callback_path),
+        ] {
+            let inner = service_fn(move |request: http::Request<()>| async move {
+                let (parts, ()) = request.into_parts();
+                let path = parts.uri.path().to_string();
+                let query = parts.uri.query().unwrap_or_default().to_string();
+                let code = extract_query_param(&parts.uri, "code");
+                let state = extract_query_param(&parts.uri, "state");
+                let req = TestRequest::new(parts.method, parts.uri)
+                    .headers(parts.headers)
+                    .extensions(parts.extensions)
+                    .console_enabled(is_console)
+                    .build();
+                let cookie_matches = oidc_state_cookie_matches(req.headers(), "state-1");
+                let callback_uri = with_var(ENV_RUSTFS_BROWSER_REDIRECT_URL, None::<&str>, || {
+                    derive_callback_uri_with_redirect_policy(&req, "default", None)
+                })
+                .expect("callback URI should derive behind the reverse proxy");
+                let cookie = build_oidc_state_cookie("state-1", &callback_uri, 60).expect("state cookie");
+                let cookie_path = cookie
+                    .to_str()
+                    .expect("cookie text")
+                    .split(';')
+                    .find_map(|part| part.trim().strip_prefix("Path="))
+                    .unwrap_or_default()
+                    .to_string();
+                Ok::<_, std::convert::Infallible>(http::Response::new(format!(
+                    "{path}\n{query}\n{}\n{}\n{cookie_matches}\n{callback_uri}\n{cookie_path}",
+                    code.unwrap_or_default(),
+                    state.unwrap_or_default()
+                )))
+            });
+            let service = ServiceBuilder::new()
+                .layer(trusted_proxy.clone())
+                .option_layer(is_console.then_some(ApiPrefixLayer))
+                .service(inner);
+            let request = http::Request::get(format!("http://internal:9000{request_path}?{query}"))
+                .extension(trusted_peer)
+                .extension(NativeTlsTransport(false))
+                .header("host", "internal:9000")
+                .header("x-forwarded-host", "public.example")
+                .header("x-forwarded-proto", "https")
+                .header("cookie", "rustfs_oidc_state=state-1")
+                .body(())
+                .expect("callback request");
+            let response = service.oneshot(request).await.expect("callback response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body();
+            let fields = body.split('\n').collect::<Vec<_>>();
+            assert_eq!(fields.len(), 7, "{body}");
+            assert_eq!(fields[0], expected_path, "listener={is_console} request={request_path}");
+            assert_eq!(fields[1], query, "callback query must be preserved");
+            assert_eq!(fields[2], "code-1");
+            assert_eq!(fields[3], "state-1");
+            assert_eq!(fields[4], "true", "callback state cookie must match");
+            assert_eq!(
+                fields[5],
+                format!("https://public.example{expected_callback_path}"),
+                "listener={is_console} request={request_path}"
+            );
+            assert_eq!(
+                fields[6], expected_callback_path,
+                "state cookie path must match the listener's callback URL"
+            );
+        }
     }
 
     #[test]

@@ -43,6 +43,7 @@ mod replication_tagging_boundary;
 mod replication_target_boundary;
 mod replication_target_config_bridge;
 pub(crate) mod replication_timing;
+mod replication_upload_lanes;
 mod replication_versioning_boundary;
 mod runtime_boundary;
 

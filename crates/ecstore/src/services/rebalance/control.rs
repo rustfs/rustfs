@@ -435,6 +435,30 @@ fn merge_rebalance_status_refresh(current: &mut Option<RebalanceMeta>, persisted
     }
 }
 
+type RebalanceControlPoolFingerprint = (bool, RebalStatus, bool, Option<String>, Option<OffsetDateTime>);
+type RebalanceControlFingerprint = Option<(String, Option<OffsetDateTime>, Vec<RebalanceControlPoolFingerprint>)>;
+
+fn rebalance_control_fingerprint(meta: Option<&RebalanceMeta>) -> RebalanceControlFingerprint {
+    meta.map(|meta| {
+        (
+            meta.id.clone(),
+            meta.stopped_at,
+            meta.pool_stats
+                .iter()
+                .map(|pool| {
+                    (
+                        pool.participating,
+                        pool.info.status,
+                        pool.info.stopping,
+                        pool.info.last_error.clone(),
+                        pool.info.end_time,
+                    )
+                })
+                .collect(),
+        )
+    })
+}
+
 /// Apply a persisted status refresh (`None` when no rebalance was recorded).
 /// Returns whether the movement snapshot changed.
 fn merge_persisted_rebalance_status(current: &mut Option<RebalanceMeta>, persisted: Option<RebalanceMeta>) -> bool {
@@ -911,15 +935,39 @@ impl ECStore {
     /// Rebalance metadata for an admin status read. It never waits on the
     /// start, activation or data-movement gates, which a pending start or an
     /// in-flight movement side effect can hold for as long as that work runs.
-    /// With all three free, the refresh publishes as before. Otherwise the
-    /// persisted metadata is merged into a private copy and nothing is
-    /// published, so no movement transition becomes visible here without the
-    /// movement writer.
+    /// Disk/RPC loading also executes outside those gates (mirroring
+    /// `try_refresh_pool_status_meta`) so slow status reads never hold the
+    /// exclusive movement gate across I/O; publication into `rebalance_meta`
+    /// occurs only when no local movement epoch or rebalance ID transition
+    /// raced with the read.
     pub fn rebalance_status_meta_snapshot(&self) -> BoxFuture<'_, Result<Option<RebalanceMeta>>> {
         let span = tracing::info_span!("rebalance_status_meta_snapshot");
         Box::pin(
             async move {
+                let epoch_exhausted_before = self.ctx.data_movement_operation_epoch_exhausted();
+                let operation_epoch_before = self.ctx.data_movement_operation_epoch();
+                let (id_before, status_fence_before, fingerprint_before) = {
+                    let guard = self.rebalance_meta.read().await;
+                    (
+                        guard.as_ref().map(|meta| meta.id.clone()),
+                        self.ctx.rebalance_status_fence_gen(),
+                        rebalance_control_fingerprint(guard.as_ref()),
+                    )
+                };
+                let persisted = self.load_rebalance_status_meta().await?;
+
+                let fence_matches = |current: Option<&RebalanceMeta>| {
+                    !epoch_exhausted_before
+                        && !self.ctx.data_movement_operation_epoch_exhausted()
+                        && self.ctx.data_movement_operation_epoch() == operation_epoch_before
+                        && self.ctx.rebalance_status_fence_gen() == status_fence_before
+                        && current.map(|meta| &meta.id) == id_before.as_ref()
+                        && rebalance_control_fingerprint(current) == fingerprint_before
+                };
+
                 // Transition order is start_gate -> activation_gate -> movement gate -> rebalance_meta.
+                // Load persisted metadata before taking any gate so metadata I/O never blocks
+                // concurrent movement readers on `data_movement_operation_gate`.
                 if let Ok(_start_guard) = self.start_gate.try_lock() {
                     let activation_gate = self
                         .rebalance_meta
@@ -934,18 +982,22 @@ impl ECStore {
                     if let Some(_activation_guard) = activation_guard
                         && let Ok(_movement_guard) = self.ctx.data_movement_operation_gate().try_write_owned()
                     {
-                        let persisted = self.load_rebalance_status_meta().await?;
                         let mut rebalance_meta = self.rebalance_meta.write().await;
-                        if merge_persisted_rebalance_status(&mut rebalance_meta, persisted) {
-                            self.ctx.advance_data_movement_operation_epoch();
+                        if fence_matches(rebalance_meta.as_ref()) {
+                            if merge_persisted_rebalance_status(&mut rebalance_meta, persisted) {
+                                self.ctx.advance_data_movement_operation_epoch();
+                            }
+                            self.ctx.advance_rebalance_status_fence_gen();
+                            return Ok(rebalance_meta.clone());
                         }
                         return Ok(rebalance_meta.clone());
                     }
                 }
 
-                let persisted = self.load_rebalance_status_meta().await?;
                 let mut snapshot = self.rebalance_meta.read().await.clone();
-                merge_persisted_rebalance_status(&mut snapshot, persisted);
+                if fence_matches(snapshot.as_ref()) {
+                    merge_persisted_rebalance_status(&mut snapshot, persisted);
+                }
                 Ok(snapshot)
             }
             .instrument(span),
@@ -979,11 +1031,25 @@ impl ECStore {
         Box::pin(async move {
             let pool = clone_first_arc(&self.pools, "refresh_rebalance_status_meta: no pools available")?;
             let mut persisted = RebalanceMeta::new();
-            match persisted.load(pool).await {
+            let loaded = match persisted.load(pool).await {
                 Ok(()) => Ok(Some(persisted)),
                 Err(Error::ConfigNotFound) => Ok(None),
                 Err(err) => Err(Error::other_with_context("rebalance metadata refresh failed during pool status", err)),
+            };
+            #[cfg(test)]
+            {
+                let pause = self
+                    .ctx
+                    .rebalance_status_load_pause
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some((entered, resume)) = pause {
+                    entered.notify_one();
+                    resume.notified().await;
+                }
             }
+            loaded
         })
     }
 
@@ -1678,9 +1744,17 @@ impl ECStore {
             };
 
             defer_bucket_in_rebalance_queue(pool_stat, &bucket)?;
+            // A deferred marker without owners came from a checkpoint. Do not
+            // mistake the next deferral for the only one still outstanding.
+            if kind == RebalanceDeferKind::Entry
+                && (!pool_stat.deferred_entry_buckets.is_empty() || !super::meta::has_deferred_rebalance_error(pool_stat))
+            {
+                pool_stat.deferred_entry_buckets.insert(bucket.clone());
+            }
             let pending_entry_defer = pool_stat.info.last_error.clone();
             pool_stat.info.last_error = resolve_rebalance_deferred_last_error(kind, pending_entry_defer.as_deref(), &last_error);
             meta.last_refreshed_at = Some(OffsetDateTime::now_utc());
+            self.ctx.advance_rebalance_status_fence_gen();
             Ok(())
         })
     }
@@ -2110,6 +2184,52 @@ mod tests {
                 .id,
             id
         );
+    }
+
+    #[tokio::test]
+    async fn rebalance_status_meta_snapshot_does_not_hold_movement_gate_across_metadata_load() {
+        let id = "rebalance-status-lock-outside-load";
+        let (_temp_dirs, store) = crate::services::rebalance::test_store_with_persisted_rebalance_meta(RebalanceMeta {
+            id: id.to_string(),
+            pool_stats: vec![RebalanceStats::default()],
+            ..Default::default()
+        })
+        .await;
+        let ns_lock = store.pools[0]
+            .new_ns_lock(crate::disk::RUSTFS_META_BUCKET, REBAL_META_NAME)
+            .await
+            .expect("metadata lock should be available");
+        let writer = ns_lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold metadata writer");
+        let retried = Arc::new(tokio::sync::Notify::new());
+        let refresh = super::super::worker::REBALANCE_METADATA_RETRY_PROBE
+            .scope(Arc::clone(&retried), store.rebalance_status_meta_snapshot());
+        tokio::pin!(refresh);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                _ = retried.notified() => {},
+                result = &mut refresh => panic!("status read must retry its contended metadata lock: {result:?}"),
+            }
+        })
+        .await
+        .expect("status read should encounter a real lock timeout");
+
+        assert!(
+            store.ctx.data_movement_operation_gate().try_read().is_ok(),
+            "rebalance_status_meta_snapshot must not hold data_movement_operation_gate write lock across metadata load"
+        );
+        assert!(
+            store.start_gate.try_lock().is_ok(),
+            "rebalance_status_meta_snapshot must not hold start_gate across metadata load"
+        );
+
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(30), refresh)
+            .await
+            .expect("status refresh should finish after the writer releases")
+            .expect("transient metadata contention must not fail status refresh");
     }
 
     #[tokio::test]
@@ -4038,5 +4158,172 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn rebalance_status_meta_snapshot_does_not_block_on_movement_read_guard() {
+        let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores(None).await;
+        let persisted_id = Uuid::new_v4().to_string();
+        let persisted_meta = RebalanceMeta {
+            id: persisted_id.clone(),
+            stopped_at: Some(OffsetDateTime::now_utc()),
+            pool_stats: vec![RebalanceStats::default(), RebalanceStats::default()],
+            ..Default::default()
+        };
+        persisted_meta
+            .save(Arc::clone(&store.pools[0]))
+            .await
+            .expect("persist completed rebalance meta");
+
+        // Hold a shared movement read guard (simulating an in-flight scanner
+        // publication lease or bucket deletion cleanup) while polling status.
+        let movement_read = store.ctx.data_movement_operation_gate().read_owned().await;
+        let epoch_before = store.ctx.data_movement_operation_epoch();
+        let snapshot = store
+            .rebalance_status_meta_snapshot()
+            .await
+            .expect("status read must complete without waiting on movement write gate");
+        assert_eq!(snapshot.as_ref().map(|meta| meta.id.as_str()), Some(persisted_id.as_str()));
+        assert!(
+            store.rebalance_meta.read().await.is_none(),
+            "contended movement gate must keep status refresh private"
+        );
+        assert_eq!(store.ctx.data_movement_operation_epoch(), epoch_before);
+        drop(movement_read);
+
+        // Once the movement gate is free, status refresh publishes cleanly.
+        let published = store
+            .rebalance_status_meta_snapshot()
+            .await
+            .expect("uncontended status read should publish");
+        assert_eq!(published.as_ref().map(|meta| meta.id.as_str()), Some(persisted_id.as_str()));
+        assert_eq!(
+            store.rebalance_meta.read().await.as_ref().map(|meta| meta.id.as_str()),
+            Some(persisted_id.as_str())
+        );
+
+        // Now pause `load_rebalance_status_meta()` mid-I/O after it reads an active
+        // run with `last_error: None`, prove concurrent movement read guards succeed
+        // immediately while paused, mutate `defer_rebalance_bucket` + `save_rebalance_stats_for_id`
+        // during the pause, and verify the stale pre-save read never clobbers `last_error`.
+        let active_id = Uuid::new_v4().to_string();
+        let active_meta = RebalanceMeta {
+            id: active_id.clone(),
+            pool_stats: vec![
+                RebalanceStats {
+                    participating: true,
+                    buckets: vec!["hot-bucket".to_string()],
+                    info: RebalanceInfo {
+                        start_time: Some(OffsetDateTime::now_utc()),
+                        status: RebalStatus::Started,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                RebalanceStats::default(),
+            ],
+            ..Default::default()
+        };
+        active_meta
+            .save(Arc::clone(&store.pools[0]))
+            .await
+            .expect("persist active rebalance meta without last_error");
+        *store.rebalance_meta.write().await = Some(active_meta);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *store
+            .ctx
+            .rebalance_status_load_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Arc::clone(&entered), Arc::clone(&resume)));
+
+        let store_for_poll = Arc::clone(&store);
+        let poll_task = tokio::spawn(async move { store_for_poll.rebalance_status_meta_snapshot().await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+            .await
+            .expect("status read must reach paused I/O boundary");
+
+        // Movement read guards must never block while status I/O is paused.
+        let concurrent_movement_read = store
+            .ctx
+            .data_movement_operation_gate()
+            .try_read_owned()
+            .expect("movement read guard must succeed while status load is paused");
+        drop(concurrent_movement_read);
+
+        // Concurrent deferred bucket + checkpoint save does not bump `data_movement_operation_epoch`,
+        // yet must still fence out the stale pre-save status load from clobbering `last_error`.
+        store
+            .defer_rebalance_bucket(
+                0,
+                "hot-bucket".to_string(),
+                "transient target timeout".to_string(),
+                &active_id,
+                RebalanceDeferKind::Entry,
+            )
+            .await
+            .expect("record deferred bucket error while status load is paused");
+        store
+            .save_rebalance_stats_for_id(0, crate::services::rebalance::RebalSaveOpt::Stats, &active_id)
+            .await
+            .expect("save deferred rebalance stats");
+        let expected_err = store.rebalance_meta.read().await.as_ref().unwrap().pool_stats[0]
+            .info
+            .last_error
+            .clone();
+        assert!(
+            expected_err
+                .as_deref()
+                .is_some_and(|msg| msg.contains("transient target timeout")),
+            "expected deferred last_error to be set, got {expected_err:?}"
+        );
+
+        resume.notify_one();
+        let post_race_snapshot = poll_task
+            .await
+            .expect("join status poll")
+            .expect("status poll after concurrent defer");
+        assert_eq!(
+            post_race_snapshot.as_ref().unwrap().pool_stats[0].info.last_error,
+            expected_err,
+            "stale pre-save status load must not clobber returned deferred last_error"
+        );
+        assert_eq!(
+            store.rebalance_meta.read().await.as_ref().unwrap().pool_stats[0]
+                .info
+                .last_error,
+            expected_err,
+            "stale pre-save status load must not clobber live deferred last_error"
+        );
+
+        // Fallback path (`movement_read` held) must also refuse to merge a stale
+        // persisted run across a concurrent rebalance ID transition.
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let resume2 = Arc::new(tokio::sync::Notify::new());
+        *store
+            .ctx
+            .rebalance_status_load_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Arc::clone(&entered2), Arc::clone(&resume2)));
+        let store_for_poll2 = Arc::clone(&store);
+        let poll_task2 = tokio::spawn(async move { store_for_poll2.rebalance_status_meta_snapshot().await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered2.notified())
+            .await
+            .expect("second status read must reach paused I/O boundary");
+        let newer_id = Uuid::new_v4().to_string();
+        store.rebalance_meta.write().await.as_mut().unwrap().id = newer_id.clone();
+        let held_movement_read = store.ctx.data_movement_operation_gate().read_owned().await;
+        resume2.notify_one();
+        let fallback_snapshot = poll_task2
+            .await
+            .expect("join fallback status poll")
+            .expect("fallback status poll");
+        drop(held_movement_read);
+        assert_eq!(
+            fallback_snapshot.as_ref().map(|meta| meta.id.as_str()),
+            Some(newer_id.as_str()),
+            "contended fallback must not merge stale persisted data across a rebalance ID change"
+        );
     }
 }

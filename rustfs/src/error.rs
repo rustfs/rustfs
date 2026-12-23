@@ -1184,6 +1184,7 @@ impl ApiError {
                         | StorageError::UnsupportedDisk
                         | StorageError::FaultyDisk
                         | StorageError::FaultyRemoteDisk
+                        | StorageError::RemoteClientUnavailable(_)
                         | StorageError::DiskNotFound
                         | StorageError::Timeout
                         | StorageError::TooManyOpenFiles
@@ -1229,6 +1230,7 @@ impl ApiError {
             StorageError::SlowDown | StorageError::DeleteRecoveryWorkLimit => S3ErrorCode::SlowDown,
             StorageError::FaultyDisk
             | StorageError::FaultyRemoteDisk
+            | StorageError::RemoteClientUnavailable(_)
             | StorageError::DiskNotFound
             | StorageError::Timeout
             | StorageError::RemoteClientUnavailable(_)
@@ -2138,6 +2140,19 @@ mod tests {
         assert_eq!(error.code.as_str(), CONTENT_SHA256_MISMATCH_CODE);
         assert!(!error.message.contains("private"));
         assert!(error_chain_has_type::<rustfs_rio::Sha256Mismatch>(&error));
+    }
+
+    #[test]
+    fn remote_client_unavailable_returns_503_without_peer_details() {
+        let unavailable = || StorageError::RemoteClientUnavailable("private peer detail".into());
+        for error in [
+            ApiError::from(unavailable()),
+            ApiError::from(StorageError::Io(IoError::other(unavailable()))),
+        ] {
+            assert_eq!(error.code, S3ErrorCode::ServiceUnavailable);
+            assert_eq!(error.message, ApiError::error_code_to_message(&S3ErrorCode::ServiceUnavailable));
+            assert_eq!(S3Error::from(error).status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        }
     }
 
     #[test]

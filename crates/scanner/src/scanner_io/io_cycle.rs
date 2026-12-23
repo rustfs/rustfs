@@ -1233,6 +1233,9 @@ where
         &activity_before,
         &local_node,
     )));
+    let checkpoint_maintenance_coverage_digest = Some(DataUsageScanPlanDigest(coverage_digest(
+        crate::scanner::scanner_activity_coverage_digest_with_maintenance(&activity_before, &local_node, true),
+    )));
     let completed_checkpoint_cycle_floor =
         completed_checkpoint_cycle_floor(persisted_usage_baseline.as_deref(), &expected_sources, want_cycle, leader_epoch);
     let execution_digest = scanner_bucket_work_digest(
@@ -1554,6 +1557,7 @@ where
                 digest: structural_scan_plan_digest,
                 bucket_coverage_digest,
                 checkpoint_coverage_digest,
+                checkpoint_maintenance_coverage_digest,
                 checkpoint_coverage_tracks_all_producers: activity_verified
                     && local_node != crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE,
                 local_activity_dirty_usage_generation: crate::scanner::scanner_activity_local_dirty_usage_generation(
@@ -2253,9 +2257,87 @@ where
             )
             .await?
         }
-    } else if let Some(data_usage_info) = certified_buckets_update {
-        super::io_cache::pace_scanner_cache_save_for_foreground(&child_token, send_data_usage_update(&updates, data_usage_info))
+    } else if let Some(certified_update) = certified_buckets_update {
+        let trailing_observation = if !owner_ctx.is_cancelled()
+            && updates.max_capacity() >= 2
+            && let Some((mut observed_info, _)) = observational_usage
+        {
+            observed_info
+                .usage_snapshot_bucket_observations
+                .retain(|bucket, _| !certified_update.buckets_usage.contains_key(bucket));
+            if observed_info.usage_snapshot_bucket_observations.is_empty() {
+                None
+            } else {
+                // Keep the mixed-cycle companion display-only: certified bucket
+                // rows live in the certified sidecar, and stripping partial-set
+                // `buckets_usage` prevents subset sums from backfilling quota
+                // baselines or overriding authoritative totals.
+                observed_info.buckets_usage.clear();
+                observed_info.bucket_sizes.clear();
+                observed_info.buckets_count = 0;
+                observed_info.objects_total_count = 0;
+                observed_info.versions_total_count = 0;
+                observed_info.delete_markers_total_count = 0;
+                observed_info.objects_total_size = 0;
+                observed_info.tier_stats = None;
+                observed_info.unknown_tier_stats = None;
+                for state in &mut observed_info.usage_snapshot_set_states {
+                    if !state.tombstone && state.scanner_cycle.is_some() {
+                        state.complete = false;
+                        state.observation_only = true;
+                    } else {
+                        state.observation_only = false;
+                    }
+                }
+                if !distributed
+                    && result.is_ok()
+                    && bucket_plan_complete
+                    && scan_scope_matches
+                    && !publication_blocked
+                    && dirty_usage_status == DirtyUsageSnapshotStatus::Current
+                    && activity_status == ScannerCycleActivityStatus::Unchanged
+                {
+                    for (bucket, observation) in &mut observed_info.usage_snapshot_bucket_observations {
+                        if !uncertified_buckets.contains(bucket)
+                            && observation.completed_at >= walk_started_at
+                            && observation.sources.iter().all(|source| {
+                                (source.scanner_epoch, source.scanner_cycle) == (leader_epoch, want_cycle)
+                                    && source.started_plan == source.requested_plan
+                            })
+                            && peer_certification::bucket_completed_in_all_sources(bucket, &expected_sources, &completions)
+                                .is_some()
+                        {
+                            observation.local_walk_started_at = Some(walk_started_at);
+                        }
+                    }
+                }
+                Some(observed_info)
+            }
+        } else {
+            None
+        };
+        // Persist certified bucket updates first so a slow or lease-bounded
+        // display-only observation never starves authoritative bucket history.
+        super::io_cache::pace_scanner_cache_save_for_foreground(&child_token, send_data_usage_update(&updates, certified_update))
             .await?;
+        if !owner_ctx.is_cancelled()
+            && let Some(observed_info) = trailing_observation
+            && let Err(err) = super::io_cache::pace_scanner_cache_save_for_foreground(
+                &child_token,
+                publish_observational_snapshot(&updates, observed_info),
+            )
+            .await
+        {
+            debug!(
+                target: "rustfs::scanner",
+                event = super::EVENT_SCANNER_SET_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_IO,
+                state = "trailing_observation_skipped",
+                error = %err,
+                "Skipping best-effort mixed-cycle observational snapshot after certified update was queued"
+            );
+        }
         true
     } else if !owner_ctx.is_cancelled()
         && let Some((mut data_usage_info, _)) = observational_usage

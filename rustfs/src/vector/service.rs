@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    storage_api::vector::{BucketHandle, ManagedObjectAccess, ManagedTableId},
+    storage_api::vector::{BucketHandle, BucketIncarnationFenceGuard, ManagedObjectAccess, ManagedTableId},
     table_catalog::{
         CatalogCommitId, CatalogCommitParts, CatalogName, CatalogResourceIdentity, Namespace, ObjectTableCatalogStore,
         TableCatalogObjectBackend, TableCatalogStoreError, VectorCatalogEntry, VectorCatalogOperationGuard,
@@ -24,11 +24,12 @@ use crate::{
 
 use super::{
     engine::{
-        self, ManagedVectorObjects, ProjectedVector, QueryMatch, SearchConfiguration, VectorDatasetError, VectorEngine,
-        VectorEngineCache, VectorIndexMode, VectorIndexSpec, VectorIoLimits, VectorManifestError, VectorOperationContext,
-        VectorPrepareRequest, VectorProjection, VectorRecord, VectorSnapshot, VectorSnapshotOps as _,
-        decode_initialization_payload, default_catalog_format, encode_initialization_payload, index_from_catalog,
-        plan_initial_manifest, validate_record_keys,
+        self, LIST_VECTORS_MAX_PROCESSED_BYTES, ListVectorsMemoryBudget, ListVectorsPagePermit, ManagedVectorObjects,
+        ProjectedVector, QueryMatch, SearchConfiguration, VectorDatasetError, VectorEngine, VectorEngineCache, VectorIndexMode,
+        VectorIndexSpec, VectorIoLimits, VectorManifestError, VectorOperationContext, VectorPrepareRequest, VectorProjection,
+        VectorRecord, VectorSnapshot, VectorSnapshotOps as _, decode_initialization_payload, default_catalog_format,
+        encode_initialization_payload, estimate_decoded_vector_bytes, index_from_catalog, plan_initial_manifest,
+        validate_record_keys,
     },
     filter::{FilterError, ValidatedFilter},
     model::{VectorDistanceMetric, VectorInputError, validate_non_filterable_keys},
@@ -121,6 +122,12 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
         operation: Option<&VectorCatalogOperationGuard>,
     ) -> Result<(), VectorServiceError>;
 
+    /// Acquire a physical bucket lifecycle read guard after verifying that the
+    /// Vector bucket remains currently bound and committed in the directory.
+    async fn acquire_active_bucket_lifecycle(&self) -> Result<Option<Arc<BucketIncarnationFenceGuard>>, VectorServiceError> {
+        Ok(None)
+    }
+
     /// Resolve approved inheritance and explicit encryption using the actual bucket configuration.
     async fn resolve_index_definition(
         &self,
@@ -147,6 +154,7 @@ pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
     limits: VectorIoLimits,
     max_write_attempts: NonZeroUsize,
     numeric_proof_cache: Arc<VectorEngineCache>,
+    list_budget: Option<Arc<ListVectorsMemoryBudget>>,
     diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
 }
 
@@ -229,6 +237,7 @@ enum IndexMutation<'a> {
 }
 
 type BegunVectorIndex = (Arc<VectorCatalogOperationGuard>, VectorCatalogEntry);
+pub(crate) type PermittedVectorExecution<B> = (VectorExecution<B>, Option<ListVectorsPagePermit>);
 
 impl<B: TableCatalogObjectBackend> VectorService<B> {
     pub(crate) fn new(
@@ -241,6 +250,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             limits,
             max_write_attempts,
             numeric_proof_cache: Arc::new(VectorEngineCache::default()),
+            list_budget: None,
             diagnostics: crate::table_catalog::global_vector_diagnostics(),
         }
     }
@@ -250,16 +260,40 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_list_budget(mut self, budget: Arc<ListVectorsMemoryBudget>) -> Self {
+        self.list_budget = Some(budget);
+        self
+    }
+
     pub(crate) fn with_diagnostics(mut self, diagnostics: Arc<crate::table_catalog::VectorDiagnostics>) -> Self {
         self.diagnostics = diagnostics;
         self
     }
 
+    fn effective_list_budget(&self) -> Arc<ListVectorsMemoryBudget> {
+        self.list_budget
+            .clone()
+            .unwrap_or_else(|| self.numeric_proof_cache.list_vectors_budget())
+    }
+
+    #[cfg(test)]
     pub(crate) fn execute<'a>(
         &'a self,
         context: &'a dyn VectorRequestAccess,
     ) -> BoxFuture<'a, Result<VectorExecution<B>, VectorServiceError>> {
         Box::pin(async move {
+            let (execution, _permit) = self.execute_with_permit(context).await?;
+            Ok(execution)
+        })
+    }
+
+    pub(crate) fn execute_with_permit<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+    ) -> BoxFuture<'a, Result<PermittedVectorExecution<B>, VectorServiceError>> {
+        Box::pin(async move {
+            let mut held_permit = None;
             let response = match context.request() {
                 Request::CreateIndex(input) => Response::CreateIndex(self.create_index(context, input).await?),
                 Request::DeleteIndex(_) => {
@@ -276,9 +310,13 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     Response::DeleteVectors(dto::DeleteVectorsOutput {})
                 }
                 Request::GetVectors(input) => Response::GetVectors(self.get_vectors(context, input).await?),
-                Request::ListVectors(input) => Response::ListVectors(self.list_vectors(context, input).await?),
+                Request::ListVectors(input) => {
+                    let (output, permit) = self.list_vectors(context, input).await?;
+                    held_permit = Some(permit);
+                    Response::ListVectors(output)
+                }
                 Request::QueryVectors(input) => {
-                    return Ok(VectorExecution::QueryVectors(self.query_vectors(context, input).await?));
+                    return Ok((VectorExecution::QueryVectors(self.query_vectors(context, input).await?), None));
                 }
                 Request::ListTagsForResource(_) => {
                     let (guard, entry) = self.begin_index(context, None).await?;
@@ -318,7 +356,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 }
                 request => return Err(VectorServiceError::OperationUnavailable(request.operation())),
             };
-            Ok(VectorExecution::Complete(response))
+            Ok((VectorExecution::Complete(response), held_permit))
         })
     }
 
@@ -453,7 +491,14 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 initialization_payload: encode_initialization_payload(&index)?,
                 planned_manifest: plan.reference.clone(),
             };
-            let (reservation, guard) = self.catalog.reserve_vector_index(context.bucket(), request).await?;
+            let (reservation, guard) = match context.acquire_active_bucket_lifecycle().await? {
+                Some(lifecycle) => {
+                    self.catalog
+                        .reserve_vector_index_with_lifecycle(context.bucket(), lifecycle, request)
+                        .await?
+                }
+                None => self.catalog.reserve_vector_index(context.bucket(), request).await?,
+            };
             self.publish_reserved_index(context, &reservation, Arc::new(guard)).await?;
             Ok(dto::CreateIndexOutput {
                 index_arn: index_arn(context.bucket(), context.index_name()),
@@ -681,11 +726,9 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         &'a self,
         context: &'a dyn VectorRequestAccess,
         input: &'a dto::ListVectorsInput,
-    ) -> BoxFuture<'a, Result<dto::ListVectorsOutput, VectorServiceError>> {
+    ) -> BoxFuture<'a, Result<(dto::ListVectorsOutput, ListVectorsPagePermit), VectorServiceError>> {
         Box::pin(async move {
             let issued_at = context.pagination_now();
-            let bound = self.bind_current_index(context).await?;
-            let binding = self.page_binding(context, &bound)?;
             let max_results = usize::try_from(input.max_results.unwrap_or(500))
                 .ok()
                 .filter(|count| (1..=1000).contains(count))
@@ -707,6 +750,23 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     .into());
                 }
             };
+            let return_data = input.return_data.unwrap_or(false);
+            let return_metadata = input.return_metadata.unwrap_or(false);
+            let projection = VectorProjection {
+                data: return_data,
+                metadata: return_metadata,
+            };
+            let list_budget = self.effective_list_budget();
+            // Reserve page working memory before acquiring distributed bucket/GC read locks or
+            // opening catalog/snapshot metadata so saturated `ListVectors` callers never block
+            // `DeleteVectorBucket` or index GC writers while waiting on the memory semaphore.
+            let mut page_permit = list_budget
+                .acquire_page_upfront(max_results, projection)
+                .await
+                .map_err(|_| ProtocolError::new(ErrorCode::ServiceUnavailable, "Vector service is temporarily overloaded"))?;
+            let bound = self.bind_current_index(context).await?;
+            page_permit.shrink_to_dimension(max_results, bound.index.dimension, projection);
+            let binding = self.page_binding(context, &bound)?;
             let (session, snapshot, mut offset) = if let Some(token) = &input.next_token {
                 let (session, snapshot, position, _session_io) =
                     self.resume_page_session(context, &bound, token, &binding).await?;
@@ -717,28 +777,67 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             } else {
                 (None, bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?, segment)
             };
-            let return_data = input.return_data.unwrap_or(false);
-            let return_metadata = input.return_metadata.unwrap_or(false);
             let mut stream = snapshot
-                .list_stream(
-                    offset,
-                    segments,
-                    VectorProjection {
-                        data: return_data,
-                        metadata: return_metadata,
-                    },
-                )
+                .list_metered_stream(offset, segments, projection, NonZeroUsize::new(max_results), Some(list_budget))
                 .await?;
             let mut processed_bytes = 0_usize;
-            let mut vectors = Vec::with_capacity(max_results);
+            let mut decoded_bytes = 0_usize;
+            let mut vectors = Vec::with_capacity(max_results.min(64));
             let mut more = false;
             'scan: while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
-                for row in batch {
+                for row_index in 0..batch.len() {
                     if vectors.len() == max_results {
                         more = true;
                         break 'scan;
                     }
-                    let vector = dto::ListOutputVector {
+                    let row_bytes = batch.row_processed_bytes(row_index)?;
+                    let next_bytes = processed_bytes
+                        .checked_add(row_bytes)
+                        .ok_or(VectorDatasetError::InvalidOffset)?;
+                    if next_bytes > LIST_VECTORS_MAX_PROCESSED_BYTES {
+                        if vectors.is_empty() {
+                            return Err(VectorServiceError::InvalidContext(
+                                "one vector exceeds the ListVectors processing budget",
+                            ));
+                        }
+                        more = true;
+                        break 'scan;
+                    }
+                    let row = batch.decode_row(row_index)?;
+                    let row_decoded_bytes = estimate_decoded_vector_bytes(
+                        std::mem::size_of::<dto::ListOutputVector>(),
+                        &row.key,
+                        if return_data { row.data.as_deref() } else { None },
+                        if return_metadata { row.metadata.as_ref() } else { None },
+                    );
+                    let next_decoded_bytes = decoded_bytes
+                        .checked_add(row_decoded_bytes)
+                        .ok_or(VectorDatasetError::InvalidOffset)?;
+                    if next_decoded_bytes > page_permit.max_decoded_bytes() {
+                        if vectors.is_empty() {
+                            if !page_permit.try_grow_to_decoded(next_decoded_bytes) {
+                                drop(row);
+                                drop(batch);
+                                drop(stream);
+                                return Err(ProtocolError::new(
+                                    ErrorCode::ServiceUnavailable,
+                                    "Vector service is temporarily overloaded",
+                                )
+                                .into());
+                            }
+                        } else {
+                            drop(row);
+                            more = true;
+                            break 'scan;
+                        }
+                    }
+                    processed_bytes = next_bytes;
+                    decoded_bytes = next_decoded_bytes;
+                    page_permit.record_decoded_bytes(decoded_bytes);
+                    offset = offset
+                        .checked_add(u64::from(segments.get()))
+                        .ok_or(VectorDatasetError::InvalidOffset)?;
+                    vectors.push(dto::ListOutputVector {
                         key: row.key,
                         data: if return_data {
                             row.data.map(|float32| dto::VectorData { float32 })
@@ -750,32 +849,12 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                         } else {
                             None
                         },
-                    };
-                    let row_bytes = serde_json::to_vec(&vector)
-                        .map_err(|source| VectorServiceError::Bridge {
-                            operation: "measure ListVectors processed data",
-                            source: Box::new(source),
-                        })?
-                        .len();
-                    let next_bytes = processed_bytes
-                        .checked_add(row_bytes)
-                        .ok_or(VectorDatasetError::InvalidOffset)?;
-                    if next_bytes > 1024 * 1024 {
-                        if vectors.is_empty() {
-                            return Err(VectorServiceError::InvalidContext(
-                                "one vector exceeds the ListVectors processing budget",
-                            ));
-                        }
-                        more = true;
-                        break 'scan;
-                    }
-                    processed_bytes = next_bytes;
-                    offset = offset
-                        .checked_add(u64::from(segments.get()))
-                        .ok_or(VectorDatasetError::InvalidOffset)?;
-                    vectors.push(vector);
+                    });
                 }
+                drop(batch);
+                tokio::task::yield_now().await;
             }
+            drop(stream);
             let next_token = if more {
                 let session = match session {
                     Some(session) => session,
@@ -790,7 +869,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 None
             };
             bound.guard.check_held()?;
-            Ok(dto::ListVectorsOutput { vectors, next_token })
+            Ok((dto::ListVectorsOutput { vectors, next_token }, page_permit))
         })
     }
 

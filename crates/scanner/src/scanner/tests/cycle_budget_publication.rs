@@ -895,3 +895,460 @@ async fn issue_9629_cycle_deadline_with_unstopped_worker_records_runtime_partial
     assert_eq!(report.last_cycle_partial_reason, "runtime");
     assert_eq!(report.last_cycle_partial_stage.as_deref(), Some("cycle_state_not_durable"));
 }
+
+#[tokio::test]
+#[serial]
+async fn incomplete_cycle_publishes_hot_bucket_observation_alongside_certified_cold_bucket() {
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let cold = "aaa-cold-certified";
+    let hot = "zzz-hot-mixed";
+    for bucket in [cold, hot] {
+        store
+            .make_bucket(bucket, &crate::storage_api::scan::MakeBucketOptions::default())
+            .await
+            .expect("fixture bucket");
+    }
+    store.pools[0].disk_set[0]
+        .put_object(
+            cold,
+            "cold-1",
+            &mut PutObjReader::from_vec(b"cold".to_vec()),
+            &ObjectOptions {
+                write_completion: WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cold object");
+    for object in ["hot-1", "hot-2", "hot-3"] {
+        store.pools[0].disk_set[0]
+            .put_object(
+                hot,
+                object,
+                &mut PutObjReader::from_vec(b"value".to_vec()),
+                &ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("hot object");
+    }
+    let ctx = CancellationToken::new();
+    fence_scanner_usage_epoch_with_expected_epoch(&ctx, store.clone(), 1, None, false, || true)
+        .await
+        .expect("fence primary baseline to leader epoch 1");
+    let mut cycle = CurrentCycle {
+        next: 400,
+        ..Default::default()
+    };
+    let mut revision = DataUsageCacheRevision::Missing;
+    // First bounded pass finishes `cold` and leaves a checkpoint inside `hot`.
+    let partial_budget = ScannerCycleBudget::new_with_progress_tracking(
+        &ctx,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    let partial_outcome = run_data_scanner_cycle_with_budget(
+        &ctx,
+        &store,
+        &mut cycle,
+        &mut revision,
+        1,
+        Arc::clone(&partial_budget),
+        ScannerCycleScheduling {
+            requires_full_scan: true,
+            service_cohort: None,
+            scope_retry: None,
+        },
+    )
+    .await;
+    assert_eq!(partial_outcome, ScannerCycleOutcome::Partial);
+
+    // Simulate a restart/plan-change boundary on `hot`'s checkpoint so the
+    // resumed completion is a valid full-bucket mixed-plan observation while
+    // `cold` completes cleanly and produces a certified-buckets sidecar update.
+    let set = store.pools[0].disk_set[0].clone();
+    let cache_name = path_join_buf(&[hot, DATA_USAGE_CACHE_NAME]);
+    let mut checkpoint = DataUsageCache::default();
+    let revisions = checkpoint
+        .load_with_revisions(set.clone(), &cache_name)
+        .await
+        .expect("load hot bucket checkpoint");
+    let progress = checkpoint
+        .info
+        .scan_progress
+        .as_mut()
+        .expect("hot bucket checkpoint must have scan_progress");
+    progress.started_plan.0[0] ^= 1;
+    let epoch = checkpoint.info.scan_identity.expect("hot identity").publication_epoch;
+    checkpoint
+        .save_with_revisions_for_epoch(set, &cache_name, &revisions, epoch, CancellationToken::new())
+        .await
+        .expect("save mixed-plan hot checkpoint");
+
+    let tail_budget = ScannerCycleBudget::new_with_progress_tracking(&ctx, ScannerCycleBudgetConfig::default());
+    let tail_outcome = run_data_scanner_cycle_with_budget(
+        &ctx,
+        &store,
+        &mut cycle,
+        &mut revision,
+        1,
+        Arc::clone(&tail_budget),
+        ScannerCycleScheduling {
+            requires_full_scan: true,
+            service_cohort: None,
+            scope_retry: None,
+        },
+    )
+    .await;
+    assert_eq!(tail_outcome, ScannerCycleOutcome::Partial);
+
+    let certified: DataUsageInfo = serde_json::from_slice(
+        &read_config(store.clone(), DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("cold bucket certified sidecar should persist"),
+    )
+    .expect("certified sidecar JSON");
+    assert_eq!(certified.buckets_usage[cold].objects_count, 1);
+    assert!(!certified.buckets_usage.contains_key(hot));
+
+    let observed: DataUsageInfo = serde_json::from_slice(
+        &read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("hot bucket mixed observation must not be shadowed by certified sidecar"),
+    )
+    .expect("observed companion JSON");
+    assert!(
+        observed.buckets_usage.is_empty(),
+        "mixed-cycle companion must not carry partial-set buckets_usage rows"
+    );
+    let hot_obs = &observed.usage_snapshot_bucket_observations[hot];
+    assert_eq!(hot_obs.usage.objects_count, 3);
+    assert_eq!(hot_obs.usage.size, 15);
+
+    let view = crate::storage_api::ecstore_load_admin_usage_snapshot(store.clone(), &[cold.into(), hot.into()])
+        .await
+        .expect("strict admin snapshot");
+    assert_eq!(view.usage.buckets_usage[cold].objects_count, 1);
+    assert_eq!(view.usage.objects_total_count, 1, "hot observation must not leak into measured totals");
+    assert_eq!(view.observed_buckets[hot].objects, 3);
+    assert_eq!(view.observed_buckets[hot].size, 15);
+    assert_eq!(view.unmeasured_buckets, vec![hot.to_string()]);
+
+    // Verify the mixed-cycle failure & lease-budget paths using the real
+    // primary, certified-buckets sidecar, and display-only observation payloads
+    // produced above: certified updates must retain priority under a tight
+    // publication lease, a post-certified route deferral, or an observation
+    // write error, while a certified write failure must never be masked by a
+    // trailing observation.
+    let primary_bytes = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .await
+        .expect("read primary baseline");
+    let primary_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBJ_NAME_PATH.as_str());
+    let certified_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH.as_str());
+    let observed_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str());
+
+    // Case 1: Tight publication lease headroom (< 250ms left after certified commit)
+    // commits the certified sidecar and skips the trailing best-effort observation
+    // before expiring the lease.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let tight_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), Some(tight_deadline), None),
+                || async { None },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
+        assert!(
+            !mem.objects.lock().await.contains_key(&observed_key),
+            "trailing best-effort observation must yield when lease headroom is nearly exhausted"
+        );
+    }
+
+    // Case 2: Route probe defers immediately after the certified sidecar commits.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let probe_mem = mem.clone();
+        let certified_key_probe = certified_key.clone();
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), None, None),
+                move || {
+                    let probe_mem = probe_mem.clone();
+                    let certified_key_probe = certified_key_probe.clone();
+                    async move {
+                        probe_mem
+                            .objects
+                            .lock()
+                            .await
+                            .contains_key(&certified_key_probe)
+                            .then_some(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded)
+                    }
+                },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+        let freshness_after_deferred_obs = global_metrics().report().await.usage_freshness;
+        assert_eq!(
+            freshness_after_deferred_obs.last_usage_save_result, "success",
+            "deferred trailing best-effort observation must not overwrite certified save metrics"
+        );
+    }
+
+    // Case 3: Storage write failure on the best-effort observation preserves
+    // the already-committed certified sidecar, its Saved outcome, and global_metrics().
+    {
+        let deferred_before = global_metrics().report().await.usage_freshness.deferred_total;
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
+        mem.fail_puts_from.lock().await.insert(observed_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), None, None),
+                || async { None },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+        let freshness = global_metrics().report().await.usage_freshness;
+        assert_eq!(
+            freshness.last_usage_save_result, "success",
+            "failed trailing best-effort observation must not overwrite certified save metrics"
+        );
+        assert_eq!(freshness.deferred_total, deferred_before);
+    }
+
+    // Case 4: Storage write failure on the certified sidecar stops draining and
+    // is never masked by the trailing best-effort observation.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes.clone());
+        mem.revisions.lock().await.insert(primary_key.clone(), 1);
+        mem.fail_puts_from.lock().await.insert(certified_key.clone(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let res =
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx.clone(),
+                mem.clone(),
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), None, None),
+                || async { None },
+            )
+            .await;
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Failed);
+        assert!(!mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+    }
+
+    // Case 5a: A stalled trailing best-effort observation before commit scope is cut
+    // off inside the tight sub-budget with lease headroom intact, returning
+    // `Completed(Saved)` with `committed_within_lease_before_trailing == true`.
+    {
+        let mem = Arc::new(MemoryConfigStore::default());
+        mem.objects.lock().await.insert(primary_key.clone(), primary_bytes);
+        mem.revisions.lock().await.insert(primary_key, 1);
+        mem.delayed_gets
+            .lock()
+            .await
+            .insert(observed_key.clone(), std::time::Duration::from_secs(30));
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(certified.clone()).await.expect("queue certified first");
+        tx.send(observed.clone()).await.expect("queue observation second");
+        drop(tx);
+        let outer_timeout = std::time::Duration::from_millis(800);
+        let lease_deadline = std::time::Instant::now() + outer_timeout;
+        let cert_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let obs_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ctx_task = ctx.clone();
+        let mem_task = mem.clone();
+        let cert_safe_task = Arc::clone(&cert_lease_safe);
+        let obs_safe_task = Arc::clone(&obs_lease_safe);
+        let mut task = AbortOnDropHandle::new(tokio::spawn(async move {
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx_task,
+                mem_task,
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(0), Some(lease_deadline), None)
+                    .with_lease_release_flag(cert_safe_task)
+                    .with_best_effort_lease_release_flag(obs_safe_task),
+                || async { None },
+            )
+            .await
+        }));
+        let started = std::time::Instant::now();
+        let waited = crate::scanner::usage_store::wait_for_data_usage_persist_task(&ctx, &mut task, outer_timeout).await;
+        let res = match waited {
+            crate::scanner::usage_store::DataUsagePersistTaskResult::Completed(res) => res,
+            other => panic!("stalled best-effort observation must not time out certified persist task: {other:?}"),
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(600),
+            "sub-budget must preserve lease headroom instead of draining to outer timeout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(res.committed_within_lease_before_trailing());
+        assert!(cert_lease_safe.load(std::sync::atomic::Ordering::Acquire));
+        assert!(mem.objects.lock().await.contains_key(&certified_key));
+        assert!(!mem.objects.lock().await.contains_key(&observed_key));
+    }
+
+    // Case 5b (real ECStore commit scope): Pause the physical rename of the
+    // observed companion inside `ScannerPublicationCommitScope`. The trailing
+    // sub-budget aborts only Item 2 (flipping `obs_lease_safe` to false while
+    // keeping `cert_lease_safe` true, `Saved` outcome, and `global_metrics()`).
+    #[cfg(unix)]
+    {
+        use crate::storage_api::owner::{EcstoreLocalPublicationPause, EcstoreLocalPublicationStage};
+
+        let pub_epoch = store
+            .scanner_durable_data_movement_generation()
+            .await
+            .expect("durable movement generation");
+        let disks = store.pools[0].disk_set[0]
+            .disks
+            .read()
+            .await
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!disks.is_empty(), "real ECStore set must expose local disks");
+        let observed_meta_path = format!("{}/xl.meta", DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str());
+        let mut pauses = disks
+            .iter()
+            .map(|disk| {
+                EcstoreLocalPublicationPause::install(
+                    disk.as_ref(),
+                    RUSTFS_META_BUCKET,
+                    &observed_meta_path,
+                    EcstoreLocalPublicationStage::PreparedRename,
+                )
+                .expect("pause physical rename on every set disk so quorum stays in-flight")
+            })
+            .collect::<Vec<_>>();
+        let next_cycle = certified
+            .scanner_cycle
+            .max(observed.scanner_cycle)
+            .unwrap_or(401)
+            .saturating_add(1);
+        let next_updated_at = certified
+            .last_update
+            .max(observed.last_update)
+            .unwrap_or_else(std::time::SystemTime::now)
+            + std::time::Duration::from_secs(1);
+        let mut next_certified = certified;
+        next_certified.scanner_cycle = Some(next_cycle);
+        next_certified.last_update = Some(next_updated_at);
+        let mut next_observed = observed;
+        next_observed.scanner_cycle = Some(next_cycle);
+        next_observed.last_update = Some(next_updated_at);
+        for state in &mut next_observed.usage_snapshot_set_states {
+            if state.scanner_cycle.is_some() {
+                state.scanner_cycle = Some(next_cycle);
+            }
+        }
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(next_certified).await.expect("queue certified first");
+        tx.send(next_observed).await.expect("queue observation second");
+        drop(tx);
+        let outer_timeout = std::time::Duration::from_millis(1200);
+        let lease_deadline = std::time::Instant::now() + outer_timeout;
+        let cert_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let obs_lease_safe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ctx_task = ctx.clone();
+        let store_task = store.clone();
+        let cert_safe_task = Arc::clone(&cert_lease_safe);
+        let obs_safe_task = Arc::clone(&obs_lease_safe);
+        let mut task = AbortOnDropHandle::new(tokio::spawn(async move {
+            store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence(
+                ctx_task,
+                store_task,
+                rx,
+                Some(1),
+                None,
+                crate::scanner::usage_store::ScannerPublicationFence::new(Some(pub_epoch), Some(lease_deadline), None)
+                    .with_lease_release_flag(cert_safe_task)
+                    .with_best_effort_lease_release_flag(obs_safe_task),
+                || async { None },
+            )
+            .await
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), pauses[0].entered())
+            .await
+            .expect("trailing observation must reach physical PreparedRename inside commit scope")
+            .expect("pause entered");
+        let waited = crate::scanner::usage_store::wait_for_data_usage_persist_task(&ctx, &mut task, outer_timeout).await;
+        let res = match waited {
+            crate::scanner::usage_store::DataUsagePersistTaskResult::Completed(res) => res,
+            other => panic!("real commit-scope stall on trailing observation must not time out certified persist: {other:?}"),
+        };
+        assert_eq!(res.outcome(), DataUsagePersistOutcome::Saved);
+        assert!(res.committed_within_lease_before_trailing());
+        assert!(
+            cert_lease_safe.load(std::sync::atomic::Ordering::Acquire),
+            "committed certified update must keep cert_lease_safe == true"
+        );
+        assert!(
+            !obs_lease_safe.load(std::sync::atomic::Ordering::Acquire),
+            "in-flight commit-scope timeout on trailing observation must flip obs_lease_safe == false"
+        );
+        assert_eq!(
+            global_metrics().report().await.usage_freshness.last_usage_save_result,
+            "success",
+            "aborted trailing observation must not clobber certified save metrics"
+        );
+        drop(pauses);
+    }
+
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+}
