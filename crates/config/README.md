@@ -112,6 +112,19 @@ The bundled console sends the prefix on the wire while signing the unprefixed pa
 - `RUSTFS_VEEAM_SOSAPI_ENABLE` serves Veeam SOSAPI `system.xml` and `capacity.xml` for an authenticated GET or HEAD of those exact bucket-root keys. It defaults to `true`. Explicit version reads use the normal object path. Capacity requests return `ServiceUnavailable` until the scanner publishes a complete snapshot certified for the current bucket incarnation and authoritative quota metadata can be read. Legacy or mixed-version snapshots without an incarnation proof cannot serve capacity until a compatible scanner publishes a certified snapshot. Capacity also returns `ServiceUnavailable` when cluster or disk observations are missing, stale, or degraded. Retry after scanner convergence and storage or metadata recovery. Capacity assumes shard paths have independent backing space; shared physical storage can make the estimate optimistic. Set the flag to `false` to restore the normal object path, including deletion of a real object previously stored at that key.
 - `MINIO_API_OBJECT_MAX_VERSIONS` is accepted as a compatibility alias when the canonical RustFS variable is not set.
 
+### S3 compatibility during upgrades
+
+`RUSTFS_S3_STRICT_CHECKS` selects independent checks at startup. Leave it unset or empty to preserve existing behavior. For example, `RUSTFS_S3_STRICT_CHECKS=payload-sha256,region` only enables the two signing checks. Unknown values and empty list entries fail startup. Remove an option and restart to restore its compatibility behavior.
+
+| Option | Before enabling it on every node |
+| --- | --- |
+| `payload-sha256` | Send concrete `x-amz-content-sha256` digests as 64 lowercase hex characters. Keep Base64 for `x-amz-checksum-sha256`. Streaming and unsigned markers retain their own rules. Leave this check off for Trino 477 Iceberg writes, which send Base64 payload digests even with `s3tables` signing. |
+| `catalog-service` | Sign Iceberg REST requests under `/iceberg/v1` and `/_iceberg/v1` with `s3tables` in the Authorization header. Test catalog operations and data-file access separately. Keep `s3` for ordinary objects and `sts` for STS. |
+| `region` | Supply a nonempty SigV4 region. Valid custom regions continue to work. Check both replication directions, retries and recovery during mixed-version upgrades. Replace outstanding empty-region URLs and forms or wait for expiry. SigV4 presigned URLs can last seven days. |
+| `paths` | Inventory bucket domains, proxies and stored keys. Configure the hostnames clients use. With domains configured, unknown DNS names are refused. Split bucket and key on a literal slash and encode keys once. Match `x-id` to the operation. Initial slashes and repeated slashes in a key are refused, including in multi-delete bodies. New buckets must obey reserved-name rules. Existing buckets keep their names. |
+
+While old behavior is enabled, inspect `rustfs_s3_legacy_signing_total` for verified requests reaching authorization. The bounded `kind` values are `empty_region_header`, `empty_region_query`, `empty_region_form`, `base64_payload` and `catalog_s3` (with the catalog `prefix`). Trigger infrequent jobs and test rollback before changing the whole fleet. A quiet counter cannot establish that no outstanding URLs or affected keys remain. None of these checks migrates stored objects or rewrites target configuration.
+
 ## Distributed endpoint locality
 
 - `RUSTFS_LOCAL_ENDPOINT_HOST` identifies this server's host in a distributed `RUSTFS_VOLUMES` topology without resolving every peer during startup. Set it to exactly one host, without a scheme, port, or path. It is accepted only for orchestrated URL topologies and must match at least one endpoint on the RustFS server port; invalid or unmatched values fail startup. Leave it unset to retain DNS-based locality discovery.

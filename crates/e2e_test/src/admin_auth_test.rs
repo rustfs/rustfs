@@ -156,6 +156,39 @@ mod tests {
         Ok(())
     }
 
+    /// GHSA-f5cv: an authenticated user without `admin:GetMetrics` must not read server metrics.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ghsa_f5cv_non_admin_credential_denied_on_metrics() -> Result<(), Box<dyn Error + Send + Sync>> {
+        const METRICS_PATH: &str = "/rustfs/admin/v3/realtime?n=1";
+
+        init_logging();
+        let mut env = RustFSTestEnvironment::new().await?;
+        env.start_rustfs_server(vec![]).await?;
+
+        let user_ak = "metricslimited";
+        let user_sk = "metricslimitedsecret";
+        create_limited_user(&env, user_ak, user_sk).await?;
+
+        let (root_status, root_body) =
+            signed_request(&env.url, http::Method::GET, METRICS_PATH, None, &env.access_key, &env.secret_key).await?;
+        assert_eq!(
+            root_status,
+            reqwest::StatusCode::OK,
+            "root credential must be authorized on the metrics API, body: {root_body}"
+        );
+
+        let (status, body) = signed_request(&env.url, http::Method::GET, METRICS_PATH, None, user_ak, user_sk).await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::FORBIDDEN,
+            "non-admin credential must get 403 on the metrics API, body: {body}"
+        );
+        assert!(body.contains("AccessDenied"), "rejection must carry AccessDenied, body: {body}");
+
+        env.stop_server();
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn non_admin_credential_denied_on_manual_transition_run() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();

@@ -1,0 +1,41 @@
+{
+  "availability": "online",
+  "capacityStatus": "fresh",
+  "cmdline": "http://node{1...4}:9000/data{1...4}",
+  "currentSize": 1099511627776,
+  "decommissionInfo": {
+    "bucket": "",
+    "bytesDecommissioned": 549755813888,
+    "bytesDecommissionedFailed": 0,
+    "canceled": false,
+    "complete": true,
+    "currentSize": 1099511627776,
+    "decommissionedBuckets": [
+      "analytics-lake",
+      "archive"
+    ],
+    "failed": false,
+    "object": "",
+    "objectsDecommissioned": 1240,
+    "objectsDecommissionedFailed": 0,
+    "prefix": "",
+    "queued": false,
+    "queuedBuckets": [],
+    "stage": "complete",
+    "startSize": 549755813888,
+    "startTime": "2026-01-15T10:00:00Z",
+    "totalSize": 1099511627776,
+    "waitingReason": null
+  },
+  "decommissionStatus": "complete",
+  "id": 0,
+  "lastUpdate": "2026-01-15T12:00:00Z",
+  "observedAt": "2026-01-15T12:00:00Z",
+  "poolMetadataStatus": "fresh",
+  "rebalanceMetadataStatus": "fresh",
+  "rebalanceStatus": "none",
+  "status": "decommissioned",
+  "totalSize": 1099511627776,
+  "used": 0.0,
+  "usedSize": 0
+}

@@ -359,6 +359,9 @@ pub const RUSTFS_REGION: &str = "us-east-1";
 /// Environment variable for server region.
 pub const ENV_RUSTFS_REGION: &str = "RUSTFS_REGION";
 
+/// Comma-separated S3 compatibility exceptions to retire at startup.
+pub const ENV_RUSTFS_S3_STRICT_CHECKS: &str = "RUSTFS_S3_STRICT_CHECKS";
+
 /// Environment variable for server license.
 pub const ENV_RUSTFS_LICENSE: &str = "RUSTFS_LICENSE";
 

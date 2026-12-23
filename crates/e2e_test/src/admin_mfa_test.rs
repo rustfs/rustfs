@@ -36,15 +36,16 @@
 mod tests {
     use crate::common::{
         AdminTransport, RustFSTestEnvironment, admin_attach_user_policy_via, admin_create_user, admin_request_with_session_token,
-        init_logging, local_http_client, parse_assume_role_credentials,
+        build_test_sts_client, init_logging, parse_assume_role_credentials,
+    };
+    use aws_sdk_sts::{
+        config::{ConfigBag, Intercept, RuntimeComponents, interceptors::AfterDeserializationInterceptorContextRef},
+        error::BoxError,
     };
     use hmac::{Hmac, KeyInit as _, Mac};
-    use http::header::HOST;
-    use rustfs_s3_types::Body;
-    use rustfs_signer::constants::UNSIGNED_PAYLOAD;
-    use rustfs_signer::sign_v4;
     use sha1::Sha1;
     use std::error::Error;
+    use std::sync::mpsc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const ACCOUNT_INFO_PATH: &str = "/rustfs/admin/v3/account/info";
@@ -75,6 +76,29 @@ mod tests {
         crate::common::admin_request(base_url, method, path, body.map(str::to_string), access_key, secret_key).await
     }
 
+    // Assert the wire status and XML even when the SDK returns a service error.
+    #[derive(Debug)]
+    struct StsResponse(mpsc::SyncSender<(http::StatusCode, String)>);
+
+    impl Intercept for StsResponse {
+        fn name(&self) -> &'static str {
+            "StsResponse"
+        }
+
+        fn read_after_deserialization(
+            &self,
+            context: &AfterDeserializationInterceptorContextRef<'_>,
+            _runtime: &RuntimeComponents,
+            _config: &mut ConfigBag,
+        ) -> Result<(), BoxError> {
+            let response = context.response();
+            let status = http::StatusCode::from_u16(response.status().as_u16())?;
+            let bytes = response.body().bytes().ok_or("STS response was not buffered")?;
+            self.0.try_send((status, std::str::from_utf8(bytes)?.to_owned()))?;
+            Ok(())
+        }
+    }
+
     /// A SigV4-signed `AssumeRole` form POST, optionally carrying a second factor.
     ///
     /// Uses STS's own `SerialNumber`/`TokenCode` fields, which is the point: a
@@ -85,38 +109,24 @@ mod tests {
         secret_key: &str,
         second_factor: Option<(&str, &str)>,
     ) -> Result<(reqwest::StatusCode, String), Box<dyn Error + Send + Sync>> {
-        let mut form = vec![
-            ("Action", "AssumeRole".to_string()),
-            ("Version", "2011-06-15".to_string()),
-            ("RoleArn", "arn:aws:iam::*:role/Admin".to_string()),
-            ("RoleSessionName", "e2e".to_string()),
-            ("DurationSeconds", "3600".to_string()),
-        ];
+        let client = build_test_sts_client(base_url, access_key, secret_key, None, "admin-mfa");
+        let mut request = client
+            .assume_role()
+            .role_arn("arn:aws:iam::*:role/Admin")
+            .role_session_name("e2e")
+            .duration_seconds(3600);
         if let Some((challenge, code)) = second_factor {
-            form.push(("SerialNumber", challenge.to_string()));
-            form.push(("TokenCode", code.to_string()));
+            request = request.serial_number(challenge).token_code(code);
         }
-        let body = serde_urlencoded::to_string(&form)?;
 
-        let uri = base_url.parse::<http::Uri>()?;
-        let authority = uri.authority().ok_or("missing authority")?.to_string();
-        let request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(format!("{base_url}/"))
-            .header(HOST, authority)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
-        let signed = sign_v4(request.body(Body::empty())?, 0, access_key, secret_key, "", "us-east-1");
-
-        let client = local_http_client();
-        let mut builder = client.request(http::Method::POST, format!("{base_url}/"));
-        for (name, value) in signed.headers() {
-            builder = builder.header(name, value);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let result = request.customize().interceptor(StsResponse(sender)).send().await;
+        if let Err(err) = &result
+            && err.raw_response().is_none()
+        {
+            return Err("AssumeRole did not receive an HTTP response".into());
         }
-        let response = builder.body(body).send().await?;
-        let status = response.status();
-        let text = response.text().await?;
-        Ok((status, text))
+        Ok(receiver.try_recv()?)
     }
 
     /// Generate the current RFC 6238 code for a base32 secret.
@@ -228,8 +238,8 @@ mod tests {
         assert!(challenge["challenge"].is_null());
 
         let (status, body) = assume_role(&env.url, &access_key, &secret_key, None).await?;
-        assert_eq!(status, reqwest::StatusCode::OK, "AssumeRole must still work, body: {body}");
-        assert!(body.contains("<AccessKeyId>"), "expected STS credentials, body: {body}");
+        assert_eq!(status, reqwest::StatusCode::OK, "AssumeRole must still work");
+        assert!(body.contains("<AccessKeyId>"), "expected STS credentials");
 
         env.stop_server();
         Ok(())
@@ -298,10 +308,10 @@ mod tests {
         let challenge = challenge_body["challenge"].as_str().expect("challenge").to_string();
 
         let (status, body) = assume_role(&env.url, &access_key, &secret_key, None).await?;
-        assert!(status.is_client_error(), "AssumeRole must refuse without a factor, body: {body}");
+        assert!(status.is_client_error(), "AssumeRole must refuse without a factor");
         assert!(
             body.contains("MultiFactorAuthRequired"),
-            "clients match on this code to prompt instead of reporting a failed login, body: {body}"
+            "clients match on this code to prompt instead of reporting a failed login"
         );
 
         // --- ... but direct SigV4 access is untouched ---
@@ -317,19 +327,16 @@ mod tests {
         // that code would be refused as a replay.
         let code = wait_for_a_fresh_code(&secret_base32).await;
         let (status, body) = assume_role(&env.url, &access_key, &secret_key, Some((&challenge, &code))).await?;
-        assert_eq!(status, reqwest::StatusCode::OK, "a valid factor must mint a session, body: {body}");
-        assert!(body.contains("<AccessKeyId>"), "expected STS credentials, body: {body}");
+        assert_eq!(status, reqwest::StatusCode::OK, "a valid factor must mint a session");
+        assert!(body.contains("<AccessKeyId>"), "expected STS credentials");
 
         // --- A recovery code also works, once ---
         let recovery_code = recovery_codes[0].as_str().expect("recovery code").to_string();
-        let (status, body) = assume_role(&env.url, &access_key, &secret_key, Some((&challenge, &recovery_code))).await?;
-        assert_eq!(status, reqwest::StatusCode::OK, "a recovery code must mint a session, body: {body}");
+        let (status, _) = assume_role(&env.url, &access_key, &secret_key, Some((&challenge, &recovery_code))).await?;
+        assert_eq!(status, reqwest::StatusCode::OK, "a recovery code must mint a session");
 
-        let (status, body) = assume_role(&env.url, &access_key, &secret_key, Some((&challenge, &recovery_code))).await?;
-        assert!(
-            status.is_client_error(),
-            "a spent recovery code must not work twice, status: {status}, body: {body}"
-        );
+        let (status, _) = assume_role(&env.url, &access_key, &secret_key, Some((&challenge, &recovery_code))).await?;
+        assert!(status.is_client_error(), "a spent recovery code must not work twice, status: {status}");
 
         env.stop_server();
         Ok(())

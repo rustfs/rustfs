@@ -1629,6 +1629,26 @@ async fn resolve_s3_options_cors_headers(bucket: &str, cors_request: &cors::Cors
     apply_cors_headers(bucket, &http::Method::OPTIONS, cors_request).await
 }
 
+fn preflight_error<B: From<Bytes>>(
+    request_id: Option<rustfs_gateway::RequestId>,
+    context: rustfs_gateway::ErrorContext,
+) -> Response<B> {
+    use rustfs_gateway::{HostId, RequestId, RequestTrace, ResponseKind, S3Error, document, resolve};
+
+    let trace = RequestTrace::new(
+        request_id.unwrap_or_else(|| RequestId::uuid_from_bits(uuid::Uuid::new_v4().as_u128())),
+        HostId::from_bits(uuid::Uuid::new_v4().as_u128()),
+    );
+    let error = S3Error::from(resolve(context, ResponseKind::Other));
+    let mut response = Response::new(B::from(Bytes::from(document(&error, &trace))));
+    *response.status_mut() = error.status();
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    trace.apply(response.headers_mut());
+    response
+}
+
 fn clear_cors_response_headers(headers: &mut HeaderMap) {
     headers.remove(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN);
     headers.remove(cors::response::ACCESS_CONTROL_ALLOW_METHODS);
@@ -1708,7 +1728,7 @@ where
     S::Future: Send + 'static,
     S::Error: Into<Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
     ReqBody: Send + 'static,
-    ResBody: Default + Send + 'static,
+    ResBody: Default + From<Bytes> + Send + 'static,
 {
     type Response = Response<ResBody>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -1739,24 +1759,45 @@ where
         let is_root = uri.path() == "/" && vh_bucket.is_none();
 
         let future: BoxFuture<'static, Result<Self::Response, S::Error>> = if is_options {
+            // Classify all field lines before a first-value snapshot or the global
+            // fallback can turn a malformed S3 preflight into a grant.
+            let malformed = is_s3
+                && (!matches!(
+                    rustfs_gateway::classify(&method, &rustfs_gateway_http::HeaderView::new(req.headers())),
+                    rustfs_gateway::PreflightClass::Preflight(_)
+                ) || cors_request
+                    .requested_headers
+                    .as_ref()
+                    .is_some_and(|value| value.to_str().is_err()));
+            let request_id = req
+                .extensions()
+                .get::<RequestContext>()
+                .and_then(rustfs_gateway_adapter::host_request_id)
+                .map(|id| *id.request_id());
             Box::pin(async move {
                 let has_acrm = cors_request.requested_method.is_some();
                 if is_s3 && (!has_acrm || !has_origin) {
-                    return Ok(Response::builder()
-                        .status(StatusCode::BAD_REQUEST)
-                        .body(ResBody::default())
-                        .expect("valid response body"));
+                    let context = rustfs_gateway::ErrorContext::ordinary(rustfs_gateway::HandlerError::new(
+                        rustfs_gateway_types::ErrorCode::BAD_REQUEST,
+                        "S3 OPTIONS requires Origin and Access-Control-Request-Method headers",
+                    ))
+                    .expect("BadRequest accepts a static message without additional context");
+                    return Ok(preflight_error(request_id, context));
                 }
 
+                if malformed {
+                    return Ok(preflight_error(request_id, rustfs_gateway::ErrorContext::cors_forbidden()));
+                }
                 if is_s3 && !is_root {
                     let bucket = vh_bucket
                         .as_deref()
                         .unwrap_or_else(|| uri.path().trim_start_matches('/').split('/').next().unwrap_or(""));
                     if let Some(cors_headers) = resolve_s3_options_cors_headers(bucket, &cors_request).await {
-                        let cors_allowed = cors_headers.contains_key(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN);
-                        let status = if cors_allowed { StatusCode::OK } else { StatusCode::FORBIDDEN };
+                        if !cors_headers.contains_key(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN) {
+                            return Ok(preflight_error(request_id, rustfs_gateway::ErrorContext::cors_forbidden()));
+                        }
                         let mut response = Response::builder()
-                            .status(status)
+                            .status(StatusCode::OK)
                             .body(ResBody::default())
                             .expect("valid response body");
                         apply_bucket_cors_result(response.headers_mut(), &cors_headers);
@@ -3902,7 +3943,7 @@ pub(in crate::server) mod tests {
     struct CorsOkService;
 
     impl<B> Service<Request<B>> for CorsOkService {
-        type Response = Response<Empty<Bytes>>;
+        type Response = Response<Full<Bytes>>;
         type Error = Infallible;
         type Future = Ready<Result<Self::Response, Self::Error>>;
 
@@ -3913,7 +3954,7 @@ pub(in crate::server) mod tests {
         fn call(&mut self, _req: Request<B>) -> Self::Future {
             ready(Ok(Response::builder()
                 .status(StatusCode::OK)
-                .body(Empty::new())
+                .body(Full::default())
                 .expect("response")))
         }
     }
@@ -4979,7 +5020,7 @@ pub(in crate::server) mod tests {
     async fn conditional_cors_cancellation_drops_the_inner_future() {
         for origin in [None, Some("https://allowed.example")] {
             for poll_request in [false, true] {
-                let (sender, receiver) = tokio::sync::oneshot::channel::<Response<()>>();
+                let (sender, receiver) = tokio::sync::oneshot::channel::<Response<Full<Bytes>>>();
                 let mut receiver = Some(receiver);
                 let inner = tower::service_fn(move |_: Request<()>| {
                     let receiver = receiver.take().expect("one inner call");
@@ -5063,7 +5104,7 @@ pub(in crate::server) mod tests {
                                     .status(status)
                                     .header(http::header::VARY, "Accept-Encoding")
                                     .header(http::header::CACHE_CONTROL, "public, max-age=3600")
-                                    .body(())
+                                    .body(Full::<Bytes>::default())
                                     .expect("response"),
                             )
                         });
@@ -5123,7 +5164,7 @@ pub(in crate::server) mod tests {
                 let initial_vary: Vec<_> = existing_vary.iter().map(|value| HeaderValue::from_static(value)).collect();
                 let retained_vary = initial_vary.clone();
                 let inner = tower::service_fn(move |_: Request<()>| {
-                    let mut response = Response::new(());
+                    let mut response = Response::new(Full::<Bytes>::default());
                     for value in &retained_vary {
                         response.headers_mut().append(http::header::VARY, value.clone());
                     }
@@ -5175,6 +5216,67 @@ pub(in crate::server) mod tests {
         }
     }
 
+    async fn assert_preflight_error(response: Response<Full<Bytes>>, code: &str) {
+        assert!(
+            !response
+                .headers()
+                .keys()
+                .any(|key| key.as_str().starts_with("access-control-"))
+        );
+        assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/xml");
+        let expected_id = response.headers()["x-amz-request-id"]
+            .to_str()
+            .expect("request id")
+            .to_owned();
+        assert!(!expected_id.is_empty());
+        let host_id = response.headers()["x-amz-id-2"].to_str().expect("host id").to_owned();
+        let body = response.into_body().collect().await.expect("body").to_bytes();
+        let xml = std::str::from_utf8(&body).expect("XML");
+        assert!(xml.contains(&format!("<Code>{code}</Code>")));
+        assert!(xml.contains(&format!("<RequestId>{expected_id}</RequestId>")));
+        assert!(xml.contains(&format!("<HostId>{host_id}</HostId>")));
+    }
+
+    #[tokio::test]
+    async fn malformed_s3_preflights_cannot_use_the_global_cors_fallback() {
+        let mut service = ConditionalCorsLayer {
+            cors_origins: Some("*".to_owned()),
+            vh_domain_hosts: Arc::default(),
+        }
+        .layer(CorsOkService);
+        let origin = "https://allowed.example";
+        let method = cors::request::ACCESS_CONTROL_REQUEST_METHOD;
+        let headers = cors::request::ACCESS_CONTROL_REQUEST_HEADERS;
+        let long_origin = "a".repeat(2049);
+        for (first_origin, extra) in [
+            (origin, Some(("origin", HeaderValue::from_static(origin)))),
+            (origin, Some((method, HeaderValue::from_static("PUT")))),
+            (origin, Some((headers, HeaderValue::from_bytes(&[0xff]).expect("opaque header")))),
+            (origin, Some((headers, HeaderValue::from_static("x-one,,x-two")))),
+            ("", None),
+            ("https://a.example https://b.example", None),
+            (long_origin.as_str(), None),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/bucket/key")
+                .header("origin", first_origin)
+                .header(method, "PUT");
+            if let Some((name, value)) = extra {
+                request = request.header(name, value);
+            }
+            let mut request = request.body(()).expect("request");
+            let context = RequestContext::from_external_headers(request.headers());
+            let expected_id = context.request_id.clone();
+            request.extensions_mut().insert(context);
+            let response = service.call(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(cors_vary_tokens(response.headers()), expected_cors_vary(true, true));
+            assert_eq!(response.headers()["x-amz-request-id"], expected_id);
+            assert_preflight_error(response, "AccessForbidden").await;
+        }
+    }
+
     #[tokio::test]
     async fn conditional_cors_varies_preflight_success_and_invalid_requests() {
         for path in ["/", "/bucket/object"] {
@@ -5203,11 +5305,16 @@ pub(in crate::server) mod tests {
                             response.status(),
                             if origin.is_none() || requested_method.is_none() {
                                 StatusCode::BAD_REQUEST
+                            } else if origin.as_ref().is_some_and(|value| value.to_str().is_err()) {
+                                StatusCode::FORBIDDEN
                             } else {
                                 StatusCode::OK
                             }
                         );
                         assert_eq!(cors_vary_tokens(response.headers()), expected_cors_vary(true, true));
+                        if origin.is_none() || requested_method.is_none() {
+                            assert_preflight_error(response, "BadRequest").await;
+                        }
                     }
                 }
             }
@@ -5271,7 +5378,7 @@ pub(in crate::server) mod tests {
                 for config in [None, Some("*")] {
                     for origin in [None, Some("https://allowed.example")] {
                         let inner = tower::service_fn(|request: Request<()>| async move {
-                            let mut response = Response::new(());
+                            let mut response = Response::new(Full::<Bytes>::default());
                             if let Some(origin) = request.headers().get(cors::standard::ORIGIN) {
                                 response
                                     .headers_mut()
@@ -5445,13 +5552,16 @@ pub(in crate::server) mod tests {
             allowed_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static("x-allowed"));
             let mut denied_headers = get_override.clone();
             denied_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static("x-denied"));
+            let mut blank_headers = get_override.clone();
+            blank_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static(""));
             let mut opaque_headers = get_override.clone();
             opaque_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, opaque);
             for (left, right, right_grant) in [
                 (get_override.clone(), allowed_headers.clone(), granted),
                 (get_override.clone(), denied_headers.clone(), denied),
                 (allowed_headers, denied_headers, denied),
-                (get_override.clone(), opaque_headers, granted),
+                (get_override.clone(), blank_headers, granted),
+                (get_override.clone(), opaque_headers, denied),
             ] {
                 assert_pair(&mut service, &owner, Method::OPTIONS, [left, right], [granted, right_grant], false).await;
             }
@@ -5591,7 +5701,8 @@ pub(in crate::server) mod tests {
                 (Method::GET, Some(HeaderValue::from_static("PUT")), None, false),
                 (Method::GET, Some(opaque.clone()), None, true),
                 (Method::OPTIONS, Some(opaque.clone()), None, false),
-                (Method::OPTIONS, Some(get.clone()), Some(opaque), true),
+                (Method::OPTIONS, Some(get.clone()), Some(HeaderValue::from_static("")), true),
+                (Method::OPTIONS, Some(get.clone()), Some(opaque), false),
                 (Method::OPTIONS, Some(get), Some(HeaderValue::from_static("x-denied")), false),
                 (Method::GET, None, Some(HeaderValue::from_static("x-denied")), true),
             ] {
