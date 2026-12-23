@@ -1,0 +1,52 @@
+{
+  "buckets": [
+    {
+      "bucket": "pending-bucket",
+      "createdAt": "2026-01-15T11:00:00Z",
+      "generation": 1,
+      "status": "pending",
+      "targetArn": "arn:rustfs:replication:us-east-1:site-b:pending-bucket",
+      "updatedAt": "2026-01-15T11:00:00Z"
+    },
+    {
+      "bucket": "running-bucket",
+      "createdAt": "2026-01-15T11:00:00Z",
+      "generation": 1,
+      "replicatedBytes": 524288000,
+      "replicatedObjects": 120,
+      "startedAt": "2026-01-15T11:00:05Z",
+      "status": "running",
+      "targetArn": "arn:rustfs:replication:us-east-1:site-b:running-bucket",
+      "updatedAt": "2026-01-15T11:12:30Z"
+    },
+    {
+      "bucket": "failed-bucket",
+      "completedAt": "2026-01-15T11:12:30Z",
+      "createdAt": "2026-01-15T11:00:00Z",
+      "errorDetail": "peer site-b returned 503 SlowDown",
+      "failedBytes": 4096,
+      "failedObjects": 2,
+      "generation": 1,
+      "startedAt": "2026-01-15T11:00:05Z",
+      "status": "failed",
+      "targetArn": "arn:rustfs:replication:us-east-1:site-b:failed-bucket",
+      "updatedAt": "2026-01-15T11:12:30Z"
+    }
+  ],
+  "createdAt": "2026-01-15T11:00:00Z",
+  "failedBuckets": 1,
+  "failedBytes": 4096,
+  "failedObjects": 2,
+  "generation": 1,
+  "id": "resync-2026-01-15-01",
+  "op": "status",
+  "pendingBuckets": 1,
+  "replicatedBytes": 524288000,
+  "replicatedObjects": 120,
+  "runningBuckets": 1,
+  "startedAt": "2026-01-15T11:00:05Z",
+  "state": "running",
+  "status": "failed",
+  "totalBuckets": 3,
+  "updatedAt": "2026-01-15T11:12:30Z"
+}
