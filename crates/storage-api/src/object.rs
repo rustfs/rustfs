@@ -84,7 +84,6 @@ pub struct ObjectPreconditionState<'a> {
 impl ObjectPreconditionState<'_> {
     pub fn check(self, preconditions: Option<&HTTPPreconditions>) -> Result<(), ObjectPreconditionError> {
         if let Some(part) = self.requested_part
-            && part.number > 1
             && !part.exists
         {
             return Err(ObjectPreconditionError::InvalidPartNumber(part.number));
@@ -200,27 +199,64 @@ pub struct ObjectToDeleteIdentity {
     pub delete_marker: bool,
 }
 
-/// A single ETag condition on the current live object of a bulk delete.
+/// An ETag matcher within a conditional bulk delete.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DeleteObjectEtagCondition {
+    Exists,
+    MatchEtag(String),
+}
+
+/// Conditional preconditions on the current live object of a bulk delete.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DeleteObjectCondition {
     Exists,
     MatchEtag(String),
+    Match {
+        etag: Option<DeleteObjectEtagCondition>,
+        last_modified_time: Option<i64>,
+        size: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteObjectConditionError {
     InvalidEtag,
+    InvalidSize,
+    EmptyCondition,
 }
 
 impl fmt::Display for DeleteObjectConditionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidEtag => f.write_str("a delete ETag condition must contain one non-empty ETag"),
+            Self::InvalidSize => f.write_str("a delete size condition must be non-negative"),
+            Self::EmptyCondition => f.write_str("a delete condition must specify at least one precondition"),
         }
     }
 }
 
 impl std::error::Error for DeleteObjectConditionError {}
+
+fn validate_delete_etag_value(value: &str) -> Result<(), DeleteObjectConditionError> {
+    if !value.trim().is_empty() && value != "*" && !value.contains('"') {
+        Ok(())
+    } else {
+        Err(DeleteObjectConditionError::InvalidEtag)
+    }
+}
+
+fn etag_condition_matches(condition: &DeleteObjectEtagCondition, object_etag: &str) -> bool {
+    match condition {
+        DeleteObjectEtagCondition::Exists => true,
+        DeleteObjectEtagCondition::MatchEtag(expected) => {
+            let object_etag = object_etag
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(object_etag);
+            validate_delete_etag_value(expected).is_ok() && expected == object_etag
+        }
+    }
+}
 
 impl DeleteObjectCondition {
     pub fn parse(value: &str) -> Result<Self, DeleteObjectConditionError> {
@@ -240,17 +276,81 @@ impl DeleteObjectCondition {
         }
     }
 
+    /// Construct a conditional bulk-delete precondition from optional ETag,
+    /// LastModifiedTime (Unix seconds), and Size fields.
+    pub fn from_parts(
+        etag: Option<&str>,
+        last_modified_time: Option<i64>,
+        size: Option<i64>,
+    ) -> Result<Option<Self>, DeleteObjectConditionError> {
+        if let Some(size) = size
+            && size < 0
+        {
+            return Err(DeleteObjectConditionError::InvalidSize);
+        }
+        let parsed_etag = match etag {
+            Some(raw) => match Self::parse(raw)? {
+                Self::Exists => Some(DeleteObjectEtagCondition::Exists),
+                Self::MatchEtag(value) => Some(DeleteObjectEtagCondition::MatchEtag(value)),
+                Self::Match { .. } => unreachable!("parse only returns Exists or MatchEtag"),
+            },
+            None => None,
+        };
+        match (parsed_etag, last_modified_time, size) {
+            (None, None, None) => Ok(None),
+            (Some(DeleteObjectEtagCondition::Exists), None, None) => Ok(Some(Self::Exists)),
+            (Some(DeleteObjectEtagCondition::MatchEtag(value)), None, None) => Ok(Some(Self::MatchEtag(value))),
+            (etag, last_modified_time, size) => Ok(Some(Self::Match {
+                etag,
+                last_modified_time,
+                size,
+            })),
+        }
+    }
+
     /// Reject malformed values constructed directly or decoded from a peer.
     pub fn validate(&self) -> Result<(), DeleteObjectConditionError> {
         match self {
             Self::Exists => Ok(()),
-            Self::MatchEtag(value) if !value.trim().is_empty() && value != "*" && !value.contains('"') => Ok(()),
-            Self::MatchEtag(_) => Err(DeleteObjectConditionError::InvalidEtag),
+            Self::MatchEtag(value) => validate_delete_etag_value(value),
+            Self::Match {
+                etag,
+                last_modified_time,
+                size,
+            } => {
+                if etag.is_none() && last_modified_time.is_none() && size.is_none() {
+                    return Err(DeleteObjectConditionError::EmptyCondition);
+                }
+                if let Some(DeleteObjectEtagCondition::MatchEtag(value)) = etag {
+                    validate_delete_etag_value(value)?;
+                }
+                if let Some(size) = size
+                    && *size < 0
+                {
+                    return Err(DeleteObjectConditionError::InvalidSize);
+                }
+                Ok(())
+            }
         }
     }
 
     pub fn requires_read_permission(&self) -> bool {
-        matches!(self, Self::MatchEtag(_))
+        match self {
+            Self::Exists => false,
+            Self::MatchEtag(_) => true,
+            Self::Match {
+                etag,
+                last_modified_time,
+                size,
+            } => matches!(etag, Some(DeleteObjectEtagCondition::MatchEtag(_))) || last_modified_time.is_some() || size.is_some(),
+        }
+    }
+
+    pub fn expected_size(&self) -> Option<i64> {
+        match self {
+            Self::Match { size, .. } => *size,
+            Self::Exists | Self::MatchEtag(_) => None,
+        }
     }
 
     /// The caller must separately require a live, existing object.
@@ -258,11 +358,38 @@ impl DeleteObjectCondition {
         match self {
             Self::Exists => true,
             Self::MatchEtag(expected) => {
-                let object_etag = object_etag
-                    .strip_prefix('"')
-                    .and_then(|value| value.strip_suffix('"'))
-                    .unwrap_or(object_etag);
-                self.validate().is_ok() && expected == object_etag
+                etag_condition_matches(&DeleteObjectEtagCondition::MatchEtag(expected.clone()), object_etag)
+            }
+            Self::Match {
+                etag,
+                last_modified_time: None,
+                size: None,
+            } => self.validate().is_ok() && etag.as_ref().is_none_or(|cond| etag_condition_matches(cond, object_etag)),
+            Self::Match { .. } => false,
+        }
+    }
+
+    /// Match all configured current-object preconditions atomically against the
+    /// live object's ETag, Last-Modified timestamp (second precision), and actual size.
+    pub fn matches_object(&self, object_etag: &str, mod_time: Option<OffsetDateTime>, actual_size: Option<i64>) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        match self {
+            Self::Exists => true,
+            Self::MatchEtag(expected) => {
+                etag_condition_matches(&DeleteObjectEtagCondition::MatchEtag(expected.clone()), object_etag)
+            }
+            Self::Match {
+                etag,
+                last_modified_time,
+                size,
+            } => {
+                let etag_ok = etag.as_ref().is_none_or(|cond| etag_condition_matches(cond, object_etag));
+                let mtime_ok = last_modified_time
+                    .is_none_or(|expected_secs| mod_time.is_some_and(|actual| actual.unix_timestamp() == expected_secs));
+                let size_ok = size.is_none_or(|expected_size| actual_size == Some(expected_size));
+                etag_ok && mtime_ok && size_ok
             }
         }
     }
@@ -803,11 +930,52 @@ impl fmt::Display for HTTPRangeError {
 
 impl std::error::Error for HTTPRangeError {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HTTPRangeSpec {
     pub is_suffix_length: bool,
     pub start: i64,
     pub end: i64,
+}
+
+/// Byte slice for a single multipart part addressed by `partNumber`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartSlice {
+    /// The addressed part exists and contains zero bytes (served as `200 OK`,
+    /// `Content-Length: 0`, without a `Content-Range` header).
+    Empty,
+    /// The addressed part exists and covers a non-empty inclusive byte range.
+    Range(HTTPRangeSpec),
+}
+
+impl PartSlice {
+    /// Resolve a requested `part_number` against `(part_number, part_size)` pairs
+    /// by matching the part's actual number while summing preceding part sizes.
+    pub fn from_numbered_parts(part_number: usize, parts: impl IntoIterator<Item = (usize, i64)>) -> Option<Self> {
+        if part_number == 0 {
+            return None;
+        }
+
+        let mut offset = 0_i64;
+        for (number, part_size) in parts {
+            if part_size < 0 {
+                return None;
+            }
+            if number == part_number {
+                if part_size == 0 {
+                    return Some(Self::Empty);
+                }
+                let end = offset.checked_add(part_size)?.checked_sub(1)?;
+                return Some(Self::Range(HTTPRangeSpec {
+                    is_suffix_length: false,
+                    start: offset,
+                    end,
+                }));
+            }
+            offset = offset.checked_add(part_size)?;
+        }
+
+        None
+    }
 }
 
 impl HTTPRangeSpec {
@@ -821,8 +989,15 @@ impl HTTPRangeSpec {
         let mut parts = part_sizes.into_iter();
         for _ in 0..part_number {
             let part_size = parts.next()?;
+            if part_size < 0 {
+                return None;
+            }
             start = end.checked_add(1)?;
             end = start.checked_add(part_size)?.checked_sub(1)?;
+        }
+
+        if start > end {
+            return None;
         }
 
         Some(Self {
@@ -1397,5 +1572,69 @@ mod tests {
         };
         assert_eq!(full_max.get_length(i64::MAX).unwrap(), i64::MAX);
         assert_eq!(full_max.get_offset_length(i64::MAX).unwrap(), (0, i64::MAX));
+    }
+
+    #[test]
+    fn part_slice_resolves_sparse_parts_and_zero_byte_tail_parts() {
+        let sparse = [(2, 10), (5, 0)];
+        assert_eq!(
+            PartSlice::from_numbered_parts(2, sparse),
+            Some(PartSlice::Range(HTTPRangeSpec {
+                is_suffix_length: false,
+                start: 0,
+                end: 9,
+            }))
+        );
+        assert_eq!(PartSlice::from_numbered_parts(5, sparse), Some(PartSlice::Empty));
+        for missing in [0, 1, 3, 4, 6] {
+            assert_eq!(PartSlice::from_numbered_parts(missing, sparse), None, "missing part {missing}");
+        }
+
+        let multi = [(2, 10), (4, 0), (7, 5)];
+        assert_eq!(
+            PartSlice::from_numbered_parts(7, multi),
+            Some(PartSlice::Range(HTTPRangeSpec {
+                is_suffix_length: false,
+                start: 10,
+                end: 14,
+            }))
+        );
+        assert_eq!(PartSlice::from_numbered_parts(4, multi), Some(PartSlice::Empty));
+        assert_eq!(PartSlice::from_numbered_parts(2, [(2, -1)]), None);
+    }
+
+    #[test]
+    fn delete_object_condition_supports_size_and_last_modified_time() {
+        let ts = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let size_only = DeleteObjectCondition::from_parts(None, None, Some(42))
+            .expect("valid size condition")
+            .expect("present condition");
+        assert!(size_only.requires_read_permission());
+        assert_eq!(size_only.expected_size(), Some(42));
+        assert!(size_only.matches_object("etag-1", Some(ts), Some(42)));
+        assert!(!size_only.matches_object("etag-1", Some(ts), Some(41)));
+        assert!(!size_only.matches_object("etag-1", Some(ts), None));
+
+        let mtime_only = DeleteObjectCondition::from_parts(None, Some(1_700_000_000), None)
+            .expect("valid mtime condition")
+            .expect("present condition");
+        assert!(mtime_only.requires_read_permission());
+        assert!(mtime_only.matches_object("etag-1", Some(ts + time::Duration::milliseconds(900)), Some(0)));
+        assert!(!mtime_only.matches_object("etag-1", Some(ts + time::Duration::seconds(1)), Some(0)));
+        assert!(!mtime_only.matches_object("etag-1", None, Some(0)));
+
+        let combined = DeleteObjectCondition::from_parts(Some("\"etag-1\""), Some(1_700_000_000), Some(42))
+            .expect("combined condition")
+            .expect("present");
+        assert!(combined.requires_read_permission());
+        assert!(combined.matches_object("etag-1", Some(ts), Some(42)));
+        assert!(!combined.matches_object("etag-2", Some(ts), Some(42)));
+        assert!(!combined.matches_object("etag-1", Some(ts), Some(43)));
+
+        assert_eq!(
+            DeleteObjectCondition::from_parts(None, None, Some(-1)),
+            Err(DeleteObjectConditionError::InvalidSize)
+        );
+        assert_eq!(DeleteObjectCondition::from_parts(None, None, None), Ok(None));
     }
 }

@@ -41,8 +41,55 @@ fn part_plaintext_size(part: &ObjectPartInfo) -> i64 {
     }
 }
 
+fn part_slice_from_object_info(oi: &ObjectInfo, part_number: usize) -> Option<PartSlice> {
+    if part_number == 0 {
+        return None;
+    }
+
+    if oi.parts.is_empty() {
+        if part_number != 1 {
+            return None;
+        }
+        let total_size = oi.get_actual_size().ok().unwrap_or(oi.size);
+        if total_size < 0 {
+            return None;
+        }
+        if total_size == 0 {
+            return Some(PartSlice::Empty);
+        }
+        return Some(PartSlice::Range(HTTPRangeSpec {
+            is_suffix_length: false,
+            start: 0,
+            end: total_size - 1,
+        }));
+    }
+
+    let exact_actual_sizes = oi.get_actual_size().ok().is_some_and(|recorded_total| {
+        oi.parts
+            .iter()
+            .try_fold(0_i64, |acc, part| (part.actual_size >= 0).then_some(part.actual_size)?.checked_add(acc))
+            == Some(recorded_total)
+    });
+
+    PartSlice::from_numbered_parts(
+        part_number,
+        oi.parts.iter().map(|part| {
+            let size = if exact_actual_sizes {
+                part.actual_size
+            } else {
+                part_plaintext_size(part)
+            };
+            (part.number, size)
+        }),
+    )
+}
+
+#[cfg(test)]
 fn http_range_spec_from_object_info(oi: &ObjectInfo, part_number: usize) -> Option<HTTPRangeSpec> {
-    HTTPRangeSpec::from_part_sizes(oi.size, part_number, oi.parts.iter().map(part_plaintext_size))
+    match part_slice_from_object_info(oi, part_number) {
+        Some(PartSlice::Range(range)) => Some(range),
+        Some(PartSlice::Empty) | None => None,
+    }
 }
 
 /// A restore read forces `ReadPlan::build` down the `Plain` branch, so it
@@ -548,6 +595,7 @@ impl AsyncRead for ConditionStoppedBody {
 }
 
 enum ReadTransform {
+    Empty,
     // Written but never read by production code: the enclosing struct already
     // carries the same pair as `storage_offset`/`storage_length`. They survive
     // as the read plan's test-visible record — four tests assert them by
@@ -557,7 +605,10 @@ enum ReadTransform {
         dead_code,
         reason = "asserted by literal pattern in this file's read-plan tests (backlog#1823)"
     )]
-    Plain { visible_offset: usize, visible_length: i64 },
+    Plain {
+        visible_offset: usize,
+        visible_length: i64,
+    },
     Compressed {
         algorithm: CompressionAlgorithm,
         backend: crate::io_support::rio::ReadCompressionBackend,
@@ -645,6 +696,7 @@ impl ReadPlan {
     ) -> Result<Self> {
         let resolver = opts.read_encryption_resolver.as_deref().or(resolver);
         let mut rs = rs;
+        let mut empty_part = false;
         // A part number addresses the object's PLAINTEXT bytes. A restore read
         // serves the stored representation instead (see
         // [`restore_request_active`]), where that synthesized range would be
@@ -657,10 +709,22 @@ impl ReadPlan {
             && rs.is_none()
             && !restore_request_active(opts)
         {
-            rs = http_range_spec_from_object_info(oi, part_number);
+            match part_slice_from_object_info(oi, part_number) {
+                Some(PartSlice::Range(range)) => rs = Some(range),
+                Some(PartSlice::Empty) => empty_part = true,
+                None => return Err(Error::InvalidPartNumber(part_number)),
+            }
         }
 
         if opts.raw_data_movement_read {
+            if empty_part {
+                return Ok(Self {
+                    storage_offset: 0,
+                    storage_length: 0,
+                    object_size: 0,
+                    transform: ReadTransform::Empty,
+                });
+            }
             let (visible_offset, visible_length) = if let Some(rs) = rs {
                 rs.get_offset_length(oi.size)?
             } else {
@@ -684,6 +748,15 @@ impl ReadPlan {
         if restore_request_active(opts) {
             is_encrypted = false;
             is_compressed = false;
+        }
+
+        if empty_part && !is_encrypted {
+            return Ok(Self {
+                storage_offset: 0,
+                storage_length: 0,
+                object_size: 0,
+                transform: ReadTransform::Empty,
+            });
         }
 
         if is_compressed && !is_encrypted {
@@ -741,6 +814,14 @@ impl ReadPlan {
                     ))
                 })?;
             let material = resolved;
+            if empty_part {
+                return Ok(Self {
+                    storage_offset: 0,
+                    storage_length: 0,
+                    object_size: 0,
+                    transform: ReadTransform::Empty,
+                });
+            }
             let is_multipart = is_multipart_encrypted_object(oi, &material.mode);
             let recorded_plaintext_size = oi.encryption_original_size()?;
             let plaintext_size = encrypted_plaintext_size(oi, is_multipart, is_compressed, recorded_plaintext_size)?;
@@ -830,6 +911,16 @@ impl ReadPlan {
         oi: &ObjectInfo,
     ) -> Result<(GetObjectReader, usize, i64)> {
         match self.transform {
+            ReadTransform::Empty => Ok((
+                GetObjectReader {
+                    stream: Box::new(tokio::io::empty()),
+                    object_info: oi.clone(),
+                    buffered_body: None,
+                    body_source: GetObjectBodySource::Unprobed,
+                },
+                0,
+                0,
+            )),
             ReadTransform::Plain { .. } => Ok((
                 GetObjectReader {
                     stream: reader,
@@ -4037,6 +4128,73 @@ mod tests {
             .read_to_end(&mut body)
             .await
             .expect_err("a lying frame-layout marker must fail closed, not serve plaintext");
+    }
+
+    #[tokio::test]
+    async fn read_plan_resolves_sparse_parts_and_zero_byte_tail_part() {
+        let payload = b"part-2-ten";
+        let object_info = ObjectInfo {
+            bucket: "test-bucket".to_string(),
+            name: "sparse-zero-tail".to_string(),
+            size: payload.len() as i64,
+            etag: Some("d41d8cd98f00b204e9800998ecf8427e-2".to_string()),
+            parts: Arc::new(vec![
+                ObjectPartInfo {
+                    number: 2,
+                    size: payload.len(),
+                    actual_size: payload.len() as i64,
+                    ..Default::default()
+                },
+                ObjectPartInfo {
+                    number: 5,
+                    size: 0,
+                    actual_size: 0,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let opts_part2 = ObjectOptions {
+            part_number: Some(2),
+            ..Default::default()
+        };
+        let plan_part2 = ReadPlan::build(None, &object_info, &opts_part2, &HeaderMap::new())
+            .await
+            .expect("sparse part 2 must build a valid read plan");
+        assert_eq!(plan_part2.storage_offset(), 0);
+        assert_eq!(plan_part2.storage_length(), payload.len() as i64);
+
+        let opts_part5 = ObjectOptions {
+            part_number: Some(5),
+            ..Default::default()
+        };
+        let plan_part5 = ReadPlan::build(None, &object_info, &opts_part5, &HeaderMap::new())
+            .await
+            .expect("0-byte tail part 5 must build an empty read plan");
+        assert_eq!(plan_part5.storage_offset(), 0);
+        assert_eq!(plan_part5.storage_length(), 0);
+        let mut reader = plan_part5
+            .into_object_reader(Box::new(Cursor::new(payload.to_vec())), &object_info)
+            .expect("0-byte tail part must open an empty reader");
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.expect("read 0-byte part");
+        assert!(out.is_empty(), "0-byte tail part must yield 0 bytes, got {:?}", out);
+
+        for missing in [1, 3, 4, 6] {
+            let opts = ObjectOptions {
+                part_number: Some(missing),
+                ..Default::default()
+            };
+            let err = ReadPlan::build(None, &object_info, &opts, &HeaderMap::new())
+                .await
+                .err()
+                .expect("missing sparse part must be rejected");
+            assert!(
+                matches!(err, Error::InvalidPartNumber(n) if n == missing),
+                "missing part {missing} must return InvalidPartNumber, got {err:?}"
+            );
+        }
     }
 }
 

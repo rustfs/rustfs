@@ -24,11 +24,186 @@ use rustfs_credentials::Credentials;
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{EventName, S3Error, S3ErrorCode, S3Result};
 use rustfs_utils::http::headers::{AMZ_REQUEST_ID, REQUEST_ID_HEADER};
+use serial_test::serial;
 use std::sync::Arc;
 use temp_env::{async_with_vars, with_vars};
 
+// Delivery and detached-mutation trackers are process-global; keep these tests
+// serial so one test's pending task cannot disturb another test's drain.
+
+#[tokio::test]
+#[serial]
+async fn delivery_drain_waits_for_spawned_deliveries_and_times_out() {
+    assert!(
+        super::drain_background_deliveries(std::time::Duration::from_secs(5)).await,
+        "prior serial deliveries must drain before the test starts"
+    );
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    super::spawn_delivery(async move {
+        let _ = started_tx.send(());
+        release_rx.await.expect("test releases the delivery task");
+    });
+    started_rx.await.expect("delivery task starts");
+    assert!(super::in_flight_delivery_tasks() >= 1);
+    assert!(
+        !super::drain_background_deliveries(std::time::Duration::from_millis(20)).await,
+        "a pending delivery task must keep the drain waiting until the deadline"
+    );
+    release_tx.send(()).expect("release delivery task");
+    assert!(
+        super::drain_background_deliveries(std::time::Duration::from_secs(1)).await,
+        "the drain completes after all spawned deliveries finish"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn delivery_drain_ignores_long_running_background_jobs() {
+    assert!(
+        super::drain_background_deliveries(std::time::Duration::from_secs(5)).await,
+        "prior serial deliveries must drain before the test starts"
+    );
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    super::spawn_background(async move {
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        let _ = done_tx.send(());
+    });
+    started_rx.await.expect("long-running background job starts");
+    assert_eq!(
+        super::in_flight_delivery_tasks(),
+        0,
+        "a long-running background job must not be counted as an audit/notification delivery"
+    );
+    assert!(
+        super::drain_background_deliveries(std::time::Duration::from_millis(20)).await,
+        "an untracked long-running job must not stall the delivery drain"
+    );
+    assert!(matches!(done_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    release_tx.send(()).expect("release long-running background job");
+    done_rx.await.expect("long-running background job finishes");
+}
+
+#[tokio::test]
+#[serial]
+async fn detached_mutation_owner_drain_waits_for_owners_and_times_out() {
+    assert!(
+        super::drain_detached_mutation_owners(std::time::Duration::from_secs(5)).await,
+        "prior serial mutation owners must drain before the test starts"
+    );
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let owner = super::spawn_detached_mutation_owner(async move {
+        let _ = started_tx.send(());
+        release_rx.await.expect("test releases the mutation owner");
+    });
+    started_rx.await.expect("mutation owner starts");
+    assert!(
+        !super::drain_detached_mutation_owners(std::time::Duration::from_millis(20)).await,
+        "a pending mutation owner must keep the drain waiting until the deadline"
+    );
+    release_tx.send(()).expect("release mutation owner");
+    owner.await.expect("mutation owner completes");
+    assert!(
+        super::drain_detached_mutation_owners(std::time::Duration::from_secs(1)).await,
+        "the drain completes after every mutation owner finishes"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn delivery_and_detached_mutation_drains_release_panicking_and_aborted_guards() {
+    assert!(
+        super::drain_background_deliveries(std::time::Duration::from_secs(5)).await,
+        "prior serial deliveries must drain before the test starts"
+    );
+    assert!(
+        super::drain_detached_mutation_owners(std::time::Duration::from_secs(5)).await,
+        "prior serial mutation owners must drain before the test starts"
+    );
+
+    super::spawn_delivery(async {
+        panic!("injected tracked delivery panic");
+    });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_background_deliveries(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("panicking delivery must release its guard"),
+        "panicking tracked delivery must not wedge the delivery drain"
+    );
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let guard: super::BackgroundTaskGuard<'static> = super::DELIVERY_TASKS.enter();
+    let aborted_delivery = tokio::spawn(async move {
+        let _guard = guard;
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    started_rx.await.expect("aborted delivery task starts");
+    aborted_delivery.abort();
+    assert!(
+        aborted_delivery
+            .await
+            .expect_err("aborted delivery task must be cancelled")
+            .is_cancelled()
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_background_deliveries(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("aborted delivery must release its guard"),
+        "aborted tracked delivery must not wedge the delivery drain"
+    );
+
+    let panicked_owner = super::spawn_detached_mutation_owner(async {
+        panic!("injected detached mutation owner panic");
+    });
+    assert!(panicked_owner.await.expect_err("mutation owner panics").is_panic());
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_detached_mutation_owners(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("panicking mutation owner must release its guard"),
+        "panicking mutation owner must not wedge the owner drain"
+    );
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let aborted_owner = super::spawn_detached_mutation_owner(async move {
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    started_rx.await.expect("aborted mutation owner starts");
+    aborted_owner.abort();
+    assert!(
+        aborted_owner
+            .await
+            .expect_err("aborted mutation owner must be cancelled")
+            .is_cancelled()
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drain_detached_mutation_owners(std::time::Duration::from_secs(5))
+        )
+        .await
+        .expect("aborted mutation owner must release its guard"),
+        "aborted mutation owner must not wedge the owner drain"
+    );
+}
+
 #[cfg(feature = "diagnostic-read-version-caller")]
 #[tokio::test]
+#[serial]
 async fn diagnostic_background_tasks_keep_existing_entry_across_nested_spawns() {
     use super::ecstore_diagnostic::{ReadVersionEntrySource, current_read_version_entry_source, with_read_version_entry};
     use rustfs_io_metrics::s3_http_metrics::{
@@ -81,6 +256,7 @@ async fn diagnostic_background_tasks_keep_existing_entry_across_nested_spawns() 
 }
 
 #[tokio::test]
+#[serial]
 async fn owned_mutation_keeps_keystone_context_and_audits_panics_as_failure() {
     let bucket = "owned-mutation-panic";
     let probe = super::MutationCompletionProbe::install(bucket);
@@ -115,6 +291,7 @@ async fn owned_mutation_keeps_keystone_context_and_audits_panics_as_failure() {
 
 #[cfg(feature = "diagnostic-read-version-caller")]
 #[test]
+#[serial]
 fn diagnostic_background_tasks_keep_existing_entry_on_fallback_thread() {
     use super::ecstore_diagnostic::{ReadVersionEntrySource, current_read_version_entry_source, with_read_version_entry};
     use rustfs_io_metrics::s3_http_metrics::{
@@ -152,6 +329,7 @@ fn diagnostic_background_tasks_keep_existing_entry_on_fallback_thread() {
 }
 
 #[tokio::test]
+#[serial]
 async fn background_tasks_keep_operation_after_parent_scope_ends() {
     use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, current_s3_http_operation_name, observe_s3_http_operation};
 
@@ -187,6 +365,7 @@ async fn background_tasks_keep_operation_after_parent_scope_ends() {
 }
 
 #[test]
+#[serial]
 fn background_tasks_keep_operation_on_fallback_thread() {
     use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, current_s3_http_operation_name, observe_s3_http_operation};
 
@@ -213,6 +392,7 @@ fn background_tasks_keep_operation_on_fallback_thread() {
 }
 
 #[test]
+#[serial]
 fn notification_view_uses_the_generation_validated_for_deferred_deletes() {
     let ordinary = uuid::Uuid::new_v4();
     let deleted = uuid::Uuid::new_v4();
@@ -294,6 +474,7 @@ fn request(_method: Method, uri: Uri, configure: impl FnOnce(&mut HeaderMap, &mu
 }
 
 #[tokio::test]
+#[serial]
 async fn trusted_operation_audit_tags_survive_completion_and_early_drop() {
     use super::MutationCompletionProbe;
     use std::collections::HashMap;
@@ -332,6 +513,7 @@ async fn trusted_operation_audit_tags_survive_completion_and_early_drop() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_uses_req_info_for_notification_context() {
     with_vars(
         [
@@ -375,6 +557,7 @@ fn operation_helper_uses_req_info_for_notification_context() {
 /// Operations without a notification event still produce an audit entry, and the
 /// audit-only constructor never builds a notification event, even with notify on.
 #[test]
+#[serial]
 fn audit_only_helper_audits_operations_without_a_notification_event() {
     with_vars(
         [
@@ -440,6 +623,7 @@ fn audit_only_helper_audits_operations_without_a_notification_event() {
 
 /// With audit off, the audit-only helper does no work: it is the disabled helper.
 #[test]
+#[serial]
 fn audit_only_helper_is_disabled_when_audit_is_off() {
     with_vars(
         [
@@ -462,6 +646,7 @@ fn audit_only_helper_is_disabled_when_audit_is_off() {
 /// A failed audit-only operation is audited with a failure status, the error message and
 /// the error's status code.
 #[test]
+#[serial]
 fn audit_only_helper_records_failure_status_and_error() {
     with_vars(
         [
@@ -488,6 +673,7 @@ fn audit_only_helper_records_failure_status_and_error() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_audits_the_authenticated_request_identity() {
     with_vars(
         [
@@ -591,6 +777,7 @@ fn oidc_audit_credentials(issuer: Option<&str>) -> Credentials {
 }
 
 #[test]
+#[serial]
 fn operation_helper_preserves_oidc_audit_identity_without_sensitive_claims() {
     with_vars(
         [
@@ -660,6 +847,7 @@ fn operation_helper_preserves_oidc_audit_identity_without_sensitive_claims() {
 }
 
 #[test]
+#[serial]
 fn authorization_denial_preserves_oidc_audit_identity() {
     use rustfs_policy::policy::action::{Action, S3Action};
 
@@ -698,6 +886,7 @@ fn authorization_denial_preserves_oidc_audit_identity() {
 }
 
 #[test]
+#[serial]
 fn request_audit_identity_omits_non_oidc_and_empty_claims() {
     for (key, value, expected_oidc) in [
         (rustfs_iam::sys::OIDC_ISSUER_CLAIM, serde_json::json!(""), true),
@@ -736,6 +925,7 @@ fn request_audit_identity_omits_non_oidc_and_empty_claims() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_audits_verified_client_addresses() {
     use rustfs_trusted_proxies::{ClientInfo, ValidationMode};
     use std::net::SocketAddr;
@@ -796,6 +986,7 @@ fn operation_helper_audits_verified_client_addresses() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_adds_objects_to_audit_details() {
     with_vars(
         [
@@ -836,6 +1027,7 @@ fn operation_helper_adds_objects_to_audit_details() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_initializes_audit_api_details_before_completion() {
     with_vars(
         [
@@ -863,6 +1055,7 @@ fn operation_helper_initializes_audit_api_details_before_completion() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_complete_records_failed_status_code() {
     with_vars(
         [
@@ -891,6 +1084,7 @@ fn operation_helper_complete_records_failed_status_code() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_prioritizes_request_context_for_request_id() {
     with_vars(
         [
@@ -946,6 +1140,7 @@ fn operation_helper_prioritizes_request_context_for_request_id() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_reuses_generated_context_when_headers_absent() {
     with_vars(
         [
@@ -988,6 +1183,7 @@ fn operation_helper_reuses_generated_context_when_headers_absent() {
 }
 
 #[test]
+#[serial]
 fn operation_helper_returns_disabled_when_both_switches_off() {
     with_vars(
         [
@@ -1017,6 +1213,7 @@ fn operation_helper_returns_disabled_when_both_switches_off() {
 }
 
 #[tokio::test]
+#[serial]
 async fn operation_helper_omits_kms_tags_for_requests_that_used_no_sse() {
     async_with_vars(
         [

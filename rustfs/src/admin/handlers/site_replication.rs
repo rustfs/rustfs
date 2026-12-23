@@ -16,9 +16,9 @@ use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
-    current_deployment_id, current_iam_handle, current_object_store_handle, current_oidc_config_query, current_region,
-    current_replication_pool_handle, current_replication_stats_handle, current_server_config, current_token_signing_key,
-    object_store_from_envelope,
+    app_context_from_envelope, current_deployment_id, current_iam_handle, current_object_store_handle, current_oidc_config_query,
+    current_region, current_replication_pool_handle, current_replication_stats_handle, current_server_config,
+    current_token_signing_key, object_store_from_envelope,
 };
 use crate::admin::storage_api::bucket::metadata::{
     BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_POLICY_CONFIG, BUCKET_QUOTA_CONFIG_FILE, BUCKET_REPLICATION_CONFIG,
@@ -8287,6 +8287,14 @@ fn purge_deleted_bucket_result(result: Result<(), StorageError>) -> S3Result<()>
     }
 }
 
+async fn finalize_site_replication_bucket_delete(bucket: &str, envelope: &crate::app::RequestEnvelope) {
+    let cache_adapter =
+        crate::app::runtime_sources::current_object_data_cache_for_context(app_context_from_envelope(envelope).as_deref());
+    let _ = crate::app::object_data_cache::invalidate_object_data_cache_bucket_after_delete(&cache_adapter, bucket).await;
+    rustfs_scanner::record_scanner_maintenance_change(bucket);
+    crate::app::bucket_usecase::notify_bucket_metadata_delete(bucket.to_owned(), envelope.request_context().cloned());
+}
+
 pub struct SRPeerBucketOpsHandler {}
 
 #[async_trait::async_trait]
@@ -8369,6 +8377,7 @@ impl Operation for SRPeerBucketOpsHandler {
                     )
                     .await
                     .map_err(ApiError::from)?;
+                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
             }
             "force-delete-bucket" => {
                 store
@@ -8382,6 +8391,7 @@ impl Operation for SRPeerBucketOpsHandler {
                     )
                     .await
                     .map_err(ApiError::from)?;
+                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
             }
             "purge-deleted-bucket" => {
                 purge_deleted_bucket_result(
@@ -8396,6 +8406,7 @@ impl Operation for SRPeerBucketOpsHandler {
                         )
                         .await,
                 )?;
+                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
             }
             _ => return Err(s3_error!(InvalidRequest, "unsupported site replication bucket operation")),
         }

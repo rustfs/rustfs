@@ -1275,6 +1275,16 @@ fn manual_transition_status_endpoint(job_id: Uuid) -> String {
     format!("{ADMIN_PREFIX}/v3/ilm/transition/jobs/{job_id}")
 }
 
+fn recovery_export_download_url(req: &AdminRequest, export_id: &str) -> String {
+    recovery_export_download_url_under(req.console_api_prefix(), export_id)
+}
+
+// The browser follows this URL directly. Only Console-listener requests carry the external API
+// prefix; the S3 listener serves the same route unprefixed.
+fn recovery_export_download_url_under(api_prefix: &str, export_id: &str) -> String {
+    format!("{api_prefix}{ADMIN_PREFIX}/v3/ilm/recovery/exports/{export_id}")
+}
+
 fn manual_transition_owner_id() -> &'static str {
     MANUAL_TRANSITION_OWNER_ID.get_or_init(|| Uuid::new_v4().to_string()).as_str()
 }
@@ -1866,7 +1876,7 @@ impl Operation for IlmRecoveryRecordMutationHandler {
                     .await
                     .map_err(map_recovery_export_error)?;
                 let response = IlmRecoveryExportCreateResponse {
-                    download_url: format!("{ADMIN_PREFIX}/v3/ilm/recovery/exports/{}", created.export_id),
+                    download_url: recovery_export_download_url(&req, &created.export_id),
                     outcome: if created.replayed { "replayed" } else { "created" },
                     export_id: created.export_id,
                     export_sha256: created.content_sha256,
@@ -2574,6 +2584,62 @@ mod tests {
         ] {
             assert!(parse_recovery_record_mutation_request(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn recovery_export_download_url_includes_console_api_prefix() {
+        assert_eq!(
+            recovery_export_download_url_under("", "export-id"),
+            "/rustfs/admin/v3/ilm/recovery/exports/export-id"
+        );
+        assert_eq!(
+            recovery_export_download_url_under("/tools/rustfs/api", "export-id"),
+            "/tools/rustfs/api/rustfs/admin/v3/ilm/recovery/exports/export-id"
+        );
+    }
+
+    #[test]
+    fn recovery_export_download_url_uses_console_api_prefix_only_on_console_listener() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_ILM_RECOVERY_EXPORT_CONSOLE_LISTENER_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "recovery_export_download_url_uses_console_api_prefix_only_on_console_listener",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated ILM recovery export URL prefix test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use crate::admin::operation::test_support::TestRequest;
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+        let s3_request = TestRequest::new(Method::POST, "/rustfs/admin/v3/ilm/recovery/records")
+            .console_enabled(false)
+            .build();
+        let console_request = TestRequest::new(Method::POST, "/rustfs/admin/v3/ilm/recovery/records")
+            .console_enabled(true)
+            .build();
+
+        assert_eq!(
+            recovery_export_download_url(&s3_request, "export-id"),
+            "/rustfs/admin/v3/ilm/recovery/exports/export-id"
+        );
+        assert_eq!(
+            recovery_export_download_url(&console_request, "export-id"),
+            "/tools/rustfs/api/rustfs/admin/v3/ilm/recovery/exports/export-id"
+        );
     }
 
     #[test]

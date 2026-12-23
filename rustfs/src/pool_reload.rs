@@ -42,7 +42,6 @@ use crate::storage_api::pool_reload::{
     has_decommission_target_fence_fleet_proof, read_config, save_config, storageclass, summarize_endpoint_pools,
     trigger_fleet_capability_probe_refresh,
 };
-use crate::storage_api::startup::storage::InstanceContext;
 use futures::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
@@ -6557,7 +6556,7 @@ pub(crate) fn reconcile_startup_maintenance_state<'a>(
 pub(crate) fn verify_startup_peer_topology_agreement_pre_store<'a>(
     slot: &'a Arc<ServerContextSlot>,
     endpoint_pools: &'a EndpointServerPools,
-    _instance_ctx: &'a Arc<InstanceContext>,
+    readiness: &'a rustfs_common::GlobalReadiness,
     shutdown_token: &'a CancellationToken,
 ) -> BoxFuture<'a, std::io::Result<StartupTopologyPlan>> {
     Box::pin(async move {
@@ -6692,6 +6691,9 @@ pub(crate) fn verify_startup_peer_topology_agreement_pre_store<'a>(
             }
 
             if local_is_strictly_new_pool {
+                // This node cannot serve S3 until an external expansion commit.
+                // Do not consume clients' timeouts waiting for operator action.
+                readiness.defer_startup_hold_until_storage_ready();
                 if !drift_errors.is_empty() {
                     warn!(
                         component = LOG_COMPONENT_POOL_RELOAD,

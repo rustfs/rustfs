@@ -91,6 +91,7 @@ pub use replication_pool::{
     read_durable_mrf_backlog, resync_start_conflict_id,
 };
 pub use replication_proxy::get_proxy_targets;
+pub(crate) use replication_queue_boundary::WORKER_MAX_LIMIT;
 pub use replication_queue_boundary::{
     DeletedObjectReplicationInfo, ReplicationBatchAdmission, ReplicationHealQueueResult, ReplicationOperation,
     ReplicationPriority, ReplicationQueueAdmission,
@@ -102,7 +103,7 @@ pub(crate) use replication_resyncer::{read_source_delete_marker, update_resync_s
 pub use replication_scanner_bridge::ReplicationScannerBridge;
 pub use replication_state::{ReplicationStats, RuntimeReplicationTargetBacklog};
 pub use replication_stats_boundary::{BucketReplicationStat, BucketReplicationStats, BucketStats, InQueueMetric, XferStats};
-pub use replication_storage_boundary::{ReplicationObjectIO, ReplicationStorage};
+pub use replication_storage_boundary::{ReplicationObjectIO, ReplicationStorage, ReplicationVersionHistory};
 pub use replication_target_boundary::SsecPassthroughCapability;
 pub use replication_target_boundary::VersionIdentityCapability;
 pub use replication_target_boundary::{ObjectLockIntegrity, object_lock_put_integrity};

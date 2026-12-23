@@ -105,6 +105,8 @@ Register the following HTTPS back-channel logout URI on the same IdP client as t
 https://rustfs.example.com/rustfs/admin/v3/oidc/backchannel-logout/default
 ```
 
+When using the Console listener with `RUSTFS_CONSOLE_API_PREFIX`, include that prefix before `/rustfs/admin` in the registered URI.
+
 The IdP must be able to reach this endpoint directly. Forward the POST body and Content-Type through the reverse proxy. Use a separate client registration per environment for independent audiences. RustFS checks the discovered issuer and applies the same audience rules to ID Tokens and Logout Tokens. The configured client ID must appear in `aud`, and every additional audience must be listed in `other_audiences`.
 
 The endpoint accepts one form field named `logout_token` in an `application/x-www-form-urlencoded` request of at most 32 KiB. It validates the signed [OpenID Connect Back-Channel Logout Token](https://openid.net/specs/openid-connect-backchannel-1_0.html#LogoutToken) against the provider's advertised asymmetric algorithms and JWKS. A successful or already completed logout returns HTTP 200. Invalid notifications and failed revocations return HTTP 400. Rate limiting returns HTTP 429. Retry delivery after temporary failures while the signed event is valid.

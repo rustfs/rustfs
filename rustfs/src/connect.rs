@@ -393,6 +393,7 @@ fn local_drive_path_from_endpoints(endpoint_pools: &EndpointServerPools) -> Opti
 pub(crate) fn enabled_build_features() -> Vec<String> {
     let mut features = Vec::new();
     for (enabled, name) in [
+        (cfg!(feature = "bucket-engines"), "bucket-engines"),
         (cfg!(feature = "connect-e2e-short-credentials"), "connect-e2e-short-credentials"),
         (cfg!(feature = "dial9"), "dial9"),
         (cfg!(feature = "e2e-test-hooks"), "e2e-test-hooks"),

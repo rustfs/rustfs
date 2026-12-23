@@ -31,6 +31,7 @@ use http::HeaderValue;
 use http::header::{CONTENT_TYPE, HOST};
 use jiff::{SignedDuration, Timestamp};
 use md5::{Digest as Md5Digest, Md5};
+use rustfs_rio::{Checksum, ChecksumType};
 use rustfs_s3_types::Body;
 use rustfs_signer::constants::UNSIGNED_PAYLOAD;
 use rustfs_signer::sign_v4;
@@ -314,6 +315,14 @@ async fn allow_anonymous_put_object(
     client: &aws_sdk_s3::Client,
     bucket: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    allow_anonymous_actions(client, bucket, &["s3:PutObject"]).await
+}
+
+async fn allow_anonymous_actions(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    actions: &[&str],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let policy_json = serde_json::json!({
         "Version": "2012-10-17",
         "Statement": [
@@ -321,7 +330,7 @@ async fn allow_anonymous_put_object(
                 "Sid": "AllowAnonymousPutObject",
                 "Effect": "Allow",
                 "Principal": "*",
-                "Action": ["s3:PutObject"],
+                "Action": actions,
                 "Resource": [format!("arn:aws:s3:::{}/*", bucket)]
             }
         ]
@@ -331,6 +340,17 @@ async fn allow_anonymous_put_object(
     client.put_bucket_policy().bucket(bucket).policy(policy_json).send().await?;
 
     Ok(())
+}
+
+async fn assert_post_object_absent(client: &aws_sdk_s3::Client, bucket: &str, key: &str) {
+    let missing = client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .expect_err("a rejected form must not store an object");
+    assert!(missing.as_service_error().is_some_and(|error| error.is_not_found()));
 }
 
 /// One rejected POST Object upload driven end-to-end (backlog#1838): starts a
@@ -357,7 +377,12 @@ async fn run_post_object_policy_case(
 
     let admin_client = env.create_s3_client();
     admin_client.create_bucket().bucket(bucket).send().await?;
-    allow_anonymous_put_object(&admin_client, bucket).await?;
+    // A missing action would reject the request before policy coverage is checked.
+    if form_fields.iter().any(|(name, _)| *name == "x-amz-tagging") {
+        allow_anonymous_actions(&admin_client, bucket, &["s3:PutObject", "s3:PutObjectTagging"]).await?;
+    } else {
+        allow_anonymous_put_object(&admin_client, bucket).await?;
+    }
 
     let policy = encode_post_policy(policy_conditions);
 
@@ -394,6 +419,7 @@ async fn run_post_object_policy_case(
         "[{case}] response should mention {expected_mention}, got: {response_body}"
     );
 
+    assert_post_object_absent(&admin_client, bucket, object_key).await;
     Ok(())
 }
 
@@ -589,12 +615,7 @@ async fn test_anonymous_post_object_rejects_fields_missing_from_policy_condition
     Ok(())
 }
 
-/// Table-driven fold of the seven `*_policy_mismatch` POST Object tests
-/// (backlog#1838 PR2). Every row keeps its original test's exact bucket, key,
-/// policy value, mismatched form value, file body, and expected error strings;
-/// the shared shape is: the policy pins the field to one exact value, the form
-/// sends a different one, and the upload must be rejected with 400
-/// InvalidPolicyDocument naming the field.
+/// An exact policy mismatch must identify the field in a 400 InvalidPolicyDocument response.
 #[tokio::test]
 async fn test_anonymous_post_object_rejects_exact_condition_policy_mismatches()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -667,28 +688,6 @@ async fn test_anonymous_post_object_rejects_exact_condition_policy_mismatches()
             b"post-policy-meta-uuid-mismatch",
             "<Code>InvalidPolicyDocument</Code>",
             "x-amz-meta-uuid",
-        ),
-        (
-            "sigv4-algorithm",
-            "anon-post-policy-sigv4-algorithm-mismatch",
-            "uploads/sigv4-algorithm-mismatch.txt",
-            "x-amz-algorithm",
-            "AWS4-HMAC-SHA256",
-            "incorrect",
-            b"post-policy-sigv4-algorithm-mismatch",
-            "<Code>InvalidPolicyDocument</Code>",
-            "x-amz-algorithm",
-        ),
-        (
-            "sigv4-credential",
-            "anon-post-policy-sigv4-credential-mismatch",
-            "uploads/sigv4-credential-mismatch.txt",
-            "x-amz-credential",
-            "KVGKMDUQ23TCZXTLTHLP/20160727/us-east-1/s3/aws4_request",
-            "incorrect",
-            b"post-policy-sigv4-credential-mismatch",
-            "<Code>InvalidPolicyDocument</Code>",
-            "x-amz-credential",
         ),
         (
             "cache-control",
@@ -792,6 +791,53 @@ async fn test_anonymous_post_object_rejects_exact_condition_policy_mismatches()
         .await?;
     }
 
+    Ok(())
+}
+
+/// A credential or algorithm without a signature is incomplete authentication.
+/// Matching the policy must not turn it into an anonymous upload.
+#[tokio::test]
+async fn test_anonymous_post_object_rejects_partial_sigv4_before_policy_checks()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_logging();
+    for (case, bucket, key, field, pinned, body) in [
+        (
+            "sigv4-algorithm",
+            "anon-post-policy-sigv4-algorithm-mismatch",
+            "uploads/sigv4-algorithm-mismatch.txt",
+            "x-amz-algorithm",
+            "AWS4-HMAC-SHA256",
+            b"post-policy-sigv4-algorithm-mismatch".as_slice(),
+        ),
+        (
+            "sigv4-credential",
+            "anon-post-policy-sigv4-credential-mismatch",
+            "uploads/sigv4-credential-mismatch.txt",
+            "x-amz-credential",
+            "KVGKMDUQ23TCZXTLTHLP/20160727/us-east-1/s3/aws4_request",
+            b"post-policy-sigv4-credential-mismatch".as_slice(),
+        ),
+    ] {
+        for submitted in ["incorrect", pinned] {
+            run_post_object_policy_case(
+                bucket,
+                key,
+                vec![
+                    serde_json::json!({ "bucket": bucket }),
+                    serde_json::json!({ "key": key }),
+                    serde_json::json!({ (field): pinned }),
+                    serde_json::json!(["content-length-range", 0, 1024]),
+                ],
+                &[(field, submitted)],
+                body,
+                reqwest::StatusCode::FORBIDDEN,
+                "<Code>AccessDenied</Code>",
+                "missing post signature",
+                case,
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1695,40 +1741,75 @@ async fn test_anonymous_post_object_rejects_sse_kms() -> Result<(), Box<dyn std:
     env.start_rustfs_server(vec![]).await?;
 
     let bucket = "anon-post-sse-kms";
-    let object_key = "post-sse-kms-object.txt";
-
     let admin_client = env.create_s3_client();
     admin_client.create_bucket().bucket(bucket).send().await?;
     allow_anonymous_put_object(&admin_client, bucket).await?;
 
-    let post_form = reqwest::multipart::Form::new()
-        .text("key", object_key.to_string())
-        .text("x-amz-server-side-encryption", "aws:kms")
-        .part(
+    const ALGORITHM: &str = "x-amz-server-side-encryption";
+    const KEY_ID: &str = "x-amz-server-side-encryption-aws-kms-key-id";
+    const CONTEXT: &str = "x-amz-server-side-encryption-context";
+    const BUCKET_KEY: &str = "x-amz-server-side-encryption-bucket-key-enabled";
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], reqwest::StatusCode);
+    let cases: &[Case<'_>] = &[
+        ("post-sse-kms-object.txt", &[(ALGORITHM, "aws:kms")], reqwest::StatusCode::NOT_IMPLEMENTED),
+        (
+            "valid-context",
+            &[(ALGORITHM, "aws:kms"), (CONTEXT, "e30=")],
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+        ),
+        ("dsse", &[(ALGORITHM, "aws:kms:dsse")], reqwest::StatusCode::NOT_IMPLEMENTED),
+        (
+            "dsse-context",
+            &[(ALGORITHM, "aws:kms:dsse"), (CONTEXT, "e30=")],
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+        ),
+        ("empty-key", &[(ALGORITHM, "aws:kms"), (KEY_ID, "")], reqwest::StatusCode::BAD_REQUEST),
+        ("uppercase", &[(ALGORITHM, "AWS:KMS")], reqwest::StatusCode::BAD_REQUEST),
+        ("key-only", &[(KEY_ID, "test-key")], reqwest::StatusCode::BAD_REQUEST),
+        ("context-only", &[(CONTEXT, "e30=")], reqwest::StatusCode::BAD_REQUEST),
+        ("bucket-key-only", &[(BUCKET_KEY, "true")], reqwest::StatusCode::BAD_REQUEST),
+        (
+            "wrong-algorithm",
+            &[(ALGORITHM, "AES256"), (KEY_ID, "test-key")],
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        (
+            "context-with-aes",
+            &[(ALGORITHM, "AES256"), (CONTEXT, "e30=")],
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        ("bad-base64", &[(ALGORITHM, "aws:kms"), (CONTEXT, "!")], reqwest::StatusCode::BAD_REQUEST),
+        ("bad-json", &[(ALGORITHM, "aws:kms"), (CONTEXT, "W10=")], reqwest::StatusCode::BAD_REQUEST),
+    ];
+    let client = local_http_client();
+    for &(key, fields, expected) in cases {
+        let mut form = reqwest::multipart::Form::new().text("key", key);
+        for &(name, value) in fields {
+            form = form.text(name.to_owned(), value.to_owned());
+        }
+        let form = form.part(
             "file",
             reqwest::multipart::Part::bytes(b"post-sse-kms-body".to_vec())
                 .file_name("upload.txt")
                 .mime_str("text/plain")?,
         );
-
-    let post_resp = local_http_client()
-        .post(format!("{}/{}", env.url, bucket))
-        .multipart(post_form)
-        .send()
-        .await?;
-
-    let status = post_resp.status();
-    let response_body = post_resp.text().await?;
-
-    assert_eq!(
-        status,
-        reqwest::StatusCode::NOT_IMPLEMENTED,
-        "PostObject should reject SSE-KMS form uploads"
-    );
-    assert!(
-        response_body.contains("<Code>NotImplemented</Code>"),
-        "response should contain NotImplemented code, got: {response_body}"
-    );
+        let response = client.post(format!("{}/{}", env.url, bucket)).multipart(form).send().await?;
+        assert_eq!(response.status(), expected, "{key}");
+        let code = if expected == reqwest::StatusCode::NOT_IMPLEMENTED {
+            "NotImplemented"
+        } else {
+            "InvalidArgument"
+        };
+        assert!(response.text().await?.contains(&format!("<Code>{code}</Code>")), "{key}");
+        let missing = admin_client
+            .head_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .expect_err("rejected upload must not create an object");
+        assert!(missing.as_service_error().is_some_and(|error| error.is_not_found()), "{key}");
+    }
 
     Ok(())
 }
@@ -2164,9 +2245,13 @@ async fn test_anonymous_post_object_rejects_checksum_algorithm_missing_from_poli
     admin_client.create_bucket().bucket(bucket).send().await?;
     allow_anonymous_put_object(&admin_client, bucket).await?;
 
+    // Only the algorithm should be missing from the policy. Its digest must be valid and covered.
+    let body = b"post-checksum-missing";
+    let digest = Checksum::new_from_data(ChecksumType::SHA256, body).expect("SHA256").encoded;
     let policy = encode_post_policy(vec![
         serde_json::json!({ "bucket": bucket }),
         serde_json::json!({ "key": object_key }),
+        serde_json::json!({ "x-amz-checksum-sha256": digest }),
         serde_json::json!(["content-length-range", 0, 1024]),
     ]);
 
@@ -2174,9 +2259,10 @@ async fn test_anonymous_post_object_rejects_checksum_algorithm_missing_from_poli
         .text("key", object_key)
         .text("policy", policy)
         .text("x-amz-checksum-algorithm", "SHA256")
+        .text("x-amz-checksum-sha256", digest)
         .part(
             "file",
-            reqwest::multipart::Part::bytes(b"post-checksum-missing".to_vec())
+            reqwest::multipart::Part::bytes(body.to_vec())
                 .file_name("checksum.txt")
                 .mime_str("text/plain")?,
         );
@@ -2201,6 +2287,7 @@ async fn test_anonymous_post_object_rejects_checksum_algorithm_missing_from_poli
         "response should mention x-amz-checksum-algorithm, got: {response_body}"
     );
 
+    assert_post_object_absent(&admin_client, bucket, object_key).await;
     Ok(())
 }
 
@@ -2270,13 +2357,22 @@ async fn test_anonymous_post_object_rejects_checksum_auxiliary_fields_missing_fr
 
     let admin_client = env.create_s3_client();
 
-    for (bucket, field_name, field_value) in [
-        ("anon-post-checksum-crc32-missing", "x-amz-checksum-crc32", "AAAAAA=="),
-        ("anon-post-checksum-crc32c-missing", "x-amz-checksum-crc32c", "AAAAAA=="),
-        ("anon-post-checksum-sha1-missing", "x-amz-checksum-sha1", "ZmFrZXNoYTE="),
-        ("anon-post-checksum-sha256-missing", "x-amz-checksum-sha256", "ZmFrZXNoYTI1Ng=="),
-        ("anon-post-checksum-mode-missing", "x-amz-checksum-mode", "ENABLED"),
+    for (bucket, field_name, algorithm) in [
+        ("anon-post-checksum-crc32-missing", "x-amz-checksum-crc32", Some(ChecksumType::CRC32)),
+        ("anon-post-checksum-crc32c-missing", "x-amz-checksum-crc32c", Some(ChecksumType::CRC32C)),
+        ("anon-post-checksum-sha1-missing", "x-amz-checksum-sha1", Some(ChecksumType::SHA1)),
+        ("anon-post-checksum-sha256-missing", "x-amz-checksum-sha256", Some(ChecksumType::SHA256)),
+        ("anon-post-checksum-mode-missing", "x-amz-checksum-mode", None),
     ] {
+        let body = format!("post-{field_name}").into_bytes();
+        let field_value = match algorithm {
+            Some(ty) => {
+                Checksum::new_from_data(ty, &body)
+                    .expect("checksum for the uploaded bytes")
+                    .encoded
+            }
+            None => "ENABLED".to_owned(),
+        };
         let object_key = format!("uploads/{field_name}.txt");
 
         admin_client.create_bucket().bucket(bucket).send().await?;
@@ -2294,7 +2390,7 @@ async fn test_anonymous_post_object_rejects_checksum_auxiliary_fields_missing_fr
             .text(field_name, field_value)
             .part(
                 "file",
-                reqwest::multipart::Part::bytes(format!("post-{field_name}").into_bytes())
+                reqwest::multipart::Part::bytes(body)
                     .file_name("checksum.txt")
                     .mime_str("text/plain")?,
             );
@@ -2318,6 +2414,7 @@ async fn test_anonymous_post_object_rejects_checksum_auxiliary_fields_missing_fr
             response_body_lower.contains(field_name),
             "response should mention {field_name}, got: {response_body}"
         );
+        assert_post_object_absent(&admin_client, bucket, &object_key).await;
     }
 
     Ok(())
@@ -3300,7 +3397,7 @@ async fn test_anonymous_post_object_rejects_object_lock_retention_missing_from_p
         .object_lock_enabled_for_bucket(true)
         .send()
         .await?;
-    allow_anonymous_put_object(&admin_client, bucket).await?;
+    allow_anonymous_actions(&admin_client, bucket, &["s3:PutObject", "s3:PutObjectRetention"]).await?;
 
     let policy = encode_post_policy(vec![
         serde_json::json!({ "bucket": bucket }),
@@ -3338,6 +3435,7 @@ async fn test_anonymous_post_object_rejects_object_lock_retention_missing_from_p
         "response should mention object lock retention fields, got: {response_body}"
     );
 
+    assert_post_object_absent(&admin_client, bucket, object_key).await;
     Ok(())
 }
 
@@ -3469,7 +3567,7 @@ async fn test_anonymous_post_object_rejects_object_lock_legal_hold_missing_from_
         .object_lock_enabled_for_bucket(true)
         .send()
         .await?;
-    allow_anonymous_put_object(&admin_client, bucket).await?;
+    allow_anonymous_actions(&admin_client, bucket, &["s3:PutObject", "s3:PutObjectLegalHold"]).await?;
 
     let policy = encode_post_policy(vec![
         serde_json::json!({ "bucket": bucket }),
@@ -3505,6 +3603,7 @@ async fn test_anonymous_post_object_rejects_object_lock_legal_hold_missing_from_
         "response should mention x-amz-object-lock-legal-hold, got: {response_body}"
     );
 
+    assert_post_object_absent(&admin_client, bucket, object_key).await;
     Ok(())
 }
 
@@ -3523,25 +3622,7 @@ async fn test_anonymous_post_object_accepts_tagging_field_exact_policy_match()
 
     let admin_client = env.create_s3_client();
     admin_client.create_bucket().bucket(bucket).send().await?;
-    let tagging_policy = serde_json::json!({
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Sid": "AllowAnonymousTaggedPutObject",
-                "Effect": "Allow",
-                "Principal": "*",
-                "Action": ["s3:PutObject", "s3:PutObjectTagging"],
-                "Resource": [format!("arn:aws:s3:::{}/*", bucket)]
-            }
-        ]
-    })
-    .to_string();
-    admin_client
-        .put_bucket_policy()
-        .bucket(bucket)
-        .policy(tagging_policy)
-        .send()
-        .await?;
+    allow_anonymous_actions(&admin_client, bucket, &["s3:PutObject", "s3:PutObjectTagging"]).await?;
 
     let policy = encode_post_policy(vec![
         serde_json::json!({ "bucket": bucket }),

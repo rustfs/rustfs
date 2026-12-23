@@ -20,10 +20,11 @@ use crate::server::cors;
 use crate::server::hybrid::{HybridBody, is_grpc_request};
 use crate::server::rate_limit::virtual_host_bucket;
 use crate::server::{
-    ADMIN_PREFIX, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HealthProbe, MINIO_ADMIN_PREFIX,
+    ADMIN_PREFIX, ApiPathMatch, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HealthProbe, MINIO_ADMIN_PREFIX,
     MINIO_HEALTH_CLUSTER_PATH, MINIO_HEALTH_CLUSTER_READ_PATH, MINIO_HEALTH_LIVE_PATH, MINIO_HEALTH_READY_PATH, PROFILE_CPU_PATH,
-    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness, console_prefix,
-    has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit, kms_ready_from_probe,
+    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness,
+    console_api_prefix, console_prefix, has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit,
+    kms_ready_from_probe, strip_console_api_prefix,
 };
 use crate::shared_types::ReadinessDegradedReason;
 use crate::storage_api::server::layer::apply_cors_headers;
@@ -33,7 +34,7 @@ use crate::storage_api::server::layer::request_context::{
     RequestContext, extract_request_id_from_headers, in_propagated_request_id,
 };
 use bytes::Bytes;
-use futures::future::{BoxFuture, Either};
+use futures::future::{BoxFuture, Either, Ready, ready};
 use http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, Response, StatusCode, Uri};
 use http_body::Body;
 #[cfg(test)]
@@ -91,22 +92,34 @@ static HTTP_SERVER_ERROR_LOGS: [rustfs_utils::LogThrottle; 100] = [const { rustf
 const SWIFT_API_PATH_PREFIX: &str = "/v1/";
 
 pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
+    redact_sensitive_uri_query_under(uri, console_api_prefix())
+}
+
+fn redact_sensitive_uri_query_under(uri: &http::Uri, api_prefix: Option<&str>) -> String {
     let path = uri.path();
     let Some(query) = uri.query() else {
         return uri.to_string();
     };
+    let raw_matching_path = path_under_console_api_prefix(path, api_prefix);
+    let decoded_matching_path = path.contains('%').then(|| {
+        let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        path_under_console_api_prefix(&decoded, api_prefix).to_string()
+    });
+    let matching_paths = || std::iter::once(raw_matching_path).chain(decoded_matching_path.as_deref());
+    let is_zip_download = matching_paths().any(is_object_zip_download_path);
+    let is_oidc_sensitive = matching_paths().any(is_oidc_sensitive_query_path);
 
     let mut redacted_token = false;
     let mut serializer = form_urlencoded::Serializer::new(String::new());
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-        let oidc_secret = is_oidc_sensitive_query_path(path)
+        let oidc_secret = is_oidc_sensitive
             && ["code", "state", "logout_token"]
                 .iter()
                 .any(|sensitive| key.eq_ignore_ascii_case(sensitive));
         if ["X-Amz-Signature", "X-Amz-Security-Token", "Signature"]
             .iter()
             .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
-            || (key == "token" && is_object_zip_download_path(path))
+            || (key == "token" && is_zip_download)
             || oidc_secret
         {
             redacted_token = true;
@@ -138,6 +151,13 @@ pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
     }
 }
 
+fn path_under_console_api_prefix<'a>(path: &'a str, api_prefix: Option<&str>) -> &'a str {
+    api_prefix
+        .and_then(|prefix| path.strip_prefix(prefix))
+        .filter(|remainder| remainder.starts_with('/'))
+        .unwrap_or(path)
+}
+
 fn is_object_zip_download_path(path: &str) -> bool {
     (path.starts_with(ADMIN_PREFIX) || path.starts_with(MINIO_ADMIN_PREFIX))
         && path.contains(OBJECT_ZIP_DOWNLOADS_PATH)
@@ -149,8 +169,8 @@ fn is_oidc_sensitive_query_path(path: &str) -> bool {
         .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
         .is_some_and(|path| {
             path.starts_with("/v3/oidc/callback/")
-                || path == "/v3/oidc/logout"
-                || path.starts_with("/v3/oidc/backchannel-logout/")
+                || has_path_prefix(path, "/v3/oidc/logout")
+                || has_path_prefix(path, "/v3/oidc/backchannel-logout")
         })
 }
 
@@ -224,6 +244,83 @@ fn uses_server_owned_s3_request_id<B>(req: &HttpRequest<B>, console_redirect_ena
         && is_public_health_endpoint_request(method, req.uri(), req.headers());
 
     !(is_control_plane_route(method, req.uri(), req.headers()) || is_public_health_alias_request)
+}
+
+/// Serves the embedded console's admin, STS and S3 requests under `RUSTFS_CONSOLE_API_PREFIX`.
+///
+/// The bundled console signs the unprefixed path and places the prefix on the wire
+/// (`NEXT_PUBLIC_API_PREFIX`). Stripping the prefix before routing and signature verification makes
+/// the gateway verify exactly the path the client signed. Only install this layer when the prefix
+/// is configured.
+#[derive(Clone)]
+pub struct ApiPrefixLayer;
+
+impl<S> Layer<S> for ApiPrefixLayer {
+    type Service = ApiPrefixService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ApiPrefixService { inner }
+    }
+}
+
+#[derive(Clone)]
+pub struct ApiPrefixService<S> {
+    inner: S,
+}
+
+impl<S, ReqBody, ResBody> Service<HttpRequest<ReqBody>> for ApiPrefixService<S>
+where
+    S: Service<HttpRequest<ReqBody>, Response = Response<ResBody>>,
+    ResBody: Default,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Either<S::Future, Ready<Result<S::Response, S::Error>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: HttpRequest<ReqBody>) -> Self::Future {
+        if !strip_console_api_prefix_from_request(&mut req) {
+            let response = Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(ResBody::default())
+                .expect("valid response");
+            return Either::Right(ready(Ok(response)));
+        }
+        Either::Left(self.inner.call(req))
+    }
+}
+
+/// Returns false when the request must be rejected for a percent-encoded prefix variant.
+fn strip_console_api_prefix_from_request<B>(req: &mut HttpRequest<B>) -> bool {
+    strip_api_prefix_from_request(req, strip_console_api_prefix)
+}
+
+fn strip_api_prefix_from_request<B>(req: &mut HttpRequest<B>, strip: impl FnOnce(&str) -> ApiPathMatch<'_>) -> bool {
+    let rewritten = match strip(req.uri().path()) {
+        ApiPathMatch::Reject => return false,
+        ApiPathMatch::PassThrough => return true,
+        ApiPathMatch::Strip(remainder) => rewrite_console_api_prefixed_uri(req.uri(), remainder),
+    };
+    let Some(rewritten) = rewritten else {
+        return false;
+    };
+    *req.uri_mut() = rewritten;
+    true
+}
+
+/// Keeps scheme, authority and query. The bare prefix becomes `/`.
+fn rewrite_console_api_prefixed_uri(uri: &Uri, remainder: &str) -> Option<Uri> {
+    let remainder = if remainder.is_empty() { "/" } else { remainder };
+    let path_and_query = match uri.query() {
+        Some(query) => format!("{remainder}?{query}"),
+        None => remainder.to_string(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse().ok()?);
+    Uri::from_parts(parts).ok()
 }
 
 /// Creates a server-owned context and response ID for S3 requests while
@@ -2246,6 +2343,70 @@ pub(in crate::server) mod tests {
     use temp_env::{async_with_vars, with_var};
     use tracing_subscriber::{Registry, fmt::MakeWriter, layer::SubscriberExt};
 
+    fn strip_under_p(path: &str) -> ApiPathMatch<'_> {
+        let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        if has_path_prefix(&decoded, "/p") && !has_path_prefix(path, "/p") && !has_path_prefix(&decoded, "/p/console") {
+            return ApiPathMatch::Reject;
+        }
+        if has_path_prefix(path, "/p/console") || !has_path_prefix(path, "/p") {
+            return ApiPathMatch::PassThrough;
+        }
+        path.strip_prefix("/p").map_or(ApiPathMatch::PassThrough, ApiPathMatch::Strip)
+    }
+
+    fn strip_request(uri: &str) -> (String, bool) {
+        let mut request = Request::builder().uri(uri).body(()).expect("request");
+        let accepted = strip_api_prefix_from_request(&mut request, strip_under_p);
+        (request.uri().to_string(), accepted)
+    }
+
+    #[test]
+    fn console_api_prefix_strips_path_and_keeps_authority_and_query() {
+        assert_eq!(strip_request("/p/b/k?x=1"), ("/b/k?x=1".to_string(), true));
+        assert_eq!(strip_request("/p"), ("/".to_string(), true));
+        assert_eq!(strip_request("/p/"), ("/".to_string(), true));
+        assert_eq!(strip_request("/p/?list-type=2"), ("/?list-type=2".to_string(), true));
+        assert_eq!(
+            strip_request("http://example.com:9000/p/b/k?x=1"),
+            ("http://example.com:9000/b/k?x=1".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn console_api_prefix_preserves_percent_encoded_signed_path() {
+        assert_eq!(strip_request("/p/b/a%2Fb%20c%2B?x=%2F"), ("/b/a%2Fb%20c%2B?x=%2F".to_string(), true));
+    }
+
+    #[test]
+    fn console_api_prefix_leaves_other_paths_untouched() {
+        for uri in [
+            "/px/b",
+            "/b/k?x=1",
+            "/",
+            "/p/console",
+            "/p/console/index.html?x=1",
+            "/b/a%2Fb",
+            "/%70x/b",
+        ] {
+            assert_eq!(strip_request(uri), (uri.to_string(), true), "{uri}");
+        }
+    }
+
+    #[test]
+    fn console_api_prefix_rejects_percent_encoded_prefix_variants() {
+        for uri in ["/%70/b/k", "/p%2Fb/k", "/%70", "/%70/?x=1"] {
+            assert_eq!(strip_request(uri), (uri.to_string(), false), "{uri}");
+        }
+    }
+
+    #[test]
+    fn console_api_prefix_fails_closed_when_rewritten_uri_is_invalid() {
+        let mut request = Request::builder().uri("/p/b/k").body(()).expect("request");
+        let accepted = strip_api_prefix_from_request(&mut request, |_| ApiPathMatch::Strip("bad path with spaces"));
+        assert!(!accepted, "an invalid rewritten URI must fail closed");
+        assert_eq!(request.uri().to_string(), "/p/b/k");
+    }
+
     #[test]
     fn telemetry_adapter_accepts_only_the_frozen_s3_operations() {
         use rustfs_s3_ops::S3Operation;
@@ -4127,6 +4288,120 @@ pub(in crate::server) mod tests {
             let redacted = context.redacted_uri();
             assert_eq!(redacted, expected);
             assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"));
+        }
+    }
+
+    #[test]
+    fn request_log_context_redacts_prefixed_console_api_paths() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_PREFIXED_CONSOLE_API_REDACTION_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["request_log_context_redacts_prefixed_console_api_paths", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated prefixed console API redaction test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+
+        for (uri, expected) in [
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token&part=1",
+                "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted&part=1",
+            ),
+            (
+                "/tools/rustfs/api/minio/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/minio/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/extra?logout_token=signed-logout-token&code=secret-code&state=secret-state",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/extra?logout_token=redacted&code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logoutish?logout_token=visible-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logoutish?logout_token=visible-token",
+            ),
+            (
+                "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
+                "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
+                "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
+            ),
+            (
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+        ] {
+            let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
+            let context = RequestLogContext::from_request(&request);
+            let redacted = context.redacted_uri();
+            assert_eq!(redacted, expected, "{uri}");
+            assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_sensitive_uri_query_redacts_encoded_console_api_paths() {
+        for (uri, expected) in [
+            (
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
+                "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/rustfs/admin/v3/oidc/logout%2F?logout_token=signed-logout-token",
+                "/rustfs/admin/v3/oidc/logout%2F?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/bucket/%72ustfs/admin/v3/oidc/callback/default?code=visible-code",
+                "/tools/rustfs/api/bucket/%72ustfs/admin/v3/oidc/callback/default?code=visible-code",
+            ),
+        ] {
+            let uri: http::Uri = uri.parse().expect("uri");
+            assert_eq!(redact_sensitive_uri_query_under(&uri, Some("/tools/rustfs/api")), expected, "{uri}");
         }
     }
 

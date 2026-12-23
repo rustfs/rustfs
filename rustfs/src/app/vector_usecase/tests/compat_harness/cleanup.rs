@@ -48,15 +48,7 @@ impl CreatedResources {
 
 impl CompatTarget {
     pub(super) async fn with_resources<T>(&self, scenario: impl AsyncFnOnce(&mut CreatedResources) -> T) -> T {
-        run_with_cleanup(scenario, async |operation, input| {
-            let out = self.wire.call(operation, input).await;
-            // A retired local index can keep the catalog nonempty until collection.
-            if self.kind.is_rustfs() && operation == "DeleteVectorBucket" && out.status == StatusCode::CONFLICT {
-                return StatusCode::OK;
-            }
-            out.status
-        })
-        .await
+        run_with_cleanup(scenario, async |operation, input| self.wire.call(operation, input).await.status).await
     }
 }
 

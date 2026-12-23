@@ -23,13 +23,16 @@ use crate::{
 use super::{filter::ValidatedFilter, model::VectorDistanceMetric};
 
 pub(crate) use super::lance::{
-    DatasetError as VectorDatasetError, LanceManifestError as VectorManifestError, LanceNumericProofCache as VectorEngineCache,
-    LanceOperationContext as VectorOperationContext, ManagedManifestObjects as ManagedVectorObjects,
-    ManagedObjectIoSnapshot as VectorIoSnapshot, ManifestIoLimits as VectorIoLimits,
-    ManifestPrepareRequest as VectorPrepareRequest, ProjectedVector, SearchConfiguration,
-    VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection, VectorRecord, decode_initialization_payload,
-    encode_initialization_payload, plan_initial_manifest, validate_record_keys,
+    DatasetError as VectorDatasetError, LIST_VECTORS_MAX_PROCESSED_BYTES, LanceManifestError as VectorManifestError,
+    LanceNumericProofCache as VectorEngineCache, LanceOperationContext as VectorOperationContext, ListVectorsMemoryBudget,
+    ListVectorsPagePermit, ManagedManifestObjects as ManagedVectorObjects, ManagedObjectIoSnapshot as VectorIoSnapshot,
+    ManifestIoLimits as VectorIoLimits, ManifestPrepareRequest as VectorPrepareRequest, MeteredVectorBatch, ProjectedVector,
+    SearchConfiguration, VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection, VectorRecord,
+    decode_initialization_payload, encode_initialization_payload, estimate_decoded_vector_bytes, plan_initial_manifest,
+    validate_record_keys,
 };
+#[cfg(test)]
+pub(crate) use super::lance::{LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_DECODED_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QueryExecutionObservation {
@@ -83,12 +86,14 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
         projection: VectorProjection,
     ) -> Result<(Vec<ProjectedVector>, bool), VectorDatasetError>;
 
-    async fn list_stream(
+    async fn list_metered_stream(
         &self,
         offset: u64,
         stride: NonZeroU8,
         projection: VectorProjection,
-    ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, VectorDatasetError>>, VectorDatasetError>;
+        max_rows: Option<NonZeroUsize>,
+        budget: Option<Arc<ListVectorsMemoryBudget>>,
+    ) -> Result<BoxStream<'static, Result<MeteredVectorBatch, VectorDatasetError>>, VectorDatasetError>;
 
     async fn query_matches_with_observation(
         &self,
@@ -246,13 +251,17 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
         self.inner.get_with_observation(keys, projection).await
     }
 
-    async fn list_stream(
+    async fn list_metered_stream(
         &self,
         offset: u64,
         stride: NonZeroU8,
         projection: VectorProjection,
-    ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, VectorDatasetError>>, VectorDatasetError> {
-        self.inner.list_stream(offset, stride, projection).await
+        max_rows: Option<NonZeroUsize>,
+        budget: Option<Arc<ListVectorsMemoryBudget>>,
+    ) -> Result<BoxStream<'static, Result<MeteredVectorBatch, VectorDatasetError>>, VectorDatasetError> {
+        self.inner
+            .list_metered_stream(offset, stride, projection, max_rows, budget)
+            .await
     }
 
     async fn query_matches_with_observation(

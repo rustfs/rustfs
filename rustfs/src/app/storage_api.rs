@@ -1658,12 +1658,13 @@ pub(crate) mod head_prefix {
 }
 
 pub(crate) mod helper {
+    pub(crate) use crate::storage::storage_api::helper_consumer::{
+        DetachedMutationOwnerGuard, OperationHelper, build_owned_event_resp_elements, run_owned_mutation,
+        spawn_background_with_context, spawn_delivery_with_context, spawn_detached_mutation_owner,
+    };
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::helper_consumer::{
         MutationCompletionProbe, capture_mutation_event_for_test, pause_committed_mutation_for_test,
-    };
-    pub(crate) use crate::storage::storage_api::helper_consumer::{
-        OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
     };
 }
 
@@ -1764,14 +1765,13 @@ pub(crate) mod admin_usecase {
 }
 
 pub(crate) mod managed {
-    pub(crate) use crate::storage::storage_api::managed::delete_managed_bucket_with_precheck_preparation_and_finalize;
     pub(crate) use crate::storage::storage_api::managed::{
         AccountNamespaceId, BUCKET_TAGGING_CONFIG, BucketHandle, BucketIdentityError, BucketIncarnation,
         BucketIncarnationFenceGuard, BucketKind, BucketMetadata, BucketPublicName, ConfigState, ManagedBucketConfigMutation,
-        ManagedBucketPrecheckError, ManagedObjectAccess, ManagedObjectOperation, StorageBucketId,
+        ManagedBucketPrecheckError, ManagedBucketRetirementOutcome, ManagedObjectAccess, ManagedObjectOperation, StorageBucketId,
         acquire_bucket_incarnation_fence, get_bucket_metadata, load_vector_bucket_metadata_for_recovery,
         make_reserved_vector_bucket, mutate_managed_bucket_config_with_precheck, recover_managed_bucket_cleanup,
-        validate_bucket_incarnation_fence,
+        recover_retired_managed_bucket_cleanup, retire_managed_bucket_with_precheck, validate_bucket_incarnation_fence,
     };
     pub(crate) use crate::storage::storage_api::managed::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
     pub(crate) use crate::storage::storage_api::managed::{DeleteAccounting, HealOpts};
@@ -1870,7 +1870,7 @@ pub(crate) mod object_usecase {
         }
 
         pub(crate) mod range {
-            pub(crate) use super::super::super::storage_contracts::HTTPRangeSpec;
+            pub(crate) use super::super::super::storage_contracts::{HTTPRangeSpec, PartSlice};
         }
     }
 
@@ -1947,9 +1947,10 @@ pub(crate) mod multipart_usecase {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) use super::request_context;
     pub(crate) use super::{
-        access, bucket, compression, data_usage, error, helper, io, options, request_context, s3_api, set_disk, sse,
-        storage_class,
+        access, bucket, compression, data_usage, error, helper, io, options, s3_api, set_disk, sse, storage_class,
     };
     pub(crate) use crate::storage::storage_api::{
         ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,

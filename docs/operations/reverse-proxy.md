@@ -10,6 +10,8 @@ RustFS speaks plain S3 over HTTP/1.1 and HTTP/2. Most proxy problems are not Rus
 
 When publishing only the Console, forward its entire origin to the configured Console listener (default TCP port 9001), including the root path and bucket paths. The default embedded Console uses that origin for S3 requests, uploads, previews and presigned downloads. These requests use the normal S3 authentication and bucket policies. The Console listener sandboxes object content and serves executable media types as binary downloads. Use the S3 listener for applications that need the original HTTP representation of every object type.
 
+To expose the Console and the requests it makes under one path prefix, set `RUSTFS_CONSOLE_API_PREFIX`; the proxy forwards the prefixed paths unchanged, as described in "Console API prefix" in `crates/config/README.md`. Unprefixed `/rustfs/admin/v3/oidc/` requests from the current bundled console and unprefixed S3 clients still need to reach the same listener when those features are used.
+
 ## Experimental HTTP/3
 
 Build with `cargo build -p rustfs --features http3` and set `RUSTFS_HTTP3_ENABLE=true` together with `RUSTFS_TLS_PATH`. HTTP/3 listens on UDP at the S3 listener's TCP address and port. Allow UDP through your firewall or proxy; clients must explicitly support HTTP/3. The console and internode RPC remain on TCP. HTTP/3 uses TLS 1.3 with `h3` ALPN, disables early data and connection migration, and follows the existing certificate reload settings.

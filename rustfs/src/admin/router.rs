@@ -1250,7 +1250,8 @@ pub(crate) fn dispatch<T: OwnedOperation>(
         let key = s3_extension::route_key(envelope.method(), envelope.uri())
             .unwrap_or_else(|| route_key_canonical(envelope.method(), envelope.uri().path()));
         if let Ok(mat) = router.table.at(&key) {
-            return mat.value.call(AdminRequest::new(envelope, body), mat.params).await;
+            let request = AdminRequest::new(envelope, body).with_console_enabled(router.console_enabled());
+            return mat.value.call(request, mat.params).await;
         }
         if is_admin_v4_fallback_path(envelope.uri().path()) {
             return Ok(AdminResponse::new(StatusCode::UPGRADE_REQUIRED, rustfs_s3_types::Body::empty()));
@@ -1499,8 +1500,19 @@ mod tests {
         }
     }
 
+    struct ConsoleFlagOperation;
+
+    #[async_trait::async_trait]
+    impl OwnedOperation for ConsoleFlagOperation {
+        async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
+            let body = if req.console_enabled() { "console" } else { "s3" };
+            Ok(AdminResponse::new(StatusCode::OK, OwnedBody::from(body.to_owned())))
+        }
+    }
+
     static IDENTITY_OPERATION: IdentityOperation = IdentityOperation;
     static ECHO_OPERATION: EchoOperation = EchoOperation;
+    static CONSOLE_FLAG_OPERATION: ConsoleFlagOperation = ConsoleFlagOperation;
 
     fn owned_router(path: &str, operation: &'static dyn OwnedOperation) -> S3Router<AdminOperation> {
         let mut router = S3Router::new(false);
@@ -1581,6 +1593,26 @@ mod tests {
                 .to_bytes(),
             raw
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_scopes_console_enabled_to_console_listener_router() {
+        for (console_enabled, expected) in [(false, "s3"), (true, "console")] {
+            let mut router: S3Router<AdminOperation> = S3Router::new(console_enabled);
+            router
+                .insert(Method::GET, "/__owned_admin/console-flag", AdminOperation(&CONSOLE_FLAG_OPERATION))
+                .expect("console flag test route should register");
+
+            let response = router
+                .call(router_request(Method::GET, "/__owned_admin/console-flag"))
+                .await
+                .expect("console flag operation should dispatch");
+            let body = http_body_util::BodyExt::collect(response.output)
+                .await
+                .expect("console flag body should read")
+                .to_bytes();
+            assert_eq!(body.as_ref(), expected.as_bytes(), "console_enabled={console_enabled}");
+        }
     }
 
     #[tokio::test]

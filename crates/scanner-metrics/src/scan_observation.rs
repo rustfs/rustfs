@@ -587,10 +587,7 @@ mod tests {
         assert_eq!((reads.attempts, reads.cancelled, reads.succeeded, reads.bytes), (1, 1, 0, 0));
         assert_eq!(report.life_time_ops["read_metadata"], 1);
         assert_eq!(report.last_minute.actions["read_metadata"].count, 1);
-        assert_eq!(
-            Duration::from_nanos(reads.elapsed_nanos).as_secs(),
-            report.last_minute.actions["read_metadata"].acc_time
-        );
+        assert_eq!(reads.elapsed_nanos, report.last_minute.actions["read_metadata"].acc_time);
     }
 
     #[tokio::test]

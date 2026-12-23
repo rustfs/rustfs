@@ -37,7 +37,7 @@
 //! [`rustfs_kms::redact_encryption_context`].
 
 use crate::app::RequestEnvelope;
-use crate::storage::helper::spawn_background_with_context;
+use crate::storage::helper::spawn_delivery_with_context;
 use hashbrown::HashMap;
 use rustfs_audit::entity::{ApiDetailsBuilder, AuditEntry, AuditEntryBuilder};
 use rustfs_audit::global::AuditLogger;
@@ -434,7 +434,7 @@ fn entry_tags(fields: &KmsAuditFields<'_>) -> HashMap<String, Value> {
 /// operation is finished, and audit delivery must not extend its latency. With
 /// no audit system configured the dispatch is a no-op.
 fn dispatch(entry: AuditEntry) {
-    spawn_background_with_context(None, async move {
+    spawn_delivery_with_context(None, async move {
         AuditLogger::log(entry).await;
     });
 }
