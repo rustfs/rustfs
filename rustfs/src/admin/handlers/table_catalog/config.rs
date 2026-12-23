@@ -20,8 +20,13 @@ pub struct GetCatalogConfigHandler {}
 #[async_trait::async_trait]
 impl Operation for GetCatalogConfigHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authorize_table_catalog_request(&req, AdminAction::GetTableCatalogAction).await?;
         let warehouse = warehouse_from_config_query(req.uri())?;
+        if let Some(warehouse) = warehouse.as_deref() {
+            let resource = TableCatalogResource::warehouse(warehouse);
+            authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableCatalogAction).await?;
+        } else {
+            authorize_table_catalog_request(&req, AdminAction::GetTableCatalogAction).await?;
+        }
         build_json_response(StatusCode::OK, &catalog_config_response(warehouse.as_deref())?)
     }
 }
