@@ -46,7 +46,9 @@ pub(super) async fn authorize(
         ops::get_v3_storage_units::NAME
             | ops::get_v5_account::NAME
             | ops::get_v5_api_capabilities::NAME
+            | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
+            | ops::get_v5_buckets_by_bucket_object_entries::NAME
             | ops::get_v5_buckets_by_bucket_quota::NAME
             | ops::get_v5_buckets_by_bucket_quota_stats::NAME
             | ops::get_v5_cluster::NAME
@@ -204,6 +206,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     // Aggregate operations authorize the individual sections and their visible buckets in
     // the handler. A successful check for one action never grants another section.
     let v5_service = match request.operation {
+        ops::get_v5_bucket_summaries::NAME => Some((ops::get_v5_bucket_summaries::AUTH, None)),
         ops::get_v5_cluster::NAME => Some((ops::get_v5_cluster::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_cluster_snapshot::NAME => Some((ops::get_v5_cluster_snapshot::AUTH, None)),
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
@@ -241,6 +244,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     }
     let v5_bucket = match request.operation {
         ops::get_v5_buckets_by_bucket_kv_overview::NAME => Some(ops::get_v5_buckets_by_bucket_kv_overview::AUTH),
+        ops::get_v5_buckets_by_bucket_object_entries::NAME => Some(ops::get_v5_buckets_by_bucket_object_entries::AUTH),
         ops::get_v5_buckets_by_bucket_quota::NAME => Some(ops::get_v5_buckets_by_bucket_quota::AUTH),
         ops::get_v5_buckets_by_bucket_quota_stats::NAME => Some(ops::get_v5_buckets_by_bucket_quota_stats::AUTH),
         _ => None,
@@ -420,6 +424,29 @@ mod tests {
             read.action = "admin:StorageInfo";
             assert!(permission(&read).is_err());
         }
+    }
+
+    #[test]
+    fn v5_lists_preserve_the_service_and_path_bucket_authorization_shapes() {
+        use ops::{get_v5_bucket_summaries as summaries, get_v5_buckets_by_bucket_object_entries as entries};
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("other-bucket").unwrap();
+        let mut service = route(summaries::NAME, summaries::AUTH, None);
+        assert_eq!(service.action, "s3:ListAllMyBuckets");
+        assert_eq!(permission(&service).unwrap(), Permission::SectionRead);
+        service.action = "s3:ListBucket";
+        assert!(permission(&service).is_err());
+        service.action = summaries::AUTH.action;
+        service.route_bucket = Some(&bucket);
+        assert!(permission(&service).is_err());
+        let mut listing = route(entries::NAME, entries::AUTH, Some(&bucket));
+        assert_eq!(listing.action, "s3:ListBucket");
+        assert_eq!(permission(&listing).unwrap(), Permission::BucketRead);
+        listing.route_bucket = Some(&other);
+        assert!(permission(&listing).is_err());
+        listing.route_bucket = Some(&bucket);
+        listing.action = "s3:ListAllMyBuckets";
+        assert!(permission(&listing).is_err());
     }
 
     #[test]

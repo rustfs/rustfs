@@ -60,8 +60,8 @@ fn admin_v5_entries_authorizes_the_real_prefix_and_delete_markers() {
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
         config.console_enable = true;
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
-        let get = |key, query| answer(edge.clone(), signed(PATH, query, HOST, key, USER_SECRET, Signed::Header));
-        let root = |query| answer(edge.clone(), signed(PATH, query, HOST, ROOT, ROOT_SECRET, Signed::Header));
+        let get = |key: &str, query: &str| answer(edge.clone(), signed(PATH, query, HOST, key, USER_SECRET, Signed::Header));
+        let root = |query: &str| answer(edge.clone(), signed(PATH, query, HOST, ROOT, ROOT_SECRET, Signed::Header));
         let directory = format!("delimiter=%2F&prefix={ENCODED}");
         let limited_query = format!("delimiter=%2F&pageSize=2&prefix={ENCODED}&search=NEEDLE");
         let first = v5_json(get("info-unrelated", &limited_query).await, StatusCode::OK);
@@ -166,7 +166,7 @@ fn admin_v5_entries_resumes_sparse_filtered_pages_and_rejects_foreign_cursors() 
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
         config.console_enable = true;
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
-        let get = |query| answer(edge.clone(), signed(PATH, query, HOST, ROOT, ROOT_SECRET, Signed::Header));
+        let get = |query: &str| answer(edge.clone(), signed(PATH, query, HOST, ROOT, ROOT_SECRET, Signed::Header));
         for query in [
             "deletedView=INVALID",
             "pageSize=-1",
