@@ -4467,7 +4467,9 @@ pub async fn read_xl_meta_no_data<R: AsyncRead + Unpin>(reader: &mut R, size: us
                 read_more(reader, &mut buf, size, size, has_full).await?;
                 Ok(buf)
             }
-            1..=3 => {
+            // Any later minor keeps this framing; `header_ver` and `meta_ver`
+            // gate incompatible payloads. MinIO AIStor writes 1.4.
+            1.. => {
                 let (sz, tmp_buf) = FileMeta::read_bytes_header(tmp_buf)?;
                 let mut want = sz as usize + (buf.len() - tmp_buf.len());
 
@@ -4496,10 +4498,6 @@ pub async fn read_xl_meta_no_data<R: AsyncRead + Unpin>(reader: &mut R, size: us
                 buf.truncate(want);
                 Ok(buf)
             }
-            _ => Err(Error::other(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Unknown minor metadata version",
-            ))),
         },
         _ => Err(Error::other(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -4574,7 +4572,9 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
                 read_more_sync(reader, &mut buf, size, size, has_full)?;
                 Ok(buf)
             }
-            1..=3 => {
+            // Any later minor keeps this framing; `header_ver` and `meta_ver`
+            // gate incompatible payloads. MinIO AIStor writes 1.4.
+            1.. => {
                 let (sz, tmp_buf) = FileMeta::read_bytes_header(tmp_buf)?;
                 let mut want = sz as usize + (buf.len() - tmp_buf.len());
 
@@ -4603,10 +4603,6 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
                 buf.truncate(want);
                 Ok(buf)
             }
-            _ => Err(Error::other(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Unknown minor metadata version",
-            ))),
         },
         _ => Err(Error::other(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -7122,6 +7118,26 @@ mod read_xl_meta_sync_equivalence_tests {
         a
     }
 
+    /// Deletes read `xl.meta` through the raw reader first, so an object that
+    /// `FileMeta::load` accepts must not be rejected there.
+    #[tokio::test]
+    async fn aistor_v1_4_object_is_readable_and_deletable() {
+        let mut buf = crate::test_data::create_minio_large_object_xlmeta().expect("MinIO multipart fixture");
+        buf[6..8].copy_from_slice(&4u16.to_le_bytes());
+
+        let raw = assert_equivalent("aistor-v1.4", &buf, buf.len()).await.unwrap();
+        let mut meta = FileMeta::load(&raw).unwrap();
+        let object = meta.get_idx(0).unwrap().object.unwrap();
+        assert!(object.data_dir.is_some(), "fixture must own a data directory");
+
+        let request = FileInfo {
+            version_id: object.version_id,
+            ..Default::default()
+        };
+        assert_eq!(meta.delete_version(&request).unwrap(), object.data_dir);
+        assert!(meta.versions.is_empty());
+    }
+
     #[tokio::test]
     async fn equivalence_across_all_paths() {
         // (a) v1.0: whole-file read path.
@@ -7155,6 +7171,13 @@ mod read_xl_meta_sync_equivalence_tests {
             let out = assert_equivalent("v1.3", &buf, len).await.unwrap();
             assert_eq!(out.len(), 8 + 5 + 20 + 5, "v1.3 -> header+prefix+meta+crc");
         }
+        // v1.4 (MinIO AIStor): same framing as v1.3, inline data still dropped.
+        {
+            let buf = build_v1x(4, 20, 5, 100);
+            let len = buf.len();
+            let out = assert_equivalent("v1.4", &buf, len).await.unwrap();
+            assert_eq!(out, buf[..8 + 5 + 20 + 5], "v1.4 -> header+prefix+meta+crc");
+        }
 
         // (c) size > META_DATA_READ_DEFAULT: initial 4KiB read then read_more.
         {
@@ -7182,7 +7205,7 @@ mod read_xl_meta_sync_equivalence_tests {
             assert_eq!(e, Error::FileCorrupt);
         }
 
-        // (f) unknown major / unknown minor -> InvalidData.
+        // (f) unknown major -> InvalidData.
         // Unknown major: major=0 passes check_xl2_v1 (0 <= MAJOR) but misses the
         // `1 =>` arm.
         {
@@ -7191,15 +7214,6 @@ mod read_xl_meta_sync_equivalence_tests {
             assert_eq!(
                 e,
                 Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, "Unknown major metadata version"))
-            );
-        }
-        // Unknown minor: major=1, minor=4 misses the `0` and `1..=3` arms.
-        {
-            let buf = header(1, 4);
-            let e = assert_equivalent("unknown-minor", &buf, buf.len()).await.unwrap_err();
-            assert_eq!(
-                e,
-                Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, "Unknown minor metadata version"))
             );
         }
 
