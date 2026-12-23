@@ -768,6 +768,22 @@ async fn dst_multipool_scenario2_degraded_read_stale_resurrection_and_delete_mar
         }
         fixture.invalidate_all_set_caches();
 
+        fn is_expected_read_quorum_error(err: &EcstoreError) -> bool {
+            matches!(err, EcstoreError::ErasureReadQuorum | EcstoreError::InsufficientReadQuorum(_, _))
+        }
+        // Negative checks: false absence and unrelated storage errors must never pass as read-quorum failures.
+        assert!(!is_expected_read_quorum_error(&EcstoreError::ObjectNotFound(
+            bucket.to_string(),
+            overwrite_key.to_string()
+        )));
+        assert!(!is_expected_read_quorum_error(&EcstoreError::VersionNotFound(
+            bucket.to_string(),
+            overwrite_key.to_string(),
+            "v1".to_string()
+        )));
+        assert!(!is_expected_read_quorum_error(&EcstoreError::FileNotFound));
+        assert!(!is_expected_read_quorum_error(&EcstoreError::other("unrelated storage error")));
+
         let degraded_get = get_store_bytes(&fixture.store, bucket, overwrite_key).await;
         let degraded_head = fixture
             .store
@@ -775,18 +791,28 @@ async fn dst_multipool_scenario2_degraded_read_stale_resurrection_and_delete_mar
             .await;
 
         if verify_track1 {
-            assert!(
-                degraded_get.is_err(),
-                "P0-1 regression (seed={seed:#x}): multi-pool GET served stale V1 from Pool 0 while Pool 1 (holding V2) lost read quorum!"
-            );
-            assert!(
-                degraded_head.is_err(),
-                "P0-1 regression (seed={seed:#x}): multi-pool HEAD served stale V1 from Pool 0 while Pool 1 (holding V2) lost read quorum!"
-            );
+            match &degraded_get {
+                Err(err) if is_expected_read_quorum_error(err) => {}
+                other => panic!(
+                    "P0-1 regression (seed={seed:#x}): multi-pool GET must fail closed with ErasureReadQuorum/InsufficientReadQuorum (never stale V1 or false absence), got: {other:?}"
+                ),
+            }
+            match &degraded_head {
+                Err(err) if is_expected_read_quorum_error(err) => {}
+                other => panic!(
+                    "P0-1 regression (seed={seed:#x}): multi-pool HEAD must fail closed with ErasureReadQuorum/InsufficientReadQuorum (never stale V1 or false absence), got: {other:?}"
+                ),
+            }
             fail_closed_checks += 2;
         } else {
             match degraded_get {
-                Err(_) => fail_closed_checks += 1,
+                Err(ref err) => {
+                    assert!(
+                        is_expected_read_quorum_error(err),
+                        "seed={seed:#x}: fail-closed degraded GET must return read-quorum error (not false absence or unrelated error), got: {err:?}"
+                    );
+                    fail_closed_checks += 1;
+                }
                 Ok(bytes) => {
                     assert_eq!(
                         bytes, v1_payload,
@@ -796,7 +822,13 @@ async fn dst_multipool_scenario2_degraded_read_stale_resurrection_and_delete_mar
                 }
             }
             match degraded_head {
-                Err(_) => fail_closed_checks += 1,
+                Err(ref err) => {
+                    assert!(
+                        is_expected_read_quorum_error(err),
+                        "seed={seed:#x}: fail-closed degraded HEAD must return read-quorum error (not false absence or unrelated error), got: {err:?}"
+                    );
+                    fail_closed_checks += 1;
+                }
                 Ok(info) => {
                     assert_eq!(info.size, v1_payload.len() as i64);
                 }
@@ -868,21 +900,25 @@ async fn dst_multipool_scenario2_degraded_read_stale_resurrection_and_delete_mar
         let degraded_dm_head = fixture.store.get_object_info(bucket, dm_key, &ObjectOptions::default()).await;
 
         if verify_track1 {
-            assert!(
-                degraded_dm_get.is_err() && !is_err_object_not_found(degraded_dm_get.as_ref().unwrap_err()),
-                "P0-1 regression (seed={seed:#x}): multi-pool GET resurrected deleted V1 from Pool 0 while Pool 1 (holding DeleteMarker) lost read quorum, got: {degraded_dm_get:?}"
-            );
-            assert!(
-                degraded_dm_head.is_err() && !is_err_object_not_found(degraded_dm_head.as_ref().unwrap_err()),
-                "P0-1 regression (seed={seed:#x}): multi-pool HEAD resurrected deleted V1 from Pool 0 while Pool 1 (holding DeleteMarker) lost read quorum, got: {degraded_dm_head:?}"
-            );
+            match &degraded_dm_get {
+                Err(err) if is_expected_read_quorum_error(err) => {}
+                other => panic!(
+                    "P0-1 regression (seed={seed:#x}): multi-pool GET with degraded DeleteMarker pool must return ErasureReadQuorum/InsufficientReadQuorum (never stale V1, false absence, or unrelated error), got: {other:?}"
+                ),
+            }
+            match &degraded_dm_head {
+                Err(err) if is_expected_read_quorum_error(err) => {}
+                other => panic!(
+                    "P0-1 regression (seed={seed:#x}): multi-pool HEAD with degraded DeleteMarker pool must return ErasureReadQuorum/InsufficientReadQuorum (never stale V1, false absence, or unrelated error), got: {other:?}"
+                ),
+            }
             fail_closed_checks += 2;
         } else {
             match degraded_dm_get {
-                Err(e) => {
+                Err(ref e) => {
                     assert!(
-                        !is_err_object_not_found(&e),
-                        "fail-closed degraded DeleteMarker GET should return quorum error, not ObjectNotFound"
+                        is_expected_read_quorum_error(e),
+                        "fail-closed degraded DeleteMarker GET must return read-quorum error (not ObjectNotFound or unrelated error), got: {e:?}"
                     );
                     fail_closed_checks += 1;
                 }
@@ -892,7 +928,13 @@ async fn dst_multipool_scenario2_degraded_read_stale_resurrection_and_delete_mar
                 }
             }
             match degraded_dm_head {
-                Err(_) => fail_closed_checks += 1,
+                Err(ref e) => {
+                    assert!(
+                        is_expected_read_quorum_error(e),
+                        "fail-closed degraded DeleteMarker HEAD must return read-quorum error (not ObjectNotFound or unrelated error), got: {e:?}"
+                    );
+                    fail_closed_checks += 1;
+                }
                 Ok(info) => {
                     assert_eq!(info.size, dm_v1_payload.len() as i64);
                 }
