@@ -9549,7 +9549,7 @@ mod tests {
         use crate::config::com::save_config;
         use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
 
-        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let (dirs, store) = isolated_store_over_temp_disks().await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
 
         let bucket = format!("fenced-usage-{}", uuid::Uuid::new_v4().simple());
@@ -9576,9 +9576,9 @@ mod tests {
         .expect("persist stale snapshot");
         invalidate_data_usage_snapshot_cache().await;
 
+        let stale = persisted_bucket_usage(Arc::clone(&store), &bucket).await;
         assert_eq!(
-            persisted_bucket_usage(Arc::clone(&store), &bucket).await,
-            None,
+            stale, None,
             "persisted_bucket_usage must reject usage stamped with a previous bucket incarnation"
         );
 
@@ -9595,8 +9595,9 @@ mod tests {
         .expect("persist matching snapshot");
         invalidate_data_usage_snapshot_cache().await;
 
+        let matching = persisted_bucket_usage(Arc::clone(&store), &bucket).await;
         assert_eq!(
-            persisted_bucket_usage(Arc::clone(&store), &bucket).await,
+            matching,
             Some(4096),
             "persisted_bucket_usage must accept usage matching the current bucket incarnation"
         );
@@ -9612,11 +9613,28 @@ mod tests {
         )
         .await
         .expect("corrupt the sidecar while the matching identity is cached");
+        let after_corruption = persisted_bucket_usage(Arc::clone(&store), &bucket).await;
         assert_eq!(
-            persisted_bucket_usage(store, &bucket).await,
-            None,
+            after_corruption, None,
             "cached identity must not authorize stamped usage when the sidecar is unreadable"
         );
+        let unreadable = store.bucket_incarnation_id_from_disk(&bucket).await.is_err();
+        assert!(unreadable, "the damaged sidecar must fail a disk lookup");
         invalidate_data_usage_snapshot_cache().await;
+        drop(store);
+        for dir in dirs {
+            dir.close().expect("remove quota usage fixture");
+        }
+        println!(
+            "usage_assertion: {}",
+            serde_json::json!({
+                "case_id": "USAGE-11", "assertion_id": "USAGE-11-A03", "status": "PASS",
+                "evidence": {
+                    "stale_bytes": stale, "matching_bytes": matching,
+                    "disk_lookup_failed": unreadable, "after_corruption_bytes": after_corruption
+                }
+            })
+        );
+        println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-11", "status": "PASS"}));
     }
 }
