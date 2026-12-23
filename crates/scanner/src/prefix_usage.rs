@@ -105,11 +105,10 @@ pub(crate) fn ensure_prefix_usage_invalidation_hook_registered() {
 }
 
 fn set_cache_matches_live_incarnation(scan_identity: Option<DataUsageScanIdentity>, live_incarnation: Option<Uuid>) -> bool {
-    match (scan_identity, live_incarnation) {
-        (Some(identity), Some(live)) => identity.bucket_incarnation == live,
-        (Some(_), None) => false,
-        (None, _) => true,
-    }
+    matches!(
+        (scan_identity, live_incarnation),
+        (Some(identity), Some(live)) if !identity.bucket_incarnation.is_nil() && identity.bucket_incarnation == live
+    )
 }
 
 /// Drop cached results for `bucket` (empty string clears everything). Wired
@@ -593,13 +592,32 @@ mod tests {
         );
         assert_eq!(after_recreate.usage.objects, 0);
 
+        // Repeat with an identity-less legacy disk cache (`scan_identity = None`) while inc2 is live:
+        // rows whose incarnation cannot be established must be excluded and never cached under inc2.
+        invalidate_prefix_usage_cache(bucket);
+        let mut identityless_cache = old_cache.clone();
+        identityless_cache.info.scan_identity = None;
+        identityless_cache
+            .save(set.clone(), &cache_name)
+            .await
+            .expect("seed identity-less cache for live recreated bucket");
+        let after_identityless_live = super::bucket_prefix_usage(bucket, "logs", 10)
+            .await
+            .expect("query live recreated bucket with identity-less disk cache");
+        assert_eq!(
+            after_identityless_live.sets_reporting, 0,
+            "identity-less same-name cache must not be counted for recreated bucket"
+        );
+        assert_eq!(after_identityless_live.usage.objects, 0);
+        assert_eq!(after_identityless_live.usage.size, 0);
+
         // Delete bucket completely so live_incarnation is None, with stale scan_identity.is_some() on disk.
         store
             .delete_bucket(bucket, &DeleteBucketOptions::default())
             .await
             .expect("delete incarnation 2");
         old_cache
-            .save(set, &cache_name)
+            .save(set.clone(), &cache_name)
             .await
             .expect("seed stale cache for deleted bucket");
         let after_delete = super::bucket_prefix_usage(bucket, "logs", 10)
@@ -610,6 +628,46 @@ mod tests {
             "deleted bucket (live_incarnation=None) must reject stale cache with scan_identity.is_some()"
         );
         assert_eq!(after_delete.usage.objects, 0);
+
+        // Deleted bucket must also reject an identity-less same-name disk cache.
+        invalidate_prefix_usage_cache(bucket);
+        identityless_cache
+            .save(set, &cache_name)
+            .await
+            .expect("seed identity-less cache for deleted bucket");
+        let after_delete_identityless = super::bucket_prefix_usage(bucket, "logs", 10)
+            .await
+            .expect("query deleted bucket with identity-less disk cache");
+        assert_eq!(
+            after_delete_identityless.sets_reporting, 0,
+            "deleted bucket (live_incarnation=None) must reject identity-less cache"
+        );
+        assert_eq!(after_delete_identityless.usage.objects, 0);
         invalidate_prefix_usage_cache("");
+    }
+
+    #[test]
+    fn set_cache_matches_live_incarnation_requires_matching_non_nil_identity() {
+        use crate::data_usage_define::{DataUsageScanIdentity, DataUsageScanPlanDigest};
+        use rustfs_heal_contracts::heal_channel::HealScanMode;
+        use uuid::Uuid;
+
+        let live = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let make_id = |bucket_incarnation| DataUsageScanIdentity {
+            version: 1,
+            bucket_incarnation,
+            set_layout: DataUsageScanPlanDigest([2; 32]),
+            publication_epoch: 1,
+            tier_registry_generation: 0,
+            scan_mode: HealScanMode::Normal,
+        };
+
+        assert!(super::set_cache_matches_live_incarnation(Some(make_id(live)), Some(live)));
+        assert!(!super::set_cache_matches_live_incarnation(Some(make_id(other)), Some(live)));
+        assert!(!super::set_cache_matches_live_incarnation(Some(make_id(Uuid::nil())), Some(live)));
+        assert!(!super::set_cache_matches_live_incarnation(Some(make_id(live)), None));
+        assert!(!super::set_cache_matches_live_incarnation(None, Some(live)));
+        assert!(!super::set_cache_matches_live_incarnation(None, None));
     }
 }
