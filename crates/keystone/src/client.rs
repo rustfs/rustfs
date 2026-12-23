@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{EC2Credential, KeystoneError, KeystoneToken, KeystoneVersion, Result};
+use crate::{EC2Credential, KeystoneError, KeystoneToken, KeystoneTokenScope, KeystoneVersion, Result};
 use reqwest::{Client, StatusCode};
 use rustfs_utils::egress::{OutboundDnsResolver, OutboundPolicy};
 use serde_json::json;
@@ -297,6 +297,16 @@ impl KeystoneClient {
             })
             .unwrap_or_default();
 
+        let scope = if project.is_some_and(|value| !value.is_null()) {
+            KeystoneTokenScope::Project
+        } else if token_data.get("domain").is_some_and(|value| !value.is_null()) {
+            KeystoneTokenScope::Domain
+        } else if token_data.get("system").is_some_and(|value| !value.is_null()) {
+            KeystoneTokenScope::System
+        } else {
+            KeystoneTokenScope::Unscoped
+        };
+
         let expires_at = token_data
             .get("expires_at")
             .and_then(|v| v.as_str())
@@ -318,6 +328,7 @@ impl KeystoneClient {
             domain_id,
             domain_name,
             roles,
+            scope,
             expires_at,
             issued_at,
         })
@@ -521,6 +532,79 @@ impl KeystoneClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_token_v3_records_authorization_scope() {
+        use time::format_description::well_known::Rfc3339;
+
+        let client = KeystoneClient::new(
+            "http://localhost:5000".to_string(),
+            KeystoneVersion::V3,
+            None,
+            None,
+            None,
+            "Default".to_string(),
+            true,
+            std::time::Duration::from_secs(30),
+        );
+        let expires_at = (OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .format(&Rfc3339)
+            .expect("expiry should format");
+
+        for (name, project, domain, system, expected) in [
+            (
+                "project",
+                Some(json!({"id": "project-id", "name": "project-name"})),
+                None,
+                None,
+                KeystoneTokenScope::Project,
+            ),
+            (
+                "domain",
+                None,
+                Some(json!({"id": "scope-domain", "name": "ScopeDomain"})),
+                None,
+                KeystoneTokenScope::Domain,
+            ),
+            ("system", None, None, Some(json!({"all": true})), KeystoneTokenScope::System),
+            ("unscoped", None, None, None, KeystoneTokenScope::Unscoped),
+        ] {
+            let mut token = json!({
+                "user": {
+                    "id": "user-id",
+                    "name": "alice",
+                    "domain": {"id": "user-domain", "name": "UserDomain"}
+                },
+                "roles": [{"name": "admin"}],
+                "expires_at": expires_at,
+            });
+            if let Some(project) = project {
+                token["project"] = project;
+            }
+            if let Some(domain) = domain {
+                token["domain"] = domain;
+            }
+            if let Some(system) = system {
+                token["system"] = system;
+            }
+            let parsed = client.parse_token_v3(&json!({"token": token})).expect("token should parse");
+            assert_eq!(parsed.scope, expected, "case {name}");
+            assert_eq!(parsed.roles, vec!["admin".to_string()], "case {name}");
+        }
+
+        let null_scopes = json!({"token": {
+            "user": {"id": "user-id", "name": "alice"},
+            "roles": [{"name": "admin"}],
+            "project": null,
+            "domain": null,
+            "system": null,
+            "expires_at": expires_at,
+        }});
+        let parsed = client
+            .parse_token_v3(&null_scopes)
+            .expect("token with null scopes should parse");
+        assert_eq!(parsed.scope, KeystoneTokenScope::Unscoped);
+    }
 
     #[tokio::test]
     async fn subscription_token_refresh_bypasses_a_still_valid_login_cache() {

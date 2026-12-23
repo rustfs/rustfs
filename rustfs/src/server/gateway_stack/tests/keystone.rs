@@ -83,12 +83,22 @@ impl KeystoneStub {
                 } else {
                     token
                 };
-                let body = serde_json::json!({"token": {
+                let mut token_body = serde_json::json!({
                     "user": {"id": format!("{token}-id"), "name": format!("{token}-username")},
                     "roles": [{"name": role}],
                     "expires_at": expires.format(&Rfc3339).unwrap()
-                }})
-                .to_string();
+                });
+                match token {
+                    "admin" | "reseller_admin" => {
+                        token_body["system"] = serde_json::json!({"all": true});
+                    }
+                    "project_admin" => {
+                        token_body["roles"] = serde_json::json!([{"name": "admin"}]);
+                        token_body["project"] = serde_json::json!({"id": "project-id", "name": "project-name"});
+                    }
+                    _ => {}
+                }
+                let body = serde_json::json!({"token": token_body}).to_string();
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -260,6 +270,7 @@ fn keystone_http_tokens_authorize_real_s3_by_roles_groups_and_username() {
         for (token, expected) in [
             ("admin", StatusCode::OK),
             ("reseller_admin", StatusCode::OK),
+            ("project_admin", StatusCode::FORBIDDEN),
             (group, StatusCode::OK),
             ("keystone-bridge-reader-wrong", StatusCode::FORBIDDEN),
             ("keystone-bridge-reader-unmapped", StatusCode::FORBIDDEN),

@@ -139,11 +139,19 @@ pub enum AuthType {
 }
 
 /// Owner status of a validated Keystone identity, shared by both request edges.
+///
+/// Owner status requires an admin role carried by a domain- or system-scoped
+/// token. A project-scoped `admin` role only grants authority inside that
+/// project and must not become global root.
 pub(crate) fn keystone_is_owner(credentials: &Credentials) -> bool {
-    credentials
-        .claims
-        .as_ref()
-        .and_then(|claims| claims.get("keystone_roles"))
+    let Some(claims) = credentials.claims.as_ref() else {
+        return false;
+    };
+    if !matches!(claims.get("keystone_scope").and_then(|scope| scope.as_str()), Some("domain" | "system")) {
+        return false;
+    }
+    claims
+        .get("keystone_roles")
         .and_then(|roles| roles.as_array())
         .is_some_and(|roles| {
             roles
@@ -3953,6 +3961,34 @@ mod tests {
     }
 
     // ========== KEYSTONE AUTHENTICATION TESTS ==========
+
+    #[test]
+    fn keystone_owner_status_requires_domain_or_system_scope() {
+        let keystone_owner = |roles: &[&str], scope: Option<&str>| {
+            let mut claims: HashMap<String, serde_json::Value> = HashMap::new();
+            claims.insert("keystone_roles".to_string(), json!(roles));
+            if let Some(scope) = scope {
+                claims.insert("keystone_scope".to_string(), json!(scope));
+            }
+            keystone_is_owner(&Credentials {
+                claims: Some(claims),
+                ..Default::default()
+            })
+        };
+
+        for (roles, scope, expected) in [
+            (&["admin"][..], Some("system"), true),
+            (&["reseller_admin"][..], Some("domain"), true),
+            (&["admin"][..], Some("project"), false),
+            (&["reseller_admin"][..], Some("project"), false),
+            (&["admin"][..], Some("unscoped"), false),
+            (&["admin"][..], None, false),
+            (&["member"][..], Some("system"), false),
+            (&["Admin"][..], Some("system"), false),
+        ] {
+            assert_eq!(keystone_owner(roles, scope), expected, "roles={roles:?} scope={scope:?}");
+        }
+    }
 
     #[tokio::test]
     async fn test_check_key_valid_keystone_not_enabled() {
