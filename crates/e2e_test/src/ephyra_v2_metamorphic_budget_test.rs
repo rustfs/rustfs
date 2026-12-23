@@ -71,8 +71,12 @@ mod tests {
 
     const MIN_MPU_PART_SIZE: usize = 5 * 1024 * 1024;
 
+    fn parse_strict_track1(value: Option<&str>) -> bool {
+        value == Some("1")
+    }
+
     fn strict_track1() -> bool {
-        std::env::var("RUSTFS_VERIFY_TRACK1_FIXES").is_ok()
+        parse_strict_track1(std::env::var("RUSTFS_VERIFY_TRACK1_FIXES").ok().as_deref())
     }
 
     fn no_retry_client(client: &Client) -> Client {
@@ -1944,5 +1948,12 @@ mod tests {
             classify_degraded_read_outcome("HEAD", &dispatch_err, false),
             DegradedReadOutcome::InvalidError(msg) if msg.contains("transport/client failure")
         ));
+
+        // Verify strict-mode switch matches #10862: only explicit "1" enables strict assertions.
+        assert!(!parse_strict_track1(None));
+        assert!(!parse_strict_track1(Some("")));
+        assert!(!parse_strict_track1(Some("0")));
+        assert!(!parse_strict_track1(Some("true")));
+        assert!(parse_strict_track1(Some("1")));
     }
 }

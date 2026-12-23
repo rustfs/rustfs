@@ -556,8 +556,21 @@ mod tests {
     use super::*;
     use rustfs_storage_api::HTTPRangeSpec;
 
+    fn parse_verify_track1_fixes(value: Option<&str>) -> bool {
+        value == Some("1")
+    }
+
     fn verify_track1_fixes() -> bool {
-        std::env::var("RUSTFS_VERIFY_TRACK1_FIXES").is_ok()
+        parse_verify_track1_fixes(std::env::var("RUSTFS_VERIFY_TRACK1_FIXES").ok().as_deref())
+    }
+
+    #[test]
+    fn verify_track1_fixes_requires_explicit_one() {
+        assert!(!parse_verify_track1_fixes(None));
+        assert!(!parse_verify_track1_fixes(Some("")));
+        assert!(!parse_verify_track1_fixes(Some("0")));
+        assert!(!parse_verify_track1_fixes(Some("true")));
+        assert!(parse_verify_track1_fixes(Some("1")));
     }
 
     #[test]
