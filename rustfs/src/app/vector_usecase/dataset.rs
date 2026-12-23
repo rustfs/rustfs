@@ -212,6 +212,16 @@ impl VectorRequestAccess for IndexRequest<'_> {
         Ok(())
     }
 
+    async fn acquire_active_bucket_lifecycle(&self) -> Result<Option<Arc<BucketIncarnationFenceGuard>>, VectorServiceError> {
+        let guard = self
+            .owner
+            .buckets()
+            .acquire_active_vector_bucket_guard(self.bucket())
+            .await
+            .map_err(bucket_error)?;
+        Ok(Some(Arc::new(guard)))
+    }
+
     async fn resolve_index_definition(
         &self,
         input: &dto::CreateIndexInput,

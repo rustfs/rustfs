@@ -67,7 +67,7 @@ pub use http::start_http_server;
 #[cfg(test)]
 pub(crate) use http::{test_retire_http12_scope, test_retire_http12_scope_with_panicked_child};
 #[cfg(test)]
-pub(crate) use layer::ExternalRequestContextLayer;
+pub(crate) use layer::{ApiPrefixLayer, ExternalRequestContextLayer};
 pub use prefix::LOGO;
 pub use runtime::build_tokio_runtime;
 pub use service_state::SHUTDOWN_TIMEOUT;
@@ -112,11 +112,12 @@ pub(crate) use module_switch::{
     save_persisted_module_switches_to, validate_module_switch_update,
 };
 pub(crate) use prefix::{
-    ADMIN_PREFIX, APPLE_TOUCH_ICON_PATH, APPLE_TOUCH_ICON_PRECOMPOSED_PATH, CONSOLE_PREFIX, FAVICON_PATH,
+    ADMIN_PREFIX, APPLE_TOUCH_ICON_PATH, APPLE_TOUCH_ICON_PRECOMPOSED_PATH, ApiPathMatch, CONSOLE_PREFIX, FAVICON_PATH,
     HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, LICENSE, MINIO_ADMIN_PREFIX, MINIO_ADMIN_V3_PREFIX,
     MINIO_HEALTH_CLUSTER_PATH, MINIO_HEALTH_CLUSTER_READ_PATH, MINIO_HEALTH_LIVE_PATH, MINIO_HEALTH_READY_PATH, PROFILE_CPU_PATH,
     PROFILE_MEMORY_PATH, RPC_PREFIX, RUSTFS_ADMIN_PREFIX, TABLE_CATALOG_COMPAT_PREFIX, TABLE_CATALOG_PREFIX, TONIC_PREFIX,
-    VERSION, console_prefix, has_path_prefix, init_console_prefix, is_admin_path, is_table_catalog_path,
+    VERSION, console_api_prefix, console_prefix, has_path_prefix, init_console_prefix, is_admin_path, is_table_catalog_path,
+    strip_console_api_prefix,
 };
 pub(crate) use readiness::ReadinessDegradedReason;
 pub(crate) use readiness::ReadinessGateLayer;

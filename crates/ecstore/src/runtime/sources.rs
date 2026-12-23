@@ -60,6 +60,7 @@ const TEST_RPC_SECRET: &str = "test-rpc-secret";
 pub(crate) type WorkloadSnapshotProviderRef = Arc<dyn WorkloadAdmissionSnapshotProvider + Send + Sync>;
 pub type ScannerDirtyUsageMutationObserver = Arc<dyn Fn(&str, &str, ScannerDirtyUsageMutationSource) + Send + Sync + 'static>;
 pub type ScannerRecoveryWakeHook = Arc<dyn Fn() + Send + Sync + 'static>;
+pub type ScannerMaintenanceChangeHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScannerDirtyUsageMutationSource {
@@ -100,6 +101,8 @@ static WORKLOAD_ADMISSION_SNAPSHOT_PROVIDER: OnceLock<WorkloadSnapshotProviderRe
 static SCANNER_DIRTY_USAGE_MUTATION_OBSERVER: LazyLock<StdRwLock<Option<ScannerDirtyUsageMutationObserver>>> =
     LazyLock::new(|| StdRwLock::new(None));
 static SCANNER_RECOVERY_WAKE_HOOK: LazyLock<StdRwLock<Option<ScannerRecoveryWakeHook>>> = LazyLock::new(|| StdRwLock::new(None));
+static SCANNER_MAINTENANCE_CHANGE_HOOK: LazyLock<StdRwLock<Option<ScannerMaintenanceChangeHook>>> =
+    LazyLock::new(|| StdRwLock::new(None));
 
 pub(crate) fn set_workload_admission_snapshot_provider(
     provider: WorkloadSnapshotProviderRef,
@@ -147,6 +150,28 @@ pub(crate) fn notify_scanner_recovery_wake() {
         .clone();
     if let Some(hook) = hook {
         hook();
+    }
+}
+
+pub fn register_scanner_maintenance_change_hook(
+    hook: Option<ScannerMaintenanceChangeHook>,
+) -> Option<ScannerMaintenanceChangeHook> {
+    let mut slot = SCANNER_MAINTENANCE_CHANGE_HOOK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::replace(&mut *slot, hook)
+}
+
+pub fn notify_scanner_maintenance_change(bucket: &str) {
+    if bucket.is_empty() {
+        return;
+    }
+    let hook = SCANNER_MAINTENANCE_CHANGE_HOOK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(bucket);
     }
 }
 

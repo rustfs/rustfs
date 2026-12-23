@@ -372,6 +372,13 @@ name = "corpus_smoke"
 required-features = ["core", "s3-select"]
 
 [[bin]]
+name = "grpc_connection_generation"
+path = "fuzz_targets/grpc_connection_generation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "heal_admission"
 path = "fuzz_targets/heal_admission.rs"
 test = false

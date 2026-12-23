@@ -18,6 +18,55 @@ type Kind = VectorCatalogRetirementTargetKind;
 fn evidence_error(message: &str) -> TableCatalogStoreError {
     TableCatalogStoreError::Conflict(message.into())
 }
+
+fn is_canonical_vector_storage_bucket_id(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("rustfs-v-") else {
+        return false;
+    };
+    matches!(suffix.len(), 32 | 48) && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_vector_pagination_session_object_key(bucket: &str, object: &str) -> bool {
+    if !is_canonical_vector_storage_bucket_id(bucket) {
+        return false;
+    }
+    let Some(path) = object.strip_prefix(".rustfs-table/") else {
+        return false;
+    };
+    let Some((table, file)) = path.split_once("/query-results/") else {
+        return false;
+    };
+    Uuid::parse_str(table).is_ok_and(|id| !id.is_nil())
+        && file
+            .strip_suffix(".session")
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Returns `true` when `error` is a transient catalog-retirement conflict indicating
+/// that logically deleted Vector resources in a retiring bucket still have unfinished
+/// recovery, commit-log cleanup, or data-retirement work draining in background.
+pub fn is_vector_bucket_delete_draining_conflict(error: &TableCatalogStoreError) -> bool {
+    let TableCatalogStoreError::Conflict(message) = error else {
+        return false;
+    };
+    message.starts_with("NeedsRecovery:")
+        || matches!(
+            message.as_str(),
+            "Deleted resource lacks retirement binding"
+                | "Deleted resource lacks original complete retirement evidence"
+                | "Deleted resource still has unresolved or protected data references"
+                | "Catalog commit has no complete committed result"
+                | "maintenance job remains unfinished or unresolved"
+                | "data retirement still has unresolved targets"
+                | "started maintenance job lacks a completed positive result"
+                | "retirement authorization is unpublished"
+                | "retirement progress is missing"
+                | "retirement progress has no complete original confirmation"
+                | "retirement target is unresolved or lacks native confirmation"
+                | "committed data reference lacks exact original retirement confirmation"
+                | "resource has no retirement publication"
+        )
+}
 fn decode_source<T: serde::de::DeserializeOwned>(object: &TableCatalogObject) -> TableCatalogStoreResult<T> {
     serde_json::from_slice(&object.data).map_err(|error| maintenance_error(&error.to_string()))
 }
@@ -115,6 +164,7 @@ pub(super) struct IndexedBucketCatalog {
     pub(super) targets_in_order: Vec<VectorCatalogRetirementTargetV1>,
     classified_by_key: BTreeMap<String, VectorCatalogRetirementTargetV1>,
     pub(super) by_resource: BTreeMap<(String, String, String), IndexedRetiredResource>,
+    pub(super) bucket_committed_for_retirement: bool,
 }
 
 impl IndexedBucketCatalog {
@@ -751,6 +801,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 classified_by_key.insert(key.clone(), target.clone());
                 targets_in_order.push(target);
             }
+            let bucket_committed_for_retirement = is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?;
             self.backend.revalidate_bucket_handle(bucket).await?;
             fence.ensure_held()?;
             Ok(IndexedBucketCatalog {
@@ -758,6 +809,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 targets_in_order,
                 classified_by_key,
                 by_resource,
+                bucket_committed_for_retirement,
             })
         })
     }
@@ -1114,6 +1166,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .as_ref()
                 .ok_or_else(|| evidence_error("terminal retirement target lacks original receipt"))?;
             receipt.validate()?;
+            let planned_target = &auth.targets[ordinal];
+            let is_quota_exempt_session = is_vector_pagination_session_object_key(
+                auth.resource.bucket.storage_bucket_id.as_str(),
+                &planned_target.object_key,
+            );
             let ntp_skew_allowance = time::Duration::seconds(60);
             if vector_maintenance_timestamp(&receipt.completed_at)? + ntp_skew_allowance
                 < vector_maintenance_timestamp(&dispatch.admitted_at)?
@@ -1122,8 +1179,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || receipt.accounting.as_ref().is_some_and(|accounting| {
                     accounting
                         .size
-                        .is_some_and(|size| size != auth.targets[ordinal].content_length)
-                        || accounting.version_id != auth.targets[ordinal].version_id
+                        .is_some_and(|size| size != planned_target.content_length && !(is_quota_exempt_session && size == 0))
+                        || accounting.version_id != planned_target.version_id
                 })
             {
                 return Err(evidence_error(
@@ -1179,10 +1236,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     return Err(evidence_error("retirement recovery source differs from original authorization"));
                 }
             }
-            if !vector_retirement_target_is_old_enough(
+            if !vector_retirement_target_is_old_enough_for_bucket(
                 &auth.targets[ordinal],
                 evidence.retention.clone(),
                 vector_maintenance_timestamp(&auth.created_at)?,
+                index.bucket_committed_for_retirement,
             )? {
                 return Err(evidence_error("original retirement did not satisfy its safety window"));
             }

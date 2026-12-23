@@ -72,6 +72,7 @@ ALL_TARGETS = (
     "fuzz_s3_sigv4_and_xml",
     "fuzz_usage_cache_pages",
     "fuzz_usage_observation",
+    "grpc_connection_generation",
     "heal_admission",
     "local_metadata",
     "notify_xml",
@@ -140,6 +141,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "crates/data-usage/**", "crates/ecstore/src/data_usage/**", "crates/scanner/**",
         "rustfs/src/admin/handlers/account_info.rs",
     ),
+    "grpc_connection_generation": ("crates/common/src/globals.rs", "crates/protos/src/lib.rs", "rustfs/src/server/http.rs"),
     "heal_admission": (
         "crates/heal-contracts/**", "crates/heal/**", "crates/ecstore/src/set_disk/**",
         "crates/common/**",

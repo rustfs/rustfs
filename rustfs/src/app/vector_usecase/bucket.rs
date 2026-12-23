@@ -19,6 +19,7 @@ const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 pub(super) enum VectorBucketPausePoint {
     BeforeIndexCatalogParent,
     BeforeBucketControlMutationLock,
+    BeforeDirectoryUnbind,
     AfterDeletePreparation,
     AfterPhysicalDelete,
     AfterListIndexesPageFetched,
@@ -66,6 +67,11 @@ async fn maybe_pause_vector_bucket(bucket: &BucketHandle, stage: VectorBucketPau
     if let Some(hook) = hook {
         hook(bucket, stage).await;
     }
+}
+
+#[cfg(test)]
+pub(in crate::app) async fn maybe_pause_vector_bucket_after_physical_delete(bucket: &BucketHandle) {
+    maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::AfterPhysicalDelete).await;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -449,6 +455,7 @@ impl DefaultVectorUsecase {
                 .verify_committed_vector_bucket_directory_handle(identity)
                 .await
                 .map_err(ManagedBucketPrecheckError::Storage)?;
+            let _ = binding;
             let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone());
             let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), identity.clone())
                 .await
@@ -459,44 +466,78 @@ impl DefaultVectorUsecase {
                 .map_err(crate::app::bucket_usecase::BucketResolveError::Storage)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
             let prepared_identity = identity.clone();
-            let pending = std::sync::Mutex::new(None);
-            let pending_slot = &pending;
+            let deleted_resources_slot = std::sync::Mutex::new(Vec::new());
+            let deleted_resources_ref = &deleted_resources_slot;
             let prepare_backend = &backend;
-            let finalize_backend = &backend;
-            let cleanup_instance_id = store.id;
             #[cfg(test)]
             diagnostic.managed_started();
             #[cfg(test)]
             let mut callback_diagnostic = diagnostic.callback();
-            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_preparation_and_finalize(
+            let result = crate::app::storage_api::managed::retire_managed_bucket_with_precheck(
                 &store,
                 identity,
                 precheck,
                 move |guard| async move {
                     #[cfg(test)]
                     callback_diagnostic.entered();
-                    let execution =
-                        crate::table_catalog::CatalogCleanupExecution::new(cleanup_instance_id).map_err(StorageError::other);
-                    #[cfg(test)]
-                    if execution.is_err() {
-                        callback_diagnostic.returned(&execution);
-                    }
-                    let execution = execution?;
                     let result = async {
-                        crate::table_catalog::verify_vector_bucket_snapshot(prepare_backend, &binding)
-                            .await
-                            .map_err(StorageError::other)?;
-                        catalog
-                            .prepare_vector_bucket_delete(&prepared_identity, guard.clone(), execution)
+                        let Some(current_binding) = crate::table_catalog::lookup_vector_bucket_directory_entry(
+                            prepare_backend,
+                            prepared_identity.account_namespace_id(),
+                            prepared_identity.region(),
+                            prepared_identity.public_name(),
+                        )
+                        .await
+                        .map_err(StorageError::other)?
+                        else {
+                            return Err(StorageError::other(crate::table_catalog::TableCatalogStoreError::NotFound(format!(
+                                "Vector bucket {}",
+                                prepared_identity.public_name().as_str()
+                            ))));
+                        };
+                        if current_binding.bucket_handle() != &prepared_identity {
+                            return Err(StorageError::other(crate::table_catalog::TableCatalogStoreError::NotFound(format!(
+                                "Vector bucket {} instance changed",
+                                prepared_identity.public_name().as_str()
+                            ))));
+                        }
+                        if !current_binding.is_committed() {
+                            return Err(StorageError::other(crate::table_catalog::TableCatalogStoreError::Conflict(
+                                "Vector bucket directory entry is not in Committed phase".to_string(),
+                            )));
+                        }
+                        let expected_etag = current_binding.etag().map_err(StorageError::other)?.to_owned();
+                        let deleted_resources = catalog
+                            .ensure_no_active_vector_indexes(&prepared_identity, guard.clone())
                             .await
                             .map_err(StorageError::other)?;
                         if guard.is_lock_lost() {
                             return Err(StorageError::PreconditionFailed);
                         }
-                        let claimed = crate::table_catalog::begin_vector_bucket_cleanup(prepare_backend, &binding)
-                            .await
-                            .map_err(StorageError::other)?;
-                        *pending_slot.lock().expect("pending vector bucket cleanup") = Some(claimed);
+                        #[cfg(any(test, feature = "e2e-test-hooks"))]
+                        let before_unbind_identity = prepared_identity.clone();
+                        crate::table_catalog::unbind_vector_bucket_for_retirement(
+                            prepare_backend,
+                            &prepared_identity,
+                            Some(expected_etag.as_str()),
+                            Some(guard),
+                            move |_staged| async move {
+                                #[cfg(feature = "e2e-test-hooks")]
+                                crate::app::bucket_usecase::pause_vector_bucket_for_crash(
+                                    &before_unbind_identity,
+                                    "before-directory-unbind",
+                                )
+                                .await
+                                .map_err(|err| crate::table_catalog::TableCatalogStoreError::Unavailable(err.to_string()))?;
+                                #[cfg(test)]
+                                maybe_pause_vector_bucket(&before_unbind_identity, VectorBucketPausePoint::BeforeDirectoryUnbind)
+                                    .await;
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .map_err(StorageError::other)?;
+                        *deleted_resources_ref.lock().expect("deleted vector resources") = deleted_resources;
                         #[cfg(feature = "e2e-test-hooks")]
                         crate::app::bucket_usecase::pause_vector_bucket_for_crash(&prepared_identity, "after-delete-preparation")
                             .await?;
@@ -509,26 +550,37 @@ impl DefaultVectorUsecase {
                     callback_diagnostic.returned(&result);
                     result
                 },
-                move || async move {
-                    #[cfg(feature = "e2e-test-hooks")]
-                    crate::app::bucket_usecase::pause_vector_bucket_for_crash(identity, "after-physical-delete").await?;
-                    #[cfg(test)]
-                    maybe_pause_vector_bucket(identity, VectorBucketPausePoint::AfterPhysicalDelete).await;
-                    let pending = pending_slot
-                        .lock()
-                        .expect("pending vector bucket cleanup")
-                        .take()
-                        .ok_or(StorageError::PreconditionFailed)?;
-                    crate::table_catalog::finish_vector_bucket_cleanup(finalize_backend, &pending)
-                        .await
-                        .map_err(StorageError::other)
-                },
             )
             .await;
             match result {
                 Ok(()) => {
+                    let storage_bucket = identity.storage_bucket_id().as_str();
+                    let cache_adapter = crate::app::runtime_sources::current_object_data_cache_for_context(
+                        self.server.installed_app_context().as_deref(),
+                    );
+                    let _ = crate::app::object_data_cache::invalidate_object_data_cache_bucket_after_delete(
+                        &cache_adapter,
+                        storage_bucket,
+                    )
+                    .await;
+                    rustfs_scanner::record_scanner_maintenance_change(storage_bucket);
+                    crate::app::bucket_usecase::notify_bucket_metadata_delete(storage_bucket.to_owned(), None);
                     #[cfg(test)]
                     diagnostic.managed_returned(&Ok::<(), StorageError>(()));
+                    // Release `_active_cleanup` before waking background retirement so a
+                    // peer worker task on multi-threaded Tokio never observes
+                    // `is_active_cleanup(identity) == true` and drops the immediate wakeup.
+                    drop(_active_cleanup);
+                    let deleted_resources =
+                        std::mem::take(&mut *deleted_resources_slot.lock().expect("deleted vector resources"));
+                    for resource in deleted_resources {
+                        self.server
+                            .text_build_requests
+                            .submit_deleted_resource_for_retiring_bucket(resource);
+                    }
+                    if let Some(app) = self.server.installed_app_context() {
+                        app.vector_bucket_directory_runtime().notify_bucket_retirement();
+                    }
                     Ok(())
                 }
                 Err(ManagedBucketPrecheckError::Storage(error)) => {

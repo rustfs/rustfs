@@ -1186,10 +1186,8 @@ impl ECStore {
             bt.cmp(&at)
         });
 
-        let mut def_pool = PoolObjInfo::default();
-        let mut has_def_pool = false;
-
-        for pinfo in ress.iter() {
+        let mut active_ress = Vec::with_capacity(ress.len());
+        for pinfo in &ress {
             if opts.skip_decommissioned && self.is_suspended(pinfo.index).await {
                 continue;
             }
@@ -1198,15 +1196,30 @@ impl ECStore {
                 continue;
             }
 
+            active_ress.push(pinfo);
+        }
+
+        // Fail closed when any active pool failed with a non-NotFound error
+        // (e.g. ErasureReadQuorum): another pool's older copy must not hide
+        // an unreadable sibling pool.
+        for pinfo in &active_ress {
+            if let Some(err) = pinfo.err.as_ref()
+                && !is_err_object_not_found(err)
+                && !is_err_version_not_found(err)
+            {
+                return Err(err.clone());
+            }
+        }
+
+        let mut def_pool = PoolObjInfo::default();
+        let mut has_def_pool = false;
+
+        for pinfo in active_ress {
             if pinfo.err.is_none() {
                 return Ok((pinfo.clone(), self.pools_with_object(&ress, opts).await));
             }
 
             let err = pinfo.err.as_ref().expect("operation should succeed");
-
-            if err == &Error::ErasureReadQuorum && !opts.metadata_chg {
-                return Ok((pinfo.clone(), self.pools_with_object(&ress, opts).await));
-            }
 
             def_pool = pinfo.clone();
             has_def_pool = true;
@@ -1215,10 +1228,6 @@ impl ECStore {
                 && let Err(err) = opts.precondition_check(&pinfo.object_info)
             {
                 return Err(err);
-            }
-
-            if !is_err_object_not_found(err) && !is_err_version_not_found(err) {
-                return Err(err.clone());
             }
 
             if pinfo.object_info.delete_marker && !pinfo.object_info.name.is_empty() {
@@ -4689,5 +4698,65 @@ mod pool_space_cache_tests {
             "directory placement must read the set fresh during the hold-off"
         );
         assert!(cached(1).is_none(), "set reading must stay uncached during the hold-off");
+    }
+
+    #[tokio::test]
+    async fn multipool_degraded_pool_read_quorum_does_not_resurrect_stale_copy() {
+        let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let bucket = "multipool-quorum-anti-resurrection";
+        let object = "key.bin";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+
+        // Write V1 directly onto pool 0, then make pool 1 unreadable (all disks offline).
+        store.pools[0]
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"stale-v1".to_vec()),
+                &ObjectOptions {
+                    no_lock: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed stale V1 on pool 0");
+
+        let pool1_set = store.pools[1].get_disks_by_key(object);
+        {
+            let mut disks = pool1_set.disks.write().await;
+            for slot in disks.iter_mut() {
+                if let Some(disk) = slot.take() {
+                    disk.close().await.expect("stop disk health monitoring");
+                }
+            }
+        }
+
+        let read_err = store
+            .get_latest_object_info_with_idx(bucket, object, &ObjectOptions::default())
+            .await
+            .expect_err("read path must fail closed rather than resurrecting pool 0 V1 when pool 1 loses read quorum");
+        assert!(
+            matches!(read_err, Error::ErasureReadQuorum | Error::InsufficientReadQuorum(_, _)),
+            "expected read quorum error, got {read_err:?}"
+        );
+
+        let existing_err = store
+            .get_pool_info_existing_with_opts(
+                bucket,
+                object,
+                &ObjectOptions {
+                    no_lock: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("!require_all_pool_reads lookup must not swallow sibling pool read quorum failure");
+        assert!(
+            matches!(existing_err, Error::ErasureReadQuorum | Error::InsufficientReadQuorum(_, _)),
+            "expected read quorum error, got {existing_err:?}"
+        );
     }
 }

@@ -312,8 +312,8 @@ pub(in crate::store) fn resolve_latest_object_info_candidates_with_pool_state(
     opts: &ObjectOptions,
 ) -> Result<(ObjectInfo, usize)> {
     // A directory checkpoint and its independent revocation watermark are
-    // authority records. A readable older pool cannot prove freshness if
-    // another pool failed to answer. A definite miss on an empty pool is OK.
+    // authority records. Every pool in the topology must supply a definite
+    // answer (present or absent); an omitted pool supplies no proof of absence.
     if bucket == crate::disk::RUSTFS_META_BUCKET && matches!(object, "s3express/state.json" | "s3express/revocation.json") {
         if !suspended_pools.is_empty() && candidates.len() != suspended_pools.len() {
             return Err(Error::ErasureReadQuorum);
@@ -325,6 +325,18 @@ pub(in crate::store) fn resolve_latest_object_info_candidates_with_pool_state(
                 (None, Some(err)) => return Err(err.clone()),
                 _ => return Err(Error::ErasureReadQuorum),
             }
+        }
+    }
+
+    // Fail closed if any queried pool returned a non-NotFound error (e.g.
+    // ErasureReadQuorum): a readable older copy on another pool cannot prove
+    // it is the latest version while a sibling pool is unreadable.
+    for candidate in &candidates {
+        if let Some(err) = candidate.err.as_ref()
+            && !is_err_object_not_found(err)
+            && !is_err_version_not_found(err)
+        {
+            return Err(err.clone());
         }
     }
 
@@ -367,15 +379,6 @@ pub(in crate::store) fn resolve_latest_object_info_candidates_with_pool_state(
             return Err(Error::ErasureReadQuorum);
         };
         return Ok((winner_info, winner.idx));
-    }
-
-    for candidate in candidates {
-        if let Some(err) = candidate.err
-            && !is_err_object_not_found(&err)
-            && !is_err_version_not_found(&err)
-        {
-            return Err(err);
-        }
     }
 
     Err(pool_lookup_not_found_error(bucket, object, opts))
@@ -449,8 +452,11 @@ mod tests {
             (crate::disk::RUSTFS_META_BUCKET, "s3express/state.json.old"),
             (crate::disk::RUSTFS_META_BUCKET, "pool.bin"),
         ] {
-            let (_, idx) = resolve_latest_object_info_candidates(
-                directory_read_candidates(Error::ErasureReadQuorum),
+            let mut incomplete = directory_read_candidates(Error::ObjectNotFound(bucket.to_owned(), key.to_owned()));
+            incomplete.pop();
+            let (_, idx) = resolve_latest_object_info_candidates_with_pool_state(
+                incomplete,
+                &[false, true],
                 bucket,
                 key,
                 &ObjectOptions::default(),
@@ -593,5 +599,80 @@ mod tests {
             error.to_string(),
             "failed to delete rebalance source object bucket/object: no pools were attempted"
         );
+    }
+
+    #[test]
+    fn resolve_latest_object_info_candidates_fails_closed_on_sibling_read_quorum_error() {
+        let v1 = ObjectInfo {
+            bucket: "bucket".to_owned(),
+            name: "object".to_owned(),
+            mod_time: Some(OffsetDateTime::from_unix_timestamp(10).expect("valid timestamp")),
+            version_id: Some(uuid::Uuid::from_u128(1)),
+            etag: Some("etag-v1".to_owned()),
+            ..Default::default()
+        };
+
+        for err in [
+            Error::ErasureReadQuorum,
+            Error::InsufficientReadQuorum("bucket".to_owned(), "object".to_owned()),
+        ] {
+            for candidates in [
+                vec![
+                    LatestObjectInfoCandidate {
+                        info: Some(v1.clone()),
+                        idx: 0,
+                        err: None,
+                    },
+                    LatestObjectInfoCandidate {
+                        info: None,
+                        idx: 1,
+                        err: Some(err.clone()),
+                    },
+                ],
+                vec![
+                    LatestObjectInfoCandidate {
+                        info: None,
+                        idx: 0,
+                        err: Some(err.clone()),
+                    },
+                    LatestObjectInfoCandidate {
+                        info: Some(v1.clone()),
+                        idx: 1,
+                        err: None,
+                    },
+                ],
+            ] {
+                let actual = resolve_latest_object_info_candidates(candidates, "bucket", "object", &ObjectOptions::default())
+                    .expect_err("a readable older pool must not resurrect stale data when a sibling pool lost read quorum");
+                assert_eq!(actual, err);
+            }
+        }
+
+        // Control: explicit NotFound on a sibling pool still resolves V1.
+        for not_found in [
+            Error::ObjectNotFound("bucket".to_owned(), "object".to_owned()),
+            Error::VersionNotFound("bucket".to_owned(), "object".to_owned(), "v1".to_owned()),
+        ] {
+            let (selected, idx) = resolve_latest_object_info_candidates(
+                vec![
+                    LatestObjectInfoCandidate {
+                        info: Some(v1.clone()),
+                        idx: 0,
+                        err: None,
+                    },
+                    LatestObjectInfoCandidate {
+                        info: None,
+                        idx: 1,
+                        err: Some(not_found),
+                    },
+                ],
+                "bucket",
+                "object",
+                &ObjectOptions::default(),
+            )
+            .expect("not-found sibling pool must keep V1 readable");
+            assert_eq!(idx, 0);
+            assert_eq!(selected.etag, v1.etag);
+        }
     }
 }

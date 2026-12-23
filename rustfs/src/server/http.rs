@@ -28,8 +28,8 @@ use crate::server::{
     compress::{HttpCompressionConfig, PathCategoryInjectionLayer, ResponseCompressionLayer},
     hybrid::hybrid,
     layer::{
-        ConditionalCorsLayer, ExternalRequestContextLayer, PublicHealthEndpointLayer, RedirectLayer, RequestContextLayer,
-        RequestLoggingLayer, redact_sensitive_uri_query,
+        ApiPrefixLayer, ConditionalCorsLayer, ExternalRequestContextLayer, PublicHealthEndpointLayer, RedirectLayer,
+        RequestContextLayer, RequestLoggingLayer, redact_sensitive_uri_query,
     },
     legacy_compat::{
         BodylessStatusFixLayer, EmptyBodyContentLengthCompatLayer, HeadRequestBodyFixLayer, IcebergRestErrorCompatLayer,
@@ -2237,6 +2237,10 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
     span
 }
 
+fn console_api_prefix_layer(is_console: bool) -> Option<ApiPrefixLayer> {
+    (is_console && crate::server::console_api_prefix().is_some()).then_some(ApiPrefixLayer)
+}
+
 // Keep TCP and QUIC on the same external request stack. A macro preserves the
 // concrete Tower types for each streaming request body without boxing TCP.
 macro_rules! external_service_stack {
@@ -2280,6 +2284,10 @@ macro_rules! external_service_stack {
                 }
                 request
             })
+            // Only present on the Console listener with RUSTFS_CONSOLE_API_PREFIX;
+            // must precede every layer that reads the path. The S3 listener must
+            // never strip a console API prefix from S3 keys or presigned URLs.
+            .option_layer(console_api_prefix_layer(is_console))
             .layer(ExternalRequestContextLayer::new(is_console))
             .layer(StsQueryApiCompatLayer)
             .layer(EmptyBodyContentLengthCompatLayer)
@@ -3668,33 +3676,34 @@ fn process_connection(
             };
             // ── Canonical External Middleware Stack Order (outermost → innermost) ──
             // This order MUST be preserved across refactorings.
-            // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-24 are stateless or conditional.
+            // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-25 are stateless or conditional.
             //
             //  1. AddExtensionLayer<RemoteAddr>           — per-connection peer address
             //  2. AddExtensionLayer<SocketAddr>           — per-connection raw socket addr (TrustedProxy)
             //  3. TrustedProxyLayer                       — conditional, parses X-Forwarded-For
             //  4. MapRequest                              — HTTP/3 forwarded-proto normalization
-            //  5. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
-            //  6. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
-            //  7. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
-            //  8. CatchPanicLayer                         — panic → 500
-            //  9. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
-            // 10. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
-            // 11. ReadinessGateLayer                      — blocks until ready
-            // 12. KeystoneAuthLayer                       — X-Auth-Token validation
-            // 13. InFlightLayer                           — RAII in-flight request gauge guard
-            // 14. TraceLayer                              — request span creation + metrics
-            // 15. RequestLoggingLayer                     — single completion event per request
-            // 16. ResponseCompressionLayer                — response compression predicate (whitelist, path-aware)
-            // 17. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
-            // 18. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
-            // 19. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
-            // 20. ConditionalCorsLayer                    — S3 API CORS
-            // 21. RedirectLayer                           — console redirect (conditional)
-            // 22. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
-            // 23. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
-            // 24. PublicHealthEndpointLayer               — handles public health before the stack
-            // `tests::stack_census` and `tests::middleware_matrix_census` pin this 24-layer order
+            //  5. ApiPrefixLayer                          — Console listener only when configured, strips RUSTFS_CONSOLE_API_PREFIX before routing and signature verification
+            //  6. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
+            //  7. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
+            //  8. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
+            //  9. CatchPanicLayer                         — panic → 500
+            // 10. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
+            // 11. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
+            // 12. ReadinessGateLayer                      — blocks until ready
+            // 13. KeystoneAuthLayer                       — X-Auth-Token validation
+            // 14. InFlightLayer                           — RAII in-flight request gauge guard
+            // 15. TraceLayer                              — request span creation + metrics
+            // 16. RequestLoggingLayer                     — single completion event per request
+            // 17. ResponseCompressionLayer                — response compression predicate (whitelist, path-aware)
+            // 18. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
+            // 19. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
+            // 20. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
+            // 21. ConditionalCorsLayer                    — S3 API CORS
+            // 22. RedirectLayer                           — console redirect (conditional)
+            // 23. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
+            // 24. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
+            // 25. PublicHealthEndpointLayer               — handles public health before the stack
+            // `tests::stack_census` and `tests::middleware_matrix_census` pin this 25-layer order
             // against the real `external_service_stack!` expansion. Per T2.12 (rustfs/backlog#2771),
             // the five S3-only s3s patch layers were deleted (SigV4HeaderGuard, S3ErrorMessageCompat,
             // DoubleSlashListBucketsCompat, VirtualHostStyleHint, ObjectAttributesEtagFix), while
@@ -8115,10 +8124,10 @@ mod tests {
         };
 
         /// Number of middleware layers in the canonical external stack order (see `EXTERNAL_STACK_CENSUS`).
-        /// Layers 1-2 are per-connection (`AddExtension`), 3-24 are stateless or conditional
+        /// Layers 1-2 are per-connection (`AddExtension`), 3-25 are stateless or conditional
         /// middleware layers retained after T2.12 (`rustfs/backlog#2771`) deleted the five
         /// S3-only s3s patch layers.
-        pub const MIDDLEWARE_LAYER_COUNT: usize = 24;
+        pub const MIDDLEWARE_LAYER_COUNT: usize = 25;
 
         /// Current HTTP/2 defaults (from rustfs_config).
         pub const H2_INITIAL_STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_INITIAL_STREAM_WINDOW_SIZE;
@@ -8173,8 +8182,40 @@ mod tests {
     }
 
     #[test]
+    fn console_api_prefix_layer_is_mounted_only_on_console_listener() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_CONSOLE_API_PREFIX_GATING_PROCESS";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["console_api_prefix_layer_is_mounted_only_on_console_listener", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated console API prefix gating test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert!(crate::server::console_api_prefix().is_some());
+        assert!(
+            super::console_api_prefix_layer(true).is_some(),
+            "the Console listener must install ApiPrefixLayer when configured"
+        );
+        assert!(
+            super::console_api_prefix_layer(false).is_none(),
+            "the S3 listener must never install ApiPrefixLayer"
+        );
+    }
+
+    #[test]
     fn test_baseline_middleware_count() {
-        assert_eq!(baseline::MIDDLEWARE_LAYER_COUNT, 24);
+        assert_eq!(baseline::MIDDLEWARE_LAYER_COUNT, 25);
         assert_eq!(baseline::MIDDLEWARE_LAYER_COUNT, EXTERNAL_STACK_CENSUS.len());
     }
 
@@ -10347,7 +10388,7 @@ mod tests {
             let holder = holder.clone();
             let shutdown = shutdown.clone();
             async move {
-                for _ in 0..2 {
+                for step in 0..2 {
                     let (socket, _) = listener.accept().await.expect("control dial");
                     let (acceptor, rotation) = holder.handshake_snapshot();
                     let stream = acceptor.accept(socket).await.expect("handshake");
@@ -10360,9 +10401,14 @@ mod tests {
                     let builder = ConnBuilder::new(TokioExecutor::new());
                     let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(routes));
                     let graceful = GracefulShutdown::new();
-                    serve_rotating_h2(conn, graceful.watcher(), &rotation, &shutdown)
-                        .await
-                        .expect("drain HTTP/2");
+                    let result = serve_rotating_h2(conn, graceful.watcher(), &rotation, &shutdown).await;
+                    assert_eq!(rotation.is_cancelled(), step == 0);
+                    assert_eq!(shutdown.is_cancelled(), step == 1);
+                    // The peer can close after receiving trailers but before Hyper's final write.
+                    // The client below must still observe the exact terminal status and transport close.
+                    if let Err(err) = result {
+                        assert_eq!(peer_transport_close_kind(&*err), Some("broken_pipe"), "drain HTTP/2: {err:?}");
+                    }
                 }
             }
         };
@@ -10394,15 +10440,17 @@ mod tests {
                     holder.swap(&replacement);
                     // Finish the request half while the server drains the retired connection.
                     drop(tx);
-                    assert_eq!(responses.message().await.expect_err("rotation").code(), tonic::Code::Aborted);
-                    drop(responses);
-                    while !state.transport_closed() {
-                        tokio::task::yield_now().await;
-                    }
+                    let status = responses.message().await.expect_err("rotation");
+                    assert_eq!(status.code(), tonic::Code::Aborted);
+                    assert_eq!(status.message(), rustfs_protos::READ_STREAM_TLS_RETIRED);
                 } else {
                     shutdown.cancel();
                     drop(tx);
                     assert!(responses.message().await.expect("end").is_none());
+                }
+                drop(responses);
+                while !state.transport_closed() {
+                    tokio::task::yield_now().await;
                 }
             }
         };
@@ -12104,11 +12152,12 @@ mod tests {
     /// is part of the chain whether or not the layer is installed at runtime.
     /// The fixture's own inner service is not part of it. `legacy_compat` marks
     /// the patch layers that `server::legacy_compat` still groups.
-    const EXTERNAL_STACK_CENSUS: [&str; 24] = [
+    const EXTERNAL_STACK_CENSUS: [&str; 25] = [
         "AddExtension",                        // Option<RemoteAddr>
         "AddExtension",                        // SocketAddr (optional)
         "TrustedProxyMiddleware",              // TrustedProxyLayer (optional)
         "MapRequest",                          // HTTP/3 forwarded-proto normalisation
+        "ApiPrefixService",                    // RUSTFS_CONSOLE_API_PREFIX (optional)
         "ExternalRequestContextService",       //
         "StsQueryApiCompatService",            // legacy_compat
         "EmptyBodyContentLengthCompatService", // legacy_compat
@@ -12213,11 +12262,12 @@ mod tests {
         KeepRetainedCompat,
     }
 
-    const EXTERNAL_MIDDLEWARE_MATRIX: [(&str, MatrixVerdict); 24] = [
+    const EXTERNAL_MIDDLEWARE_MATRIX: [(&str, MatrixVerdict); 25] = [
         ("AddExtension", MatrixVerdict::Keep),
         ("AddExtension", MatrixVerdict::Keep),
         ("TrustedProxyMiddleware", MatrixVerdict::Keep),
         ("MapRequest", MatrixVerdict::Keep),
+        ("ApiPrefixService", MatrixVerdict::Keep),
         ("ExternalRequestContextService", MatrixVerdict::Keep),
         ("StsQueryApiCompatService", MatrixVerdict::KeepRetainedCompat),
         ("EmptyBodyContentLengthCompatService", MatrixVerdict::KeepRetainedCompat),
@@ -12302,7 +12352,7 @@ mod tests {
         assert_eq!(
             EXTERNAL_MIDDLEWARE_MATRIX.len(),
             baseline::MIDDLEWARE_LAYER_COUNT,
-            "baseline::MIDDLEWARE_LAYER_COUNT must match the 24-layer T2.12 matrix"
+            "baseline::MIDDLEWARE_LAYER_COUNT must match the 25-layer T2.12 matrix"
         );
 
         let keep_count = EXTERNAL_MIDDLEWARE_MATRIX
@@ -12313,7 +12363,7 @@ mod tests {
             .iter()
             .filter(|(_, verdict)| *verdict == MatrixVerdict::KeepRetainedCompat)
             .count();
-        assert_eq!(keep_count, 19);
+        assert_eq!(keep_count, 20);
         assert_eq!(retained_compat_count, 5);
 
         for retired in RETIRED_S3S_COMPAT_LAYERS {
