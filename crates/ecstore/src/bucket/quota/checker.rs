@@ -45,6 +45,53 @@ pub struct QuotaChecker {
     metadata_sys: Arc<RwLock<BucketMetadataSys>>,
 }
 
+/// A read-only observation of a bucket's quota and its persisted version.
+#[derive(Debug)]
+pub struct BucketQuotaSnapshot {
+    pub config: BucketQuota,
+    pub bucket_incarnation: uuid::Uuid,
+    pub quota_revision: OffsetDateTime,
+    pub used_bytes: Option<u64>,
+}
+
+impl BucketQuotaSnapshot {
+    /// Read a quota without scheduling a reservation protocol migration. Usage is
+    /// optional and must belong to the same bucket generation as the configuration.
+    ///
+    /// # Errors
+    /// Returns the storage error for a missing bucket, unreadable identity or
+    /// configuration, or loss of the metadata transaction lock.
+    pub async fn read(store: Arc<crate::store::ECStore>, bucket: &str, include_usage: bool) -> Result<Self, StorageError> {
+        // Take the metadata transaction before the bucket namespace read. Release
+        // both before consulting the scanner snapshot or reservation ledgers.
+        let (config, bucket_incarnation, quota_revision) = {
+            let transaction =
+                crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&store.ctx, bucket).await?;
+            let snapshot = store.bucket_quota_and_incarnation_from_disk(bucket).await?;
+            if transaction.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed);
+            }
+            snapshot
+        };
+        let config = config.unwrap_or_default();
+        let used_bytes = if !include_usage {
+            None
+        } else if let Ok(Some(bytes)) =
+            crate::data_usage::load_bucket_usage_from_backend_cached(Arc::clone(&store), bucket, bucket_incarnation).await
+        {
+            Some(bytes)
+        } else {
+            super::reservation::read_durable_accounted_usage(store, bucket, bucket_incarnation, quota_revision, &config).await
+        };
+        Ok(Self {
+            config,
+            bucket_incarnation,
+            quota_revision,
+            used_bytes,
+        })
+    }
+}
+
 impl QuotaChecker {
     pub fn new(metadata_sys: Arc<RwLock<BucketMetadataSys>>) -> Self {
         Self { metadata_sys }
@@ -985,6 +1032,17 @@ mod tests {
 
         let accounted = checker.get_durable_accounted_usage(&bucket).await;
         assert_eq!(accounted, Some(0), "a denied first write must leave the counted baseline initialized");
+        let full = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, true)
+            .await
+            .expect("read durable quota before the first scanner snapshot");
+        assert_eq!(full.used_bytes, Some(0));
+        let config = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, false)
+            .await
+            .expect("read configuration without sampling usage");
+        assert_eq!(config.used_bytes, None);
+        assert_eq!(config.config, full.config);
+        assert_eq!(config.quota_revision, full.quota_revision);
+        assert_eq!(config.bucket_incarnation, full.bucket_incarnation);
 
         let mut fits = PutObjReader::from_vec(vec![0x5a; 512]);
         store
@@ -1447,6 +1505,14 @@ mod tests {
         let checker = QuotaChecker::new(Arc::clone(&sys));
         let bucket = format!("quota-lazy-{}", Uuid::new_v4().simple());
         create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+
+        let snapshot = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, true)
+            .await
+            .expect("read quota without migration");
+        assert_eq!(snapshot.config.quota, Some(4096));
+        assert!(snapshot.config.needs_reservation_protocol_migration());
+        assert!(!lazy_migration_attempt_pending(&bucket), "polling must never schedule a migration");
+        assert!(persisted_quota(&store, &bucket).await.needs_reservation_protocol_migration());
 
         let first = checker.get_quota_config(&bucket).await.expect("legacy quota should load");
         assert!(

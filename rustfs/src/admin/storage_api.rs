@@ -581,7 +581,9 @@ pub(crate) mod metadata_sys {
 pub(crate) mod quota {
     pub(crate) mod checker {
         pub(crate) type QuotaChecker = super::super::ecstore_bucket::quota::checker::QuotaChecker;
-        pub(crate) use super::super::ecstore_bucket::quota::checker::record_reservation_protocol_migration;
+        pub(crate) use super::super::ecstore_bucket::quota::checker::{
+            BucketQuotaSnapshot, record_reservation_protocol_migration,
+        };
     }
 
     pub(crate) type BucketQuota = super::ecstore_bucket::quota::BucketQuota;
