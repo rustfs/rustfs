@@ -30,6 +30,21 @@ pub const SR_IAM_ITEM_STS_ACC: &str = "sts-account";
 /// RustFS sites keep replicating STS credentials during rolling upgrades.
 pub const SR_IAM_ITEM_STS_ACC_LEGACY: &str = "sts-credential";
 
+/// A Console logout propagated by a site that verified the IdP notification.
+pub const SR_IAM_ITEM_CONSOLE_LOGOUT: &str = "oidc-console-logout";
+
+/// Scoped SHA-256 selectors and a cutoff in Unix seconds. Only these opaque
+/// identifiers need to survive offline delivery and IAM deletion replay.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SRConsoleLogout {
+    pub target: String,
+    pub subject: Option<String>,
+    pub id: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct PeerSite {
     #[serde(default)]
@@ -402,6 +417,8 @@ pub struct SRIAMItem {
     pub svc_acc_change: Option<SRSvcAccChange>,
     #[serde(rename = "stsCredential", skip_serializing_if = "Option::is_none")]
     pub sts_credential: Option<SRSTSCredential>,
+    #[serde(rename = "consoleLogout", skip_serializing_if = "Option::is_none")]
+    pub console_logout: Option<SRConsoleLogout>,
     #[serde(rename = "iamUser", skip_serializing_if = "Option::is_none")]
     pub iam_user: Option<SRIAMUser>,
     #[serde(rename = "externalUser", skip_serializing_if = "Option::is_none")]

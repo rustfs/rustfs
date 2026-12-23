@@ -16,9 +16,9 @@
 //! claims profile, but use the Console provider's existing discovery and JWKS.
 use super::{
     provider::{ProviderState, is_provider_signature},
-    runtime::{OidcClaims, OidcSys},
+    runtime::{OidcSys, trusted_aud},
 };
-use crate::federation::{ConsoleSession, FederationError, Result, VerifiedLogout};
+use crate::federation::{FederationError, Result, VerifiedLogout};
 use base64_simd::URL_SAFE_NO_PAD;
 use openidconnect::{JsonWebKey, core::CoreJwsSigningAlgorithm};
 use serde::Deserialize;
@@ -43,8 +43,10 @@ struct Header {
 struct Claims {
     iss: String,
     aud: Value,
-    iat: i64,
-    exp: i64,
+    #[serde(deserialize_with = "numeric_date")]
+    iat: OffsetDateTime,
+    #[serde(deserialize_with = "numeric_date")]
+    exp: OffsetDateTime,
     jti: String,
     events: Map<String, Value>,
     #[serde(default, deserialize_with = "present_string")]
@@ -53,6 +55,15 @@ struct Claims {
     sub: Option<String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+// RFC 7519 NumericDate permits fractional seconds. Preserve them through expiry checks.
+fn numeric_date<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<OffsetDateTime, D::Error> {
+    serde_json::Number::deserialize(d)?
+        .as_f64()
+        .and_then(time::Duration::checked_seconds_f64)
+        .and_then(|duration| OffsetDateTime::UNIX_EPOCH.checked_add(duration))
+        .ok_or_else(|| serde::de::Error::custom("invalid NumericDate"))
 }
 
 // A malformed sid must never turn a session logout into a subject logout.
@@ -72,7 +83,7 @@ struct SignedLogout<'a> {
 }
 
 impl<'a> SignedLogout<'a> {
-    fn parse(token: &'a str, client_id: &str, now: i64) -> Option<Self> {
+    fn parse(token: &'a str, client_id: &str, other_audiences: &[String], now: OffsetDateTime) -> Option<Self> {
         let (message, encoded_signature) = token.rsplit_once('.')?;
         let (header, payload) = message.split_once('.')?;
         let signature = URL_SAFE_NO_PAD.decode_to_vec(encoded_signature).ok()?;
@@ -91,12 +102,18 @@ impl<'a> SignedLogout<'a> {
         let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode_to_vec(payload).ok()?).ok()?;
         let addressed = match &claims.aud {
             Value::String(aud) => aud == client_id,
-            Value::Array(aud) => aud.iter().all(Value::is_string) && aud.iter().any(|item| item == client_id),
+            Value::Array(aud) => {
+                aud.iter().any(|item| item == client_id)
+                    && aud.iter().all(|item| {
+                        item.as_str()
+                            .is_some_and(|a| a == client_id || trusted_aud(other_audiences, a))
+                    })
+            }
             _ => false,
         };
         if !addressed
-            || claims.iat <= 0
-            || claims.iat > now + CLOCK_SKEW
+            || claims.iat <= OffsetDateTime::UNIX_EPOCH
+            || claims.iat > now + time::Duration::seconds(CLOCK_SKEW)
             || claims.exp <= now
             || claims.exp <= claims.iat
             || claims.jti.trim().is_empty()
@@ -140,35 +157,13 @@ fn invalid() -> FederationError {
 }
 
 impl OidcSys {
-    pub(super) fn console_session(&self, provider_id: &str, claims: &OidcClaims) -> Result<ConsoleSession> {
-        let missing = || FederationError::CodeExchange("invalid Console session claims".into());
-        let config = self.get_provider_config(provider_id).ok_or_else(missing)?;
-        let issued_at = claims.raw.get("iat").and_then(Value::as_i64).ok_or_else(missing)?;
-        let sid = claims
-            .raw
-            .get("sid")
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|id| !id.trim().is_empty())
-                    .map(String::from)
-                    .ok_or_else(missing)
-            })
-            .transpose()?;
-        Ok(ConsoleSession {
-            client_id: config.client_id.clone(),
-            issued_at,
-            sid,
-        })
-    }
-
     pub(super) async fn verify_logout_token(&self, provider_id: &str, token: &str) -> Result<VerifiedLogout> {
         let config = self
             .get_provider_config(provider_id)
             .filter(|config| config.enabled)
             .ok_or_else(invalid)?;
-        let signed =
-            SignedLogout::parse(token, &config.client_id, OffsetDateTime::now_utc().unix_timestamp()).ok_or_else(invalid)?;
+        let signed = SignedLogout::parse(token, &config.client_id, &config.other_audiences, OffsetDateTime::now_utc())
+            .ok_or_else(invalid)?;
         let state = self
             .provider_runtime
             .ensure_provider_state(provider_id, config)
@@ -191,7 +186,7 @@ impl OidcSys {
             client_id: config.client_id.clone(),
             subject: claims.sub,
             sid: claims.sid,
-            issued_at: claims.iat,
+            issued_at: claims.iat.unix_timestamp(),
             expires_at: claims.exp,
             jti: claims.jti,
         })
@@ -229,7 +224,15 @@ mod tests {
     fn logout_profile_rejects_malformed_tokens_before_discovery() {
         let valid = claims("issuer", 100);
         let header = json!({"alg":"ES256","typ":"logout+jwt"});
-        let accepts = |header, payload| SignedLogout::parse(&compact(header, payload), "rustfs-oidc-test", 100).is_some();
+        let accepts = |header, payload| {
+            SignedLogout::parse(
+                &compact(header, payload),
+                "rustfs-oidc-test",
+                &[],
+                OffsetDateTime::from_unix_timestamp(100).unwrap(),
+            )
+            .is_some()
+        };
         assert!(accepts(header.clone(), valid.clone()));
         for key in ["iss", "aud", "iat", "exp", "events", "jti", "sid"] {
             let mut payload = valid.clone();
@@ -266,14 +269,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn logout_accepts_fractional_numeric_dates_and_checks_exact_expiration() {
+        let now = OffsetDateTime::from_unix_timestamp(100).unwrap() + time::Duration::milliseconds(500);
+        let mut payload = claims("issuer", 100);
+        payload["iat"] = json!(100.25);
+        payload["exp"] = json!(100.75);
+        let accepts =
+            |payload| SignedLogout::parse(&compact(json!({"alg":"ES256"}), payload), "rustfs-oidc-test", &[], now).is_some();
+        assert!(accepts(payload.clone()));
+        for invalid in [json!(100.5), json!("101"), json!(1e100), json!(false)] {
+            payload["exp"] = invalid;
+            assert!(!accepts(payload.clone()));
+        }
+    }
+
     proptest::proptest! {
+        #[test]
+        fn logout_numeric_dates_reject_non_numbers_or_out_of_range_seconds(
+            seconds in proptest::prelude::any::<i64>()
+        ) {
+            let mut payload = claims("issuer", 100);
+            payload["exp"] = json!(seconds);
+            let parsed = serde_json::from_value::<Claims>(payload.clone());
+            proptest::prop_assert_eq!(parsed.is_ok(), OffsetDateTime::from_unix_timestamp(seconds).is_ok());
+            payload["exp"] = json!(seconds.to_string());
+            proptest::prop_assert!(serde_json::from_value::<Claims>(payload).is_err());
+        }
+
         #[test]
         fn malformed_logout_never_acquires_a_subject_fallback(sid in "\\s{0,20}") {
             let mut payload = claims("issuer", 100);
             payload["sub"] = json!("subject");
             payload["sid"] = json!(sid);
             let token = compact(json!({"alg":"RS256"}), payload);
-            proptest::prop_assert!(SignedLogout::parse(&token, "rustfs-oidc-test", 100).is_none());
+            proptest::prop_assert!(SignedLogout::parse(&token, "rustfs-oidc-test", &[], OffsetDateTime::from_unix_timestamp(100).unwrap()).is_none());
         }
     }
 
@@ -319,6 +349,8 @@ mod tests {
         let subject = sys.verify_logout_token("default", &signed(&payload)).await.unwrap();
         assert_eq!(subject.subject.as_deref(), Some("subject"));
         assert!(subject.sid.is_none());
+        payload["aud"] = json!([config.client_id, "unlisted"]);
+        assert!(sys.verify_logout_token("default", &signed(&payload)).await.is_err());
         payload["aud"] = json!("other");
         assert!(sys.verify_logout_token("default", &signed(&payload)).await.is_err());
         payload["aud"] = json!(config.client_id);

@@ -543,7 +543,7 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
                                 &header,
                                 &serde_json::json!({
                                     "iss": issuer, "sub": "existing-user", "aud": server_config.client_id, "sid": "browser-session",
-                                    "iat": now, "exp": now + 300, "nonce": auth["nonce"],
+                                    "iat": now as f64 + 0.5, "exp": now + 300, "nonce": auth["nonce"],
                                     "email": "user@example.com", "groups": ["readwrite"]
                                 }),
                                 &key,
@@ -618,7 +618,7 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
             let (identity, redirect_after, continuation, console) = exchange.into_parts();
             assert_eq!(console.client_id, "rustfs-oidc-test");
             assert_eq!(console.sid.as_deref(), Some("browser-session"));
-            assert_eq!(Some(console.issued_at), identity.attributes()["iat"].as_i64());
+            assert_eq!(console.issued_at as f64 + 0.5, identity.attributes()["iat"].as_f64().unwrap());
             let logout_token = adapter.create_logout_token(continuation).await.expect("logout token");
             let logout = adapter
                 .build_logout_url(&logout_token, "/console/login")

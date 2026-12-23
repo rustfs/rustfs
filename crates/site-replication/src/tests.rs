@@ -981,6 +981,37 @@ fn iam_import_snapshot_retry_is_recorded_once_per_remote_peer() {
     );
 }
 
+#[test]
+fn oidc_console_logout_is_replayed_after_failed_site_delivery() {
+    let target = PeerInfo {
+        deployment_id: "remote-dep".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let mut state = deletion_replay_state(&target);
+    let event = rustfs_madmin::SRConsoleLogout {
+        target: URL_SAFE_NO_PAD.encode_to_string([1; 32]),
+        subject: None,
+        id: URL_SAFE_NO_PAD.encode_to_string([2; 32]),
+        issued_at: 100,
+        expires_at: 200,
+    };
+    let item = SRIAMItem {
+        r#type: rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT.to_owned(),
+        console_logout: Some(event.clone()),
+        ..Default::default()
+    };
+    assert!(iam_item_deletion_mark_entities(&item).is_empty());
+    for _ in 0..2 {
+        record_failed_iam_delivery(&mut state, &target, &item, "offline").unwrap();
+    }
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert!(state.retry_queue[0].deletions_recorded);
+    let replay: SRIAMItem = serde_json::from_value(state.iam_deletion_replays[0].item.clone()).unwrap();
+    assert_eq!(replay.r#type, item.r#type);
+    assert_eq!(replay.console_logout, Some(event));
+    assert!(replay.sts_credential.is_none());
+}
+
 /// A failed deletion delivery persists a replay record next to the collapsed
 /// retry entry; a fresh entry is stamped `deletions_recorded` so a later
 /// replay can settle it, and a repeated deletion of the same entity keeps the

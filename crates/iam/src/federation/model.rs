@@ -186,7 +186,7 @@ pub struct VerifiedLogout {
     pub(crate) subject: Option<String>,
     pub(crate) sid: Option<String>,
     pub(crate) issued_at: i64,
-    pub(crate) expires_at: i64,
+    pub(crate) expires_at: time::OffsetDateTime,
     pub(crate) jti: String,
 }
 

@@ -915,6 +915,17 @@ impl ObjectStore {
         }
     }
 
+    /// Serialize publication of a credential with the cutoff for its selector,
+    /// including when login and logout are delivered to different nodes.
+    pub(crate) async fn lock_console_selector(&self, selector: &str) -> Result<WriteCommitGuard> {
+        validate_iam_record_name(selector)?;
+        let path = format!("{IAM_CONFIG_ROOT_PREFIX}/iam/oidc-console/{selector}.txn");
+        let lock = self.api().new_ns_lock(Self::BUCKET_NAME, &path).await?;
+        WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)
+    }
+
     pub(crate) async fn edit_console_index<T, R>(&self, shard: &str, edit: impl Fn(&mut T) -> Result<R>) -> Result<R>
     where
         T: Serialize + DeserializeOwned + Default,

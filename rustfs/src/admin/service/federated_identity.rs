@@ -25,7 +25,7 @@ use rustfs_iam::{
     store::{MappedPolicy, object::ObjectStore},
     sys::{IamSys, OIDC_EXPLICIT_POLICIES_CLAIM, OIDC_ISSUER_CLAIM, is_safe_claim_policy_name},
 };
-use rustfs_madmin::{SITE_REPL_API_VERSION, SR_IAM_ITEM_STS_ACC, SRIAMItem, SRSTSCredential};
+use rustfs_madmin::{SITE_REPL_API_VERSION, SR_IAM_ITEM_CONSOLE_LOGOUT, SR_IAM_ITEM_STS_ACC, SRIAMItem, SRSTSCredential};
 use rustfs_policy::auth::get_new_credentials_with_metadata;
 use rustfs_s3_types::{S3Error, S3ErrorCode};
 use serde_json::Value;
@@ -113,12 +113,24 @@ pub(crate) async fn backchannel_logout(provider_id: &str, token: &str) -> Result
     use rustfs_iam::federation::FederationError;
     let unavailable = || FederationError::Logout("logout unavailable".into());
     let federation = crate::admin::runtime_sources::current_federated_identity_service().ok_or_else(unavailable)?;
-    let logout = federation.verify_logout_token(provider_id, token).await?;
-    current_ready_iam_handle()
-        .map_err(|_| unavailable())?
-        .revoke_console_sessions(logout)
-        .await
-        .map_err(|_| unavailable())
+    let logout = federation
+        .verify_logout_token(provider_id, token)
+        .await?
+        .into_replication_event()
+        .map_err(|_| unavailable())?;
+    let iam = current_ready_iam_handle().map_err(|_| unavailable())?;
+    // A local peer failure must not prevent other sites from recording the cutoff.
+    let local = iam.revoke_console_sessions(&logout).await;
+    let remote = site_replication_iam_change_hook(SRIAMItem {
+        r#type: SR_IAM_ITEM_CONSOLE_LOGOUT.to_owned(),
+        console_logout: Some(logout),
+        updated_at: Some(OffsetDateTime::now_utc()),
+        api_version: Some(SITE_REPL_API_VERSION.to_owned()),
+        ..Default::default()
+    })
+    .await;
+    local.map_err(|_| unavailable())?;
+    remote.map_err(|_| unavailable())
 }
 
 fn build_oidc_token_claims(transaction: &FederatedSessionTransaction) -> HashMap<String, Value> {
@@ -273,6 +285,11 @@ fn issue_credentials(
         FederatedSessionBindingError::InvalidRequest("verified OIDC identity is missing issuer or subject".to_string())
     })?;
     let mut token_claims = build_oidc_token_claims(transaction);
+    if let Some(console) = &transaction.console {
+        console
+            .add_replication_claim(authorization, &mut token_claims)
+            .map_err(|_| FederatedSessionBindingError::Internal("failed to bind Console session".to_owned()))?;
+    }
     let duration = i64::try_from(transaction.duration_seconds)
         .map_err(|_| FederatedSessionBindingError::InvalidRequest("invalid duration".to_string()))?;
     let exp = OffsetDateTime::now_utc().saturating_add(Duration::seconds(duration));

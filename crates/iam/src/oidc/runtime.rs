@@ -25,18 +25,18 @@ use crate::federation::FederatedAuthorizationRuleRef;
 use crate::{
     EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC,
     federation::{
-        CoreFederatedAuthorizationMapper, FederatedAuthorizationRule, FederatedAuthorizationRules, FederatedClaims,
-        FederatedIdentityService, FederatedProfile, FederatedProviderQuery, FederatedProviderRef, FederatedProviderView,
-        FederatedRedirectPolicy, FederationError, OpaqueLogoutContinuation, Result as FederationResult,
+        ConsoleSession, CoreFederatedAuthorizationMapper, FederatedAuthorizationRule, FederatedAuthorizationRules,
+        FederatedClaims, FederatedIdentityService, FederatedProfile, FederatedProviderQuery, FederatedProviderRef,
+        FederatedProviderView, FederatedRedirectPolicy, FederationError, OpaqueLogoutContinuation, Result as FederationResult,
         StandardOidcAuthentication, VerifiedFederatedCodeExchange, VerifiedFederatedIdentity,
     },
 };
 use futures::future::BoxFuture;
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreIdToken};
 use openidconnect::{
-    AsyncHttpClient, Audience, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
-    LogoutRequest, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, PostLogoutRedirectUrl, RedirectUrl,
-    RequestTokenError, Scope,
+    AsyncHttpClient, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, LogoutRequest,
+    Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, PostLogoutRedirectUrl, RedirectUrl, RequestTokenError,
+    Scope,
 };
 use rustfs_policy::policy::{ClaimLookup, get_claim_case_insensitive};
 use rustfs_utils::logging::LogThrottle;
@@ -77,13 +77,8 @@ pub struct OidcSys {
     pub(super) pending_discovery: Mutex<Vec<String>>,
 }
 
-pub(super) fn trusted_aud(other_audiences: &[String], audience: &Audience) -> bool {
-    for aud in other_audiences {
-        if audience.as_str() == aud.as_str() {
-            return true;
-        }
-    }
-    false
+pub(super) fn trusted_aud(other_audiences: &[String], audience: &str) -> bool {
+    other_audiences.iter().any(|other| other == audience)
 }
 
 impl OidcSys {
@@ -328,7 +323,7 @@ impl OidcSys {
         state: &str,
         code: &str,
         redirect_uri: &str,
-    ) -> Result<(OidcClaims, String, OidcAuthSession, String), String> {
+    ) -> Result<(OidcClaims, ConsoleSession, OidcAuthSession, String), String> {
         // Retrieve and consume the state (single-use)
         let session = self
             .state_store
@@ -564,85 +559,87 @@ impl OidcSys {
         let verifier = client
             .id_token_verifier()
             .set_other_audience_verifier_fn(|aud| trusted_aud(&config.other_audiences, aud));
-        let verified = verify_id_token_claims(id_token, &verifier, &Nonce::new(session.nonce.clone()));
-        if let Err(e) = verified {
-            if !matches!(e, ClaimsVerificationError::SignatureVerification(_)) {
-                return Err(format!("ID token verification failed: {e}"));
+        let verified = match verify_id_token_claims(id_token, &verifier, &Nonce::new(session.nonce.clone())) {
+            Ok(claims) => claims,
+            Err(e) => {
+                if !matches!(e, ClaimsVerificationError::SignatureVerification(_)) {
+                    return Err(format!("ID token verification failed: {e}"));
+                }
+                let verification_error = e.to_string();
+                warn!(
+                    event = EVENT_OIDC_DIAGNOSTICS,
+                    component = LOG_COMPONENT_IAM,
+                    subsystem = LOG_SUBSYSTEM_OIDC,
+                    result = "id_token_verification_retry",
+                    provider_id = %session.provider_id,
+                    config_url = %config.config_url,
+                    issuer = %issuer,
+                    token_endpoint = %token_endpoint,
+                    client_id = %config.client_id,
+                    other_audiences = ?config.other_audiences,
+                    error = %verification_error,
+                    "oidc id token verification failed"
+                );
+                let refreshed_state = self
+                    .provider_runtime
+                    .refresh_provider_state(&session.provider_id, config)
+                    .await
+                    .map_err(|refresh_err| {
+                        format!(
+                            "ID token verification failed: {verification_error}; failed to refresh provider metadata: {refresh_err}"
+                        )
+                    })?;
+
+                warn!(
+                    event = EVENT_OIDC_DIAGNOSTICS,
+                    component = LOG_COMPONENT_IAM,
+                    subsystem = LOG_SUBSYSTEM_OIDC,
+                    result = "jwks_metadata_refreshed",
+                    provider_id = %session.provider_id,
+                    config_url = %config.config_url,
+                    issuer = %issuer,
+                    "oidc provider metadata refreshed"
+                );
+
+                let client = CoreClient::from_provider_metadata(
+                    refreshed_state.metadata.console()?.clone(),
+                    ClientId::new(config.client_id.clone()),
+                    config.client_secret.as_ref().map(|s| ClientSecret::new(s.clone())),
+                )
+                .set_auth_type(AuthType::RequestBody);
+
+                let verifier = client
+                    .id_token_verifier()
+                    .set_other_audience_verifier_fn(|aud| trusted_aud(&config.other_audiences, aud));
+                verify_id_token_claims(id_token, &verifier, &Nonce::new(session.nonce.clone()))
+                    .map_err(|retry_err| {
+                        error!(
+                            event = EVENT_OIDC_DIAGNOSTICS,
+                            component = LOG_COMPONENT_IAM,
+                            subsystem = LOG_SUBSYSTEM_OIDC,
+                            result = "id_token_verification_failed",
+                            provider_id = %session.provider_id,
+                            config_url = %config.config_url,
+                            issuer = %issuer,
+                            token_endpoint = %token_endpoint,
+                            client_id = %config.client_id,
+                            other_audiences = ?config.other_audiences,
+                            original_error = %verification_error,
+                            retry_error = %retry_err,
+                            "oidc id token verification failed"
+                        );
+                        format!(
+                            "ID token verification failed after JWKS refresh: {retry_err}; original_error={verification_error}; provider_id={}, config_url={}, issuer={}, token_endpoint={}, client_id={}, other_audiences={}",
+                            session.provider_id,
+                            config.config_url,
+                            issuer,
+                            token_endpoint,
+                            config.client_id,
+                            config.other_audiences.join(",")
+                        )
+                    })?
             }
-            let verification_error = e.to_string();
-            warn!(
-                event = EVENT_OIDC_DIAGNOSTICS,
-                component = LOG_COMPONENT_IAM,
-                subsystem = LOG_SUBSYSTEM_OIDC,
-                result = "id_token_verification_retry",
-                provider_id = %session.provider_id,
-                config_url = %config.config_url,
-                issuer = %issuer,
-                token_endpoint = %token_endpoint,
-                client_id = %config.client_id,
-                other_audiences = ?config.other_audiences,
-                error = %verification_error,
-                "oidc id token verification failed"
-            );
-            let refreshed_state = self
-                .provider_runtime
-                .refresh_provider_state(&session.provider_id, config)
-                .await
-                .map_err(|refresh_err| {
-                    format!(
-                        "ID token verification failed: {verification_error}; failed to refresh provider metadata: {refresh_err}"
-                    )
-                })?;
-
-            warn!(
-                event = EVENT_OIDC_DIAGNOSTICS,
-                component = LOG_COMPONENT_IAM,
-                subsystem = LOG_SUBSYSTEM_OIDC,
-                result = "jwks_metadata_refreshed",
-                provider_id = %session.provider_id,
-                config_url = %config.config_url,
-                issuer = %issuer,
-                "oidc provider metadata refreshed"
-            );
-
-            let client = CoreClient::from_provider_metadata(
-                refreshed_state.metadata.console()?.clone(),
-                ClientId::new(config.client_id.clone()),
-                config.client_secret.as_ref().map(|s| ClientSecret::new(s.clone())),
-            )
-            .set_auth_type(AuthType::RequestBody);
-
-            let verifier = client
-                .id_token_verifier()
-                .set_other_audience_verifier_fn(|aud| trusted_aud(&config.other_audiences, aud));
-            verify_id_token_claims(id_token, &verifier, &Nonce::new(session.nonce.clone()))
-                .map_err(|retry_err| {
-                    error!(
-                        event = EVENT_OIDC_DIAGNOSTICS,
-                        component = LOG_COMPONENT_IAM,
-                        subsystem = LOG_SUBSYSTEM_OIDC,
-                        result = "id_token_verification_failed",
-                        provider_id = %session.provider_id,
-                        config_url = %config.config_url,
-                        issuer = %issuer,
-                        token_endpoint = %token_endpoint,
-                        client_id = %config.client_id,
-                        other_audiences = ?config.other_audiences,
-                        original_error = %verification_error,
-                        retry_error = %retry_err,
-                        "oidc id token verification failed"
-                    );
-                    format!(
-                        "ID token verification failed after JWKS refresh: {retry_err}; original_error={verification_error}; provider_id={}, config_url={}, issuer={}, token_endpoint={}, client_id={}, other_audiences={}",
-                        session.provider_id,
-                        config.config_url,
-                        issuer,
-                        token_endpoint,
-                        config.client_id,
-                        config.other_audiences.join(",")
-                    )
-                })?;
-        }
+        };
 
         // Extract raw claims from the verified JWT for custom claim support
         // (the crate verifies signature/expiry/nonce; we decode payload for non-standard claims)
@@ -694,7 +691,23 @@ impl OidcSys {
             profile,
         };
 
-        Ok((claims, session.provider_id.clone(), session, raw_jwt))
+        let sid = claims
+            .raw
+            .get("sid")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .map(String::from)
+                    .ok_or_else(|| "invalid Console session claims".to_owned())
+            })
+            .transpose()?;
+        let console = ConsoleSession {
+            client_id: config.client_id.clone(),
+            issued_at: verified.issue_time().timestamp(),
+            sid,
+        };
+        Ok((claims, console, session, raw_jwt))
     }
 
     /// Store a one-time logout session keyed by an opaque token so the console can
@@ -1138,13 +1151,12 @@ impl StandardOidcAuthentication for StandardOidcAdapter {
         code: &str,
         redirect_uri: &str,
     ) -> FederationResult<VerifiedFederatedCodeExchange> {
-        let (claims, provider_id, session, id_token) = self
+        let (claims, console, session, id_token) = self
             .oidc
             .exchange_code(provider_id, state, code, redirect_uri)
             .await
             .map_err(FederationError::CodeExchange)?;
-        let console = self.oidc.console_session(&provider_id, &claims)?;
-        let provider = FederatedProviderRef::new(provider_id);
+        let provider = FederatedProviderRef::new(session.provider_id);
         Ok(VerifiedFederatedCodeExchange::new(
             verified_identity(provider.clone(), claims),
             session.redirect_after,
