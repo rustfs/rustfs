@@ -335,7 +335,14 @@ async fn put_bucket_lifecycle_configuration_preserves_error_priority() {
             S3ErrorCode::InternalError,
             Some(mismatch),
         ),
-        ("missing before lock lookup", &unreadable, None, false, S3ErrorCode::InvalidArgument, None),
+        (
+            "missing before lock lookup",
+            &unreadable,
+            None,
+            false,
+            S3ErrorCode::MissingRequestBodyError,
+            Some("Request body is empty."),
+        ),
         (
             "status before lock lookup",
             &unreadable,
