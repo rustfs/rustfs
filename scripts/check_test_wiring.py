@@ -7418,7 +7418,7 @@ class SelfTests(unittest.TestCase):
             self.assertEqual(check_production_dst_listing(root, good_listing, good_junit), [])
 
             wiring_mutations = [
-                ("missing dst feature dep", "crates/ecstore/Cargo.toml", 'dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]', 'dst = ["dep:rustfs-dst-runtime"]'),
+                ("missing dst feature dep", "crates/ecstore/Cargo.toml", 'dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults", "rustfs-lock/dst"]', 'dst = ["dep:rustfs-dst-runtime", "rustfs-lock/dst"]'),
                 ("missing crate cfg", PRODUCTION_DST_SOURCE, '#![cfg(feature = "dst")]', '// disabled'),
                 ("ignored dst test", PRODUCTION_DST_SOURCE, "#[tokio::test]\nasync fn dst_prod_test1_", "#[tokio::test]\n#[ignore]\nasync fn dst_prod_test1_"),
                 ("extra cfg on dst test", PRODUCTION_DST_SOURCE, "#[tokio::test]\nasync fn dst_prod_test1_", '#[tokio::test]\n#[cfg(feature = "other")]\nasync fn dst_prod_test1_'),

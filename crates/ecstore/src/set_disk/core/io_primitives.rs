@@ -343,10 +343,30 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         }
     }
 
-    let max_part = part_quorum.values().max_by_key(|(count, _, _)| count);
-    let max_quorum = max_part.map_or(0, |(count, _, _)| *count).max(missing_count);
-    if let Some(&(count, protected_count, disk_idx)) = max_part
+    let mut best_part: Option<(usize, usize, usize)> = None;
+    let mut best_part_ties = false;
+    for &(count, protected_count, disk_idx) in part_quorum.values() {
+        match best_part {
+            Some((best_count, _, _)) if count > best_count => {
+                best_part = Some((count, protected_count, disk_idx));
+                best_part_ties = false;
+            }
+            Some((best_count, _, _)) if count == best_count => {
+                best_part_ties = true;
+            }
+            None => {
+                best_part = Some((count, protected_count, disk_idx));
+                best_part_ties = false;
+            }
+            _ => {}
+        }
+    }
+    let max_present = best_part.map_or(0, |(count, _, _)| count);
+    let max_quorum = max_present.max(missing_count);
+    if !best_part_ties
+        && let Some((count, protected_count, disk_idx)) = best_part
         && count >= read_quorum
+        && count > (present_count - count).max(missing_count)
         && let Some(parts) = &mut responses[disk_idx]
     {
         let mut part = std::mem::take(&mut parts[part_idx]);
@@ -356,7 +376,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         return Ok(part);
     }
 
-    if missing_count >= read_quorum {
+    if missing_count >= read_quorum && missing_count > present_count && max_present < read_quorum {
         return Ok(ObjectPartInfo {
             number: part_number,
             error: Some(format!("part.{part_number} not found")),
@@ -17293,6 +17313,47 @@ mod tests {
 
             assert_eq!(err, DiskError::ErasureReadQuorum);
         });
+    }
+
+    #[test]
+    fn resolve_read_part_rejects_split_ties_and_missing_majority_in_slow_path() {
+        let part_a = read_part_test_part(1, "etag-a");
+        let part_b = read_part_test_part(1, "etag-b");
+        let missing = read_part_test_error(1, "file not found");
+
+        // 2 vs 2 split tie between two distinct part generations must fail closed.
+        let mut present_tie = vec![
+            Some(vec![part_a.clone()]),
+            Some(vec![part_b.clone()]),
+            Some(vec![part_a.clone()]),
+            Some(vec![part_b]),
+        ];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut present_tie, 2)
+            .expect_err("2 vs 2 present tie must fail closed with ErasureReadQuorum");
+        assert_eq!(err, DiskError::ErasureReadQuorum);
+
+        // 2 vs 2 split tie between present and confirmed missing must fail closed.
+        let mut present_missing_tie = vec![
+            Some(vec![part_a.clone()]),
+            Some(vec![part_a.clone()]),
+            Some(vec![missing.clone()]),
+            Some(vec![missing.clone()]),
+        ];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut present_missing_tie, 2)
+            .expect_err("2 vs 2 present/missing tie must fail closed with ErasureReadQuorum");
+        assert_eq!(err, DiskError::ErasureReadQuorum);
+
+        // When missing_count > max_present and both meet read_quorum, fail closed instead of returning present part.
+        let mut missing_beats_present = vec![
+            Some(vec![part_a.clone()]),
+            Some(vec![part_a]),
+            Some(vec![missing.clone()]),
+            Some(vec![missing.clone()]),
+            Some(vec![missing]),
+        ];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut missing_beats_present, 2)
+            .expect_err("missing_count > max_present with competing present quorum must fail closed");
+        assert_eq!(err, DiskError::ErasureReadQuorum);
     }
 
     // Runs under a Tokio runtime like the sibling reservation tests:

@@ -1266,6 +1266,7 @@ async fn run_hot_bucket_certification(advance_epoch: bool, logs: &CapturedLogs) 
                 checkpoint_identity: Some(identity),
                 checkpoint_plan_digest: None,
                 completed_checkpoint_cycle_floor: None,
+                has_active_lifecycle: false,
             },
         );
         cache.info.skip_healing = true;
@@ -1585,6 +1586,7 @@ where
                 checkpoint_identity: Some(identity),
                 checkpoint_plan_digest: None,
                 completed_checkpoint_cycle_floor: None,
+                has_active_lifecycle: false,
             },
         );
         let prepared = retained(&cache);
@@ -1730,6 +1732,7 @@ where
                 checkpoint_identity: Some(identity),
                 checkpoint_plan_digest: None,
                 completed_checkpoint_cycle_floor: None,
+                has_active_lifecycle: false,
             },
         );
         cache.info.skip_healing = true;

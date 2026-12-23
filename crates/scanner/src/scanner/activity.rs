@@ -1256,8 +1256,24 @@ fn scanner_activity_members<'a>(
 /// coordinator's, so a leader rotation cannot remove a mutation witness.
 /// Acknowledging pending work does not increment either write generation.
 pub(crate) fn scanner_activity_coverage_digest(snapshot: &ScannerActivitySnapshot, local_node: &str) -> [u8; 32] {
+    scanner_activity_coverage_digest_with_maintenance(snapshot, local_node, false)
+}
+
+/// Like [`scanner_activity_coverage_digest`], optionally binding every member's
+/// `maintenance_generation` so buckets with active lifecycle, hourly lifecycle,
+/// or replication rules turn a mid-sweep rule addition or update into mixed
+/// coverage without imposing re-walk overhead on ordinary buckets.
+pub(crate) fn scanner_activity_coverage_digest_with_maintenance(
+    snapshot: &ScannerActivitySnapshot,
+    local_node: &str,
+    include_maintenance: bool,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"scanner-checkpoint-coverage-v2");
+    if include_maintenance {
+        hasher.update(b"scanner-checkpoint-coverage-maintenance-v1");
+    } else {
+        hasher.update(b"scanner-checkpoint-coverage-v2");
+    }
     hasher.update(u64::try_from(snapshot.len()).unwrap_or(u64::MAX).to_be_bytes());
     for (host, activity) in scanner_activity_members(snapshot, local_node) {
         let host_bytes = host.as_bytes();
@@ -1279,6 +1295,9 @@ pub(crate) fn scanner_activity_coverage_digest(snapshot: &ScannerActivitySnapsho
             hasher.update(activity.namespace_generation.to_be_bytes());
             hasher.update(activity.dirty_usage_generation.to_be_bytes());
             hasher.update([0]);
+        }
+        if include_maintenance {
+            hasher.update(activity.maintenance_generation.to_be_bytes());
         }
     }
     let coverage = hasher.finalize().into();

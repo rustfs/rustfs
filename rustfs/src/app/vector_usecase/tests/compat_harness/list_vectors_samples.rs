@@ -728,16 +728,16 @@ async fn collect_boundary_report(target: &CompatTarget, owned: &mut CreatedResou
 
     let findings = BehaviorClassification {
         local_verified: vec![
-            "Current RustFS meters cumulative serialized ListOutputVector JSON bytes against 1,048,576 B (1 MiB) per page (`rustfs/src/vector/service.rs:742-751`).".to_owned(),
-            "Return projection flags DO affect current RustFS metering: 16 x 96 KiB records return in 1 page [16] when returnMetadata is omitted/false, and split into 2 pages [10, 6] when returnMetadata=true.".to_owned(),
-            "Boundary attribution is inclusive (`next_bytes <= 1,048,576`): cumulative 1,048,575 B and exact 1,048,576 B keep record #15 on Page 1 with nextToken=None when terminal (and nextToken=Some pointing to #16 when non-terminal); 1,048,577 B defers record #15 to Page 2 as first_key.".to_owned(),
-            "Single-record > 1 MiB overflow is unreachable for valid S3 Vectors records because max key (<= 4,096 B) + max 4,096 float32 dimension + max 102,400 B total metadata is < 160 KiB.".to_owned(),
+            "RustFS meters cumulative raw projected column bytes (`key` UTF-8 + projected `float32` vector + projected raw metadata JSON) against 62,914,560 B (`60 MiB` = `60 * 1024 * 1024`) per page without per-row JSON re-serialization (`rustfs/src/vector/service.rs`).".to_owned(),
+            "Pages exceeding 1 MiB (`ds_16x96k_over_1mib` ~1.55 MB and `ds_36x96k_segmented` ~3.46 MB) no longer split prematurely at 1 MiB: all 4 `(returnData, returnMetadata)` combinations return on 1 page when <= `maxResults` and <= 60 MiB.".to_owned(),
+            "On-demand column projection omits unprojected vector and metadata columns from both storage reads and page metering, and inclusive boundary attribution (`next_bytes <= 62,914,560`) keeps exact-budget terminal pages free of trailing `nextToken` while deferring `60 MiB + 1` rows to the next page.".to_owned(),
+            "Single-record > 60 MiB overflow is unreachable for valid S3 Vectors records because max key (<= 4,096 B) + max 4,096 float32 dimension + max 102,400 B total metadata is < 160 KiB.".to_owned(),
             "Dynamic maxResults changes across continuation pages (e.g. 3 -> 9 -> 1000) are accepted, while changing segmentCount, segmentIndex, returnData, or returnMetadata with nextToken is rejected with 400 ValidationException.".to_owned(),
             "Parallel segmented sweeps (segmentCount = 1, 2, 4, 16) meter bytes per-segment (skipped sibling-segment rows are not charged), produce pairwise disjoint key sets, match the exact 36-key dataset union, and emit no trailing nextToken on terminal pages.".to_owned(),
         ],
         aws_spec_documented: vec![
-            "Botocore 2025-07-15 (d35cf006) ListVectors documents pagination up to maxResults (default 500, max 1000) or 1 MB of response data / 60 MB of processed dataset, with segmentCount (1..=16) and segmentIndex (0..segmentCount).".to_owned(),
-            "Issue #3557 PR 10 replaces current serialized-JSON 1 MiB accumulation with bounded-memory 60 MB processed-dataset metering while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation.".to_owned(),
+            "Botocore 2025-07-15 (d35cf006) ListVectorsInput.maxResults specifies a default of 500 (1..=1000) and stops early with a nextToken if the processed dataset size exceeds 60 MB before reaching maxResults, with segmentCount (1..=16) and segmentIndex (0..segmentCount).".to_owned(),
+            "Issue #3557 PR 10 enforces bounded-memory 60 MiB processed-dataset metering (`ListVectorsMemoryBudget` + bounded 16-row metadata Arrow batches) while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation.".to_owned(),
         ],
         pending_aws_live_confirmation_for_pr10: vec![
             "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 records) vs binary 60 MiB / 62,914,560 B (642 records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.".to_owned(),
@@ -793,37 +793,37 @@ fn vector_compat_list_vectors_boundary_samples_verify_metering_and_match_pr10_fi
         let result = AssertUnwindSafe(async {
             let report = execute_list_vectors_boundary_suite(&target).await;
 
-            // Verify Question 1: Projection flags change current RustFS page splits on 16 x 96 KiB dataset.
-            for key_or_data_only in [
+            // Verify Question 1: Under PR 10's 60 MiB processed-dataset rule, 16 x 96 KiB (> 1 MiB, < 60 MiB)
+            // fits in 1 page across all projection flag combinations without premature 1 MiB splitting.
+            for proj_case in [
                 "ds_16x96k_over_1mib::proj::defaults-omitted",
                 "ds_16x96k_over_1mib::proj::false-false",
                 "ds_16x96k_over_1mib::proj::true-false",
+                "ds_16x96k_over_1mib::proj::false-true",
+                "ds_16x96k_over_1mib::proj::true-true",
             ] {
-                let sample = find_run(&report.projection_matrix, key_or_data_only);
-                assert_eq!(sample.total_pages, 1, "{key_or_data_only} must fit in 1 page on current 1 MiB JSON rule");
+                let sample = find_run(&report.projection_matrix, proj_case);
+                assert_eq!(sample.total_pages, 1, "{proj_case} must fit in 1 page under 60 MiB metering");
                 assert_eq!(sample.pages[0].item_count, 16);
+                assert_eq!(sample.pages[0].first_key.as_deref(), Some("vec-0000"));
+                assert_eq!(sample.pages[0].last_key.as_deref(), Some("vec-0015"));
                 assert!(!sample.pages[0].has_next_token);
                 assert!(sample.pages[0].raw_logical_dataset_bytes > ONE_MIB_BYTES);
-                assert!(sample.pages[0].serialized_vectors_json_bytes <= ONE_MIB_BYTES);
+                assert!(sample.pages[0].projected_raw_column_bytes <= SIXTY_MIB_BINARY_BYTES);
             }
             for with_metadata in [
                 "ds_16x96k_over_1mib::proj::false-true",
                 "ds_16x96k_over_1mib::proj::true-true",
             ] {
                 let sample = find_run(&report.projection_matrix, with_metadata);
-                assert_eq!(sample.total_pages, 2, "{with_metadata} must split across 2 pages");
-                assert_eq!(sample.pages[0].item_count, 10);
-                assert_eq!(sample.pages[0].first_key.as_deref(), Some("vec-0000"));
-                assert_eq!(sample.pages[0].last_key.as_deref(), Some("vec-0009"));
-                assert!(sample.pages[0].has_next_token);
-                assert!(sample.pages[0].serialized_vectors_json_bytes <= ONE_MIB_BYTES);
-                assert_eq!(sample.pages[1].item_count, 6);
-                assert_eq!(sample.pages[1].first_key.as_deref(), Some("vec-0010"));
-                assert_eq!(sample.pages[1].last_key.as_deref(), Some("vec-0015"));
-                assert!(!sample.pages[1].has_next_token);
+                assert!(
+                    sample.pages[0].serialized_vectors_json_bytes > ONE_MIB_BYTES,
+                    "{with_metadata} must return > 1 MiB JSON in a single page"
+                );
             }
 
-            // Verify Question 2: Exact single-byte boundary attribution (1,048,575 / 1,048,576 / 1,048,577 B).
+            // Verify Question 2: Former 1 MiB single-byte probes (1,048,575 / 1,048,576 / 1,048,577 B)
+            // all return in 1 page without splitting at 1 MiB.
             let minus_one = find_run(&report.single_byte_boundaries, "boundary::1mib-minus-1-terminal");
             assert_eq!(minus_one.total_pages, 1);
             assert_eq!(minus_one.pages[0].item_count, 16);
@@ -837,34 +837,40 @@ fn vector_compat_list_vectors_boundary_samples_verify_metering_and_match_pr10_fi
             assert!(!exact_terminal.pages[0].has_next_token);
 
             let exact_trailing = find_run(&report.single_byte_boundaries, "boundary::1mib-exact-with-trailing-record");
-            assert_eq!(exact_trailing.total_pages, 2);
-            assert_eq!(exact_trailing.pages[0].item_count, 16);
-            assert_eq!(exact_trailing.pages[0].last_key.as_deref(), Some("vec-0015"));
-            assert_eq!(exact_trailing.pages[0].serialized_vectors_json_bytes, ONE_MIB_BYTES);
-            assert!(exact_trailing.pages[0].has_next_token);
-            assert_eq!(exact_trailing.pages[1].item_count, 1);
-            assert_eq!(exact_trailing.pages[1].first_key.as_deref(), Some("vec-0016"));
-            assert!(!exact_trailing.pages[1].has_next_token);
+            assert_eq!(exact_trailing.total_pages, 1);
+            assert_eq!(exact_trailing.pages[0].item_count, 17);
+            assert_eq!(exact_trailing.pages[0].last_key.as_deref(), Some("vec-0016"));
+            assert_eq!(exact_trailing.pages[0].serialized_vectors_json_bytes, ONE_MIB_BYTES + 1_024);
+            assert!(!exact_trailing.pages[0].has_next_token);
 
             let plus_one = find_run(&report.single_byte_boundaries, "boundary::1mib-plus-1-overflow");
-            assert_eq!(plus_one.total_pages, 2);
-            assert_eq!(plus_one.pages[0].item_count, 15);
-            assert_eq!(plus_one.pages[0].last_key.as_deref(), Some("vec-0014"));
-            assert_eq!(plus_one.pages[0].serialized_vectors_json_bytes, 15 * 65_536);
-            assert!(plus_one.pages[0].has_next_token);
-            assert_eq!(plus_one.pages[1].item_count, 1);
-            assert_eq!(plus_one.pages[1].first_key.as_deref(), Some("vec-0015"));
-            assert_eq!(plus_one.pages[1].serialized_vectors_json_bytes, 65_537);
-            assert!(!plus_one.pages[1].has_next_token);
+            assert_eq!(plus_one.total_pages, 1);
+            assert_eq!(plus_one.pages[0].item_count, 16);
+            assert_eq!(plus_one.pages[0].last_key.as_deref(), Some("vec-0015"));
+            assert_eq!(plus_one.pages[0].serialized_vectors_json_bytes, ONE_MIB_BYTES + 1);
+            assert!(!plus_one.pages[0].has_next_token);
 
-            // Verify Question 3: Dynamic maxResults [3, 9, 1000] & segmented metering scope (1, 2, 4, 16).
+            // Verify Question 3: Default maxResults (500), dynamic maxResults [3, 9, 1000], & segmented sweeps (1, 2, 4, 16).
+            let default_500 = find_run(&report.max_results_and_dynamic, "ds_16x96k_over_1mib::max-default-500");
+            assert_eq!(default_500.total_pages, 1);
+            assert_eq!(default_500.pages[0].item_count, 16);
+            assert!(!default_500.pages[0].has_next_token);
+
             let dynamic = find_run(&report.max_results_and_dynamic, "ds_16x96k_over_1mib::dynamic-max-results-3-9-1000");
             let dynamic_counts: Vec<usize> = dynamic.pages.iter().map(|p| p.item_count).collect();
             assert_eq!(dynamic_counts, vec![3, 9, 4]);
 
             let sweep_1 = report.segmented_sweeps.iter().find(|s| s.segment_count == 1).unwrap();
             let sweep_1_pages: Vec<usize> = sweep_1.segments[0].pages.iter().map(|p| p.item_count).collect();
-            assert_eq!(sweep_1_pages, vec![10, 10, 10, 6]);
+            assert_eq!(sweep_1_pages, vec![36]);
+
+            let sweep_2 = report.segmented_sweeps.iter().find(|s| s.segment_count == 2).unwrap();
+            assert!(
+                sweep_2
+                    .segments
+                    .iter()
+                    .all(|seg| seg.total_pages == 1 && seg.total_items == 18)
+            );
 
             let sweep_4 = report.segmented_sweeps.iter().find(|s| s.segment_count == 4).unwrap();
             assert!(
@@ -946,6 +952,267 @@ fn vector_compat_list_vectors_boundary_samples_verify_metering_and_match_pr10_fi
         .catch_unwind()
         .await;
         target.shutdown().await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_compat_list_vectors_sixty_mib_sdk_boundary_segments_and_cross_node_authz() {
+    use super::{Fixture, SdkServer, cleanup_iam};
+    use aws_sdk_s3vectors::{
+        error::ProvideErrorMetadata as _,
+        types::{DataType, DistanceMetric, MetadataConfiguration, PutInputVector, VectorData},
+    };
+    use aws_smithy_types::Document;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    run_large_stack_test("vector-compat-list-vectors-60mib-sdk", || async {
+        let fixture = Fixture::new().await;
+        let node_a = SdkServer::new(&fixture).await;
+        let node_b = SdkServer::new(&fixture).await;
+        let client_a = &node_a.client;
+        let client_b = &node_b.client;
+        let bucket = format!("lv-60mib-{}", &Uuid::new_v4().simple().to_string()[..16]);
+
+        let result = AssertUnwindSafe(async {
+            tokio::time::timeout(Duration::from_secs(180), async {
+                client_a
+                    .create_vector_bucket()
+                    .vector_bucket_name(&bucket)
+                    .send()
+                    .await
+                    .expect("create vector bucket");
+                let created = client_a
+                    .create_index()
+                    .vector_bucket_name(&bucket)
+                    .index_name("sixty.mib")
+                    .data_type(DataType::Float32)
+                    .dimension(256)
+                    .distance_metric(DistanceMetric::Euclidean)
+                    .metadata_configuration(
+                        MetadataConfiguration::builder()
+                            .non_filterable_metadata_keys(NON_FILTERABLE_BLOB_KEY)
+                            .build(),
+                    )
+                    .send()
+                    .await
+                    .expect("create 256-D index");
+                let index_arn = created.index_arn().expect("indexArn").to_owned();
+
+                // 8 B key (`vec-XXXX`) + `{"blob":"..."}` (11 B JSON overhead + blob_len) = 19 + blob_len.
+                // Setting blob_len = 98,285 yields exact 98,304 B (96 KiB) per record for (returnData=false, returnMetadata=true),
+                // so 640 * 98,304 == 62,914,560 == SIXTY_MIB_BINARY_BYTES!
+                let vec_256: Vec<f32> = (0..256).map(|i| ((i + 1) as f32) * 0.00390625).collect();
+                let base_blob = "b".repeat(98_285);
+                let make_put = |key: String, payload: String| {
+                    let mut map = HashMap::new();
+                    map.insert(NON_FILTERABLE_BLOB_KEY.to_owned(), Document::String(payload));
+                    PutInputVector::builder()
+                        .key(key)
+                        .data(VectorData::Float32(vec_256.clone()))
+                        .metadata(Document::Object(map))
+                        .build()
+                        .expect("valid PutInputVector")
+                };
+
+                // Populate 640 records totaling 60 MiB + 1 (62,914,561 B): 639 * 98,304 + 98,305.
+                for batch_start in (0..640_usize).step_by(64) {
+                    let batch_end = (batch_start + 64).min(640);
+                    let batch: Vec<_> = (batch_start..batch_end)
+                        .map(|i| {
+                            let payload = if i == 639 { "b".repeat(98_286) } else { base_blob.clone() };
+                            make_put(format!("vec-{i:04}"), payload)
+                        })
+                        .collect();
+                    client_a
+                        .put_vectors()
+                        .index_arn(&index_arn)
+                        .set_vectors(Some(batch))
+                        .send()
+                        .await
+                        .expect("put 64-record SDK batch");
+                }
+
+                // 1. AWS SDK ListVectors at 60 MiB + 1 across all 4 (returnData, returnMetadata) combinations:
+                //    - (false, false) -> 1 page of 640 keys, nextToken = None
+                //    - (true, false)  -> 1 page of 640 vectors, nextToken = None
+                //    - (false, true)  -> 2 pages [639, 1], nextToken points to vec-0639
+                //    - (true, true)   -> 2 pages [633, 7], nextToken points to vec-0633
+                for (rd, rm, expected_p1, expected_p2_first) in [
+                    (false, false, 640_usize, None),
+                    (true, false, 640, None),
+                    (false, true, 639, Some("vec-0639")),
+                    (true, true, 633, Some("vec-0633")),
+                ] {
+                    let p1 = client_a
+                        .list_vectors()
+                        .index_arn(&index_arn)
+                        .max_results(1000)
+                        .return_data(rd)
+                        .return_metadata(rm)
+                        .send()
+                        .await
+                        .expect("SDK ListVectors page 1");
+                    assert_eq!(p1.vectors().len(), expected_p1, "SDK ({rd}, {rm}) page 1 count");
+                    assert!(
+                        p1.vectors()
+                            .iter()
+                            .all(|v| v.data().is_some() == rd && v.metadata().is_some() == rm)
+                    );
+                    match expected_p2_first {
+                        None => assert!(p1.next_token().is_none()),
+                        Some(first_p2_key) => {
+                            let tok = p1.next_token().expect("60 MiB overflow must emit nextToken").to_owned();
+                            // Cross-node continuation on node_b while node_a concurrently mutates live head!
+                            if (rd, rm) == (true, true) {
+                                client_a
+                                    .put_vectors()
+                                    .index_arn(&index_arn)
+                                    .vectors(make_put("vec-0999".to_owned(), "concurrent".to_owned()))
+                                    .send()
+                                    .await
+                                    .expect("concurrent write during pagination");
+                                client_a
+                                    .delete_vectors()
+                                    .index_arn(&index_arn)
+                                    .keys("vec-0635")
+                                    .send()
+                                    .await
+                                    .expect("concurrent delete during pagination");
+                            }
+                            let p2 = client_b
+                                .list_vectors()
+                                .index_arn(&index_arn)
+                                .max_results(1000)
+                                .return_data(rd)
+                                .return_metadata(rm)
+                                .next_token(&tok)
+                                .send()
+                                .await
+                                .expect("SDK cross-node ListVectors page 2");
+                            assert_eq!(p2.vectors().len(), 640 - expected_p1);
+                            assert_eq!(p2.vectors()[0].key(), first_p2_key);
+                            assert!(p2.next_token().is_none());
+                            if (rd, rm) == (true, true) {
+                                // Original snapshot preserved vec-0635 and excluded vec-0999; restore dataset to 640 rows.
+                                let p2_keys: Vec<_> = p2.vectors().iter().map(|v| v.key()).collect();
+                                assert!(p2_keys.contains(&"vec-0635") && !p2_keys.contains(&"vec-0999"));
+                                client_a
+                                    .delete_vectors()
+                                    .index_arn(&index_arn)
+                                    .keys("vec-0999")
+                                    .send()
+                                    .await
+                                    .expect("cleanup vec-0999");
+                                client_a
+                                    .put_vectors()
+                                    .index_arn(&index_arn)
+                                    .vectors(make_put("vec-0635".to_owned(), base_blob.clone()))
+                                    .send()
+                                    .await
+                                    .expect("restore vec-0635");
+                            }
+                        }
+                    }
+                }
+
+                // 2. Exact 60 MiB terminal page over SDK omits trailing nextToken.
+                client_a
+                    .put_vectors()
+                    .index_arn(&index_arn)
+                    .vectors(make_put("vec-0639".to_owned(), base_blob.clone()))
+                    .send()
+                    .await
+                    .expect("adjust vec-0639 to exact 60 MiB");
+                let exact_sdk = client_b
+                    .list_vectors()
+                    .index_arn(&index_arn)
+                    .max_results(1000)
+                    .return_data(false)
+                    .return_metadata(true)
+                    .send()
+                    .await
+                    .expect("exact 60 MiB SDK call");
+                assert_eq!(exact_sdk.vectors().len(), 640);
+                assert!(exact_sdk.next_token().is_none());
+
+                // 3. 16 parallel segments over AWS SDK: pairwise disjoint and complete union of 640 keys.
+                let expected_keys: BTreeSet<String> = (0..640).map(|i| format!("vec-{i:04}")).collect();
+                let mut union_keys = BTreeSet::new();
+                for seg_idx in 0..16_i32 {
+                    let seg_page = client_a
+                        .list_vectors()
+                        .index_arn(&index_arn)
+                        .max_results(1000)
+                        .segment_count(16)
+                        .segment_index(seg_idx)
+                        .return_data(false)
+                        .return_metadata(true)
+                        .send()
+                        .await
+                        .expect("SDK 16-segment call");
+                    assert_eq!(seg_page.vectors().len(), 40);
+                    assert!(seg_page.next_token().is_none());
+                    for item in seg_page.vectors() {
+                        assert!(union_keys.insert(item.key().to_owned()));
+                    }
+                }
+                assert_eq!(union_keys, expected_keys);
+
+                // 4. Mid-pagination `s3vectors:GetVectors` revocation returns 403 AccessDeniedException
+                //    when continuing `returnMetadata=true`, while key-only `ListVectors` remains allowed.
+                let rev_p1 = client_a
+                    .list_vectors()
+                    .index_arn(&index_arn)
+                    .max_results(100)
+                    .return_metadata(true)
+                    .send()
+                    .await
+                    .expect("pre-revocation page 1");
+                let rev_tok = rev_p1.next_token().expect("page 1 token").to_owned();
+                fixture
+                    .set_statements(json!([
+                        { "Effect": "Allow", "Action": "s3vectors:ListVectors", "Resource": "*" },
+                        { "Effect": "Deny", "Action": "s3vectors:GetVectors", "Resource": "*" }
+                    ]))
+                    .await;
+                let denied_err = client_b
+                    .list_vectors()
+                    .index_arn(&index_arn)
+                    .max_results(100)
+                    .return_metadata(true)
+                    .next_token(&rev_tok)
+                    .send()
+                    .await
+                    .expect_err("continuing returnMetadata=true without GetVectors must fail 403");
+                assert_eq!(denied_err.as_service_error().and_then(|e| e.code()), Some("AccessDeniedException"));
+                assert_eq!(denied_err.raw_response().map(|r| r.status().as_u16()), Some(403));
+
+                let key_only_ok = client_b
+                    .list_vectors()
+                    .index_arn(&index_arn)
+                    .max_results(1000)
+                    .return_data(false)
+                    .return_metadata(false)
+                    .send()
+                    .await
+                    .expect("key-only ListVectors without GetVectors must still succeed");
+                assert_eq!(key_only_ok.vectors().len(), 640);
+                assert!(key_only_ok.next_token().is_none());
+            })
+            .await
+            .expect("60 MiB SDK suite timed out");
+        })
+        .catch_unwind()
+        .await;
+
+        node_a.finish().await;
+        node_b.finish().await;
+        cleanup_iam(&fixture).await;
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }

@@ -59,10 +59,12 @@ pub(crate) use rustfs_gateway_types::persistence::{
 pub(crate) use rustfs_ecstore::api::data_usage::load_admin_usage_snapshot as ecstore_load_admin_usage_snapshot;
 pub(crate) use rustfs_ecstore::api::data_usage::{
     MAX_SCANNER_PAUSE_BACKLOG_BYTES, ScannerPauseBacklogRetirementError, ScannerPauseBacklogRetirementPlan,
-    ScannerPauseBacklogRetirementReplica, register_scanner_pause_backlog_retirement_planner,
+    ScannerPauseBacklogRetirementReplica, register_prefix_usage_invalidation_hook,
+    register_scanner_pause_backlog_retirement_planner,
 };
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::data_usage::{NativeScannerPauseBacklogWriteFault, SourceCleanupDeleteBarrier};
+pub(crate) use rustfs_ecstore::api::runtime::register_scanner_maintenance_change_hook;
 
 pub(crate) use rustfs_ecstore::api::bucket::bucket_target_sys::BucketTargetSys as EcstoreBucketTargetSys;
 pub(crate) use rustfs_ecstore::api::bucket::lifecycle::bucket_lifecycle_audit::LcEventSrc as EcstoreLcEventSrc;
@@ -83,6 +85,7 @@ pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::replace_hourly_lifecyc
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
     BucketMetadataMutationGuard as EcstoreBucketMetadataMutationGuard, BucketMetadataSys as EcstoreBucketMetadataSys,
     ScannerBucketIncarnationReadGuard as EcstoreScannerBucketIncarnationReadGuard,
+    get_expiration_lifecycle_configs as ecstore_get_expiration_lifecycle_configs,
     get_lifecycle_config as ecstore_get_lifecycle_config, get_object_lock_config as ecstore_get_object_lock_config,
     get_replication_config as ecstore_get_replication_config,
 };
@@ -224,7 +227,8 @@ pub(crate) mod owner {
     };
     pub(crate) use super::{
         MAX_SCANNER_PAUSE_BACKLOG_BYTES, ScannerPauseBacklogRetirementError, ScannerPauseBacklogRetirementPlan,
-        ScannerPauseBacklogRetirementReplica, register_scanner_pause_backlog_retirement_planner,
+        ScannerPauseBacklogRetirementReplica, register_prefix_usage_invalidation_hook, register_scanner_maintenance_change_hook,
+        register_scanner_pause_backlog_retirement_planner,
     };
     #[cfg(test)]
     pub(crate) use super::{NativeScannerPauseBacklogWriteFault, SourceCleanupDeleteBarrier};
