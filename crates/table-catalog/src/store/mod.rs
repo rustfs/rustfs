@@ -16,6 +16,19 @@ use super::*;
 use crate::storage_api::table::{WriteCommitGuard, WriteCompletion};
 use futures::future::BoxFuture;
 
+fn maintenance_hashed_suffix_is_valid(suffix: &str) -> bool {
+    suffix
+        .split_once('/')
+        .filter(|(root, _)| matches!(*root, MAINTENANCE_JOB_ROOT | MAINTENANCE_BACKLOG_PAGE_ROOT))
+        .and_then(|(_, name)| name.strip_suffix(".json"))
+        .is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
 pub mod backup_types;
 pub mod cleanup;
 mod directory_index;
@@ -1570,6 +1583,128 @@ impl TableCatalogObjectPaths {
         )
     }
 
+    /// Returns the cleanup backlog path for this table incarnation.
+    pub fn table_maintenance_metadata_cleanup_backlog_path(
+        &self,
+        table_bucket: &str,
+        namespace: &Namespace,
+        table: &IdentifierSegment,
+        table_id: &str,
+    ) -> String {
+        format!(
+            "{}{}/{MAINTENANCE_ROOT}/{}/{MAINTENANCE_METADATA_CLEANUP_BACKLOG_FILE}",
+            self.table_entries_prefix(table_bucket, namespace),
+            table.as_str(),
+            table_catalog_path_hash(table_id)
+        )
+    }
+
+    /// Returns the canonical path of one cleanup backlog page.
+    pub fn table_maintenance_metadata_cleanup_backlog_page_path(
+        &self,
+        table_bucket: &str,
+        namespace: &Namespace,
+        table: &IdentifierSegment,
+        table_id: &str,
+        page_id: &str,
+    ) -> String {
+        format!(
+            "{}{}.json",
+            self.table_maintenance_metadata_cleanup_backlog_pages_prefix(table_bucket, namespace, table, table_id),
+            table_catalog_path_hash(page_id)
+        )
+    }
+
+    /// Returns the prefix for all cleanup backlog pages of this table incarnation.
+    pub fn table_maintenance_metadata_cleanup_backlog_pages_prefix(
+        &self,
+        table_bucket: &str,
+        namespace: &Namespace,
+        table: &IdentifierSegment,
+        table_id: &str,
+    ) -> String {
+        format!(
+            "{}{}/{MAINTENANCE_ROOT}/{}/{MAINTENANCE_BACKLOG_PAGE_ROOT}/",
+            self.table_entries_prefix(table_bucket, namespace),
+            table.as_str(),
+            table_catalog_path_hash(table_id)
+        )
+    }
+
+    /// Validates the backlog schema and canonical owner path.
+    ///
+    /// # Errors
+    /// Rejects malformed records and records filed under another table identity.
+    pub fn validate_metadata_cleanup_backlog(
+        &self,
+        table_bucket: &str,
+        object: &str,
+        backlog: &TableMetadataCleanupBacklog,
+    ) -> TableCatalogStoreResult<()> {
+        let namespace = parse_namespace_for_store(&backlog.namespace)?;
+        let table = parse_table_for_store(&backlog.table)?;
+        let mut page_ids = BTreeSet::new();
+        if backlog.version != TABLE_CATALOG_ENTRY_VERSION
+            || backlog.table_bucket != table_bucket
+            || backlog.table_id.is_empty()
+            || backlog.table_uuid.is_empty()
+            || backlog.pending_candidates.len() > BACKLOG_MAX_EXPLICIT_CANDIDATES
+            || backlog
+                .pending_candidates
+                .iter()
+                .any(|key| CatalogObjectKey::try_new(key.clone()).is_err())
+            || backlog.pending_pages.len() > BACKLOG_MAX_PAGES
+            || backlog
+                .pending_pages
+                .iter()
+                .any(|id| IdentifierSegment::parse(id.as_str()).is_err() || !page_ids.insert(id))
+            || object != self.table_maintenance_metadata_cleanup_backlog_path(table_bucket, &namespace, &table, &backlog.table_id)
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "metadata cleanup backlog does not match its owner or schema".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates a page's schema and canonical owner path.
+    ///
+    /// # Errors
+    /// Rejects malformed pages and pages filed under a different identity.
+    pub fn validate_metadata_cleanup_backlog_page(
+        &self,
+        table_bucket: &str,
+        object: &str,
+        page: &TableMetadataCleanupBacklogPage,
+    ) -> TableCatalogStoreResult<()> {
+        let namespace = parse_namespace_for_store(&page.namespace)?;
+        let table = parse_table_for_store(&page.table)?;
+        if page.version != TABLE_CATALOG_ENTRY_VERSION
+            || page.table_bucket != table_bucket
+            || IdentifierSegment::parse(page.page_id.as_str()).is_err()
+            || page.table_id.is_empty()
+            || page.table_uuid.is_empty()
+            || page.candidates.len() > BACKLOG_PAGE_MAX_CANDIDATES
+            || page
+                .candidates
+                .iter()
+                .any(|key| CatalogObjectKey::try_new(key.clone()).is_err())
+            || object
+                != self.table_maintenance_metadata_cleanup_backlog_page_path(
+                    table_bucket,
+                    &namespace,
+                    &table,
+                    &page.table_id,
+                    &page.page_id,
+                )
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "metadata cleanup backlog page does not match its owner or schema".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns the table maintenance directory and record name for a canonical catalog path.
     pub fn historical_table_maintenance_path<'a>(&self, table_bucket: &str, object: &'a str) -> Option<(&'a str, &'a str)> {
         let namespace_prefix = self.namespace_entries_prefix(table_bucket);
@@ -1592,16 +1727,11 @@ impl TableCatalogObjectPaths {
         }
         let is_known = matches!(
             suffix,
-            MAINTENANCE_CONFIG_FILE | MAINTENANCE_CURRENT_JOB_FILE | MAINTENANCE_LATEST_JOB_FILE
-        ) || suffix
-            .strip_prefix(&format!("{MAINTENANCE_JOB_ROOT}/"))
-            .and_then(|name| name.strip_suffix(".json"))
-            .is_some_and(|hash| {
-                hash.len() == 64
-                    && hash
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
+            MAINTENANCE_CONFIG_FILE
+                | MAINTENANCE_CURRENT_JOB_FILE
+                | MAINTENANCE_LATEST_JOB_FILE
+                | MAINTENANCE_METADATA_CLEANUP_BACKLOG_FILE
+        ) || maintenance_hashed_suffix_is_valid(suffix);
         is_known.then(|| (&object[..object.len() - suffix.len()], suffix))
     }
 

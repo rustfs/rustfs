@@ -40,9 +40,6 @@ const COMPACTION_MAX_ROW_GROUPS: usize = 256;
 const COMPACTION_MAX_COLUMN_CHUNKS: usize = 16_384;
 const COMPACTION_SCHEMA_DEPTH: usize = 64;
 const COMPACTION_SCHEMA_FIELDS: usize = 1024;
-const LOG_COMPONENT_TABLE_CATALOG: &str = "table_catalog";
-const LOG_SUBSYSTEM_MAINTENANCE: &str = "maintenance";
-const EVENT_TABLE_METADATA_DELETE: &str = "table_metadata_delete";
 
 pub fn try_admit_compaction() -> TableCatalogStoreResult<Arc<OwnedSemaphorePermit>> {
     static ADMISSION: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -1008,6 +1005,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
             let commit_result = self
                 .commit_table_with_publication(
                     TableCommitRequest {
+                        request_fingerprint: None,
                         table_bucket: table_bucket.to_string(),
                         namespace: namespace.public_name(),
                         table: table.as_str().to_string(),
@@ -1025,32 +1023,19 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 .await?;
 
             if commit_result.table.metadata_location == new_metadata {
-                for object in metadata_files_dropped_after_commit(
+                let dropped = metadata_files_dropped_after_commit(
                     &commit_result.table,
                     &current_metadata,
                     &previous_metadata_location,
                     &committed_metadata,
                     &new_metadata,
-                ) {
-                    match delete_owned_table_metadata_object(
-                        object_backend,
-                        table_bucket,
-                        &object,
-                        &commit_result.table.table_uuid,
-                    )
+                );
+                if self
+                    .cleanup_dropped_metadata_after_commit(&commit_result.table, dropped, &PreauthorizedMetadataCleanupAuthorizer)
                     .await
-                    {
-                        Ok(_) => {}
-                        Err(_) => tracing::warn!(
-                            event = EVENT_TABLE_METADATA_DELETE,
-                            component = LOG_COMPONENT_TABLE_CATALOG,
-                            subsystem = LOG_SUBSYSTEM_MAINTENANCE,
-                            result = "failed",
-                            warehouse = table_bucket,
-                            %object,
-                            "Failed to delete dropped metadata after compaction"
-                        ),
-                    }
+                    .is_err()
+                {
+                    super::post_commit_cleanup::warn_metadata_cleanup(table_bucket, None, "batch_failed");
                 }
             }
 

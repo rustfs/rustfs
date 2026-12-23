@@ -58,7 +58,7 @@ where
         table_bucket: &str,
         objects: &[ObjectCatalogBackupObject],
     ) -> TableCatalogStoreResult<ObjectCatalogBackupMaintenanceSummary> {
-        let mut owners = BTreeSet::new();
+        let mut owners = BTreeMap::new();
         let mut seen_paths = BTreeSet::new();
         for object in objects.iter().filter(|object| object.bucket == self.catalog_bucket()) {
             if !seen_paths.insert(object.object.as_str()) {
@@ -85,7 +85,7 @@ where
             let config = self
                 .paths
                 .table_maintenance_config_path(table_bucket, &namespace, &table, &entry.table_id);
-            owners.insert(config.trim_end_matches(MAINTENANCE_CONFIG_FILE).to_string());
+            owners.insert(config.trim_end_matches(MAINTENANCE_CONFIG_FILE).to_string(), entry);
         }
 
         let mut summary = ObjectCatalogBackupMaintenanceSummary::default();
@@ -106,9 +106,9 @@ where
             let owned_prefix = owners
                 .range(..=object.object.clone())
                 .next_back()
-                .filter(|prefix| object.object.starts_with(prefix.as_str()));
+                .filter(|(prefix, _)| object.object.starts_with(prefix.as_str()));
             let path = match owned_prefix {
-                Some(prefix) => Some((prefix.as_str(), &object.object[prefix.len()..])),
+                Some((prefix, _)) => Some((prefix.as_str(), &object.object[prefix.len()..])),
                 None => self.paths.historical_table_maintenance_path(table_bucket, &object.object),
             };
             let Some((prefix, suffix)) = path else {
@@ -117,6 +117,30 @@ where
             summary.object_count += 1;
             if suffix == MAINTENANCE_CONFIG_FILE {
                 validate_backup_maintenance_config(&object.data)?;
+                continue;
+            }
+            if suffix == MAINTENANCE_METADATA_CLEANUP_BACKLOG_FILE {
+                let backlog: TableMetadataCleanupBacklog = serde_json::from_slice(&object.data)
+                    .map_err(|_| TableCatalogStoreError::Invalid("invalid metadata cleanup backlog in backup".into()))?;
+                self.paths
+                    .validate_metadata_cleanup_backlog(table_bucket, &object.object, &backlog)?;
+                if owners.get(prefix).is_some_and(|entry| !backlog.matches_table(entry)) {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "backup metadata cleanup backlog has the wrong owner".into(),
+                    ));
+                }
+                continue;
+            }
+            if suffix.starts_with(&format!("{MAINTENANCE_BACKLOG_PAGE_ROOT}/")) {
+                let page: TableMetadataCleanupBacklogPage = serde_json::from_slice(&object.data)
+                    .map_err(|_| TableCatalogStoreError::Invalid("invalid metadata cleanup backlog page in backup".into()))?;
+                self.paths
+                    .validate_metadata_cleanup_backlog_page(table_bucket, &object.object, &page)?;
+                if owners.get(prefix).is_some_and(|entry| !page.matches_table(entry)) {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "backup metadata cleanup backlog page has the wrong owner".into(),
+                    ));
+                }
                 continue;
             }
             let report: TableMetadataMaintenanceReport = serde_json::from_slice(&object.data)
@@ -133,7 +157,7 @@ where
         }
 
         for (prefix, owner) in reports {
-            if !owners.contains(&prefix) {
+            if !owners.contains_key(&prefix) {
                 // No restored catalog owner can discover this incarnation.
                 // Keep its historical bytes without granting execution authority.
                 continue;

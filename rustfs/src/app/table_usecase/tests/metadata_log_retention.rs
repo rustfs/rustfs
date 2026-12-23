@@ -4,8 +4,9 @@
 use super::*;
 use crate::table_catalog::{
     ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_PROPERTY, ICEBERG_METADATA_PREVIOUS_VERSIONS_MAX_PROPERTY, IdentifierSegment,
-    Namespace, ObjectTableCatalogStore, TableSnapshotExpirationConfig, default_table_metadata_file_path,
-    read_table_metadata_value,
+    Namespace, ObjectTableCatalogStore, PostCommitMetadataCleanupBudget, TableMaintenanceConfig,
+    TableMetadataCleanupAuthorization, TableMetadataCleanupBacklogDrainResult, TableSnapshotExpirationConfig,
+    default_table_metadata_file_path, read_table_metadata_value,
 };
 use serde_json::{Value, json};
 
@@ -418,4 +419,639 @@ async fn standard_commit_accepts_only_exact_retries_of_legacy_untrimmed_metadata
     .await
     .expect_err("mutated retry should conflict with the published legacy commit");
     assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+}
+
+async fn retry_result(table: &TestTable, request: Value) -> S3Result<RestCommitTableResponse> {
+    let backend = trusted_table_commit_backend(&table.backend);
+    let result = commit_table_response(
+        &table.store,
+        &backend,
+        BUCKET,
+        &table.namespace,
+        "events",
+        serde_json::from_value(request).expect("request should parse"),
+    )
+    .await;
+    backend.finish(result).await
+}
+
+#[tokio::test]
+async fn body_commit_ids_replay_after_base_and_target_metadata_are_deleted() {
+    let table = TestTable::new().await;
+    let mut requests = Vec::new();
+    for index in 1..=20 {
+        let properties = if index == 1 {
+            retention_properties("5")
+        } else {
+            json!({"owner": index.to_string()})
+        };
+        let request = update_properties(&format!("historical-{index}"), properties);
+        table.commit(request.clone()).await;
+        requests.push(request);
+    }
+    assert!(!table.exists(&table.initial.metadata_location).await);
+    for index in [20, 16, 15, 1] {
+        let replay = table.commit(requests[index - 1].clone()).await;
+        assert_eq!(replay.generation, 21);
+        assert_eq!(replay.commit_id, format!("historical-{index}"));
+        assert_eq!(replay.metadata["properties"]["owner"], "20");
+    }
+    for index in [15, 1] {
+        let mut mutated = requests[index - 1].clone();
+        mutated["updates"][0]["updates"]["owner"] = json!("mutated");
+        let error = retry_result(&table, mutated)
+            .await
+            .expect_err("mutated historical request must conflict");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
+}
+
+#[tokio::test]
+async fn body_idempotency_key_replays_after_base_metadata_is_deleted() {
+    let table = TestTable::new().await;
+    let request = json!({
+        "idempotency-key": "A",
+        "updates": [{"action": "set-properties", "updates": retention_properties("1")}]
+    });
+    let a = table.commit(request.clone()).await;
+    let b = table
+        .commit(json!({
+            "idempotency-key": "B",
+            "updates": [{"action": "set-properties", "updates": {"owner": "new"}}]
+        }))
+        .await;
+    assert!(!table.exists(&table.initial.metadata_location).await);
+    let replay = table.commit(request.clone()).await;
+    assert_eq!(replay.commit_id, a.commit_id);
+    assert_eq!(replay.generation, b.generation);
+    let mut mutated = request;
+    mutated["expected-version-token"] = json!("changed");
+    assert_eq!(
+        retry_result(&table, mutated)
+            .await
+            .expect_err("mutated idempotency retry")
+            .status_code(),
+        Some(StatusCode::CONFLICT)
+    );
+}
+
+#[tokio::test]
+async fn staged_fingerprint_requires_the_original_request_and_full_base_validation() {
+    let table = TestTable::new().await;
+    let request = update_properties("staged", json!({"owner": "original"}));
+    let current = table
+        .store
+        .load_table(BUCKET, "analytics", "events")
+        .await
+        .expect("catalog read")
+        .expect("table");
+    let path =
+        table
+            .store
+            .paths
+            .table_entry_path(BUCKET, &table.namespace, &IdentifierSegment::parse("events").expect("table name"));
+    table.backend.fail_next_put(table.store.catalog_bucket(), &path).await;
+    retry_result(&table, request.clone())
+        .await
+        .expect_err("pointer write should fail after staging");
+    let staged = table
+        .store
+        .get_commit_by_id(BUCKET, &current.table_id, "staged")
+        .await
+        .expect("commit lookup")
+        .expect("staged commit");
+    assert_eq!(staged.status, crate::table_catalog::CommitLogStatus::Staged);
+    assert!(staged.request_fingerprint.is_some());
+
+    let mut mutated = request.clone();
+    mutated["updates"][0]["updates"]["owner"] = json!("changed");
+    assert_eq!(
+        retry_result(&table, mutated)
+            .await
+            .expect_err("mutated staged retry")
+            .status_code(),
+        Some(StatusCode::CONFLICT)
+    );
+    table
+        .backend
+        .delete_object(BUCKET, &current.metadata_location)
+        .await
+        .expect("delete required base");
+    retry_result(&table, request)
+        .await
+        .expect_err("exact staged retry still needs the base metadata");
+    assert_eq!(
+        table
+            .store
+            .load_table(BUCKET, "analytics", "events")
+            .await
+            .expect("catalog read")
+            .expect("table")
+            .version_token,
+        current.version_token
+    );
+}
+
+struct PauseMetadataDeleteAuthorization {
+    candidate: String,
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl TableCommitRequestAuthorizer for PauseMetadataDeleteAuthorization {
+    fn authorize_s3_actions<'a>(
+        &'a mut self,
+        _bucket: &'a str,
+        object: &'a str,
+        actions: &'a [S3Action],
+    ) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            if object == self.candidate && actions.contains(&S3Action::DeleteObjectAction) {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn authorize_warehouse_location<'a>(&'a self, _bucket: &'a str, _location: &'a str) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn rollback(table: &TestTable, target: &str, version_token: String) -> S3Result<RestCommitTableResponse> {
+    let backend = trusted_table_commit_backend(&table.backend);
+    let result = rollback_table_response(
+        &table.store,
+        &backend,
+        BUCKET,
+        &table.namespace,
+        "events",
+        RollbackTableRequest {
+            metadata_location: target.to_string(),
+            version_token,
+            commit_id: None,
+            idempotency_key: None,
+        },
+    )
+    .await;
+    backend.finish(result).await
+}
+
+#[tokio::test]
+async fn cleanup_rechecks_the_head_after_delete_authorization_pauses() {
+    for rollback_to_initial in [true, false] {
+        let table = TestTable::new().await;
+        let a = table.commit(update_properties("race-a", retention_properties("1"))).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let backend = TableCommitObjectBackend::for_authorizer(
+            table.backend.clone(),
+            PauseMetadataDeleteAuthorization {
+                candidate: object_key(&table.initial.metadata_location),
+                started: Arc::clone(&started),
+                resume: Arc::clone(&resume),
+            },
+        );
+        let b = table.commit_with(&backend, update_properties("race-b", json!({"owner": "b"})));
+        let newer_publication = async {
+            started.notified().await;
+            let live = table
+                .store
+                .load_table(BUCKET, "analytics", "events")
+                .await
+                .expect("catalog read")
+                .expect("table");
+            assert_eq!(live.generation, a.generation + 1, "B is visible before cleanup authorizes a delete");
+            let published = if rollback_to_initial {
+                rollback(&table, &table.initial.metadata_location, live.version_token)
+                    .await
+                    .expect("rollback to V0")
+            } else {
+                table
+                    .commit(update_properties(
+                        "race-disable",
+                        json!({
+                            ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_PROPERTY: "false"
+                        }),
+                    ))
+                    .await
+            };
+            let loaded = load_table_response(&table.store, &table.backend, BUCKET, &table.namespace, "events")
+                .await
+                .expect("table remains readable while B waits");
+            assert_eq!(loaded.metadata_location, published.metadata_location);
+            resume.notify_one();
+            published
+        };
+        let (b, newer) = tokio::time::timeout(StdDuration::from_secs(10), async { tokio::join!(b, newer_publication) })
+            .await
+            .expect("newer publication must not wait for B's IAM check");
+        assert_eq!(b.generation, a.generation + 1);
+        assert!(table.exists(&table.initial.metadata_location).await);
+        let loaded = load_table_response(&table.store, &table.backend, BUCKET, &table.namespace, "events")
+            .await
+            .expect("table remains readable after B completes");
+        assert_eq!(loaded.metadata_location, newer.metadata_location);
+    }
+}
+
+#[tokio::test]
+async fn rollback_rejects_missing_direct_history_and_preserves_backup_eligibility() {
+    for delete_enabled in [true, false] {
+        let table = TestTable::new().await;
+        let a = table
+            .commit(update_properties(
+                "rollback-a",
+                json!({
+                    ICEBERG_METADATA_PREVIOUS_VERSIONS_MAX_PROPERTY: "1",
+                    ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_PROPERTY: delete_enabled.to_string(),
+                }),
+            ))
+            .await;
+        let b = table.commit(update_properties("rollback-b", json!({"owner": "b"}))).await;
+        assert_eq!(table.exists(&table.initial.metadata_location).await, !delete_enabled);
+        table
+            .store
+            .create_object_catalog_backup(BUCKET, None)
+            .await
+            .expect("B should be backup eligible");
+
+        let result = rollback(&table, &a.metadata_location, b.version_token.clone()).await;
+        let expected = if delete_enabled {
+            assert_eq!(result.expect_err("A refers to the deleted V0").status_code(), Some(StatusCode::CONFLICT));
+            b.metadata_location
+        } else {
+            assert_eq!(result.expect("A still has its direct history").metadata_location, a.metadata_location);
+            a.metadata_location
+        };
+        let loaded = load_table_response(&table.store, &table.backend, BUCKET, &table.namespace, "events")
+            .await
+            .expect("table should load after rollback");
+        assert_eq!(loaded.metadata_location, expected);
+        table
+            .store
+            .create_object_catalog_backup(BUCKET, None)
+            .await
+            .expect("live table should remain backup eligible");
+    }
+}
+
+#[tokio::test]
+async fn inline_denial_is_excluded_from_a_large_paged_backlog() {
+    let table = TestTable::new().await;
+    let history = table.seed_history(500, &[]).await;
+    let authorizer = TableCommitObjectBackend::test(
+        table.backend.clone(),
+        Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        Some(history[0].clone()),
+    );
+    let response = table
+        .commit_with(&authorizer, update_properties("bounded", retention_properties("100")))
+        .await;
+    {
+        let state = table.backend.state.lock().await;
+        for attempts in [&state.read_attempts, &state.delete_attempts] {
+            let total: usize = history
+                .iter()
+                .map(|key| attempts.get(&(BUCKET.to_string(), key.clone())).copied().unwrap_or(0))
+                .sum();
+            assert_eq!(total, 15);
+            assert!(!attempts.contains_key(&(BUCKET.to_string(), history[0].clone())));
+        }
+    }
+    let backlog = table
+        .store
+        .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
+        .await
+        .expect("read backlog")
+        .expect("backlog exists");
+    assert_eq!(backlog.authorization, TableMetadataCleanupAuthorization::RequiresMaintenanceOrCallerAuth);
+    assert_eq!(backlog.pending_candidates, history[16..272]);
+    assert_eq!(backlog.pending_pages.len(), 1);
+    let allow_all = TableCommitObjectBackend::test(table.backend.clone(), Arc::new(tokio::sync::Mutex::new(Vec::new())), None);
+    let retained = metadata_log_keys(&response.metadata);
+    let mut deleted = 0;
+    for index in 0..10 {
+        let result = table
+            .store
+            .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+                BUCKET,
+                "analytics",
+                "events",
+                PostCommitMetadataCleanupBudget::MAINTENANCE,
+                &allow_all,
+            )
+            .await
+            .expect("drain a bounded batch");
+        assert!(result.inspected <= 64 && result.deleted <= 64);
+        deleted += result.deleted;
+        if !result.remaining {
+            assert!(index > 0, "large backlog should take multiple batches");
+            break;
+        }
+    }
+    assert_eq!(deleted, history.len() - 99 - 16);
+    assert!(
+        table
+            .store
+            .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
+            .await
+            .expect("read backlog")
+            .is_none()
+    );
+    for (index, key) in history.iter().enumerate() {
+        assert_eq!(table.exists(key).await, index == 0 || retained.contains(key), "wrong retention for {key}");
+    }
+}
+
+#[tokio::test]
+async fn per_object_denial_is_excluded_from_small_deferred_batch() {
+    let table = TestTable::new().await;
+    let history = table.seed_history(20, &[]).await;
+    let backend = TableCommitObjectBackend::test(
+        table.backend.clone(),
+        Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        Some(history[17].clone()),
+    );
+    table
+        .commit_with(&backend, update_properties("denied-deferred", retention_properties("1")))
+        .await;
+    for key in &history[..16] {
+        assert!(!table.exists(key).await, "{key} should be deleted inline");
+    }
+    let backlog = table
+        .store
+        .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
+        .await
+        .expect("read backlog")
+        .expect("authorized candidates should be deferred");
+    assert_eq!(backlog.authorization, TableMetadataCleanupAuthorization::Authorized);
+    assert_eq!(backlog.pending_candidates, [16, 18, 19].map(|index| history[index].clone()));
+    assert!(backlog.pending_pages.is_empty());
+    let drained = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(BUCKET, "analytics", "events")
+        .await
+        .expect("drain");
+    assert_eq!(drained.deleted, 3);
+    assert!(!drained.remaining);
+    for (index, key) in history.iter().enumerate() {
+        assert_eq!(table.exists(key).await, index == 17, "wrong retention for {key}");
+    }
+}
+
+#[tokio::test]
+async fn denied_cleanup_cannot_enqueue_work_when_the_first_unchecked_candidate_is_denied() {
+    let table = TestTable::new().await;
+    let history = table.seed_history(81, &[]).await;
+    let backend = TableCommitObjectBackend::test(
+        table.backend.clone(),
+        Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        Some(history[16].clone()),
+    );
+    table
+        .commit_with(&backend, update_properties("denied-handoff", retention_properties("1")))
+        .await;
+    assert!(!table.exists(&history[15]).await);
+    assert!(table.exists(&history[16]).await);
+    assert!(table.exists(&history[17]).await);
+    assert!(
+        table
+            .store
+            .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
+            .await
+            .expect("read backlog")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn unchecked_backlog_requires_maintenance_authority_or_per_object_caller_authorization() {
+    let table = TestTable::new().await;
+    let history = table.seed_history(500, &[]).await;
+    let backend = TableCommitObjectBackend::test(
+        table.backend.clone(),
+        Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        Some(history[300].clone()),
+    );
+    table
+        .commit_with(&backend, update_properties("unchecked", retention_properties("1")))
+        .await;
+    let backlog = table
+        .store
+        .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
+        .await
+        .expect("read backlog")
+        .expect("unchecked candidates should be deferred");
+    assert_eq!(backlog.authorization, TableMetadataCleanupAuthorization::RequiresMaintenanceOrCallerAuth);
+    assert_eq!(backlog.pending_pages.len(), 1);
+    let blocked = TableMetadataCleanupBacklogDrainResult {
+        remaining: true,
+        ..Default::default()
+    };
+    let drain = || {
+        table
+            .store
+            .drain_table_metadata_cleanup_backlog_batch(BUCKET, "analytics", "events")
+    };
+    assert_eq!(drain().await.expect("check disabled drain"), blocked);
+    assert!(table.exists(&history[16]).await);
+
+    for batch in 0..5 {
+        let result = table
+            .store
+            .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+                BUCKET,
+                "analytics",
+                "events",
+                PostCommitMetadataCleanupBudget::MAINTENANCE,
+                &backend,
+            )
+            .await
+            .expect("caller can drain by checking each candidate");
+        assert!(result.remaining);
+        assert_eq!(result.deleted, if batch < 4 { 64 } else { 63 });
+    }
+    assert!(table.exists(&history[300]).await);
+    assert!(!table.exists(&history[301]).await);
+    assert!(table.exists(&history[336]).await);
+
+    let mut config = TableMaintenanceConfig {
+        background_enabled: true,
+        delete_enabled: true,
+        worker_paused: true,
+        ..TableMaintenanceConfig::default()
+    };
+    table
+        .store
+        .put_table_maintenance_config(BUCKET, "analytics", "events", config.clone())
+        .await
+        .expect("pause the worker");
+    assert_eq!(drain().await.expect("check paused drain"), blocked);
+    assert!(table.exists(&history[336]).await);
+
+    config.worker_paused = false;
+    table
+        .store
+        .put_table_maintenance_config(BUCKET, "analytics", "events", config)
+        .await
+        .expect("enable maintenance deletion");
+    table
+        .store
+        .run_table_metadata_maintenance_worker_once(BUCKET, "analytics", "events", "authorized-drain".into())
+        .await
+        .expect("enabled worker should drain the first page batch");
+    assert!(!table.exists(&history[336]).await);
+    assert!(table.exists(&history[300]).await);
+    assert!(table.exists(&history[400]).await);
+    assert_eq!(drain().await.expect("drain next page batch").deleted, 64);
+    let last = drain().await.expect("drain last page batch");
+    assert_eq!(last.deleted, 36);
+    assert!(!last.remaining);
+    assert!(table.exists(&history[300]).await);
+}
+
+#[tokio::test]
+async fn cleanup_retains_metadata_for_a_long_lived_tag() {
+    let table = TestTable::new().await;
+    let warehouse = table.initial.metadata["location"].as_str().expect("table location");
+    let mut versions = Vec::new();
+    let data_10 = format!("{warehouse}/data/part-10.parquet");
+    for (snapshot, sequence) in [(10, 1), (11, 2)] {
+        let manifest = format!("{warehouse}/metadata/snap-{snapshot}.avro");
+        let data = format!("{warehouse}/data/part-{snapshot}.parquet");
+        let files: Vec<(&str, i32, i32, i64, i64)> = if snapshot == 10 {
+            vec![(&data_10, 0, 1, 10, 1)]
+        } else {
+            vec![(&data_10, 0, 0, 10, 1), (&data, 0, 1, 11, 2)]
+        };
+        seed_test_snapshot_manifest(&table.backend, BUCKET, &manifest, snapshot, sequence, &files).await;
+        let mut updates = vec![
+            json!({"action": "add-snapshot", "snapshot": {
+                "snapshot-id": snapshot, "sequence-number": sequence, "timestamp-ms": sequence * 1000,
+                "manifest-list": manifest, "summary": {"operation": "append"}
+            }}),
+            json!({"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": snapshot, "type": "branch"}),
+        ];
+        if snapshot == 10 {
+            updates.push(json!({"action": "set-snapshot-ref", "ref-name": "audit", "snapshot-id": snapshot, "type": "tag"}));
+        } else {
+            updates[0]["snapshot"]["parent-snapshot-id"] = json!(10);
+        }
+        versions.push(
+            table
+                .commit(json!({"commit-id": format!("tag-{snapshot}"), "updates": updates}))
+                .await,
+        );
+    }
+    let tagged = object_key(&versions[0].metadata_location);
+    let head = table.commit(update_properties("tag-trim", retention_properties("1"))).await;
+    assert_eq!(head.metadata["refs"]["audit"]["snapshot-id"], 10);
+    assert!(!metadata_log_keys(&head.metadata).contains(&tagged));
+    assert!(table.exists(&tagged).await);
+    assert!(!table.exists(&table.initial.metadata_location).await);
+    let plan = table
+        .store
+        .plan_table_metadata_maintenance(BUCKET, "analytics", "events", 0)
+        .await
+        .expect("plan should classify eligible metadata");
+    assert!(plan.retained_metadata_locations.contains(&tagged));
+    assert!(plan.object_reports.iter().any(|report| {
+        report.metadata_location == tagged
+            && report
+                .reasons
+                .contains(&crate::table_catalog::TableMetadataMaintenanceReason::ProtectedSnapshotRef)
+    }));
+}
+
+async fn seed_explicit_commit_target(table: &TestTable) -> (crate::table_catalog::TableEntry, Value) {
+    let entry = table
+        .store
+        .load_table(BUCKET, "analytics", "events")
+        .await
+        .expect("catalog read")
+        .expect("table");
+    let candidate = crate::table_catalog::table_metadata_file_path_for_entry(&entry, "explicit.metadata.json")
+        .expect("new metadata location");
+    let mut metadata = table.initial.metadata.clone();
+    metadata["properties"] = retention_properties("1");
+    metadata["metadata-log"] = json!([{
+        "metadata-file": table.initial.metadata_location,
+        "timestamp-ms": table.initial.metadata["last-updated-ms"]
+    }]);
+    table.backend.put_json(BUCKET, &candidate, metadata).await;
+    let request = json!({
+        "commit-id": "explicit-commit",
+        "expected-version-token": entry.version_token,
+        "expected-metadata-location": entry.metadata_location,
+        "new-metadata-location": candidate
+    });
+    (entry, request)
+}
+
+#[tokio::test]
+async fn explicit_metadata_commit_replays_after_its_previous_version_is_deleted() {
+    let table = TestTable::new().await;
+    let (entry, request) = seed_explicit_commit_target(&table).await;
+    let explicit = table.commit(request.clone()).await;
+    let log = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, &explicit.commit_id)
+        .await
+        .expect("read explicit commit log")
+        .expect("commit exists");
+    assert!(log.request_fingerprint.is_some());
+
+    let standard = table.commit(update_properties("advance", json!({"owner": "current"}))).await;
+    assert!(!table.exists(&table.initial.metadata_location).await);
+    let replay = table.commit(request.clone()).await;
+    assert_eq!(replay.commit_id, explicit.commit_id);
+    assert_eq!(replay.generation, standard.generation);
+    assert_eq!(replay.metadata_location, standard.metadata_location);
+    let mut changed = request;
+    changed["writer"] = json!("changed");
+    let error = retry_result(&table, changed)
+        .await
+        .expect_err("fingerprint must reject a changed request");
+    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+}
+
+#[tokio::test]
+async fn legacy_explicit_commit_retry_still_requires_previous_metadata() {
+    let table = TestTable::new().await;
+    let (entry, request) = seed_explicit_commit_target(&table).await;
+    let explicit = table.commit(request.clone()).await;
+    let mut log = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, &explicit.commit_id)
+        .await
+        .expect("read explicit commit log")
+        .expect("commit exists");
+    assert_eq!(log.status, crate::table_catalog::CommitLogStatus::Committed);
+    log.request_fingerprint = None;
+    let path = table
+        .store
+        .paths
+        .commit_log_entry_path(BUCKET, &entry.table_id, &explicit.commit_id);
+    table
+        .backend
+        .put_json(
+            table.store.catalog_bucket(),
+            &path,
+            serde_json::to_value(&log).expect("serialize legacy log"),
+        )
+        .await;
+    let replay = table.commit(request.clone()).await;
+    assert_eq!(replay.commit_id, explicit.commit_id);
+    table
+        .backend
+        .delete_object(BUCKET, &log.previous_metadata_location)
+        .await
+        .expect("remove legacy commit base");
+    assert!(table.exists(&log.new_metadata_location).await);
+    let error = retry_result(&table, request)
+        .await
+        .expect_err("legacy replay must load the missing base");
+    assert_eq!(error.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
 }

@@ -115,6 +115,17 @@ impl<B: TableCatalogObjectBackend> IcebergTableCleanupExt for ObjectTableCatalog
                         let config = serde_json::from_slice(&value.data)
                             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid table maintenance config: {err}")))?;
                         validate_table_maintenance_config(&config)?;
+                    } else if suffix == MAINTENANCE_METADATA_CLEANUP_BACKLOG_FILE {
+                        let backlog: TableMetadataCleanupBacklog = serde_json::from_slice(&value.data).map_err(|_| {
+                            TableCatalogStoreError::Invalid("invalid metadata cleanup backlog during retirement".into())
+                        })?;
+                        self.paths.validate_metadata_cleanup_backlog(bucket, &object.key, &backlog)?;
+                    } else if suffix.starts_with(&format!("{MAINTENANCE_BACKLOG_PAGE_ROOT}/")) {
+                        let page: TableMetadataCleanupBacklogPage = serde_json::from_slice(&value.data).map_err(|_| {
+                            TableCatalogStoreError::Invalid("invalid metadata cleanup backlog page during retirement".into())
+                        })?;
+                        self.paths
+                            .validate_metadata_cleanup_backlog_page(bucket, &object.key, &page)?;
                     } else {
                         let report: TableMetadataMaintenanceReport = serde_json::from_slice(&value.data)
                             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid table maintenance report: {err}")))?;

@@ -22,6 +22,42 @@ use crate::*;
 use futures::future::BoxFuture;
 
 pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
+    /// Drains one bounded batch with caller-supplied authorization and limits.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
+
+    /// Drains one bounded batch using maintenance authority. Unchecked handoffs
+    /// require deletion to be enabled and the worker to be unpaused.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn drain_table_metadata_cleanup_backlog_batch<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
+
+    /// Reads the durable metadata cleanup record for a table.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn get_table_metadata_cleanup_backlog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableMetadataCleanupBacklog>>>;
+
     fn plan_table_snapshot_expiration<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -270,6 +306,48 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
 }
 
 impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTableCatalogStore<B> {
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>> {
+        Box::pin(super::post_commit_cleanup::drain_backlog(
+            self,
+            table_bucket,
+            namespace,
+            table,
+            budget,
+            authorizer,
+        ))
+    }
+
+    fn drain_table_metadata_cleanup_backlog_batch<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>> {
+        self.drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+            table_bucket,
+            namespace,
+            table,
+            PostCommitMetadataCleanupBudget::MAINTENANCE,
+            &PreauthorizedMetadataCleanupAuthorizer,
+        )
+    }
+
+    fn get_table_metadata_cleanup_backlog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableMetadataCleanupBacklog>>> {
+        Box::pin(super::post_commit_cleanup::get_backlog(self, table_bucket, namespace, table))
+    }
+
     fn plan_table_snapshot_expiration<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -1272,7 +1350,11 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 )));
             };
 
-            let mut protected = metadata_log_locations_matching(&current_metadata, table_bucket, is_valid_location);
+            let mut protected = if publication.is_some() {
+                table_metadata_direct_retained_locations(entry, &current_metadata)
+            } else {
+                metadata_log_locations_matching(&current_metadata, table_bucket, is_valid_location)
+            };
             protected.insert(current_object);
             protected.extend(report.retained_metadata_locations.iter().cloned());
             protected.extend(
@@ -1876,7 +1958,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let namespace = parse_namespace_for_store(namespace)?;
             let table = parse_table_for_store(table)?;
             let publication = self.metadata_maintenance_publication(table_bucket).await?;
-            let _completion = TableCommitPublicationCompletion::new(&publication);
+            let completion = TableCommitPublicationCompletion::new(&publication);
             let table_path = self.paths.table_entry_path(table_bucket, &namespace, &table);
             let namespace_name = namespace.public_name();
             let table_name = table.as_str().to_string();
@@ -2010,20 +2092,69 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 (report, effective)
             };
 
-            self.finish_table_metadata_maintenance_run(
-                table_bucket,
-                &namespace_name,
-                &table_name,
-                &publication,
-                &effective,
-                report,
-            )
-            .await
+            let report = self
+                .finish_table_metadata_maintenance_run(
+                    table_bucket,
+                    &namespace_name,
+                    &table_name,
+                    &publication,
+                    &effective,
+                    report,
+                )
+                .await?;
+            drop(completion);
+            drop(publication);
+            if effective.config.background_enabled
+                && !effective.config.worker_paused
+                && effective.config.delete_enabled
+                && self
+                    .drain_table_metadata_cleanup_backlog_batch(table_bucket, &namespace_name, &table_name)
+                    .await
+                    .is_err()
+            {
+                super::post_commit_cleanup::warn_metadata_cleanup(table_bucket, None, "backlog_drain_failed");
+            }
+            Ok(report)
         })
     }
 }
 
 pub trait IcebergConfiguredTableMaintenanceExt<B: TableCatalogObjectBackend> {
+    /// Drains one bounded batch with caller-supplied authorization and limits.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
+
+    /// Drains one bounded batch of previously authorized cleanup work.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn drain_table_metadata_cleanup_backlog_batch<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
+
+    /// Reads the durable metadata cleanup record for a table.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn get_table_metadata_cleanup_backlog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableMetadataCleanupBacklog>>>;
+
     fn run_table_maintenance_scheduler_once<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -2073,6 +2204,47 @@ pub trait IcebergConfiguredTableMaintenanceExt<B: TableCatalogObjectBackend> {
 }
 
 impl<B: TableCatalogObjectBackend> IcebergConfiguredTableMaintenanceExt<B> for ConfiguredTableCatalogStore<B> {
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>> {
+        match self {
+            Self::ObjectBacked(store) => store.drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+                table_bucket,
+                namespace,
+                table,
+                budget,
+                authorizer,
+            ),
+        }
+    }
+
+    fn drain_table_metadata_cleanup_backlog_batch<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>> {
+        match self {
+            Self::ObjectBacked(store) => store.drain_table_metadata_cleanup_backlog_batch(table_bucket, namespace, table),
+        }
+    }
+
+    fn get_table_metadata_cleanup_backlog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableMetadataCleanupBacklog>>> {
+        match self {
+            Self::ObjectBacked(store) => store.get_table_metadata_cleanup_backlog(table_bucket, namespace, table),
+        }
+    }
+
     fn run_table_maintenance_scheduler_once<'a>(
         &'a self,
         table_bucket: &'a str,

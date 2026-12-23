@@ -112,13 +112,13 @@ fn dropped_files_are_sorted_deduplicated_and_confined_to_table_metadata() {
 #[serial_test::serial(table_compaction)]
 async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled() {
     let bucket = "analytics";
-    for delete_enabled in [true, false] {
+    for (delete_enabled, history_count) in [(true, 3), (false, 3), (true, 40)] {
         let backend = TestCatalogObjectBackend::default();
         let store = ObjectTableCatalogStore::new(backend.clone());
         let SmallFileCompaction { current, config, .. } = seed_small_file_compaction(&store, bucket).await;
         let (metadata_dir, _) = current.rsplit_once('/').expect("current metadata should have a directory");
-        let history = (1..=3)
-            .map(|version| format!("{metadata_dir}/{version:05}.metadata.json"))
+        let history = (0..history_count)
+            .map(|version| format!("{metadata_dir}/history-{version:05}.metadata.json"))
             .collect::<Vec<_>>();
         let entry = store
             .load_table(bucket, "sales", "orders")
@@ -169,7 +169,7 @@ async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled
             .expect("head should exist");
         let log = committed["metadata-log"].as_array().expect("committed log must be an array");
         assert_eq!(log.len(), 2);
-        assert_eq!(log[0]["metadata-file"].as_str(), Some(history[2].as_str()));
+        assert_eq!(log[0]["metadata-file"].as_str(), Some(history[history_count - 1].as_str()));
         assert_eq!(log[1]["metadata-file"].as_str(), Some(current.as_str()));
 
         for (index, key) in history.iter().chain([&current, &head]).enumerate() {
@@ -178,9 +178,25 @@ async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled
                     .object_exists(bucket, key)
                     .await
                     .expect("metadata lookup should succeed"),
-                !delete_enabled || index != 0,
+                !delete_enabled || index == 1 || index >= (history_count - 1).min(16),
                 "unexpected retention of {key}"
             );
+        }
+        let backlog = store
+            .get_table_metadata_cleanup_backlog(bucket, "sales", "orders")
+            .await
+            .expect("read compaction backlog");
+        if history_count > 16 {
+            let backlog = backlog.expect("compaction hands off candidates outside the inline budget");
+            assert_eq!(backlog.pending_candidates, history[16..history_count - 1]);
+            let drained = store
+                .drain_table_metadata_cleanup_backlog_batch(bucket, "sales", "orders")
+                .await
+                .expect("drain compaction backlog");
+            assert_eq!(drained.deleted, history_count - 1 - 16);
+            assert!(!drained.remaining);
+        } else {
+            assert!(backlog.is_none());
         }
     }
 }
@@ -213,4 +229,653 @@ async fn owned_metadata_cleanup_rejects_an_object_replaced_before_delete() {
         .expect("replacement metadata should be readable")
         .expect("replacement metadata should survive");
     assert_eq!(metadata["table-uuid"], "foreign-table-uuid");
+}
+
+const CLEANUP_BUCKET: &str = "analytics";
+
+struct CleanupTable {
+    backend: TestCatalogObjectBackend,
+    store: ObjectTableCatalogStore<TestCatalogObjectBackend>,
+    entry: TableEntry,
+    metadata: Value,
+}
+
+impl CleanupTable {
+    async fn new() -> Self {
+        let backend = TestCatalogObjectBackend::default();
+        let store = ObjectTableCatalogStore::new(backend.clone());
+        let namespace = Namespace::parse("sales").expect("namespace");
+        let table = IdentifierSegment::parse("orders").expect("table");
+        let head = default_table_metadata_file_path(&namespace, &table, "live.metadata.json");
+        let mut entry = test_table_entry(CLEANUP_BUCKET, &namespace, &table, head);
+        let identity = Uuid::new_v4().to_string();
+        entry.table_id.clone_from(&identity);
+        entry.table_uuid = identity;
+        entry.warehouse_location = format!("s3://{CLEANUP_BUCKET}/tables/{}", entry.table_id);
+        let mut metadata = crate::catalog_test_support::table_metadata_json(&entry.table_uuid, &entry.warehouse_location);
+        metadata["last-updated-ms"] = json!(1000);
+        metadata["properties"] = json!({ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_PROPERTY: "true"});
+        store
+            .put_table_bucket(test_bucket_entry(CLEANUP_BUCKET))
+            .await
+            .expect("bucket");
+        store
+            .create_namespace(test_namespace_entry(CLEANUP_BUCKET, &namespace))
+            .await
+            .expect("create namespace");
+        backend
+            .put_json(CLEANUP_BUCKET, &entry.metadata_location, metadata.clone())
+            .await;
+        store.register_table(entry.clone()).await.expect("register table");
+        Self {
+            backend,
+            store,
+            entry,
+            metadata,
+        }
+    }
+
+    fn key(&self, name: &str) -> String {
+        table_metadata_file_path_for_entry(&self.entry, name).expect("metadata key")
+    }
+
+    async fn seed_candidates(&self, count: usize) -> Vec<String> {
+        let keys = (0..count)
+            .map(|i| self.key(&format!("old-{i:04}.metadata.json")))
+            .collect::<Vec<_>>();
+        for key in &keys {
+            self.backend
+                .put_json(CLEANUP_BUCKET, key, json!({"table-uuid": self.entry.table_uuid, "last-updated-ms": 1}))
+                .await;
+        }
+        keys
+    }
+
+    async fn inline(&self, candidates: Vec<String>) -> PostCommitMetadataCleanupOutcome {
+        self.store
+            .cleanup_dropped_metadata_after_commit(&self.entry, candidates, &PreauthorizedMetadataCleanupAuthorizer)
+            .await
+            .expect("inline cleanup")
+    }
+
+    async fn backlog(&self) -> Option<TableMetadataCleanupBacklog> {
+        self.store
+            .get_table_metadata_cleanup_backlog(CLEANUP_BUCKET, "sales", "orders")
+            .await
+            .expect("get backlog")
+    }
+
+    async fn exists(&self, key: &str) -> bool {
+        self.backend.object_exists(CLEANUP_BUCKET, key).await.expect("object lookup")
+    }
+}
+
+#[tokio::test]
+async fn fenced_cleanup_skips_missing_etags_and_protected_snapshot_refs() {
+    let mut table = CleanupTable::new().await;
+    let keys = table.seed_candidates(3).await;
+    table.metadata["current-snapshot-id"] = json!(11);
+    table.metadata["refs"] = json!({"main": {"snapshot-id": 11}, "audit": {"snapshot-id": 10}});
+    table
+        .backend
+        .put_json(CLEANUP_BUCKET, &table.entry.metadata_location, table.metadata.clone())
+        .await;
+    table.backend.omit_etag_for_object(CLEANUP_BUCKET, &keys[0]).await;
+    table
+        .backend
+        .put_json(
+            CLEANUP_BUCKET,
+            &keys[1],
+            json!({"table-uuid": table.entry.table_uuid, "current-snapshot-id": 10}),
+        )
+        .await;
+
+    let result = table.inline(keys.clone()).await;
+    assert_eq!(result.inspected, 2);
+    assert_eq!(result.deleted, 1);
+    assert!(table.exists(&keys[0]).await);
+    assert!(table.exists(&keys[1]).await);
+    assert!(!table.exists(&keys[2]).await);
+    assert!(table.backlog().await.is_none());
+}
+
+struct DenyCleanupCandidate<'a>(&'a str);
+
+#[async_trait::async_trait]
+impl PostCommitMetadataCleanupAuthorizer for DenyCleanupCandidate<'_> {
+    async fn authorize_candidate_read(&self, _bucket: &str, _object: &str) -> TableCatalogStoreResult<()> {
+        Ok(())
+    }
+
+    async fn authorize_candidate_delete(&self, _bucket: &str, object: &str) -> TableCatalogStoreResult<()> {
+        if object == self.0 {
+            return Err(TableCatalogStoreError::Conflict("test cleanup authorization denied".into()));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn backlog_drain_admits_one_oversized_file_and_revalidates_disabled_cleanup() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(280).await;
+    assert_eq!(table.inline(keys.clone()).await.deleted, 16);
+    let backlog = table.backlog().await.expect("deferred batch");
+    assert_eq!(backlog.pending_candidates, keys[16..272]);
+    assert_eq!(backlog.pending_pages.len(), 1);
+    let page_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+        CLEANUP_BUCKET,
+        &Namespace::parse("sales").expect("namespace"),
+        &IdentifierSegment::parse("orders").expect("table"),
+        &table.entry.table_id,
+        &backlog.pending_pages[0],
+    );
+    let budget = PostCommitMetadataCleanupBudget {
+        batch_size: 5,
+        max_read_bytes: 1,
+        concurrency: 3,
+        ..PostCommitMetadataCleanupBudget::MAINTENANCE
+    };
+    let deny = DenyCleanupCandidate(&keys[16]);
+    let drained = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(CLEANUP_BUCKET, "sales", "orders", budget, &deny)
+        .await
+        .expect("bounded drain should succeed");
+    assert!(drained.remaining);
+    assert_eq!((drained.inspected, drained.deleted), (1, 1));
+    assert!(drained.read_bytes > budget.max_read_bytes);
+    assert!(table.exists(&keys[16]).await);
+    assert!(!table.exists(&keys[17]).await);
+    assert_eq!(
+        table
+            .backlog()
+            .await
+            .expect("uninspected objects must remain")
+            .pending_candidates,
+        keys[18..272]
+    );
+
+    let next = table.key("next.metadata.json");
+    let mut metadata = table.metadata.clone();
+    metadata["properties"][ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_PROPERTY] = json!("false");
+    table.backend.put_json(CLEANUP_BUCKET, &next, metadata).await;
+    table
+        .store
+        .commit_table(TableCommitRequest {
+            table_bucket: CLEANUP_BUCKET.to_string(),
+            namespace: "sales".to_string(),
+            table: "orders".to_string(),
+            commit_id: "disable-cleanup".to_string(),
+            idempotency_key: None,
+            operation: "set-properties".to_string(),
+            expected_version_token: table.entry.version_token.clone(),
+            expected_metadata_location: table.entry.metadata_location.clone(),
+            new_metadata_location: next,
+            requirements: vec![],
+            writer: None,
+            request_fingerprint: None,
+        })
+        .await
+        .expect("publish disabled cleanup");
+    let drained = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("disabled cleanup should clear its backlog");
+    assert_eq!(drained, TableMetadataCleanupBacklogDrainResult::default());
+    assert!(table.backlog().await.is_none());
+    assert!(
+        !table
+            .backend
+            .object_exists(table.store.catalog_bucket(), &page_path)
+            .await
+            .expect("page lookup")
+    );
+    for key in &keys[18..] {
+        assert!(table.exists(key).await);
+    }
+}
+
+#[tokio::test]
+async fn backlog_drain_admits_only_bodies_that_fit_in_the_read_budget() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(20).await;
+    let candidate = json!({"table-uuid": table.entry.table_uuid, "padding": "x".repeat(135)});
+    let size = serde_json::to_vec(&candidate).expect("candidate bytes").len();
+    let budget = PostCommitMetadataCleanupBudget {
+        batch_size: 4,
+        max_read_bytes: 450,
+        concurrency: 4,
+        ..PostCommitMetadataCleanupBudget::MAINTENANCE
+    };
+    assert!(2 * size <= budget.max_read_bytes && 3 * size > budget.max_read_bytes);
+    for key in &keys[16..] {
+        table.backend.put_json(CLEANUP_BUCKET, key, candidate.clone()).await;
+    }
+    assert_eq!(table.inline(keys.clone()).await.deleted, 16);
+    for batch in 0..2 {
+        let drained = table
+            .store
+            .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+                CLEANUP_BUCKET,
+                "sales",
+                "orders",
+                budget,
+                &PreauthorizedMetadataCleanupAuthorizer,
+            )
+            .await
+            .expect("drain within the byte budget");
+        assert_eq!(drained.inspected, 2);
+        assert_eq!(drained.deleted, 2);
+        assert_eq!(drained.read_bytes, 2 * size);
+        assert!(drained.read_bytes <= budget.max_read_bytes);
+        assert_eq!(drained.remaining, batch == 0);
+        let state = table.backend.state.lock().await;
+        for (index, key) in keys[16..].iter().enumerate() {
+            assert_eq!(
+                state
+                    .read_attempts
+                    .get(&(CLEANUP_BUCKET.to_string(), key.clone()))
+                    .copied()
+                    .unwrap_or(0),
+                if index < 2 * (batch + 1) { 1 } else { 0 }
+            );
+        }
+        drop(state);
+        if batch == 0 {
+            assert_eq!(table.backlog().await.expect("two candidates deferred").pending_candidates, keys[18..]);
+        }
+    }
+    assert!(table.backlog().await.is_none());
+    for key in &keys {
+        assert!(!table.exists(key).await, "{key} should be deleted");
+    }
+}
+
+#[tokio::test]
+async fn inline_cleanup_defers_an_oversized_single_candidate_without_reading_it() {
+    let table = CleanupTable::new().await;
+    let key = table.key("oversized.metadata.json");
+    table
+        .backend
+        .put_json(
+            CLEANUP_BUCKET,
+            &key,
+            json!({"table-uuid": table.entry.table_uuid, "padding": "x".repeat(PostCommitMetadataCleanupBudget::INLINE.max_read_bytes)}),
+        )
+        .await;
+    let inline = table.inline(vec![key.clone()]).await;
+    assert_eq!(inline.inspected, 0);
+    assert_eq!(inline.read_bytes, 0);
+    assert_eq!(inline.deleted, 0);
+    assert!(inline.remaining);
+    assert!(
+        !table
+            .backend
+            .state
+            .lock()
+            .await
+            .read_attempts
+            .contains_key(&(CLEANUP_BUCKET.to_string(), key.clone()))
+    );
+    assert_eq!(
+        table.backlog().await.expect("oversized file was deferred").pending_candidates,
+        vec![key.clone()]
+    );
+    assert!(table.exists(&key).await);
+}
+
+#[tokio::test]
+async fn exact_paged_drain_preserves_unlisted_uploads_on_a_generation_one_table() {
+    let table = CleanupTable::new().await;
+    assert_eq!(table.entry.generation, 1);
+    let keys = (1..=500)
+        .map(|version| table.key(&format!("{version:05}.metadata.json")))
+        .collect::<Vec<_>>();
+    for key in &keys {
+        table
+            .backend
+            .put_json(CLEANUP_BUCKET, key, json!({"table-uuid": table.entry.table_uuid, "last-updated-ms": 1}))
+            .await;
+    }
+    let inline = table.inline(keys.clone()).await;
+    assert_eq!(inline.deleted, 16);
+    assert!(inline.remaining);
+    let backlog = table.backlog().await.expect("registered table has deferred history");
+    assert_eq!(backlog.pending_candidates, keys[16..272]);
+    assert_eq!(backlog.pending_pages.len(), 1);
+
+    let explicit = table.key("explicit.metadata.json");
+    let bytes = serde_json::to_vec(&json!({"table-uuid": table.entry.table_uuid, "last-updated-ms": 2})).expect("metadata bytes");
+    table
+        .backend
+        .seed_object_with_mod_time(CLEANUP_BUCKET, &explicit, bytes.clone(), Some(OffsetDateTime::now_utc()))
+        .await;
+    let mut deleted = 0;
+    for _ in 0..8 {
+        let drained = table
+            .store
+            .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+            .await
+            .expect("drain an exact batch");
+        assert!(drained.inspected <= 64);
+        deleted += drained.deleted;
+        if !drained.remaining {
+            break;
+        }
+    }
+    assert_eq!(deleted + inline.deleted, keys.len());
+    assert!(table.backlog().await.is_none());
+    for key in &keys {
+        assert!(!table.exists(key).await, "{key} must be deleted");
+    }
+    assert!(
+        !table
+            .backend
+            .state
+            .lock()
+            .await
+            .read_attempts
+            .contains_key(&(CLEANUP_BUCKET.to_string(), explicit.clone()))
+    );
+    let uploaded = table
+        .backend
+        .read_object(CLEANUP_BUCKET, &explicit)
+        .await
+        .expect("read upload")
+        .expect("upload survives");
+    assert_eq!(uploaded.data, bytes);
+    assert!(table.exists(&table.entry.metadata_location).await);
+}
+
+#[tokio::test]
+async fn rollback_commit_revalidates_direct_history_during_publication() {
+    let table = CleanupTable::new().await;
+    let target = table.key("rollback.metadata.json");
+    let missing = table.key("missing.metadata.json");
+    let mut metadata = table.metadata.clone();
+    metadata["metadata-log"] = json!([{"timestamp-ms": 10, "metadata-file": missing}]);
+    table.backend.put_json(CLEANUP_BUCKET, &target, metadata).await;
+    let result = table
+        .store
+        .commit_table(TableCommitRequest {
+            table_bucket: CLEANUP_BUCKET.to_string(),
+            namespace: table.entry.namespace.clone(),
+            table: table.entry.table.clone(),
+            commit_id: "rollback-missing-history".to_string(),
+            idempotency_key: None,
+            operation: "rollback".to_string(),
+            expected_version_token: table.entry.version_token.clone(),
+            expected_metadata_location: table.entry.metadata_location.clone(),
+            new_metadata_location: target,
+            requirements: vec![],
+            writer: None,
+            request_fingerprint: None,
+        })
+        .await;
+    assert_matches!(result, Err(TableCatalogStoreError::Conflict(message)) if message.contains(&missing));
+    let live = table
+        .store
+        .load_table(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("load table")
+        .expect("table exists");
+    assert_eq!(live.version_token, table.entry.version_token);
+}
+
+#[tokio::test]
+async fn backlog_follows_rename_backup_restore_and_drop() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(280).await;
+    assert!(table.inline(keys.clone()).await.remaining);
+    let original = table.backlog().await.expect("original backlog");
+    assert_eq!(original.pending_pages.len(), 1);
+    let page_id = &original.pending_pages[0];
+    let archive = Namespace::parse("archive").expect("destination namespace");
+    table
+        .store
+        .create_namespace(test_namespace_entry(CLEANUP_BUCKET, &archive))
+        .await
+        .expect("create destination namespace");
+    table
+        .store
+        .rename_table(CLEANUP_BUCKET, "sales", "orders", "archive", "renamed")
+        .await
+        .expect("rename should move the backlog");
+    let renamed = table
+        .store
+        .get_table_metadata_cleanup_backlog(CLEANUP_BUCKET, "archive", "renamed")
+        .await
+        .expect("read renamed backlog")
+        .expect("renamed backlog exists");
+    assert_eq!(renamed.table, "renamed");
+    assert_eq!(renamed.namespace, "archive");
+    assert_eq!(renamed.table_id, table.entry.table_id);
+    let namespace = Namespace::parse("sales").expect("namespace");
+    let source = IdentifierSegment::parse("orders").expect("source table");
+    let destination = IdentifierSegment::parse("renamed").expect("destination table");
+    let from =
+        table
+            .store
+            .paths
+            .table_maintenance_metadata_cleanup_backlog_path(CLEANUP_BUCKET, &namespace, &source, &renamed.table_id);
+    let to = table.store.paths.table_maintenance_metadata_cleanup_backlog_path(
+        CLEANUP_BUCKET,
+        &archive,
+        &destination,
+        &renamed.table_id,
+    );
+    let from_page = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+        CLEANUP_BUCKET,
+        &namespace,
+        &source,
+        &renamed.table_id,
+        page_id,
+    );
+    let to_page = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+        CLEANUP_BUCKET,
+        &archive,
+        &destination,
+        &renamed.table_id,
+        page_id,
+    );
+    for path in [&from, &from_page] {
+        assert!(
+            !table
+                .backend
+                .object_exists(table.store.catalog_bucket(), path)
+                .await
+                .expect("old path lookup")
+        );
+    }
+    let read_page = || async {
+        let object = table
+            .backend
+            .read_object(table.store.catalog_bucket(), &to_page)
+            .await
+            .expect("read renamed page")
+            .expect("page exists");
+        serde_json::from_slice::<TableMetadataCleanupBacklogPage>(&object.data).expect("read page record")
+    };
+    let renamed_page = read_page().await;
+    assert_eq!(renamed_page.namespace, "archive");
+    assert_eq!(renamed_page.table, "renamed");
+    assert_eq!(renamed_page.page_id, *page_id);
+    assert_eq!(renamed_page.candidates, keys[272..]);
+    let backup = table
+        .store
+        .create_object_catalog_backup(CLEANUP_BUCKET, None)
+        .await
+        .expect("backup should carry renamed backlog");
+    for path in [&to, &to_page] {
+        table
+            .backend
+            .delete_object(table.store.catalog_bucket(), path)
+            .await
+            .expect("remove records to exercise restore");
+    }
+    table
+        .store
+        .restore_object_catalog_backup(CLEANUP_BUCKET, &backup.backup_id, None, true)
+        .await
+        .expect("restore backlog");
+    assert_eq!(
+        table
+            .store
+            .get_table_metadata_cleanup_backlog(CLEANUP_BUCKET, "archive", "renamed")
+            .await
+            .expect("read restored backlog"),
+        Some(renamed)
+    );
+    assert_eq!(read_page().await, renamed_page);
+    table
+        .store
+        .drop_table(CLEANUP_BUCKET, "archive", "renamed")
+        .await
+        .expect("drop renamed table");
+    for path in [&to, &to_page] {
+        assert!(
+            !table
+                .backend
+                .object_exists(table.store.catalog_bucket(), path)
+                .await
+                .expect("record lookup after drop")
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_bucket_retirement_accepts_a_historical_cleanup_backlog() {
+    let table = CleanupTable::new().await;
+    table
+        .store
+        .drop_table(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("drop table");
+    table
+        .store
+        .drop_namespace(CLEANUP_BUCKET, "sales")
+        .await
+        .expect("drop namespace");
+    let namespace = Namespace::parse("sales").expect("namespace");
+    let name = IdentifierSegment::parse("orders").expect("table");
+    let path = table.store.paths.table_maintenance_metadata_cleanup_backlog_path(
+        CLEANUP_BUCKET,
+        &namespace,
+        &name,
+        &table.entry.table_id,
+    );
+    let page_id = "historical-page".to_string();
+    let page_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+        CLEANUP_BUCKET,
+        &namespace,
+        &name,
+        &table.entry.table_id,
+        &page_id,
+    );
+    let page = TableMetadataCleanupBacklogPage {
+        version: TABLE_CATALOG_ENTRY_VERSION,
+        page_id: page_id.clone(),
+        table_bucket: CLEANUP_BUCKET.to_string(),
+        namespace: table.entry.namespace.clone(),
+        table: table.entry.table.clone(),
+        table_id: table.entry.table_id.clone(),
+        table_uuid: table.entry.table_uuid.clone(),
+        candidates: vec![table.key("old.metadata.json")],
+    };
+    table
+        .backend
+        .put_json(
+            table.store.catalog_bucket(),
+            &page_path,
+            serde_json::to_value(&page).expect("serialize page"),
+        )
+        .await;
+    let backlog = TableMetadataCleanupBacklog {
+        version: TABLE_CATALOG_ENTRY_VERSION,
+        table_bucket: CLEANUP_BUCKET.to_string(),
+        namespace: table.entry.namespace,
+        table: table.entry.table,
+        table_id: table.entry.table_id,
+        table_uuid: table.entry.table_uuid,
+        pending_candidates: vec![],
+        authorization: TableMetadataCleanupAuthorization::Authorized,
+        pending_pages: vec![page_id],
+    };
+    table
+        .backend
+        .put_json(
+            table.store.catalog_bucket(),
+            &path,
+            serde_json::to_value(backlog).expect("backlog serialization"),
+        )
+        .await;
+    let publication = table
+        .backend
+        .with_held_cleanup_publication(CLEANUP_BUCKET)
+        .await
+        .expect("bucket fence");
+    let mut cleanup = table
+        .store
+        .prepare_empty_table_bucket_cleanup(test_bucket_entry(CLEANUP_BUCKET), &publication)
+        .await
+        .expect("historical backlog should be included in cleanup");
+    let incarnation = table
+        .backend
+        .read_table_bucket_incarnation(CLEANUP_BUCKET)
+        .await
+        .expect("read bucket incarnation");
+    let catalog_bucket = table.store.catalog_bucket();
+    let store = ConfiguredTableCatalogStore::ObjectBacked(table.store);
+    store
+        .execute_empty_table_bucket_cleanup(&mut cleanup, incarnation)
+        .await
+        .expect("retire bucket");
+    for path in [&path, &page_path] {
+        assert!(
+            !table
+                .backend
+                .object_exists(catalog_bucket, path)
+                .await
+                .expect("historical cleanup record lookup")
+        );
+    }
+    TableCommitPublication::complete(&publication);
+}
+
+#[tokio::test]
+async fn enabled_background_worker_drains_one_backlog_batch() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(100).await;
+    assert_eq!(table.inline(keys).await.deleted, 16);
+    table
+        .store
+        .put_table_maintenance_config(
+            CLEANUP_BUCKET,
+            "sales",
+            "orders",
+            TableMaintenanceConfig {
+                background_enabled: true,
+                delete_enabled: true,
+                ..TableMaintenanceConfig::default()
+            },
+        )
+        .await
+        .expect("enable background deletion");
+    let report = table
+        .store
+        .run_table_metadata_maintenance_worker_once(CLEANUP_BUCKET, "sales", "orders", "backlog-worker".into())
+        .await
+        .expect("run one worker pass");
+    assert_eq!(report.job.status, TableMetadataMaintenanceJobStatus::Successful);
+    assert_eq!(
+        table
+            .backlog()
+            .await
+            .expect("one batch leaves more work")
+            .pending_candidates
+            .len(),
+        20
+    );
 }

@@ -255,6 +255,7 @@ pub fn commit_logs_share_recovery_payload(left: &CommitLogEntry, right: &CommitL
         && left.new_version_token == right.new_version_token
         && left.previous_metadata_location == right.previous_metadata_location
         && left.new_metadata_location == right.new_metadata_location
+        && left.request_fingerprint == right.request_fingerprint
         && left.requirements == right.requirements
         && left.writer == right.writer
 }
@@ -625,6 +626,10 @@ pub(crate) fn catalog_prepared_request_digest(prepared: &PreparedCatalogCommit) 
         encoding.number(u64::from(version));
     }
     encoding.bytes(prepared.legacy_requirements())?;
+    // Preserve existing prepared digests, including all persisted Vector bindings.
+    if let Some(fingerprint) = prepared.request_fingerprint() {
+        encoding.text(fingerprint)?;
+    }
     Ok(CatalogRequestDigest::from_bytes(encoding.0.finalize().into()))
 }
 
@@ -637,7 +642,8 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
         && log.expected_version_token == request.expected_version_token
         && log.previous_metadata_location == request.expected_metadata_location
         && log.new_metadata_location == request.new_metadata_location
-        && log.writer == request.writer;
+        && log.writer == request.writer
+        && log.request_fingerprint.as_deref() == prepared.request_fingerprint();
     if !fields_match {
         return false;
     }
@@ -656,6 +662,7 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
                     .vector_resource_mutation()
                     .map_or(2, VectorResourceMutationBinding::entry_version)
                 && log.vector_resource_mutation.as_ref() == prepared.vector_resource_mutation()
+                && log.request_fingerprint.is_none()
                 && log.requirements.is_empty()
                 && VectorCommitBindingV1::from_prepared(prepared).ok().as_ref() == log.vector_commit_binding.as_ref()
         }
@@ -674,6 +681,7 @@ pub struct CatalogCommitFields {
     pub expected_metadata_location: String,
     pub new_metadata_location: String,
     pub writer: Option<String>,
+    pub request_fingerprint: Option<String>,
 }
 impl CatalogCommitFields {
     pub fn from_prepared(prepared: &PreparedCatalogCommit) -> Self {
@@ -693,6 +701,7 @@ impl CatalogCommitFields {
                 .to_string(),
             new_metadata_location: prepared.candidate_metadata().object_key().as_str().to_string(),
             writer: prepared.writer().map(str::to_string),
+            request_fingerprint: prepared.request_fingerprint().map(str::to_owned),
         }
     }
 }
@@ -871,6 +880,7 @@ impl<'a> CatalogCommitInput<'a> {
                     && log.previous_metadata_location == fields.expected_metadata_location
                     && log.new_metadata_location == fields.new_metadata_location
                     && log.writer == fields.writer
+                    && log.request_fingerprint == fields.request_fingerprint
                     && compatibility.matches_values(&log.requirements)
             }
         }

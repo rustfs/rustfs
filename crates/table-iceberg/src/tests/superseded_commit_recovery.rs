@@ -52,6 +52,7 @@ async fn staged_loser_fixture(interrupt_winner_finalization: bool) -> StagedLose
     let table_path = paths.table_entry_path(bucket, &namespace, &table);
     backend.fail_next_put(CATALOG_META_BUCKET, &table_path).await;
     let loser = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
         table: table.as_str().to_string(),
@@ -66,6 +67,7 @@ async fn staged_loser_fixture(interrupt_winner_finalization: bool) -> StagedLose
     };
     assert_matches!(store.commit_table(loser.clone()).await, Err(TableCatalogStoreError::Internal(_)));
     let winner = TableCommitRequest {
+        request_fingerprint: None,
         commit_id: "winner-c1".to_string(),
         idempotency_key: Some("c1-request".to_string()),
         new_metadata_location: default_table_metadata_file_path(&namespace, &table, "winner.metadata.json"),
@@ -300,6 +302,7 @@ fn history_fixture() -> (TableEntry, CommitLogEntry, CommitLogEntry) {
     table.version_token = "winner-token".to_string();
     table.generation = 2;
     let loser = CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -318,6 +321,7 @@ fn history_fixture() -> (TableEntry, CommitLogEntry, CommitLogEntry) {
         updated_at: None,
     };
     let winner = CommitLogEntry {
+        request_fingerprint: None,
         commit_id: "winner".to_string(),
         new_version_token: table.version_token.clone(),
         new_metadata_location: table.metadata_location.clone(),

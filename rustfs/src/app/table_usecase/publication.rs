@@ -18,14 +18,9 @@ pub(crate) trait TableCommitRequestAuthorizer: Send {
     fn authorize_warehouse_location<'a>(&'a self, table_bucket: &'a str, location: &'a str) -> BoxFuture<'a, S3Result<()>>;
 }
 
-pub(crate) trait TableCommitGraphPublication: IcebergGraphPublication {
-    /// Attempts an authorized post-commit delete of a metadata object owned by the table.
-    fn delete_owned_table_metadata_object_best_effort<'a>(
-        &'a self,
-        bucket: &'a str,
-        object: &'a str,
-        expected_table_uuid: &'a str,
-    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<bool>>;
+pub(crate) trait TableCommitGraphPublication:
+    IcebergGraphPublication + crate::table_catalog::PostCommitMetadataCleanupAuthorizer
+{
 }
 
 #[derive(Clone)]
@@ -753,23 +748,31 @@ impl<B: crate::table_catalog::TableCatalogObjectBackend> IcebergGraphPublication
     }
 }
 
-impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublication for TableCommitObjectBackend<B> {
-    fn delete_owned_table_metadata_object_best_effort<'a>(
-        &'a self,
-        bucket: &'a str,
-        object: &'a str,
-        expected_table_uuid: &'a str,
-    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<bool>> {
-        Box::pin(async move {
-            // Cleanup runs after publication, so its IAM result must stay local to the delete.
-            for action in [S3Action::DeleteObjectAction, S3Action::GetObjectAction] {
-                self.check_authorization(bucket, object, action).await.map_err(|_| {
-                    crate::table_catalog::TableCatalogStoreError::Internal("metadata cleanup authorization failed".into())
-                })?;
-            }
-            self.ensure_observation_allowed(bucket, object)?;
-            crate::table_catalog::delete_owned_table_metadata_object(&self.backend, bucket, object, expected_table_uuid).await
-        })
+impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublication for TableCommitObjectBackend<B> {}
+
+#[async_trait::async_trait]
+impl<B: crate::table_catalog::TableCatalogObjectBackend> crate::table_catalog::PostCommitMetadataCleanupAuthorizer
+    for TableCommitObjectBackend<B>
+{
+    fn is_preauthorized(&self) -> bool {
+        matches!(self.authorization, TableCommitObjectAuthorization::Preauthorized)
+    }
+
+    async fn authorize_candidate_read(&self, bucket: &str, object: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
+        self.check_authorization(bucket, object, S3Action::GetObjectAction)
+            .await
+            .map_err(|_| {
+                crate::table_catalog::TableCatalogStoreError::Internal("metadata cleanup read authorization failed".into())
+            })
+    }
+
+    async fn authorize_candidate_delete(&self, bucket: &str, object: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
+        // The commit already succeeded. Keep the IAM outcome local to cleanup.
+        self.check_authorization(bucket, object, S3Action::DeleteObjectAction)
+            .await
+            .map_err(|_| {
+                crate::table_catalog::TableCatalogStoreError::Internal("metadata cleanup delete authorization failed".into())
+            })
     }
 }
 

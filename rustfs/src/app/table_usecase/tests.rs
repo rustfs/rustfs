@@ -580,115 +580,133 @@ async fn concurrent_identical_commits_reuse_table_scoped_metadata_winner() {
 
 #[tokio::test]
 async fn commit_publication_replays_historical_standard_commit() {
-    let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
-    let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
-    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
-    create_standard_events_table(&store, &metadata_backend, &namespace).await;
-    let first_request = serde_json::json!({
-        "commit-id": "commit-a",
-        "idempotency-key": "request-a",
-        "writer": "test-client",
-        "requirements": [],
-        "updates": [{
-            "action": "set-properties",
-            "updates": {"owner": "first"}
-        }]
-    });
-    let first = standard_commit_table_response(
-        &store,
-        &trusted_table_commit_backend(&metadata_backend),
-        "warehouse",
-        &namespace,
-        "events",
-        serde_json::from_value(first_request.clone()).expect("first commit request should parse"),
-    )
-    .await
-    .expect("first commit should update the table");
-
-    let current = store
-        .load_table("warehouse", "analytics", "events")
-        .await
-        .expect("first committed table lookup should succeed")
-        .expect("first committed table should exist");
-    let mut historical = store
-        .get_commit_by_id("warehouse", &current.table_id, "commit-a")
-        .await
-        .expect("historical commit lookup should succeed")
-        .expect("historical commit should exist");
-    historical.requirements = vec![metadata_digest_requirement(&first.metadata).expect("metadata digest should build")];
-    let paths = crate::table_catalog::TableCatalogObjectPaths::default();
-    let commit_path = paths.commit_log_entry_path("warehouse", &current.table_id, "commit-a");
-    let idempotency_path = paths.commit_idempotency_entry_path("warehouse", &current.table_id, "request-a");
-    let historical = serde_json::to_value(historical).expect("historical commit should serialize");
-    for path in [commit_path, idempotency_path] {
-        metadata_backend
-            .put_json(crate::app::storage_api::test::RUSTFS_META_BUCKET, &path, historical.clone())
-            .await;
-    }
-
-    let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
-    let second = standard_commit_table_response(
-        &store,
-        &trusted_table_commit_backend(&metadata_backend),
-        "warehouse",
-        &namespace,
-        "events",
-        serde_json::from_value(serde_json::json!({
-            "commit-id": "commit-b",
-            "idempotency-key": "request-b",
+    for delete_after_commit in [false, true] {
+        let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+        let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+        let initial = create_standard_events_table(&store, &metadata_backend, &namespace).await;
+        let mut first_request = serde_json::json!({
+            "commit-id": "commit-a",
+            "idempotency-key": "request-a",
+            "writer": "test-client",
             "requirements": [],
             "updates": [{
                 "action": "set-properties",
-                "updates": {"owner": "current"}
+                "updates": {"owner": "first"}
             }]
-        }))
-        .expect("second commit request should parse"),
-    )
-    .await
-    .expect("second commit should advance the table");
-    let current = store
-        .load_table("warehouse", "analytics", "events")
+        });
+        if delete_after_commit {
+            first_request["updates"][0]["updates"]["write.metadata.previous-versions-max"] = serde_json::json!("1");
+            first_request["updates"][0]["updates"]["write.metadata.delete-after-commit.enabled"] = serde_json::json!("true");
+        }
+        let first = standard_commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&metadata_backend),
+            "warehouse",
+            &namespace,
+            "events",
+            serde_json::from_value(first_request.clone()).expect("first commit request should parse"),
+        )
         .await
-        .expect("current table lookup should succeed")
-        .expect("current table should exist");
+        .expect("first commit should update the table");
 
-    let replay = standard_commit_table_response(
-        &store,
-        &trusted_table_commit_backend(&metadata_backend),
-        "warehouse",
-        &namespace,
-        "events",
-        serde_json::from_value(first_request.clone()).expect("first commit retry should parse"),
-    )
-    .await
-    .expect("an exact old commit retry should succeed");
-
-    assert_eq!(replay.commit_id, "commit-a");
-    assert_eq!(replay.metadata_location, second.metadata_location);
-    assert_eq!(replay.version_token, second.version_token);
-    assert_eq!(replay.generation, second.generation);
-    assert_eq!(replay.metadata["properties"]["owner"], "current");
-    let unchanged = store
-        .load_table("warehouse", "analytics", "events")
+        if !delete_after_commit {
+            let current = store
+                .load_table("warehouse", "analytics", "events")
+                .await
+                .expect("first committed table lookup should succeed")
+                .expect("first committed table should exist");
+            let mut historical = store
+                .get_commit_by_id("warehouse", &current.table_id, "commit-a")
+                .await
+                .expect("historical commit lookup should succeed")
+                .expect("historical commit should exist");
+            historical.request_fingerprint = None;
+            historical.requirements = vec![metadata_digest_requirement(&first.metadata).expect("metadata digest should build")];
+            let paths = crate::table_catalog::TableCatalogObjectPaths::default();
+            let commit_path = paths.commit_log_entry_path("warehouse", &current.table_id, "commit-a");
+            let idempotency_path = paths.commit_idempotency_entry_path("warehouse", &current.table_id, "request-a");
+            let historical = serde_json::to_value(historical).expect("historical commit should serialize");
+            for path in [commit_path, idempotency_path] {
+                metadata_backend
+                    .put_json(crate::app::storage_api::test::RUSTFS_META_BUCKET, &path, historical.clone())
+                    .await;
+            }
+        }
+        let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let second = standard_commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&metadata_backend),
+            "warehouse",
+            &namespace,
+            "events",
+            serde_json::from_value(serde_json::json!({
+                "commit-id": "commit-b",
+                "idempotency-key": "request-b",
+                "requirements": [],
+                "updates": [{
+                    "action": "set-properties",
+                    "updates": {"owner": "current"}
+                }]
+            }))
+            .expect("second commit request should parse"),
+        )
         .await
-        .expect("table lookup after replay should succeed")
-        .expect("table should remain present");
-    assert_eq!(unchanged.metadata_location, current.metadata_location);
-    assert_eq!(unchanged.version_token, current.version_token);
+        .expect("second commit should advance the table");
+        let current = store
+            .load_table("warehouse", "analytics", "events")
+            .await
+            .expect("current table lookup should succeed")
+            .expect("current table should exist");
 
-    let mut mutated_request = first_request;
-    mutated_request["updates"][0]["updates"]["owner"] = serde_json::Value::String("mutated".to_string());
-    let error = standard_commit_table_response(
-        &store,
-        &trusted_table_commit_backend(&metadata_backend),
-        "warehouse",
-        &namespace,
-        "events",
-        serde_json::from_value(mutated_request).expect("mutated retry should parse"),
-    )
-    .await
-    .expect_err("mutating updates under a persisted idempotency key must conflict");
-    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        if delete_after_commit {
+            let initial_key = test_snapshot_object_key("warehouse", &initial.metadata_location);
+            assert!(
+                !metadata_backend
+                    .object_exists("warehouse", &initial_key)
+                    .await
+                    .expect("initial object lookup")
+            );
+        }
+
+        let replay = standard_commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&metadata_backend),
+            "warehouse",
+            &namespace,
+            "events",
+            serde_json::from_value(first_request.clone()).expect("first commit retry should parse"),
+        )
+        .await
+        .expect("an exact old commit retry should succeed");
+
+        assert_eq!(replay.commit_id, "commit-a");
+        assert_eq!(replay.metadata_location, second.metadata_location);
+        assert_eq!(replay.version_token, second.version_token);
+        assert_eq!(replay.generation, second.generation);
+        assert_eq!(replay.metadata["properties"]["owner"], "current");
+        let unchanged = store
+            .load_table("warehouse", "analytics", "events")
+            .await
+            .expect("table lookup after replay should succeed")
+            .expect("table should remain present");
+        assert_eq!(unchanged.metadata_location, current.metadata_location);
+        assert_eq!(unchanged.version_token, current.version_token);
+
+        let mut mutated_request = first_request;
+        mutated_request["updates"][0]["updates"]["owner"] = serde_json::Value::String("mutated".to_string());
+        let error = standard_commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&metadata_backend),
+            "warehouse",
+            &namespace,
+            "events",
+            serde_json::from_value(mutated_request).expect("mutated retry should parse"),
+        )
+        .await
+        .expect_err("mutating updates under a persisted idempotency key must conflict");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
 }
 
 #[tokio::test]
@@ -4552,6 +4570,7 @@ async fn assert_renamed_and_recreated_table_commits(destination: &str) {
     );
 
     let stale_request = crate::table_catalog::TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: "warehouse".to_string(),
         namespace: destination.to_string(),
         table: "events_v2".to_string(),
@@ -5480,6 +5499,9 @@ async fn staged_standard_commit_retry_revalidates_referenced_objects() {
         .put_json("warehouse", &target_location, target_metadata.clone())
         .await;
     let staged = crate::table_catalog::CommitLogEntry {
+        request_fingerprint: Some(
+            super::table_ops::standard_commit_request_fingerprint(&request).expect("fingerprint should build"),
+        ),
         vector_commit_binding: None,
         vector_resource_mutation: None,
         version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
@@ -5997,6 +6019,7 @@ async fn commit_publication_authority_unavailable_returns_503_without_catalog_ad
         &commit_backend,
         false,
         crate::table_catalog::TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: "warehouse".to_string(),
             namespace: "analytics".to_string(),
             table: "events".to_string(),
@@ -6220,6 +6243,7 @@ async fn warehouse_relocation_holds_bucket_fence_before_catalog_publication() {
             &commit_backend,
             table_bucket_fence_required,
             crate::table_catalog::TableCommitRequest {
+                request_fingerprint: None,
                 table_bucket: "warehouse".to_string(),
                 namespace: "analytics".to_string(),
                 table: "events".to_string(),
@@ -6320,6 +6344,7 @@ async fn commit_publication_lock_order_remains_compatible_with_old_maintenance_n
         commit_store
             .commit_table_with_publication(
                 crate::table_catalog::TableCommitRequest {
+                    request_fingerprint: None,
                     table_bucket: "warehouse".to_string(),
                     namespace: "analytics".to_string(),
                     table: "events".to_string(),
@@ -7910,6 +7935,7 @@ async fn table_metadata_maintenance_helper_rejects_stale_snapshot_expiration_pla
         .expect("snapshot expiration plan should build");
     store
         .commit_table(crate::table_catalog::TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),

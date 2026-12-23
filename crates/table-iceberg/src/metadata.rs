@@ -76,6 +76,33 @@ pub fn metadata_files_dropped_after_commit(
     candidates.difference(&retained).cloned().collect()
 }
 
+/// Returns the current metadata object and valid objects in its direct history.
+pub fn table_metadata_direct_retained_locations(entry: &TableEntry, current_metadata: &serde_json::Value) -> BTreeSet<String> {
+    let mut retained = metadata_log_locations_matching(current_metadata, &entry.table_bucket, |location| {
+        is_valid_table_metadata_location_for_entry(entry, location)
+    });
+    retained.extend(
+        table_catalog_object_key_from_location(&entry.table_bucket, &entry.metadata_location)
+            .filter(|key| is_valid_table_metadata_location_for_entry(entry, key)),
+    );
+    retained
+}
+
+/// Checks scope, ownership, and the direct and snapshot-ref retention policies.
+pub fn metadata_candidate_is_eligible_for_delete(
+    entry: &TableEntry,
+    candidate_location: &str,
+    candidate_metadata: &serde_json::Value,
+    direct_retained: &BTreeSet<String>,
+    protected_snapshot_ids: &BTreeSet<i64>,
+) -> bool {
+    is_valid_table_metadata_location_for_entry(entry, candidate_location)
+        && table_catalog_object_key_from_location(&entry.table_bucket, candidate_location)
+            .is_some_and(|key| !direct_retained.contains(&key))
+        && table_metadata_uuid(candidate_metadata).ok() == Some(entry.table_uuid.as_str())
+        && !metadata_contains_protected_snapshot_ref(candidate_metadata, protected_snapshot_ids)
+}
+
 pub fn read_table_metadata_value<'a, B>(
     backend: &'a B,
     table_bucket: &'a str,
@@ -99,7 +126,7 @@ where
     })
 }
 
-/// Deletes a metadata object owned by the expected table, using its ETag when available.
+/// Deletes a metadata object owned by the expected table, only when it has an ETag.
 /// Returns `false` for missing objects, invalid metadata, or a different table UUID.
 ///
 /// # Errors
@@ -120,6 +147,9 @@ where
         else {
             return Ok(false);
         };
+        let Some(etag) = etag else {
+            return Ok(false);
+        };
         let location = object.to_string();
         let metadata = match tokio::task::spawn_blocking(move || decode_table_metadata_json(&location, &data))
             .await
@@ -133,11 +163,7 @@ where
             return Ok(false);
         }
 
-        let result = match etag {
-            Some(etag) => backend.delete_object_if_match(table_bucket, object, &etag).await,
-            None => backend.delete_object(table_bucket, object).await,
-        };
-        match result {
+        match backend.delete_object_if_match(table_bucket, object, &etag).await {
             Ok(()) => Ok(true),
             Err(TableCatalogStoreError::NotFound(_)) => Ok(false),
             Err(err) => Err(err),

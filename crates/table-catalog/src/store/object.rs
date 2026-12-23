@@ -84,16 +84,11 @@ fn maintenance_rename_prefix(entry: &TableEntry) -> TableCatalogStoreResult<Stri
 fn maintenance_rename_suffix_is_valid(suffix: &str) -> bool {
     matches!(
         suffix,
-        MAINTENANCE_CONFIG_FILE | MAINTENANCE_CURRENT_JOB_FILE | MAINTENANCE_LATEST_JOB_FILE
-    ) || suffix
-        .strip_prefix(&format!("{MAINTENANCE_JOB_ROOT}/"))
-        .and_then(|suffix| suffix.strip_suffix(".json"))
-        .is_some_and(|hash| {
-            hash.len() == 64
-                && hash
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
+        MAINTENANCE_CONFIG_FILE
+            | MAINTENANCE_CURRENT_JOB_FILE
+            | MAINTENANCE_LATEST_JOB_FILE
+            | MAINTENANCE_METADATA_CLEANUP_BACKLOG_FILE
+    ) || maintenance_hashed_suffix_is_valid(suffix)
 }
 
 fn maintenance_rename_data(
@@ -112,6 +107,38 @@ fn maintenance_rename_data(
             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid maintenance rename config: {err}")))?;
         validate_table_maintenance_config(&config)?;
         return Ok(data.clone());
+    }
+    if suffix == MAINTENANCE_METADATA_CLEANUP_BACKLOG_FILE {
+        let mut backlog: TableMetadataCleanupBacklog = serde_json::from_value(data.clone())
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid metadata cleanup backlog: {err}")))?;
+        let paths = TableCatalogObjectPaths::default();
+        let path = format!("{}{suffix}", maintenance_rename_prefix(entry)?);
+        paths.validate_metadata_cleanup_backlog(&entry.table_bucket, &path, &backlog)?;
+        if !backlog.matches_table(entry) {
+            return Err(TableCatalogStoreError::Invalid(
+                "metadata cleanup backlog belongs to another table".into(),
+            ));
+        }
+        backlog.namespace.clone_from(&destination.namespace);
+        backlog.table.clone_from(&destination.table);
+        return serde_json::to_value(backlog)
+            .map_err(|err| TableCatalogStoreError::Internal(format!("failed to serialize metadata cleanup backlog: {err}")));
+    }
+    if suffix.starts_with(&format!("{MAINTENANCE_BACKLOG_PAGE_ROOT}/")) {
+        let mut page: TableMetadataCleanupBacklogPage = serde_json::from_value(data.clone())
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid metadata cleanup backlog page: {err}")))?;
+        let path = format!("{}{suffix}", maintenance_rename_prefix(entry)?);
+        TableCatalogObjectPaths::default().validate_metadata_cleanup_backlog_page(&entry.table_bucket, &path, &page)?;
+        if !page.matches_table(entry) {
+            return Err(TableCatalogStoreError::Invalid(
+                "metadata cleanup backlog page belongs to another table".into(),
+            ));
+        }
+        page.namespace.clone_from(&destination.namespace);
+        page.table.clone_from(&destination.table);
+        return serde_json::to_value(page).map_err(|err| {
+            TableCatalogStoreError::Internal(format!("failed to serialize metadata cleanup backlog page: {err}"))
+        });
     }
     let report = serde_json::from_value::<TableMetadataMaintenanceReport>(data.clone())
         .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid maintenance rename report: {err}")))?;
@@ -6606,16 +6633,51 @@ where
                 }
             }
         }
-        let config_path = self
-            .paths
-            .table_maintenance_config_path(table_bucket, &namespace, &table, &entry.table_id);
-        if let Some(config) = self.backend.object_metadata(self.catalog_bucket(), &config_path).await? {
-            let etag = config
-                .etag
-                .ok_or_else(|| TableCatalogStoreError::Conflict("table maintenance config has no ETag".to_string()))?;
-            self.backend
-                .delete_object_if_match_fenced(self.catalog_bucket(), &config_path, &etag, &mutation_fence)
+        for path in [
+            self.paths
+                .table_maintenance_config_path(table_bucket, &namespace, &table, &entry.table_id),
+            self.paths
+                .table_maintenance_metadata_cleanup_backlog_path(table_bucket, &namespace, &table, &entry.table_id),
+        ] {
+            if let Some(sidecar) = self.backend.object_metadata(self.catalog_bucket(), &path).await? {
+                let etag = sidecar
+                    .etag
+                    .ok_or_else(|| TableCatalogStoreError::Conflict("table maintenance sidecar has no ETag".to_string()))?;
+                self.backend
+                    .delete_object_if_match_fenced(self.catalog_bucket(), &path, &etag, &mutation_fence)
+                    .await?;
+            }
+        }
+        let pages_prefix =
+            self.paths
+                .table_maintenance_metadata_cleanup_backlog_pages_prefix(table_bucket, &namespace, &table, &entry.table_id);
+        let limit = NonZeroUsize::new(TABLE_CATALOG_LIST_MAX_KEYS).unwrap_or(NonZeroUsize::MIN);
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .backend
+                .list_objects_page(self.catalog_bucket(), &pages_prefix, cursor.as_deref(), limit)
                 .await?;
+            if page.objects.len() > limit.get() || (page.is_truncated && page.objects.is_empty()) {
+                return Err(TableCatalogStoreError::Invalid("invalid metadata cleanup page listing".into()));
+            }
+            for path in page.objects {
+                if !path.starts_with(&pages_prefix) || cursor.as_ref().is_some_and(|last| path <= *last) {
+                    return Err(TableCatalogStoreError::Invalid("invalid metadata cleanup page path in listing".into()));
+                }
+                if let Some(sidecar) = self.backend.object_metadata(self.catalog_bucket(), &path).await? {
+                    let etag = sidecar
+                        .etag
+                        .ok_or_else(|| TableCatalogStoreError::Conflict("metadata cleanup backlog page has no ETag".into()))?;
+                    self.backend
+                        .delete_object_if_match_fenced(self.catalog_bucket(), &path, &etag, &mutation_fence)
+                        .await?;
+                }
+                cursor = Some(path);
+            }
+            if !page.is_truncated {
+                break;
+            }
         }
         for (key, etag) in history {
             self.backend
@@ -7497,6 +7559,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .transpose()?;
                 let has_existing_commit = existing_commit.is_some();
                 let mut staged_commit_log = existing_commit.unwrap_or_else(|| CommitLogEntry {
+                    request_fingerprint: request.request_fingerprint.clone(),
                     vector_resource_mutation: prepared.vector_resource_mutation().cloned(),
                     vector_commit_binding,
                     version: if self.paths.scope == CatalogScope::Vector {
