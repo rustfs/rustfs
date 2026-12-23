@@ -2500,6 +2500,30 @@ pub(crate) fn integrity_migration_metadata_in<'a>(
     })
 }
 
+/// Read a quota for a scoped admin request. The legacy metadata helpers may
+/// fall back to the process store while another instance is still starting.
+pub(crate) fn read_scoped_quota_snapshot<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<(Option<BucketQuota>, Uuid, OffsetDateTime)>> {
+    Box::pin(async move {
+        // Keep the metadata store binding stable across a live topology cutover.
+        let _topology_guard = store.ctx.bucket_topology_gate().read_owned().await;
+        let sys = require_bucket_metadata_sys_in(&store.ctx)?.read().await.clone();
+        let owner = sys.object_store_if_live().ok_or(Error::PreconditionFailed)?;
+        if !Arc::ptr_eq(store, &owner) {
+            return Err(Error::PreconditionFailed);
+        }
+        let transaction =
+            acquire_metadata_transaction_guard(owner, bucket, "bucket_quota_read", rustfs_lock::LockType::Shared).await?;
+        let authority = sys
+            .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+            .await?;
+        BucketMetadataSys::ensure_transaction_lock_held(bucket, &transaction)?;
+        quota_config_and_incarnation_from_authority(bucket, authority)
+    })
+}
+
 /// Re-read the quota configuration and bucket incarnation from the same
 /// authoritative metadata blob while the caller holds the bucket metadata
 /// transaction read lock.
