@@ -78,22 +78,13 @@ def revision(path):
     return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
 
 
-SUPERSEDED_PATCHES = {
-    "0014-gateway-profile-check-expectations.patch": "0015-gateway-request-fixtures.patch",
-}
-
-
 def prepare_ceph(checkout, temp, rev):
     # Match scripts/s3-tests/run.sh without changing the checkout used by release replay.
     suite = temp / "ceph-suite"
     subprocess.run(["git", "clone", "-q", "--no-checkout", "--no-hardlinks", "--", checkout, suite], check=True)
     git = ["git", "-C", suite]
     subprocess.run([*git, "checkout", "-q", "--detach", rev], check=True)
-    patch_dir = Path(__file__).resolve().parent / "s3-tests/patches"
-    for patch in sorted(patch_dir.glob("*.patch")):
-        superseded_by = SUPERSEDED_PATCHES.get(patch.name)
-        if superseded_by and (patch_dir / superseded_by).exists():
-            continue
+    for patch in sorted(Path(__file__).resolve().parent.glob("s3-tests/patches/*.patch")):
         subprocess.run([*git, "apply", patch], check=True)
     return suite
 

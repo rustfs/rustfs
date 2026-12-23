@@ -19,12 +19,50 @@ TOX_SETUP = SOURCE[
 PLUGIN_SETUP = SOURCE[SOURCE.index('XDIST_ARGS=""') : SOURCE.index("# Resolve config path (absolute path for tox)")]
 PATH_SETUP = SOURCE[SOURCE.index("# Ensure user-level Python scripts") : SOURCE.index("# Configuration")]
 INSTALLER = SOURCE[SOURCE.index("ensure_python_pip() {") : SOURCE.index('if ! command -v awscurl')]
+TLS_SETUP = SOURCE[SOURCE.index("# SSE-C requires HTTPS") : SOURCE.index("# Start RustFS based on deployment mode")]
 ALT_USER_PROVISIONING = SOURCE[
+    SOURCE.index("s3_awscurl() {") : SOURCE.index("# Test S3 API readiness")
+] + SOURCE[
     SOURCE.index("# Provision alt user (required by suite)") : SOURCE.index("# Step 8: Prepare s3-tests")
 ]
 
 
 class RunnerToolsTests(unittest.TestCase):
+    def test_tls_is_limited_to_local_processes(self) -> None:
+        for mode, host, secure in (
+            ("binary", "127.0.0.1", True),
+            ("build", "localhost", True),
+            ("existing", "127.0.0.1", False),
+            ("docker", "127.0.0.1", False),
+            ("binary", "192.0.2.1", False),
+        ):
+            with self.subTest(mode=mode, host=host), tempfile.TemporaryDirectory() as root:
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + 'echo "$S3_ENDPOINT"'],
+                    env={
+                        **os.environ,
+                        "DEPLOY_MODE": mode,
+                        "TMPDIR": root,
+                        "S3_HOST": host,
+                        "S3_PORT": "9000",
+                        "S3_ENDPOINT": f"http://{host}:9000",
+                    },
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                scheme = "https" if secure else "http"
+                self.assertEqual(result.stdout.strip(), f"{scheme}://{host}:9000")
+                if not secure:
+                    self.assertEqual(list(Path(root).iterdir()), [])
+                    continue
+                cert, = Path(root).glob("*/rustfs_cert.pem")
+                subprocess.run(
+                    ["openssl", "verify", "-CAfile", str(cert), "-verify_ip", "127.0.0.1", str(cert)],
+                    check=True,
+                    capture_output=True,
+                )
+
     def test_reporter_write_failure_reaches_the_runner_as_infrastructure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -175,6 +213,7 @@ log_error() { printf '%s\n' "$*" >&2; }
 log_info() { printf 'INFO %s\n' "$*"; }
 log_error() { printf 'ERROR %s\n' "$*" >&2; }
 awscurl() {
+    [[ "$REQUESTS_CA_BUNDLE" == "$S3_TLS_DIR/rustfs_cert.pem" ]] || return 1
     printf 'CALL %s\n' "$*" >> "$PROVISION_LOG"
     if [[ "$FAIL_STAGE" == "add-user" && "$*" == *"/rustfs/admin/v3/add-user"* ]]; then
         printf '<Error xmlns="urn:s3"><Message>private-response</Message></Error>'
@@ -196,6 +235,8 @@ awscurl() {
         base_env = {
             **os.environ,
             "S3_HOST": "127.0.0.1",
+            "S3_TLS_DIR": "/fixture",
+            "S3_ENDPOINT": "https://127.0.0.1:9000",
             "S3_PORT": "9000",
             "S3_REGION": "us-east-1",
             "S3_ACCESS_KEY": "rustfsadmin",
@@ -215,6 +256,8 @@ awscurl() {
             self.assertIn("Alt user provisioned successfully", ok.stdout)
             calls = call_log.read_text().splitlines()
             self.assertEqual(len(calls), 3)
+            for call in calls:
+                self.assertIn("https://127.0.0.1:9000/", call)
             self.assertIn('/rustfs/admin/v3/add-user?accessKey=alt%2Buser%26x', calls[0])
             payload, _ = json.JSONDecoder().raw_decode(calls[0].split(" -d ", 1)[1])
             self.assertEqual(payload, {"secretKey": base_env["S3_ALT_SECRET_KEY"], "status": "enabled"})
@@ -305,45 +348,6 @@ awscurl() {
                 start = SOURCE.index(f'elif [ "${{DEPLOY_MODE}}" = "{mode}" ]')
                 end = SOURCE.index('log_info "RustFS started with PID:', start)
                 self.assertIn("configure_ssec_plaintext_default", SOURCE[start:end])
-
-    def test_superseded_gateway_patch_is_skipped_only_when_superseding_patch_exists(self) -> None:
-        loop = SOURCE[
-            SOURCE.index('S3TESTS_PATCH_DIR="${SCRIPT_DIR}/patches"'):SOURCE.index('cd "${PROJECT_ROOT}/s3-tests"')
-        ]
-        stubs = r'''
-log_info() { :; }
-log_error() { printf '%s\n' "$*" >&2; }
-git() { printf '%s\n' "${@: -1}" >> "$APPLY_LOG"; }
-'''
-        for has_superseding, expected in (
-            (False, ["0014-gateway-profile-check-expectations.patch", "0016-other.patch"]),
-            (True, ["0015-gateway-request-fixtures.patch", "0016-other.patch"]),
-        ):
-            with self.subTest(has_superseding=has_superseding), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                scripts = root / "scripts" / "s3-tests"
-                patches = scripts / "patches"
-                patches.mkdir(parents=True)
-                (patches / "0014-gateway-profile-check-expectations.patch").write_text("")
-                (patches / "0016-other.patch").write_text("")
-                if has_superseding:
-                    (patches / "0015-gateway-request-fixtures.patch").write_text("")
-                apply_log = root / "applied.log"
-                result = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", stubs + loop],
-                    env={
-                        **os.environ,
-                        "APPLY_LOG": str(apply_log),
-                        "PROJECT_ROOT": str(root),
-                        "SCRIPT_DIR": str(scripts),
-                    },
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                applied = [Path(line).name for line in apply_log.read_text().splitlines()]
-                self.assertEqual(sorted(applied), sorted(expected))
-
 
 if __name__ == "__main__":
     unittest.main()

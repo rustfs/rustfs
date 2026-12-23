@@ -178,6 +178,7 @@ impl<O: Operation<Output = WireResponse>> Handler<O> for AdminBridge {
             return Err(handler_error(s3_error!(ServiceUnavailable, "server context is not ready")));
         }
         let envelope = envelope(request.context(), &self.server_ctx).map_err(handler_error)?;
+        super::compatibility::observe_native(request.context());
         #[cfg(test)]
         if O::NAME == GetIcebergConfig::NAME {
             super::CONFIG_HANDLER_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

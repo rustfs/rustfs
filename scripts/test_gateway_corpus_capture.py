@@ -63,24 +63,6 @@ class CaptureGateTests(unittest.TestCase):
         self.assertEqual(capture.revision(suite), rev)
         self.assertEqual(source.read_text(), "local edit\n")
 
-    def test_capture_skips_superseded_gateway_profile_patch(self):
-        checkout = self.temp / "upstream"
-        subprocess.run(["git", "init", "-q", checkout], check=True)
-        (checkout / "case.py").write_text("upstream\n")
-        subprocess.run(["git", "add", "case.py"], cwd=checkout, check=True)
-        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                        "commit", "-qm", "fixture"], cwd=checkout, check=True)
-        patches = self.temp / "s3-tests/patches"
-        patches.mkdir(parents=True)
-        for name, before, after in [
-            ("0014-gateway-profile-check-expectations", "upstream", "superseded"),
-            ("0015-gateway-request-fixtures", "upstream", "patched"),
-        ]:
-            (patches / f"{name}.patch").write_text(f"--- a/case.py\n+++ b/case.py\n@@ -1 +1 @@\n-{before}\n+{after}\n")
-        with patch.object(capture, "__file__", str(self.temp / "capture.py")):
-            suite = capture.prepare_ceph(checkout, self.temp, capture.revision(checkout))
-        self.assertEqual((suite / "case.py").read_text(), "patched\n")
-
     def test_default_nightly_and_explicit_capture_modes(self):
         for extra, expected in [([], "nightly"), (["--suite", "nightly"], "nightly"), (["--suite", "smoke"], "smoke")]:
             with self.subTest(args=extra), patch.object(capture, "collect", return_value={}) as collect, patch.object(capture, "scan"):
