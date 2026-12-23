@@ -32,6 +32,8 @@ pub(crate) enum ScriptedResponse {
     Http { status: u16, body: String },
     Close,
     Stall,
+    TransitEncrypt { ciphertext: &'static str },
+    TransitDecrypt,
 }
 
 impl ScriptedResponse {
@@ -129,6 +131,7 @@ impl ScriptedVault {
 
         tokio::spawn(async move {
             let mut responses = responses.into_iter();
+            let mut transit_plaintexts = BTreeMap::new();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
@@ -149,13 +152,29 @@ impl ScriptedVault {
                     let _ = stream.shutdown().await;
                     continue;
                 }
+                let response = match responses.next() {
+                    Some(ScriptedResponse::TransitEncrypt { ciphertext }) => match transit_field(&body, "plaintext") {
+                        Some(plaintext) => {
+                            transit_plaintexts.insert(ciphertext, plaintext);
+                            ScriptedResponse::ok(serde_json::json!({ "ciphertext": ciphertext }))
+                        }
+                        None => ScriptedResponse::error(400, "scripted Transit: expected encrypt plaintext"),
+                    },
+                    Some(ScriptedResponse::TransitDecrypt) => {
+                        match transit_field(&body, "ciphertext")
+                            .and_then(|ciphertext| transit_plaintexts.get(ciphertext.as_str()))
+                        {
+                            Some(plaintext) => ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+                            None => ScriptedResponse::error(400, "scripted Transit: unknown ciphertext"),
+                        }
+                    }
+                    Some(response) => response,
+                    None => ScriptedResponse::error(599, "scripted vault: script exhausted"),
+                };
                 recorded
                     .lock()
                     .expect("scripted vault request log poisoned")
                     .push((request_line, body));
-                let response = responses
-                    .next()
-                    .unwrap_or_else(|| ScriptedResponse::error(599, "scripted vault: script exhausted"));
                 match response {
                     ScriptedResponse::Stall => {
                         // Leave the request unanswered until the client disconnects.
@@ -428,6 +447,14 @@ fn write_ack(version: u64) -> ScriptedResponse {
         "destroyed": false,
         "version": version,
     }))
+}
+
+fn transit_field(body: &str, name: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get(name)?
+        .as_str()
+        .map(str::to_owned)
 }
 
 async fn write_response(mut stream: TcpStream, response: ScriptedResponse) {

@@ -64,11 +64,10 @@ fn reserve_nonce(wraps: &AtomicU64) -> Option<[u8; 12]> {
 type WriteSlot = Arc<OnceCell<Result<BucketKey>>>;
 type ReservedWriteKey = (DataKey, Vec<u8>, [u8; 12]);
 
-/// A single write reservation with a nonce unique to this wrapping key.
-pub struct BucketKeyWrite {
-    pub data_key: DataKey,
-    pub wrapped: Vec<u8>,
-    pub nonce: [u8; 12],
+struct BucketKeyWrite {
+    data_key: DataKey,
+    wrapped: Vec<u8>,
+    nonce: [u8; 12],
 }
 
 struct WriteCandidate {
@@ -298,6 +297,11 @@ impl BucketKeyCache {
         }
     }
 
+    #[cfg(all(test, feature = "vault"))]
+    pub(crate) fn expire_legacy_write_material(&self) {
+        self.writes.invalidate_all();
+    }
+
     pub(crate) fn invalidate(&self) {
         // A miss already fetching a key cannot publish to the new generation.
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -434,7 +438,7 @@ impl ObjectEncryptionService {
         key_id: &str,
         requester: Option<&str>,
         context: &ObjectEncryptionContext,
-    ) -> Result<BucketKeyWrite> {
+    ) -> Result<(DataKey, Vec<u8>, [u8; 12])> {
         if !self.supports_bucket_keys() {
             return Err(KmsError::invalid_operation("Bucket Keys require Vault Transit"));
         }
@@ -445,7 +449,7 @@ impl ObjectEncryptionService {
             && requester.is_some_and(|account| !account.is_empty())
         {
             let key_id = &key_id;
-            return writes
+            let write = writes
                 .reserve(&scope, &cache.generation, |previous| async move {
                     // Match the existing write permission check and obtain the version
                     // Vault uses for new writes, not just a successful decrypt.
@@ -464,9 +468,10 @@ impl ObjectEncryptionService {
                     let _ = previous;
                     Ok(OpenWriteKey::new(Arc::new(WriteCandidate::new(wrapped)), fresh, fresh_validated_at))
                 })
-                .await;
+                .await?;
+            return Ok((write.data_key, write.wrapped, write.nonce));
         }
-        let (data_key, wrapped, nonce) = cache
+        cache
             .reserve_write_key(&scope, || async {
                 let (data_key, wrapped) = self.create_data_key(&key_id, context).await?;
                 Ok(BucketKey {
@@ -475,12 +480,7 @@ impl ObjectEncryptionService {
                     wraps: AtomicU64::new(0),
                 })
             })
-            .await?;
-        Ok(BucketKeyWrite {
-            data_key,
-            wrapped,
-            nonce,
-        })
+            .await
     }
 
     /// Open a Vault-wrapped bucket key after the caller has authorized the

@@ -69,6 +69,7 @@ const METADATA_CAS_ATTEMPTS: u32 = 5;
 const TRANSIT_KEY_NOT_FOUND_MESSAGE: &str = "encryption key not found";
 
 const BUCKET_KEY_REOPEN_DEADLINE: Duration = Duration::from_millis(250);
+const METRIC_BUCKET_KEY_REOPEN_TIMEOUTS: &str = "rustfs_kms_bucket_key_reopen_timeouts_total";
 
 /// TTL bound on cached metadata records. This caps how long one node can keep
 /// acting on lifecycle state another node has since changed (disable,
@@ -470,6 +471,10 @@ impl VaultTransitKmsClient {
         let retry =
             RetryPolicy::for_backend(kms_config, "vault-transit", &config.address, config.namespace.as_deref(), "operations");
 
+        metrics::describe_counter!(
+            METRIC_BUCKET_KEY_REOPEN_TIMEOUTS,
+            "Vault Transit Bucket Key reopen deadlines exceeded, including time waiting for backend capacity"
+        );
         Ok(Self {
             credentials,
             metadata_kv_mount: config.metadata_kv_mount.clone(),
@@ -1790,7 +1795,10 @@ impl KmsBackend for VaultTransitKmsBackend {
             self.client.decrypt_with_mode(&request, TransitDecryptMode::BucketKeyReopen),
         )
         .await
-        .map_err(|_| KmsError::operation_timed_out("Vault Transit Bucket Key reopen deadline exceeded"))??;
+        .map_err(|_| {
+            metrics::counter!(METRIC_BUCKET_KEY_REOPEN_TIMEOUTS).increment(1);
+            KmsError::operation_timed_out("Vault Transit Bucket Key reopen deadline exceeded")
+        })??;
         Ok(plaintext)
     }
 
@@ -2057,6 +2065,8 @@ mod tests {
         DEFAULT_VAULT_TRANSIT_METADATA_KEY_PREFIX, DEFAULT_VAULT_TRANSIT_METADATA_KV_MOUNT, VaultAuthMethod, VaultTransitConfig,
     };
     use crate::types::KeyStatus;
+    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
     use vaultrs::api::transit::responses::{ReadKeyData, ReadKeyResponse};
 
     async fn scripted_client(responses: Vec<ScriptedResponse>) -> (ScriptedVault, VaultTransitKmsClient) {
@@ -3625,18 +3635,18 @@ mod tests {
         );
         let one = one.expect("first write key");
         let two = two.expect("second write key");
-        assert_eq!(one.wrapped, two.wrapped);
-        assert_ne!(one.nonce, two.nonce);
+        assert_eq!(one.1, two.1);
+        assert_ne!(one.2, two.2);
         for requester in ["alice", "alice", "bob"] {
             let data_key = service
-                .bucket_key_for_read("wired-key", Some(requester), &one.wrapped, &context)
+                .bucket_key_for_read("wired-key", Some(requester), &one.1, &context)
                 .await
                 .expect("read bucket key");
             assert_eq!(data_key.plaintext_key, [0x72; 32]);
         }
         assert!(
             service
-                .bucket_key_for_read("wrong-key", Some("alice"), &one.wrapped, &context)
+                .bucket_key_for_read("wrong-key", Some("alice"), &one.1, &context)
                 .await
                 .is_err()
         );
@@ -3660,13 +3670,16 @@ mod tests {
     #[tokio::test]
     async fn retained_bucket_key_rechecks_vault_and_shares_one_cold_read_unwrap() {
         let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
-        let plaintext = BASE64.encode_to_string([0x72; 32]);
         let (vault, client) = scripted_client(vec![
             ScriptedResponse::ok(metadata_read_data(&metadata)),
-            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-first" })),
-            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-refresh" })),
-            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
-            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+            ScriptedResponse::TransitEncrypt {
+                ciphertext: "vault:v1:fixture-first",
+            },
+            ScriptedResponse::TransitEncrypt {
+                ciphertext: "vault:v1:fixture-refresh",
+            },
+            ScriptedResponse::TransitDecrypt,
+            ScriptedResponse::TransitDecrypt,
             ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-write-only" })),
             ScriptedResponse::error(403, "permission denied"),
             ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v2:fixture-rotated" })),
@@ -3686,51 +3699,80 @@ mod tests {
         let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
             .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
 
-        let first = service
+        let (first_key, first_wrapped, first_nonce) = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("first write");
+        let first_dek = [0x31; 32];
+        let first_sealed = Aes256Gcm::new(&Key::<Aes256Gcm>::from(first_key.plaintext_key))
+            .encrypt(
+                &Nonce::from(first_nonce),
+                Payload {
+                    msg: &first_dek,
+                    aad: b"first-object",
+                },
+            )
+            .expect("seal the first object's data key");
+        drop(first_key);
+
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(30 * 60)).await;
         tokio::time::resume();
         cache.drop_open_write_material();
-        let next = service
+        let (next_key, next_wrapped, next_nonce) = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("revalidated write");
-        assert_eq!(first.wrapped, next.wrapped);
-        assert_ne!(first.nonce, next.nonce);
+        let next_dek = [0x32; 32];
+        let next_sealed = Aes256Gcm::new(&Key::<Aes256Gcm>::from(next_key.plaintext_key))
+            .encrypt(
+                &Nonce::from(next_nonce),
+                Payload {
+                    msg: &next_dek,
+                    aad: b"next-object",
+                },
+            )
+            .expect("seal the next object's data key");
+        drop(next_key);
+        assert_eq!(first_wrapped, next_wrapped);
+        assert_ne!(first_nonce, next_nonce);
         let write_requests = vault.requests();
         assert!(write_requests[2].contains("/transit/encrypt/"));
         assert!(write_requests[3].contains("/transit/decrypt/"));
 
-        for wrapped in [&first.wrapped, &next.wrapped] {
+        for (wrapped, nonce, sealed, expected_dek, aad) in [
+            (&first_wrapped, first_nonce, first_sealed, first_dek, b"first-object".as_slice()),
+            (&next_wrapped, next_nonce, next_sealed, next_dek, b"next-object".as_slice()),
+        ] {
             let read_key = service
                 .bucket_key_for_read("wired-key", Some("reader"), wrapped, &context)
                 .await
-                .expect("read object");
-            assert_eq!(read_key.plaintext_key, [0x72; 32]);
+                .expect("read parent key");
+            let dek = Aes256Gcm::new(&Key::<Aes256Gcm>::from(read_key.plaintext_key))
+                .decrypt(&Nonce::from(nonce), Payload { msg: &sealed, aad })
+                .expect("recover the object's data key from the cold read path");
+            assert!(dek == expected_dek, "read must recover the original data key");
         }
         let read_requests = vault.requests();
         assert_eq!(read_requests.len(), write_requests.len() + 1, "two objects should cause one cold unwrap");
         assert!(read_requests[4].contains("/transit/decrypt/"));
 
         cache.drop_open_write_material();
-        let fallback = service
+        let (_, fallback_wrapped, fallback_nonce) = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("a denied optional decrypt must preserve the successful new write");
-        let fallback_envelope: DataKeyEnvelope = serde_json::from_slice(&fallback.wrapped).expect("fresh key envelope");
+        let fallback_envelope: DataKeyEnvelope = serde_json::from_slice(&fallback_wrapped).expect("fresh key envelope");
         assert_eq!(fallback_envelope.encrypted_key, "vault:v1:fixture-write-only".as_bytes());
-        assert_eq!(fallback.nonce, [0; 12], "the fallback is a new Bucket Key, not the rejected candidate");
+        assert_eq!(fallback_nonce, [0; 12], "the fallback is a new Bucket Key, not the rejected candidate");
         assert_eq!(vault.requests().len(), 7);
 
         cache.drop_open_write_material();
-        let rotated = service
+        let (_, rotated_wrapped, _) = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("write with current version");
-        assert_ne!(rotated.wrapped, fallback.wrapped);
+        assert_ne!(rotated_wrapped, fallback_wrapped);
         cache.drop_open_write_material();
         assert!(
             service
@@ -3739,6 +3781,53 @@ mod tests {
                 .is_err()
         );
         assert_eq!(vault.requests().len(), 9, "a denied write must not try to reopen the previous key");
+    }
+
+    #[tokio::test]
+    async fn retained_bucket_keys_require_a_nonempty_write_requester() {
+        for requester in [None, Some("")] {
+            let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+            let (vault, client) = scripted_client(vec![
+                ScriptedResponse::ok(metadata_read_data(&metadata)),
+                ScriptedResponse::TransitEncrypt {
+                    ciphertext: "vault:v1:fixture-first",
+                },
+                ScriptedResponse::TransitEncrypt {
+                    ciphertext: "vault:v1:fixture-second",
+                },
+            ])
+            .await;
+            let manager = crate::KmsManager::new(
+                Arc::new(VaultTransitKmsBackend { client }),
+                KmsConfig {
+                    backend: crate::config::KmsBackend::VaultTransit,
+                    ..Default::default()
+                },
+            )
+            .with_retained_bucket_keys();
+            let cache = manager.bucket_keys().clone();
+            let service = crate::service::ObjectEncryptionService::new(manager);
+            let context = ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new());
+
+            let (_, first, _) = service
+                .bucket_key_for_write("wired-key", requester, &context)
+                .await
+                .expect("reserve the first write");
+            let (_, cached, _) = service
+                .bucket_key_for_write("wired-key", requester, &context)
+                .await
+                .expect("reuse the legacy write cache");
+            assert_eq!(first, cached);
+
+            // Simulate expiry in Moka without waiting 60 seconds of wall time.
+            cache.expire_legacy_write_material();
+            let (_, next, _) = service
+                .bucket_key_for_write("wired-key", requester, &context)
+                .await
+                .expect("reserve after the legacy window");
+            assert_ne!(first, next, "{requester:?} must not retain a parent");
+            assert_eq!(vault.requests()[1..], ["POST /v1/transit/encrypt/wired-key"; 2]);
+        }
     }
 
     #[tokio::test]
@@ -3766,9 +3855,22 @@ mod tests {
         assert_eq!(vault.requests().len(), 6, "optional decrypts still run only once");
     }
 
-    #[tokio::test]
-    async fn retained_bucket_key_hung_reopen_does_not_block_waiting_writes() {
-        assert_retained_bucket_key_reopen_fallback(ScriptedResponse::Stall).await;
+    #[test]
+    fn retained_bucket_key_hung_reopen_records_one_timeout_and_does_not_block_waiting_writes() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build fixture runtime")
+                .block_on(assert_retained_bucket_key_reopen_fallback(ScriptedResponse::Stall));
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().any(|(key, _, _, value)| {
+            key.key().name() == METRIC_BUCKET_KEY_REOPEN_TIMEOUTS && matches!(value, DebugValue::Counter(1))
+        }));
     }
 
     #[tokio::test]
@@ -3820,17 +3922,17 @@ mod tests {
         .expect("optional decrypt must not hold the write cohort for the normal Vault timeout");
         let one = one.expect("first waiting write");
         let two = two.expect("second waiting write");
-        let envelope: DataKeyEnvelope = serde_json::from_slice(&one.wrapped).expect("fresh key envelope");
+        let envelope: DataKeyEnvelope = serde_json::from_slice(&one.1).expect("fresh key envelope");
         assert_eq!(envelope.encrypted_key, b"vault:v1:fixture-refresh");
-        assert_eq!(one.wrapped, two.wrapped, "the write cohort shares the fresh key");
-        assert_ne!(one.nonce, two.nonce);
+        assert_eq!(one.1, two.1, "the write cohort shares the fresh key");
+        assert_ne!(one.2, two.2);
         let requests = vault.requests();
         assert_eq!(requests.len(), 4, "{requests:?}");
         assert_eq!(requests[2], "POST /v1/transit/encrypt/wired-key");
         assert_eq!(requests[3], "POST /v1/transit/decrypt/wired-key");
 
         let read = service
-            .bucket_key_for_read("wired-key", Some("reader"), &first.wrapped, &context)
+            .bucket_key_for_read("wired-key", Some("reader"), &first.1, &context)
             .await
             .expect("required decrypt still retries a transient read failure");
         assert_eq!(read.plaintext_key, [0x72; 32]);
@@ -3865,7 +3967,7 @@ mod tests {
             .bucket_key_for_write("wired-key", Some("alice"), &context)
             .await
             .expect("write key")
-            .wrapped;
+            .1;
         let mut cache = crate::BucketKeyRewrapCache::default();
         let first = service
             .rewrap_bucket_key(&wrapped, &context, &mut cache)

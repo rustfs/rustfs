@@ -69,7 +69,7 @@ pub mod audit;
 pub mod backends;
 pub mod backup;
 mod bucket_key;
-pub use bucket_key::{BucketKeyRewrapCache, BucketKeyWrite};
+pub use bucket_key::BucketKeyRewrapCache;
 mod cache;
 pub mod config;
 pub mod config_secret;
