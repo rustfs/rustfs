@@ -121,6 +121,84 @@
           "default": { "$ref": "#/components/responses/Error" }
         }
       }
+    },
+    "/cluster": {
+      "get": {
+        "operationId": "GetCluster",
+        "description": "Requires admin:ServerInfo. Read deployment identity and topology. Only a node with a known process generation carries a node etag.",
+        "responses": {
+          "200": {
+            "description": "Deployment and configured node references",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Cluster" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/storage": {
+      "get": {
+        "operationId": "GetStorage",
+        "description": "Requires admin:StorageInfo. Capacity covers the configured data slots. Partial measurements are not cluster totals and unknown values are omitted.",
+        "responses": {
+          "200": {
+            "description": "Storage capacity, erasure layout and disk counts",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Storage" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/clusterSnapshot": {
+      "get": {
+        "operationId": "GetClusterSnapshot",
+        "description": "Defaults to system. Repeated sections require CLUSTER_SECTIONS. Each requested section uses its direct method's permissions. A response includes only available sections. When none is available, all disabled returns 404, all enabled sections denied returns 403 and an unavailable or unmeasured section returns 503.",
+        "parameters": [{
+          "name": "sections", "in": "query", "style": "form", "explode": true,
+          "schema": {"type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 3, "items": {"type": "string", "enum": ["system","usage","storage"]}, "default": ["system"]}
+        }],
+        "responses": {
+          "200": {
+            "description": "One or more independently authorized observations",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClusterSnapshot" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/dataUsage": {
+      "get": {
+        "operationId": "GetDataUsage",
+        "description": "Reads persisted object usage. Requires admin:DataUsageInfo or the existing s3:ListBucket inventory grant. List-only callers see authorized, non-vector buckets only. Does not enumerate objects.",
+        "responses": {
+          "200": {
+            "description": "Measured totals in the caller's visible namespace. Missing measurements are omitted.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DataUsage" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/healthReport": {
+      "get": {
+        "operationId": "GetHealthReport",
+        "description": "Requires admin:OBDInfo. Checks only the receiving node. This report does not determine cluster readiness.",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "description": "NODE checks local storage and host memory. STORAGE checks local storage only.",
+            "schema": { "type": "string", "enum": ["NODE", "STORAGE"], "default": "NODE" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Diagnostic findings without addresses, paths or host identifiers. Unavailable probes return UNKNOWN.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthReport" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
     }
   },
   "components": {
@@ -336,6 +414,132 @@
           "currentVersion": { "type": "string", "minLength": 1 },
           "availableVersion": { "type": "string", "minLength": 1, "description": "Only present if the cached check found a newer version." },
           "checkTime": { "type": "string", "format": "date-time", "description": "UTC time of the last successful check. Absent if no result has been cached." }
+        }
+      },
+      "ResourceRef": {
+        "type":"object", "required":["name"],
+        "properties":{"name":{"type":"string","minLength":1},"etag":{"$ref":"#/components/schemas/Etag"}}
+      },
+      "Cluster": {
+        "type":"object","required":["name","deploymentId","version","state","nodes","etag"],
+        "properties":{
+          "name":{"type":"string","const":"cluster"},
+          "deploymentId":{"type":"string","format":"uuid"},
+          "version":{"type":"string","description":"Version of the serving node."},
+          "state":{"type":"string","enum":["ONLINE","DEGRADED","UNKNOWN"]},
+          "nodes":{"type":"array","items":{"$ref":"#/components/schemas/ResourceRef"}},
+          "etag":{"$ref":"#/components/schemas/Etag"}
+        }
+      },
+      "SectionStatus": {
+        "type":"object","required":["state"],
+        "properties":{
+          "state":{"type":"string","enum":["AVAILABLE","NOT_CONFIGURED","PERMISSION_DENIED","UNAVAILABLE","UNSUPPORTED","UNKNOWN"]},
+          "sampleTime":{"type":"string","format":"date-time"},
+          "etag":{"$ref":"#/components/schemas/Etag"},
+          "stale":{"type":"boolean"},
+          "reason":{"type":"string"},
+          "canEdit":{"type":"boolean"}
+        }
+      },
+      "ClusterSnapshot": {
+        "type":"object","required":["name","sampleTime","partial"],
+        "properties":{
+          "name":{"type":"string","const":"clusterSnapshot"},
+          "sampleTime":{"type":"string","format":"date-time"},
+          "partial":{"type":"boolean"},
+          "unreachable":{"type":"array","items":{"type":"string"}},
+          "systemStatus":{"$ref":"#/components/schemas/SectionStatus"},
+          "system":{"$ref":"#/components/schemas/Cluster"},
+          "inventory":{"type":"array","items":{"$ref":"#/components/schemas/NodeSample"}},
+          "storageStatus":{"$ref":"#/components/schemas/SectionStatus"},
+          "storage":{"$ref":"#/components/schemas/Storage"},
+          "usageStatus":{"$ref":"#/components/schemas/SectionStatus"},
+          "usage":{"$ref":"#/components/schemas/DataUsage"}
+        }
+      },
+      "Storage": {
+        "type":"object","required":["name","onlineDisks","offlineDisks","unknownDisks","totalCapacityStatus","usedFreeCapacityStatus","backendType","totalDrivesPerSet","totalSets"],
+        "properties":{
+          "name":{"type":"string","const":"storage"},
+          "totalBytes":{"$ref":"#/components/schemas/StorageBytes"},
+          "usedBytes":{"$ref":"#/components/schemas/StorageBytes"},
+          "freeBytes":{"$ref":"#/components/schemas/StorageBytes"},
+          "totalCapacityStatus":{"$ref":"#/components/schemas/CapacityObservationStatus"},
+          "usedFreeCapacityStatus":{"$ref":"#/components/schemas/CapacityObservationStatus"},
+          "onlineDisks":{"type":"integer","minimum":0},
+          "offlineDisks":{"type":"integer","minimum":0},
+          "unknownDisks":{"type":"integer","minimum":0},
+          "backendType":{"type":"string","enum":["ERASURE","FS","UNKNOWN"]},
+          "standardSCParity":{"type":"integer","minimum":0},
+          "rrSCParity":{"type":"integer","minimum":0},
+          "totalDrivesPerSet":{"type":"array","items":{"type":"integer","minimum":1}},
+          "totalSets":{"type":"array","items":{"type":"integer","minimum":1}}
+        }
+      },
+      "StorageBytes":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+      "CapacityObservationStatus":{"type":"string","enum":["LIVE","CACHED","PARTIAL","UNKNOWN"]},
+      "NodeSample": {
+        "type":"object","required":["node","endpoint","state"],
+        "properties":{
+          "node":{"type":"string","pattern":"^nodes/[^/]+$"},
+          "endpoint":{"type":"string","description":"Configured node authority, or local for a filesystem-only topology."},
+          "state":{"type":"string","enum":["ONLINE","OFFLINE","UNKNOWN"]},
+          "version":{"type":"string"},
+          "uptime":{"type":"string","pattern":"^[0-9]+s$"},
+          "onlineDisks":{"type":"integer","minimum":0},
+          "offlineDisks":{"type":"integer","minimum":0},
+          "drives":{"type":"array","items":{"$ref":"#/components/schemas/DriveSample"}}
+        }
+      },
+      "DriveSample":{
+        "type":"object","required":["state"],
+        "description":"No path or raw disk UUID. Byte counts require both system and storage.",
+        "properties":{
+          "id":{"type":"string"},
+          "state":{"type":"string","enum":["ONLINE","OFFLINE","UNKNOWN"]},
+          "healing":{"type":"boolean"},
+          "rootDisk":{"type":"boolean"},
+          "capacityObservationSource":{"type":"string","enum":["live_probe","snapshot"]},
+          "totalBytes":{"$ref":"#/components/schemas/StorageBytes"},
+          "usedBytes":{"$ref":"#/components/schemas/StorageBytes"},
+          "freeBytes":{"$ref":"#/components/schemas/StorageBytes"}
+        }
+      },
+      "DataUsage": {
+        "type": "object",
+        "required": ["name", "partial"],
+        "properties": {
+          "name": { "type": "string", "const": "dataUsage" },
+          "partial": { "type": "boolean", "description": "True when coverage is incomplete, an earlier measurement is carried forward, or no measurement is available." },
+          "sampleTime": { "type": "string", "format": "date-time", "description": "Oldest included measurement time, using publication time for legacy rows only for global readers. Omitted when any scoped row lacks a timestamp." },
+          "currentBuckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "Current authorized bucket count, omitted when namespace coverage is uncertain." },
+          "measuredBuckets": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$", "description": "Number of authorized, current bucket instances contributing measurements." },
+          "objects": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "usedBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "Logical object bytes, excluding reservations and physical drive overhead." },
+          "converged": { "type": "boolean", "description": "Omitted when convergence cannot be established for this scope." }
+        }
+      },
+      "HealthReport": {
+        "type": "object",
+        "required": ["name", "state", "checks"],
+        "properties": {
+          "name": { "type": "string", "const": "healthReport" },
+          "state": { "type": "string", "enum": ["HEALTHY", "DEGRADED", "UNKNOWN"] },
+          "checks": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/Finding" }
+          }
+        }
+      },
+      "Finding": {
+        "type": "object",
+        "required": ["field", "reason"],
+        "properties": {
+          "field": { "type": "string" },
+          "reason": { "type": "string" },
+          "message": { "type": "string" }
         }
       },
       "ErrorEnvelope": {

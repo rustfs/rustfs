@@ -160,11 +160,17 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetBucketQuotaStats",
             "GetRuntimeCapabilities",
             "GetReleaseInfo",
+            "GetCluster",
+            "GetStorage",
+            "GetClusterSnapshot",
+            "GetDataUsage",
+            "GetHealthReport",
         ] {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
         assert_eq!(methods.iter().any(|m| m == "GetKvOverview"), cfg!(feature = "bucket-engines"));
-        assert_eq!(methods.len(), 7 + usize::from(cfg!(feature = "bucket-engines")));
+        assert_eq!(methods.len(), 12 + usize::from(cfg!(feature = "bucket-engines")));
+        assert_eq!(capabilities["features"], json!(["CLUSTER_SECTIONS"]));
         assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
 
         let account = v5_json(get(READER, ACCOUNT, "view=BASIC").await, StatusCode::OK);

@@ -522,6 +522,10 @@ pub(crate) struct UsageSnapshotAccess<S: Store> {
 }
 
 impl<S: Store> UsageSnapshotAccess<S> {
+    pub(crate) fn is_global(&self) -> bool {
+        self.global
+    }
+
     async fn for_iam(req: &AdminRequest, iam: Arc<IamSys<S>>, cred: Credentials, owner: bool) -> S3Result<Self> {
         let mut access = Self {
             iam,

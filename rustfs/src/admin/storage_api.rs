@@ -1081,6 +1081,7 @@ pub(crate) mod cluster {
     pub(crate) type NotificationPeerErr = super::ecstore_notification::NotificationPeerErr;
 
     pub(crate) use crate::storage::storage_api::ecstore_admin::get_online_offline_disks_stats;
+    pub(crate) use crate::storage::storage_api::ecstore_cluster::ClusterControlPlane;
 
     pub(crate) use super::ecstore_cluster::{
         ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage, ClusterLocalNodeStorageSnapshot,

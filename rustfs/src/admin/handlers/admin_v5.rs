@@ -5,10 +5,13 @@
 
 use super::{
     account::GetAccountV5Handler,
+    cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
+    health_report_v5::GetHealthReportV5Handler,
     kv_overview::GetKvOverviewV5Handler,
     quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     storage_units::GetStorageUnitsV5Handler,
+    usage_v5::GetDataUsageV5Handler,
 };
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -48,7 +51,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/runtimeCapabilities",
         AdminOperation(&GetRuntimeCapabilitiesV5Handler),
     )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/releaseInfo", AdminOperation(&GetReleaseInfoV5Handler))
+    router.insert(Method::GET, "/rustfs/admin/v5/releaseInfo", AdminOperation(&GetReleaseInfoV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/cluster", AdminOperation(&GetClusterV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/storage", AdminOperation(&GetStorageV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/clusterSnapshot",
+        AdminOperation(&GetClusterSnapshotV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/dataUsage", AdminOperation(&GetDataUsageV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/healthReport", AdminOperation(&GetHealthReportV5Handler))
 }
 
 struct GetApiCapabilitiesHandler;
@@ -131,10 +143,19 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetBucketQuotaStats",
         "GetRuntimeCapabilities",
         "GetReleaseInfo",
+        "GetCluster",
+        "GetStorage",
+        "GetClusterSnapshot",
+        "GetDataUsage",
+        "GetHealthReport",
     ];
+    let supports_section = ["GetCluster", "GetStorage", "GetDataUsage"]
+        .iter()
+        .any(|name| !disabled.iter().any(|disabled| disabled == name));
     let enabled: Vec<_> = methods
         .into_iter()
         .filter(|name| *name != "GetKvOverview" || cfg!(feature = "bucket-engines"))
+        .filter(|name| *name != "GetClusterSnapshot" || supports_section)
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect();
     let mut views = Vec::new();
@@ -144,12 +165,16 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     if enabled.contains(&"GetAccount") {
         views.push(json!({"method": "GetAccount", "views": ["BASIC"]}));
     }
-    json!({
+    let mut result = json!({
         "name": "apiCapabilities",
         "apiVersion": "v5",
         "methods": enabled,
         "supportedViews": views
-    })
+    });
+    if enabled.contains(&"GetClusterSnapshot") {
+        result["features"] = json!(["CLUSTER_SECTIONS"]);
+    }
+    result
 }
 
 #[async_trait::async_trait]
@@ -200,6 +225,25 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn disabling_the_snapshot_or_every_section_removes_the_aggregate_feature() {
+        for disabled in [
+            vec!["GetClusterSnapshot".to_owned()],
+            vec!["GetCluster".to_owned(), "GetStorage".to_owned(), "GetDataUsage".to_owned()],
+        ] {
+            let advertised = capabilities(true, &disabled);
+            assert!(
+                !advertised["methods"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m == "GetClusterSnapshot")
+            );
+            assert!(advertised.get("features").is_none());
+        }
+        assert_eq!(capabilities(true, &["GetCluster".to_owned()])["features"], json!(["CLUSTER_SECTIONS"]));
     }
 
     #[test]

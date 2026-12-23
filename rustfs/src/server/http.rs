@@ -5750,6 +5750,8 @@ mod tests {
 
         #[path = "../admin_v5.rs"]
         mod admin_v5;
+        #[path = "../admin_v5_cluster.rs"]
+        mod admin_v5_cluster;
         #[cfg(feature = "bucket-engines")]
         #[path = "../admin_v5_kv.rs"]
         mod admin_v5_kv;
@@ -5757,6 +5759,8 @@ mod tests {
         mod admin_v5_quota_stats;
         #[path = "../admin_v5_runtime.rs"]
         mod admin_v5_runtime;
+        #[path = "../admin_v5_usage.rs"]
+        mod admin_v5_usage;
         #[path = "control_plane_tests.rs"]
         mod control_plane_tests;
         #[path = "metadata_route_parity_tests.rs"]
