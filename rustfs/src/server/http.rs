@@ -6007,7 +6007,7 @@ mod tests {
                                 new.2,
                                 serde_json::json!({"error": {
                                     "code": 400, "type": "BadRequestException",
-                                    "message": "The authorization header is malformed; the region is wrong."
+                                    "message": "The signing scope does not match the request."
                                 }}),
                                 "native duplicate complete JSON {key}"
                             );

@@ -422,10 +422,11 @@ where
 mod tests {
     use super::{TargetPluginDescriptor, TargetPluginRegistry};
     use crate::TargetError;
+    use crate::catalog::builtin::{builtin_audit_target_descriptors, builtin_notify_target_descriptors};
     use crate::runtime::adapter::BuiltinPluginRuntimeAdapter;
     use crate::testkit::MockTarget;
-    use rustfs_config::ENABLE_KEY;
     use rustfs_config::server_config::{Config, KVS};
+    use rustfs_config::{ENABLE_KEY, MQTT_BROKER, MQTT_TOPIC};
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -568,5 +569,45 @@ mod tests {
         assert!(!failure.contains("/private/hook"), "endpoint path must be redacted: {failure}");
         assert!(!failure.contains("hunter2"), "endpoint query must be redacted: {failure}");
         assert!(!failure.contains("hook-secret-token"), "auth token must be redacted: {failure}");
+    }
+
+    #[tokio::test]
+    async fn startup_target_creation_rejects_private_non_http_endpoint() {
+        for (descriptors, route_prefix, section, target_id) in [
+            (
+                builtin_notify_target_descriptors::<serde_json::Value>(),
+                "notify_",
+                "notify_mqtt",
+                "egress-private-notify",
+            ),
+            (
+                builtin_audit_target_descriptors::<serde_json::Value>(),
+                "audit_",
+                "audit_mqtt",
+                "egress-private-audit",
+            ),
+        ] {
+            let mut registry = TargetPluginRegistry::new();
+            for descriptor in descriptors {
+                registry.register(descriptor.plugin().clone());
+            }
+            let mut config = Config(HashMap::new());
+            let mut target = KVS::new();
+            target.insert(ENABLE_KEY.to_string(), "on".to_string());
+            target.insert(MQTT_BROKER.to_string(), "mqtt://2852039166:1883".to_string());
+            target.insert(MQTT_TOPIC.to_string(), "events".to_string());
+            config
+                .0
+                .insert(section.to_string(), HashMap::from([(target_id.to_string(), target)]));
+
+            let (targets, failures) = registry
+                .create_dormant_targets_from_config(&config, route_prefix)
+                .await
+                .expect("target creation failures must be reported per instance");
+            assert!(targets.is_empty(), "{section} private target must not be created");
+            assert_eq!(failures.len(), 1, "{section} failure summary: {failures:?}");
+            assert!(failures[0].contains(target_id), "unexpected failure summary: {}", failures[0]);
+            assert!(failures[0].contains("metadata endpoint"), "unexpected failure summary: {}", failures[0]);
+        }
     }
 }

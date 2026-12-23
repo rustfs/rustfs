@@ -427,7 +427,7 @@ fn assume_role_response_xml(credentials: &rustfs_credentials::Credentials, expir
 ///
 /// Namespaced with the `x-rustfs-` prefix so it cannot collide with an OIDC
 /// claim of the same name arriving from an identity provider.
-pub(crate) const MFA_VERIFIED_CLAIM: &str = "x-rustfs-mfa-verified";
+pub(crate) use rustfs_policy::policy::variables::MFA_VERIFIED_CLAIM;
 
 /// Require and verify a second factor when `access_key` has one enrolled.
 ///

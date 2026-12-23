@@ -53,6 +53,9 @@ use rustfs_gateway_core::registry::{HandlerDeadlineClass, OperationSpec};
 use rustfs_gateway_core::route::{FormClaim, ShadowingDecl};
 use rustfs_gateway_core::{DerivedResourceError, NoDerived};
 use rustfs_gateway_dialect_rustfs_admin::native::extensions::control_plane;
+// Keep codec-only operations out of the grouped `ops::{...}` import: the pinned gateway
+// admin-route inventory collector reads that group as the borrowed control-plane table.
+use rustfs_gateway_dialect_rustfs_admin::ops::sts_form_post::StsFormPost;
 use rustfs_gateway_dialect_rustfs_admin::ops::{
     check_replication::CheckReplication, get_replication_metrics::GetReplicationMetrics,
     get_replication_metrics_v2::GetReplicationMetricsV2, get_replication_reset_status::GetReplicationResetStatus,
@@ -209,8 +212,9 @@ impl Operation for StsForm {
 
 impl OperationCodec for StsForm {
     const REQUEST_BODY: RequestBodyMode = RequestBodyMode::Full;
-    fn decode(_request: &MetaView<'_>, body: RequestBody) -> Result<Bytes, CodecError> {
-        admin::buffered(body)
+    fn decode(request: &MetaView<'_>, body: RequestBody) -> Result<Bytes, CodecError> {
+        // Bind the action to the verified authentication location before dispatch (ADR-0044).
+        StsFormPost::decode(request, body)
     }
     fn encode(output: WireResponse, _request: &MetaView<'_>, status: u16) -> Result<EncodedResponse, CodecError> {
         admin::encode(output, status)
@@ -599,6 +603,7 @@ impl Admission {
             .server_extensions()
             .get::<ClaimedHead>()
             .ok_or_else(|| handler_error(s3_error!(InternalError, "the claimed request head was not attached")))?;
+        super::compatibility::observe(context, Some(head.uri.path()));
         let signed = request.identity.is_some() && !head.repeated_authorization;
         self.router
             .admit(&head.method, &head.uri, &head.headers, signed)

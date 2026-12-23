@@ -6446,6 +6446,66 @@ mod decommission_lock_order_tests {
 
     #[test]
     #[serial_test::serial]
+    fn decommission_multipart_blocked_persists_failure_after_moving_ordinary_objects() {
+        run_large_stack_async_test("decommission-multipart-blocked", || async {
+            let (_temp_dirs, store, peer) =
+                crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+            let bucket = test_bucket("multipart-blocked");
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create the source bucket");
+            let body = b"ordinary object";
+            put_source_object(&store, &bucket, "ordinary.bin", body.to_vec()).await;
+            let opts = ObjectOptions {
+                expected_bucket_incarnation_id: Some(
+                    store.bucket_incarnation_id(&bucket).await.expect("load bucket incarnation"),
+                ),
+                ..Default::default()
+            };
+            let pending = new_multipart_upload(&store, 0, &bucket, "pending.bin", opts.clone())
+                .await
+                .expect("leave an unresolved upload on the source");
+            start_routine_decommission_with_capacity(&store, &bucket, multipart_null_version_capacity(), 0).await;
+            tokio::time::timeout(Duration::from_secs(90), run_resumed_decommission_routine(&store))
+                .await
+                .expect("the worker must finish even though the upload remains open");
+
+            assert!(store.decommission_cancelers.read().await[0].is_none());
+            reload_persisted_pool_meta(&peer).await;
+            let persisted = peer.pool_meta.read().await;
+            let info = decommission_info(&persisted);
+            assert!(info.failed && !info.canceled && !info.complete && info.start_time.is_none());
+            assert!(persisted.return_resumable_pools().is_empty(), "a restart must skip the failed pool");
+            drop(persisted);
+            assert!(info.decommissioned_buckets.contains(&bucket) && info.queued_buckets.is_empty());
+            assert_eq!(info.items_decommission_failed, 0, "the open upload is not a failed copy");
+            let reservation = info.capacity_reservation.expect("retain the released reservation");
+            assert!(reservation.released_at.is_some());
+            assert_eq!(reservation.release_reason.as_deref(), Some("failed"));
+
+            assert!(exact_versions(&store, 0, &bucket, "ordinary.bin").await.is_empty());
+            let mut reader = store.pools[1]
+                .get_object_reader(&bucket, "ordinary.bin", None, HeaderMap::new(), &ObjectOptions::default())
+                .await
+                .expect("the ordinary object must reach the target before the final check");
+            let mut migrated = Vec::new();
+            reader
+                .stream
+                .read_to_end(&mut migrated)
+                .await
+                .expect("read the migrated object");
+            assert_eq!(migrated, body.as_slice());
+            let opts = multipart_options(&store, &bucket, opts).await;
+            store.pools[0]
+                .get_multipart_info(&bucket, "pending.bin", &pending.upload_id, &opts)
+                .await
+                .expect("retirement must preserve the pending upload for the operator");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn decommission_canceled_last_multipart_copy_replays_without_failed_progress() {
         run_large_stack_current_thread_async_test("canceled-last-multipart-copy", || async {
             let (_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;

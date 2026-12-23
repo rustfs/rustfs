@@ -4404,6 +4404,17 @@ pub(crate) mod legacy_condition_oracle {
         args.insert("CurrentTime".to_owned(), vec![curr_time.format(&Rfc3339).unwrap_or_default()]);
         args.insert("EpochTime".to_owned(), vec![epoch_time.to_string()]);
         args.insert("SecureTransport".to_owned(), vec![is_tls.to_string()]);
+        args.insert(
+            "MultiFactorAuthPresent".to_owned(),
+            vec![
+                (cred.is_temp()
+                    && !cred.is_service_account()
+                    && claims
+                        .as_ref()
+                        .is_some_and(rustfs_policy::policy::variables::multi_factor_auth_present))
+                .to_string(),
+            ],
+        );
         args.insert("SourceIp".to_owned(), vec![source_ip]);
 
         // Add user agent and referer

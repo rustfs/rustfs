@@ -23,7 +23,7 @@ use crate::{
     cache::{Cache, CacheEntity},
     error::{is_err_no_such_policy, is_err_no_such_user},
     keyring,
-    manager::{extract_jwt_claims, extract_jwt_claims_allow_missing_exp, get_default_policies},
+    manager::{extract_jwt_claims, extract_jwt_claims_allow_expired, get_default_policies},
     root_credentials,
 };
 use arc_swap::ArcSwap;
@@ -950,7 +950,10 @@ impl ObjectStore {
                 }
             })?;
 
-        if u.credentials.is_expired() {
+        // Expired service accounts remain stored so they can be inspected,
+        // repaired, or renewed; request authentication still rejects them
+        // through `Credentials::is_valid`. Temporary identities are purged.
+        if user_type != UserType::Svc && u.credentials.is_expired() {
             let _ = self.delete_iam_config(get_user_identity_path(name, user_type)).await;
             let _ = self.delete_iam_config(get_mapped_policy_path(name, user_type, false)).await;
             warn!(name = %MaskedAccessKey(name), user_type = ?user_type, "IAM user identity expired and was removed");
@@ -962,18 +965,21 @@ impl ObjectStore {
         }
 
         if !u.credentials.session_token.is_empty() {
-            let claims_result = if user_type == UserType::Svc && u.credentials.expiration.is_none() {
-                extract_jwt_claims_allow_missing_exp(&u)
+            let claims_result = if user_type == UserType::Svc {
+                extract_jwt_claims_allow_expired(&u)
             } else {
                 extract_jwt_claims(&u)
             };
 
             match claims_result {
                 Ok(claims) => {
+                    if user_type == UserType::Svc {
+                        crate::manager::hydrate_expiration_from_claims(&mut u.credentials, &claims);
+                    }
                     u.credentials.claims = Some(claims);
                 }
                 Err(err) => {
-                    if u.credentials.is_temp() {
+                    if user_type != UserType::Svc && u.credentials.is_temp() {
                         let _ = self.delete_iam_config(get_user_identity_path(name, user_type)).await;
                         let _ = self.delete_iam_config(get_mapped_policy_path(name, user_type, false)).await;
                     }
@@ -1300,8 +1306,14 @@ impl Store for ObjectStore {
         if identity.credentials.access_key.is_empty() {
             identity.credentials.access_key = name.to_owned();
         }
-        if identity.credentials.claims.is_none() && !identity.credentials.session_token.is_empty() {
-            identity.credentials.claims = Some(extract_jwt_claims_allow_missing_exp(&identity)?);
+        let claims = match identity.credentials.claims.take() {
+            Some(claims) => Some(claims),
+            None if !identity.credentials.session_token.is_empty() => Some(extract_jwt_claims_allow_expired(&identity)?),
+            None => None,
+        };
+        if let Some(claims) = claims {
+            crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
+            identity.credentials.claims = Some(claims);
         }
         let claim_parent_matches = identity
             .credentials
@@ -2864,6 +2876,182 @@ mod tests {
             claims: None,
             ..Default::default()
         })
+    }
+
+    fn test_expired_service_account_identity(
+        access_key: &str,
+        parent_user: &str,
+        secret_key: &str,
+        expired_at: time::OffsetDateTime,
+        stored_expiration: Option<time::OffsetDateTime>,
+    ) -> crate::store::UserIdentity {
+        let claims = std::collections::HashMap::from([
+            ("accessKey".to_owned(), serde_json::Value::String(access_key.to_owned())),
+            ("parent".to_owned(), serde_json::Value::String(parent_user.to_owned())),
+            ("exp".to_owned(), serde_json::Value::from(expired_at.unix_timestamp())),
+            (
+                rustfs_policy::policy::iam_policy_claim_name_sa(),
+                serde_json::Value::String(rustfs_credentials::INHERITED_POLICY_TYPE.to_owned()),
+            ),
+        ]);
+        let session_token = rustfs_policy::auth::jwt_sign(&claims, secret_key).expect("sign expired service account token");
+        crate::store::UserIdentity::new(Credentials {
+            access_key: access_key.to_owned(),
+            secret_key: secret_key.to_owned(),
+            session_token,
+            expiration: stored_expiration,
+            parent_user: parent_user.to_owned(),
+            status: rustfs_policy::auth::ACCOUNT_ON.to_owned(),
+            claims: None,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn expired_service_account_survives_reload_and_peer_notification() {
+        use crate::manager::IamCache;
+        use crate::store::{MappedPolicy, Store, UserType};
+        use crate::sys::IamSys;
+        use std::collections::HashMap;
+
+        let _credentials = test_cred();
+        let temp = tempfile::tempdir().expect("expired service account fixture directory");
+        let env = Box::pin(
+            rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(temp.path())
+                .init_bucket_metadata(false)
+                .build(),
+        )
+        .await;
+        let store = ObjectStore::new(env.ecstore.clone());
+        store
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *super::IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format config");
+        let access_key = "sa-expired-reload";
+        let legacy_access_key = "sa-expired-legacy-no-expiration";
+        let expired_at = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+        store
+            .save_user_identity(
+                access_key,
+                UserType::Svc,
+                test_expired_service_account_identity(
+                    access_key,
+                    "alice",
+                    "expiredServiceSecret123",
+                    expired_at,
+                    Some(expired_at),
+                ),
+                None,
+            )
+            .await
+            .expect("persist expired service account");
+        store
+            .save_user_identity(
+                legacy_access_key,
+                UserType::Svc,
+                test_expired_service_account_identity(
+                    legacy_access_key,
+                    "alice",
+                    "expiredLegacyServiceSecret123",
+                    expired_at,
+                    None,
+                ),
+                None,
+            )
+            .await
+            .expect("persist legacy service account without stored expiration");
+        store
+            .save_mapped_policy(access_key, UserType::Svc, false, MappedPolicy::new("readonly"), None)
+            .await
+            .expect("persist expired service account policy");
+
+        let loaded = store
+            .load_user_identity(access_key, UserType::Svc)
+            .await
+            .expect("expired service account identity should load");
+        assert_eq!(loaded.credentials.expiration, Some(expired_at));
+        assert_eq!(
+            loaded
+                .credentials
+                .claims
+                .as_ref()
+                .and_then(|claims| claims.get("parent"))
+                .and_then(|parent| parent.as_str()),
+            Some("alice")
+        );
+        let loaded_legacy = store
+            .load_user_identity(legacy_access_key, UserType::Svc)
+            .await
+            .expect("legacy expired service account identity should load");
+        assert_eq!(
+            loaded_legacy
+                .credentials
+                .expiration
+                .map(|expiration| expiration.unix_timestamp()),
+            Some(expired_at.unix_timestamp()),
+            "the verified token exp backfills the missing stored expiration"
+        );
+        let (revision_identity, _) = store
+            .service_account_revision(access_key)
+            .await
+            .expect("expired service account revision should load")
+            .expect("expired service account should exist");
+        assert_eq!(revision_identity.credentials.expiration, Some(expired_at));
+
+        let iam = temp_env::async_with_vars([("RUSTFS_SKIP_BACKGROUND_TASK", Some("1"))], async {
+            let cache = IamCache::new(store.clone()).await.expect("initialize IAM cache");
+            IamSys::new(cache)
+        })
+        .await;
+        assert!(
+            iam.get_user(access_key).await.is_some(),
+            "initial load_all must retain the expired service account"
+        );
+        let (legacy_cached, legacy_valid) = iam
+            .check_key(legacy_access_key)
+            .await
+            .expect("legacy expired service account key lookup should resolve");
+        assert!(legacy_cached.is_some());
+        assert!(
+            !legacy_valid,
+            "a legacy service account with no stored expiration must fail key validation when its signed token exp is past"
+        );
+        iam.load_service_account(access_key)
+            .await
+            .expect("peer notification reload should retain the expired service account");
+        let (cached, valid) = iam
+            .check_key(access_key)
+            .await
+            .expect("expired service account key lookup should resolve");
+        assert!(cached.is_some());
+        assert!(!valid, "retained expired service account must fail key validation");
+        assert!(
+            iam.get_service_account(access_key).await.is_ok(),
+            "retained expired service account must remain inspectable"
+        );
+        assert!(
+            store
+                .service_account_revision(access_key)
+                .await
+                .expect("check retained revision")
+                .is_some(),
+            "reload and notification must not delete the stored service account"
+        );
+        let mut policies = HashMap::new();
+        store
+            .load_mapped_policy(access_key, UserType::Svc, false, &mut policies)
+            .await
+            .expect("expired service account policy must survive reload");
+        assert_eq!(policies[access_key].policies, "readonly");
+
+        let cache = crate::cache::Cache::default();
+        store.load_all(&cache).await.expect("load_all expired service account");
+        assert!(
+            cache.snapshot().users.contains_key(access_key),
+            "load_all must retain expired service accounts"
+        );
     }
 
     #[tokio::test]
