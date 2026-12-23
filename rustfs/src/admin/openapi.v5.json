@@ -199,6 +199,48 @@
           "default": { "$ref": "#/components/responses/Error" }
         }
       }
+    },
+    "/bucketSummaries": {
+      "get": {
+        "operationId": "ListBucketSummaries",
+        "description": "Requires s3:ListAllMyBuckets. Canonical vector storage buckets are excluded. Each field is independently authorized for the requested page. FULL reads s3:GetBucketPolicyStatus and admin:DataUsageInfo or s3:ListBucket. CATALOG reads admin:GetTableBucket.",
+        "parameters": [
+          { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["BASIC", "FULL", "CATALOG"], "default": "FULL" } },
+          { "name": "filter", "in": "query", "description": "A single bucket : \"substring\" (case insensitive), bucket = \"exact-name\" or name = \"buckets/exact-name\" comparison.", "schema": { "type": "string" } },
+          { "name": "orderBy", "in": "query", "description": "Sort by name, bucket, or createTime, optionally followed by asc or desc. Creation time ties are ordered by name ascending.", "schema": { "type": "string", "pattern": "^(name|bucket|createTime)( (asc|desc))?$", "default": "name" } },
+          { "name": "pageSize", "in": "query", "description": "Zero or omitted selects 50. Values above 500 are limited to 500.", "schema": { "type": "integer", "minimum": 0, "default": 50 } },
+          { "name": "pageToken", "in": "query", "description": "Opaque token from the previous page. Page size may change.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of visible buckets, with only the requested sections.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ListBucketSummariesResponse" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/buckets/{bucket}/objectEntries": {
+      "get": {
+        "operationId": "ListObjectEntries",
+        "description": "Requires s3:ListBucket on the original listing. SHOW and ONLY additionally require s3:ListBucketVersions. Bucket versioning is independently authorized with s3:GetBucketVersioning. A page combines objects and common prefixes in native S3 key order. The scan is bounded, so a filtered page may be empty while another page remains.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
+          { "name": "prefix", "in": "query", "description": "Literal object key prefix. Encode a plus as %2B and a percent as %25.", "schema": { "type": "string" } },
+          { "name": "delimiter", "in": "query", "description": "Use / for directory navigation. Omit for recursive listing.", "schema": { "type": "string" } },
+          { "name": "deletedView", "in": "query", "description": "ONLY retains navigation prefixes and returns only current delete markers as objects.", "schema": { "type": "string", "enum": ["HIDE", "SHOW", "ONLY"], "default": "HIDE" } },
+          { "name": "search", "in": "query", "description": "Trimmed, case-insensitive substring of the name relative to prefix. Filtering happens before pagination.", "schema": { "type": "string" } },
+          { "name": "pageSize", "in": "query", "description": "Objects and prefixes share one limit. Zero or omitted selects 50. Values above 500 are limited to 500.", "schema": { "type": "integer", "minimum": 0, "default": 50 } },
+          { "name": "pageToken", "in": "query", "description": "Opaque cursor for this caller, bucket instance and listing parameters. Page size may change.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of authorized object entries and common prefixes.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ListObjectEntriesResponse" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
     }
   },
   "components": {
@@ -540,6 +582,62 @@
           "field": { "type": "string" },
           "reason": { "type": "string" },
           "message": { "type": "string" }
+        }
+      },
+      "ListBucketSummariesResponse": {
+        "type": "object",
+        "required": ["bucketSummaries"],
+        "properties": {
+          "bucketSummaries": { "type": "array", "items": { "$ref": "#/components/schemas/BucketSummary" }, "maxItems": 500 },
+          "nextPageToken": { "type": "string", "minLength": 1 }
+        }
+      },
+      "BucketSummary": {
+        "type": "object",
+        "required": ["name", "bucket"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+$" },
+          "bucket": { "type": "string" },
+          "createTime": { "type": "string", "format": "date-time" },
+          "etag": { "type": "string", "description": "Quoted token bound to the bucket generation. Omitted when the published identity is unavailable." },
+          "policyStatus": { "$ref": "#/components/schemas/SectionStatus" },
+          "isPublic": { "type": "boolean", "description": "Present only for an available policy status." },
+          "usage": { "$ref": "#/components/schemas/SectionStatus" },
+          "usedBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "objectCount": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "catalogStatus": { "$ref": "#/components/schemas/SectionStatus" },
+          "catalog": { "$ref": "#/components/schemas/CatalogBinding" }
+        }
+      },
+      "CatalogBinding": {
+        "type": "object",
+        "required": ["enabled", "disableSupported"],
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "disableSupported": { "type": "boolean" }
+        }
+      },
+      "ListObjectEntriesResponse": {
+        "type": "object",
+        "required": ["objectEntries", "commonPrefixes", "versioning"],
+        "properties": {
+          "objectEntries": { "type": "array", "items": { "$ref": "#/components/schemas/ObjectEntry" }, "maxItems": 500 },
+          "commonPrefixes": { "type": "array", "items": { "type": "string" }, "maxItems": 500 },
+          "versioning": { "$ref": "#/components/schemas/SectionStatus" },
+          "versioningMode": { "type": "string", "enum": ["ENABLED", "SUSPENDED"], "description": "Present only when the versioning state is AVAILABLE." },
+          "nextPageToken": { "type": "string", "minLength": 1, "description": "Continue while present, even after an empty page." }
+        }
+      },
+      "ObjectEntry": {
+        "type": "object",
+        "required": ["object"],
+        "properties": {
+          "object": { "type": "string", "description": "Original full object key, including the requested prefix." },
+          "sizeBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "lastModified": { "type": "string", "format": "date-time" },
+          "contentEtag": { "type": "string", "description": "An object content tag. Never use it as a resource generation or a configuration precondition." },
+          "versionId": { "type": "string", "description": "Available only for version-authorized listings with a known version ID." },
+          "deleteMarker": { "type": "boolean" }
         }
       },
       "ErrorEnvelope": {

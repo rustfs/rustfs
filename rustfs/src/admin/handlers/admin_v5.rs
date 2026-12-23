@@ -5,9 +5,11 @@
 
 use super::{
     account::GetAccountV5Handler,
+    bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     health_report_v5::GetHealthReportV5Handler,
     kv_overview::GetKvOverviewV5Handler,
+    object_entries_v5::ListObjectEntriesV5Handler,
     quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     storage_units::GetStorageUnitsV5Handler,
@@ -60,7 +62,17 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetClusterSnapshotV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/dataUsage", AdminOperation(&GetDataUsageV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/healthReport", AdminOperation(&GetHealthReportV5Handler))
+    router.insert(Method::GET, "/rustfs/admin/v5/healthReport", AdminOperation(&GetHealthReportV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/bucketSummaries",
+        AdminOperation(&ListBucketSummariesV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/objectEntries",
+        AdminOperation(&ListObjectEntriesV5Handler),
+    )
 }
 
 struct GetApiCapabilitiesHandler;
@@ -86,6 +98,10 @@ pub(crate) fn error_body(code: StatusCode) -> Bytes {
         StatusCode::SERVICE_UNAVAILABLE => ("UNAVAILABLE", "SERVICE_UNAVAILABLE", "The service is temporarily unavailable."),
         _ => ("INTERNAL", "INTERNAL_ERROR", "The request could not be completed."),
     };
+    error_details(code, status, reason, message)
+}
+
+fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) -> Bytes {
     Bytes::from(
         json!({"error": {
             "code": code.as_u16(), "status": status, "message": message,
@@ -93,6 +109,15 @@ pub(crate) fn error_body(code: StatusCode) -> Bytes {
         }})
         .to_string(),
     )
+}
+
+pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
+    let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::BAD_REQUEST && error.code().as_str() == "InvalidPageToken" {
+        let body = error_details(status, "INVALID_ARGUMENT", "INVALID_PAGE_TOKEN", "The page token is invalid.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    Err(status)
 }
 
 pub(crate) fn response(result: Result<AdminResponse, StatusCode>) -> AdminResponse {
@@ -148,6 +173,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetClusterSnapshot",
         "GetDataUsage",
         "GetHealthReport",
+        "ListBucketSummaries",
+        "ListObjectEntries",
     ];
     let supports_section = ["GetCluster", "GetStorage", "GetDataUsage"]
         .iter()
@@ -164,6 +191,9 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     if enabled.contains(&"GetAccount") {
         views.push(json!({"method": "GetAccount", "views": ["BASIC"]}));
+    }
+    if enabled.contains(&"ListBucketSummaries") {
+        views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]}));
     }
     let mut result = json!({
         "name": "apiCapabilities",

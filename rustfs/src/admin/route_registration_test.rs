@@ -130,6 +130,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/clusterSnapshot"),
         admin_route(Method::GET, "/v5/dataUsage"),
         admin_route(Method::GET, "/v5/healthReport"),
+        admin_route(Method::GET, "/v5/bucketSummaries"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/objectEntries"),
         admin_route_sample(Method::GET, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
         admin_route_sample(Method::PUT, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
         admin_route(Method::POST, "/v3/plugin-delegations"),

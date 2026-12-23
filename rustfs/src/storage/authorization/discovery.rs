@@ -22,14 +22,13 @@
 //! Upstream: the ListBuckets use case and the admin account-permissions handler. Downstream:
 //! IAM and the bucket policy system.
 
-use super::conditions::{authorization_conditions, request_authz_facts, request_principal, root_access_key};
+use super::conditions::{authorization_conditions, request_authz_facts, request_principal, with_request_root_credentials};
 use super::decision::{DenialContext, bucket_policy_deny_accounts, is_reserved_meta_bucket, owner_can_bypass_policy_deny};
 use super::{AuthorizationRequest, missing_req_info_error, request_iam_store, request_object_store};
 use crate::auth::facts::{AuthzTarget, build_args};
 use crate::error::ApiError;
 use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::storage_api::contract::bucket::{BucketOperations, BucketOptions};
-use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
 use crate::storage::{StorageError, is_err_bucket_not_found};
 use rustfs_iam::{
     store::object::ObjectStore,
@@ -206,17 +205,6 @@ pub(crate) async fn query_list_buckets_permission<R: AuthorizationRequest + ?Siz
     }
 }
 
-pub(crate) fn request_root_access_key(server_context: Option<&Arc<ServerContextSlot>>) -> String {
-    match server_context {
-        Some(slot) => slot
-            .installed_app_context()
-            .and_then(|context| context.action_credentials().get())
-            .map(|root| root.access_key)
-            .unwrap_or_default(),
-        None => root_access_key(),
-    }
-}
-
 /// Prepare the IAM-only authorization used to decide which buckets are visible in ListBuckets.
 /// Bucket policies are intentionally excluded from this discovery decision, matching MinIO.
 pub(crate) async fn prepare_list_buckets_iam_authorization<R: AuthorizationRequest + ?Sized>(
@@ -231,8 +219,7 @@ pub(crate) async fn prepare_list_buckets_iam_authorization<R: AuthorizationReque
     let groups = cred.groups.clone();
     let claims = cred.claims.clone().unwrap_or_default();
     let action = Action::S3Action(S3Action::ListAllMyBucketsAction);
-    let root_access_key = request_root_access_key(req.server_context());
-    let principal = request_principal(req, cred, &root_access_key);
+    let principal = request_principal(req, cred);
     let facts = request_authz_facts(
         req,
         AuthzTarget {
@@ -247,19 +234,18 @@ pub(crate) async fn prepare_list_buckets_iam_authorization<R: AuthorizationReque
     let mut bucket_conditions = base_conditions.clone();
     bucket_conditions.insert("prefix".to_string(), vec![String::new()]);
     bucket_conditions.insert("delimiter".to_string(), vec!["/".to_string()]);
-    let prepared = iam_store
-        .prepare_auth(&Args {
-            account: &account,
-            groups: &groups,
-            action,
-            bucket: "",
-            conditions: &base_conditions,
-            is_owner: req_info.is_owner,
-            object: "",
-            claims: &claims,
-            deny_only: false,
-        })
-        .await;
+    let args = Args {
+        account: &account,
+        groups: &groups,
+        action,
+        bucket: "",
+        conditions: &base_conditions,
+        is_owner: req_info.is_owner,
+        object: "",
+        claims: &claims,
+        deny_only: false,
+    };
+    let prepared = with_request_root_credentials(req.server_context().cloned(), iam_store.prepare_auth(&args)).await;
 
     Ok(ListBucketsIamAuthorization {
         iam_store,
@@ -315,8 +301,7 @@ pub(crate) async fn s3_action_potential<R: AuthorizationRequest + ?Sized>(req: &
     {
         return Ok(false);
     }
-    let root = request_root_access_key(req.server_context());
-    let principal = request_principal(req, cred, &root).with_owner(info.is_owner);
+    let principal = request_principal(req, cred).with_owner(info.is_owner);
     let facts = request_authz_facts(
         req,
         AuthzTarget {
@@ -330,7 +315,7 @@ pub(crate) async fn s3_action_potential<R: AuthorizationRequest + ?Sized>(req: &
     let conditions = authorization_conditions(req, &principal, &facts)?;
     let args = build_args(&principal, &facts, &conditions);
     let iam = request_iam_store(req)?;
-    let prepared = iam.prepare_auth(&args).await;
+    let prepared = with_request_root_credentials(req.server_context().cloned(), iam.prepare_auth(&args)).await;
     let iam_potential = prepared.action_potential(&args).await;
     if bucket.is_empty() {
         return Ok(iam_potential);

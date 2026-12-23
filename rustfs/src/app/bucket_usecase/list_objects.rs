@@ -56,18 +56,71 @@ fn is_v1_passthrough_cursor(marker: &str) -> bool {
     has_trailing_listing_scan_tag(stem)
 }
 
-/// What one page of a ListObjectsV2-shaped listing asked for, from either listing's input.
+/// Only V1 has a literal marker. V2 and Admin can carry sealed table and migration cursors.
+#[derive(Clone, Copy)]
+pub(crate) enum ListingKind {
+    V1,
+    V2,
+    Admin { previous_width: Option<usize> },
+}
+
 struct PageRequest {
     bucket: String,
     params: ListObjectsV2Params,
     fetch_owner: bool,
-    /// Whether an on-demand migration source may be merged in. ListObjects markers are plain keys
-    /// and cannot carry the merged cursor, so only ListObjectsV2 merges.
-    list_through: bool,
-    /// Whether `start_after_for_query` is a ListObjects V1 `marker` that may carry a resumable
-    /// `[rustfs_cache:v2,scan:1,payload:...]` hidden-scan cursor (or its escaped literal-key
-    /// counterpart) rather than a strictly literal V2 `StartAfter`.
-    allow_v1_scan_marker: bool,
+    kind: ListingKind,
+}
+
+/// The same local projection must be used on ordinary pages and on the local
+/// side of a merged migration listing.
+#[derive(Clone, Copy)]
+pub(crate) enum LocalListing {
+    Native { fetch_owner: bool, incl_deleted: bool },
+    CurrentWithMarkers,
+}
+
+impl LocalListing {
+    pub(crate) async fn read(
+        self,
+        store: Arc<ECStore>,
+        bucket: &str,
+        params: &ListObjectsV2Params,
+        continuation_token: Option<String>,
+        start_after: Option<String>,
+    ) -> S3Result<ListObjectsV2Info> {
+        let page = match self {
+            Self::Native {
+                fetch_owner,
+                incl_deleted,
+            } => {
+                store
+                    .list_objects_v2(
+                        bucket,
+                        &params.prefix,
+                        continuation_token,
+                        params.delimiter.clone(),
+                        params.page_size,
+                        fetch_owner,
+                        start_after,
+                        incl_deleted,
+                    )
+                    .await
+            }
+            Self::CurrentWithMarkers => {
+                store
+                    .list_admin_entries_with_delete_markers(
+                        bucket,
+                        &params.prefix,
+                        continuation_token,
+                        params.delimiter.clone(),
+                        params.page_size,
+                        start_after,
+                    )
+                    .await
+            }
+        };
+        Ok(page.map_err(ApiError::from)?)
+    }
 }
 
 /// One page as the store returned it.
@@ -110,8 +163,7 @@ impl DefaultBucketUsecase {
                     input.start_after,
                 )?,
                 fetch_owner: input.fetch_owner.unwrap_or_default(),
-                list_through: true,
-                allow_v1_scan_marker: false,
+                kind: ListingKind::V2,
             };
             let page = self.list_objects_page(&mut envelope, &request).await?;
             list_objects_v2_output(page.info, &request.bucket, request.params, request.fetch_owner, input.encoding_type).map(
@@ -149,8 +201,7 @@ impl DefaultBucketUsecase {
                     )?,
                     // V1 ListObjects has no fetch-owner parameter; every entry carries its owner.
                     fetch_owner: true,
-                    list_through: false,
-                    allow_v1_scan_marker: true,
+                    kind: ListingKind::V1,
                 };
                 let page = self.list_objects_page(&mut envelope, &request).await?;
                 // A protected table listing's cursor is sealed; ListObjects exposes a key instead.
@@ -178,8 +229,59 @@ impl DefaultBucketUsecase {
             let PageRequest { bucket, params, .. } = request;
             validate_list_object_unordered_with_delimiter(params.delimiter.as_deref(), envelope.uri().query())?;
             let store = get_validated_store(bucket).await?;
+            Self::list_objects_page_on_store(store, envelope, request).await
+        }
+        .boxed()
+    }
+
+    /// Keep native delete markers and version IDs when listing through an
+    /// independently authorized admin envelope on its validated store.
+    pub(crate) async fn list_object_entries_page(
+        store: Arc<ECStore>,
+        envelope: &mut RequestEnvelope,
+        bucket: &str,
+        prefix: &str,
+        delimiter: Option<&str>,
+        max_keys: i32,
+        marker: Option<(&str, usize)>,
+    ) -> S3Result<ListObjectsV2Info> {
+        let mut params =
+            parse_list_objects_v2_params(Some(prefix.to_owned()), delimiter.map(str::to_owned), Some(max_keys), None, None)?;
+        // Admin pagination authenticates the native cursor in its own envelope.
+        params.decoded_continuation_token = marker.map(|(cursor, _)| cursor.to_owned());
+        let request = PageRequest {
+            bucket: bucket.to_owned(),
+            params,
+            fetch_owner: false,
+            kind: ListingKind::Admin {
+                previous_width: marker.map(|(_, width)| width),
+            },
+        };
+        let page = Self::list_objects_page_on_store(store, envelope, &request).await?;
+        if page.source_left_out {
+            // This response has no local-only indicator. Never publish an incomplete view.
+            return Err(S3Error::new(S3ErrorCode::ServiceUnavailable));
+        }
+        Ok(page.info)
+    }
+
+    fn list_objects_page_on_store<'a>(
+        store: Arc<ECStore>,
+        envelope: &'a mut RequestEnvelope,
+        request: &'a PageRequest,
+    ) -> BoxFuture<'a, S3Result<Page>> {
+        async move {
+            let PageRequest { bucket, params, .. } = request;
             let incl_deleted =
                 get_header(envelope.headers(), rustfs_utils::http::SUFFIX_INCLUDE_DELETED).as_deref() == Some("true");
+            let projection = match request.kind {
+                ListingKind::Admin { .. } if incl_deleted => LocalListing::CurrentWithMarkers,
+                _ => LocalListing::Native {
+                    fetch_owner: request.fetch_owner,
+                    incl_deleted,
+                },
+            };
+            let is_v1 = matches!(request.kind, ListingKind::V1);
             let table_list_access = envelope.table_list_access().cloned();
             if table_list_access.is_none() {
                 // Fail closed if a listing entry point reached the use case for a
@@ -195,7 +297,7 @@ impl DefaultBucketUsecase {
             // The on-demand migration envelope is decoded whether or not this bucket still merges: a
             // token handed out under `list_through` must keep paginating after the policy is turned
             // off (rustfs/backlog#2164).
-            let (merged_token, source_state) = if request.list_through {
+            let (merged_token, source_state) = if !is_v1 {
                 prepare_odm_read_generation(&store, envelope, bucket).await;
                 let source_state = list_through::list_through_state(&store, bucket, envelope, params).await?;
                 if table_list_access.is_some() {
@@ -217,9 +319,10 @@ impl DefaultBucketUsecase {
             };
 
             if let Some(access) = table_list_access.as_ref() {
-                let info = table_list_isolation::list_objects_v2(
-                    store.clone(),
+                let info = table_list_isolation::list_objects_v2_for_kind(
+                    store,
                     access,
+                    request.kind,
                     table_list_isolation::ListObjectsV2Request {
                         bucket,
                         prefix: &params.prefix,
@@ -228,7 +331,7 @@ impl DefaultBucketUsecase {
                         max_keys: params.page_size,
                         start_after: params.start_after_for_query.as_deref(),
                         incl_deleted,
-                        opaque_cursor_supported: request.list_through,
+                        opaque_cursor_supported: !is_v1,
                     },
                 )
                 .await?;
@@ -257,7 +360,7 @@ impl DefaultBucketUsecase {
                     // happens to end in the scan tag. Only a cursor validated against this
                     // bucket, prefix and delimiter resumes the scan; everything else is a
                     // literal marker (S3 clients continue from the last Key).
-                    let v1_marker_resumes_scan = request.allow_v1_scan_marker
+                    let v1_marker_resumes_scan = is_v1
                         && params.decoded_continuation_token.is_none()
                         && params.start_after_for_query.as_deref().is_some_and(|marker| {
                             is_v1_passthrough_cursor(marker)
@@ -274,33 +377,15 @@ impl DefaultBucketUsecase {
                         (params.decoded_continuation_token.clone(), params.start_after_for_query.clone())
                     };
                     Page {
-                        info: store
-                            .list_objects_v2(
-                                bucket,
-                                &params.prefix,
-                                continuation_token,
-                                params.delimiter.clone(),
-                                params.page_size,
-                                request.fetch_owner,
-                                start_after,
-                                incl_deleted,
-                            )
-                            .await
-                            .map_err(ApiError::from)?,
+                        info: projection
+                            .read(store, bucket, params, continuation_token, start_after)
+                            .await?,
                         source_left_out: false,
                     }
                 }
                 (state, token) => {
-                    let outcome = list_through::merged_list_objects_v2(
-                        &store,
-                        state.as_ref(),
-                        bucket,
-                        params,
-                        request.fetch_owner,
-                        incl_deleted,
-                        token,
-                    )
-                    .await?;
+                    let outcome =
+                        list_through::merged_list_objects_v2(&store, state.as_ref(), bucket, params, projection, token).await?;
                     Page {
                         info: outcome.info,
                         source_left_out: outcome.degraded,
@@ -464,7 +549,7 @@ pub(super) fn listed_checksums(object: &ObjectInfo) -> (Vec<gateway_dto::Checksu
 }
 
 /// The entity tag a listing shows: none for an object whose tag is an encryption fingerprint.
-pub(super) fn listed_etag_owned(
+pub(crate) fn listed_etag_owned(
     etag: Option<String>,
     user_defined: &HashMap<String, String>,
 ) -> Option<rustfs_gateway_types::ETag> {
@@ -632,6 +717,107 @@ mod tests {
 
     fn envelope() -> RequestEnvelope {
         owned_envelope(http::Method::GET)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn admin_object_entries_page_honors_the_envelopes_table_access() {
+        use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ecstore};
+        use crate::app::storage_api::bucket_usecase::access::{AuthorizationRequest as _, TableDataPlaneListAccess};
+        use crate::app::storage_api::test::StoragePutObjReader;
+        use crate::app::storage_api::test::contract::object::ObjectIO as _;
+
+        run_large_stack_test("admin-entries-table-access", || async {
+            let store = shared_gating_ecstore().await;
+            let bucket = format!("entries-table-{}", uuid::Uuid::new_v4().simple());
+            store.make_bucket(&bucket, &MakeBucketOptions::default()).await.unwrap();
+            for key in [
+                "tables/table-id/a",
+                "tables/table-id/b",
+                "tables/table-id/c",
+                "tables/table-id/d",
+                "tables/zz-denied/b",
+                "ordinary/c",
+            ] {
+                store
+                    .put_object(&bucket, key, &mut StoragePutObjReader::from_vec(vec![1]), &Default::default())
+                    .await
+                    .unwrap();
+            }
+            let mut request = envelope();
+            request.install_table_list_access(TableDataPlaneListAccess::test_listing_fixture(&bucket));
+            let page = DefaultBucketUsecase::list_object_entries_page(
+                store.clone(),
+                &mut request,
+                &bucket,
+                "tables/",
+                Some("/"),
+                10,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.prefixes, ["tables/table-id/"]);
+            assert!(page.objects.is_empty());
+
+            let first =
+                DefaultBucketUsecase::list_object_entries_page(store.clone(), &mut request, &bucket, "tables/", None, 2, None)
+                    .await
+                    .unwrap();
+            assert_eq!(first.objects.len(), 2);
+            let cursor = first.next_continuation_token.unwrap();
+            let strict = table_list_isolation::list_objects_v2(
+                store.clone(),
+                request.table_list_access().unwrap(),
+                table_list_isolation::ListObjectsV2Request {
+                    bucket: &bucket,
+                    prefix: "tables/",
+                    continuation_token: Some(&cursor),
+                    delimiter: None,
+                    max_keys: 1,
+                    start_after: None,
+                    incl_deleted: false,
+                    opaque_cursor_supported: true,
+                },
+            )
+            .await
+            .expect_err("native S3 must not accept a changed max-keys");
+            assert_eq!(strict.code(), &S3ErrorCode::InvalidArgument);
+            // A filtered two-row admin page needs just one more matching entry.
+            let fill = DefaultBucketUsecase::list_object_entries_page(
+                store.clone(),
+                &mut request,
+                &bucket,
+                "tables/",
+                None,
+                1,
+                Some((&cursor, 2)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(fill.objects.len(), 1);
+            assert_eq!(fill.objects[0].name, "tables/table-id/c");
+            let cursor = fill.next_continuation_token.unwrap();
+            let last = DefaultBucketUsecase::list_object_entries_page(
+                store.clone(),
+                &mut request,
+                &bucket,
+                "tables/",
+                None,
+                4,
+                Some((&cursor, 1)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(last.objects.len(), 1);
+            assert_eq!(last.objects[0].name, "tables/table-id/d");
+            assert!(!last.is_truncated);
+            let page =
+                DefaultBucketUsecase::list_object_entries_page(store, &mut request, &bucket, "tables/zz-denied/", None, 10, None)
+                    .await
+                    .unwrap();
+            assert!(page.objects.is_empty() && page.prefixes.is_empty());
+        });
     }
 
     #[test]

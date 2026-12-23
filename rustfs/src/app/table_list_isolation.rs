@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::app::bucket_usecase::list_objects::ListingKind;
 use crate::app::storage_api::bucket_usecase::access::{
     TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess, TableDataPlaneListCursorPosition,
 };
@@ -219,7 +220,16 @@ pub(crate) async fn list_objects_v2(
     access: &TableDataPlaneListAccess,
     request: ListObjectsV2Request<'_>,
 ) -> S3Result<ListObjectsV2Info<ObjectInfo>> {
-    list_objects_v2_with_limits(store, access, request, TABLE_LIST_LIMITS).await
+    list_objects_v2_for_kind(store, access, ListingKind::V2, request).await
+}
+
+pub(super) async fn list_objects_v2_for_kind(
+    store: Arc<ECStore>,
+    access: &TableDataPlaneListAccess,
+    kind: ListingKind,
+    request: ListObjectsV2Request<'_>,
+) -> S3Result<ListObjectsV2Info<ObjectInfo>> {
+    list_objects_v2_with_limits(store, access, request, TABLE_LIST_LIMITS, kind).await
 }
 
 async fn list_objects_v2_with_limits(
@@ -227,6 +237,7 @@ async fn list_objects_v2_with_limits(
     access: &TableDataPlaneListAccess,
     request: ListObjectsV2Request<'_>,
     limits: TableListLimits,
+    kind: ListingKind,
 ) -> S3Result<ListObjectsV2Info<ObjectInfo>> {
     let ListObjectsV2Request {
         bucket,
@@ -248,7 +259,15 @@ async fn list_objects_v2_with_limits(
             if !token.starts_with(TABLE_DATA_PLANE_LIST_CURSOR_PREFIX) {
                 return Err(invalid_table_list_cursor());
             }
-            let cursor = access.decode_cursor(operation, prefix, delimiter, max_keys, token)?;
+            // Only the authenticated admin cursor carries the previous page width.
+            // Every native S3 token must match this request's max-keys unchanged.
+            let width = match kind {
+                ListingKind::Admin {
+                    previous_width: Some(width),
+                } => width,
+                _ => max_keys,
+            };
+            let cursor = access.decode_cursor(operation, prefix, delimiter, width, token)?;
             (cursor.marker().map(str::to_string), cursor.common_prefix().map(str::to_string))
         }
         None => (None, None),
@@ -267,20 +286,22 @@ async fn list_objects_v2_with_limits(
 
     for page_index in 0..limits.max_raw_pages {
         // Table cursors store literal object names, not ecstore continuation tokens.
-        let raw = store
-            .clone()
-            .list_objects_v2(
-                bucket,
-                prefix,
-                None,
-                None,
-                limits.object_page_size(),
-                false,
-                marker.clone().or_else(|| raw_start_after.take()),
-                incl_deleted,
-            )
-            .await
-            .map_err(ApiError::from)?;
+        let start = marker.clone().or_else(|| raw_start_after.take());
+        let raw = match kind {
+            ListingKind::Admin { .. } if incl_deleted => {
+                store
+                    .clone()
+                    .list_admin_entries_with_delete_markers(bucket, prefix, None, None, limits.object_page_size(), start)
+                    .await
+            }
+            _ => {
+                store
+                    .clone()
+                    .list_objects_v2(bucket, prefix, None, None, limits.object_page_size(), false, start, incl_deleted)
+                    .await
+            }
+        }
+        .map_err(ApiError::from)?;
 
         let mut marker_after_visible = marker.clone();
         let mut marker_after_scanned = marker.clone();
@@ -866,6 +887,7 @@ mod tests {
                 opaque_cursor_supported: true,
             },
             limits,
+            super::ListingKind::V2,
         )
         .await
         .expect("list visible warehouse prefixes");
@@ -894,6 +916,7 @@ mod tests {
                     opaque_cursor_supported: true,
                 },
                 limits,
+                super::ListingKind::V2,
             )
             .await
             .expect("list next protected warehouse prefix page");

@@ -165,11 +165,16 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetClusterSnapshot",
             "GetDataUsage",
             "GetHealthReport",
+            "ListBucketSummaries",
+            "ListObjectEntries",
         ] {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
         assert_eq!(methods.iter().any(|m| m == "GetKvOverview"), cfg!(feature = "bucket-engines"));
-        assert_eq!(methods.len(), 12 + usize::from(cfg!(feature = "bucket-engines")));
+        assert_eq!(methods.len(), 14 + usize::from(cfg!(feature = "bucket-engines")));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
+        })));
         assert_eq!(capabilities["features"], json!(["CLUSTER_SECTIONS"]));
         assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
 

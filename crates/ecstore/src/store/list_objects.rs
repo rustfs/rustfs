@@ -500,6 +500,14 @@ fn log_list_path_finished(
     );
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum CurrentEntryProjection {
+    #[default]
+    Native,
+    NativeWithDeleted,
+    AdminWithDeleted,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ListPathOptions {
     pub caller: ListObjectsGatherCaller,
@@ -538,6 +546,8 @@ pub struct ListPathOptions {
 
     // InclDeleted will keep all entries where latest version is a delete marker.
     pub incl_deleted: bool,
+    // Admin listings can request current markers even on recursive scans.
+    pub(crate) current_entry_projection: CurrentEntryProjection,
 
     // Authoritative bucket metadata proves that delete markers cannot exist.
     pub skip_hidden_prefix_check: bool,
@@ -1123,6 +1133,16 @@ fn build_list_versions_next_marker(objects: &[ObjectInfo], prefixes: &[String]) 
     }
 }
 
+fn v2_page(info: ListObjectsInfo, continuation_token: Option<String>) -> ListObjectsV2Info {
+    ListObjectsV2Info {
+        is_truncated: info.is_truncated,
+        continuation_token,
+        next_continuation_token: info.next_marker,
+        objects: info.objects,
+        prefixes: info.prefixes,
+    }
+}
+
 fn list_objects_paginate(
     get_objects: Vec<ObjectInfo>,
     delimiter: &Option<String>,
@@ -1497,26 +1517,33 @@ impl ECStore {
         start_after: Option<String>,
         incl_deleted: bool,
     ) -> Result<ListObjectsV2Info> {
-        let marker = {
-            if continuation_token.is_none() {
-                // StartAfter is a literal object key, even if it resembles a
-                // legacy cursor. Protect it from the compatibility parser.
-                start_after.map(escape_list_marker)
-            } else {
-                continuation_token.clone()
-            }
-        };
-
-        let loi = self
+        let marker = continuation_token.clone().or_else(|| start_after.map(escape_list_marker));
+        let info = self
             .list_objects_generic(bucket, prefix, marker, delimiter, max_keys, incl_deleted)
             .await?;
-        Ok(ListObjectsV2Info {
-            is_truncated: loi.is_truncated,
-            continuation_token,
-            next_continuation_token: loi.next_marker,
-            objects: loi.objects,
-            prefixes: loi.prefixes,
-        })
+        Ok(v2_page(info, continuation_token))
+    }
+
+    /// List current objects and delete markers for an authorized management
+    /// listing. Unlike the native S3 extension this also retains markers on
+    /// recursive walks, including those used to filter protected table keys.
+    ///
+    /// # Errors
+    /// Returns the same validation and storage errors as a native object listing.
+    pub async fn list_admin_entries_with_delete_markers(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+        start_after: Option<String>,
+    ) -> Result<ListObjectsV2Info> {
+        let marker = continuation_token.clone().or_else(|| start_after.map(escape_list_marker));
+        let info = self
+            .list_projected_objects(bucket, prefix, marker, delimiter, max_keys, CurrentEntryProjection::AdminWithDeleted)
+            .await?;
+        Ok(v2_page(info, continuation_token))
     }
 
     pub async fn list_objects_generic(
@@ -1527,6 +1554,24 @@ impl ECStore {
         delimiter: Option<String>,
         max_keys: i32,
         incl_deleted: bool,
+    ) -> Result<ListObjectsInfo> {
+        let projection = if incl_deleted {
+            CurrentEntryProjection::NativeWithDeleted
+        } else {
+            CurrentEntryProjection::Native
+        };
+        self.list_projected_objects(bucket, prefix, marker, delimiter, max_keys, projection)
+            .await
+    }
+
+    async fn list_projected_objects(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        marker: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+        projection: CurrentEntryProjection,
     ) -> Result<ListObjectsInfo> {
         // Stored keys cannot contain repeated separators. Keep the query literal
         // and avoid walking or cleaning up an aliased filesystem path.
@@ -1544,7 +1589,8 @@ impl ECStore {
             // Always request max_keys + 1 to detect if there are more results
             limit: effective_max_keys,
             marker,
-            incl_deleted,
+            incl_deleted: !matches!(projection, CurrentEntryProjection::Native),
+            current_entry_projection: projection,
             ask_disks: list_objects_quorum_from_env(),
             ..Default::default()
         };
@@ -2844,7 +2890,11 @@ async fn gather_results(
         let is_object = entry.is_object();
         let is_latest_delete_marker = is_object && entry.is_latest_delete_marker();
 
-        let hidden = is_latest_delete_marker && (!opts.incl_deleted || (!opts.include_directories && !opts.versioned));
+        let hidden = is_latest_delete_marker
+            && (!opts.incl_deleted
+                || (!opts.include_directories
+                    && !opts.versioned
+                    && !matches!(opts.current_entry_projection, CurrentEntryProjection::AdminWithDeleted)));
         if hidden {
             if opts.limit <= 0 || opts.versioned {
                 continue;
@@ -5599,6 +5649,55 @@ mod test {
             .expect("gather_results should succeed");
         assert_eq!(state, GatherResultsState::InputClosed);
         assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn admin_object_entries_keep_current_delete_markers_without_changing_native_listings() {
+        use super::CurrentEntryProjection::{AdminWithDeleted, NativeWithDeleted};
+
+        let modified = time::OffsetDateTime::from_unix_timestamp(1_705_312_500).expect("valid marker time");
+        for (projection, directory, expected) in [
+            (NativeWithDeleted, false, false),
+            (NativeWithDeleted, true, true),
+            (AdminWithDeleted, false, true),
+            (AdminWithDeleted, true, true),
+        ] {
+            let (tx, rx) = mpsc::channel(2);
+            let (result_tx, mut result_rx) = mpsc::channel(1);
+            tx.send(test_delete_marker_meta_entry("deleted", modified))
+                .await
+                .expect("queue marker");
+            tx.send(test_object_meta_entry("live")).await.expect("queue live object");
+            drop(tx);
+            gather_results(
+                CancellationToken::new(),
+                ListPathOptions {
+                    bucket: "bucket".to_owned(),
+                    incl_deleted: true,
+                    current_entry_projection: projection,
+                    separator: Some("/".to_owned()),
+                    include_directories: directory,
+                    recursive: !directory,
+                    limit: 3,
+                    ..Default::default()
+                },
+                rx,
+                result_tx,
+            )
+            .await
+            .expect("gather listing");
+            let page = result_rx.recv().await.expect("listing result");
+            let names = page
+                .entries()
+                .into_iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                if expected { vec!["deleted", "live"] } else { vec!["live"] },
+                "{projection:?}, directory={directory}"
+            );
+        }
     }
 
     #[tokio::test]

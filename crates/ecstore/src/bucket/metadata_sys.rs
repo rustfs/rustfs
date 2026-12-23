@@ -2533,6 +2533,46 @@ pub(crate) fn read_scoped_quota_snapshot<'a>(
     })
 }
 
+/// Identity and authorized versioning projection for an ordinary object listing.
+pub struct BucketListingSnapshot {
+    pub bucket_incarnation: Uuid,
+    pub versioning: Result<Option<VersioningConfiguration>>,
+}
+
+fn listing_snapshot(metadata: &BucketMetadata, include_versioning: bool) -> Result<BucketListingSnapshot> {
+    if !metadata.bucket_incarnation_sidecar || metadata.bucket_incarnation_id.is_nil() || metadata.engine_config().is_some() {
+        return Err(Error::PreconditionFailed);
+    }
+    // Admission reads retain the raw versioning XML without decoding it.
+    let raw = &metadata.versioning_config_xml;
+    let versioning = (include_versioning && !raw.is_empty())
+        .then(|| super::utils::deserialize::<VersioningConfiguration>(raw))
+        .transpose()
+        .map_err(|_| unreadable_config_error(&metadata.name, super::metadata::BUCKET_VERSIONING_CONFIG, raw.len()));
+    Ok(BucketListingSnapshot {
+        bucket_incarnation: metadata.bucket_incarnation_id,
+        versioning,
+    })
+}
+
+/// Read one metadata revision. An unreadable optional versioning section never becomes an unversioned bucket.
+///
+/// # Errors
+/// Returns an error for a missing, engine-bound or unverified bucket or an unavailable authoritative store.
+pub fn read_scoped_listing_snapshot<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+    include_versioning: bool,
+) -> BoxFuture<'a, Result<BucketListingSnapshot>> {
+    Box::pin(async move {
+        match read_scoped_authority(store, bucket, "bucket_listing_read").await? {
+            BucketMetadataAuthority::Authoritative(metadata) => listing_snapshot(&metadata, include_versioning),
+            BucketMetadataAuthority::MissingBucket => Err(Error::BucketNotFound(bucket.to_owned())),
+            BucketMetadataAuthority::Fabricated => Err(Error::PreconditionFailed),
+        }
+    })
+}
+
 /// A persisted binding and its identity from a single bucket metadata revision.
 #[derive(PartialEq, Eq)]
 pub struct BucketEngineSnapshot {
@@ -3250,6 +3290,40 @@ struct UncachedReloadPause {
     release: Arc<tokio::sync::Notify>,
 }
 
+/// Read-only fields from a published bucket generation. The backing metadata
+/// stays private so a summary cannot accidentally serialize other configuration.
+pub struct CachedBucketSummary(Arc<BucketMetadata>);
+
+impl CachedBucketSummary {
+    fn published(name: &str, row: &BucketMetadata) -> bool {
+        row.name == name
+            && row.bucket_incarnation_sidecar
+            && !row.bucket_incarnation_id.is_nil()
+            && !row.is_uncommitted_creation_intent()
+            && !row.needs_bucket_creation_commit()
+            && !row.bucket_retirement_committed
+    }
+
+    pub fn incarnation(&self) -> Uuid {
+        self.0.bucket_incarnation_id
+    }
+
+    pub fn created(&self) -> Option<OffsetDateTime> {
+        (self.0.created != OffsetDateTime::UNIX_EPOCH).then_some(self.0.created)
+    }
+
+    /// # Errors
+    /// A stored but undecodable policy is not equivalent to an absent one.
+    pub fn policy(&self) -> Result<Option<&BucketPolicy>> {
+        ConfigState::of(&self.0.policy_config_json, &self.0.policy_config)
+            .require(&self.0.name, super::metadata::BUCKET_POLICY_CONFIG)
+    }
+
+    pub fn table_bucket_enabled(&self) -> bool {
+        self.0.table_bucket_enabled()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BucketMetadataSys {
     metadata_map: Arc<RwLock<HashMap<String, Arc<BucketMetadata>>>>,
@@ -3854,6 +3928,60 @@ impl BucketMetadataSys {
 
     pub(crate) async fn cached_metadata(&self) -> Vec<Arc<BucketMetadata>> {
         self.metadata_map.read().await.values().cloned().collect()
+    }
+
+    /// A peer may still have the previous incarnation cached after a remote
+    /// replacement. Only a local, online instance can fence a whole page
+    /// against in-process metadata mutations without per-bucket disk reads.
+    pub fn summary_generation(&self, store: &Arc<ECStore>) -> Option<u64> {
+        (store.all_disks_local_and_online()
+            && self
+                .object_store_if_live()
+                .is_some_and(|current| Arc::ptr_eq(&current, store)))
+        .then(current_local_meta_mutation_gen)
+    }
+
+    /// Resolve only the sort keys for an authorized, filtered namespace.
+    /// If any key is missing there is no reliable creation-time ordering.
+    pub async fn cached_bucket_creation_times(&self, store: &Arc<ECStore>, names: &[&str]) -> Option<Vec<OffsetDateTime>> {
+        self.summary_generation(store)?;
+        let index = self.metadata_map.read().await;
+        names
+            .iter()
+            .map(|&name| {
+                let row = index.get(name)?;
+                (CachedBucketSummary::published(name, row) && row.created != OffsetDateTime::UNIX_EPOCH).then_some(row.created)
+            })
+            .collect()
+    }
+
+    /// Project only this page from the serving instance's published index.
+    /// Missing or uncommitted rows stay unknown. No lazy loads or migrations.
+    ///
+    /// # Errors
+    /// Returns an error if the index no longer belongs to the requested store.
+    pub async fn cached_bucket_summaries(
+        &self,
+        store: &Arc<ECStore>,
+        names: &[String],
+    ) -> Result<HashMap<String, CachedBucketSummary>> {
+        if !self
+            .object_store_if_live()
+            .is_some_and(|current| Arc::ptr_eq(&current, store))
+        {
+            return Err(Error::other("bucket metadata index does not belong to the serving store"));
+        }
+        if !store.all_disks_local_and_online() {
+            return Ok(HashMap::new());
+        }
+        let index = self.metadata_map.read().await;
+        Ok(names
+            .iter()
+            .filter_map(|name| {
+                let row = index.get(name)?;
+                CachedBucketSummary::published(name, row).then(|| (name.clone(), CachedBucketSummary(row.clone())))
+            })
+            .collect())
     }
 
     pub fn set(&self, bucket: String, bm: Arc<BucketMetadata>) -> BoxFuture<'_, ()> {
@@ -5827,6 +5955,32 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[serial]
+    async fn summary_index_rejects_another_store_and_uncommitted_generations() {
+        let (_one, store) = isolated_store_over_temp_disks().await;
+        let (_two, other) = isolated_store_over_temp_disks().await;
+        let sys = BucketMetadataSys::new(store.clone());
+        for name in ["visible", "off-page", "no-sidecar", "pending"] {
+            let mut metadata = BucketMetadata::new(name);
+            metadata.bucket_incarnation_sidecar = name != "no-sidecar";
+            metadata.bucket_creation_commit_record_present = true;
+            metadata.bucket_creation_committed = name != "pending";
+            sys.set(name.into(), Arc::new(metadata)).await;
+        }
+        let names = ["visible", "missing", "pending", "no-sidecar"].map(str::to_owned);
+        assert!(sys.cached_bucket_summaries(&other, &names).await.is_err());
+        assert!(sys.summary_generation(&other).is_none());
+        let before = sys.summary_generation(&store).expect("local instance");
+        let page = sys.cached_bucket_summaries(&store, &names).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(page["visible"].policy().unwrap().is_none());
+        assert!(!page["visible"].table_bucket_enabled());
+        sys.remove("visible").await;
+        assert_ne!(sys.summary_generation(&store), Some(before));
+        assert!(sys.cached_bucket_summaries(&store, &names).await.unwrap().is_empty());
+    }
+
     #[test]
     fn legacy_discard_requires_absent_protections_in_admission_snapshots() {
         let mut metadata = BucketMetadata::new("legacy-discard");
@@ -8782,6 +8936,37 @@ mod tests {
             .expect("DeleteBucket should resume after the config fence is released")
             .expect("DeleteBucket task should join")
             .expect("DeleteBucket should succeed");
+    }
+
+    #[test]
+    fn listing_snapshot_requires_an_ordinary_verified_bucket_and_isolates_versioning_failure() {
+        let mut metadata = BucketMetadata::new("listing-bucket");
+        metadata.bucket_incarnation_id = Uuid::new_v4();
+        metadata.bucket_incarnation_sidecar = false;
+        assert!(listing_snapshot(&metadata, false).is_err());
+        metadata.bucket_incarnation_sidecar = true;
+        assert!(listing_snapshot(&metadata, true).unwrap().versioning.unwrap().is_none());
+        for status in ["Enabled", "Suspended"] {
+            metadata.versioning_config_xml =
+                format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>").into_bytes();
+            metadata.parse_admission_configs();
+            assert!(metadata.versioning_config.is_none());
+            let configured = listing_snapshot(&metadata, true).unwrap().versioning.unwrap().unwrap();
+            assert_eq!(configured.status.as_deref(), Some(status));
+            assert!(listing_snapshot(&metadata, false).unwrap().versioning.unwrap().is_none());
+        }
+        metadata.versioning_config_xml = b"bad".to_vec();
+        assert!(listing_snapshot(&metadata, true).unwrap().versioning.is_err());
+        let unrequested = listing_snapshot(&metadata, false).unwrap();
+        assert!(unrequested.versioning.unwrap().is_none());
+        assert_eq!(unrequested.bucket_incarnation, metadata.bucket_incarnation_id);
+        metadata
+            .update_config(
+                crate::bucket::metadata::BUCKET_ENGINE_CONFIG,
+                br#"{"engine":"kv-cache","config_version":1,"config":{}}"#.to_vec(),
+            )
+            .unwrap();
+        assert!(listing_snapshot(&metadata, false).is_err());
     }
 
     #[tokio::test]

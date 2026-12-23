@@ -217,7 +217,7 @@ fn public_allow_is_suppressed_by_denies(statements: &[BPStatement], allow: &BPSt
     saw_s3_action
 }
 
-fn bucket_policy_has_unconditional_public_grant(cfg: &BucketPolicy, bucket: &str) -> bool {
+pub(crate) fn bucket_policy_has_unconditional_public_grant(cfg: &BucketPolicy, bucket: &str) -> bool {
     cfg.statements.iter().any(|statement| {
         // Object grants can apply only to a prefix, even when the bucket cannot be listed.
         let is_public_allow = matches!(statement.effect, Effect::Allow)

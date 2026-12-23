@@ -838,4 +838,22 @@ async fn discovery_root_access_key_stays_isolated_to_bound_server_context() {
     let slot_with_root = ServerContextSlot::new();
     assert!(slot_with_root.install(isolated_ctx));
     assert_eq!(request_root_access_key(Some(&slot_with_root)), "server-b-root");
+
+    let principal_type = |slot: Option<&Arc<ServerContextSlot>>, name: &str| {
+        let req = request(Method::GET);
+        let req = match slot {
+            Some(slot) => req.server_context(slot),
+            None => req,
+        }
+        .build();
+        let cred = rustfs_credentials::Credentials {
+            access_key: name.to_owned(),
+            ..Default::default()
+        };
+        crate::storage::authorization::resource_free_condition_values(&req, &cred)["principaltype"].clone()
+    };
+    assert_eq!(principal_type(None, &global_root), ["Account"]);
+    assert_eq!(principal_type(Some(&slot_without_root), &global_root), ["User"]);
+    assert_eq!(principal_type(Some(&slot_with_root), &global_root), ["User"]);
+    assert_eq!(principal_type(Some(&slot_with_root), "server-b-root"), ["Account"]);
 }

@@ -280,6 +280,38 @@ async fn bucket_policy_deny_naming_user_binds_derived_credentials_inner() {
             .expect("identity policy should allow read when no bucket policy is set");
     }
 
+    // An enclosing server can have a root with the same name as this ordinary
+    // parent. Neither derived credential may inherit that other server's rights.
+    let unrelated_root = iam.get_user("deny-derived-alice").await.unwrap().credentials;
+    for key in [&alice_session, &alice_sa] {
+        let cred = load_cred(&iam, &server_ctx, key).await;
+        let make_request = |object: Option<&str>| {
+            request(Method::GET)
+                .server_context(&server_ctx)
+                .extension(ReqInfo {
+                    cred: Some(cred.clone()),
+                    bucket: Some(bucket.to_owned()),
+                    object: object.map(str::to_owned),
+                    ..Default::default()
+                })
+                .build()
+        };
+        rustfs_iam::sys::with_scoped_root_credentials(Some(unrelated_root.clone()), async {
+            let mut read = make_request(Some("tagged"));
+            authorize_request(&mut read, Action::S3Action(S3Action::GetObjectAction))
+                .await
+                .expect("the serving parent's actual policy still permits this read");
+            let mut list = make_request(None);
+            let action = Action::S3Action(S3Action::ListBucketAction);
+            let err = authorize_request(&mut list, action)
+                .await
+                .expect_err("the parent has no bucket grant");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            assert!(!s3_action_potential(&list, action).await.unwrap());
+        })
+        .await;
+    }
+
     let deny_named_user = |principal: &str, condition: &str| {
         format!(
             r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Deny","Principal":{{"AWS":["{principal}"]}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::{bucket}/*"]{condition}}}]}}"#

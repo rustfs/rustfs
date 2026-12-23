@@ -149,6 +149,7 @@ pub(crate) use notification::NotificationDestination;
 mod object_lock;
 pub(crate) use object_lock::validate_object_lock_configuration_input;
 mod policy;
+pub(crate) use policy::bucket_policy_has_unconditional_public_grant;
 mod public_access_block;
 mod replication;
 mod request_payment;

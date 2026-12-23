@@ -41,11 +41,11 @@ pub(crate) use admission::{AccessMarkers, VerifiedSignature, admit_operation, re
 #[cfg(test)]
 pub(crate) use conditions::{
     BucketPolicyExistingObjectTagHint, BucketPolicyRawLoadErrorKind, classify_bucket_policy_raw_load_error,
-    merge_request_object_tag_conditions, remaining_retention_days,
+    merge_request_object_tag_conditions, remaining_retention_days, request_root_access_key,
 };
 pub(crate) use conditions::{
     MultipartSseConditions, ObjectTagConditions, authorization_conditions, get_or_fetch_object_tag_conditions,
-    request_authz_facts, request_principal, resource_free_condition_values, root_access_key,
+    request_authz_facts, request_principal, resource_free_condition_values, with_request_root_credentials,
 };
 #[cfg(test)]
 pub(crate) use conditions::{
@@ -64,8 +64,6 @@ pub(crate) use decision::{
     authorize_request_core, authorize_request_with_location_constraint, authorize_staged_multipart_part,
     authorize_write_etag_condition, iam_authorization_error,
 };
-#[cfg(test)]
-pub(crate) use discovery::request_root_access_key;
 pub(crate) use discovery::{
     log_list_buckets_iam_explicit_deny, log_list_buckets_iam_implicit_deny, prepare_list_buckets_iam_authorization,
     query_list_buckets_permission, s3_action_potential,

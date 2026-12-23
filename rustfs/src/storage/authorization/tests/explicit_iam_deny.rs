@@ -155,6 +155,60 @@ impl Fixture {
 }
 
 #[test]
+fn bucket_authorization_uses_live_groups_only_from_the_serving_instance() {
+    crate::app::gating_test_env::run_large_stack_test("scoped-iam-groups", || async {
+        const USER: &str = "shared-reader";
+        let ambient = Fixture::new().await;
+        let serving = Fixture::new().await;
+        ambient.create_user(USER, None).await;
+        ambient
+            .iam
+            .add_users_to_group("readers", vec![USER.to_owned()])
+            .await
+            .unwrap();
+        let reader = serving
+            .create_user(
+                USER,
+                Some(json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+                        "Resource": ["arn:aws:s3:::*"],
+                        "Condition": {"StringEquals": {"aws:groups": "readers"}}
+                    }]
+                })),
+            )
+            .await;
+        let context = ambient.slot.installed_app_context().unwrap();
+        crate::runtime_sources::with_test_global_app_context(context, async {
+            let unbound = crate::storage::authorization::tests::fixture::request(Method::GET).build();
+            let fallback = crate::storage::authorization::resource_free_condition_values(&unbound, &reader);
+            assert_eq!(fallback["groups"], ["readers"]);
+            let mut req = serving.request(Some(&reader), None);
+            let err = authorize_request_core(&mut req, Action::S3Action(S3Action::ListBucketAction), None, false)
+                .await
+                .expect_err("a group from the other instance cannot grant access");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            // Use the same credential snapshot after granting membership on this server.
+            serving
+                .iam
+                .add_users_to_group("readers", vec![USER.to_owned()])
+                .await
+                .unwrap();
+            for action in [S3Action::ListBucketAction, S3Action::ListBucketVersionsAction] {
+                let mut req = serving.request(Some(&reader), None);
+                authorize_request_core(&mut req, Action::S3Action(action), None, false)
+                    .await
+                    .expect("live membership on the serving instance");
+            }
+        })
+        .await;
+    });
+}
+
+#[test]
 fn explicit_iam_deny_overrides_bucket_policy_allow_for_all_s3_actions() {
     crate::app::gating_test_env::run_large_stack_test("explicit-iam-deny-all-actions", || async {
         let fixture = Fixture::new().await;

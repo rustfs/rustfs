@@ -235,7 +235,7 @@ pub mod bucket {
         pub use rustfs_lifecycle::{HourlyLifecycleConfiguration, HourlyLifecycleUpdate};
 
         pub use crate::bucket::metadata_sys::{
-            BucketConfigPublishHook, BucketEngineSnapshot, BucketMetadataMutationGuard, BucketMetadataSys,
+            BucketConfigPublishHook, BucketEngineSnapshot, BucketListingSnapshot, BucketMetadataMutationGuard, BucketMetadataSys,
             MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, ObjectLockConfigState, ScannerBucketIncarnationReadGuard,
             acquire_bucket_metadata_transaction_lock, acquire_bucket_metadata_transaction_lock_for_incarnation,
             acquire_scanner_bucket_incarnation_fence, acquire_scanner_bucket_incarnation_read_fence,
@@ -248,11 +248,11 @@ pub mod bucket {
             get_on_demand_migration_config_in, get_public_access_block_config, get_quota_config, get_replication_config,
             get_request_payment_config, get_s3_tagging_config, get_sse_config, get_tagging_config, get_versioning_config,
             get_website_config, init_bucket_metadata_sys, list_bucket_targets, read_hourly_lifecycle_config,
-            read_scoped_engine_snapshot, register_bucket_config_subscriber, reload_bucket_metadata, remove_bucket_metadata,
-            remove_bucket_metadata_if_absent, replace_hourly_lifecycle_config, set_bucket_metadata, update,
-            update_bucket_targets_under_transaction_lock, update_config_with, update_if_incarnation, update_if_incarnation_at,
-            update_quota_if_incarnation, update_quota_if_incarnation_at, update_s3_tagging_config, update_under_transaction_lock,
-            update_under_transaction_lock_at,
+            read_scoped_engine_snapshot, read_scoped_listing_snapshot, register_bucket_config_subscriber, reload_bucket_metadata,
+            remove_bucket_metadata, remove_bucket_metadata_if_absent, replace_hourly_lifecycle_config, set_bucket_metadata,
+            update, update_bucket_targets_under_transaction_lock, update_config_with, update_if_incarnation,
+            update_if_incarnation_at, update_quota_if_incarnation, update_quota_if_incarnation_at, update_s3_tagging_config,
+            update_under_transaction_lock, update_under_transaction_lock_at,
         };
         #[cfg(feature = "test-util")]
         pub use crate::bucket::metadata_sys::{ConfigWriteLockProbe, test_support};

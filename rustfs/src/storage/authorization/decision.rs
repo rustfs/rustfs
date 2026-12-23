@@ -29,7 +29,7 @@
 use super::conditions::{
     LoadedBucketPolicy, authorization_conditions_with_internal, bucket_policy_needs_existing_object_tag_from_hint,
     load_bucket_policy_and_tag_hint, loaded_bucket_policy_needs_multipart_sse, maybe_merge_multipart_sse_conditions,
-    maybe_merge_object_tag_conditions, request_authz_facts, request_principal, root_access_key,
+    maybe_merge_object_tag_conditions, request_authz_facts, request_principal, with_request_root_credentials,
 };
 use super::guards::load_bucket_config_mutation_snapshot;
 use super::table_data_plane::{
@@ -571,7 +571,7 @@ fn authorize_request_with_facts<'a>(
     facts: &'a AuthzFacts,
     internal_object_authorization: bool,
 ) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move {
+    Box::pin(with_request_root_credentials(req.server_context().cloned(), async move {
         let action = facts.action();
         let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
         let cred = req_info.cred.clone();
@@ -609,8 +609,7 @@ fn authorize_request_with_facts<'a>(
         if let Some(cred) = &cred {
             let iam_store = request_iam_store(req)?;
 
-            let root_access_key = root_access_key();
-            let principal = request_principal(req, cred, &root_access_key).with_owner(is_owner);
+            let principal = request_principal(req, cred).with_owner(is_owner);
             let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
             let action_args = build_args(&principal, facts, &conditions);
@@ -943,8 +942,7 @@ fn authorize_request_with_facts<'a>(
             }
         } else {
             let default_cred = rustfs_credentials::Credentials::default();
-            let root_access_key = root_access_key();
-            let principal = request_principal(req, &default_cred, &root_access_key);
+            let principal = request_principal(req, &default_cred);
             let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
             let no_groups: Option<Vec<String>> = None;
@@ -1093,7 +1091,7 @@ fn authorize_request_with_facts<'a>(
         }
 
         Err(denial.deny(req, "no_policy_allows_action", action))
-    })
+    }))
 }
 
 // Multipart parts are staged and become visible only after CompleteMultipartUpload,

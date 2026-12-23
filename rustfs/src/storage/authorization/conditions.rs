@@ -34,7 +34,7 @@ use crate::storage::request_markers::{
 use crate::storage::storage_api::ecfs_consumer::StorageObjectOptions;
 use crate::storage::storage_api::ecfs_consumer::contract::multipart::MultipartOperations as _;
 use crate::storage::storage_api::ecfs_consumer::contract::object::ObjectOperations as _;
-use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
+use crate::storage::storage_api::runtime_sources_consumer::{ServerContextSlot, runtime_sources};
 use crate::storage::{
     ECStore, StorageError, decode_tags_to_map, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
 };
@@ -47,6 +47,7 @@ use rustfs_policy::policy::{
 };
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use std::collections::HashMap;
+use std::sync::Arc;
 use time::OffsetDateTime;
 
 #[derive(Clone, Debug)]
@@ -360,16 +361,52 @@ pub(crate) fn request_authz_facts<R: AuthorizationRequest + ?Sized>(req: &R, tar
 pub(crate) fn request_principal<'a, R: AuthorizationRequest + ?Sized>(
     req: &R,
     cred: &'a rustfs_credentials::Credentials,
-    root: &str,
 ) -> AuthzPrincipal<'a> {
-    AuthzPrincipal::with_session_presence(cred, root, req.req_info().and_then(|info| info.keystone_session_present))
+    let slot = req.server_context();
+    let root = request_root_access_key(slot);
+    let principal =
+        AuthzPrincipal::with_session_presence(cred, &root, req.req_info().and_then(|info| info.keystone_session_present));
+    let Some(slot) = slot else {
+        return principal;
+    };
+    // An empty group set on this server must not fall back to the ambient IAM.
+    principal.with_live_groups(|user| {
+        if user.is_empty() {
+            return Vec::new();
+        }
+        slot.installed_app_context()
+            .map(|context| context.iam())
+            .filter(|iam| iam.is_ready())
+            .map(|iam| iam.handle().user_group_memberships(user))
+            .unwrap_or_default()
+    })
+}
+
+fn request_root_credentials(slot: Option<&Arc<ServerContextSlot>>) -> Option<rustfs_credentials::Credentials> {
+    match slot {
+        Some(slot) => slot
+            .installed_app_context()
+            .and_then(|context| context.action_credentials().get()),
+        None => runtime_sources::current_action_credentials(),
+    }
 }
 
 /// The root access key a principal is compared against to be the `Account`.
-pub(crate) fn root_access_key() -> String {
-    runtime_sources::current_action_credentials()
-        .map(|root| root.access_key)
-        .unwrap_or_default()
+pub(crate) fn request_root_access_key(slot: Option<&Arc<ServerContextSlot>>) -> String {
+    request_root_credentials(slot).map(|root| root.access_key).unwrap_or_default()
+}
+
+/// IAM checks the parent of an STS or service credential independently of the
+/// request's owner flag. Only a bound server may override an enclosing scope.
+pub(crate) async fn with_request_root_credentials<F: std::future::Future>(
+    slot: Option<Arc<ServerContextSlot>>,
+    operation: F,
+) -> F::Output {
+    if slot.is_some() {
+        rustfs_iam::sys::with_scoped_root_credentials(request_root_credentials(slot.as_ref()), operation).await
+    } else {
+        operation.await
+    }
 }
 
 pub(crate) fn authorization_conditions<R: AuthorizationRequest + ?Sized>(
@@ -576,8 +613,7 @@ pub(crate) fn resource_free_condition_values<R: AuthorizationRequest + ?Sized>(
     req: &R,
     cred: &rustfs_credentials::Credentials,
 ) -> HashMap<String, Vec<String>> {
-    let root = root_access_key();
-    let principal = request_principal(req, cred, &root);
+    let principal = request_principal(req, cred);
     let target = AuthzTarget {
         action: Action::None,
         bucket: "",

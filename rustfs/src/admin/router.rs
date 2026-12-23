@@ -1308,7 +1308,7 @@ pub(crate) fn dispatch<T: OwnedOperation>(
                 mat.value
                     .call(request, mat.params)
                     .await
-                    .map_err(|error| error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+                    .or_else(super::handlers::admin_v5::handler_error)
             } else if envelope.method() != Method::GET && router.table.at(&route_key(&Method::GET, path)).is_ok() {
                 Err(StatusCode::METHOD_NOT_ALLOWED)
             } else {
