@@ -29,7 +29,7 @@
 //! through this module.
 
 use crate::app::RequestEnvelope;
-use crate::storage::helper::spawn_background_with_context;
+use crate::storage::helper::spawn_delivery_with_context;
 use crate::storage::request_context::RequestContext;
 use hashbrown::HashMap;
 use rustfs_audit::entity::{ApiDetailsBuilder, AuditEntry, AuditEntryBuilder};
@@ -267,7 +267,7 @@ impl<'a> AccountAuditRecord<'a> {
 pub(crate) fn emit(context: &AccountAuditContext, record: AccountAuditRecord<'_>) {
     let entry = build_entry(context, &record);
     let request_context = context.request_context.clone();
-    spawn_background_with_context(request_context, async move {
+    spawn_delivery_with_context(request_context, async move {
         AuditLogger::log(entry).await;
     });
 }

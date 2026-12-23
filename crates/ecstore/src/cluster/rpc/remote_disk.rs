@@ -3518,11 +3518,13 @@ impl RemoteDisk {
         health: Arc<DiskHealthTracker>,
         cancel_token: CancellationToken,
     ) {
+        const MIN_PROBE_GAP: Duration = Duration::from_millis(50);
         let mut interval = time::interval(get_drive_returning_probe_interval());
         let peer_health = peer_health_for_addr(&addr);
         let mut probe_rx = peer_health.subscribe_recovery_probe();
         let initial_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
         let mut last_probe_completed: Option<time::Instant> = None;
+        let mut wakeup = None;
         debug!(
             event = EVENT_REMOTE_DISK_HEALTH,
             component = LOG_COMPONENT_ECSTORE,
@@ -3553,21 +3555,27 @@ impl RemoteDisk {
                         return;
                     }
                     if let Some(last) = last_probe_completed {
-                        let min_gap = Duration::from_millis(50);
                         let elapsed = last.elapsed();
-                        if elapsed < min_gap {
+                        if elapsed < MIN_PROBE_GAP {
                             tokio::select! {
                                 _ = cancel_token.cancelled() => return,
-                                _ = time::sleep(min_gap - elapsed) => {}
+                                _ = time::sleep(MIN_PROBE_GAP - elapsed) => {}
                             }
                         }
                     }
                     let _ = probe_rx.borrow_and_update();
+                    wakeup = Some(time::Instant::now());
                     interval.reset();
                 }
             }
 
+            // Keep a wakeup pending for at most one normal interval. A sibling
+            // may own the offline peer's probe slot when connectivity returns.
+            let expedited = wakeup.is_some_and(|at| at.elapsed() < interval.period());
             if Self::defer_background_recovery_probe(&addr) {
+                if expedited {
+                    interval.reset_after(MIN_PROBE_GAP);
+                }
                 continue;
             }
             let completed_before = health.completed_ops();
@@ -3616,8 +3624,16 @@ impl RemoteDisk {
                     );
                     return;
                 }
+                // Complete probation on this monitor. Only consecutive successful
+                // disk RPCs advance the drive, even when transport is reachable.
+                if expedited && health.runtime_state() == RuntimeDriveHealthState::Returning {
+                    interval.reset_after(MIN_PROBE_GAP);
+                }
             } else {
                 health.mark_failure_unless_progressed(&endpoint, "disk_info_probe_failed", completed_before);
+                if wakeup.take().is_some() {
+                    interval.reset();
+                }
             }
         }
     }
@@ -10222,6 +10238,7 @@ mod tests {
     struct AuthenticatedReadPeer {
         audience: String,
         disk_info_calls: Arc<AtomicU32>,
+        reject_disk_info_call: Arc<AtomicU32>,
         read_all_calls: Arc<AtomicU32>,
         rename_batch_calls: Arc<AtomicU32>,
         rename_batch_disks: Arc<StdMutex<Vec<String>>>,
@@ -10259,6 +10276,7 @@ mod tests {
             Self {
                 audience,
                 disk_info_calls: Arc::new(AtomicU32::new(0)),
+                reject_disk_info_call: Arc::default(),
                 read_all_calls: Arc::new(AtomicU32::new(0)),
                 rename_batch_calls: Arc::new(AtomicU32::new(0)),
                 rename_batch_disks: Arc::default(),
@@ -10517,7 +10535,14 @@ mod tests {
                                 if !opts.noop {
                                     return Err(Status::invalid_argument("recovery probe must use noop disk_info"));
                                 }
-                                peer.disk_info_calls.fetch_add(1, Ordering::AcqRel);
+                                let call = peer.disk_info_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                                if call == peer.reject_disk_info_call.load(Ordering::Acquire) {
+                                    return Ok(Response::new(DiskInfoResponse {
+                                        success: false,
+                                        disk_info: String::new(),
+                                        error: Some(DiskError::FaultyDisk.into()),
+                                    }));
+                                }
                                 let disk_info = serde_json::to_string(&DiskInfo {
                                     total: 1,
                                     free: 1,
@@ -13709,6 +13734,73 @@ mod tests {
         )
         .await;
 
+        peer.stop().await;
+    }
+
+    #[tokio::test]
+    #[serial(remote_disk_recovery_probe)]
+    async fn recovery_wakeup_requires_consecutive_drive_probes_and_respects_peer_cooldown() {
+        use rustfs_io_metrics::internode_metrics::{cluster_peer_should_bypass, record_peer_reachable, record_peer_unreachable};
+
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
+            .await
+            .expect("authenticated recovery peer must bind");
+        let endpoint = Endpoint::try_from(format!("{}/data1", peer.addr).as_str()).expect("valid endpoint");
+        let health = Arc::new(DiskHealthTracker::new());
+        health.mark_offline(&endpoint, "test_outage");
+        let peer_health = peer_health_for_addr(&peer.addr);
+        peer.peer.reject_disk_info_call.store(3, Ordering::Release);
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_DRIVE_RETURNING_PROBE_INTERVAL_SECS, Some("30")),
+                (rustfs_config::ENV_DRIVE_RETURNING_SUCCESS_THRESHOLD, Some("3")),
+            ],
+            async {
+                let monitor = tokio::spawn(RemoteDisk::monitor_remote_disk_recovery(
+                    peer.addr.clone(),
+                    endpoint,
+                    Arc::clone(&health),
+                    CancellationToken::new(),
+                ));
+                time::timeout(Duration::from_secs(3), async {
+                    while health.runtime_state() != RuntimeDriveHealthState::Returning {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("first disk_info must enter probation");
+                assert!(health.is_faulty());
+                assert_eq!(peer.peer.disk_info_calls(), 1);
+
+                record_peer_unreachable(&peer.addr, 1);
+                assert!(!cluster_peer_should_bypass(&peer.addr, Duration::from_secs(30)));
+                peer_health.notify_recovery_probe();
+                time::sleep(Duration::from_millis(150)).await;
+                assert_eq!(peer.peer.disk_info_calls(), 1, "wake must respect the shared offline probe window");
+                record_peer_reachable(&peer.addr);
+                time::timeout(Duration::from_secs(3), async {
+                    while health.runtime_state() != RuntimeDriveHealthState::Offline {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("third disk_info rejection must restart probation");
+                assert_eq!(peer.peer.disk_info_calls(), 3);
+                assert!(health.is_faulty());
+                assert_eq!(health.online_recovery_epoch(), 0);
+
+                peer_health.notify_recovery_probe();
+                time::timeout(Duration::from_secs(3), monitor)
+                    .await
+                    .expect("one wake must drive all remaining checks before the normal interval")
+                    .expect("recovery monitor must finish");
+                assert_eq!(peer.peer.disk_info_calls(), 6, "three fresh successes required after rejection");
+                assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Online);
+                assert_eq!(health.online_recovery_epoch(), 1);
+            },
+        )
+        .await;
         peer.stop().await;
     }
 

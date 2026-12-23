@@ -280,12 +280,14 @@ pub(crate) mod head_prefix_consumer {
 }
 
 pub(crate) mod helper_consumer {
+    pub(crate) use super::super::helper::{
+        DetachedMutationOwnerGuard, OperationHelper, build_owned_event_resp_elements, drain_background_deliveries,
+        run_owned_mutation, spawn_background_with_context, spawn_delivery, spawn_delivery_with_context,
+        spawn_detached_mutation_owner,
+    };
     #[cfg(test)]
     pub(crate) use super::super::helper::{
         MutationCompletionProbe, capture_mutation_event_for_test, pause_committed_mutation_for_test,
-    };
-    pub(crate) use super::super::helper::{
-        OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
     };
 
     pub(crate) type StorageObjectInfo = super::StorageObjectInfo;
@@ -666,6 +668,8 @@ pub(crate) mod ecstore_error {
 }
 
 pub(crate) mod ecstore_event {
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::event::send_event;
     pub(crate) use rustfs_ecstore::api::event::{EventArgs, register_event_dispatch_hook};
 }
 
@@ -1696,7 +1700,14 @@ pub(crate) fn shutdown_background_services() {
 }
 
 pub(crate) fn wait_for_detached_mutations(timeout: std::time::Duration) -> BoxFuture<'static, bool> {
-    Box::pin(async move { ecstore_global::wait_for_detached_mutations(timeout).await })
+    Box::pin(async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        if !super::helper::drain_detached_mutation_owners(timeout).await {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        ecstore_global::wait_for_detached_mutations(remaining).await
+    })
 }
 
 pub(crate) fn shutdown_background_monitors() {

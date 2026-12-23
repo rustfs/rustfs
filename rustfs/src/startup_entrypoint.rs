@@ -21,6 +21,7 @@ use crate::{
         ConnectRelayMaterialKind, ConnectRelayOpts, ConnectReportUploadOpts, ConnectSiteReplicationPerformanceOpts,
         ConnectTelemetryArtifactOpts, ConnectTelemetryCommands, ConnectThreadProfileScope, ConnectTopCommands, Opt,
     },
+    connect::enabled_build_features,
     startup_lifecycle::{StartupRuntimeLifecycle, StartupShutdownFailure, run_startup_runtime_lifecycle},
     startup_preflight::{StartupServerPreflightError, bootstrap_external_prefix_compat, init_startup_server_preflight},
     startup_server::{StartupHttpServers, StartupListenContext, init_startup_http_servers, init_startup_listen_context},
@@ -1895,36 +1896,6 @@ fn hash_current_executable() -> Result<String> {
     Ok(hex_simd::encode_to_string(hasher.finalize(), hex_simd::AsciiCase::Lower))
 }
 
-fn enabled_build_features() -> Vec<String> {
-    let mut features = Vec::new();
-    for (enabled, name) in [
-        (cfg!(feature = "connect-e2e-short-credentials"), "connect-e2e-short-credentials"),
-        (cfg!(feature = "dial9"), "dial9"),
-        (cfg!(feature = "e2e-test-hooks"), "e2e-test-hooks"),
-        (cfg!(feature = "ftps"), "ftps"),
-        (cfg!(feature = "full"), "full"),
-        (cfg!(feature = "gcs"), "gcs"),
-        (cfg!(feature = "hotpath"), "hotpath"),
-        (cfg!(feature = "hotpath-alloc"), "hotpath-alloc"),
-        (cfg!(feature = "hotpath-cpu"), "hotpath-cpu"),
-        (cfg!(feature = "io-scheduler-debug"), "io-scheduler-debug"),
-        (cfg!(feature = "license"), "license"),
-        (cfg!(feature = "metrics-gpu"), "metrics-gpu"),
-        (cfg!(feature = "offline-enrollment-e2e-root"), "offline-enrollment-e2e-root"),
-        (cfg!(feature = "pyroscope"), "pyroscope"),
-        (cfg!(feature = "m-compatible"), "m-compatible"),
-        (cfg!(feature = "sftp"), "sftp"),
-        (cfg!(feature = "swift"), "swift"),
-        (cfg!(feature = "tracing-chunk-debug"), "tracing-chunk-debug"),
-        (cfg!(feature = "webdav"), "webdav"),
-    ] {
-        if enabled {
-            features.push(name.to_owned());
-        }
-    }
-    features
-}
-
 fn execute_connect_license(command: ConnectLicenseCommands) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
@@ -2237,7 +2208,7 @@ fn run_server<'a>(
         let startup_plan = match crate::pool_reload::verify_startup_peer_topology_agreement_pre_store(
             &server_ctx,
             &endpoint_pools,
-            &instance_ctx,
+            &readiness,
             &storage_shutdown_token,
         )
         .await

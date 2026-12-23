@@ -51,6 +51,7 @@ use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_iam::mfa::service as mfa_service;
+use rustfs_iam::sys::is_rustfs_oidc_claims;
 use rustfs_madmin::account::{AccountMfaSummary, ChangePasswordRequest, IdentityType, SelfAccountInfo, SetUserSecretKeyRequest};
 use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq, SITE_REPL_API_VERSION, SRIAMItem, SRIAMUser};
 use rustfs_policy::auth::is_secret_key_valid;
@@ -91,23 +92,39 @@ impl Operation for SelfAccountInfoHandler {
         let iam_store =
             current_ready_iam_handle().map_err(|_| s3::error(S3ErrorCode::InternalError, "iam is not initialized"))?;
 
+        let is_oidc = is_rustfs_oidc_claims(caller.credentials.claims_or_empty());
         // Root has no IAM record at all — `check_key` special-cases it — so its
         // status and memberships are synthesized rather than looked up.
-        let (status, member_of) = if matches!(caller.identity_type, IdentityType::Root) {
-            ("enabled".to_string(), Vec::new())
+        let (status, member_of, has_builtin_user) = if matches!(caller.identity_type, IdentityType::Root) || is_oidc {
+            ("enabled".to_string(), Vec::new(), false)
         } else {
             match iam_store.get_user_info(&caller.access_key).await {
-                Ok(info) => (info.status.as_ref().to_string(), info.member_of.unwrap_or_default()),
+                Ok(info) => (info.status.as_ref().to_string(), info.member_of.unwrap_or_default(), true),
                 // A federated session has no builtin user record; that is not an
                 // error, it just means there is nothing builtin to report.
-                Err(_) => ("enabled".to_string(), Vec::new()),
+                Err(_) => ("enabled".to_string(), Vec::new(), false),
             }
         };
 
-        let policies = iam_store
-            .policy_db_get(&caller.access_key, &caller.credentials.groups)
-            .await
-            .unwrap_or_default();
+        let policies = if matches!(caller.identity_type, IdentityType::Sts) {
+            let (sts_policies, has_sts_mapping) = iam_store
+                .sts_policy_db_get_with_identity_mapping(&caller.access_key, &caller.credentials.groups)
+                .await
+                .unwrap_or_default();
+            if is_oidc || !has_builtin_user || has_sts_mapping {
+                sts_policies
+            } else {
+                iam_store
+                    .policy_db_get(&caller.access_key, &caller.credentials.groups)
+                    .await
+                    .unwrap_or(sts_policies)
+            }
+        } else {
+            iam_store
+                .policy_db_get(&caller.access_key, &caller.credentials.groups)
+                .await
+                .unwrap_or_default()
+        };
 
         let mfa = account_mfa(&req, &caller).await?;
         let profile = oidc_profile_fields(&caller.credentials);
@@ -870,5 +887,200 @@ mod tests {
 
         assert!(router.contains_route(Method::GET, ACCOUNT_INFO_ROUTE));
         assert!(router.contains_route(Method::POST, ACCOUNT_PASSWORD_ROUTE));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn self_account_info_uses_sts_policy_db_get_for_sts_identity() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, ServerContextSlot};
+        use rustfs_credentials::Credentials;
+        use rustfs_iam::store::{Store as _, object::ObjectStore};
+        use rustfs_kms::KmsServiceManager;
+        use rustfs_policy::auth::get_new_credentials_with_metadata;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+
+        struct TestKms;
+        impl KmsInterface for TestKms {
+            fn handle(&self) -> Arc<KmsServiceManager> {
+                Arc::new(KmsServiceManager::new())
+            }
+        }
+
+        let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("init IAM");
+        let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(Arc::clone(&iam))), Arc::new(TestKms)));
+        let root_secret = "account-sts-root-secret";
+        let root_cred = Credentials {
+            access_key: "account-sts-root".to_string(),
+            secret_key: root_secret.to_string(),
+            status: "on".to_string(),
+            ..Default::default()
+        };
+        assert!(context.publish_action_credentials(root_cred.clone()));
+
+        let policy: rustfs_policy::policy::Policy = serde_json::from_str(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .expect("parse sts policy");
+        iam.set_policy("sts-self-policy", policy).await.expect("create sts policy");
+
+        let parent = "oidc:test-idp:user-123";
+        let claims = HashMap::from([
+            ("iss".to_string(), serde_json::json!("rustfs-oidc")),
+            ("oidc_provider".to_string(), serde_json::json!("test-idp")),
+            ("sub".to_string(), serde_json::json!("user-123")),
+            ("parent".to_string(), serde_json::json!(parent)),
+            (
+                "exp".to_string(),
+                serde_json::json!((OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp()),
+            ),
+        ]);
+        let mut sts_cred = get_new_credentials_with_metadata(&claims, root_secret).expect("mint temporary STS credentials");
+        sts_cred.parent_user = parent.to_string();
+        rustfs_iam::sys::with_scoped_root_credentials(Some(root_cred.clone()), async {
+            iam.set_temp_user(&sts_cred.access_key, &sts_cred, Some("sts-self-policy"))
+                .await
+                .expect("persist STS session with STS policy mapping");
+        })
+        .await;
+
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&context)));
+        let req = TestRequest::new(Method::GET, ACCOUNT_INFO_ROUTE)
+            .credentials(&sts_cred.access_key, &sts_cred.secret_key, Some(&sts_cred.session_token))
+            .extension(slot.clone())
+            .body(rustfs_s3_types::Body::empty())
+            .build();
+
+        let response = rustfs_iam::sys::with_scoped_root_credentials(
+            Some(root_cred.clone()),
+            crate::runtime_sources::with_test_global_app_context(Arc::clone(&context), async {
+                SelfAccountInfoHandler {}.call(req, Params::new()).await
+            }),
+        )
+        .await
+        .expect("SelfAccountInfoHandler must succeed for STS identity");
+        let (status, _headers, resp_body) = response.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        let body = crate::admin::utils::read_compatible_admin_body(
+            resp_body,
+            MAX_ADMIN_REQUEST_BODY_SIZE,
+            ACCOUNT_INFO_ROUTE,
+            &sts_cred.secret_key,
+        )
+        .await
+        .expect("decode account info response");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("parse account info json");
+        let policies: Vec<&str> = parsed["policies"]
+            .as_array()
+            .expect("policies array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            policies.contains(&"sts-self-policy"),
+            "IdentityType::Sts must resolve STS policies via sts_policy_db_get; got {policies:?}"
+        );
+
+        // Builtin IAM user signed in via STS without an explicit STS mapping must still retain its regular IAM policies.
+        let regular_policy: rustfs_policy::policy::Policy = serde_json::from_str(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .expect("parse regular policy");
+        iam.set_policy("regular-self-policy", regular_policy)
+            .await
+            .expect("create regular policy");
+        iam.create_user(
+            "builtin-sts-user",
+            &AddOrUpdateUserReq {
+                secret_key: "builtin-sts-user-secret".to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create builtin user");
+        iam.policy_db_set("builtin-sts-user", rustfs_iam::store::UserType::Reg, false, "regular-self-policy")
+            .await
+            .expect("attach regular policy");
+        let builtin_parent_cred = Credentials {
+            access_key: "builtin-sts-user".to_string(),
+            secret_key: "builtin-sts-user-secret".to_string(),
+            status: "on".to_string(),
+            ..Default::default()
+        };
+        let builtin_claims = HashMap::from([
+            ("parent".to_string(), serde_json::json!("builtin-sts-user")),
+            (
+                "exp".to_string(),
+                serde_json::json!((OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp()),
+            ),
+        ]);
+        let mut builtin_sts_cred =
+            get_new_credentials_with_metadata(&builtin_claims, root_secret).expect("mint builtin STS session");
+        builtin_sts_cred.parent_user = "builtin-sts-user".to_string();
+        rustfs_iam::sys::with_scoped_root_credentials(Some(root_cred.clone()), async {
+            iam.set_temp_user_from_parent(&builtin_sts_cred, &builtin_parent_cred)
+                .await
+                .expect("persist builtin STS session");
+        })
+        .await;
+        let req2 = TestRequest::new(Method::GET, ACCOUNT_INFO_ROUTE)
+            .credentials(
+                &builtin_sts_cred.access_key,
+                &builtin_sts_cred.secret_key,
+                Some(&builtin_sts_cred.session_token),
+            )
+            .extension(slot)
+            .body(rustfs_s3_types::Body::empty())
+            .build();
+        let response2 = rustfs_iam::sys::with_scoped_root_credentials(
+            Some(root_cred),
+            crate::runtime_sources::with_test_global_app_context(Arc::clone(&context), async {
+                SelfAccountInfoHandler {}.call(req2, Params::new()).await
+            }),
+        )
+        .await
+        .expect("SelfAccountInfoHandler must succeed for builtin STS session");
+        let (status2, _headers2, resp_body2) = response2.into_parts();
+        assert_eq!(status2, StatusCode::OK);
+        let body2 = crate::admin::utils::read_compatible_admin_body(
+            resp_body2,
+            MAX_ADMIN_REQUEST_BODY_SIZE,
+            ACCOUNT_INFO_ROUTE,
+            &builtin_sts_cred.secret_key,
+        )
+        .await
+        .expect("decode builtin STS account info response");
+        let parsed2: serde_json::Value = serde_json::from_slice(&body2).expect("parse builtin STS account info json");
+        let policies2: Vec<&str> = parsed2["policies"]
+            .as_array()
+            .expect("policies array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            policies2.contains(&"regular-self-policy"),
+            "builtin user STS session must still resolve regular IAM policies; got {policies2:?}"
+        );
     }
 }

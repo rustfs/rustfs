@@ -14,7 +14,6 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
-use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::rebalance::{
     DiskStat, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStopPropagationRecord, decode_rebalance_stop_propagation_record,
@@ -160,7 +159,7 @@ fn retry_rebalance_start_operation<'a, T, F, Fut>(
     request_id: &'a str,
     actor: &'a str,
     remote_addr: &'a str,
-    deadline: Instant,
+    deadline: &'a mut Option<Instant>,
     operation_fn: F,
 ) -> BoxFuture<'a, Result<T, StorageError>>
 where
@@ -176,6 +175,9 @@ where
                 Ok(value) => return Ok(value),
                 Err(err) if is_rebalance_start_fleet_proof_retryable(&err) => {
                     let now = Instant::now();
+                    // Share one retry window across all start stages. Inventory
+                    // time before the first missing proof must not consume it.
+                    let deadline = *deadline.get_or_insert(now + REBALANCE_START_FLEET_PROOF_RETRY_BUDGET);
                     if now >= deadline {
                         return Err(err);
                     }
@@ -636,14 +638,7 @@ impl Operation for RebalanceStart {
             return Err(s3_error!(OperationAborted, "rebalance is already in progress"));
         }
 
-        let bucket_infos = store
-            .list_bucket(&BucketOptions::default())
-            .await
-            .map_err(|e| s3_error!(InternalError, "failed to list buckets for rebalance: {}", e))?;
-
-        let buckets: Vec<String> = bucket_infos.into_iter().map(|bucket| bucket.name).collect();
-
-        let fleet_proof_deadline = Instant::now() + REBALANCE_START_FLEET_PROOF_RETRY_BUDGET;
+        let mut fleet_proof_deadline = None;
         // A missing proof fails before init publishes metadata. Retrying the full
         // operation reacquires its gates and revalidates competing starts.
         let id = match retry_rebalance_start_operation(
@@ -652,8 +647,8 @@ impl Operation for RebalanceStart {
             &request_id,
             &actor,
             &remote_addr,
-            fleet_proof_deadline,
-            || store.init_rebalance_start(buckets.clone()),
+            &mut fleet_proof_deadline,
+            || store.init_rebalance_start_from_inventory(),
         )
         .await
         {
@@ -734,7 +729,7 @@ impl Operation for RebalanceStart {
                         &request_id,
                         &actor,
                         &remote_addr,
-                        fleet_proof_deadline,
+                        &mut fleet_proof_deadline,
                         || store.start_rebalance_for_id(&id),
                     )
                     .await;
@@ -840,7 +835,7 @@ impl Operation for RebalanceStart {
                             &request_id,
                             &actor,
                             &remote_addr,
-                            fleet_proof_deadline,
+                            &mut fleet_proof_deadline,
                             || notification_sys.load_rebalance_meta(true),
                         )
                         .await;
@@ -1616,7 +1611,7 @@ mod rebalance_handler_tests {
                     "request-id",
                     "actor",
                     "remote",
-                    super::Instant::now() + super::REBALANCE_START_FLEET_PROOF_RETRY_BUDGET,
+                    &mut None,
                     move || {
                         let attempts = Arc::clone(&attempts);
                         async move {
@@ -1646,17 +1641,44 @@ mod rebalance_handler_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_rebalance_fleet_proof_budget_starts_after_inventory_and_is_shared() {
+        let mut deadline = None;
+        let mut first = true;
+        retry_rebalance_start_operation("init", "", "request", "actor", "remote", &mut deadline, || {
+            let walking = std::mem::take(&mut first);
+            async move {
+                if walking {
+                    tokio::time::sleep(super::REBALANCE_START_FLEET_PROOF_RETRY_BUDGET).await;
+                    Err(StorageError::other(super::REBALANCE_START_FLEET_PROOF_MARKER))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .expect("a slow inventory must leave time for readiness retries");
+        let expires = deadline.expect("a missing proof starts the retry budget");
+        let error = retry_rebalance_start_operation("start", "id", "request", "actor", "remote", &mut deadline, || {
+            std::future::ready(Err::<(), _>(StorageError::other(super::REBALANCE_START_FLEET_PROOF_MARKER)))
+        })
+        .await
+        .expect_err("later stages share the first deadline");
+        assert!(is_rebalance_start_fleet_proof_retryable(&error));
+        assert_eq!(super::Instant::now(), expires);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_rebalance_init_retry_exhaustion_returns_503_with_retry_after() {
         let mut attempts = 0;
         let started = super::Instant::now();
-        let deadline = started + super::REBALANCE_START_FLEET_PROOF_RETRY_BUDGET;
+        let mut deadline = None;
         let err = retry_rebalance_start_operation::<(), _, _>(
             "init_rebalance_start",
             "",
             "request-id",
             "actor",
             "remote",
-            deadline,
+            &mut deadline,
             || {
                 attempts += 1;
                 std::future::ready(Err(StorageError::other(super::REBALANCE_START_FLEET_PROOF_MARKER)))
@@ -1694,7 +1716,7 @@ mod rebalance_handler_tests {
                 "request-id",
                 "actor",
                 "remote",
-                started + super::REBALANCE_START_FLEET_PROOF_RETRY_BUDGET,
+                &mut None,
                 || std::future::ready(Err(source.take().expect("non-readiness errors must not be retried"))),
             )
             .await
