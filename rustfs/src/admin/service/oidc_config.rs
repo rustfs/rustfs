@@ -24,9 +24,9 @@ use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_config::server_config::Config as ServerConfig;
 use rustfs_iam::oidc::{
     OidcConfigError, OidcConfigSnapshot, OidcProviderConfigInput, OidcProviderValidationInput, OidcProviderValidationResult,
-    build_upsert_provider_config, build_validation_provider_config, delete_persisted_provider_config, load_oidc_config_snapshot,
-    persisted_provider_secret, upsert_persisted_provider_config, validate_mutable_provider_id,
-    validate_oidc_provider_config_with_extra_root_ca,
+    SourcedOidcProviderConfig, build_upsert_provider_config, build_validation_provider_config, delete_persisted_provider_config,
+    load_oidc_config_snapshot, persisted_provider_secret, upsert_persisted_provider_config, validate_mutable_provider_id,
+    validate_oidc_provider_config_with_extra_root_ca, validate_unique_provider_issuers,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +114,8 @@ pub(crate) async fn upsert_config(provider_id: String, input: OidcProviderConfig
         let existing_secret = persisted_provider_secret(config, &provider_id);
         let provider = build_upsert_provider_config(&provider_id, input, existing_secret)?;
         upsert_persisted_provider_config(config, &provider);
+        let snapshot = load_oidc_config_snapshot(Some(config));
+        validate_unique_provider_issuers(snapshot.providers())?;
         Ok(())
     })
     .await
@@ -130,6 +132,16 @@ pub(crate) async fn delete_config(provider_id: String) -> Result<()> {
 
 pub(crate) async fn validate_config(input: OidcProviderValidationInput) -> Result<OidcProviderValidationResult> {
     let provider = build_validation_provider_config(input)?;
+    let context = current_app_context();
+    if let Some(active_config) = current_server_config_for_context(context.as_deref()) {
+        let mut providers = load_oidc_config_snapshot(Some(&active_config)).into_providers();
+        providers.retain(|existing| existing.config.id != provider.id);
+        providers.push(SourcedOidcProviderConfig {
+            config: provider.clone(),
+            source: rustfs_iam::oidc::OidcProviderConfigSource::Persisted,
+        });
+        validate_unique_provider_issuers(&providers)?;
+    }
     let extra_root_ca = crate::startup_auth::current_oidc_extra_root_ca_material()
         .await
         .map_err(OidcAdminConfigError::Validation)?;
