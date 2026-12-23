@@ -1390,7 +1390,7 @@ def check_s3_tests_runner(root: Path) -> list[str]:
     )
     readiness_body = readiness.group("body") if readiness else ""
     if (
-        '"http://${S3_HOST}:${S3_PORT}/health/ready"' not in readiness_body
+        '"${S3_ENDPOINT}/health/ready"' not in readiness_body
         or re.search(r"/health(?=[\"'\s])", readiness_body)
         or '[ "${READY_CODE}" != "200" ]' not in readiness_body
     ):
@@ -1429,7 +1429,7 @@ def check_s3_tests_runner(root: Path) -> list[str]:
         len(re.findall(r"\breturn\s+0\b", readiness_code)) != 2
         or len(re.findall(r"\breturn\s+0\b", signed_code)) != 1
         or len(re.findall(r"(?<![A-Za-z0-9_])RESPONSE=", signed_code)) != 1
-        or not response_command.startswith("awscurl ")
+        or not response_command.startswith("s3_awscurl ")
         or "\n" in response_command
         or response_operators
         or not signed_success
@@ -6783,12 +6783,12 @@ class SelfTests(unittest.TestCase):
             runner.parent.mkdir(parents=True)
             valid_runner = (
                 "test_s3_api_ready() {\n"
-                '    READY_CODE=$(curl "http://${S3_HOST}:${S3_PORT}/health/ready")\n'
+                '    READY_CODE=$(s3_curl "${S3_ENDPOINT}/health/ready")\n'
                 '    if [ "${READY_CODE}" != "200" ]; then\n'
                 "        return 1\n"
                 "    fi\n"
                 "    if command -v awscurl; then\n"
-                "        RESPONSE=$(awscurl --service s3)\n"
+                "        RESPONSE=$(s3_awscurl --service s3)\n"
                 '        if echo "${RESPONSE}" | grep -q "<ListAllMyBucketsResult"; then\n'
                 "            return 0\n"
                 "        fi\n"
@@ -6801,6 +6801,10 @@ class SelfTests(unittest.TestCase):
             runner.write_text(valid_runner)
             self.assertEqual(check_s3_tests_runner(root), [])
             runner.write_text(valid_runner.replace("--tb=long", "--showlocals --tb=long"))
+            self.assertEqual(len(check_s3_tests_runner(root)), 1)
+            runner.write_text(valid_runner.replace("${S3_ENDPOINT}", "http://${S3_HOST}:${S3_PORT}"))
+            self.assertEqual(len(check_s3_tests_runner(root)), 1)
+            runner.write_text(valid_runner.replace("s3_awscurl --service s3", 'echo "<ListAllMyBucketsResult"'))
             self.assertEqual(len(check_s3_tests_runner(root)), 1)
             runner.write_text(valid_runner.replace("/health/ready", "/health"))
             self.assertEqual(len(check_s3_tests_runner(root)), 1)
@@ -6819,15 +6823,15 @@ class SelfTests(unittest.TestCase):
             self.assertEqual(len(check_s3_tests_runner(root)), 1)
             runner.write_text(
                 valid_runner.replace(
-                    "RESPONSE=$(awscurl --service s3)",
-                    'RESPONSE=$(awscurl --service s3 || echo "<ListAllMyBucketsResult")',
+                    "RESPONSE=$(s3_awscurl --service s3)",
+                    'RESPONSE=$(s3_awscurl --service s3 || echo "<ListAllMyBucketsResult")',
                 )
             )
             self.assertEqual(len(check_s3_tests_runner(root)), 1)
             runner.write_text(
                 valid_runner.replace(
-                    "RESPONSE=$(awscurl --service s3)",
-                    'RESPONSE=$(awscurl --service s3; echo "<ListAllMyBucketsResult")',
+                    "RESPONSE=$(s3_awscurl --service s3)",
+                    'RESPONSE=$(s3_awscurl --service s3; echo "<ListAllMyBucketsResult")',
                 )
             )
             self.assertEqual(len(check_s3_tests_runner(root)), 1)
