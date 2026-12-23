@@ -3665,6 +3665,11 @@ fn process_connection(
             // deployment-wide setting.
             let tls_handshake = tls_acceptor.as_ref().map(|holder| holder.handshake_snapshot());
             let connection_is_tls = tls_handshake.is_some();
+            let stream_enabled = listener_settings.role == ListenerRole::Data
+                && matches!(
+                    rustfs_protos::ReadStreamMode::configured(),
+                    Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
+                );
 
             let core_service = if listener_settings.role == ListenerRole::Management {
                 // Do not install any direct RPC or Swift dispatch on the management listener.
@@ -3715,10 +3720,6 @@ fn process_connection(
                 ))
                 .add_service(heal_control_service)
                 .add_service(tier_mutation_control_service);
-                let stream_enabled = matches!(
-                    rustfs_protos::ReadStreamMode::configured(),
-                    Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
-                );
                 if let Some((_, rotation)) = &tls_handshake
                     && stream_enabled
                 {
