@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::bucket::endpoint_upload_slots::EndpointUploadSlots;
 use crate::bucket::metadata::BucketMetadata;
 use crate::bucket::metadata_sys::get_bucket_targets_config;
 use crate::bucket::metadata_sys::get_object_lock_config;
@@ -85,8 +86,8 @@ use time::{
     macros::format_description,
 };
 use tokio::sync::Mutex;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::RwLock;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
 use tracing::warn;
 use url::Url;
@@ -655,7 +656,7 @@ pub struct BucketTargetSys {
     target_update_mutexes: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     /// Upload slots per remote endpoint URL, shared by every client of that
     /// endpoint so rebuilt clients and other buckets draw from the same cap.
-    endpoint_upload_slots: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
+    endpoint_upload_slots: Arc<Mutex<HashMap<String, Weak<EndpointUploadSlots>>>>,
     #[cfg(test)]
     target_client_build_probe: Arc<Mutex<Option<TargetClientBuildProbe>>>,
     heartbeat_started: OnceLock<()>,
@@ -731,7 +732,7 @@ impl BucketTargetSys {
     /// The upload cap shared by every client of `endpoint` on this node, or
     /// `None` when `limit` is 0. Endpoints that differ only in host case, a
     /// default port, or a path share one cap, as they share one health entry.
-    fn endpoint_upload_slots<'a>(&'a self, endpoint: &'a Url, limit: usize) -> BoxFuture<'a, Option<Arc<Semaphore>>> {
+    fn endpoint_upload_slots<'a>(&'a self, endpoint: &'a Url, limit: usize) -> BoxFuture<'a, Option<Arc<EndpointUploadSlots>>> {
         Box::pin(async move {
             if limit == 0 {
                 return None;
@@ -742,7 +743,7 @@ impl BucketTargetSys {
             if let Some(slot) = slots.get(&key).and_then(Weak::upgrade) {
                 return Some(slot);
             }
-            let slot = Arc::new(Semaphore::new(limit.min(Semaphore::MAX_PERMITS)));
+            let slot = Arc::new(EndpointUploadSlots::new(key.clone(), limit));
             slots.insert(key, Arc::downgrade(&slot));
             Some(slot)
         })
@@ -2388,7 +2389,7 @@ pub struct TargetClient {
     pub(crate) capabilities: TargetCapabilities,
     /// Caps concurrent object uploads to this client's endpoint; `None` leaves
     /// them bounded only by the replication worker pools.
-    pub(crate) upload_slots: Option<Arc<Semaphore>>,
+    pub(crate) upload_slots: Option<Arc<EndpointUploadSlots>>,
     pub endpoint: String,
     pub credentials: Option<Credentials>,
     pub bucket: String,
@@ -2412,8 +2413,7 @@ impl TargetClient {
     /// any request is sent, so time spent queued is not charged to a request's
     /// operation deadline.
     pub(crate) async fn acquire_upload_slot(&self) -> Option<OwnedSemaphorePermit> {
-        // Acquiring fails only on a closed semaphore, and these are never closed.
-        Arc::clone(self.upload_slots.as_ref()?).acquire_owned().await.ok()
+        self.upload_slots.as_ref()?.acquire().await
     }
 
     pub(crate) async fn head_replica_checksum(
@@ -6432,7 +6432,7 @@ mod tests {
                 .await
                 .expect("client of another endpoint");
             let slots = Arc::clone(first.upload_slots.as_ref().expect("uploads are capped"));
-            assert_eq!(slots.available_permits(), 2);
+            assert_eq!(slots.available(), 2);
             assert!(Arc::ptr_eq(&slots, second.upload_slots.as_ref().expect("capped")));
             assert!(!Arc::ptr_eq(&slots, elsewhere.upload_slots.as_ref().expect("capped")));
 
