@@ -111,8 +111,8 @@ async fn test_sse_kms_writes_are_refused_with_503_while_kms_is_stopped() -> Resu
     assert_sse_kms_writes_refused(&client, "while-stopped", 503, "ServiceUnavailable", SERVICE_UNAVAILABLE_MESSAGE).await;
 
     info!("starting KMS again");
-    start_kms(&base.url, &base.access_key, &base.secret_key).await?;
-    wait_for_kms_ready(&base.url, &base.access_key, &base.secret_key).await?;
+    start_kms(base).await?;
+    wait_for_kms_ready(base).await?;
 
     let restored = client
         .put_object()
