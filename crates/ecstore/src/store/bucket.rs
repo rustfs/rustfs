@@ -1552,6 +1552,16 @@ impl ECStore {
         metadata_sys::get_bucket_incarnation_id_in(&self.ctx, bucket)
     }
 
+    /// Read-only disk lookup of `bucket`'s persisted `.bucket-incarnation` UUID
+    /// under a shared metadata transaction guard without consulting process-local
+    /// caches or triggering exclusive-lock legacy metadata migration.
+    pub fn find_live_bucket_incarnation_id_from_disk<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Option<Uuid>>> {
+        metadata_sys::find_live_bucket_incarnation_id_in(&self.ctx, bucket)
+    }
+
     /// Admit a new repair or migration on the current bucket generation.
     /// A proven legacy bucket may initialize its durable identity here. A retry
     /// reads the same identity after a completed or interrupted initialization.

@@ -12639,6 +12639,107 @@ async fn fence_scanner_usage_epoch_invalidates_admin_usage_snapshot_cache_and_cl
 }
 
 #[tokio::test]
+#[serial]
+async fn fence_scanner_usage_epoch_rewraps_primary_observations_and_drops_mismatched_identities() {
+    use rustfs_data_usage::{
+        BucketUsageInfo, DATA_USAGE_BUCKET_OBSERVATION_VERSION, DataUsageBucketObservation, DataUsageBucketObservationSource,
+        DataUsageSnapshotIdentity, DataUsageSnapshotSetState,
+    };
+
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
+
+    let incarnation = uuid::Uuid::from_u128(0x10810).to_string();
+    let completed_at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(40);
+    let walk_started_at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(35);
+    let mut authoritative =
+        complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(50)), 0);
+    authoritative.scanner_epoch = Some(2);
+    authoritative.scanner_cycle = Some(10);
+    authoritative.usage_snapshot_converged = Some(false);
+    authoritative.usage_snapshot_pending_buckets = vec!["hot".to_owned(), "stale".to_owned()];
+    authoritative.usage_snapshot_pending_bucket_count = 2;
+    authoritative.usage_snapshot_set_states = vec![DataUsageSnapshotSetState {
+        pool_index: 0,
+        set_index: 0,
+        scanner_epoch: Some(2),
+        scanner_cycle: Some(10),
+        scan_plan_digest: Some([7; 32]),
+        complete: true,
+        ..Default::default()
+    }];
+    let mut observed_usage = BucketUsageInfo {
+        objects_count: 2070,
+        size: 2_119_680,
+        bucket_incarnation: Some(incarnation.clone()),
+        ..Default::default()
+    };
+    observed_usage.mark_observed();
+    let valid_obs = DataUsageBucketObservation {
+        version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+        usage: observed_usage.clone(),
+        snapshot_identity: authoritative.snapshot_identity(),
+        completed_at,
+        local_walk_started_at: Some(walk_started_at),
+        sources: vec![DataUsageBucketObservationSource {
+            pool_index: 0,
+            set_index: 0,
+            bucket_incarnation: incarnation.clone(),
+            scanner_epoch: 2,
+            scanner_cycle: 10,
+            scan_plan_digest: [7; 32],
+            started_plan: [7; 32],
+            requested_plan: [7; 32],
+            completed_at,
+        }],
+    };
+    assert!(valid_obs.matches_snapshot(&authoritative, &incarnation));
+    let mut stale_obs = valid_obs.clone();
+    stale_obs.snapshot_identity = DataUsageSnapshotIdentity {
+        last_update: authoritative.last_update,
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(9),
+    };
+    authoritative
+        .usage_snapshot_bucket_observations
+        .insert("hot".to_owned(), valid_obs);
+    authoritative
+        .usage_snapshot_bucket_observations
+        .insert("stale".to_owned(), stale_obs);
+
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&authoritative).expect("encode authoritative usage snapshot"),
+    )
+    .await
+    .expect("persist authoritative usage snapshot");
+
+    fence_scanner_usage_epoch_with_expected_epoch(&CancellationToken::new(), store.clone(), 3, None, false, || true)
+        .await
+        .expect("usage epoch fencing should succeed");
+
+    let fenced_bytes = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .await
+        .expect("read fenced authoritative snapshot");
+    let fenced: DataUsageInfo = serde_json::from_slice(&fenced_bytes).expect("decode fenced snapshot");
+    assert_eq!(fenced.scanner_epoch, Some(3));
+    assert!(!fenced.usage_snapshot_bucket_observations.contains_key("stale"));
+    let kept = fenced
+        .usage_snapshot_bucket_observations
+        .get("hot")
+        .expect("valid pre-fence primary observation must survive epoch fencing");
+    assert_eq!(kept.snapshot_identity, fenced.snapshot_identity());
+    assert_eq!(kept.completed_at, completed_at);
+    assert_eq!(kept.local_walk_started_at, None);
+    assert_eq!(kept.sources[0].scanner_epoch, 2);
+    assert_eq!(kept.sources[0].scanner_cycle, 10);
+    assert!(kept.matches_snapshot(&fenced, &incarnation));
+
+    crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
 async fn reload_cycle_state_under_same_epoch_retries_transient_read_errors_and_rejects_fence_loss() {
     let store = Arc::new(MemoryConfigStore::default());
     let key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_BLOOM_NAME_PATH.as_str());

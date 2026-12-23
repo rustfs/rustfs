@@ -349,7 +349,7 @@ struct BackgroundHealStatus<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum HealRuntimeState {
+pub enum HealRuntimeState {
     Disabled,
     Uninitialized,
     Idle,
@@ -380,19 +380,19 @@ fn background_heal_runtime_state(
     }
 }
 
-type BackgroundHealProgress = rustfs_heal::HealProgress;
+pub type BackgroundHealProgress = rustfs_heal::HealProgress;
 
 #[derive(Debug, Serialize)]
-struct BackgroundHealCoverage {
-    expected: usize,
-    responded: usize,
-    unknown: usize,
-    reasons: BTreeSet<BackgroundHealCoverageReason>,
+pub struct BackgroundHealCoverage {
+    pub expected: usize,
+    pub responded: usize,
+    pub unknown: usize,
+    pub reasons: BTreeSet<BackgroundHealCoverageReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BackgroundHealCoverageReason {
+pub enum BackgroundHealCoverageReason {
     NotificationSystemUnavailable,
     PeerTopologyIncomplete,
     PeerStatusUnsupported,
@@ -1454,7 +1454,7 @@ fn heal_channel_response_progress(
     heal_channel_response_status(response).expect("valid status fixture").progress
 }
 
-fn encode_background_heal_status(
+pub fn encode_background_heal_status(
     info: &BackgroundHealInfo,
     state: HealRuntimeState,
     heal_operations: rustfs_heal::HealOperationsSnapshot,
