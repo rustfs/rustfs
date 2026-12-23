@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::config::Config;
-use rustfs_gateway_adapter::rustfs_host_resolver;
+use crate::server::gateway_stack::compatibility;
 use rustfs_gateway_corpus_recorder::{CorpusRecorderLayer, RecorderConfig, Sut};
 use std::io::{Error, Result};
 use std::net::IpAddr;
@@ -35,7 +35,8 @@ pub(super) fn recorder(config: &Config, domains: &[String]) -> Result<CorpusReco
     let dir = output_directory(&dir, &std::env::temp_dir())?;
     let source =
         std::env::var("RUSTFS_CORPUS_RECORD_SRC").map_err(|_| Error::other("corpus-record requires RUSTFS_CORPUS_RECORD_SRC"))?;
-    let resolver = rustfs_host_resolver(domains).map_err(Error::other)?;
+    let checks = compatibility::checks().map_err(Error::other)?;
+    let resolver = compatibility::hosts(domains, &checks).map_err(Error::other)?;
     let output = dir.join(format!("rustfs-{}.jsonl", uuid::Uuid::new_v4()));
     let config = RecorderConfig::new(output, source, Sut::RustfsServer, vec![config.access_key.clone()]);
     CorpusRecorderLayer::new_checked(config)

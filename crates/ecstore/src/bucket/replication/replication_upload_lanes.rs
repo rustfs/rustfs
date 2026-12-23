@@ -77,6 +77,10 @@ struct Lane {
 }
 
 impl Lane {
+    fn is_idle(&self) -> bool {
+        self.running == 0 && self.ready.is_empty()
+    }
+
     fn concurrency(&self) -> usize {
         let limit = self.endpoints.iter().map(|slots| slots.limit()).min();
         limit.unwrap_or_default().saturating_add(LANE_SPARE)
@@ -86,7 +90,8 @@ impl Lane {
 struct State<T> {
     /// Keys with a parked or lane-run operation.
     keys: HashMap<ObjectKey, KeyQueue<T>>,
-    /// Kept once created: there is one per set of endpoints ever saturated.
+    /// Lanes with a ready or running key. A lane goes with its last key, or it
+    /// would keep the slots of endpoints that no target uses any more.
     lanes: HashMap<LaneId, Lane>,
 }
 
@@ -130,15 +135,18 @@ impl<T: LaneOperation> UploadLanes<T> {
                 let state = self.lock();
                 state.keys.get(&key).and_then(|queue| {
                     let lane = state.lanes.get(&queue.lane)?;
-                    Some((Arc::clone(&queue.lane), Arc::clone(&lane.room)))
+                    Some(Arc::clone(&lane.room))
                 })
             };
-            let behind_key = occupied.is_some();
-            let (lane_id, room) = match occupied {
-                Some(occupied) => occupied,
+            // The lane that the key opens, unless it is queued already.
+            let (room, opens) = match occupied {
+                Some(room) => (room, None),
                 None => match operation.admission().await {
                     Admission::Run(claims) => return Some((operation, claims)),
-                    Admission::Park(endpoints) => self.lane(endpoints),
+                    Admission::Park(endpoints) => {
+                        let lane_id: LaneId = endpoints.iter().map(|slots| slots.endpoint().to_string()).collect();
+                        (self.room(&lane_id), Some((lane_id, endpoints)))
+                    }
                 },
             };
             // Acquiring fails only on a closed semaphore, and these are never closed.
@@ -151,38 +159,39 @@ impl<T: LaneOperation> UploadLanes<T> {
                 queue.parked.push_back(Parked { operation, _room: room });
                 return None;
             }
-            if behind_key {
+            let Some((lane_id, endpoints)) = opens else {
                 // The key finished while this waited for room; it may run now.
                 continue;
-            }
+            };
+            let lane = state.lanes.entry(Arc::clone(&lane_id)).or_insert_with(|| Lane {
+                endpoints: Vec::new(),
+                ready: VecDeque::new(),
+                running: 0,
+                // A lane that was retired meanwhile keeps the room others wait for.
+                room: Arc::clone(room.semaphore()),
+            });
+            // An endpoint gets new slots after its last target was removed.
+            lane.endpoints = endpoints;
+            lane.ready.push_back(key.clone());
             state.keys.insert(
-                key.clone(),
+                key,
                 KeyQueue {
                     lane: Arc::clone(&lane_id),
                     parked: VecDeque::from([Parked { operation, _room: room }]),
                 },
             );
-            if let Some(lane) = state.lanes.get_mut(&lane_id) {
-                lane.ready.push_back(key);
-            }
             self.start_ready(&mut state, &lane_id);
             return None;
         }
     }
 
-    /// The lane for `endpoints` and its room for parked operations.
-    fn lane(&self, endpoints: Vec<Arc<EndpointUploadSlots>>) -> (LaneId, Arc<Semaphore>) {
-        let lane_id: LaneId = endpoints.iter().map(|slots| slots.endpoint().to_string()).collect();
-        let mut state = self.lock();
-        let lane = state.lanes.entry(Arc::clone(&lane_id)).or_insert_with(|| Lane {
-            endpoints: Vec::new(),
-            ready: VecDeque::new(),
-            running: 0,
-            room: Arc::new(Semaphore::new(self.capacity)),
-        });
-        // An endpoint gets new slots after its last target was removed.
-        lane.endpoints = endpoints;
-        (lane_id, Arc::clone(&lane.room))
+    /// Room for parked operations in the lane, which may not exist yet. Those
+    /// that open a lane at the same moment bring rooms of their own, so it can
+    /// hold a few operations more, at most one per worker.
+    fn room(&self, lane_id: &LaneId) -> Arc<Semaphore> {
+        let state = self.lock();
+        let room = state.lanes.get(lane_id).map(|lane| Arc::clone(&lane.room));
+        room.unwrap_or_else(|| Arc::new(Semaphore::new(self.capacity)))
     }
 
     fn start_ready(self: &Arc<Self>, state: &mut State<T>, lane_id: &LaneId) {
@@ -217,7 +226,7 @@ impl<T: LaneOperation> UploadLanes<T> {
     }
 
     /// The key's next operation. When it has none, the key is released and the
-    /// lane moves on.
+    /// lane moves on, or is retired after its last key.
     fn next_operation(self: &Arc<Self>, key: &ObjectKey, lane_id: &LaneId) -> Option<Parked<T>> {
         let mut state = self.lock();
         if let Some(parked) = state.keys.get_mut(key).and_then(|queue| queue.parked.pop_front()) {
@@ -228,6 +237,9 @@ impl<T: LaneOperation> UploadLanes<T> {
             lane.running -= 1;
         }
         self.start_ready(&mut state, lane_id);
+        if state.lanes.get(lane_id).is_some_and(Lane::is_idle) {
+            state.lanes.remove(lane_id);
+        }
         None
     }
 }
@@ -389,6 +401,62 @@ mod tests {
             finished.push(next(&mut reports).await);
         }
         assert!(finished.contains(&"parked") && finished.contains(&"blocked"));
+    }
+
+    /// Targets come and go; what they leave behind must not add up.
+    #[tokio::test(start_paused = true)]
+    async fn a_drained_lane_is_retired_and_frees_its_endpoints() {
+        let (lanes, mut reports) = reporting_lanes(LANE_CAPACITY);
+        for round in 0..3 {
+            let (removed, kept) = (endpoint(&format!("removed-{round}"), 1), endpoint("kept", 1));
+            let running = removed.try_claim().expect("claims the cap");
+            assert!(lanes.submit(operation("first", "a", &[&removed])).await.is_none());
+            assert!(lanes.submit(operation("second", "a", &[&removed])).await.is_none());
+            assert!(lanes.submit(operation("both", "b", &[&kept, &removed])).await.is_none());
+            for _ in 0..3 {
+                next(&mut reports).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            assert_eq!(lanes.lock().lanes.len(), 0, "no operation is left");
+            let endpoint = Arc::downgrade(&removed);
+            drop((running, removed));
+            assert!(endpoint.upgrade().is_none(), "the target's slots go with its last client");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_that_waited_for_room_opens_a_retired_lane_again() {
+        let (lanes, mut reports) = reporting_lanes(1);
+        let slow = endpoint("slow", 1);
+        let running = slow.try_claim().expect("claims the cap");
+        let slot = slow.acquire().await.expect("the only slot");
+        for index in 0..ONE_SLOT_CONCURRENCY {
+            let submit = lanes.submit(operation("running", &format!("running-{index}"), &[&slow]));
+            assert!(tokio::time::timeout(WAIT, submit).await.expect("the lane has room").is_none());
+        }
+        assert!(lanes.submit(operation("parked", "parked", &[&slow])).await.is_none());
+
+        let given_up = lanes.submit(operation("given up", "given up", &[&slow]));
+        assert!(tokio::time::timeout(WAIT, given_up).await.is_err(), "the lane is full");
+        // This one gets room as the lane drains, but goes on only later.
+        let late = lanes.submit(operation("late", "late", &[&slow]));
+        tokio::pin!(late);
+        assert!(tokio::time::timeout(WAIT, &mut late).await.is_err(), "the lane is full");
+        drop(slot);
+        for _ in 0..ONE_SLOT_CONCURRENCY + 1 {
+            assert_ne!(next(&mut reports).await, "late");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(lanes.lock().lanes.len(), 0, "a waiting operation does not keep the lane");
+
+        assert!(late.await.is_none(), "it opens the lane again");
+        assert_eq!(next(&mut reports).await, "late");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(lanes.lock().lanes.len(), 0);
+        let endpoint = Arc::downgrade(&slow);
+        drop((running, slow));
+        assert!(endpoint.upgrade().is_none());
     }
 
     #[tokio::test(start_paused = true)]
