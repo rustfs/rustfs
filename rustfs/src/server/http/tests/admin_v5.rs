@@ -47,6 +47,63 @@ fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), expected: St
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_federated_service_account_uses_its_virtual_parent() {
+    use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
+    use rustfs_iam::sys::{NewServiceAccountOpts, POLICYNAME};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-oidc", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let parent = "oidc-virtual-parent";
+        let caller = rustfs_credentials::Credentials {
+            access_key: "temporary-oidc-session".into(),
+            parent_user: parent.into(),
+            session_token: "fixture-session".into(),
+            claims: Some(std::collections::HashMap::from([
+                ("iss".into(), Value::from("rustfs-oidc")),
+                ("oidc_provider".into(), Value::from("default")),
+                ("sub".into(), Value::from("subject")),
+                ("parent".into(), Value::from(parent)),
+                (OIDC_VIRTUAL_PARENT_CLAIM.into(), Value::from(parent)),
+                (POLICYNAME.into(), Value::from(READER)),
+            ])),
+            ..Default::default()
+        };
+        let (key, _, _) = iam
+            .new_service_account_from_caller(
+                parent,
+                None,
+                NewServiceAccountOpts {
+                    access_key: "quota-oidc-service".into(),
+                    secret_key: USER_SECRET.into(),
+                    ..Default::default()
+                },
+                &caller,
+            )
+            .await
+            .expect("issue an OIDC-derived service account");
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let request = signed(ACCOUNT, "", AUTHORITY, &key.access_key, &key.secret_key, Signed::Header);
+        let account = v5_json(answer(edge, request).await, StatusCode::OK);
+        assert_eq!(account["identityType"], "SERVICE_ACCOUNT");
+        assert_eq!(account["accessKey"], parent);
+        assert_eq!(account["sessionAccessKey"], key.access_key);
+        assert_eq!(account["status"], "ENABLED");
+        assert_eq!(account["memberOf"], serde_json::json!([]));
+        assert_eq!(account["isAdmin"], false);
+        assert_eq!(account["mutable"]["password"], false);
+        assert_eq!(
+            account["mfa"],
+            serde_json::json!({"enabled": false, "remainingCodes": 0, "enrollmentAvailable": false})
+        );
+        assert!(!account.to_string().contains(USER_SECRET));
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-reads", || async {
         let (env, slot, _legacy) = admin_fixture().await;

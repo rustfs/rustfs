@@ -41,7 +41,7 @@ use crate::admin::auth::{
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{current_action_credentials, current_ready_iam_handle, object_store_from_envelope};
-use crate::admin::service::caller_identity::{CallerIdentity, CredentialMutationDenial, OidcProfileFields, oidc_profile_fields};
+use crate::admin::service::caller_identity::{CallerIdentity, OidcProfileFields, oidc_profile_fields};
 use crate::admin::storage_api::s3::{self, S3ErrorCode, S3Result};
 use crate::admin::utils::read_compatible_admin_body;
 use crate::auth::constant_time_eq;
@@ -247,9 +247,7 @@ impl Operation for GetAccountV5Handler {
         }
         let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
         let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;
-        let (status, member_of) = if matches!(caller.credentials_source, CredentialsSource::Env)
-            || matches!(caller.mutation_denial, Some(CredentialMutationDenial::FederatedIdentity))
-        {
+        let (status, member_of) = if matches!(caller.credentials_source, CredentialsSource::Env) || caller.federated {
             // Neither bootstrap credentials nor federated subjects have a local IAM user record.
             ("ENABLED", Vec::new())
         } else {
@@ -261,7 +259,11 @@ impl Operation for GetAccountV5Handler {
             (status, user.member_of.unwrap_or_default())
         };
         let is_admin = account_admin_status(&req, &caller).await?;
-        let mfa = account_mfa(&req, &caller).await?;
+        let mfa = if caller.federated {
+            AccountMfaSummary::default()
+        } else {
+            account_mfa(&req, &caller).await?
+        };
         let profile = oidc_profile_fields(&caller.credentials);
         let info = AccountV5 {
             name: "account",
