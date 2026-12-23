@@ -86,9 +86,12 @@ where
         };
         match store.get_table_bucket(bucket).await.map_err(catalog_store_error)? {
             Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Active => return Ok(()),
-            // The completer that the enablement or the startup scan started, with its server's
-            // context, finishes it.
-            Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => return Err(pending()),
+            // Its completer finishes it. Starting one here covers an enable or delete that stopped
+            // before starting its own; a running one is not duplicated.
+            Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {
+                spawn_table_bucket_enablement_completer(TableBucketEnablementContext::current(), bucket.to_string());
+                return Err(pending());
+            }
             Some(_) => return Err(table_bucket_not_found(bucket)),
             // A marker without an entry has no completer yet: start one with this process's
             // context and try once inline. `NotFound` means a concurrent request stored the entry.
@@ -470,7 +473,12 @@ pub(crate) fn spawn_table_bucket_enablement_completer(context: TableBucketEnable
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_secs(30));
                 }
-                TableBucketEnablement::Active | TableBucketEnablement::Inactive => {
+                // A cancelled enablement, or an entry left without its marker, has nothing to finish.
+                TableBucketEnablement::Inactive => {
+                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&bucket);
+                    return;
+                }
+                TableBucketEnablement::Active => {
                     TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&bucket);
                     // A read failure counts as still enabling, so the completer keeps trying.
                     let enabling = store.get_table_bucket(&bucket).await.map_or(true, |entry| {

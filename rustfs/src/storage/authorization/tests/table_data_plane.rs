@@ -702,6 +702,13 @@ async fn content_mutations_hold_the_gate_or_the_fence_by_fleet_setting_and_bucke
         enablement::complete_table_bucket_enablement(&context, &catalog, &unmarked).await,
         enablement::TableBucketEnablement::Inactive
     ));
+    catalog
+        .put_table_bucket(crate::table_catalog::TableBucketEntry {
+            state: crate::table_catalog::TableCatalogEntryState::Deleted,
+            ..enablement::table_bucket_entry_from_metadata_marker(&unmarked)
+        })
+        .await
+        .expect("retire the unmarked entry");
 
     // A table bucket's write holds the fence and never the gate.
     enablement::enable_table_bucket_marker(store.as_ref(), &bucket)
@@ -927,4 +934,20 @@ async fn failed_delete_restore_does_not_wait_for_ordinary_bucket_writes() {
     .expect("the restore must not wait for ordinary-bucket writes")
     .expect("the restore should succeed");
     assert!(restored.enabled);
+
+    // An entry that was not active comes back enabling, so a completer drains it first.
+    let retired = crate::table_catalog::TableBucketEntry {
+        state: crate::table_catalog::TableCatalogEntryState::Deleted,
+        ..enablement::table_bucket_entry_from_metadata_marker(&bucket)
+    };
+    catalog
+        .put_table_bucket(retired.clone())
+        .await
+        .expect("store a retired entry");
+    let (catalog, publication) = table_catalog_for(&store);
+    enablement::restore_table_bucket_after_failed_delete(&catalog, &publication, store.as_ref(), &bucket, false)
+        .await
+        .expect("the restore should succeed");
+    assert_eq!(entry_state(&catalog, &bucket).await, Some(Enabling));
+    catalog.put_table_bucket(retired).await.expect("retire the entry again");
 }
