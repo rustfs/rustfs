@@ -3514,6 +3514,30 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
         .expect("acquire after release");
 }
 
+/// The 30-second retry drain holds the lifecycle lock for its admission check
+/// at every instant the 600-second reconciler fires. The reconciler must wait
+/// that out; giving up skipped every pass after startup, so IAM and
+/// bucket-metadata changes made while a peer was down never reached it.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
+    let drain = SiteReplicationLifecycleGuard::try_acquire().expect("the retry drain takes the lock first");
+    let mut reconcile = reconcile_site_replication_wiring();
+    assert!(
+        futures::poll!(reconcile.as_mut()).is_pending(),
+        "a held lifecycle lock must delay the heavyweight pass, not cancel it"
+    );
+
+    drop(drain);
+    tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, reconcile)
+        .await
+        .expect("the pass proceeds once the drain released the lock");
+    assert!(
+        SiteReplicationLifecycleGuard::try_acquire().is_some(),
+        "the finished pass released the lock"
+    );
+}
+
 #[derive(Clone)]
 struct PreflightFanoutTestState {
     metainfo_barrier: Arc<tokio::sync::Barrier>,
