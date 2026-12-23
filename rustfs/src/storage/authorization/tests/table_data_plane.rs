@@ -916,6 +916,36 @@ async fn enablement_stays_pending_while_peers_cannot_be_reached() {
         .expect("disable cancels the enablement");
 }
 
+/// The process default context is server A's, as in a process that hosts several servers.
+#[tokio::test]
+#[serial]
+async fn catalog_requests_complete_enablement_with_their_own_server() {
+    let server_a = crate::app::gating_test_env::shared_gating_ambient().await;
+    let (_dir, _paths, store_b) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+    let server_b = server_context(Arc::clone(&store_b));
+    assert!(!Arc::ptr_eq(&server_a.object_store(), &store_b));
+    let req = request(Method::POST).server_context(&server_b).build();
+    let catalog = crate::app::table_usecase::table_catalog_store_from_envelope(&req).expect("server B's catalog");
+
+    // Server A has neither bucket, so it can complete neither enablement.
+    for enabling in [false, true] {
+        let bucket = anonymous_writable_bucket(&store_b, "enable-owner").await;
+        enablement::enable_table_bucket_marker(store_b.as_ref(), &bucket)
+            .await
+            .expect("publish the table marker");
+        if enabling {
+            let entry = crate::table_catalog::TableBucketEntry {
+                state: Enabling,
+                ..enablement::table_bucket_entry_from_metadata_marker(&bucket)
+            };
+            catalog.ensure_table_bucket(entry).await.expect("store an enabling entry");
+        }
+        let usable = enablement::ensure_table_bucket_entry(&catalog, &bucket, true).await;
+        assert_eq!(usable.is_ok(), !enabling, "only a marker without an entry completes inline: {usable:?}");
+        wait_for_entry_state(&table_catalog_for(&store_b).0, &bucket, Active).await;
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn failed_delete_restore_does_not_wait_for_ordinary_bucket_writes() {

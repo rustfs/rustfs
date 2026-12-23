@@ -89,18 +89,18 @@ where
             // Its completer finishes it. Starting one here covers an enable or delete that stopped
             // before starting its own; a running one is not duplicated.
             Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {
-                spawn_table_bucket_enablement_completer(TableBucketEnablementContext::current(), bucket.to_string());
+                spawn_table_bucket_enablement_completer(TableBucketEnablementContext::for_store(store), bucket.to_string());
                 return Err(pending());
             }
             Some(_) => return Err(table_bucket_not_found(bucket)),
-            // A marker without an entry has no completer yet: start one with this process's
+            // A marker without an entry has no completer yet: start one with this server's
             // context and try once inline. `NotFound` means a concurrent request stored the entry.
             None => match store.ensure_table_bucket(enabling_table_bucket_entry(bucket)).await {
                 Ok(()) | Err(crate::table_catalog::TableCatalogStoreError::NotFound(_)) => {}
                 Err(err) => return Err(catalog_store_error(err)),
             },
         }
-        let context = TableBucketEnablementContext::current();
+        let context = TableBucketEnablementContext::for_store(store);
         spawn_table_bucket_enablement_completer(context.clone(), bucket.to_string());
         match complete_table_bucket_enablement(&context, store, bucket).await {
             TableBucketEnablement::Active => Ok(()),
@@ -131,7 +131,7 @@ fn enabling_table_bucket_entry(bucket: &str) -> crate::table_catalog::TableBucke
 /// What table-bucket enablement needs from the server it runs in.
 #[derive(Clone)]
 pub(crate) struct TableBucketEnablementContext {
-    /// `None` only outside a server, where this process holds every ordinary-bucket admission.
+    /// `None` when the owning server is unknown, which leaves enablement pending outside tests.
     object_store: Option<std::sync::Arc<ECStore>>,
     /// Supplies the current peers on each attempt.
     app: Option<crate::app::runtime_sources::AppContext>,
@@ -167,15 +167,17 @@ impl TableBucketEnablementContext {
         }
     }
 
-    fn current() -> Self {
+    /// The server that owns `store`, never another server of this process.
+    fn for_store<S: crate::table_catalog::TableCatalogStore + ?Sized>(store: &S) -> Self {
         #[cfg(test)]
         if let Some(context) = TABLE_BUCKET_ENABLEMENT_TEST_CONTEXT.lock().clone() {
             return context;
         }
-        match crate::app::runtime_sources::current_app_context() {
-            Some(context) => Self::for_request(context.object_store(), Some(&context)),
-            // Catalog requests run in a server, which installs its context before serving them.
-            // Without one the peers are unknown and count as unconfirmed; test processes have none.
+        let owner = store.owner();
+        match owner.and_then(|owner| owner.downcast_ref::<crate::app::runtime_sources::AppContext>()) {
+            Some(context) => Self::for_request(context.object_store(), Some(context)),
+            // A request's catalog carries its server. Without one the peers are unknown and count
+            // as unconfirmed; test processes have none.
             None => Self {
                 object_store: None,
                 app: None,
@@ -197,12 +199,20 @@ impl TableBucketEnablementContext {
     }
 }
 
+/// The other nodes in the topology of `object_store`'s own server, or `None` when it is unknown.
+fn remote_hosts(object_store: &ECStore) -> Option<Vec<String>> {
+    let hosts = object_store.instance_endpoints()?.peer_grid_host_slots_sorted();
+    Some(
+        hosts
+            .into_iter()
+            .filter(|(_, _, local)| !local)
+            .map(|(host, ..)| host)
+            .collect(),
+    )
+}
+
 fn multi_node(object_store: &ECStore) -> bool {
-    !object_store
-        .endpoints()
-        .as_ref()
-        .iter()
-        .all(|pool| pool.endpoints.as_ref().iter().all(|endpoint| endpoint.is_local))
+    remote_hosts(object_store).is_none_or(|hosts| !hosts.is_empty())
 }
 
 #[cfg(test)]
@@ -258,6 +268,7 @@ where
     if let Err(err) = drain_local_ordinary_bucket_writers(context, bucket).await {
         return TableBucketEnablement::Pending(err.to_string());
     }
+    let multi_node = context.multi_node || context.object_store.as_deref().is_some_and(multi_node);
     let peers = context
         .app
         .clone()
@@ -270,9 +281,13 @@ where
         })
         .and_then(|app| app.notification_system().handle());
     match peers {
-        Some(peers) => match peers.load_bucket_metadata_report(bucket).await {
-            Ok(report) if report.is_empty() && context.multi_node => {
-                return TableBucketEnablement::Pending("no peer took part in the reload".to_string());
+        // The process shares one notification system, so its peers can be another server's.
+        Some(peers) if multi_node => match peers.load_bucket_metadata_report(bucket).await {
+            Ok(report)
+                if context.object_store.as_deref().and_then(remote_hosts)
+                    != Some(report.iter().map(|peer| peer.host.clone()).collect()) =>
+            {
+                return TableBucketEnablement::Pending("the reload did not reach this server's peers".to_string());
             }
             Ok(report) => {
                 if let Some(peer) = report.iter().find(|peer| peer.err.is_some()) {
@@ -281,10 +296,10 @@ where
             }
             Err(err) => return TableBucketEnablement::Pending(err.to_string()),
         },
-        None if context.multi_node => {
+        None if multi_node => {
             return TableBucketEnablement::Pending("the peer notification system is not available".to_string());
         }
-        None => {}
+        _ => {}
     }
     // Nodes that admit ordinary writes under the publication fence, because the write gate is off
     // or they run an older release, may have admitted some before their reload; an exclusive
@@ -429,8 +444,8 @@ where
     })
 }
 
-/// Buckets with a running enablement completer on this node.
-static TABLE_BUCKET_ENABLEMENT_COMPLETERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+/// Buckets, by deployment, with a running enablement completer on this node.
+static TABLE_BUCKET_ENABLEMENT_COMPLETERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(Uuid, String)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Pending attempts between warnings for one enablement.
@@ -446,7 +461,8 @@ pub(crate) fn spawn_table_bucket_enablement_completer(context: TableBucketEnable
     let Some(object_store) = context.object_store.clone() else {
         return;
     };
-    if !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(bucket.clone()) {
+    let key = (object_store.id, bucket.clone());
+    if !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(key.clone()) {
         return;
     }
     tokio::spawn(async move {
@@ -475,16 +491,16 @@ pub(crate) fn spawn_table_bucket_enablement_completer(context: TableBucketEnable
                 }
                 // A cancelled enablement, or an entry left without its marker, has nothing to finish.
                 TableBucketEnablement::Inactive => {
-                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&bucket);
+                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&key);
                     return;
                 }
                 TableBucketEnablement::Active => {
-                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&bucket);
+                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&key);
                     // A read failure counts as still enabling, so the completer keeps trying.
                     let enabling = store.get_table_bucket(&bucket).await.map_or(true, |entry| {
                         entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
                     });
-                    if !enabling || !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(bucket.clone()) {
+                    if !enabling || !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(key.clone()) {
                         return;
                     }
                 }

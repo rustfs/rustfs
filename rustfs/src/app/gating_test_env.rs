@@ -240,6 +240,8 @@ pub(crate) async fn isolated_multi_pool_ecstore_with_context()
 
     let endpoint_pools = EndpointServerPools(pools);
     let instance_ctx = super::storage_api::test::runtime::new_instance_ctx();
+    // Storage startup publishes the topology before disk initialization.
+    instance_ctx.set_endpoints(endpoint_pools.clone());
     super::storage_api::test::runtime::init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
         .await
         .expect("initialize isolated multi-pool disks");

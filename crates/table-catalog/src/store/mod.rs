@@ -179,6 +179,11 @@ fn direct_namespace_children(
 
 #[async_trait::async_trait]
 pub trait TableCatalogStore: Send + Sync {
+    /// The server this store was built for; see [`EcStoreTableCatalogObjectBackend::with_owner`].
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>>;
 
     async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()>;
@@ -995,6 +1000,10 @@ pub(crate) fn catalog_list_next_continuation(
 
 #[async_trait::async_trait]
 pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     fn prepared_catalog_object_reader(&self) -> TableCatalogStoreResult<&dyn CatalogObjectReader> {
         Err(TableCatalogStoreError::Unsupported(
             "prepared catalog object reader is unavailable".into(),
@@ -1920,6 +1929,12 @@ impl<B> TableCatalogStore for ConfiguredTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        match self {
+            Self::ObjectBacked(store) => store.owner(),
+        }
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
         match self {
             Self::ObjectBacked(store) => store.get_table_bucket(table_bucket).await,
@@ -2411,6 +2426,7 @@ pub struct EcStoreTableCatalogObjectBackend<S> {
     store: Arc<S>,
     registration_cache: TableCatalogRegistrationCache,
     managed_candidate_reader: Option<Arc<dyn CatalogManagedCandidateReader>>,
+    owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<S> Clone for EcStoreTableCatalogObjectBackend<S> {
@@ -2419,6 +2435,7 @@ impl<S> Clone for EcStoreTableCatalogObjectBackend<S> {
             store: self.store.clone(),
             registration_cache: self.registration_cache.clone(),
             managed_candidate_reader: self.managed_candidate_reader.clone(),
+            owner: self.owner.clone(),
         }
     }
 }
@@ -2436,7 +2453,15 @@ where
             store,
             registration_cache,
             managed_candidate_reader: None,
+            owner: None,
         }
+    }
+
+    /// Records the server that owns the storage, so work started from a catalog call can run
+    /// with that server's context rather than the process's.
+    pub fn with_owner(mut self, owner: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     pub fn new_with_managed_candidate_reader(store: Arc<S>, reader: Arc<dyn CatalogManagedCandidateReader>) -> Self {
@@ -2444,6 +2469,7 @@ where
             store,
             registration_cache: TableCatalogRegistrationCache::default(),
             managed_candidate_reader: Some(reader),
+            owner: None,
         }
     }
 }
@@ -2455,6 +2481,10 @@ impl<S> TableCatalogObjectBackend for EcStoreTableCatalogObjectBackend<S>
 where
     S: TableCatalogStorage,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.owner.as_deref()
+    }
+
     async fn read_table_bucket_incarnation(&self, bucket: &str) -> TableCatalogStoreResult<Uuid> {
         let metadata = self
             .store

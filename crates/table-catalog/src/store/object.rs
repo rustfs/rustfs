@@ -5714,6 +5714,10 @@ impl<B> TableCatalogStore for ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.backend.owner()
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
         self.with_catalog_restore_read(table_bucket, async {
             let object = self.paths.table_bucket_entry_path(table_bucket);
