@@ -5521,6 +5521,35 @@ async fn ghsa_jgc7_retired_data_dir_preserves_direct_and_nested_objects_after_sn
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn retired_data_cleanup_keeps_receipt_until_payload_sync() {
+    let _mode = durability_mode_override::set(DurabilityMode::Strict);
+    let (disk, root, part, fi) = stage_healing_collision("bucket", "parent", "tmp-receipt").await;
+    let data_dir = part.parent().expect("payload directory").to_path_buf();
+    let receipt = data_dir.join(crate::disk::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE);
+    fs::write(&receipt, b"receipt").await.expect("cleanup receipt");
+    let retired = fi.data_dir.expect("original directory");
+    let remove = |generation| disk.remove_user_data_dir("bucket", &data_dir, generation, None);
+
+    assert_eq!(remove(Some(retired)).await, Err(DiskError::ConditionalDeleteConflict));
+    assert_eq!(remove(None).await, Err(DiskError::ConditionalDeleteConflict));
+    assert!(part.is_file() && receipt.is_file());
+
+    let replacement = test_file_info("parent", Uuid::new_v4(), Some(Uuid::new_v4()), None);
+    fs::write(root.path().join("bucket/parent").join(STORAGE_FORMAT_FILE), test_meta(replacement))
+        .await
+        .expect("replacement generation");
+    let child = data_dir.join(STORAGE_FORMAT_FILE);
+    fs::write(&child, b"child metadata").await.expect("direct child");
+    os::fsync_dir_recorder::set_failure(&data_dir, ErrorKind::Other);
+    assert!(remove(Some(retired)).await.is_err());
+    assert!(!part.exists() && receipt.is_file());
+    remove(Some(retired)).await.expect("retry cleanup");
+    assert!(!receipt.exists());
+    assert_eq!(fs::read(child).await.expect("child survived"), b"child metadata");
+}
+
 #[tokio::test]
 async fn ghsa_jgc7_parent_delete_preserves_uuid_child_metadata() {
     let (disk, _dir, part, fi) = stage_healing_collision("bucket", "parent", "tmp-delete").await;
@@ -20344,6 +20373,7 @@ async fn orphan_data_dir_cleanup_preserves_protected_entries() {
     for protected in [
         "xl.meta".to_owned(),
         "unknown".to_owned(),
+        crate::disk::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE.to_owned(),
         STORAGE_FORMAT_FILE_BACKUP.to_owned(),
         DELETE_QUORUM_COMMITTED_FILE.to_owned(),
         delete_recovery::PREPARED.to_owned(),
