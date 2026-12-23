@@ -123,7 +123,7 @@ The bundled console sends the prefix on the wire while signing the unprefixed pa
 | `region` | Supply a nonempty SigV4 region. Valid custom regions continue to work. Check both replication directions, retries and recovery during mixed-version upgrades. Replace outstanding empty-region URLs and forms or wait for expiry. SigV4 presigned URLs can last seven days. |
 | `paths` | Inventory bucket domains, proxies and stored keys. Configure the hostnames clients use. With domains configured, unknown DNS names are refused. Split bucket and key on a literal slash and encode keys once. Match `x-id` to the operation. Initial slashes and repeated slashes in a key are refused, including in multi-delete bodies. New buckets must obey reserved-name rules. Existing buckets keep their names. |
 
-While old behavior is enabled, inspect `rustfs_s3_legacy_signing_total` for verified requests reaching authorization. The bounded `kind` values are `empty_region_header`, `empty_region_query`, `empty_region_form`, `base64_payload` and `catalog_s3` (with the catalog `prefix`). Trigger infrequent jobs and test rollback before changing the whole fleet. A quiet counter cannot establish that no outstanding URLs or affected keys remain. None of these checks migrates stored objects or rewrites target configuration.
+Use the [S3 upgrade guide](../../docs/operations/s3-compatibility-upgrades.md) to monitor `rustfs_s3_legacy_signing_total`, check historical keys and rehearse rollback before changing the whole fleet. None of these checks migrates stored objects or rewrites target configuration.
 
 ## Distributed endpoint locality
 

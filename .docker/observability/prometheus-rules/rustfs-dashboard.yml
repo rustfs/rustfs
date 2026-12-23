@@ -5,6 +5,9 @@ groups:
       - record: rustfs:http_server_requests:rate5m
         expr: sum by (job) (rate(rustfs_http_server_requests_total[5m]))
 
+      - record: rustfs:s3_legacy_signing:rate5m
+        expr: sum by (rustfs_cluster_id, job, kind, prefix) (rate(rustfs_s3_legacy_signing_total{rustfs_cluster_id!=""}[5m]))
+
       - record: rustfs:http_server_request_duration_seconds:p50_5m
         expr: histogram_quantile(0.50, sum by (le, job) (rate(rustfs_http_server_request_duration_seconds_bucket[5m])))
       - record: rustfs:http_server_request_duration_seconds:p95_5m
