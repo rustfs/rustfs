@@ -20776,6 +20776,101 @@ async fn batch_transitioned_delete_aggregate_error_still_enqueues_committed_free
 #[cfg(feature = "test-util")]
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
+async fn failed_restore_copyback_reads_remote_bytes_after_restart() {
+    use crate::bucket::lifecycle::bucket_lifecycle_ops::put_restore_opts;
+    use rustfs_utils::http::metadata_compat::{SUFFIX_RESTORE_OPERATION_ID, insert_str};
+
+    let root = tempfile::tempdir().expect("temporary tier store");
+    let open = || without_storage_class_env(build_isolated_test_store(root.path(), "restore-cleanup-restart", &[4]));
+    let (ctx, store, shutdown) = open().await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let tier = "RESTORE-RESTART";
+    let backend = register_mock_tier(&ctx.tier_config_mgr(), tier).await;
+    let config = ctx.tier_config_mgr().read().await.tiers[tier].clone_with_credentials();
+    let bucket = "restore-cleanup-restart";
+    let key = "archive.bin";
+    let body = vec![0x57; 1024 * 1024];
+    let opts = ObjectOptions::default();
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    let source = store
+        .put_object(bucket, key, &mut PutObjReader::from_vec(body.clone()), &opts)
+        .await
+        .expect("write source");
+    store
+        .transition_object(
+            bucket,
+            key,
+            &ObjectOptions {
+                transition: TransitionOptions {
+                    status: TRANSITION_PENDING.to_string(),
+                    tier: tier.to_owned(),
+                    etag: source.etag.expect("source ETag"),
+                    ..Default::default()
+                },
+                mod_time: source.mod_time,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("transition to mock tier");
+    let remote = store.get_object_info(bucket, key, &opts).await.expect("transition metadata");
+    let request = rustfs_lifecycle::RestoreRequest {
+        days: Some(1),
+        ..Default::default()
+    };
+    // Stop between the copy-back commit and restore finalization.
+    let copy_opts = put_restore_opts(bucket, key, &request, &remote)
+        .await
+        .expect("copy-back options");
+    let copy = store
+        .put_object(bucket, key, &mut PutObjReader::from_vec(body.clone()), &copy_opts)
+        .await
+        .expect("commit restore payload");
+    let dir = copy.data_dir.expect("local copy-back directory");
+    let paths = (0..4)
+        .map(|i| root.path().join(format!("pool0/set0/disk{i}/{bucket}/{key}/{dir}")))
+        .collect::<Vec<_>>();
+    let set = store.pools[0].get_disks_by_key(key);
+    let mut stale = ObjectOptions::default();
+    insert_str(&mut stale.user_defined, SUFFIX_RESTORE_OPERATION_ID, uuid::Uuid::new_v4().to_string());
+    set.update_restore_metadata(bucket, key, &copy, &stale)
+        .await
+        .expect("stale cleanup");
+    assert!(paths.iter().all(|p| p.is_dir()), "stale operation must leave all shards");
+    set.update_restore_metadata(bucket, key, &copy, &opts)
+        .await
+        .expect("clean failed copy-back");
+    assert!(paths.iter().all(|p| !p.exists()), "matching cleanup must retire only the local payload");
+    assert_eq!(backend.object_count().await, 1);
+    drop(set);
+    shutdown.cancel();
+    drop(store);
+    drop(ctx);
+
+    let (ctx, store, shutdown) = open().await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    {
+        let manager = ctx.tier_config_mgr();
+        let mut manager = manager.write().await;
+        manager.tiers.insert(tier.to_owned(), config);
+        manager
+            .install_test_driver(tier, Box::new(backend.clone()))
+            .expect("rebind tier");
+    }
+    let reopened = store.get_object_info(bucket, key, &opts).await.expect("reopen metadata");
+    assert_eq!(reopened.data_dir, None);
+    assert_eq!(reopened.transitioned_object.name, remote.transitioned_object.name);
+    assert_eq!(read_store_body(&store, bucket, key, None, &opts).await, body);
+    assert_eq!(backend.object_count().await, 1);
+    shutdown.cancel();
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
 async fn transitioned_delete_free_version_replays_after_store_restart() {
     let temp_dir = tempfile::tempdir().expect("create restarted free-version store dir");
     let (ctx, store, shutdown) =
