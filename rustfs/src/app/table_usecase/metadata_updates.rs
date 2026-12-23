@@ -647,9 +647,7 @@ pub(crate) fn compare_generated_metadata_with_standard_commit(
                 "existing generated metadata is invalid",
             )
         })?;
-    let rebuilt_metadata =
-        apply_table_commit_updates_at(expected_metadata.clone(), updates, previous_metadata_location, timestamp_ms)?;
-    if &rebuilt_metadata == metadata {
+    if standard_commit_metadata_matches(expected_metadata, updates, previous_metadata_location, timestamp_ms, metadata)? {
         return Ok(GeneratedMetadataComparison::MatchingCommit);
     }
     crate::table_catalog::validate_supported_table_metadata(metadata).map_err(generated_metadata_error)?;
@@ -705,14 +703,57 @@ pub(crate) fn apply_table_commit_updates_at(
     previous_metadata_location: &str,
     commit_timestamp_ms: i64,
 ) -> S3Result<serde_json::Value> {
-    apply_table_updates_at(
+    apply_table_commit_updates_at_with_trim(metadata, updates, previous_metadata_location, commit_timestamp_ms, true)
+}
+
+fn apply_table_commit_updates_at_with_trim(
+    metadata: serde_json::Value,
+    updates: &[serde_json::Value],
+    previous_metadata_location: &str,
+    commit_timestamp_ms: i64,
+    trim_metadata_log: bool,
+) -> S3Result<serde_json::Value> {
+    apply_table_updates_at_with_trim(
         metadata,
         updates,
         TableMetadataUpdateMode::Existing {
             previous_metadata_location,
         },
         commit_timestamp_ms,
+        trim_metadata_log,
     )
+}
+
+pub(crate) fn standard_commit_metadata_matches(
+    expected_metadata: &serde_json::Value,
+    updates: &[serde_json::Value],
+    previous_metadata_location: &str,
+    commit_timestamp_ms: i64,
+    persisted_metadata: &serde_json::Value,
+) -> S3Result<bool> {
+    let rebuilt =
+        apply_table_commit_updates_at(expected_metadata.clone(), updates, previous_metadata_location, commit_timestamp_ms)?;
+    if &rebuilt == persisted_metadata {
+        return Ok(true);
+    }
+
+    let log_len = |metadata: &serde_json::Value| {
+        metadata
+            .get("metadata-log")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+    };
+    if log_len(persisted_metadata) > log_len(&rebuilt) {
+        let legacy_rebuilt = apply_table_commit_updates_at_with_trim(
+            expected_metadata.clone(),
+            updates,
+            previous_metadata_location,
+            commit_timestamp_ms,
+            false,
+        )?;
+        return Ok(&legacy_rebuilt == persisted_metadata);
+    }
+    Ok(false)
 }
 
 pub(crate) fn apply_table_create_updates_at(
@@ -766,10 +807,20 @@ impl TableMetadataUpdateMode<'_> {
 }
 
 pub(crate) fn apply_table_updates_at(
+    metadata: serde_json::Value,
+    updates: &[serde_json::Value],
+    mode: TableMetadataUpdateMode<'_>,
+    commit_timestamp_ms: i64,
+) -> S3Result<serde_json::Value> {
+    apply_table_updates_at_with_trim(metadata, updates, mode, commit_timestamp_ms, true)
+}
+
+fn apply_table_updates_at_with_trim(
     mut metadata: serde_json::Value,
     updates: &[serde_json::Value],
     mode: TableMetadataUpdateMode<'_>,
     commit_timestamp_ms: i64,
+    trim_metadata_log: bool,
 ) -> S3Result<serde_json::Value> {
     if !metadata.is_object() {
         return Err(s3_error!(InvalidRequest, "current table metadata must be a JSON object"));
@@ -928,6 +979,9 @@ pub(crate) fn apply_table_updates_at(
     } = mode
     {
         append_previous_metadata_log(&mut metadata, previous_metadata_location)?;
+        if trim_metadata_log {
+            crate::table_catalog::trim_metadata_log(&mut metadata).map_err(catalog_store_error)?;
+        }
     }
     metadata_object_mut(&mut metadata)?.insert("last-updated-ms".to_string(), serde_json::Value::from(commit_timestamp_ms));
     if matches!(mode, TableMetadataUpdateMode::Create) {

@@ -6,6 +6,10 @@
 use super::*;
 use rustfs_s3_types::s3_error;
 
+const LOG_COMPONENT_TABLE_CATALOG: &str = "table_catalog";
+const LOG_SUBSYSTEM_PUBLICATION: &str = "publication";
+const EVENT_TABLE_METADATA_DELETE: &str = "table_metadata_delete";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TableMetadataMaintenanceRequest {
@@ -799,7 +803,7 @@ where
 
 pub(crate) fn commit_table_response<'a, S>(
     store: &'a S,
-    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + TableCommitGraphPublication),
     bucket: &'a str,
     namespace: &'a crate::table_catalog::Namespace,
     table: &'a str,
@@ -888,7 +892,7 @@ where
 
 pub(crate) fn standard_commit_table_response<'a, S>(
     store: &'a S,
-    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + TableCommitGraphPublication),
     bucket: &'a str,
     namespace: &'a crate::table_catalog::Namespace,
     table: &'a str,
@@ -980,9 +984,22 @@ where
                         &previous_metadata_location,
                     )? {
                         GeneratedMetadataComparison::MatchingCommit => {
-                            graph = graph
-                                .rebind_after_matching_commit(&persisted_metadata)
-                                .map_err(catalog_store_error)?;
+                            graph = if persisted_metadata.get("metadata-log") == next_metadata.get("metadata-log") {
+                                graph
+                                    .rebind_after_matching_commit(&persisted_metadata)
+                                    .map_err(catalog_store_error)?
+                            } else {
+                                // The legacy metadata log changes the content bound to the graph proof.
+                                validate_table_metadata_snapshot_graph_proof(
+                                    metadata_backend,
+                                    bucket,
+                                    &current,
+                                    Some(&expected_metadata),
+                                    &persisted_metadata,
+                                )
+                                .await
+                                .map_err(catalog_store_error)?
+                            };
                             next_metadata = persisted_metadata;
                             break;
                         }
@@ -1017,14 +1034,60 @@ where
             operation: request.operation.unwrap_or_else(|| table_commit_operation(&next_metadata)),
             expected_version_token: current.version_token,
             expected_metadata_location: current.metadata_location,
-            new_metadata_location: next_metadata_location,
+            new_metadata_location: next_metadata_location.clone(),
             requirements: request.requirements,
             writer: request.writer,
         };
         let result =
             publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
+        delete_dropped_metadata_files_after_commit(
+            metadata_backend,
+            &result.table,
+            &expected_metadata,
+            &previous_metadata_location,
+            &next_metadata,
+            &next_metadata_location,
+        )
+        .await;
         Ok(commit_table_response_from_result(result, next_metadata))
     })
+}
+
+async fn delete_dropped_metadata_files_after_commit(
+    metadata_backend: &impl TableCommitGraphPublication,
+    entry: &crate::table_catalog::TableEntry,
+    previous_metadata: &serde_json::Value,
+    previous_metadata_location: &str,
+    committed_metadata: &serde_json::Value,
+    committed_metadata_location: &str,
+) {
+    if entry.metadata_location != committed_metadata_location {
+        return;
+    }
+
+    for object in crate::table_catalog::metadata_files_dropped_after_commit(
+        entry,
+        previous_metadata,
+        previous_metadata_location,
+        committed_metadata,
+        committed_metadata_location,
+    ) {
+        match metadata_backend
+            .delete_owned_table_metadata_object_best_effort(&entry.table_bucket, &object, &entry.table_uuid)
+            .await
+        {
+            Ok(_) => {}
+            Err(_) => tracing::warn!(
+                event = EVENT_TABLE_METADATA_DELETE,
+                component = LOG_COMPONENT_TABLE_CATALOG,
+                subsystem = LOG_SUBSYSTEM_PUBLICATION,
+                result = "failed",
+                warehouse = %entry.table_bucket,
+                %object,
+                "Failed to delete dropped metadata after table commit"
+            ),
+        }
+    }
 }
 
 pub(crate) fn commit_staged_table_create_response<'a, S>(
@@ -1274,13 +1337,13 @@ where
             .and_then(serde_json::Value::as_i64)
             .ok_or_else(|| s3_error!(InvalidRequest, "committed metadata is missing last-updated-ms"))?;
         let previous_metadata_location = table_metadata_location_for_client(bucket, &commit.previous_metadata_location);
-        let rebuilt_metadata = apply_table_commit_updates_at(
-            previous_metadata.clone(),
+        if !standard_commit_metadata_matches(
+            &previous_metadata,
             &request.updates,
             &previous_metadata_location,
             commit_timestamp_ms,
-        )?;
-        if rebuilt_metadata != target_metadata {
+            &target_metadata,
+        )? {
             return Err(iceberg_rest_error(
                 ICEBERG_ERROR_COMMIT_FAILED,
                 StatusCode::CONFLICT,
@@ -1526,7 +1589,7 @@ pub(crate) fn commit_table_snapshot_expiration_response<'a, B, M>(
 ) -> BoxFuture<'a, S3Result<crate::table_catalog::TableSnapshotExpirationReport>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
-    M: crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication,
+    M: crate::table_catalog::TableCatalogObjectBackend + TableCommitGraphPublication,
 {
     Box::pin(async move {
         let Some(current) = store
@@ -1600,12 +1663,21 @@ where
             operation: "expire-snapshots".to_string(),
             expected_version_token: current.version_token,
             expected_metadata_location: current.metadata_location,
-            new_metadata_location: next_metadata_location,
+            new_metadata_location: next_metadata_location.clone(),
             requirements: Vec::new(),
             writer: Some("rustfs-maintenance".to_string()),
         };
         let result =
             publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
+        delete_dropped_metadata_files_after_commit(
+            metadata_backend,
+            &result.table,
+            &current_metadata,
+            &previous_metadata_location,
+            &next_metadata,
+            &next_metadata_location,
+        )
+        .await;
         report.expired_snapshot_ids = expired_snapshot_ids;
         report.committed_metadata_location = Some(result.table.metadata_location);
         Ok(report)
@@ -1665,7 +1737,7 @@ where
 
 pub(crate) fn put_table_ref_response<'a, S>(
     store: &'a S,
-    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + TableCommitGraphPublication),
     bucket: &'a str,
     namespace: &'a crate::table_catalog::Namespace,
     table: &'a str,
@@ -1727,7 +1799,7 @@ where
 
 pub(crate) fn delete_table_ref_response<'a, S>(
     store: &'a S,
-    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + TableCommitGraphPublication),
     bucket: &'a str,
     namespace: &'a crate::table_catalog::Namespace,
     table: &'a str,

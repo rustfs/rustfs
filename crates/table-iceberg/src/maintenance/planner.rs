@@ -1408,6 +1408,10 @@ pub fn next_compaction_sequence_number(current_metadata: &serde_json::Value) -> 
         .saturating_add(1)
 }
 
+/// Builds compaction metadata with the table's configured previous-version retention.
+///
+/// # Errors
+/// Returns an error if the source metadata cannot describe the compaction or serialization fails.
 pub fn compaction_metadata_json(
     current_metadata: &serde_json::Value,
     entry: &TableEntry,
@@ -1417,6 +1421,32 @@ pub fn compaction_metadata_json(
     previous_metadata_location: &str,
     now: OffsetDateTime,
 ) -> TableCatalogStoreResult<Vec<u8>> {
+    let metadata = compaction_metadata_value(
+        current_metadata,
+        entry,
+        snapshot_id,
+        sequence_number,
+        manifest_list,
+        previous_metadata_location,
+        now,
+    )?;
+    encode_compaction_metadata(&metadata)
+}
+
+pub(crate) fn encode_compaction_metadata(metadata: &serde_json::Value) -> TableCatalogStoreResult<Vec<u8>> {
+    serde_json::to_vec(metadata)
+        .map_err(|err| TableCatalogStoreError::Internal(format!("failed to serialize compaction metadata: {err}")))
+}
+
+pub(crate) fn compaction_metadata_value(
+    current_metadata: &serde_json::Value,
+    entry: &TableEntry,
+    snapshot_id: i64,
+    sequence_number: i64,
+    manifest_list: &str,
+    previous_metadata_location: &str,
+    now: OffsetDateTime,
+) -> TableCatalogStoreResult<serde_json::Value> {
     let mut metadata = current_metadata.clone();
     let previous_updated_ms = current_metadata.get("last-updated-ms").and_then(serde_json::Value::as_i64);
     let now_ms = unix_timestamp_millis(now).max(previous_updated_ms.unwrap_or(0));
@@ -1501,8 +1531,8 @@ pub fn compaction_metadata_json(
         .entry("location".to_string())
         .or_insert_with(|| serde_json::json!(entry.warehouse_location));
 
-    serde_json::to_vec(&metadata)
-        .map_err(|err| TableCatalogStoreError::Internal(format!("failed to serialize compaction metadata: {err}")))
+    trim_metadata_log(&mut metadata)?;
+    Ok(metadata)
 }
 
 fn snapshot_expiration_drafts(

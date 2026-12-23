@@ -18,6 +18,16 @@ pub(crate) trait TableCommitRequestAuthorizer: Send {
     fn authorize_warehouse_location<'a>(&'a self, table_bucket: &'a str, location: &'a str) -> BoxFuture<'a, S3Result<()>>;
 }
 
+pub(crate) trait TableCommitGraphPublication: IcebergGraphPublication {
+    /// Attempts an authorized post-commit delete of a metadata object owned by the table.
+    fn delete_owned_table_metadata_object_best_effort<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        expected_table_uuid: &'a str,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<bool>>;
+}
+
 #[derive(Clone)]
 enum TableCommitObjectAuthorization {
     Request(Arc<tokio::sync::Mutex<Box<dyn TableCommitRequestAuthorizer>>>),
@@ -200,30 +210,34 @@ where
         action: S3Action,
     ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
         Box::pin(async move {
-            let result = match &self.authorization {
-                TableCommitObjectAuthorization::Request(req) => {
-                    let mut req = req.lock().await;
-                    req.authorize_s3_actions(bucket, object, &[action]).await
-                }
-                TableCommitObjectAuthorization::Preauthorized => Ok(()),
-                #[cfg(test)]
-                TableCommitObjectAuthorization::Test {
-                    authorized_objects,
-                    denied_object,
-                } => {
-                    authorized_objects.lock().await.push((object.to_string(), action));
-                    if denied_object
-                        .as_deref()
-                        .is_some_and(|denied| denied == "*" || denied == object)
-                    {
-                        Err(s3_error!(AccessDenied, "test object authorization denied"))
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
+            let result = self.check_authorization(bucket, object, action).await;
             self.record_authorization_result(result).await
         })
+    }
+
+    async fn check_authorization(&self, bucket: &str, object: &str, action: S3Action) -> S3Result<()> {
+        match &self.authorization {
+            TableCommitObjectAuthorization::Request(req) => {
+                let mut req = req.lock().await;
+                req.authorize_s3_actions(bucket, object, &[action]).await
+            }
+            TableCommitObjectAuthorization::Preauthorized => Ok(()),
+            #[cfg(test)]
+            TableCommitObjectAuthorization::Test {
+                authorized_objects,
+                denied_object,
+            } => {
+                authorized_objects.lock().await.push((object.to_string(), action));
+                if denied_object
+                    .as_deref()
+                    .is_some_and(|denied| denied == "*" || denied == object)
+                {
+                    Err(s3_error!(AccessDenied, "test object authorization denied"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     fn record_authorization_result(
@@ -736,6 +750,26 @@ impl<B: crate::table_catalog::TableCatalogObjectBackend> IcebergGraphPublication
             frozen.validate_supports(captured)?;
         }
         Ok(())
+    }
+}
+
+impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublication for TableCommitObjectBackend<B> {
+    fn delete_owned_table_metadata_object_best_effort<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        expected_table_uuid: &'a str,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<bool>> {
+        Box::pin(async move {
+            // Cleanup runs after publication, so its IAM result must stay local to the delete.
+            for action in [S3Action::DeleteObjectAction, S3Action::GetObjectAction] {
+                self.check_authorization(bucket, object, action).await.map_err(|_| {
+                    crate::table_catalog::TableCatalogStoreError::Internal("metadata cleanup authorization failed".into())
+                })?;
+            }
+            self.ensure_observation_allowed(bucket, object)?;
+            crate::table_catalog::delete_owned_table_metadata_object(&self.backend, bucket, object, expected_table_uuid).await
+        })
     }
 }
 

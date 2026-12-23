@@ -15,6 +15,67 @@
 use super::*;
 use futures::future::BoxFuture;
 
+/// Returns the maximum number of previous metadata versions to retain.
+pub fn metadata_previous_versions_max(metadata: &serde_json::Value) -> usize {
+    let value = &metadata["properties"][ICEBERG_METADATA_PREVIOUS_VERSIONS_MAX_PROPERTY];
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .map_or(ICEBERG_METADATA_PREVIOUS_VERSIONS_MAX_DEFAULT, |limit| {
+            usize::try_from(limit.max(1)).unwrap_or(usize::MAX)
+        })
+}
+
+/// Returns whether a commit should attempt to delete dropped metadata files.
+pub fn metadata_delete_after_commit_enabled(metadata: &serde_json::Value) -> bool {
+    let value = &metadata["properties"][ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_PROPERTY];
+    value
+        .as_bool()
+        .or_else(|| value.as_str().map(|value| value.trim().eq_ignore_ascii_case("true")))
+        .unwrap_or(ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT)
+}
+
+/// Ensures the metadata log exists and retains only its newest configured entries.
+///
+/// # Errors
+/// Returns [`TableCatalogStoreError::Invalid`] if the metadata is not an object or its log is not an array.
+pub fn trim_metadata_log(metadata: &mut serde_json::Value) -> TableCatalogStoreResult<()> {
+    let max = metadata_previous_versions_max(metadata);
+    let metadata = metadata
+        .as_object_mut()
+        .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata must be a JSON object".to_string()))?;
+    let log = metadata
+        .entry("metadata-log")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| TableCatalogStoreError::Invalid("metadata log must be an array".to_string()))?;
+    log.drain(..log.len().saturating_sub(max));
+    Ok(())
+}
+
+/// Returns sorted, deduplicated keys eligible for cleanup after publishing the new metadata.
+/// Only valid keys within the table's metadata directory are eligible for deletion.
+pub fn metadata_files_dropped_after_commit(
+    entry: &TableEntry,
+    previous_metadata: &serde_json::Value,
+    previous_metadata_location: &str,
+    committed_metadata: &serde_json::Value,
+    committed_metadata_location: &str,
+) -> Vec<String> {
+    if !metadata_delete_after_commit_enabled(committed_metadata) {
+        return Vec::new();
+    }
+
+    let bucket = &entry.table_bucket;
+    let is_valid = |location: &str| is_valid_table_metadata_location_for_entry(entry, location);
+    let mut retained = metadata_log_locations_matching(committed_metadata, bucket, is_valid);
+    retained.extend(table_catalog_object_key_from_location(bucket, committed_metadata_location));
+
+    let mut candidates = metadata_log_locations_matching(previous_metadata, bucket, is_valid);
+    candidates.extend(table_catalog_object_key_from_location(bucket, previous_metadata_location).filter(|key| is_valid(key)));
+    candidates.difference(&retained).cloned().collect()
+}
+
 pub fn read_table_metadata_value<'a, B>(
     backend: &'a B,
     table_bucket: &'a str,
@@ -35,6 +96,52 @@ where
             .await
             .map_err(|err| TableCatalogStoreError::Internal(format!("table metadata parser task failed: {err}")))?
             .map(Some)
+    })
+}
+
+/// Deletes a metadata object owned by the expected table, using its ETag when available.
+/// Returns `false` for missing objects, invalid metadata, or a different table UUID.
+///
+/// # Errors
+/// Propagates read, parser task, and delete errors, including a failed ETag precondition.
+pub fn delete_owned_table_metadata_object<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    object: &'a str,
+    expected_table_uuid: &'a str,
+) -> BoxFuture<'a, TableCatalogStoreResult<bool>>
+where
+    B: TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        let Some(TableCatalogObject { data, etag, .. }) = backend
+            .read_object_limited(table_bucket, object, TABLE_METADATA_JSON_MAX_SIZE)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let location = object.to_string();
+        let metadata = match tokio::task::spawn_blocking(move || decode_table_metadata_json(&location, &data))
+            .await
+            .map_err(|err| TableCatalogStoreError::Internal(format!("table metadata parser task failed: {err}")))?
+        {
+            Ok(metadata) => metadata,
+            Err(TableCatalogStoreError::Invalid(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if table_metadata_uuid(&metadata).ok() != Some(expected_table_uuid) {
+            return Ok(false);
+        }
+
+        let result = match etag {
+            Some(etag) => backend.delete_object_if_match(table_bucket, object, &etag).await,
+            None => backend.delete_object(table_bucket, object).await,
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(TableCatalogStoreError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
     })
 }
 

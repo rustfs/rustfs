@@ -40,6 +40,9 @@ const COMPACTION_MAX_ROW_GROUPS: usize = 256;
 const COMPACTION_MAX_COLUMN_CHUNKS: usize = 16_384;
 const COMPACTION_SCHEMA_DEPTH: usize = 64;
 const COMPACTION_SCHEMA_FIELDS: usize = 1024;
+const LOG_COMPONENT_TABLE_CATALOG: &str = "table_catalog";
+const LOG_SUBSYSTEM_MAINTENANCE: &str = "maintenance";
+const EVENT_TABLE_METADATA_DELETE: &str = "table_metadata_delete";
 
 pub fn try_admit_compaction() -> TableCatalogStoreResult<Arc<OwnedSemaphorePermit>> {
     static ADMISSION: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -988,7 +991,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                     TableCatalogPutPrecondition::IfAbsent,
                 )
                 .await?;
-            let new_metadata_data = compaction_metadata_json(
+            let committed_metadata = compaction_metadata_value(
                 &current_metadata,
                 &entry,
                 snapshot_id,
@@ -997,6 +1000,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 &previous_metadata_location,
                 now,
             )?;
+            let new_metadata_data = encode_compaction_metadata(&committed_metadata)?;
             object_backend
                 .put_object(table_bucket, &new_metadata, new_metadata_data, TableCatalogPutPrecondition::IfAbsent)
                 .await?;
@@ -1019,6 +1023,36 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                     publication,
                 )
                 .await?;
+
+            if commit_result.table.metadata_location == new_metadata {
+                for object in metadata_files_dropped_after_commit(
+                    &commit_result.table,
+                    &current_metadata,
+                    &previous_metadata_location,
+                    &committed_metadata,
+                    &new_metadata,
+                ) {
+                    match delete_owned_table_metadata_object(
+                        object_backend,
+                        table_bucket,
+                        &object,
+                        &commit_result.table.table_uuid,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(_) => tracing::warn!(
+                            event = EVENT_TABLE_METADATA_DELETE,
+                            component = LOG_COMPONENT_TABLE_CATALOG,
+                            subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+                            result = "failed",
+                            warehouse = table_bucket,
+                            %object,
+                            "Failed to delete dropped metadata after compaction"
+                        ),
+                    }
+                }
+            }
 
             report.status = TableCompactionPlanningStatus::Committed;
             report.committed_metadata_location = Some(commit_result.table.metadata_location);

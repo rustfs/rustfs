@@ -24,6 +24,9 @@ mod delete_compaction;
 #[path = "tests/dropped_table_history.rs"]
 mod dropped_table_history;
 
+#[path = "tests/metadata_log_retention.rs"]
+mod metadata_log_retention;
+
 #[path = "tests/superseded_commit_recovery.rs"]
 mod superseded_commit_recovery;
 

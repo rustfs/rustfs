@@ -1,6 +1,9 @@
 // Copyright 2024 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "tests/metadata_log_retention.rs"]
+mod metadata_log_retention;
+
 #[path = "tests/row_level_snapshot_commits.rs"]
 mod row_level_snapshot_commits;
 
