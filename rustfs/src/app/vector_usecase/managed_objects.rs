@@ -10,7 +10,8 @@ use crate::app::object::{
 };
 use crate::app::storage_api::managed::{BucketHandle, BucketIdentityError, BucketIncarnationFenceGuard, ManagedObjectAccess};
 use crate::app::storage_api::multipart_usecase::contract::multipart::CompletePart;
-use crate::app::storage_api::object_usecase::{StorageObjectInfo, request_context::spawn_traced_join};
+use crate::app::storage_api::object_usecase::StorageObjectInfo;
+use crate::app::storage_api::object_usecase::helper::spawn_detached_mutation_owner;
 use crate::runtime_sources::AppContext;
 use crate::table_catalog::{
     CatalogFormat, CatalogIoErrorKind, CatalogManagedCandidateReader, CatalogMetadataRef, CatalogObjectKey, TableCatalogObject,
@@ -511,7 +512,7 @@ where
         rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
         operation,
     );
-    let handle = spawn_traced_join(operation);
+    let handle = spawn_detached_mutation_owner(operation);
     async move {
         handle.await.map_err(|source| LanceManifestError::Storage {
             operation: "join Managed Dataset mutation",

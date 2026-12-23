@@ -91,6 +91,7 @@ pub use replication_pool::{
     read_durable_mrf_backlog, resync_start_conflict_id,
 };
 pub use replication_proxy::get_proxy_targets;
+pub(crate) use replication_queue_boundary::WORKER_MAX_LIMIT;
 pub use replication_queue_boundary::{
     DeletedObjectReplicationInfo, ReplicationBatchAdmission, ReplicationHealQueueResult, ReplicationOperation,
     ReplicationPriority, ReplicationQueueAdmission,

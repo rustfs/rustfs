@@ -172,6 +172,14 @@ impl VectorGatewayService for LiveVectorUsecase {
     ) -> BoxFuture<'a, Result<Response, ProtocolError>> {
         Box::pin(async move { usecase.execute(authorization, request).await })
     }
+
+    fn execute_http<'a>(
+        &'a self,
+        (usecase, authorization): Self::Authorization,
+        request: Request,
+    ) -> BoxFuture<'a, Result<http::Response<Vec<u8>>, ProtocolError>> {
+        Box::pin(async move { usecase.execute_http(authorization, request).await })
+    }
 }
 
 /// Dispatches `s3vectors`-scoped requests to [`VectorGateway`] while preserving the

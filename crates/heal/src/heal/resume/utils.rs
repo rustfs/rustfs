@@ -260,7 +260,7 @@ impl ResumeUtils {
     /// cleanup expired resume states
     pub async fn cleanup_expired_states(disk: &DiskStore, max_age_hours: u64) -> Result<()> {
         let task_ids = Self::get_resumable_tasks(disk).await?;
-        let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let current_time = unix_timestamp_secs(SystemTime::now());
 
         for task_id in task_ids {
             if let Ok(resume_manager) = ResumeManager::load_from_disk(disk.clone(), &task_id).await {
@@ -365,5 +365,24 @@ impl ResumeUtils {
         }
 
         Ok(())
+    }
+}
+
+fn unix_timestamp_secs(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn unix_timestamp_secs_handles_pre_epoch_clock_skew() {
+        let before_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(60))
+            .expect("system time supports pre-epoch timestamps");
+        assert_eq!(unix_timestamp_secs(before_epoch), 0);
+        assert_eq!(unix_timestamp_secs(UNIX_EPOCH + Duration::from_secs(42)), 42);
     }
 }

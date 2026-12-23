@@ -989,6 +989,10 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         ))
     }
 
+    async fn set_vector_bucket_retiring_state(&self, _expected: &BucketHandle, _retiring: bool) -> TableCatalogStoreResult<()> {
+        Ok(())
+    }
+
     async fn acquire_bucket_lifecycle_read(&self, _expected: &BucketHandle) -> TableCatalogStoreResult<TableCatalogLockGuard> {
         Err(TableCatalogStoreError::Unsupported(
             "bucket lifecycle validation is unavailable".to_string(),
@@ -2441,6 +2445,13 @@ where
         metadata
             .validate_bucket_handle(expected)
             .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))
+    }
+
+    async fn set_vector_bucket_retiring_state(&self, expected: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {
+        self.store
+            .set_vector_bucket_retiring_state(expected, retiring)
+            .await
+            .map_err(|err| storage_error_to_catalog("set retiring managed bucket state", err))
     }
 
     async fn acquire_bucket_lifecycle_read(&self, expected: &BucketHandle) -> TableCatalogStoreResult<TableCatalogLockGuard> {

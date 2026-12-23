@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::io_support::rio::{HardLimitReader, HashReader};
 use crate::storage_api_contracts::{
     lifecycle::{ExpirationOptions, TransitionedObject},
-    range::HTTPRangeSpec,
+    range::{HTTPRangeSpec, PartSlice},
 };
 use crate::{bucket::lifecycle::bucket_lifecycle_audit::LcAuditEvent, bucket::lifecycle::lifecycle::TransitionOptions};
 use bytes::Bytes;
@@ -130,7 +130,9 @@ pub use encryption::{
 };
 pub use multipart_completion_binding::MultipartCompletionBinding;
 pub(crate) use object_mutation_hook::notify_object_mutation;
-pub use object_mutation_hook::{ObjectMutationHook, register_object_mutation_hook, unregister_object_mutation_hook};
+pub use object_mutation_hook::{
+    ObjectMutationHook, notify_bucket_delete, register_object_mutation_hook, unregister_object_mutation_hook,
+};
 pub use readers::*;
 pub use types::*;
 pub use write_commit_context::{WriteCommitGuard, WriteLockContext};

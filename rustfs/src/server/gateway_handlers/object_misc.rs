@@ -224,11 +224,11 @@ impl From<&dto::ObjectIdentifier> for DeleteBatchEntry {
                     weak: false,
                 },
             }),
-            _last_modified_time: object
+            last_modified_time: object
                 .last_modified_time
                 .as_ref()
                 .map(|value| (value.secs(), value.subsec_nanos())),
-            _size: object.size,
+            size: object.size,
         }
     }
 }
@@ -327,8 +327,8 @@ mod tests {
                     value: "weak-tag".to_owned(),
                     weak: true,
                 }),
-                _last_modified_time: Some((946_684_800, 0)),
-                _size: Some(-19),
+                last_modified_time: Some((946_684_800, 0)),
+                size: Some(-19),
             };
             let second = DeleteBatchEntry {
                 key: "second".to_owned(),
@@ -336,7 +336,7 @@ mod tests {
                     value: "*".to_owned(),
                     weak: false,
                 }),
-                _size: Some(0),
+                size: Some(0),
                 ..Default::default()
             };
             assert_eq!(input.objects, [first.clone(), second, first]);

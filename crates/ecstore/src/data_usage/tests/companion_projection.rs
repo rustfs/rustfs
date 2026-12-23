@@ -1505,14 +1505,44 @@ async fn default_admin_usage_on_bootstrap_retains_prior_and_new_certified_bucket
         Some(BucketUsageValueState::Certified)
     );
     assert_eq!(skewed_admin.buckets_usage[hot_mixed].size, 250);
+    assert!(!skewed_admin.buckets_usage.contains_key(partial_unfinished));
+    assert_eq!(skewed_admin.objects_total_size, 40 + 70 + 250);
 
     let quota_loaded = load_data_usage_from_backend_with_baseline(store.clone())
         .await
         .expect("quota baseline load");
+    assert!(!quota_loaded.observed_unavailable);
     assert!(
         quota_loaded.degraded_baseline.is_empty(),
         "observation_only / partial-set observed snapshot must never backfill degraded quota baseline"
     );
+
+    // Keep the same bootstrap, certified rows and observed values. Once every
+    // live set contributes, both consumers must accept the previously hidden row.
+    for state in &mut observed.usage_snapshot_set_states {
+        state.observation_only = false;
+        state.complete = true;
+    }
+    assert!(observed.is_valid_partial_snapshot());
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).expect("encode fully covered observation"),
+    )
+    .await
+    .expect("persist fully covered observation");
+    invalidate_admin_data_usage_snapshot_cache().await;
+    let covered_admin = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("bootstrap projection with all live sets contributing");
+    assert_eq!(covered_admin.buckets_usage[partial_unfinished].size, 999);
+    assert_eq!(covered_admin.buckets_usage[cold_prior].size, 40);
+    assert_eq!(covered_admin.buckets_usage[cold_new].size, 70);
+    assert_eq!(covered_admin.objects_total_size, 40 + 70 + 250 + 999);
+    let covered_quota = load_data_usage_from_backend_with_baseline(store.clone())
+        .await
+        .expect("quota baseline with all live sets contributing");
+    assert_eq!(covered_quota.degraded_baseline, HashMap::from([(partial_unfinished.to_string(), 999)]));
 
     // Non-bootstrap partial snapshot carrying a certified/carried row must still
     // receive single-node authoritative memory overlay updates.
