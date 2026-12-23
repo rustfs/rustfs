@@ -1113,6 +1113,11 @@ async fn scan_and_persist_local_bucket_with_store(
     {
         return Ok(RemoteScannerFrameResult::NamespaceNotFound);
     }
+    let has_active_lifecycle = if cache.info.snapshot_complete {
+        crate::scanner_io::bucket_has_active_lifecycle(Some(store.as_ref()), &bucket).await
+    } else {
+        false
+    };
     let scan_state = current_cache_root_or_prepare_with_generation(
         &mut cache,
         &bucket,
@@ -1126,6 +1131,7 @@ async fn scan_and_persist_local_bucket_with_store(
             checkpoint_identity: current_identity,
             checkpoint_plan_digest,
             completed_checkpoint_cycle_floor,
+            has_active_lifecycle,
         },
     );
     match scan_state {

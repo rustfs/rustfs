@@ -638,6 +638,13 @@ impl VectorMaintenanceBudgets {
         })
     }
 
+    pub(super) fn is_resource_active(&self, resource: &CatalogResourceIdentity) -> bool {
+        self.active_resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(resource)
+    }
+
     /// Acquire all scheduling units before any Catalog or object protection.
     pub fn try_admit(
         self: &Arc<Self>,

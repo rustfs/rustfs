@@ -989,3 +989,603 @@ async fn permission_case(supplementary: bool) {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn vector_aws_sdk_delete_bucket_after_last_index_delete_recreates_immediately_and_reclaims_in_background() {
+    run_large_stack_test("vector-aws-sdk-pr03-default-bg-retirement", || async {
+        use crate::app::storage_api::managed::{AccountNamespaceId, BucketKind, BucketPublicName};
+        use crate::app::storage_api::vector_usecase::StorageError;
+        use crate::app::vector_usecase::maintenance;
+        use crate::table_catalog::{
+            EcStoreTableCatalogObjectBackend, VectorMaintenanceRuntimeConfig, lookup_pending_vector_bucket_retirement,
+        };
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let fixture = Fixture::new().await;
+        // Verify default config has periodic optimization `enabled == false` (not manually enabled!).
+        let default_cfg = fixture.app.server_config().get().unwrap_or_default();
+        let runtime_cfg = VectorMaintenanceRuntimeConfig::from_server_config(&default_cfg)
+            .unwrap()
+            .with_env_overrides()
+            .unwrap();
+        assert!(
+            !runtime_cfg.enabled,
+            "default configuration must not require manually enabling s3vectors_maintenance"
+        );
+
+        let shutdown = CancellationToken::new();
+        let mut maint_worker = maintenance::spawn(fixture.service.server.clone(), None, &shutdown);
+        let server = SdkServer::new(&fixture).await;
+        let client = &server.client;
+        let store = fixture.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = fixture.service.region.clone();
+
+        let result = AssertUnwindSafe(async {
+            let bucket = format!("sdk-pr03-e2e-{}", Uuid::new_v4().simple());
+            let public_name = BucketPublicName::try_new(bucket.clone()).unwrap();
+
+            client
+                .create_vector_bucket()
+                .vector_bucket_name(&bucket)
+                .tags("generation", "first")
+                .send()
+                .await
+                .unwrap();
+            let first_handle = fixture
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &public_name)
+                .await
+                .unwrap();
+
+            client
+                .create_index()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .data_type(DataType::Float32)
+                .dimension(2)
+                .distance_metric(DistanceMetric::Euclidean)
+                .send()
+                .await
+                .unwrap();
+            client
+                .put_vectors()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .vectors(vector("old-1", [1.0, 0.0], "first"))
+                .vectors(vector("old-2", [0.0, 1.0], "first"))
+                .send()
+                .await
+                .unwrap();
+
+            // Active index present -> 409 ConflictException and bucket + vectors remain intact!
+            assert_sdk_error!(
+                client.delete_vector_bucket().vector_bucket_name(&bucket).send().await,
+                "ConflictException",
+                409
+            );
+            let intact = client
+                .get_vectors()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .keys("old-1")
+                .return_data(true)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(intact.vectors().len(), 1);
+            assert_eq!(intact.vectors()[0].data().unwrap().as_float32().unwrap(), &[1.0, 0.0]);
+
+            // Delete last index, then immediately DeleteVectorBucket -> HTTP 200 immediately!
+            client
+                .delete_index()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .send()
+                .await
+                .unwrap();
+            client
+                .delete_vector_bucket()
+                .vector_bucket_name(&bucket)
+                .send()
+                .await
+                .expect("DeleteVectorBucket returns 200 OK immediately after last active index is deleted");
+
+            // Immediately recreate same-name bucket -> fresh independent (storage_bucket_id, incarnation)!
+            client
+                .create_vector_bucket()
+                .vector_bucket_name(&bucket)
+                .tags("generation", "second")
+                .send()
+                .await
+                .expect("immediate same-name CreateVectorBucket succeeds with 200 OK");
+            let second_handle = fixture
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &public_name)
+                .await
+                .unwrap();
+            assert_ne!(second_handle.storage_bucket_id(), first_handle.storage_bucket_id());
+            assert_ne!(second_handle.incarnation(), first_handle.incarnation());
+
+            client
+                .create_index()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .data_type(DataType::Float32)
+                .dimension(2)
+                .distance_metric(DistanceMetric::Euclidean)
+                .send()
+                .await
+                .unwrap();
+            client
+                .put_vectors()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .vectors(vector("new-1", [3.0, 4.0], "second"))
+                .send()
+                .await
+                .unwrap();
+
+            // Wait for default background necessary maintenance to automatically retire the old index's
+            // physical objects, verify catalog retirement proofs, and delete the old physical bucket volume!
+            let first_storage_id = first_handle.storage_bucket_id().as_str();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let pending_cleared = lookup_pending_vector_bucket_retirement(&backend, &first_handle)
+                        .await
+                        .unwrap()
+                        .is_none();
+                    let metadata_removed = matches!(
+                        store.get_bucket_metadata_from_disk(first_storage_id).await,
+                        Err(StorageError::ConfigNotFound)
+                    );
+                    if pending_cleared && metadata_removed {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("default background maintenance reclaims old physical bucket volume without manual opt-in");
+
+            assert!(
+                store
+                    .is_bucket_incarnation_retired(first_storage_id, first_handle.incarnation().as_uuid())
+                    .await
+                    .unwrap()
+            );
+
+            // Verify the recreated bucket and its same-name index & vectors remain completely unaffected!
+            let got_old = client
+                .get_vectors()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .keys("old-1")
+                .send()
+                .await
+                .unwrap();
+            assert!(got_old.vectors().is_empty());
+
+            let got_new = client
+                .get_vectors()
+                .vector_bucket_name(&bucket)
+                .index_name("items.v1")
+                .keys("new-1")
+                .return_data(true)
+                .return_metadata(true)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(got_new.vectors().len(), 1);
+            assert_eq!(got_new.vectors()[0].data().unwrap().as_float32().unwrap(), &[3.0, 4.0]);
+
+            let bucket_arn = format!("arn:aws:s3vectors:{region}::bucket/{bucket}");
+            let tags = client
+                .list_tags_for_resource()
+                .resource_arn(&bucket_arn)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(tags.tags(), &HashMap::from([("generation".to_owned(), "second".to_owned())]));
+        })
+        .catch_unwind()
+        .await;
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), maint_worker.join()).await;
+        server.finish().await;
+        cleanup_iam(&fixture).await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_aws_sdk_multi_generation_same_name_recreate_reclaims_all_generations_and_isolates_tokens_and_requests() {
+    run_large_stack_test("vector-aws-sdk-pr03-multi-gen-isolation", || async {
+        use crate::app::storage_api::managed::{AccountNamespaceId, BucketKind, BucketPublicName};
+        use crate::app::storage_api::vector_usecase::StorageError;
+        use crate::app::vector_usecase::{catalog_worker_capture_bucket_delete, maintenance};
+        use crate::table_catalog::{
+            EcStoreTableCatalogObjectBackend, VectorMaintenanceExecutionIdentityV1, lookup_pending_vector_bucket_retirement,
+        };
+        use crate::vector::protocol::{ErrorCode, Request};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let fixture = Fixture::new().await;
+        let server = SdkServer::new(&fixture).await;
+        let client = &server.client;
+        let store = fixture.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = fixture.service.region.clone();
+
+        let result = AssertUnwindSafe(async {
+            let prefix = format!("sdk-multigen-{}", Uuid::new_v4().simple());
+            let anchor_bucket = format!("{prefix}-0-anchor");
+            let target_bucket = format!("{prefix}-1-target");
+            let tail_bucket = format!("{prefix}-2-tail");
+            let public_name = BucketPublicName::try_new(target_bucket.clone()).unwrap();
+
+            for b in [&anchor_bucket, &tail_bucket] {
+                client.create_vector_bucket().vector_bucket_name(b).send().await.unwrap();
+            }
+
+            // Generation 0: create bucket + 2 indexes + vectors, capture pagination tokens, stale admitted request,
+            // and stale maintenance replay BEFORE deleting and recreating twice!
+            client
+                .create_vector_bucket()
+                .vector_bucket_name(&target_bucket)
+                .tags("gen", "0")
+                .send()
+                .await
+                .unwrap();
+            let gen0_handle = fixture
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &public_name)
+                .await
+                .unwrap();
+
+            for idx in ["idx.a", "idx.b"] {
+                client
+                    .create_index()
+                    .vector_bucket_name(&target_bucket)
+                    .index_name(idx)
+                    .data_type(DataType::Float32)
+                    .dimension(2)
+                    .distance_metric(DistanceMetric::Euclidean)
+                    .send()
+                    .await
+                    .unwrap();
+            }
+            let mut gen0_vectors = Vec::new();
+            for i in 0..120 {
+                gen0_vectors.push(vector(&format!("g0-{i:03}"), [1.0, (i as f32) * 0.005], "gen0"));
+            }
+            client
+                .put_vectors()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .set_vectors(Some(gen0_vectors))
+                .send()
+                .await
+                .unwrap();
+
+            // Capture signed pagination tokens from Gen 0 across all 4 paginated operations!
+            let buckets_page1 = client
+                .list_vector_buckets()
+                .prefix(&prefix)
+                .max_results(1)
+                .send()
+                .await
+                .unwrap();
+            let gen0_list_buckets_token = buckets_page1.next_token().unwrap().to_owned();
+
+            let indexes_page1 = client
+                .list_indexes()
+                .vector_bucket_name(&target_bucket)
+                .max_results(1)
+                .send()
+                .await
+                .unwrap();
+            let gen0_list_indexes_token = indexes_page1.next_token().unwrap().to_owned();
+
+            let vectors_page1 = client
+                .list_vectors()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .max_results(5)
+                .send()
+                .await
+                .unwrap();
+            let gen0_list_vectors_token = vectors_page1.next_token().unwrap().to_owned();
+
+            let query_page1 = client
+                .query_vectors()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .top_k(120)
+                .query_vector(VectorData::Float32(vec![1.0, 0.0]))
+                .send()
+                .await
+                .unwrap();
+            let gen0_query_vectors_token = query_page1
+                .next_token()
+                .expect("top_k=120 > 100 emits query nextToken")
+                .to_owned();
+
+            // Capture pre-admitted foreground mutation and maintenance replay bound to Gen 0.
+            let stale_put_req = Request::PutVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName": target_bucket,
+                    "indexName": "idx.a",
+                    "vectors": [{"key": "stale-write", "data": {"float32": [9.0, 9.0]}}]
+                }))
+                .unwrap(),
+            );
+            let stale_admitted_put = fixture.service.admit(fixture.verified(stale_put_req.clone())).await.unwrap();
+
+            let (maint_id, _) = maintenance::resolve_identity(&fixture.app, &fixture.credentials.access_key)
+                .await
+                .unwrap();
+            let exec_id =
+                VectorMaintenanceExecutionIdentityV1::try_new(maint_id.account().into(), *maint_id.user_generation()).unwrap();
+            let stale_maint_replay = catalog_worker_capture_bucket_delete(fixture.service.server.clone(), &gen0_handle, &exec_id)
+                .await
+                .unwrap();
+
+            // Delete Gen 0 indexes + DeleteVectorBucket (returns 200 immediately!).
+            for idx in ["idx.a", "idx.b"] {
+                client
+                    .delete_index()
+                    .vector_bucket_name(&target_bucket)
+                    .index_name(idx)
+                    .send()
+                    .await
+                    .unwrap();
+            }
+            client
+                .delete_vector_bucket()
+                .vector_bucket_name(&target_bucket)
+                .send()
+                .await
+                .unwrap();
+
+            // Generation 1: immediately recreate same-name bucket, write data, delete index, delete bucket!
+            client
+                .create_vector_bucket()
+                .vector_bucket_name(&target_bucket)
+                .tags("gen", "1")
+                .send()
+                .await
+                .unwrap();
+            let gen1_handle = fixture
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &public_name)
+                .await
+                .unwrap();
+            assert_ne!(gen1_handle.storage_bucket_id(), gen0_handle.storage_bucket_id());
+            assert_ne!(gen1_handle.incarnation(), gen0_handle.incarnation());
+
+            client
+                .create_index()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .data_type(DataType::Float32)
+                .dimension(2)
+                .distance_metric(DistanceMetric::Euclidean)
+                .send()
+                .await
+                .unwrap();
+            client
+                .put_vectors()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .vectors(vector("g1-only", [5.0, 5.0], "gen1"))
+                .send()
+                .await
+                .unwrap();
+            client
+                .delete_index()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .send()
+                .await
+                .unwrap();
+            client
+                .delete_vector_bucket()
+                .vector_bucket_name(&target_bucket)
+                .send()
+                .await
+                .unwrap();
+
+            // Both Gen 0 and Gen 1 pending retirement records are durably retained in the multi-gen queue!
+            assert!(
+                lookup_pending_vector_bucket_retirement(&backend, &gen0_handle)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                lookup_pending_vector_bucket_retirement(&backend, &gen1_handle)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            // Generation 2: immediately recreate same-name bucket + same-name index `idx.a`!
+            client
+                .create_vector_bucket()
+                .vector_bucket_name(&target_bucket)
+                .tags("gen", "2")
+                .send()
+                .await
+                .unwrap();
+            let gen2_handle = fixture
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &public_name)
+                .await
+                .unwrap();
+            assert_ne!(gen2_handle.storage_bucket_id(), gen0_handle.storage_bucket_id());
+            assert_ne!(gen2_handle.storage_bucket_id(), gen1_handle.storage_bucket_id());
+
+            client
+                .create_index()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .data_type(DataType::Float32)
+                .dimension(2)
+                .distance_metric(DistanceMetric::Euclidean)
+                .send()
+                .await
+                .unwrap();
+            client
+                .put_vectors()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .vectors(vector("g2-live", [7.0, 8.0], "gen2"))
+                .send()
+                .await
+                .unwrap();
+
+            // Verify cross-instance isolation: old pagination tokens, old pre-admitted request, and old
+            // maintenance replay MUST NOT access or mutate Generation 2!
+            assert_sdk_error!(
+                client
+                    .list_indexes()
+                    .vector_bucket_name(&target_bucket)
+                    .next_token(&gen0_list_indexes_token)
+                    .send()
+                    .await,
+                "ValidationException",
+                400
+            );
+            assert_sdk_error!(
+                client
+                    .list_vectors()
+                    .vector_bucket_name(&target_bucket)
+                    .index_name("idx.a")
+                    .next_token(&gen0_list_vectors_token)
+                    .send()
+                    .await,
+                "ValidationException",
+                400
+            );
+            assert_sdk_error!(
+                client
+                    .query_vectors()
+                    .vector_bucket_name(&target_bucket)
+                    .index_name("idx.a")
+                    .top_k(120)
+                    .query_vector(VectorData::Float32(vec![1.0, 0.0]))
+                    .next_token(&gen0_query_vectors_token)
+                    .send()
+                    .await,
+                "ValidationException",
+                400
+            );
+
+            // ListVectorBuckets continuation token across recreations only sees the single live Gen 2 entry!
+            let buckets_page2 = client
+                .list_vector_buckets()
+                .prefix(&prefix)
+                .max_results(10)
+                .next_token(&gen0_list_buckets_token)
+                .send()
+                .await
+                .unwrap();
+            let remaining_names: Vec<&str> = buckets_page2
+                .vector_buckets()
+                .iter()
+                .map(|b| b.vector_bucket_name())
+                .collect();
+            assert_eq!(remaining_names, vec![target_bucket.as_str(), tail_bucket.as_str()]);
+
+            let stale_put_err = fixture
+                .service
+                .execute_authorized(stale_admitted_put, stale_put_req)
+                .await
+                .expect_err("stale Gen 0 pre-admitted PutVectors must be rejected");
+            assert_eq!(stale_put_err.code(), ErrorCode::NotFound);
+
+            let stale_maint_err = stale_maint_replay
+                .execute(&exec_id)
+                .await
+                .expect_err("stale Gen 0 maintenance delete replay must be rejected");
+            assert_eq!(stale_maint_err.code(), ErrorCode::NotFound);
+
+            // Start background maintenance with optimization explicitly set to `off` and verify BOTH Gen 0 and Gen 1 physical volumes are reclaimed!
+            temp_env::async_with_vars([(crate::table_catalog::ENV_S3VECTORS_MAINTENANCE_ENABLE, Some("off"))], async {
+                let shutdown = CancellationToken::new();
+                let mut maint_worker = maintenance::spawn(fixture.service.server.clone(), None, &shutdown);
+                tokio::time::timeout(Duration::from_secs(25), async {
+                    loop {
+                        let mut all_reclaimed = true;
+                        for old in [&gen0_handle, &gen1_handle] {
+                            let pending_gone = lookup_pending_vector_bucket_retirement(&backend, old)
+                                .await
+                                .unwrap()
+                                .is_none();
+                            let meta_gone = matches!(
+                                store.get_bucket_metadata_from_disk(old.storage_bucket_id().as_str()).await,
+                                Err(StorageError::ConfigNotFound)
+                            );
+                            if !pending_gone || !meta_gone {
+                                all_reclaimed = false;
+                            }
+                        }
+                        if all_reclaimed {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("background necessary maintenance reclaims all retired bucket generations even when enable=off");
+                shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(5), maint_worker.join()).await;
+            })
+            .await;
+
+            for old in [&gen0_handle, &gen1_handle] {
+                assert!(
+                    store
+                        .is_bucket_incarnation_retired(old.storage_bucket_id().as_str(), old.incarnation().as_uuid())
+                        .await
+                        .unwrap()
+                );
+            }
+
+            // Gen 2 remains intact with only `g2-live`!
+            let gen2_list = client
+                .list_vectors()
+                .vector_bucket_name(&target_bucket)
+                .index_name("idx.a")
+                .return_data(true)
+                .send()
+                .await
+                .unwrap();
+            let gen2_keys: Vec<&str> = gen2_list.vectors().iter().map(|v| v.key()).collect();
+            assert_eq!(gen2_keys, vec!["g2-live"]);
+        })
+        .catch_unwind()
+        .await;
+
+        server.finish().await;
+        cleanup_iam(&fixture).await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
