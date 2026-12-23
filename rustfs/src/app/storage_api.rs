@@ -1870,7 +1870,7 @@ pub(crate) mod object_usecase {
         }
 
         pub(crate) mod range {
-            pub(crate) use super::super::super::storage_contracts::HTTPRangeSpec;
+            pub(crate) use super::super::super::storage_contracts::{HTTPRangeSpec, PartSlice};
         }
     }
 

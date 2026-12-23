@@ -444,10 +444,21 @@ impl Operation for SetUserStatus {
             return Err(s3_error!(InvalidArgument, "cannot change the status of the current user"));
         }
 
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::EnableUserAdminAction)]).await?;
-
         let status = AccountStatus::try_from(query.status.as_deref().unwrap_or_default())
             .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidArgument, e))?;
+
+        let action = match status {
+            AccountStatus::Enabled => Action::AdminAction(AdminAction::EnableUserAdminAction),
+            AccountStatus::Disabled => Action::AdminAction(AdminAction::DisableUserAdminAction),
+        };
+        let cred = authorize_admin_envelope(req.envelope(), vec![action]).await?;
+
+        if constant_time_eq(&cred.access_key, ak)
+            || crate::admin::service::caller_identity::session_parent_identity(&cred)
+                .is_some_and(|parent| constant_time_eq(parent, ak))
+        {
+            return Err(s3_error!(InvalidArgument, "cannot change the status of the current user"));
+        }
 
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
@@ -456,7 +467,7 @@ impl Operation for SetUserStatus {
         let updated_at = iam_store
             .set_user_status(ak, status.clone())
             .await
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to set user status: {e}")))?;
+            .map_err(iam_error_to_s3_error)?;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "iam-user".to_string(),
@@ -2152,14 +2163,14 @@ mod tests {
             .next()
             .expect("production source must precede tests");
 
-        for (handler, action, binds_credentials) in [
-            ("SetUserStatus", "EnableUserAdminAction", false),
-            ("ListUsers", "ListUsersAdminAction", true),
-            ("RemoveUser", "DeleteUserAdminAction", true),
-            ("ExportIam", "ExportIAMAction", false),
+        for (handler, actions, binds_credentials) in [
+            ("SetUserStatus", &["EnableUserAdminAction", "DisableUserAdminAction"][..], true),
+            ("ListUsers", &["ListUsersAdminAction"][..], true),
+            ("RemoveUser", &["DeleteUserAdminAction"][..], true),
+            ("ExportIam", &["ExportIAMAction"][..], false),
         ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
-            assert_shared_gate_wiring(block, handler, &[action], binds_credentials);
+            assert_shared_gate_wiring(block, handler, actions, binds_credentials);
         }
 
         // These handlers need context the shared primary gate does not return, so they retain the
@@ -2565,6 +2576,126 @@ mod tests {
                 .await
                 .is_none(),
             "rejected STS user policy mapping must not be stored"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn set_user_status_enforces_disable_action_maps_not_found_and_blocks_parent_self_disable() {
+        use crate::admin::operation::test_support::TestRequest;
+
+        let fixture = import_iam_service_account_fixture(
+            "status-root",
+            "status-root-secret",
+            "admin-parent",
+            "admin-parent-sa",
+            "admin-parent-sa-secret",
+        )
+        .await;
+
+        fixture
+            .iam
+            .create_user(
+                "victim",
+                &AddOrUpdateUserReq {
+                    secret_key: "victim-secret-key".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create victim user");
+
+        // Policy grants admin:* EXCEPT explicit Deny on admin:DisableUser.
+        let deny_disable_policy: rustfs_policy::policy::Policy = serde_json::from_str(
+            r#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": ["admin:*"], "Resource": ["arn:aws:s3:::*"]},
+                    {"Effect": "Deny", "Action": ["admin:DisableUser"], "Resource": ["arn:aws:s3:::*"]}
+                ]
+            }"#,
+        )
+        .expect("parse policy");
+        fixture
+            .iam
+            .set_policy("deny-disable-user", deny_disable_policy)
+            .await
+            .expect("store policy");
+        fixture
+            .iam
+            .policy_db_set("admin-parent", UserType::Reg, false, "deny-disable-user")
+            .await
+            .expect("attach deny-disable policy");
+
+        // 1. Disabling victim with explicit Deny admin:DisableUser must fail with AccessDenied.
+        let disable_req = TestRequest::new(
+            Method::PUT,
+            Uri::from_static("/rustfs/admin/v3/set-user-status?accessKey=victim&status=disabled"),
+        )
+        .credentials("admin-parent", "parent-user-secret", None)
+        .body(Body::empty())
+        .build();
+        let disable_err = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            SetUserStatus {}.call(disable_req, Params::new()).await
+        })
+        .await
+        .expect_err("explicit Deny admin:DisableUser must block status=disabled");
+        assert_eq!(disable_err.code(), &S3ErrorCode::AccessDenied);
+
+        // 2. Grant full admin:* to admin-parent so its service account can authorize admin:DisableUser,
+        //    then assert the service account CANNOT disable its own parent IAM user.
+        let allow_all_policy: rustfs_policy::policy::Policy = serde_json::from_str(
+            r#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": ["admin:*"], "Resource": ["arn:aws:s3:::*"]}
+                ]
+            }"#,
+        )
+        .expect("parse allow-all policy");
+        fixture
+            .iam
+            .set_policy("allow-all-admin", allow_all_policy)
+            .await
+            .expect("store allow-all policy");
+        fixture
+            .iam
+            .policy_db_set("admin-parent", UserType::Reg, false, "allow-all-admin")
+            .await
+            .expect("attach allow-all policy");
+
+        let sa_self_disable_req = TestRequest::new(
+            Method::PUT,
+            Uri::from_static("/rustfs/admin/v3/set-user-status?accessKey=admin-parent&status=disabled"),
+        )
+        .credentials("admin-parent-sa", "admin-parent-sa-secret", None)
+        .body(Body::empty())
+        .build();
+        let sa_err = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            SetUserStatus {}.call(sa_self_disable_req, Params::new()).await
+        })
+        .await
+        .expect_err("service account must not disable its own parent IAM user");
+        assert_eq!(sa_err.code(), &S3ErrorCode::InvalidArgument);
+
+        // 3. Targeting a nonexistent user must map via iam_error_to_s3_error (not 500 InternalError).
+        let missing_req = TestRequest::new(
+            Method::PUT,
+            Uri::from_static("/rustfs/admin/v3/set-user-status?accessKey=no-such-user&status=disabled"),
+        )
+        .credentials("status-root", "status-root-secret", None)
+        .body(Body::empty())
+        .build();
+        let missing_err = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            SetUserStatus {}.call(missing_req, Params::new()).await
+        })
+        .await
+        .expect_err("nonexistent user must return mapped IAM error");
+        assert_ne!(
+            missing_err.code(),
+            &S3ErrorCode::InternalError,
+            "NoSuchUser must be mapped via iam_error_to_s3_error instead of 500 InternalError"
         );
     }
 }
