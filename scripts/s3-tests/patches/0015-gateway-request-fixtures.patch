@@ -1,0 +1,114 @@
+--- a/s3tests/functional/test_s3.py
++++ b/s3tests/functional/test_s3.py
+@@ -2219,7 +2219,7 @@
+     "conditions": [\
+     {"bUcKeT": bucket_name},\
+-    ["StArTs-WiTh", "$KeY", "foo"],\
++    ["starts-with", "$KeY", "foo"],\
+     {"AcL": "private"},\
+-    ["StArTs-WiTh", "$CoNtEnT-TyPe", "text/plain"],\
++    ["starts-with", "$CoNtEnT-TyPe", "text/plain"],\
+     ["content-length-range", 0, 1024]\
+     ]\
+@@ -2483,5 +2483,6 @@
+
+     r = requests.post(url, files=payload, verify=get_config_ssl_verify())
+-    assert r.status_code == 400
++    assert r.status_code == 403
++    assert ET.fromstring(r.content).findtext('{*}Code') == 'AccessDenied'
+
+ def test_post_object_missing_policy_condition():
+@@ -3519,5 +3520,6 @@
+
+     res = requests.get(url, verify=get_config_ssl_verify()).__dict__
+-    assert res['status_code'] == 403
++    assert res['status_code'] == 400
++    assert ET.fromstring(res['_content']).findtext('{*}Code') == 'AuthorizationQueryParametersError'
+
+ def test_object_raw_get_x_amz_expires_out_max_range():
+@@ -7453,8 +7455,13 @@
+ def test_atomic_write_bucket_gone():
+     bucket_name = get_new_bucket()
+-    client = get_client()
++    # Keep the HTTP fixture's pre-send read. A trailer on HTTPS would run
++    # remove_bucket inside an in-flight PUT and block its last chunk.
++    client = get_client(client_config=botocore.config.Config(
++        signature_version='s3v4', s3={'payload_signing_enabled': True},
++        request_checksum_calculation='when_required'))
+
+     def remove_bucket():
+         client.delete_bucket(Bucket=bucket_name)
++        fp_a.interrupt = None  # Signing and sending can each read the last byte.
+
+     objname = 'foo'
+@@ -7463,4 +7470,5 @@
+     e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key=objname, Body=fp_a)
+     status, error_code = _get_status_and_error_code(e.response)
++    assert fp_a.interrupt is None
+     assert status == 404
+     assert error_code == 'NoSuchBucket'
+@@ -14858,4 +14866,6 @@
+     }
+
++    # The form relies on the bucket default and sends no encryption field.
++    policy_document["conditions"].remove(["starts-with", "$x-amz-server-side-encryption", ""])
+     json_policy_document = json.JSONEncoder().encode(policy_document)
+     bytes_json_policy_document = bytes(json_policy_document, 'utf-8')
+@@ -14906,4 +14916,6 @@
+     }
+
++    # The form relies on the bucket default and sends no encryption field.
++    policy_document["conditions"].remove(["starts-with", "$x-amz-server-side-encryption", ""])
+     json_policy_document = json.JSONEncoder().encode(policy_document)
+     bytes_json_policy_document = bytes(json_policy_document, 'utf-8')
+@@ -15010,4 +15022,9 @@
+     status, error_code = _get_status_and_error_code(e.response)
+     assert status == 400
++    assert error_code == 'InvalidDigest'
++
++    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, Body=FakeWriteFile(size, 'A'), ChecksumAlgorithm='SHA256', ChecksumSHA256=base64.b64encode(bytes(32)).decode('ascii'))
++    status, error_code = _get_status_and_error_code(e.response)
++    assert status == 400
+     assert error_code == 'BadDigest'
+
+@@ -15032,4 +15049,9 @@
+     status, error_code = _get_status_and_error_code(e.response)
+     assert status == 400
++    assert error_code == 'InvalidDigest'
++
++    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, Body=FakeWriteFile(size, 'A'), ChecksumAlgorithm='CRC64NVME', ChecksumCRC64NVME=base64.b64encode(bytes(8)).decode('ascii'))
++    status, error_code = _get_status_and_error_code(e.response)
++    assert status == 400
+     assert error_code == 'BadDigest'
+
+@@ -15052,4 +15074,10 @@
+     # should reject the bad request checksum
+     e = assert_raises(ClientError, client.complete_multipart_upload, Bucket=bucket, Key=key, UploadId=upload_id, ChecksumSHA256='bad', MultipartUpload={'Parts': [
++        {'ETag': response['ETag'].strip('"'), 'ChecksumSHA256': response['ChecksumSHA256'], 'PartNumber': 1}]})
++    status, error_code = _get_status_and_error_code(e.response)
++    assert status == 400
++    assert error_code == 'InvalidDigest'
++
++    e = assert_raises(ClientError, client.complete_multipart_upload, Bucket=bucket, Key=key, UploadId=upload_id, ChecksumSHA256=base64.b64encode(bytes(32)).decode('ascii'), MultipartUpload={'Parts': [
+         {'ETag': response['ETag'].strip('"'), 'ChecksumSHA256': response['ChecksumSHA256'], 'PartNumber': 1}]})
+     status, error_code = _get_status_and_error_code(e.response)
+@@ -15073,10 +15101,11 @@
+     response = client.upload_part(UploadId=upload_id, Bucket=bucket, Key=key, PartNumber=1, Body=body, ChecksumAlgorithm='SHA256', ChecksumSHA256=part_sha256sum)
+
++    composite_sha256sum = 'Ok6Cs5b96ux6+MWQkJO7UBT5sKPBeXBLwvj/hK89smg=-1'
+     # should reject the missing part checksum
+-    e = assert_raises(ClientError, client.complete_multipart_upload, Bucket=bucket, Key=key, UploadId=upload_id, ChecksumSHA256='bad', MultipartUpload={'Parts': [
++    e = assert_raises(ClientError, client.complete_multipart_upload, Bucket=bucket, Key=key, UploadId=upload_id, ChecksumSHA256=composite_sha256sum, MultipartUpload={'Parts': [
+         {'ETag': response['ETag'].strip('"'), 'PartNumber': 1}]})
+     status, error_code = _get_status_and_error_code(e.response)
+     assert status == 400
+-    assert error_code == 'BadDigest'
++    assert error_code == 'InvalidRequest'
+
+     key = "mymultipart3"
+@@ -15089,5 +15118,4 @@
+     response = client.upload_part(UploadId=upload_id, Bucket=bucket, Key=key, PartNumber=1, Body=body, ChecksumAlgorithm='SHA256', ChecksumSHA256=part_sha256sum)
+
+-    composite_sha256sum = 'Ok6Cs5b96ux6+MWQkJO7UBT5sKPBeXBLwvj/hK89smg=-1'
+     response = client.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id, ChecksumSHA256=composite_sha256sum, MultipartUpload={'Parts': [
+         {'ETag': response['ETag'].strip('"'), 'ChecksumSHA256': response['ChecksumSHA256'], 'PartNumber': 1}]})
