@@ -221,6 +221,7 @@ static NODE_CAPABILITY_SERVER_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4
 // and preserves directory pool identities and pending segment reservations.
 // v7 makes named version placement immutable, checks the target before publication,
 // and preserves paged directory snapshot manifests across subsequent writes.
+// v8 detaches a cancelled restore copy-back in the metadata replacement.
 // Normal object operations reuse the periodic topology capability probe.
 const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = crate::storage::storage_api::NotificationSys::CROSS_POOL_FENCE_POLICY_VERSION;
 
@@ -7908,7 +7909,7 @@ mod tests {
         .into_inner();
         assert!(response.success);
         assert_eq!(response.error_info, None);
-        assert_eq!(&response.result[..4], &8_u32.to_be_bytes());
+        assert_eq!(&response.result[..4], &9_u32.to_be_bytes());
         let (member, epoch) = rustfs_protos::decode_remote_version_state_capability(&response.result[4..]).expect("identity");
         assert_eq!(member, "node-a:9000");
         assert_eq!(epoch, super::NODE_CAPABILITY_SERVER_EPOCH.as_bytes());
@@ -7983,7 +7984,7 @@ mod tests {
 
         assert!(response.success);
         assert_eq!(response.error_info, None);
-        assert_eq!(&response.result[..4], &7_u32.to_be_bytes());
+        assert_eq!(&response.result[..4], &8_u32.to_be_bytes());
         let (topology_member, process_epoch) = rustfs_protos::decode_remote_version_state_capability(&response.result[4..])
             .expect("capability identity should decode");
         assert_eq!(topology_member, "node-a:9000");
