@@ -20,10 +20,11 @@ use crate::server::cors;
 use crate::server::hybrid::{HybridBody, is_grpc_request};
 use crate::server::rate_limit::virtual_host_bucket;
 use crate::server::{
-    ADMIN_PREFIX, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HealthProbe, MINIO_ADMIN_PREFIX,
+    ADMIN_PREFIX, ApiPathMatch, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HealthProbe, MINIO_ADMIN_PREFIX,
     MINIO_HEALTH_CLUSTER_PATH, MINIO_HEALTH_CLUSTER_READ_PATH, MINIO_HEALTH_LIVE_PATH, MINIO_HEALTH_READY_PATH, PROFILE_CPU_PATH,
-    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness, console_prefix,
-    has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit, kms_ready_from_probe,
+    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness,
+    console_api_prefix, console_prefix, has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit,
+    kms_ready_from_probe, strip_console_api_prefix,
 };
 use crate::shared_types::ReadinessDegradedReason;
 use crate::storage_api::server::layer::apply_cors_headers;
@@ -33,7 +34,7 @@ use crate::storage_api::server::layer::request_context::{
     RequestContext, extract_request_id_from_headers, in_propagated_request_id,
 };
 use bytes::Bytes;
-use futures::future::{BoxFuture, Either};
+use futures::future::{BoxFuture, Either, Ready, ready};
 use http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, Response, StatusCode, Uri};
 use http_body::Body;
 #[cfg(test)]
@@ -91,22 +92,34 @@ static HTTP_SERVER_ERROR_LOGS: [rustfs_utils::LogThrottle; 100] = [const { rustf
 const SWIFT_API_PATH_PREFIX: &str = "/v1/";
 
 pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
+    redact_sensitive_uri_query_under(uri, console_api_prefix())
+}
+
+fn redact_sensitive_uri_query_under(uri: &http::Uri, api_prefix: Option<&str>) -> String {
     let path = uri.path();
     let Some(query) = uri.query() else {
         return uri.to_string();
     };
+    let raw_matching_path = path_under_console_api_prefix(path, api_prefix);
+    let decoded_matching_path = path.contains('%').then(|| {
+        let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        path_under_console_api_prefix(&decoded, api_prefix).to_string()
+    });
+    let matching_paths = || std::iter::once(raw_matching_path).chain(decoded_matching_path.as_deref());
+    let is_zip_download = matching_paths().any(is_object_zip_download_path);
+    let is_oidc_sensitive = matching_paths().any(is_oidc_sensitive_query_path);
 
     let mut redacted_token = false;
     let mut serializer = form_urlencoded::Serializer::new(String::new());
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-        let oidc_secret = is_oidc_sensitive_query_path(path)
+        let oidc_secret = is_oidc_sensitive
             && ["code", "state", "logout_token"]
                 .iter()
                 .any(|sensitive| key.eq_ignore_ascii_case(sensitive));
         if ["X-Amz-Signature", "X-Amz-Security-Token", "Signature"]
             .iter()
             .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
-            || (key == "token" && is_object_zip_download_path(path))
+            || (key == "token" && is_zip_download)
             || oidc_secret
         {
             redacted_token = true;
@@ -138,6 +151,13 @@ pub(crate) fn redact_sensitive_uri_query(uri: &http::Uri) -> String {
     }
 }
 
+fn path_under_console_api_prefix<'a>(path: &'a str, api_prefix: Option<&str>) -> &'a str {
+    api_prefix
+        .and_then(|prefix| path.strip_prefix(prefix))
+        .filter(|remainder| remainder.starts_with('/'))
+        .unwrap_or(path)
+}
+
 fn is_object_zip_download_path(path: &str) -> bool {
     (path.starts_with(ADMIN_PREFIX) || path.starts_with(MINIO_ADMIN_PREFIX))
         && path.contains(OBJECT_ZIP_DOWNLOADS_PATH)
@@ -147,7 +167,7 @@ fn is_object_zip_download_path(path: &str) -> bool {
 fn is_oidc_sensitive_query_path(path: &str) -> bool {
     path.strip_prefix(ADMIN_PREFIX)
         .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
-        .is_some_and(|path| path.starts_with("/v3/oidc/callback/") || path == "/v3/oidc/logout")
+        .is_some_and(|path| path.starts_with("/v3/oidc/callback/") || has_path_prefix(path, "/v3/oidc/logout"))
 }
 
 /// Tower middleware layer that creates a canonical [`RequestContext`] from HTTP headers
@@ -220,6 +240,83 @@ fn uses_server_owned_s3_request_id<B>(req: &HttpRequest<B>, console_redirect_ena
         && is_public_health_endpoint_request(method, req.uri(), req.headers());
 
     !(is_control_plane_route(method, req.uri(), req.headers()) || is_public_health_alias_request)
+}
+
+/// Serves the embedded console's admin, STS and S3 requests under `RUSTFS_CONSOLE_API_PREFIX`.
+///
+/// The bundled console signs the unprefixed path and places the prefix on the wire
+/// (`NEXT_PUBLIC_API_PREFIX`). Stripping the prefix before routing and signature verification makes
+/// the gateway verify exactly the path the client signed. Only install this layer when the prefix
+/// is configured.
+#[derive(Clone)]
+pub struct ApiPrefixLayer;
+
+impl<S> Layer<S> for ApiPrefixLayer {
+    type Service = ApiPrefixService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ApiPrefixService { inner }
+    }
+}
+
+#[derive(Clone)]
+pub struct ApiPrefixService<S> {
+    inner: S,
+}
+
+impl<S, ReqBody, ResBody> Service<HttpRequest<ReqBody>> for ApiPrefixService<S>
+where
+    S: Service<HttpRequest<ReqBody>, Response = Response<ResBody>>,
+    ResBody: Default,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Either<S::Future, Ready<Result<S::Response, S::Error>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: HttpRequest<ReqBody>) -> Self::Future {
+        if !strip_console_api_prefix_from_request(&mut req) {
+            let response = Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(ResBody::default())
+                .expect("valid response");
+            return Either::Right(ready(Ok(response)));
+        }
+        Either::Left(self.inner.call(req))
+    }
+}
+
+/// Returns false when the request must be rejected for a percent-encoded prefix variant.
+fn strip_console_api_prefix_from_request<B>(req: &mut HttpRequest<B>) -> bool {
+    strip_api_prefix_from_request(req, strip_console_api_prefix)
+}
+
+fn strip_api_prefix_from_request<B>(req: &mut HttpRequest<B>, strip: impl FnOnce(&str) -> ApiPathMatch<'_>) -> bool {
+    let rewritten = match strip(req.uri().path()) {
+        ApiPathMatch::Reject => return false,
+        ApiPathMatch::PassThrough => return true,
+        ApiPathMatch::Strip(remainder) => rewrite_console_api_prefixed_uri(req.uri(), remainder),
+    };
+    let Some(rewritten) = rewritten else {
+        return false;
+    };
+    *req.uri_mut() = rewritten;
+    true
+}
+
+/// Keeps scheme, authority and query. The bare prefix becomes `/`.
+fn rewrite_console_api_prefixed_uri(uri: &Uri, remainder: &str) -> Option<Uri> {
+    let remainder = if remainder.is_empty() { "/" } else { remainder };
+    let path_and_query = match uri.query() {
+        Some(query) => format!("{remainder}?{query}"),
+        None => remainder.to_string(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse().ok()?);
+    Uri::from_parts(parts).ok()
 }
 
 /// Creates a server-owned context and response ID for S3 requests while
@@ -1532,6 +1629,26 @@ async fn resolve_s3_options_cors_headers(bucket: &str, cors_request: &cors::Cors
     apply_cors_headers(bucket, &http::Method::OPTIONS, cors_request).await
 }
 
+fn preflight_error<B: From<Bytes>>(
+    request_id: Option<rustfs_gateway::RequestId>,
+    context: rustfs_gateway::ErrorContext,
+) -> Response<B> {
+    use rustfs_gateway::{HostId, RequestId, RequestTrace, ResponseKind, S3Error, document, resolve};
+
+    let trace = RequestTrace::new(
+        request_id.unwrap_or_else(|| RequestId::uuid_from_bits(uuid::Uuid::new_v4().as_u128())),
+        HostId::from_bits(uuid::Uuid::new_v4().as_u128()),
+    );
+    let error = S3Error::from(resolve(context, ResponseKind::Other));
+    let mut response = Response::new(B::from(Bytes::from(document(&error, &trace))));
+    *response.status_mut() = error.status();
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    trace.apply(response.headers_mut());
+    response
+}
+
 fn clear_cors_response_headers(headers: &mut HeaderMap) {
     headers.remove(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN);
     headers.remove(cors::response::ACCESS_CONTROL_ALLOW_METHODS);
@@ -1611,7 +1728,7 @@ where
     S::Future: Send + 'static,
     S::Error: Into<Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
     ReqBody: Send + 'static,
-    ResBody: Default + Send + 'static,
+    ResBody: Default + From<Bytes> + Send + 'static,
 {
     type Response = Response<ResBody>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -1642,24 +1759,45 @@ where
         let is_root = uri.path() == "/" && vh_bucket.is_none();
 
         let future: BoxFuture<'static, Result<Self::Response, S::Error>> = if is_options {
+            // Classify all field lines before a first-value snapshot or the global
+            // fallback can turn a malformed S3 preflight into a grant.
+            let malformed = is_s3
+                && (!matches!(
+                    rustfs_gateway::classify(&method, &rustfs_gateway_http::HeaderView::new(req.headers())),
+                    rustfs_gateway::PreflightClass::Preflight(_)
+                ) || cors_request
+                    .requested_headers
+                    .as_ref()
+                    .is_some_and(|value| value.to_str().is_err()));
+            let request_id = req
+                .extensions()
+                .get::<RequestContext>()
+                .and_then(rustfs_gateway_adapter::host_request_id)
+                .map(|id| *id.request_id());
             Box::pin(async move {
                 let has_acrm = cors_request.requested_method.is_some();
                 if is_s3 && (!has_acrm || !has_origin) {
-                    return Ok(Response::builder()
-                        .status(StatusCode::BAD_REQUEST)
-                        .body(ResBody::default())
-                        .expect("valid response body"));
+                    let context = rustfs_gateway::ErrorContext::ordinary(rustfs_gateway::HandlerError::new(
+                        rustfs_gateway_types::ErrorCode::BAD_REQUEST,
+                        "S3 OPTIONS requires Origin and Access-Control-Request-Method headers",
+                    ))
+                    .expect("BadRequest accepts a static message without additional context");
+                    return Ok(preflight_error(request_id, context));
                 }
 
+                if malformed {
+                    return Ok(preflight_error(request_id, rustfs_gateway::ErrorContext::cors_forbidden()));
+                }
                 if is_s3 && !is_root {
                     let bucket = vh_bucket
                         .as_deref()
                         .unwrap_or_else(|| uri.path().trim_start_matches('/').split('/').next().unwrap_or(""));
                     if let Some(cors_headers) = resolve_s3_options_cors_headers(bucket, &cors_request).await {
-                        let cors_allowed = cors_headers.contains_key(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN);
-                        let status = if cors_allowed { StatusCode::OK } else { StatusCode::FORBIDDEN };
+                        if !cors_headers.contains_key(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN) {
+                            return Ok(preflight_error(request_id, rustfs_gateway::ErrorContext::cors_forbidden()));
+                        }
                         let mut response = Response::builder()
-                            .status(status)
+                            .status(StatusCode::OK)
                             .body(ResBody::default())
                             .expect("valid response body");
                         apply_bucket_cors_result(response.headers_mut(), &cors_headers);
@@ -2200,6 +2338,70 @@ pub(in crate::server) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temp_env::{async_with_vars, with_var};
     use tracing_subscriber::{Registry, fmt::MakeWriter, layer::SubscriberExt};
+
+    fn strip_under_p(path: &str) -> ApiPathMatch<'_> {
+        let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        if has_path_prefix(&decoded, "/p") && !has_path_prefix(path, "/p") && !has_path_prefix(&decoded, "/p/console") {
+            return ApiPathMatch::Reject;
+        }
+        if has_path_prefix(path, "/p/console") || !has_path_prefix(path, "/p") {
+            return ApiPathMatch::PassThrough;
+        }
+        path.strip_prefix("/p").map_or(ApiPathMatch::PassThrough, ApiPathMatch::Strip)
+    }
+
+    fn strip_request(uri: &str) -> (String, bool) {
+        let mut request = Request::builder().uri(uri).body(()).expect("request");
+        let accepted = strip_api_prefix_from_request(&mut request, strip_under_p);
+        (request.uri().to_string(), accepted)
+    }
+
+    #[test]
+    fn console_api_prefix_strips_path_and_keeps_authority_and_query() {
+        assert_eq!(strip_request("/p/b/k?x=1"), ("/b/k?x=1".to_string(), true));
+        assert_eq!(strip_request("/p"), ("/".to_string(), true));
+        assert_eq!(strip_request("/p/"), ("/".to_string(), true));
+        assert_eq!(strip_request("/p/?list-type=2"), ("/?list-type=2".to_string(), true));
+        assert_eq!(
+            strip_request("http://example.com:9000/p/b/k?x=1"),
+            ("http://example.com:9000/b/k?x=1".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn console_api_prefix_preserves_percent_encoded_signed_path() {
+        assert_eq!(strip_request("/p/b/a%2Fb%20c%2B?x=%2F"), ("/b/a%2Fb%20c%2B?x=%2F".to_string(), true));
+    }
+
+    #[test]
+    fn console_api_prefix_leaves_other_paths_untouched() {
+        for uri in [
+            "/px/b",
+            "/b/k?x=1",
+            "/",
+            "/p/console",
+            "/p/console/index.html?x=1",
+            "/b/a%2Fb",
+            "/%70x/b",
+        ] {
+            assert_eq!(strip_request(uri), (uri.to_string(), true), "{uri}");
+        }
+    }
+
+    #[test]
+    fn console_api_prefix_rejects_percent_encoded_prefix_variants() {
+        for uri in ["/%70/b/k", "/p%2Fb/k", "/%70", "/%70/?x=1"] {
+            assert_eq!(strip_request(uri), (uri.to_string(), false), "{uri}");
+        }
+    }
+
+    #[test]
+    fn console_api_prefix_fails_closed_when_rewritten_uri_is_invalid() {
+        let mut request = Request::builder().uri("/p/b/k").body(()).expect("request");
+        let accepted = strip_api_prefix_from_request(&mut request, |_| ApiPathMatch::Strip("bad path with spaces"));
+        assert!(!accepted, "an invalid rewritten URI must fail closed");
+        assert_eq!(request.uri().to_string(), "/p/b/k");
+    }
 
     #[test]
     fn telemetry_adapter_accepts_only_the_frozen_s3_operations() {
@@ -3741,7 +3943,7 @@ pub(in crate::server) mod tests {
     struct CorsOkService;
 
     impl<B> Service<Request<B>> for CorsOkService {
-        type Response = Response<Empty<Bytes>>;
+        type Response = Response<Full<Bytes>>;
         type Error = Infallible;
         type Future = Ready<Result<Self::Response, Self::Error>>;
 
@@ -3752,7 +3954,7 @@ pub(in crate::server) mod tests {
         fn call(&mut self, _req: Request<B>) -> Self::Future {
             ready(Ok(Response::builder()
                 .status(StatusCode::OK)
-                .body(Empty::new())
+                .body(Full::default())
                 .expect("response")))
         }
     }
@@ -4078,6 +4280,112 @@ pub(in crate::server) mod tests {
             let redacted = context.redacted_uri();
             assert_eq!(redacted, expected);
             assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"));
+        }
+    }
+
+    #[test]
+    fn request_log_context_redacts_prefixed_console_api_paths() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_PREFIXED_CONSOLE_API_REDACTION_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["request_log_context_redacts_prefixed_console_api_paths", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated prefixed console API redaction test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+
+        for (uri, expected) in [
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token&part=1",
+                "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted&part=1",
+            ),
+            (
+                "/tools/rustfs/api/minio/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/minio/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/extra?logout_token=signed-logout-token&code=secret-code&state=secret-state",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/extra?logout_token=redacted&code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logoutish?logout_token=visible-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/logoutish?logout_token=visible-token",
+            ),
+            (
+                "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
+                "/tools/rustfs/apix/rustfs/admin/v3/object-zip-downloads/download-id.zip?token=visible-token",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
+                "/tools/rustfs/api/rustfs/admin/v3/users?token=visible-token",
+            ),
+            (
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+        ] {
+            let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
+            let context = RequestLogContext::from_request(&request);
+            let redacted = context.redacted_uri();
+            assert_eq!(redacted, expected, "{uri}");
+            assert!(!redacted.contains("secret-") && !redacted.contains("signed-logout-token"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_sensitive_uri_query_redacts_encoded_console_api_paths() {
+        for (uri, expected) in [
+            (
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=secret-code&state=secret-state",
+                "/%74ools/rustfs/api/rustfs/admin/v3/oidc/callback/default?code=redacted&state=redacted",
+            ),
+            (
+                "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
+                "/tools%2Frustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/rustfs/admin/v3/oidc/logout%2F?logout_token=signed-logout-token",
+                "/rustfs/admin/v3/oidc/logout%2F?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=secret-token",
+                "/tools/rustfs/api/%72ustfs/admin/v3/object-zip-downloads/download-id.zip?token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/bucket/%72ustfs/admin/v3/oidc/callback/default?code=visible-code",
+                "/tools/rustfs/api/bucket/%72ustfs/admin/v3/oidc/callback/default?code=visible-code",
+            ),
+        ] {
+            let uri: http::Uri = uri.parse().expect("uri");
+            assert_eq!(redact_sensitive_uri_query_under(&uri, Some("/tools/rustfs/api")), expected, "{uri}");
         }
     }
 
@@ -4712,7 +5020,7 @@ pub(in crate::server) mod tests {
     async fn conditional_cors_cancellation_drops_the_inner_future() {
         for origin in [None, Some("https://allowed.example")] {
             for poll_request in [false, true] {
-                let (sender, receiver) = tokio::sync::oneshot::channel::<Response<()>>();
+                let (sender, receiver) = tokio::sync::oneshot::channel::<Response<Full<Bytes>>>();
                 let mut receiver = Some(receiver);
                 let inner = tower::service_fn(move |_: Request<()>| {
                     let receiver = receiver.take().expect("one inner call");
@@ -4796,7 +5104,7 @@ pub(in crate::server) mod tests {
                                     .status(status)
                                     .header(http::header::VARY, "Accept-Encoding")
                                     .header(http::header::CACHE_CONTROL, "public, max-age=3600")
-                                    .body(())
+                                    .body(Full::<Bytes>::default())
                                     .expect("response"),
                             )
                         });
@@ -4856,7 +5164,7 @@ pub(in crate::server) mod tests {
                 let initial_vary: Vec<_> = existing_vary.iter().map(|value| HeaderValue::from_static(value)).collect();
                 let retained_vary = initial_vary.clone();
                 let inner = tower::service_fn(move |_: Request<()>| {
-                    let mut response = Response::new(());
+                    let mut response = Response::new(Full::<Bytes>::default());
                     for value in &retained_vary {
                         response.headers_mut().append(http::header::VARY, value.clone());
                     }
@@ -4908,6 +5216,67 @@ pub(in crate::server) mod tests {
         }
     }
 
+    async fn assert_preflight_error(response: Response<Full<Bytes>>, code: &str) {
+        assert!(
+            !response
+                .headers()
+                .keys()
+                .any(|key| key.as_str().starts_with("access-control-"))
+        );
+        assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/xml");
+        let expected_id = response.headers()["x-amz-request-id"]
+            .to_str()
+            .expect("request id")
+            .to_owned();
+        assert!(!expected_id.is_empty());
+        let host_id = response.headers()["x-amz-id-2"].to_str().expect("host id").to_owned();
+        let body = response.into_body().collect().await.expect("body").to_bytes();
+        let xml = std::str::from_utf8(&body).expect("XML");
+        assert!(xml.contains(&format!("<Code>{code}</Code>")));
+        assert!(xml.contains(&format!("<RequestId>{expected_id}</RequestId>")));
+        assert!(xml.contains(&format!("<HostId>{host_id}</HostId>")));
+    }
+
+    #[tokio::test]
+    async fn malformed_s3_preflights_cannot_use_the_global_cors_fallback() {
+        let mut service = ConditionalCorsLayer {
+            cors_origins: Some("*".to_owned()),
+            vh_domain_hosts: Arc::default(),
+        }
+        .layer(CorsOkService);
+        let origin = "https://allowed.example";
+        let method = cors::request::ACCESS_CONTROL_REQUEST_METHOD;
+        let headers = cors::request::ACCESS_CONTROL_REQUEST_HEADERS;
+        let long_origin = "a".repeat(2049);
+        for (first_origin, extra) in [
+            (origin, Some(("origin", HeaderValue::from_static(origin)))),
+            (origin, Some((method, HeaderValue::from_static("PUT")))),
+            (origin, Some((headers, HeaderValue::from_bytes(&[0xff]).expect("opaque header")))),
+            (origin, Some((headers, HeaderValue::from_static("x-one,,x-two")))),
+            ("", None),
+            ("https://a.example https://b.example", None),
+            (long_origin.as_str(), None),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/bucket/key")
+                .header("origin", first_origin)
+                .header(method, "PUT");
+            if let Some((name, value)) = extra {
+                request = request.header(name, value);
+            }
+            let mut request = request.body(()).expect("request");
+            let context = RequestContext::from_external_headers(request.headers());
+            let expected_id = context.request_id.clone();
+            request.extensions_mut().insert(context);
+            let response = service.call(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(cors_vary_tokens(response.headers()), expected_cors_vary(true, true));
+            assert_eq!(response.headers()["x-amz-request-id"], expected_id);
+            assert_preflight_error(response, "AccessForbidden").await;
+        }
+    }
+
     #[tokio::test]
     async fn conditional_cors_varies_preflight_success_and_invalid_requests() {
         for path in ["/", "/bucket/object"] {
@@ -4936,11 +5305,16 @@ pub(in crate::server) mod tests {
                             response.status(),
                             if origin.is_none() || requested_method.is_none() {
                                 StatusCode::BAD_REQUEST
+                            } else if origin.as_ref().is_some_and(|value| value.to_str().is_err()) {
+                                StatusCode::FORBIDDEN
                             } else {
                                 StatusCode::OK
                             }
                         );
                         assert_eq!(cors_vary_tokens(response.headers()), expected_cors_vary(true, true));
+                        if origin.is_none() || requested_method.is_none() {
+                            assert_preflight_error(response, "BadRequest").await;
+                        }
                     }
                 }
             }
@@ -5004,7 +5378,7 @@ pub(in crate::server) mod tests {
                 for config in [None, Some("*")] {
                     for origin in [None, Some("https://allowed.example")] {
                         let inner = tower::service_fn(|request: Request<()>| async move {
-                            let mut response = Response::new(());
+                            let mut response = Response::new(Full::<Bytes>::default());
                             if let Some(origin) = request.headers().get(cors::standard::ORIGIN) {
                                 response
                                     .headers_mut()
@@ -5178,13 +5552,16 @@ pub(in crate::server) mod tests {
             allowed_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static("x-allowed"));
             let mut denied_headers = get_override.clone();
             denied_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static("x-denied"));
+            let mut blank_headers = get_override.clone();
+            blank_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static(""));
             let mut opaque_headers = get_override.clone();
             opaque_headers.insert(cors::request::ACCESS_CONTROL_REQUEST_HEADERS, opaque);
             for (left, right, right_grant) in [
                 (get_override.clone(), allowed_headers.clone(), granted),
                 (get_override.clone(), denied_headers.clone(), denied),
                 (allowed_headers, denied_headers, denied),
-                (get_override.clone(), opaque_headers, granted),
+                (get_override.clone(), blank_headers, granted),
+                (get_override.clone(), opaque_headers, denied),
             ] {
                 assert_pair(&mut service, &owner, Method::OPTIONS, [left, right], [granted, right_grant], false).await;
             }
@@ -5324,7 +5701,8 @@ pub(in crate::server) mod tests {
                 (Method::GET, Some(HeaderValue::from_static("PUT")), None, false),
                 (Method::GET, Some(opaque.clone()), None, true),
                 (Method::OPTIONS, Some(opaque.clone()), None, false),
-                (Method::OPTIONS, Some(get.clone()), Some(opaque), true),
+                (Method::OPTIONS, Some(get.clone()), Some(HeaderValue::from_static("")), true),
+                (Method::OPTIONS, Some(get.clone()), Some(opaque), false),
                 (Method::OPTIONS, Some(get), Some(HeaderValue::from_static("x-denied")), false),
                 (Method::GET, None, Some(HeaderValue::from_static("x-denied")), true),
             ] {

@@ -379,6 +379,10 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
         self.inner.revalidate_bucket_handle(expected).await
     }
 
+    async fn set_vector_bucket_retiring_state(&self, expected: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {
+        self.inner.set_vector_bucket_retiring_state(expected, retiring).await
+    }
+
     async fn acquire_bucket_lifecycle_read(&self, expected: &BucketHandle) -> TableCatalogStoreResult<TableCatalogLockGuard> {
         let guard = self.inner.acquire_bucket_lifecycle_read(expected).await?;
         self.observe_lock(expected.storage_bucket_id().as_str(), "bucket-lifecycle", &guard);
