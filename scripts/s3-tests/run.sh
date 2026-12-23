@@ -1094,7 +1094,7 @@ XDIST_ARGS=""
 if [ "${XDIST}" != "0" ]; then
     # Add pytest-xdist to requirements.txt so tox installs it inside its virtualenv
     grep -qxF "pytest-xdist==3.8.0" requirements.txt || echo "pytest-xdist==3.8.0" >> requirements.txt
-    XDIST_ARGS="-n ${XDIST} --dist=loadgroup"
+    XDIST_ARGS="-n ${XDIST} --dist=loadgroup -o pythonpath=../scripts/s3-tests -p rustfs_s3_scheduler"
 fi
 grep -qxF "pytest-timeout==2.4.0" requirements.txt || echo "pytest-timeout==2.4.0" >> requirements.txt
 grep -qxF "tox==4.60.0" requirements.txt || echo "tox==4.60.0" >> requirements.txt
