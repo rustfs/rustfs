@@ -359,9 +359,9 @@ pub(super) fn ensure_rebalance_worker_active(meta: Option<&RebalanceMeta>, expec
     Ok(())
 }
 
-pub(super) fn validate_rebalance_disk_stats_coverage(disk_stats: &[DiskStat]) -> Result<()> {
+pub(super) fn validate_rebalance_disk_stats_coverage(disk_stats: &[DiskStat], pools: &PoolMeta) -> Result<()> {
     for (idx, disk_stat) in disk_stats.iter().enumerate() {
-        if disk_stat.total_space == 0 {
+        if !pools.is_suspended(idx) && disk_stat.total_space == 0 {
             return Err(Error::other(format!(
                 "rebalance storage info is incomplete: pool {idx} has no reported capacity"
             )));
@@ -673,6 +673,7 @@ impl ECStore {
                 .await?;
             ensure_rebalance_activation_pool_meta_allowed(&pool_meta)?;
             plan.validate_pools(&pool_meta)?;
+            validate_rebalance_disk_stats_coverage(&plan.stats, &pool_meta)?;
             select_rebalance_sources(local_snapshot, &pool_meta, now);
 
             merge_and_save_rebalance_meta_no_lock(
@@ -1079,7 +1080,6 @@ impl ECStore {
                     bucket_count = buckets.len(),
                     "Initializing rebalance metadata"
                 );
-                validate_rebalance_disk_stats_coverage(&plan.stats)?;
 
                 let now = self.next_scanner_data_movement_update(OffsetDateTime::now_utc()).await;
                 let mut meta = RebalanceMeta {
@@ -1152,6 +1152,27 @@ impl ECStore {
     }
 
     pub fn init_rebalance_start(self: &Arc<Self>, buckets: Vec<String>) -> BoxFuture<'_, Result<String>> {
+        self.init_rebalance_start_inner(Some(buckets), StorageAdminApi::storage_info(self.as_ref()))
+    }
+
+    /// Discover the inventory from the durable pool snapshot on each start attempt.
+    pub fn init_rebalance_start_from_inventory(self: &Arc<Self>) -> BoxFuture<'_, Result<String>> {
+        self.init_rebalance_start_inner(None, StorageAdminApi::storage_info(self.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn init_rebalance_start_with_storage(
+        self: &Arc<Self>,
+        storage: rustfs_madmin::StorageInfo,
+    ) -> BoxFuture<'_, Result<String>> {
+        self.init_rebalance_start_inner(None, std::future::ready(storage))
+    }
+
+    fn init_rebalance_start_inner<'a>(
+        self: &'a Arc<Self>,
+        buckets: Option<Vec<String>>,
+        storage: impl std::future::Future<Output = rustfs_madmin::StorageInfo> + Send + 'a,
+    ) -> BoxFuture<'a, Result<String>> {
         let span = tracing::info_span!("init_rebalance_start");
         Box::pin(
             async move {
@@ -1177,10 +1198,24 @@ impl ECStore {
                 #[cfg(test)]
                 if let Some(stats) = take_rebalance_disk_stats_override_for_test(self.id) {
                     return self
-                        .init_rebalance_start_with_plan(buckets, RebalancePlan::from_stats(stats), expected_epoch)
+                        .init_rebalance_start_with_plan(
+                            buckets.unwrap_or_default(),
+                            RebalancePlan::from_stats(stats),
+                            expected_epoch,
+                        )
                         .await;
                 }
-                let plan = self.prepare_rebalance_plan(&buckets).await?;
+                // The local view may lag an update made by another node. Use one
+                // durable view for both bucket listings and all set walks, then
+                // recheck eligibility under the activation fence before saving.
+                let pools = self.load_runtime_pool_meta("plan rebalance").await?;
+                ensure_rebalance_activation_pool_meta_allowed(&pools)?;
+                let buckets = match buckets {
+                    Some(buckets) => buckets,
+                    None => self.list_rebalance_buckets(&pools).await?,
+                };
+                let storage = storage.await;
+                let plan = self.prepare_rebalance_plan(&buckets, &pools, &storage).await?;
                 self.init_rebalance_start_with_plan(buckets, plan, expected_epoch).await
             }
             .instrument(span),
@@ -2414,7 +2449,7 @@ mod tests {
             .await
             .expect("established empty volumes and absent volumes both report zero use")
             .stats;
-        validate_rebalance_disk_stats_coverage(&stats).expect("both empty pools should report capacity");
+        validate_rebalance_disk_stats_coverage(&stats, &PoolMeta::default()).expect("both empty pools should report capacity");
         assert!(stats.iter().all(|pool| pool.total_space == pool.available_space));
 
         let body = vec![0x37; 256 * 1024];
@@ -3905,12 +3940,21 @@ mod tests {
                     ],
                     ..Default::default()
                 };
+                let plan = RebalancePlan::from_stats(
+                    meta.pool_stats
+                        .iter()
+                        .map(|stat| DiskStat {
+                            total_space: stat.init_capacity,
+                            available_space: stat.init_free_space,
+                        })
+                        .collect(),
+                );
                 let now = OffsetDateTime::now_utc();
                 store
                     .save_rebalance_activation_meta_with_merge(
                         Arc::clone(&store.pools[0]),
                         &mut meta,
-                        &RebalancePlan::from_stats(vec![DiskStat::default(); 2]),
+                        &plan,
                         now,
                         "init_rebalance_meta",
                     )

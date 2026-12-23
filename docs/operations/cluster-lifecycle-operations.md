@@ -182,7 +182,7 @@ GET  /rustfs/admin/v3/rebalance/status
 POST /rustfs/admin/v3/rebalance/stop
 ```
 
-Start walks object metadata on the participating sets before publishing a plan. Allow time for the bucket and version inventory, especially on large clusters. An inconclusive listing or a change to the bucket inventory can prevent activation. Check drive health and retry after the inventory stabilizes. The walk allows concurrent writes, so it does not provide a cluster-wide point-in-time snapshot. The source pools and capacity-weighted goal stay fixed for the run. Status samples `used` separately and can lag recent changes while the scanner catches up.
+Start walks object metadata on the participating sets before publishing a plan. Allow time for the bucket and version inventory, especially on large clusters. The walk uses the configured drive stall timeout. Suspended pools do not contribute buckets or capacity, but the cluster still needs readable pool metadata and a valid activation fence. An inconclusive listing or a change to the bucket inventory can prevent activation. Check drive health and retry after the inventory stabilizes. The walk allows concurrent writes, so it does not provide a cluster-wide point-in-time snapshot. The source pools and capacity-weighted goal stay fixed for the run. Status samples `used` separately and can lag recent changes while the scanner catches up.
 
 Status (`RebalanceAdminStatus`): `id`; `pools[]` with `id`, `status`, `stopping`, `used`, `lastError`, `cleanupWarnings`, and `progress` (`objects`, `versions`, `bytes`, `remainingBuckets`, `bucket`, `object`, `elapsed`, `eta`); `stoppedAt`; and `stopPropagation` (`lastAttemptAt`, `failedPeers`, `terminalReloadAttemptAt`, `terminalReloadFailedPeers`, `pendingTerminalReload`).
 

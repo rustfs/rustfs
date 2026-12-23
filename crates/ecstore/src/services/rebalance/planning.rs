@@ -5,10 +5,6 @@ use crate::cache_value::metacache_set::{ListPathRawOptions, list_path_raw};
 use crate::core::pools::PoolMeta;
 use crate::data_usage::{DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, load_data_usage_cache};
 use crate::set_disk::SetDisks;
-use crate::storage_api_contracts::{
-    admin::StorageAdminApi,
-    bucket::{BucketOperations, BucketOptions},
-};
 use crate::store::ECStore;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use rustfs_filemeta::{MetaCacheEntry, MetadataResolutionParams};
@@ -17,14 +13,12 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod tests;
 mod usage;
 
-const REBALANCE_USAGE_WALK_STALL: Duration = Duration::from_secs(5);
 // Each listing already fans out across every readable disk in its set.
 const SET_WALK_CONCURRENCY: usize = 4;
 const STATUS_SAMPLE_LIMIT: usize = 50_000;
@@ -45,13 +39,13 @@ impl RebalancePlan {
     }
 
     pub(super) fn validate_pools(&self, current: &PoolMeta) -> Result<()> {
-        // Only a pool skipped by the walk and now writable can invalidate
-        // this inventory. Newly suspended pools are excluded by selection.
+        // Eligibility affects both the inventory and the drive median used
+        // to normalize root disks. Either transition invalidates this plan.
         if self
             .suspended
             .iter()
             .enumerate()
-            .any(|(idx, skipped)| *skipped && !current.is_suspended(idx))
+            .any(|(idx, skipped)| *skipped != current.is_suspended(idx))
         {
             return Err(Error::PreconditionFailed);
         }
@@ -62,19 +56,22 @@ impl RebalancePlan {
 impl ECStore {
     // A completed Scanner pass may predate writes or deletions, regardless
     // of its size. Only the status path below may consume that snapshot.
-    pub(super) fn prepare_rebalance_plan<'a>(&'a self, buckets: &'a [String]) -> BoxFuture<'a, Result<RebalancePlan>> {
+    pub(super) fn prepare_rebalance_plan<'a>(
+        &'a self,
+        buckets: &'a [String],
+        pools: &'a PoolMeta,
+        storage: &'a StorageInfo,
+    ) -> BoxFuture<'a, Result<RebalancePlan>> {
         Box::pin(async move {
             let mut identities = Vec::with_capacity(buckets.len());
             for bucket in buckets {
                 identities.push(find_bucket_incarnation_id_in(&self.ctx, bucket).await?);
             }
-            let storage = StorageAdminApi::storage_info(self).await;
-            let stats = self.plan_rebalance_disk_stats(buckets, &storage).await?;
+            let stats = self.plan_rebalance_disk_stats_for_pools(buckets, storage, pools).await?;
 
             // The admin inventory can change while walking large sets. Keep
             // these reads outside the activation locks, like the walk itself.
-            let current = self.list_bucket(&BucketOptions::default()).await?;
-            if current.len() != buckets.len() || !current.iter().map(|b| &b.name).eq(buckets) {
+            if self.list_rebalance_buckets(pools).await? != buckets {
                 return Err(Error::PreconditionFailed);
             }
             for (bucket, expected) in buckets.iter().zip(identities) {
@@ -86,13 +83,21 @@ impl ECStore {
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn plan_rebalance_disk_stats(&self, buckets: &[String], storage: &StorageInfo) -> Result<RebalancePlan> {
-        let capacities = self.rebalance_pool_capacities(storage);
+        let pools = self.pool_meta.read().await.clone();
+        self.plan_rebalance_disk_stats_for_pools(buckets, storage, &pools).await
+    }
+
+    async fn plan_rebalance_disk_stats_for_pools(
+        &self,
+        buckets: &[String],
+        storage: &StorageInfo,
+        pools: &PoolMeta,
+    ) -> Result<RebalancePlan> {
+        let capacities = self.rebalance_pool_capacities(storage, Some(pools));
         let buckets = user_buckets(buckets);
-        let suspended = {
-            let meta = self.pool_meta.read().await;
-            (0..self.pools.len()).map(|idx| meta.is_suspended(idx)).collect::<Vec<_>>()
-        };
+        let suspended = (0..self.pools.len()).map(|idx| pools.is_suspended(idx)).collect::<Vec<_>>();
         let mut totals = vec![0_u64; self.pools.len()];
         let mut jobs = Vec::new();
         for (idx, pool) in self.pools.iter().enumerate() {
@@ -120,7 +125,7 @@ impl ECStore {
     }
 
     pub(super) async fn sample_rebalance_disk_stats(&self, buckets: &[String], storage: &StorageInfo) -> Vec<DiskStat> {
-        let capacities = self.rebalance_pool_capacities(storage);
+        let capacities = self.rebalance_pool_capacities(storage, None);
         let buckets = user_buckets(buckets);
         let mut stats = Vec::with_capacity(capacities.len());
         for (pool, capacity) in self.pools.iter().zip(capacities) {
@@ -135,7 +140,7 @@ impl ECStore {
         stats
     }
 
-    fn rebalance_pool_capacities(&self, storage: &StorageInfo) -> Vec<u64> {
+    fn rebalance_pool_capacities(&self, storage: &StorageInfo, pools: Option<&PoolMeta>) -> Vec<u64> {
         fn median_u64(values: &mut [u64]) -> Option<u64> {
             if values.is_empty() {
                 return None;
@@ -146,24 +151,29 @@ impl ECStore {
 
         let mut capacities = vec![0; self.pools.len()];
 
-        let mut cluster_non_root = storage
-            .disks
-            .iter()
-            .filter(|disk| !disk.root_disk && disk.total_space > 0)
-            .map(|disk| disk.total_space)
-            .collect::<Vec<_>>();
-        let cluster_median = median_u64(&mut cluster_non_root);
-
-        for (pool_idx, pool) in self.pools.iter().enumerate() {
-            let Ok(pool_idx_i32) = i32::try_from(pool_idx) else {
+        let mut disks_by_pool = vec![Vec::new(); self.pools.len()];
+        let mut cluster_non_root = Vec::new();
+        for disk in &storage.disks {
+            let Ok(idx) = usize::try_from(disk.pool_index) else {
                 continue;
             };
-            let pool_disks = storage
-                .disks
-                .iter()
-                .filter(|disk| disk.pool_index == pool_idx_i32)
-                .collect::<Vec<_>>();
-            if pool_disks.is_empty() {
+            let Some(disks) = disks_by_pool.get_mut(idx) else {
+                continue;
+            };
+            if pools.is_some_and(|meta| meta.is_suspended(idx)) {
+                continue;
+            }
+            disks.push(disk);
+            if !disk.root_disk && disk.total_space > 0 {
+                cluster_non_root.push(disk.total_space);
+            }
+        }
+        let cluster_median = median_u64(&mut cluster_non_root);
+
+        for (pool_idx, (pool, pool_disks)) in self.pools.iter().zip(disks_by_pool).enumerate() {
+            // Missing slots can be estimated, but a pool of unknown peer
+            // placeholders must not inherit another pool's capacity.
+            if !pool_disks.iter().any(|disk| disk.total_space > 0) {
                 continue;
             }
 
@@ -273,7 +283,6 @@ async fn sample_set_usage(set: &SetDisks, buckets: &[String]) -> u64 {
                 recursive: true,
                 min_disks: quorum,
                 skip_walkdir_total_timeout: true,
-                walkdir_stall_timeout: Some(REBALANCE_USAGE_WALK_STALL),
                 agreed: Some(Box::new(move |entry| {
                     agreed(entry);
                     Box::pin(async { Ok(()) })

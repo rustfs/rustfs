@@ -1,11 +1,14 @@
-use crate::core::pools::PoolDecommissionInfo;
+use crate::core::pools::{PoolDecommissionInfo, PoolSpaceInfo};
 use crate::error::Error;
+use crate::object_api::{ObjectOptions, PutObjReader};
 use crate::services::rebalance::{
-    RebalanceMeta, RebalanceStats, test_two_pool_stores, test_two_pool_stores_with_three_drive_sets,
+    RebalStatus, RebalanceMeta, RebalanceStats, test_three_pool_stores_with_isolated_node_contexts, test_two_pool_stores,
+    test_two_pool_stores_with_three_drive_sets,
 };
 use crate::storage_api_contracts::{
     admin::StorageAdminApi,
-    bucket::{BucketOperations, MakeBucketOptions},
+    bucket::{BucketOperations, BucketOptions, MakeBucketOptions},
+    object::ObjectIO,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,25 +25,136 @@ async fn rebalance_planning_skips_suspended_pools_but_rejects_their_reactivation
         .expect("create bucket on both pools");
     let storage = StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false).await;
     store.pools[1].disk_set[0].disks.write().await[..2].fill(None);
+    let mut pool_meta = store.pool_meta.read().await.clone();
     assert!(matches!(
-        store.plan_rebalance_disk_stats(&buckets, &storage).await,
+        store
+            .plan_rebalance_disk_stats_for_pools(&buckets, &storage, &pool_meta)
+            .await,
         Err(Error::ErasureReadQuorum)
     ));
 
-    store.pool_meta.write().await.pools[1].decommission = Some(PoolDecommissionInfo {
+    pool_meta.pools[1].decommission = Some(PoolDecommissionInfo {
         failed: true,
         ..Default::default()
     });
     let plan = store
-        .plan_rebalance_disk_stats(&buckets, &storage)
+        .plan_rebalance_disk_stats_for_pools(&buckets, &storage, &pool_meta)
         .await
         .expect("a suspended pool cannot contribute to the goal or block the walk");
     assert_eq!(plan.suspended, [false, true]);
     assert_eq!(plan.stats.len(), 2, "keep the original pool indices");
-    let mut current = store.pool_meta.read().await.clone();
-    plan.validate_pools(&current).expect("unchanged suspension");
-    current.pools[1].decommission = None;
-    assert!(matches!(plan.validate_pools(&current), Err(Error::PreconditionFailed)));
+    plan.validate_pools(&pool_meta).expect("unchanged suspension");
+    pool_meta.pools[1].decommission = None;
+    assert!(matches!(plan.validate_pools(&pool_meta), Err(Error::PreconditionFailed)));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn rebalance_planning_limits_capacity_estimates_to_eligible_pools() {
+    let (_dirs, store, _) = test_three_pool_stores_with_isolated_node_contexts(None).await;
+    let mut storage = StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false).await;
+    let mut pools = store.pool_meta.read().await.clone();
+    for disk in &mut storage.disks {
+        disk.root_disk = disk.pool_index == 0;
+        disk.total_space = match disk.pool_index {
+            0 => 500,
+            1 => 100,
+            _ => 1000,
+        };
+    }
+    let original = store
+        .plan_rebalance_disk_stats_for_pools(&[], &storage, &pools)
+        .await
+        .expect("plan before the pool is suspended");
+    pools.pools[2].decommission = Some(PoolDecommissionInfo {
+        failed: true,
+        ..Default::default()
+    });
+    assert!(matches!(original.validate_pools(&pools), Err(Error::PreconditionFailed)));
+    // Only the second pool can provide a non-root reference for the first.
+    assert_eq!(store.rebalance_pool_capacities(&storage, Some(&pools)), [400, 400, 0]);
+
+    for disk in &mut storage.disks {
+        if disk.pool_index == 0 {
+            disk.total_space = 0;
+        }
+    }
+    assert_eq!(store.rebalance_pool_capacities(&storage, Some(&pools)), [0, 400, 0]);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn rebalance_planning_uses_persisted_suspension_for_inventory_and_capacity() {
+    let (_dirs, store, peer) = test_three_pool_stores_with_isolated_node_contexts(None).await;
+    let bucket = "rebalance-persisted-suspension";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create a bucket across all three pools");
+    store.pools[0]
+        .get_disks_by_key("object")
+        .put_object(
+            bucket,
+            "object",
+            &mut PutObjReader::from_vec(vec![0x37; 256 * 1024]),
+            &ObjectOptions::default(),
+        )
+        .await
+        .expect("populate the source pool");
+
+    let mut storage = StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false).await;
+    storage.disks.retain(|disk| disk.pool_index != 2);
+    let err = store
+        .init_rebalance_start_with_storage(storage.clone())
+        .await
+        .expect_err("an eligible pool must report capacity");
+    assert!(err.to_string().contains("pool 2 has no reported capacity"));
+    assert!(store.current_rebalance_id().await.is_none());
+
+    let mut persisted = peer.pool_meta.read().await.clone();
+    persisted
+        .decommission(
+            2,
+            PoolSpaceInfo {
+                free: 100,
+                total: 100,
+                used: 0,
+            },
+        )
+        .expect("start decommission on the peer");
+    persisted
+        .save(peer.pools.clone())
+        .await
+        .expect("persist the active decommission");
+    assert!(persisted.decommission_failed(2));
+    persisted
+        .save(peer.pools.clone())
+        .await
+        .expect("persist suspension from the peer");
+    assert!(!store.pool_meta.read().await.is_suspended(2));
+
+    // One drive in a two-drive set preserves metadata read quorum but cannot
+    // satisfy the namespace write quorum used for ordinary bucket listings.
+    store.pools[2].disk_set[0].disks.write().await[0] = None;
+    assert!(matches!(
+        store.list_bucket(&BucketOptions::default()).await,
+        Err(Error::ErasureWriteQuorum)
+    ));
+    let id = store
+        .init_rebalance_start_with_storage(storage)
+        .await
+        .expect("only the two eligible pools must supply bucket listings and capacity");
+    let mut run = RebalanceMeta::new();
+    run.load(Arc::clone(&peer.pools[0])).await.expect("read the published plan");
+    assert_eq!(run.id, id);
+    let [source, destination, suspended] = run.pool_stats.as_slice() else {
+        panic!("the plan must preserve all three pool indices");
+    };
+    assert_eq!(source.info.status, RebalStatus::Started);
+    assert_eq!(source.buckets, [bucket]);
+    assert_eq!(destination.info.status, RebalStatus::None);
+    assert_eq!(suspended.info.status, RebalStatus::None);
+    assert_eq!(suspended.init_capacity, 0);
 }
 
 #[tokio::test]

@@ -1,4 +1,3 @@
-use super::REBALANCE_USAGE_WALK_STALL;
 use crate::cache_value::metacache_set::{ListPathRawOptions, list_path_raw_with_outcome};
 use crate::disk::{DiskAPI, error::DiskError};
 use crate::error::{Error, Result};
@@ -63,6 +62,7 @@ async fn measure_bucket_usage(width: usize, options: ListPathRawOptions) -> Resu
     }
     let bucket = options.bucket.clone();
     let disks = options.disks.clone();
+    let offline_slots = width.saturating_sub(disks.len());
     let resolver = MetadataResolutionParams {
         dir_quorum: quorum,
         obj_quorum: quorum,
@@ -96,15 +96,19 @@ async fn measure_bucket_usage(width: usize, options: ListPathRawOptions) -> Resu
             incl_deleted: true,
             min_disks: quorum,
             skip_walkdir_total_timeout: true,
-            walkdir_stall_timeout: Some(REBALANCE_USAGE_WALK_STALL),
             agreed: Some(Box::new(move |entry| {
                 agreed(Ok(&entry));
                 Box::pin(async { Ok(()) })
             })),
-            partial: Some(Box::new(move |entries, _| {
-                if let Some(entry) = entries.resolve(resolver.clone()).filter(MetaCacheEntry::is_object) {
-                    record(Ok(&entry));
-                } else if entries.as_ref().iter().flatten().any(MetaCacheEntry::is_object) {
+            partial: Some(Box::new(move |entries, errs| {
+                // A clean miss or a prefix directory cannot vote for an object.
+                // Offline and failed readers could still hide enough copies.
+                let object_hits = entries.as_ref().iter().flatten().filter(|entry| entry.is_object()).count();
+                let unknown_slots = offline_slots + errs.iter().flatten().count();
+                if object_hits >= quorum {
+                    let object = entries.resolve(resolver.clone()).filter(MetaCacheEntry::is_object);
+                    record(object.as_ref().ok_or(Error::ErasureReadQuorum));
+                } else if object_hits + unknown_slots >= quorum {
                     record(Err(Error::ErasureReadQuorum));
                 }
                 Box::pin(async {})
@@ -163,6 +167,67 @@ mod tests {
         }
     }
 
+    fn object_entry(name: &str, info: FileInfo) -> MetaCacheEntry {
+        let mut meta = FileMeta::new();
+        meta.add_version(info).expect("create object version");
+        MetaCacheEntry {
+            name: name.to_owned(),
+            metadata: meta.marshal_msg().expect("encode object metadata"),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_walk_skips_subquorum_residue_and_counts_the_next_object() {
+        use TestReaderBehavior::{Entries, Eof};
+
+        let live = object_entry("live", version(10, 2, 2));
+        let residue = object_entry("deleting", version(10, 2, 2));
+        let readers = vec![Entries(vec![residue, live.clone()]), Entries(vec![live]), Eof, Eof];
+        assert_eq!(measure_bucket_usage(4, listing(readers)).await, Ok(4096 + 20));
+    }
+
+    #[tokio::test]
+    async fn usage_walk_keeps_prefix_and_directory_marker_votes_separate() {
+        use TestReaderBehavior::Entries;
+
+        let prefix = Entries(vec![MetaCacheEntry {
+            name: "dir/".to_owned(),
+            ..Default::default()
+        }]);
+        let marker = Entries(vec![object_entry("dir/", version(10, 2, 2))]);
+        let residue = vec![marker.clone(), prefix.clone(), prefix.clone(), prefix.clone()];
+        assert_eq!(measure_bucket_usage(4, listing(residue)).await, Ok(0));
+        let readable = vec![prefix.clone(), marker.clone(), prefix.clone(), marker];
+        assert_eq!(measure_bucket_usage(4, listing(readable)).await, Ok(4096 + 20));
+
+        let corrupt = Entries(vec![MetaCacheEntry {
+            name: "dir/".to_owned(),
+            metadata: b"corrupt".to_vec(),
+            ..Default::default()
+        }]);
+        let unresolved = vec![prefix.clone(), corrupt.clone(), prefix, corrupt];
+        assert_eq!(measure_bucket_usage(4, listing(unresolved)).await, Err(Error::ErasureReadQuorum));
+    }
+
+    #[tokio::test]
+    async fn usage_walk_rejects_possible_object_quorum_on_offline_or_failed_readers() {
+        use TestReaderBehavior::{Entries, Eof, ProducerError};
+
+        let hit = Entries(vec![object_entry("object", version(10, 2, 2))]);
+        let failed = ProducerError(DiskError::Timeout);
+        for readers in [vec![hit.clone(), Eof, Eof], vec![hit, Eof, Eof, failed.clone()]] {
+            assert_eq!(measure_bucket_usage(4, listing(readers)).await, Err(Error::ErasureReadQuorum));
+        }
+
+        // One missing drive alone cannot supply the two additional votes.
+        let hit = Entries(vec![object_entry("object", version(10, 3, 3))]);
+        let residue = vec![hit.clone(), Eof, Eof, Eof, Eof];
+        assert_eq!(measure_bucket_usage(6, listing(residue)).await, Ok(0));
+        let inconclusive = vec![hit, Eof, Eof, Eof, failed];
+        assert_eq!(measure_bucket_usage(6, listing(inconclusive)).await, Err(Error::ErasureReadQuorum));
+    }
+
     #[test]
     fn usage_follows_each_versions_erasure_and_local_residency() {
         let mut object = version(10, 3, 1);
@@ -188,9 +253,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_walk_includes_the_object_after_the_old_sample_limit() {
-        let mut meta = FileMeta::new();
-        meta.add_version(version(1, 1, 0)).expect("create object version");
-        let metadata = meta.marshal_msg().expect("encode object metadata");
+        let metadata = object_entry("object", version(1, 1, 0)).metadata;
         let entries = (0..50_001)
             .map(|i| MetaCacheEntry {
                 name: format!("object-{i:05}"),
@@ -224,13 +287,7 @@ mod tests {
         );
 
         // A readable prefix still cannot establish the usage of the entire set.
-        let mut meta = FileMeta::new();
-        meta.add_version(version(1, 1, 0)).expect("create object version");
-        let first = MetaCacheEntry {
-            name: "object".to_owned(),
-            metadata: meta.marshal_msg().expect("encode object metadata"),
-            ..Default::default()
-        };
+        let first = object_entry("object", version(1, 1, 0));
         let options = listing(vec![TestReaderBehavior::LimitReached(vec![first])]);
         assert_eq!(measure_bucket_usage(1, options).await, Err(Error::ErasureReadQuorum));
     }
