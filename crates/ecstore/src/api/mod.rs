@@ -480,18 +480,18 @@ pub mod data_usage {
     pub use crate::data_usage::seed_bucket_usage_memory_for_test;
     pub use crate::data_usage::{AdminUsageSnapshot, ObservedBucketUsage, load_admin_usage_snapshot};
     pub use crate::data_usage::{
-        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME, PutUsageReceipt,
-        apply_bucket_usage_memory_overlay, compute_bucket_usage, init_compression_total_memory_from_backend,
-        invalidate_admin_data_usage_snapshot_cache, invalidate_data_usage_snapshot_cache, live_bucket_usage_computations,
-        load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay,
-        load_bucket_scan_progress_for_admin, load_bucket_usage_certification_from_backend_cached,
-        load_bucket_usage_from_backend_cached, load_compression_total_from_memory, load_data_usage_from_backend,
-        load_data_usage_from_backend_cached, quota_object_size, record_bucket_delete_marker_memory,
-        record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
-        record_bucket_object_write_unknown_previous_memory, record_compression_total_memory,
+        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME,
+        PrefixUsageInvalidationHook, PutUsageReceipt, apply_bucket_usage_memory_overlay, compute_bucket_usage,
+        init_compression_total_memory_from_backend, invalidate_admin_data_usage_snapshot_cache,
+        invalidate_data_usage_snapshot_cache, live_bucket_usage_computations, load_admin_data_usage_from_backend_cached,
+        load_admin_data_usage_with_memory_overlay, load_bucket_scan_progress_for_admin,
+        load_bucket_usage_certification_from_backend_cached, load_bucket_usage_from_backend_cached,
+        load_compression_total_from_memory, load_data_usage_from_backend, load_data_usage_from_backend_cached, quota_object_size,
+        record_bucket_delete_marker_memory, record_bucket_object_delete_memory, record_bucket_object_version_write_memory,
+        record_bucket_object_write_memory, record_bucket_object_write_unknown_previous_memory, record_compression_total_memory,
         refresh_bucket_usage_from_object_layer, refresh_versioned_bucket_usage_from_object_layer,
-        remove_bucket_usage_from_backend, replace_bucket_usage_memory_from_info, store_compression_total_in_backend,
-        store_data_usage_in_backend, verified_account_bucket_usage,
+        register_prefix_usage_invalidation_hook, remove_bucket_usage_from_backend, replace_bucket_usage_memory_from_info,
+        store_compression_total_in_backend, store_data_usage_in_backend, verified_account_bucket_usage,
     };
     pub use crate::data_usage::{get_bucket_usage_memory, lookup_degraded_bucket_usage_baseline};
 }
@@ -604,10 +604,11 @@ pub mod runtime {
     pub use crate::runtime::global::set_object_store_resolver;
     pub use crate::runtime::instance::{InstanceContext, StagedLocalIdentitiesGuard, bootstrap_ctx};
     pub use crate::runtime::sources::{
-        ScannerRecoveryWakeHook, boot_time, bucket_monitor, deployment_id, endpoint_pools, expiry_state_handle,
-        first_cluster_node_is_local, global_lock_client, global_lock_clients, global_tier_config_mgr, local_disk_map_read,
-        object_store_handle, region, register_scanner_recovery_wake_hook, rustfs_port, setup_is_dist_erasure, setup_is_erasure,
-        setup_is_erasure_sd, transition_state_handle,
+        ScannerMaintenanceChangeHook, ScannerRecoveryWakeHook, boot_time, bucket_monitor, deployment_id, endpoint_pools,
+        expiry_state_handle, first_cluster_node_is_local, global_lock_client, global_lock_clients, global_tier_config_mgr,
+        local_disk_map_read, notify_scanner_maintenance_change, object_store_handle, region,
+        register_scanner_maintenance_change_hook, register_scanner_recovery_wake_hook, rustfs_port, setup_is_dist_erasure,
+        setup_is_erasure, setup_is_erasure_sd, transition_state_handle,
     };
     pub use crate::runtime::usage_watch::{
         SCANNER_USAGE_WATCH_COVERAGE_VERSION, SCANNER_USAGE_WATCH_LEASE_MS, ScannerUsageWatchKnown, ScannerUsageWatchObservation,
@@ -672,7 +673,7 @@ pub mod object {
         ResolvedEcBlockSize, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, ScannerPublicationCommitScope,
         ScannerPublicationCommitStartError, ScannerPublicationCommitState, ShardIntegrityWriteMode, StreamConsumer,
         SwiftExpirationTarget, WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len,
-        is_supported_ec_block_size, lookup_get_object_body_cache_hook, parse_ec_block_size_hint,
+        is_supported_ec_block_size, lookup_get_object_body_cache_hook, notify_bucket_delete, parse_ec_block_size_hint,
         register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint, take_ec_block_size_hint,
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };

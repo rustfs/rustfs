@@ -554,6 +554,17 @@ impl DefaultVectorUsecase {
             .await;
             match result {
                 Ok(()) => {
+                    let storage_bucket = identity.storage_bucket_id().as_str();
+                    let cache_adapter = crate::app::runtime_sources::current_object_data_cache_for_context(
+                        self.server.installed_app_context().as_deref(),
+                    );
+                    let _ = crate::app::object_data_cache::invalidate_object_data_cache_bucket_after_delete(
+                        &cache_adapter,
+                        storage_bucket,
+                    )
+                    .await;
+                    rustfs_scanner::record_scanner_maintenance_change(storage_bucket);
+                    crate::app::bucket_usecase::notify_bucket_metadata_delete(storage_bucket.to_owned(), None);
                     #[cfg(test)]
                     diagnostic.managed_returned(&Ok::<(), StorageError>(()));
                     // Release `_active_cleanup` before waking background retirement so a

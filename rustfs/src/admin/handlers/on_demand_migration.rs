@@ -867,13 +867,13 @@ impl Operation for GetBucketOnDemandMigrationStatusHandler {
         let runtime = OnDemandMigrationSys::get().bucket_snapshot(&bucket);
 
         let backfill = match global_backfill_runner() {
-            Some(runner) => runner
+            Some(runner) if config.is_some() || runner.is_running_locally(&bucket) => runner
                 .status(&bucket)
                 .await
                 .map_err(|err| backfill_error(&bucket, err))?
                 .map(|checkpoint| BackfillSummary::from_checkpoint(&checkpoint))
                 .transpose()?,
-            None => None,
+            _ => None,
         };
 
         let mut status = bucket_status(
@@ -1843,5 +1843,137 @@ mod store_tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn unconfigured_bucket_status_skips_stale_backfill_checkpoint() {
+        use futures::future::BoxFuture;
+        use rustfs_on_demand_migration::backfill::{
+            BackfillContext, BackfillContextFactory, BackfillRunner, LocalBackfillObject, install_global_backfill_runner,
+        };
+        use rustfs_on_demand_migration::{
+            BackfillLeaseGuard, BackfillStorage, FencedCheckpointAccess, OdmStorageError, RawCheckpointBytes, StoredConfigBytes,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        struct StaleCheckpointStorage {
+            reads: Arc<AtomicUsize>,
+            checkpoint_bytes: Vec<u8>,
+        }
+
+        impl BackfillStorage for StaleCheckpointStorage {
+            fn local_object<'a>(
+                &'a self,
+                _bucket: &'a str,
+                _key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<LocalBackfillObject>, OdmStorageError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn config_bytes<'a>(&'a self, _bucket: &'a str) -> BoxFuture<'a, Result<Option<StoredConfigBytes>, OdmStorageError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn read_checkpoint_raw<'a>(
+                &'a self,
+                bucket: &'a str,
+            ) -> BoxFuture<'a, Result<Option<RawCheckpointBytes>, OdmStorageError>> {
+                let bucket = bucket.to_string();
+                let reads = Arc::clone(&self.reads);
+                let bytes = self.checkpoint_bytes.clone();
+                Box::pin(async move {
+                    if bucket == BUCKET {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        return Ok(Some((bytes, Some("stale-etag".to_string()))));
+                    }
+                    Ok(None)
+                })
+            }
+
+            fn acquire_lease_lock<'a>(
+                &'a self,
+                bucket: &'a str,
+                _timeout: Option<Duration>,
+            ) -> BoxFuture<'a, Result<BackfillLeaseGuard, BackfillError>> {
+                let bucket = bucket.to_string();
+                Box::pin(async move { Err(BackfillError::LeaseBusy(bucket)) })
+            }
+
+            fn bucket_incarnation_id_from_disk<'a>(
+                &'a self,
+                _bucket: &'a str,
+            ) -> BoxFuture<'a, Result<uuid::Uuid, OdmStorageError>> {
+                Box::pin(async { Ok(uuid::Uuid::new_v4()) })
+            }
+
+            fn acquire_bucket_incarnation_fence<'a>(
+                &'a self,
+                _bucket: &'a str,
+                _incarnation_id: uuid::Uuid,
+            ) -> BoxFuture<'a, Result<Box<dyn FencedCheckpointAccess>, OdmStorageError>> {
+                Box::pin(async { Err(OdmStorageError::other("unused in status test")) })
+            }
+
+            fn background_cancel_token(&self) -> Option<CancellationToken> {
+                None
+            }
+
+            fn local_node_name(&self) -> BoxFuture<'static, String> {
+                Box::pin(async { "node-test".to_string() })
+            }
+        }
+
+        struct EmptyContextFactory;
+
+        impl BackfillContextFactory for EmptyContextFactory {
+            fn context(&self, _bucket: &str) -> Option<Arc<dyn BackfillContext>> {
+                None
+            }
+
+            fn buckets(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("odm stale status test root");
+        let _store = build_env(temp.path()).await;
+
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format rfc3339");
+        let stale_checkpoint_bytes = serde_json::to_vec(&serde_json::json!({
+            "format_version": 1,
+            "job_id": uuid::Uuid::new_v4(),
+            "state": "completed",
+            "config_updated_at": now_rfc3339,
+            "started_at": now_rfc3339,
+            "updated_at": now_rfc3339,
+        }))
+        .expect("serialize stale checkpoint");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let storage = Arc::new(StaleCheckpointStorage {
+            reads: Arc::clone(&reads),
+            checkpoint_bytes: stale_checkpoint_bytes,
+        });
+        let runner = BackfillRunner::new(storage, "node-test", Arc::new(EmptyContextFactory));
+        assert!(
+            install_global_backfill_runner(runner),
+            "test expects fresh process without preinstalled global backfill runner"
+        );
+
+        let body = status().await;
+        assert_eq!(body["configured"], Value::Bool(false));
+        assert_eq!(
+            body["backfill"],
+            Value::Null,
+            "unconfigured bucket status must not expose a stale checkpoint from a prior incarnation"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "unconfigured bucket status must skip reading backfill checkpoints from disk"
+        );
     }
 }

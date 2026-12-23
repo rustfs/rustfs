@@ -966,6 +966,8 @@ impl ECStore {
                 };
 
                 // Transition order is start_gate -> activation_gate -> movement gate -> rebalance_meta.
+                // Load persisted metadata before taking any gate so metadata I/O never blocks
+                // concurrent movement readers on `data_movement_operation_gate`.
                 if let Ok(_start_guard) = self.start_gate.try_lock() {
                     let activation_gate = self
                         .rebalance_meta
@@ -1742,6 +1744,13 @@ impl ECStore {
             };
 
             defer_bucket_in_rebalance_queue(pool_stat, &bucket)?;
+            // A deferred marker without owners came from a checkpoint. Do not
+            // mistake the next deferral for the only one still outstanding.
+            if kind == RebalanceDeferKind::Entry
+                && (!pool_stat.deferred_entry_buckets.is_empty() || !super::meta::has_deferred_rebalance_error(pool_stat))
+            {
+                pool_stat.deferred_entry_buckets.insert(bucket.clone());
+            }
             let pending_entry_defer = pool_stat.info.last_error.clone();
             pool_stat.info.last_error = resolve_rebalance_deferred_last_error(kind, pending_entry_defer.as_deref(), &last_error);
             meta.last_refreshed_at = Some(OffsetDateTime::now_utc());
@@ -2175,6 +2184,52 @@ mod tests {
                 .id,
             id
         );
+    }
+
+    #[tokio::test]
+    async fn rebalance_status_meta_snapshot_does_not_hold_movement_gate_across_metadata_load() {
+        let id = "rebalance-status-lock-outside-load";
+        let (_temp_dirs, store) = crate::services::rebalance::test_store_with_persisted_rebalance_meta(RebalanceMeta {
+            id: id.to_string(),
+            pool_stats: vec![RebalanceStats::default()],
+            ..Default::default()
+        })
+        .await;
+        let ns_lock = store.pools[0]
+            .new_ns_lock(crate::disk::RUSTFS_META_BUCKET, REBAL_META_NAME)
+            .await
+            .expect("metadata lock should be available");
+        let writer = ns_lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold metadata writer");
+        let retried = Arc::new(tokio::sync::Notify::new());
+        let refresh = super::super::worker::REBALANCE_METADATA_RETRY_PROBE
+            .scope(Arc::clone(&retried), store.rebalance_status_meta_snapshot());
+        tokio::pin!(refresh);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                _ = retried.notified() => {},
+                result = &mut refresh => panic!("status read must retry its contended metadata lock: {result:?}"),
+            }
+        })
+        .await
+        .expect("status read should encounter a real lock timeout");
+
+        assert!(
+            store.ctx.data_movement_operation_gate().try_read().is_ok(),
+            "rebalance_status_meta_snapshot must not hold data_movement_operation_gate write lock across metadata load"
+        );
+        assert!(
+            store.start_gate.try_lock().is_ok(),
+            "rebalance_status_meta_snapshot must not hold start_gate across metadata load"
+        );
+
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(30), refresh)
+            .await
+            .expect("status refresh should finish after the writer releases")
+            .expect("transient metadata contention must not fail status refresh");
     }
 
     #[tokio::test]

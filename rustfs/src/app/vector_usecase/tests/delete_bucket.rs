@@ -529,4 +529,36 @@ fn vector_bucket_delete_diagnostics_record_direct_callback_drop() {
     });
 }
 
+#[test]
+#[serial_test::serial]
+fn vector_bucket_delete_records_scanner_maintenance_change() {
+    run_large_stack_test("vector-delete-scanner-maintenance", || async {
+        let fixture = Fixture::new().await;
+        let bucket = format!("vectors-{}", Uuid::new_v4().simple());
+        create_bucket(&fixture, &bucket).await;
+        let identity = fixture
+            .service
+            .buckets()
+            .resolve_bucket_handle(
+                BucketKind::Vector,
+                &AccountNamespaceId::try_new(String::new()).unwrap(),
+                &fixture.service.region,
+                &BucketPublicName::try_new(bucket.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let generation_before = rustfs_scanner::scanner_maintenance_generation();
+        fixture
+            .service
+            .delete_vector_bucket_for_test(&identity)
+            .await
+            .expect("vector bucket delete should succeed");
+        assert!(
+            rustfs_scanner::scanner_maintenance_generation() > generation_before,
+            "deleting a vector bucket must advance scanner maintenance generation"
+        );
+    });
+}
+
 mod concurrency;
