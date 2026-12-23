@@ -128,6 +128,14 @@ fn apply_usage_to_bucket_access_info(bucket_info: &mut rustfs_madmin::BucketAcce
     bucket_info.object_versions_histogram = Some(usage.object_versions_histogram.clone());
 }
 
+fn bucket_observed_usage_response(observed: &ObservedBucketUsage) -> Option<rustfs_madmin::BucketObservedUsage> {
+    Some(rustfs_madmin::BucketObservedUsage {
+        objects: observed.objects,
+        size: observed.size,
+        completed_at: observed.completed_at_millis()?,
+    })
+}
+
 fn snapshot_bucket_scan_progress(
     initial: Option<rustfs_data_usage::BucketScanProgress>,
     measured: bool,
@@ -155,11 +163,10 @@ fn apply_snapshot_view_to_account_info(account_info: &mut rustfs_madmin::Account
     for bucket in &mut account_info.buckets {
         let measured = usage.buckets_usage.contains_key(&bucket.name);
         apply_usage_to_bucket_access_info(bucket, usage.buckets_usage.get(&bucket.name));
-        let (scan_progress, initial_scan) = snapshot_bucket_scan_progress(
-            initial_scan_progress.remove(&bucket.name),
-            measured,
-            observed_buckets.get(&bucket.name),
-        );
+        let observed = observed_buckets.get(&bucket.name);
+        bucket.observed_usage = observed.and_then(bucket_observed_usage_response);
+        let (scan_progress, initial_scan) =
+            snapshot_bucket_scan_progress(initial_scan_progress.remove(&bucket.name), measured, observed);
         bucket.scan_progress = scan_progress.map(bucket_scan_progress_response);
         bucket.initial_scan = Some(initial_scan);
     }
@@ -725,6 +732,14 @@ mod tests {
         assert_eq!(hot["usage_value_state"], "carried");
         assert_eq!(hot["usage_updated_at"], 30_000);
         assert_eq!(hot["initial_scan"], false);
+        assert_eq!(
+            hot["observed_usage"],
+            serde_json::json!({
+                "objects": 25,
+                "size": 250,
+                "completed_at": 40_000,
+            })
+        );
         assert_eq!(hot["scan_progress"]["stage"], "completed");
         assert_eq!(hot["scan_progress"]["updated_at"], 40_000);
         assert_eq!(
@@ -734,9 +749,186 @@ mod tests {
         let new = serde_json::to_value(&account.buckets[1]).expect("new bucket wire");
         assert!(new.get("objects").is_none());
         assert!(new.get("size").is_none());
+        assert!(new.get("observed_usage").is_none());
         assert_eq!(new["initial_scan"], true);
         assert_eq!(new["scan_progress"]["stage"], "scanning");
         assert_eq!(new["scan_progress"]["objects"], 7);
+    }
+
+    #[test]
+    fn accountinfo_snapshot_projects_observed_usage_for_unmeasured_buckets_across_progress_states() {
+        let completed_at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_800_000_000_123);
+        let mk_observed = |objects: u64, size: u64| ObservedBucketUsage {
+            objects,
+            size,
+            completed_at,
+            sources: 2,
+            newest_source: (2, 9),
+        };
+        let mk_progress = |objects: u64, updated_at: u64| rustfs_data_usage::BucketScanProgress {
+            stage: BucketScanStage::Scanning,
+            updated_at,
+            objects: Some(objects),
+            size: Some(objects * 10),
+            sources_observed: 1,
+            sources_total: 2,
+            partial: true,
+            converged: false,
+            blocker: None,
+        };
+        let invalid_epoch = ObservedBucketUsage {
+            objects: 100,
+            size: 1000,
+            completed_at: std::time::SystemTime::UNIX_EPOCH,
+            sources: 1,
+            newest_source: (2, 9),
+        };
+        let invalid_sources = ObservedBucketUsage {
+            objects: 100,
+            size: 1000,
+            completed_at,
+            sources: 0,
+            newest_source: (2, 9),
+        };
+        let mut certified = BucketUsageInfo {
+            size: 410,
+            objects_count: 41,
+            ..Default::default()
+        };
+        certified.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 2,
+            cycle: 8,
+            certified_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(30),
+        });
+        let view = AdminUsageSnapshot {
+            usage: rustfs_data_usage::DataUsageInfo {
+                usage_snapshot_converged: Some(false),
+                buckets_usage: HashMap::from([("cold".to_owned(), certified)]),
+                objects_total_count: 41,
+                objects_total_size: 410,
+                ..Default::default()
+            },
+            snapshot_view: true,
+            observed_buckets: HashMap::from([
+                ("obs-no-progress".to_owned(), mk_observed(1000, 10_000)),
+                ("obs-smaller-progress".to_owned(), mk_observed(1000, 10_000)),
+                ("obs-larger-progress".to_owned(), mk_observed(1000, 10_000)),
+                ("obs-zero".to_owned(), mk_observed(0, 0)),
+                ("obs-epoch-zero".to_owned(), invalid_epoch),
+                ("obs-no-sources".to_owned(), invalid_sources),
+                ("unauthorized".to_owned(), mk_observed(9999, 99_990)),
+            ]),
+            initial_scan_progress: HashMap::from([
+                ("obs-smaller-progress".to_owned(), mk_progress(7, 1_800_000_002_000)),
+                ("obs-larger-progress".to_owned(), mk_progress(1100, 1_800_000_001_000)),
+            ]),
+            unmeasured_buckets: vec![
+                "obs-no-progress".to_owned(),
+                "obs-smaller-progress".to_owned(),
+                "obs-larger-progress".to_owned(),
+                "obs-zero".to_owned(),
+                "obs-epoch-zero".to_owned(),
+                "obs-no-sources".to_owned(),
+            ],
+        };
+        let mut account = rustfs_madmin::AccountInfo {
+            buckets: [
+                "cold",
+                "obs-no-progress",
+                "obs-smaller-progress",
+                "obs-larger-progress",
+                "obs-zero",
+                "obs-epoch-zero",
+                "obs-no-sources",
+            ]
+            .into_iter()
+            .map(|name| rustfs_madmin::BucketAccessInfo {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+
+        apply_snapshot_view_to_account_info(&mut account, view);
+        let serialized = serde_json::to_value(&account).expect("serialize snapshot accountinfo");
+        let rows = serialized["buckets"].as_array().expect("buckets array");
+        let row = |name: &str| rows.iter().find(|entry| entry["name"] == name).expect("expected bucket row");
+
+        // Unauthorized buckets present in the snapshot never appear in AccountInfo.
+        assert!(rows.iter().all(|entry| entry["name"] != "unauthorized"));
+
+        // Certified cold bucket retains its measured row and original certificate time.
+        let cold = row("cold");
+        assert_eq!((cold["objects"].as_u64(), cold["size"].as_u64()), (Some(41), Some(410)));
+        assert_eq!(cold["usage_value_state"], "certified");
+        assert_eq!(cold["usage_updated_at"], 30_000);
+        assert_eq!(cold["initial_scan"], false);
+        assert!(cold.get("observed_usage").is_none());
+
+        // Unmeasured bucket with observation and no running progress omits measured fields & scan_progress.
+        let no_progress = row("obs-no-progress");
+        for absent in ["objects", "size", "usage_value_state", "usage_updated_at", "scan_progress"] {
+            assert!(no_progress.get(absent).is_none(), "{absent} must stay absent: {no_progress}");
+        }
+        assert_eq!(no_progress["initial_scan"], false);
+        assert_eq!(
+            no_progress["observed_usage"],
+            serde_json::json!({
+                "objects": 1000,
+                "size": 10_000,
+                "completed_at": 1_800_000_000_123u64,
+            })
+        );
+
+        // Both smaller (reset) and larger partial progress preserve observed_usage alongside scan_progress.
+        for (name, progress_objects) in [("obs-smaller-progress", 7u64), ("obs-larger-progress", 1100u64)] {
+            let entry = row(name);
+            for absent in ["objects", "size", "usage_value_state", "usage_updated_at"] {
+                assert!(entry.get(absent).is_none(), "{name}: {absent} must stay absent: {entry}");
+            }
+            assert_eq!(entry["initial_scan"], true);
+            assert_eq!(entry["scan_progress"]["objects"], progress_objects);
+            assert_eq!(entry["scan_progress"]["partial"], true);
+            assert_eq!(
+                entry["observed_usage"],
+                serde_json::json!({
+                    "objects": 1000,
+                    "size": 10_000,
+                    "completed_at": 1_800_000_000_123u64,
+                })
+            );
+        }
+
+        // Confirmed zero observation preserves explicit zeros when timestamp and sources are valid.
+        let zero = row("obs-zero");
+        assert!(zero.get("objects").is_none());
+        assert_eq!(
+            zero["observed_usage"],
+            serde_json::json!({
+                "objects": 0,
+                "size": 0,
+                "completed_at": 1_800_000_000_123u64,
+            })
+        );
+
+        // Invalid timestamp (0 ms) or zero sources omit observed_usage cleanly.
+        for invalid in ["obs-epoch-zero", "obs-no-sources"] {
+            assert!(row(invalid).get("observed_usage").is_none(), "{invalid} must omit observed_usage");
+        }
+
+        // Legacy clients ignoring unknown fields continue to parse the response cleanly.
+        #[derive(serde::Deserialize)]
+        struct LegacyBucketRow {
+            name: String,
+            #[serde(default)]
+            objects: Option<u64>,
+            #[serde(default)]
+            size: Option<u64>,
+        }
+        let legacy: LegacyBucketRow =
+            serde_json::from_value(row("obs-smaller-progress").clone()).expect("legacy client ignores additive observed_usage");
+        assert_eq!((legacy.name.as_str(), legacy.objects, legacy.size), ("obs-smaller-progress", None, None));
     }
 
     #[test]

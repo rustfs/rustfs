@@ -265,6 +265,99 @@ async fn strict_snapshot_multisource_observation_requires_source_newer_than_cert
 
 #[tokio::test]
 #[serial_test::serial]
+async fn strict_snapshot_backup_recovery_preserves_observations_with_authz_and_quota_isolation() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let visible_hot = "backup-hot-visible";
+    let hidden_hot = "backup-hot-hidden";
+    let cold = "backup-cold-certified";
+    for bucket in [visible_hot, hidden_hot, cold] {
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+    }
+    let visible_id = store.bucket_incarnation_id_from_disk(visible_hot).await.unwrap();
+    let hidden_id = store.bucket_incarnation_id_from_disk(hidden_hot).await.unwrap();
+    let cold_id = store.bucket_incarnation_id_from_disk(cold).await.unwrap();
+
+    let mut backup = companion_snapshot(visible_hot, visible_id);
+    backup.buckets_usage.clear();
+    let mut cold_usage = BucketUsageInfo {
+        size: 1024,
+        objects_count: 1,
+        versions_count: 1,
+        bucket_incarnation: Some(cold_id.to_string()),
+        ..Default::default()
+    };
+    cold_usage.certify(BucketUsageCertification {
+        epoch: 2,
+        cycle: 9,
+        certified_at: SystemTime::UNIX_EPOCH + Duration::from_secs(45),
+    });
+    backup.buckets_usage.insert(cold.to_owned(), cold_usage);
+    backup.bucket_sizes = HashMap::from([(cold.to_owned(), 1024)]);
+    backup.buckets_count = 1;
+    backup.calculate_totals();
+    backup.usage_snapshot_pending_buckets = vec![hidden_hot.to_owned(), visible_hot.to_owned()];
+    backup.usage_snapshot_pending_bucket_count = 2;
+
+    let mut hidden_obs = backup.usage_snapshot_bucket_observations[visible_hot].clone();
+    hidden_obs.usage.bucket_incarnation = Some(hidden_id.to_string());
+    hidden_obs.usage.objects_count = 77;
+    hidden_obs.usage.size = 7700;
+    hidden_obs.sources[0].bucket_incarnation = hidden_id.to_string();
+    backup
+        .usage_snapshot_bucket_observations
+        .insert(hidden_hot.to_owned(), hidden_obs);
+
+    // Corrupt primary so load_admin_usage_snapshot must recover from backup.
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), b"{corrupt".to_vec())
+        .await
+        .unwrap();
+    save_config(store.clone(), DATA_USAGE_OBJ_BACKUP_PATH.as_str(), serde_json::to_vec(&backup).unwrap())
+        .await
+        .unwrap();
+    invalidate_data_usage_snapshot_cache().await;
+
+    let allowed = [visible_hot.to_owned(), cold.to_owned()];
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[cold].objects_count, 1);
+    assert_eq!(view.usage.buckets_usage[cold].size, 1024);
+    assert!(!view.usage.buckets_usage.contains_key(visible_hot));
+    assert_eq!(
+        (view.observed_buckets[visible_hot].objects, view.observed_buckets[visible_hot].size),
+        (25, 250)
+    );
+    assert_eq!(view.observed_buckets[visible_hot].completed_at_millis(), Some(40_000));
+    assert!(!view.observed_buckets.contains_key(hidden_hot), "unauthorized bucket must stay hidden");
+    assert_eq!(view.unmeasured_buckets, vec![visible_hot.to_owned()]);
+    assert!(
+        view.initial_scan_progress.is_empty(),
+        "backup recovery must not enable initial scan progress"
+    );
+    assert_eq!(
+        (view.usage.objects_total_count, view.usage.objects_total_size),
+        (1, 1024),
+        "observed unmeasured bucket must not leak into measured totals"
+    );
+    let quota_snapshot = UsageSnapshot::new(backup, false);
+    assert_eq!(
+        quota_snapshot.bucket_usage_certification(visible_hot, visible_id),
+        BucketUsageStatus::Pending(BucketUsagePendingReason::BucketPending),
+        "observed unmeasured bucket must not grant quota certification"
+    );
+    assert_eq!(
+        quota_snapshot.bucket_usage_certification(cold, cold_id),
+        BucketUsageStatus::Certified(1024),
+        "certified bucket retains exact quota certification"
+    );
+    invalidate_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn strict_snapshot_prefers_newer_source_generation_over_frozen_completion_time() {
     use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
     use crate::config::com::save_config;
@@ -1091,7 +1184,7 @@ async fn stalled_admin_refresh_uses_only_a_still_valid_cached_generation() {
         load_admin_data_usage_snapshot_cached(store.clone())
             .await
             .expect("retain the original as-of"),
-        original
+        (original, None)
     );
     admin_data_usage_snapshot_cache()
         .write()
@@ -1107,4 +1200,353 @@ async fn stalled_admin_refresh_uses_only_a_still_valid_cached_generation() {
         .await
         .expect_err("a retired snapshot cannot be returned");
     assert!(matches!(err, Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut));
+}
+
+#[tokio::test]
+#[serial]
+async fn default_admin_usage_on_bootstrap_retains_prior_and_new_certified_buckets_alongside_mixed_observation() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+    use sha2::{Digest, Sha256};
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+
+    let cold_prior = "cold-prior-bucket";
+    let cold_new = "cold-new-bucket";
+    let hot_mixed = "hot-mixed-bucket";
+    let partial_unfinished = "partial-unfinished-bucket";
+    let mut incarnations = HashMap::new();
+    for name in [cold_prior, cold_new, hot_mixed, partial_unfinished] {
+        store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+        let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+        incarnations.insert(name.to_string(), id.to_string());
+    }
+
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let baseline = DataUsageInfo {
+        last_update: Some(t0),
+        scanner_epoch: Some(1),
+        usage_snapshot_initial_bootstrap: true,
+        usage_snapshot_bootstrap_pending: true,
+        usage_snapshot_initial_view_version: Some(1),
+        usage_snapshot_converged: Some(false),
+        ..Default::default()
+    };
+    assert!(baseline.has_usage_bootstrap_marker_shape());
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), serde_json::to_vec(&baseline).unwrap())
+        .await
+        .unwrap();
+
+    let mut sources = Vec::new();
+    for set in store.all_set_disks() {
+        let disks = &set.format.erasure.sets[set.set_index];
+        let mut digest = Sha256::new();
+        digest.update(set.format.id.as_bytes());
+        for disk in disks {
+            digest.update(disk.as_bytes());
+        }
+        sources.push(rustfs_data_usage::CertifiedBucketsSource {
+            pool_index: set.pool_index as u64,
+            set_index: set.set_index as u64,
+            layout: digest.finalize().into(),
+        });
+    }
+    sources.sort_by_key(|s| (s.pool_index, s.set_index));
+    let movement = store.scanner_durable_data_movement_generation().await.unwrap();
+
+    let mut prior_row = BucketUsageInfo {
+        bucket_incarnation: Some(incarnations[cold_prior].clone()),
+        objects_count: 4,
+        versions_count: 4,
+        size: 40,
+        ..Default::default()
+    };
+    prior_row.certify(BucketUsageCertification {
+        epoch: 1,
+        cycle: 1,
+        certified_at: t0 + Duration::from_secs(10),
+    });
+    let mut new_row = BucketUsageInfo {
+        bucket_incarnation: Some(incarnations[cold_new].clone()),
+        objects_count: 7,
+        versions_count: 7,
+        size: 70,
+        ..Default::default()
+    };
+    new_row.certify(BucketUsageCertification {
+        epoch: 1,
+        cycle: 2,
+        certified_at: t0 + Duration::from_secs(20),
+    });
+    let certified_sidecar = DataUsageInfo {
+        last_update: Some(t0 + Duration::from_secs(20)),
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(2),
+        buckets_count: 2,
+        bucket_sizes: HashMap::from([(cold_prior.into(), 40), (cold_new.into(), 70)]),
+        buckets_usage: HashMap::from([(cold_prior.into(), prior_row), (cold_new.into(), new_row)]),
+        objects_total_count: 11,
+        versions_total_count: 11,
+        objects_total_size: 110,
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: false,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(baseline.snapshot_identity()),
+        usage_snapshot_certified_buckets: Some(rustfs_data_usage::CertifiedBucketsScope {
+            version: 1,
+            baseline: baseline.snapshot_identity(),
+            baseline_initial_bootstrap: true,
+            baseline_bootstrap_pending: true,
+            baseline_rebuild_generation: None,
+            movement_generation: movement,
+            sources: sources.clone(),
+            bucket_incarnations: HashMap::from([
+                (cold_prior.into(), incarnations[cold_prior].clone()),
+                (cold_new.into(), incarnations[cold_new].clone()),
+            ]),
+        }),
+        ..Default::default()
+    };
+    assert!(certified_sidecar.is_certified_buckets_snapshot());
+    let certified_path = format!("buckets/{}", rustfs_data_usage::DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME);
+    save_config(store.clone(), &certified_path, serde_json::to_vec(&certified_sidecar).unwrap())
+        .await
+        .unwrap();
+
+    let completed_at = t0 + Duration::from_secs(25);
+    let plan_digest = [9u8; 32];
+    let set_states: Vec<DataUsageSnapshotSetState> = sources
+        .iter()
+        .map(|s| DataUsageSnapshotSetState {
+            pool_index: s.pool_index,
+            set_index: s.set_index,
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(2),
+            scan_plan_digest: Some(plan_digest),
+            complete: false,
+            tombstone: false,
+            observation_only: true,
+            segment_invalidation_proof: None,
+        })
+        .collect();
+    let mut observed = DataUsageInfo {
+        last_update: Some(completed_at),
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(2),
+        buckets_count: 1,
+        bucket_sizes: HashMap::from([(partial_unfinished.into(), 999)]),
+        buckets_usage: HashMap::from([(
+            partial_unfinished.into(),
+            BucketUsageInfo {
+                bucket_incarnation: Some(incarnations[partial_unfinished].clone()),
+                objects_count: 9,
+                size: 999,
+                ..Default::default()
+            },
+        )]),
+        objects_total_count: 9,
+        objects_total_size: 999,
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(baseline.snapshot_identity()),
+        usage_snapshot_set_states: set_states,
+        ..Default::default()
+    };
+    let mut hot_usage = BucketUsageInfo {
+        bucket_incarnation: Some(incarnations[hot_mixed].clone()),
+        objects_count: 25,
+        versions_count: 25,
+        size: 250,
+        ..Default::default()
+    };
+    hot_usage.mark_observed();
+    observed.usage_snapshot_bucket_observations.insert(
+        hot_mixed.to_string(),
+        DataUsageBucketObservation {
+            local_walk_started_at: None,
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: hot_usage,
+            snapshot_identity: observed.snapshot_identity(),
+            completed_at,
+            sources: sources
+                .iter()
+                .map(|s| DataUsageBucketObservationSource {
+                    pool_index: s.pool_index,
+                    set_index: s.set_index,
+                    bucket_incarnation: incarnations[hot_mixed].clone(),
+                    scanner_epoch: 1,
+                    scanner_cycle: 2,
+                    scan_plan_digest: plan_digest,
+                    started_plan: [2; 32],
+                    requested_plan: [3; 32],
+                    completed_at,
+                })
+                .collect(),
+        },
+    );
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    invalidate_data_usage_snapshot_cache().await;
+    let admin = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("default non-snapshot admin datausageinfo on bootstrap with both sidecars");
+    assert!(admin.usage_snapshot_admin_projection);
+    assert_eq!(
+        admin.buckets_usage[cold_prior].usage_value_state,
+        Some(BucketUsageValueState::Carried),
+        "prior-cycle certified bucket must be retained as Carried"
+    );
+    assert_eq!(admin.buckets_usage[cold_prior].size, 40);
+    assert_eq!(
+        admin.buckets_usage[cold_new].usage_value_state,
+        Some(BucketUsageValueState::Certified),
+        "newly certified cold bucket must remain Certified rather than downgraded to Observed"
+    );
+    assert_eq!(admin.buckets_usage[cold_new].size, 70);
+    assert_eq!(
+        admin.buckets_usage[hot_mixed].usage_value_state,
+        Some(BucketUsageValueState::Observed),
+        "all-source hot bucket observation should still project on default admin view"
+    );
+    assert_eq!(admin.buckets_usage[hot_mixed].size, 250);
+    assert!(
+        !admin.buckets_usage.contains_key(partial_unfinished),
+        "partial-set buckets_usage must never leak into bootstrap admin response"
+    );
+    assert_eq!(admin.objects_total_size, 40 + 70 + 250);
+
+    // An invalid/unvalidated companion observation claiming a newer cycle for a
+    // certified bucket must NEVER drop the certified row; and when the certified
+    // sidecar advances ahead of `observed` (cycle 3 vs cycle 2), the response
+    // reflects cycle 3 without cycle skew.
+    let mut bad_cold_usage = BucketUsageInfo {
+        bucket_incarnation: Some(incarnations[cold_prior].clone()),
+        objects_count: 99,
+        versions_count: 99,
+        size: 990,
+        ..Default::default()
+    };
+    bad_cold_usage.mark_observed();
+    observed.usage_snapshot_bucket_observations.insert(
+        cold_prior.to_string(),
+        DataUsageBucketObservation {
+            local_walk_started_at: None,
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: bad_cold_usage,
+            // Mismatched scan_plan_digest forces `matches_snapshot` rejection
+            // even though source cycle (99) > certified cycle (1).
+            snapshot_identity: observed.snapshot_identity(),
+            completed_at,
+            sources: sources
+                .iter()
+                .map(|s| DataUsageBucketObservationSource {
+                    pool_index: s.pool_index,
+                    set_index: s.set_index,
+                    bucket_incarnation: incarnations[cold_prior].clone(),
+                    scanner_epoch: 1,
+                    scanner_cycle: 99,
+                    scan_plan_digest: [0xAA; 32],
+                    started_plan: [2; 32],
+                    requested_plan: [3; 32],
+                    completed_at,
+                })
+                .collect(),
+        },
+    );
+    let mut newer_certified = certified_sidecar.clone();
+    newer_certified.scanner_cycle = Some(3);
+    newer_certified.last_update = Some(t0 + Duration::from_secs(30));
+    newer_certified
+        .buckets_usage
+        .get_mut(cold_new)
+        .unwrap()
+        .certify(BucketUsageCertification {
+            epoch: 1,
+            cycle: 3,
+            certified_at: t0 + Duration::from_secs(30),
+        });
+    assert!(newer_certified.is_certified_buckets_snapshot());
+    save_config(store.clone(), &certified_path, serde_json::to_vec(&newer_certified).unwrap())
+        .await
+        .unwrap();
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).unwrap(),
+    )
+    .await
+    .unwrap();
+    invalidate_admin_data_usage_snapshot_cache().await;
+    let skewed_admin = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("bootstrap merge with invalid companion and newer certified cycle");
+    assert_eq!(skewed_admin.scanner_cycle, Some(3), "certified sidecar cycle must not regress");
+    assert_eq!(
+        skewed_admin.buckets_usage[cold_prior].size, 40,
+        "invalid companion observation must never cause certified bucket to vanish"
+    );
+    assert_eq!(
+        skewed_admin.buckets_usage[cold_prior].usage_value_state,
+        Some(BucketUsageValueState::Carried)
+    );
+    assert_eq!(
+        skewed_admin.buckets_usage[cold_new].usage_value_state,
+        Some(BucketUsageValueState::Certified)
+    );
+    assert_eq!(skewed_admin.buckets_usage[hot_mixed].size, 250);
+
+    let quota_loaded = load_data_usage_from_backend_with_baseline(store.clone())
+        .await
+        .expect("quota baseline load");
+    assert!(
+        quota_loaded.degraded_baseline.is_empty(),
+        "observation_only / partial-set observed snapshot must never backfill degraded quota baseline"
+    );
+
+    // Non-bootstrap partial snapshot carrying a certified/carried row must still
+    // receive single-node authoritative memory overlay updates.
+    let mut non_bootstrap_partial = companion_snapshot(cold_prior, uuid::Uuid::parse_str(&incarnations[cold_prior]).unwrap());
+    non_bootstrap_partial.usage_snapshot_bucket_observations.clear();
+    non_bootstrap_partial.usage_snapshot_complete = false;
+    non_bootstrap_partial.usage_snapshot_partial = true;
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&non_bootstrap_partial).unwrap(),
+    )
+    .await
+    .unwrap();
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&DataUsageInfo::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut overlay_row = non_bootstrap_partial.buckets_usage[cold_prior].clone();
+    overlay_row.size = 777;
+    replace_bucket_usage_memory_from_authoritative(cold_prior, overlay_row, t0 + Duration::from_secs(120)).await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+    let overlaid = load_admin_data_usage_with_memory_overlay(store)
+        .await
+        .expect("non-bootstrap partial snapshot with memory overlay");
+    assert_eq!(
+        overlaid.buckets_usage[cold_prior].size, 777,
+        "non-bootstrap partial snapshot carrying certified rows must not suppress single-node memory overlay"
+    );
+
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
 }
