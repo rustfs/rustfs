@@ -3488,6 +3488,10 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                     None,
                 )
                 .expect("create paused text scheduler");
+                let directory_runtime = fixture.app.vector_bucket_directory_runtime();
+                let retirement_wakeup = directory_runtime.bucket_retirement_notified();
+                tokio::pin!(retirement_wakeup);
+                retirement_wakeup.as_mut().enable();
                 for _ in 0..12 {
                     paused_text_scheduler
                         .run_pass(&token, Instant::now() + Duration::from_secs(30))
@@ -3515,8 +3519,12 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                     "superseded RetryScheduled optimization job must resolve to Succeeded even during active TextBuild"
                 );
                 assert!(resolved_superseded_ann.job().result_ref().is_some());
+                timeout(Duration::from_secs(1), retirement_wakeup)
+                    .await
+                    .expect("finalizing superseded RetryScheduled optimization job on claim must notify bucket retirement");
 
-                // Now complete TextBuild and verify optimization resumes cleanly once TextBuild reaches ACTIVE!
+                // Now complete TextBuild and verify optimization resumes cleanly once TextBuild reaches ACTIVE,
+                // compacting multi-fragment + deleted full-text data while preserving the full-text index!
                 timeout(Duration::from_secs(60), async {
                     loop {
                         let entry = read_entry().await;
@@ -3533,6 +3541,43 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                 })
                 .await
                 .expect("TextBuild completion timed out");
+
+                // Write 3 new fragments with active full-text `body` terms plus a deletion vector so
+                // post-TextBuild `Compaction` executes a real `ReserveFragments` + `Rewrite` commit
+                // across both backfilled ("aurora document ...") and freshly ingested ("quasar beacon ...") rows.
+                for (frag_key, frag_vec, frag_body) in [
+                    ("quasar-keep-0", [205.0_f32, 0.25, 0.25, 0.5], "quasar compaction beacon alpha"),
+                    ("quasar-keep-1", [206.0_f32, 0.25, 0.25, 0.5], "quasar compaction beacon beta"),
+                    ("quasar-del-0", [207.0_f32, 0.25, 0.25, 0.5], "quasar compaction beacon deleted"),
+                ] {
+                    fixture
+                        .execute(Request::PutVectors(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket_name,
+                                "indexName": index_name,
+                                "vectors": [{
+                                    "key": frag_key,
+                                    "data": { "float32": frag_vec },
+                                    "metadata": { "rev": "post-text", "body": frag_body }
+                                }]
+                            }))
+                            .expect("post-text fragment put req"),
+                        ))
+                        .await
+                        .expect("post-text fragment put");
+                }
+                fixture
+                    .execute(Request::DeleteVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "keys": ["quasar-del-0"]
+                        }))
+                        .expect("post-text delete req"),
+                    ))
+                    .await
+                    .expect("post-text delete");
+                let pre_post_text_compact_gen = read_entry().await.head().generation().get();
 
                 timeout(Duration::from_secs(60), async {
                     loop {
@@ -3559,6 +3604,11 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                     count_opt_jobs().await > opt_jobs_before_text,
                     "AnnBuild/Compaction must resume automatically once TextBuild becomes ACTIVE"
                 );
+                let post_compact_entry = read_entry().await;
+                assert!(
+                    post_compact_entry.head().generation().get() > pre_post_text_compact_gen,
+                    "post-TextBuild multi-fragment Compaction must commit a new dataset version"
+                );
                 let converged_jobs = list_jobs().await;
                 for j in &converged_jobs {
                     if *j.job().attempt() > 0 {
@@ -3574,6 +3624,126 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                         assert!(j.job().result_ref().is_some());
                     }
                 }
+                assert!(
+                    diagnostics.snapshot().maintenance.iter().any(|r| {
+                        r.task_kind == crate::table_catalog::VectorMaintenanceTaskType::Compaction
+                            && r.outcome == crate::table_catalog::VectorMaintenanceTaskOutcome::Completed
+                            && r.completed_batches >= 1
+                            && r.base_generation.is_some_and(|g| g >= pre_post_text_compact_gen)
+                            && r.published_generation.is_some_and(|g| g > pre_post_text_compact_gen)
+                    }),
+                    "post-TextBuild Compaction must execute a real multi-fragment publication"
+                );
+
+                // Verify GetIndex and full-text / hybrid QueryVectors on the committed post-compaction dataset version!
+                let Response::GetIndex(post_compact_info) = fixture
+                    .execute(Request::GetIndex(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name
+                        }))
+                        .expect("post-compaction GetIndex req"),
+                    ))
+                    .await
+                    .expect("post-compaction GetIndex")
+                else {
+                    panic!("expected GetIndex response");
+                };
+                let text_cfgs = &post_compact_info
+                    .index
+                    .metadata_configuration
+                    .as_ref()
+                    .expect("post-compaction metadataConfiguration")
+                    .text_search_configurations;
+                assert_eq!(text_cfgs.len(), 1);
+                assert_eq!(text_cfgs[0].metadata_key, "body");
+                assert_eq!(text_cfgs[0].status.as_deref(), Some("ACTIVE"));
+
+                let Response::QueryVectors(ft_new) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 10,
+                            "queryTexts": [{ "metadataKey": "body", "text": "quasar compaction beacon" }],
+                            "returnScores": true,
+                            "returnMetadata": true
+                        }))
+                        .expect("post-compaction pure full-text query req"),
+                    ))
+                    .await
+                    .expect("post-compaction pure full-text query")
+                else {
+                    panic!("expected QueryVectors response");
+                };
+                let ft_new_keys: BTreeSet<_> = ft_new.vectors.iter().map(|v| v.key.as_str()).collect();
+                assert_eq!(
+                    ft_new_keys,
+                    BTreeSet::from(["quasar-keep-0", "quasar-keep-1"]),
+                    "compaction must preserve live full-text terms and purge deleted rows"
+                );
+                for hit in &ft_new.vectors {
+                    let scores = hit.scores.as_ref().expect("full-text scores must be present");
+                    assert_eq!(scores.bm25_scores.len(), 1);
+                    assert_eq!(scores.bm25_scores[0].metadata_key, "body");
+                    assert!(scores.bm25_scores[0].score > 0.0);
+                    assert_eq!(hit.metadata.as_ref().expect("full-text metadata")["rev"], "post-text");
+                }
+
+                let Response::QueryVectors(ft_backfilled) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 10,
+                            "queryTexts": [{ "metadataKey": "body", "text": "aurora document" }],
+                            "returnScores": true
+                        }))
+                        .expect("post-compaction backfilled full-text query req"),
+                    ))
+                    .await
+                    .expect("post-compaction backfilled full-text query")
+                else {
+                    panic!("expected QueryVectors response");
+                };
+                assert_eq!(
+                    ft_backfilled.vectors.len(),
+                    10,
+                    "compaction must preserve historical backfilled full-text rows"
+                );
+                assert!(
+                    ft_backfilled
+                        .vectors
+                        .iter()
+                        .all(|v| v.scores.as_ref().is_some_and(|s| s.bm25_scores[0].score > 0.0))
+                );
+
+                let Response::QueryVectors(hybrid_post_compact) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 5,
+                            "queryVector": { "float32": [205.0, 0.25, 0.25, 0.5] },
+                            "queryTexts": [{ "metadataKey": "body", "text": "quasar beacon alpha" }],
+                            "returnScores": true,
+                            "returnDistance": true
+                        }))
+                        .expect("post-compaction hybrid query req"),
+                    ))
+                    .await
+                    .expect("post-compaction hybrid query")
+                else {
+                    panic!("expected hybrid QueryVectors response");
+                };
+                assert_eq!(hybrid_post_compact.vectors[0].key, "quasar-keep-0");
+                let top_scores = hybrid_post_compact.vectors[0]
+                    .scores
+                    .as_ref()
+                    .expect("hybrid scores after compaction");
+                assert!(top_scores.fused.is_some_and(|f| f > 0.0));
+                assert!(top_scores.vector_distance.is_some());
+                assert!(!top_scores.bm25_scores.is_empty());
 
                 // Verify foreground latency distribution and background resource budget peaks!
                 fg_latencies_us.sort_unstable();

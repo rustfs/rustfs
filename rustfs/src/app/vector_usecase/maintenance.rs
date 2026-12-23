@@ -691,6 +691,9 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
                 | crate::table_catalog::VectorMaintenanceKind::DeleteRecovery
                 | crate::table_catalog::VectorMaintenanceKind::CommitRecovery
                 | crate::table_catalog::VectorMaintenanceKind::CreateRecovery
+                | crate::table_catalog::VectorMaintenanceKind::AnnBuild
+                | crate::table_catalog::VectorMaintenanceKind::Compaction
+                | crate::table_catalog::VectorMaintenanceKind::TextBuild
         ) {
             self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
         }

@@ -980,6 +980,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
         let mut can_retry = initial_kind == Some(VectorMaintenanceKind::TextBuild);
         let mut observed_no_work = false;
         let mut durable_state: Option<VectorMaintenanceJobState> = None;
+        let mut claim_finalized_state: Option<VectorMaintenanceJobState> = None;
         let mut durable_failure: Option<VectorMaintenanceFailureCode> = None;
         let mut unknown_reason: Option<VectorMaintenanceFailureCode> = None;
         let VectorMaintenanceExecutionContext {
@@ -1029,6 +1030,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
                 }
                 source.authorize_preparation(&identity, &resource).await?;
             }
+            let pre_claim_state = *snapshot.job().state();
             let condition = VectorMaintenanceClaimCondition::from_snapshot(&snapshot, observed);
             control.check_admission()?;
             source.check_admission(&identity).await?;
@@ -1040,7 +1042,11 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             {
                 Ok(VectorMaintenanceClaimOutcome::Acquired(work)) => *work,
                 Ok(VectorMaintenanceClaimOutcome::Replay(snapshot)) => {
-                    return Ok(VectorMaintenanceWorkerResult::Replay(*snapshot.job().state()));
+                    let replayed_state = *snapshot.job().state();
+                    if pre_claim_state != replayed_state {
+                        claim_finalized_state = Some(replayed_state);
+                    }
+                    return Ok(VectorMaintenanceWorkerResult::Replay(replayed_state));
                 }
                 Ok(VectorMaintenanceClaimOutcome::NotEligible(reason)) => {
                     return Ok(VectorMaintenanceWorkerResult::Skipped(reason));
@@ -1290,7 +1296,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             failure_code,
         );
         let _ = executor;
-        (result, executed_kind.zip(durable_state))
+        (result, executed_kind.zip(durable_state.or(claim_finalized_state)))
     })
 }
 

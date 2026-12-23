@@ -183,16 +183,18 @@ pub enum DatasetError {
 impl DatasetError {
     pub fn is_definite_conflict(&self) -> bool {
         let root: &(dyn std::error::Error + 'static) = self;
-        matches!(self, Self::Engine(lance_core::Error::CommitConflict { .. }))
-            || std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
-                matches!(
-                    cause.downcast_ref::<LanceManifestError>(),
-                    Some(
-                        LanceManifestError::ExpectedHeadConflict
-                            | LanceManifestError::Catalog(crate::table_catalog::TableCatalogStoreError::Conflict(_))
-                    )
+        matches!(
+            self,
+            Self::Engine(lance_core::Error::CommitConflict { .. } | lance_core::Error::RetryableCommitConflict { .. })
+        ) || std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
+            matches!(
+                cause.downcast_ref::<LanceManifestError>(),
+                Some(
+                    LanceManifestError::ExpectedHeadConflict
+                        | LanceManifestError::Catalog(crate::table_catalog::TableCatalogStoreError::Conflict(_))
                 )
-            })
+            )
+        })
     }
 }
 
