@@ -1296,7 +1296,7 @@ impl DefaultObjectUsecase {
                 })
                 .collect::<Vec<_>>();
             let notify_bucket = bucket.clone();
-            spawn_background_with_context(Some(request_context), async move {
+            spawn_delivery_with_context(Some(request_context), async move {
                 let _activity_guard = DeleteTailActivityGuard::new(DeleteTailStage::Notify);
                 for res in delete_results {
                     if !res.emit_side_effects {

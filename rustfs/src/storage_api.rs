@@ -190,6 +190,9 @@ pub(crate) mod server {
             }
         }
 
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::ecstore_event::send_event;
+        pub(crate) use crate::storage::storage_api::helper_consumer::spawn_delivery;
         pub(crate) use crate::storage::storage_api::{
             EventArgs, StorageObjectInfo, read_existing_server_config_no_lock, register_event_dispatch_hook,
             with_server_config_read_lock,
@@ -500,6 +503,7 @@ pub(crate) mod startup {
     }
 
     pub(crate) mod shutdown {
+        pub(crate) use crate::storage::storage_api::helper_consumer::drain_background_deliveries;
         pub(crate) use crate::storage::storage_api::{
             mark_get_metadata_read_version_coalescing_service_ready, shutdown_background_monitors, shutdown_background_services,
             store_compression_total_in_backend, wait_for_detached_mutations,
