@@ -603,6 +603,7 @@ impl Admission {
             .server_extensions()
             .get::<ClaimedHead>()
             .ok_or_else(|| handler_error(s3_error!(InternalError, "the claimed request head was not attached")))?;
+        super::compatibility::observe(context, Some(head.uri.path()));
         let signed = request.identity.is_some() && !head.repeated_authorization;
         self.router
             .admit(&head.method, &head.uri, &head.headers, signed)
