@@ -138,6 +138,11 @@ impl BackfillState {
     pub fn is_active(self) -> bool {
         matches!(self, BackfillState::Pending | BackfillState::Running)
     }
+
+    /// Whether an admin cancel should transition the checkpoint to `Cancelled`.
+    pub fn is_cancellable(self) -> bool {
+        matches!(self, BackfillState::Pending | BackfillState::Running | BackfillState::Paused)
+    }
 }
 
 impl fmt::Display for BackfillState {
@@ -924,7 +929,7 @@ impl BackfillRunner {
                 let Some(stored) = decode_checkpoint_raw(fence.read_raw().await?)? else {
                     return Err(BackfillError::NotFound(bucket.to_string()));
                 };
-                if !stored.checkpoint.state.is_active() {
+                if !stored.checkpoint.state.is_cancellable() {
                     return Ok(stored.checkpoint);
                 }
                 let mut checkpoint = stored.checkpoint;
@@ -2660,5 +2665,29 @@ mod tests {
             .expect("read checkpoint")
             .expect("checkpoint exists");
         assert_eq!(stored.checkpoint.job_id, checkpoint.job_id);
+    }
+
+    #[tokio::test]
+    async fn cancel_transitions_paused_backfill_checkpoint_to_cancelled() {
+        let bucket = "backfill-cancel-paused";
+        let context = MockContext::new(5, 1000);
+        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let mut paused = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_700_000_000), "node-a", ts(1_700_000_000));
+        paused.state = BackfillState::Paused;
+        write_checkpoint(&store, bucket, context.incarnation_id(), &paused, None)
+            .await
+            .expect("seed paused checkpoint");
+
+        let cancelled = runner.cancel(bucket).await.expect("cancelling a paused job must succeed");
+        assert_eq!(
+            cancelled.state,
+            BackfillState::Cancelled,
+            "cancel must transition a Paused backfill job to Cancelled"
+        );
+        let stored = read_checkpoint(store.as_ref(), bucket)
+            .await
+            .expect("read cancelled checkpoint")
+            .expect("checkpoint exists");
+        assert_eq!(stored.checkpoint.state, BackfillState::Cancelled);
     }
 }

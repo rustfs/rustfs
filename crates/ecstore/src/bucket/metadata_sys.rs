@@ -419,17 +419,36 @@ pub fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, 
         // On large clusters (>= 16 nodes), avoid an O(N^2) distributed lock + O(N*D)
         // all-set stat_volume storm when peers that have never cached `bucket` receive
         // a broadcast reload (e.g. CreateBucket): clear negative/validation caches so
-        // the peer lazily loads authoritative metadata on its first request for `bucket`.
+        // the peer lazily loads authoritative metadata on its first request for `bucket`,
+        // while reading the persisted metadata blob directly to sync local write-path
+        // overrides (durability / ETag) without populating `metadata_map`.
         if api.endpoints().get_nodes().len() >= 16 {
             let sys = bucket_metadata_sys_of(&api.ctx)?;
             let sys = sys.read().await.clone();
             let is_cached = sys.metadata_map.read().await.contains_key(bucket);
             if !is_cached {
+                let reload_epoch = sys.advance_override_publish_epoch(bucket);
                 sys.revoke_pending_bucket_creation(bucket).await;
                 sys.missing_buckets.invalidate(bucket).await;
                 sys.fabricated_metadata.write().await.remove(bucket);
                 api.ctx.bucket_validation_caches.invalidate(bucket);
-                return Ok(());
+                let (metadata, persisted) = load_bucket_metadata_parse_with_presence(Arc::clone(&api), bucket, false).await?;
+                #[cfg(test)]
+                sys.maybe_pause_uncached_reload_before_publish(bucket, reload_epoch).await;
+                let publish_lock = sys.metadata_publish_lock(bucket);
+                let _publish_guard = publish_lock.lock().await;
+                if sys.override_publish_epoch(bucket) != Some(reload_epoch) {
+                    // A newer reload, cached publish, or bucket removal superseded this read.
+                    return Ok(());
+                }
+                if !sys.metadata_map.read().await.contains_key(bucket) {
+                    if persisted {
+                        sync_bucket_overrides(bucket, &metadata);
+                    } else {
+                        clear_bucket_overrides(bucket);
+                    }
+                    return Ok(());
+                }
             }
         }
         let namespace_lock = api.new_ns_lock(bucket, bucket).await?;
@@ -714,6 +733,17 @@ pub(crate) fn find_bucket_incarnation_id_in<'a>(
     })
 }
 
+pub(crate) fn find_live_bucket_incarnation_id_in<'a>(
+    ctx: &'a crate::runtime::instance::InstanceContext,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<Option<Uuid>>> {
+    Box::pin(async move {
+        let sys = bucket_metadata_sys_of(ctx)?;
+        let sys = sys.read().await.clone();
+        sys.find_live_bucket_incarnation_id_from_disk(bucket).await
+    })
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DataMovementBucketConfigs {
     pub(crate) bucket_incarnation_id: Option<Uuid>,
@@ -901,6 +931,20 @@ pub(crate) fn commit_bucket_metadata_in(
         let sys = bucket_metadata_sys_of(ctx)?;
         let lock = sys.read().await;
         lock.commit_bucket_metadata(bm).await
+    })
+}
+
+pub(crate) fn set_vector_bucket_retiring_state_in<'a>(
+    ctx: &'a crate::runtime::instance::InstanceContext,
+    expected_store_id: Uuid,
+    identity: &'a crate::storage_api_contracts::bucket::BucketHandle,
+    retiring: bool,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let sys = bucket_metadata_sys_of(ctx)?;
+        let lock = sys.read().await.clone();
+        lock.set_vector_bucket_retiring_state(expected_store_id, identity, retiring)
+            .await
     })
 }
 
@@ -3130,6 +3174,15 @@ impl PendingBucketCreationProof {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct UncachedReloadPause {
+    bucket: String,
+    epoch: u64,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BucketMetadataSys {
     metadata_map: Arc<RwLock<HashMap<String, Arc<BucketMetadata>>>>,
@@ -3142,6 +3195,13 @@ pub struct BucketMetadataSys {
     /// Serializes metadata-map commits and their derived cache updates for one
     /// bucket. Namespace locks, when present, are acquired before this lock.
     metadata_publish_locks: Arc<MetadataPublishLockRegistry>,
+    /// Monotonic publication fence per bucket so delayed uncached reloads on
+    /// 16+ node clusters cannot overwrite newer durability/ETag overrides or
+    /// resurrect overrides cleared by a concurrent bucket deletion.
+    next_override_publish_epoch: Arc<std::sync::atomic::AtomicU64>,
+    override_publish_epochs: Arc<StdMutex<HashMap<String, u64>>>,
+    #[cfg(test)]
+    uncached_reload_pause: Arc<StdMutex<Option<UncachedReloadPause>>>,
     /// Deduplicates concurrent lazy loads of one bucket's metadata, so N
     /// simultaneous cache misses issue a single disk read instead of N.
     ///
@@ -3206,6 +3266,10 @@ impl BucketMetadataSys {
             metadata_publish_locks: Arc::new(MetadataPublishLockRegistry {
                 locks: StdMutex::new(HashMap::new()),
             }),
+            next_override_publish_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            override_publish_epochs: Arc::new(StdMutex::new(HashMap::new())),
+            #[cfg(test)]
+            uncached_reload_pause: Arc::new(StdMutex::new(None)),
             lazy_load_locks: Arc::new(MetadataPublishLockRegistry {
                 locks: StdMutex::new(HashMap::new()),
             }),
@@ -3242,6 +3306,57 @@ impl BucketMetadataSys {
     pub(crate) fn object_store(&self) -> Arc<ECStore> {
         self.object_store_if_live()
             .expect("bucket metadata object store should still be live")
+    }
+
+    fn advance_override_publish_epoch(&self, bucket: &str) -> u64 {
+        let epoch = self
+            .next_override_publish_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let mut epochs = self
+            .override_publish_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        epochs.insert(bucket.to_owned(), epoch);
+        epoch
+    }
+
+    fn clear_override_publish_epoch(&self, bucket: &str) -> bool {
+        let mut epochs = self
+            .override_publish_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        epochs.remove(bucket).is_some()
+    }
+
+    fn override_publish_epoch(&self, bucket: &str) -> Option<u64> {
+        let epochs = self
+            .override_publish_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        epochs.get(bucket).copied()
+    }
+
+    #[cfg(test)]
+    async fn maybe_pause_uncached_reload_before_publish(&self, bucket: &str, epoch: u64) {
+        let latch = {
+            let mut guard = self
+                .uncached_reload_pause
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|pause| pause.bucket == bucket && pause.epoch == epoch)
+            {
+                guard.take().map(|pause| (pause.entered, pause.release))
+            } else {
+                None
+            }
+        };
+        if let Some((entered, release)) = latch {
+            entered.notify_one();
+            release.notified().await;
+        }
     }
 
     pub(crate) async fn pending_bucket_creation(&self, bucket: &str) -> Option<PendingBucketCreationProof> {
@@ -3534,10 +3649,11 @@ impl BucketMetadataSys {
                 let _publish_guard = self
                     .lock_metadata_publish(bucket, namespace_guard, "stale bucket metadata removal")
                     .await?;
+                let had_override_epoch = self.clear_override_publish_epoch(bucket);
                 let removed = self.metadata_map.write().await.remove(bucket).is_some();
                 self.fabricated_metadata.write().await.remove(bucket);
                 self.missing_buckets.insert(bucket.to_string(), ()).await;
-                if removed {
+                if removed || had_override_epoch {
                     BucketTargetSys::get().delete(bucket).await;
                     clear_bucket_overrides(bucket);
                     clear_application_configs(bucket);
@@ -3573,6 +3689,7 @@ impl BucketMetadataSys {
                 let _publish_guard = self
                     .lock_metadata_publish(bucket, namespace_guard, "initial bucket metadata publish")
                     .await?;
+                self.advance_override_publish_epoch(bucket);
                 self.metadata_map.write().await.insert(bucket.to_string(), Arc::clone(&bm));
                 self.fabricated_metadata.write().await.remove(bucket);
                 self.missing_buckets.invalidate(bucket).await;
@@ -3619,11 +3736,12 @@ impl BucketMetadataSys {
             if !unchanged {
                 return Ok(false);
             }
+            let had_override_epoch = self.clear_override_publish_epoch(bucket);
             let removed = map.remove(bucket).is_some();
             drop(map);
             self.fabricated_metadata.write().await.insert(bucket.to_string());
             self.missing_buckets.invalidate(bucket).await;
-            if removed {
+            if removed || had_override_epoch {
                 BucketTargetSys::get().delete(bucket).await;
                 clear_bucket_overrides(bucket);
                 clear_application_configs(bucket);
@@ -3643,6 +3761,7 @@ impl BucketMetadataSys {
         if !unchanged {
             return Ok(false);
         }
+        self.advance_override_publish_epoch(bucket);
         map.insert(bucket.to_string(), Arc::clone(&metadata));
         drop(map);
         self.fabricated_metadata.write().await.remove(bucket);
@@ -3677,6 +3796,7 @@ impl BucketMetadataSys {
             if !is_meta_bucketname(&bucket) {
                 let publish_lock = self.metadata_publish_lock(&bucket);
                 let _publish_guard = publish_lock.lock().await;
+                self.advance_override_publish_epoch(&bucket);
                 let mut map = self.metadata_map.write().await;
                 map.insert(bucket.clone(), bm.clone());
                 drop(map);
@@ -3702,13 +3822,14 @@ impl BucketMetadataSys {
             self.revoke_pending_bucket_creation(bucket).await;
             let publish_lock = self.metadata_publish_lock(bucket);
             let _publish_guard = publish_lock.lock().await;
+            let had_override_epoch = self.clear_override_publish_epoch(bucket);
             let mut map = self.metadata_map.write().await;
             let removed = map.remove(bucket).is_some();
             drop(map);
             let removed_fabricated = self.fabricated_metadata.write().await.remove(bucket);
             self.missing_buckets.insert(bucket.to_string(), ()).await;
             super::config_parse_mode::forget_bucket_config_parse_state(bucket);
-            if removed {
+            if removed || had_override_epoch {
                 BucketTargetSys::get().delete(bucket).await;
                 clear_bucket_overrides(bucket);
                 clear_application_configs(bucket);
@@ -3951,6 +4072,46 @@ impl BucketMetadataSys {
         Ok(())
     }
 
+    async fn set_vector_bucket_retiring_state(
+        &self,
+        expected_store_id: Uuid,
+        identity: &crate::storage_api_contracts::bucket::BucketHandle,
+        retiring: bool,
+    ) -> Result<()> {
+        if identity.kind() != crate::storage_api_contracts::bucket::BucketKind::Vector {
+            return Err(Error::PreconditionFailed);
+        }
+        let store = self.object_store_if_live().ok_or(Error::PreconditionFailed)?;
+        if store.id != expected_store_id {
+            return Err(Error::PreconditionFailed);
+        }
+        let bucket = identity.storage_bucket_id().as_str();
+        let (mut bm, persisted) = super::metadata::load_bucket_metadata_parse_with_presence(store.clone(), bucket, true).await?;
+        if !persisted {
+            if retiring && super::retirement::is_retired(store.clone(), bucket, identity.incarnation().as_uuid()).await? {
+                return Ok(());
+            }
+            return if retiring { Err(Error::ConfigNotFound) } else { Ok(()) };
+        }
+        bm.validate_managed_bucket_delete_identity(identity)?;
+        bm.validate_managed_authoritative_configs()?;
+        let desired_committed = !retiring;
+        if bm.bucket_retirement_committed == retiring
+            && bm.bucket_creation_committed == desired_committed
+            && bm.bucket_creation_commit_record_present
+        {
+            return Ok(());
+        }
+        self.revoke_pending_bucket_creation(bucket).await;
+        bm.bucket_retirement_committed = retiring;
+        bm.bucket_creation_committed = desired_committed;
+        bm.bucket_creation_commit_record_present = true;
+        bm.bucket_incarnation_sidecar = true;
+        bm.save_with_store_committed(store).await?;
+        self.set(bm.name.clone(), Arc::new(bm)).await;
+        Ok(())
+    }
+
     async fn bucket_names(&self) -> Vec<String> {
         let mut names = self.metadata_map.read().await.keys().cloned().collect::<HashSet<_>>();
         names.extend(self.fabricated_metadata.read().await.iter().cloned());
@@ -4049,6 +4210,11 @@ impl BucketMetadataSys {
             }
         }
         Err(Error::other("bucket metadata changed repeatedly during reload"))
+    }
+
+    pub(crate) async fn is_missing_bucket(&self, bucket: &str) -> bool {
+        self.missing_buckets.get(bucket).await.is_some()
+            || (!self.metadata_map.read().await.contains_key(bucket) && !self.fabricated_metadata.read().await.contains(bucket))
     }
 
     pub async fn get_config(&self, bucket: &str) -> Result<(Arc<BucketMetadata>, bool)> {
@@ -4151,6 +4317,7 @@ impl BucketMetadataSys {
                 if let Some(current) = map.get(bucket) {
                     return Ok((Arc::clone(current), true));
                 }
+                self.advance_override_publish_epoch(bucket);
                 map.insert(bucket.to_string(), bm.clone());
                 drop(map);
                 self.fabricated_metadata.write().await.remove(bucket);
@@ -4170,9 +4337,13 @@ impl BucketMetadataSys {
                     return Ok((current, true));
                 }
                 if exists {
+                    self.advance_override_publish_epoch(bucket);
                     self.fabricated_metadata.write().await.insert(bucket.to_string());
                     self.missing_buckets.invalidate(bucket).await;
                 } else {
+                    if self.clear_override_publish_epoch(bucket) {
+                        clear_bucket_overrides(bucket);
+                    }
                     self.fabricated_metadata.write().await.remove(bucket);
                     self.missing_buckets.insert(bucket.to_string(), ()).await;
                 }
@@ -4404,6 +4575,35 @@ impl BucketMetadataSys {
             )
             .await?;
             self.find_bucket_incarnation_id_under_transaction_lock(bucket, &_transaction_guard)
+                .await
+        })
+    }
+
+    fn find_live_bucket_incarnation_id_from_disk<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<Option<Uuid>>> {
+        Box::pin(async move {
+            if is_meta_bucketname(bucket) {
+                return Err(Error::BucketNotFound(bucket.to_string()));
+            }
+            let transaction_guard = acquire_metadata_transaction_guard(
+                self.object_store(),
+                bucket,
+                "bucket_incarnation_disk_read",
+                rustfs_lock::LockType::Shared,
+            )
+            .await?;
+            await_bucket_namespace_operation(Some(&transaction_guard), bucket, "bucket live existence disk read", async {
+                match self
+                    .object_store()
+                    .get_bucket_info_from_sets(bucket, &crate::storage_api_contracts::bucket::BucketOptions::default())
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_err_strict_volume_not_found(&err) => Err(Error::BucketNotFound(bucket.to_string())),
+                    Err(err) => Err(err),
+                }
+            })
+            .await?;
+            self.find_bucket_incarnation_id_under_transaction_lock(bucket, &transaction_guard)
                 .await
         })
     }
@@ -4886,6 +5086,7 @@ impl BucketMetadataSys {
         let _publish_guard = self
             .lock_metadata_publish(bucket, &namespace_guard, "legacy bucket metadata publish")
             .await?;
+        self.advance_override_publish_epoch(bucket);
         self.metadata_map
             .write()
             .await
@@ -5178,6 +5379,7 @@ impl BucketMetadataSys {
             if persisted
                 && (metadata.lock_enabled || metadata.bucket_kind()? == crate::storage_api_contracts::bucket::BucketKind::Vector)
                 && !metadata.bucket_creation_committed
+                && !metadata.bucket_retirement_committed
             {
                 return Err(Error::ErasureWriteQuorum);
             }
@@ -10031,6 +10233,298 @@ mod tests {
         assert_eq!(
             max_staggered,
             BUCKET_METADATA_REFRESH_INTERVAL + Duration::from_secs(BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn large_cluster_uncached_peer_reload_syncs_and_clears_bucket_overrides() {
+        use crate::bucket::etag::bucket_uses_xxh3_etag;
+        use crate::disk::endpoint::Endpoint;
+        use crate::disk::local::{DurabilityMode, bucket_durability};
+        use crate::layout::endpoints::{EndpointServerPools, Endpoints, PoolEndpoints};
+        use crate::runtime::global::GLOBAL_OBJECT_API;
+
+        struct GlobalStoreRestoreGuard {
+            previous: Option<Arc<ECStore>>,
+            bucket: String,
+        }
+        impl Drop for GlobalStoreRestoreGuard {
+            fn drop(&mut self) {
+                GLOBAL_OBJECT_API.store(self.previous.take());
+                clear_bucket_overrides(&self.bucket);
+            }
+        }
+
+        let (_dirs, store) = test_support::isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+
+        let bucket = format!("large-cluster-override-{}", Uuid::new_v4().simple());
+        let _restore = GlobalStoreRestoreGuard {
+            previous: GLOBAL_OBJECT_API.swap(Some(Arc::clone(&store))),
+            bucket: bucket.clone(),
+        };
+
+        store
+            .make_bucket(&bucket, &crate::storage_api_contracts::bucket::MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::bucket::metadata::BUCKET_DURABILITY_CONFIG,
+                br#"{"mode":"strict"}"#.to_vec(),
+            )
+            .await
+            .expect("persist strict durability");
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::bucket::metadata::BUCKET_ETAG_CONFIG,
+                br#"{"algorithm":"xxh3"}"#.to_vec(),
+            )
+            .await
+            .expect("persist xxh3 etag");
+
+        // Configure a 16-node endpoint topology so reload_bucket_metadata takes the >=16-node path.
+        let mut sixteen_endpoints = Vec::with_capacity(16);
+        for node_idx in 0..16 {
+            let mut ep = Endpoint::try_from(format!("http://node-{node_idx}:9000/data0").as_str()).expect("valid endpoint");
+            ep.set_pool_index(0);
+            ep.set_set_index(0);
+            ep.set_disk_index(node_idx);
+            sixteen_endpoints.push(ep);
+        }
+        let sixteen_pools = EndpointServerPools(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 16,
+            endpoints: Endpoints::from(sixteen_endpoints),
+            cmd_line: "large-cluster-override-test".to_string(),
+            platform: "test".to_string(),
+        }]);
+        store.ctx.replace_endpoints(sixteen_pools);
+        assert_eq!(store.endpoints().get_nodes().len(), 16);
+
+        // Simulate an uncached peer that never cached `bucket` in metadata_map.
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("scoped metadata sys");
+        sys.read().await.remove(&bucket).await;
+        clear_bucket_overrides(&bucket);
+        assert_eq!(bucket_durability::lookup(&bucket), None);
+        assert!(!bucket_uses_xxh3_etag(&bucket));
+        assert!(!sys.read().await.metadata_map.read().await.contains_key(&bucket));
+
+        reload_bucket_metadata(Arc::clone(&store), &bucket)
+            .await
+            .expect("large-cluster uncached peer reload should succeed");
+
+        assert_eq!(
+            bucket_durability::lookup(&bucket),
+            Some(DurabilityMode::Strict),
+            ">=16-node uncached peer reload must sync strict fsync durability override"
+        );
+        assert!(
+            bucket_uses_xxh3_etag(&bucket),
+            ">=16-node uncached peer reload must sync xxh3 etag override"
+        );
+        assert!(
+            !sys.read().await.metadata_map.read().await.contains_key(&bucket),
+            ">=16-node uncached peer reload must not populate metadata_map"
+        );
+
+        // Clearing durability/etag on disk and reloading on the still-uncached peer must withdraw overrides.
+        store
+            .update_bucket_metadata_config(&bucket, crate::bucket::metadata::BUCKET_DURABILITY_CONFIG, Vec::new())
+            .await
+            .expect("clear durability config");
+        store
+            .update_bucket_metadata_config(&bucket, crate::bucket::metadata::BUCKET_ETAG_CONFIG, Vec::new())
+            .await
+            .expect("clear etag config");
+        sys.read().await.remove(&bucket).await;
+        // Re-seed stale overrides before reload to prove reload actively clears them.
+        crate::disk::local::bucket_durability::set(&bucket, Some(DurabilityMode::Strict));
+        crate::bucket::etag::set_bucket_xxh3_etag(&bucket, true);
+
+        reload_bucket_metadata(Arc::clone(&store), &bucket)
+            .await
+            .expect("large-cluster reload after clearing overrides should succeed");
+        assert_eq!(bucket_durability::lookup(&bucket), None);
+        assert!(!bucket_uses_xxh3_etag(&bucket));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn large_cluster_uncached_peer_reload_fences_delayed_stale_reads_and_deletion() {
+        use crate::bucket::etag::bucket_uses_xxh3_etag;
+        use crate::disk::endpoint::Endpoint;
+        use crate::disk::local::{DurabilityMode, bucket_durability};
+        use crate::layout::endpoints::{EndpointServerPools, Endpoints, PoolEndpoints};
+        use crate::runtime::global::GLOBAL_OBJECT_API;
+
+        struct GlobalStoreRestoreGuard {
+            previous: Option<Arc<ECStore>>,
+            bucket: String,
+        }
+        impl Drop for GlobalStoreRestoreGuard {
+            fn drop(&mut self) {
+                GLOBAL_OBJECT_API.store(self.previous.take());
+                clear_bucket_overrides(&self.bucket);
+            }
+        }
+
+        let (_dirs, store) = test_support::isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+
+        let bucket = format!("large-cluster-fence-{}", Uuid::new_v4().simple());
+        let _restore = GlobalStoreRestoreGuard {
+            previous: GLOBAL_OBJECT_API.swap(Some(Arc::clone(&store))),
+            bucket: bucket.clone(),
+        };
+
+        store
+            .make_bucket(&bucket, &crate::storage_api_contracts::bucket::MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::bucket::metadata::BUCKET_DURABILITY_CONFIG,
+                br#"{"mode":"strict"}"#.to_vec(),
+            )
+            .await
+            .expect("persist gen-1 strict durability");
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::bucket::metadata::BUCKET_ETAG_CONFIG,
+                br#"{"algorithm":"xxh3"}"#.to_vec(),
+            )
+            .await
+            .expect("persist gen-1 xxh3 etag");
+
+        let mut sixteen_endpoints = Vec::with_capacity(16);
+        for node_idx in 0..16 {
+            let mut ep = Endpoint::try_from(format!("http://node-{node_idx}:9000/data0").as_str()).expect("valid endpoint");
+            ep.set_pool_index(0);
+            ep.set_set_index(0);
+            ep.set_disk_index(node_idx);
+            sixteen_endpoints.push(ep);
+        }
+        store.ctx.replace_endpoints(EndpointServerPools(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 16,
+            endpoints: Endpoints::from(sixteen_endpoints),
+            cmd_line: "large-cluster-fence-test".to_string(),
+            platform: "test".to_string(),
+        }]));
+
+        let sys_lock = bucket_metadata_sys_of(&store.ctx).expect("scoped metadata sys");
+        let sys = sys_lock.read().await.clone();
+        sys.remove(&bucket).await;
+        clear_bucket_overrides(&bucket);
+
+        // Case 1: Delayed uncached reload #1 reads Gen 1 (strict + xxh3) and pauses before publish.
+        let expected_epoch_1 = sys.next_override_publish_epoch.load(std::sync::atomic::Ordering::Acquire) + 1;
+        let entered_1 = Arc::new(tokio::sync::Notify::new());
+        let release_1 = Arc::new(tokio::sync::Notify::new());
+        *sys.uncached_reload_pause.lock().unwrap() = Some(UncachedReloadPause {
+            bucket: bucket.clone(),
+            epoch: expected_epoch_1,
+            entered: Arc::clone(&entered_1),
+            release: Arc::clone(&release_1),
+        });
+
+        let store_1 = Arc::clone(&store);
+        let bucket_1 = bucket.clone();
+        let reload_1 = tokio::spawn(async move { reload_bucket_metadata(store_1, &bucket_1).await });
+        entered_1.notified().await;
+
+        // While reload #1 is paused with Gen 1 in hand, advance disk metadata to Gen 2 (cleared overrides)
+        // and run reload #2 to completion on the still-uncached peer.
+        store
+            .update_bucket_metadata_config(&bucket, crate::bucket::metadata::BUCKET_DURABILITY_CONFIG, Vec::new())
+            .await
+            .expect("clear durability to gen-2");
+        store
+            .update_bucket_metadata_config(&bucket, crate::bucket::metadata::BUCKET_ETAG_CONFIG, Vec::new())
+            .await
+            .expect("clear etag to gen-2");
+        // Keep peer uncached so reload #2 also takes the >=16-node uncached path.
+        sys.metadata_map.write().await.remove(&bucket);
+        crate::disk::local::bucket_durability::set(&bucket, Some(DurabilityMode::Strict));
+        crate::bucket::etag::set_bucket_xxh3_etag(&bucket, true);
+
+        reload_bucket_metadata(Arc::clone(&store), &bucket)
+            .await
+            .expect("newer reload #2 should succeed");
+        assert_eq!(bucket_durability::lookup(&bucket), None);
+        assert!(!bucket_uses_xxh3_etag(&bucket));
+
+        // Now release delayed reload #1 (carrying stale Gen 1). Publication must be fenced!
+        release_1.notify_one();
+        reload_1.await.expect("join reload #1").expect("reload #1 returns Ok");
+        assert_eq!(
+            bucket_durability::lookup(&bucket),
+            None,
+            "delayed older uncached reload must not overwrite newer durability setting"
+        );
+        assert!(
+            !bucket_uses_xxh3_etag(&bucket),
+            "delayed older uncached reload must not overwrite newer etag setting"
+        );
+
+        // Case 2: Delayed uncached reload reading strict + xxh3 must not resurrect overrides after removal.
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::bucket::metadata::BUCKET_DURABILITY_CONFIG,
+                br#"{"mode":"strict"}"#.to_vec(),
+            )
+            .await
+            .expect("re-persist strict durability");
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::bucket::metadata::BUCKET_ETAG_CONFIG,
+                br#"{"algorithm":"xxh3"}"#.to_vec(),
+            )
+            .await
+            .expect("re-persist xxh3 etag");
+        sys.metadata_map.write().await.remove(&bucket);
+        clear_bucket_overrides(&bucket);
+
+        let expected_epoch_2 = sys.next_override_publish_epoch.load(std::sync::atomic::Ordering::Acquire) + 1;
+        let entered_2 = Arc::new(tokio::sync::Notify::new());
+        let release_2 = Arc::new(tokio::sync::Notify::new());
+        *sys.uncached_reload_pause.lock().unwrap() = Some(UncachedReloadPause {
+            bucket: bucket.clone(),
+            epoch: expected_epoch_2,
+            entered: Arc::clone(&entered_2),
+            release: Arc::clone(&release_2),
+        });
+
+        let store_2 = Arc::clone(&store);
+        let bucket_2 = bucket.clone();
+        let reload_del = tokio::spawn(async move { reload_bucket_metadata(store_2, &bucket_2).await });
+        entered_2.notified().await;
+
+        // Concurrent bucket deletion removes metadata on the uncached peer.
+        sys.remove(&bucket).await;
+        assert_eq!(bucket_durability::lookup(&bucket), None);
+        assert!(!bucket_uses_xxh3_etag(&bucket));
+
+        release_2.notify_one();
+        reload_del.await.expect("join reload_del").expect("reload_del returns Ok");
+        assert_eq!(
+            bucket_durability::lookup(&bucket),
+            None,
+            "delayed uncached reload must not resurrect durability override after deletion"
+        );
+        assert!(
+            !bucket_uses_xxh3_etag(&bucket),
+            "delayed uncached reload must not resurrect etag override after deletion"
         );
     }
 }

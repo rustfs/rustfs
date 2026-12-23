@@ -2711,7 +2711,7 @@ where
             None
         }
     };
-    let (sender, receiver) = mpsc::channel::<DataUsageInfo>(1);
+    let (sender, receiver) = mpsc::channel::<DataUsageInfo>(2);
 
     let done_cycle = Metrics::time(Metric::ScanCycle);
     let usage_watch_cohort = scheduling.service_cohort.as_ref().map(|cohort| {
@@ -2921,6 +2921,7 @@ where
         .filter(|_| publication_plan.has_usage_update())
         .map(|(notification_system, grants)| (Arc::clone(notification_system), grants.clone()));
     let remote_lease_release_safe = Arc::new(AtomicBool::new(true));
+    let best_effort_lease_release_safe = Arc::new(AtomicBool::new(true));
     let mut usage_publication_result = match publication_defer_reason {
         Some(reason) => {
             drop(receiver);
@@ -2944,6 +2945,7 @@ where
                 .map(|result| result.usage_watch_proofs().to_vec())
                 .unwrap_or_default();
             let remote_lease_release_safe_for_task = Arc::clone(&remote_lease_release_safe);
+            let best_effort_lease_release_safe_for_task = Arc::clone(&best_effort_lease_release_safe);
             let remote_lease_tokens = remote_publication_leases
                 .as_ref()
                 .map(|(_, grants)| grants.iter().map(|grant| grant.lease.token).collect())
@@ -2967,7 +2969,8 @@ where
                     )
                     .with_ack_expectation(ack_expectation)
                     .with_remote_lease_tokens(remote_lease_tokens)
-                    .with_lease_release_flag(remote_lease_release_safe_for_task),
+                    .with_lease_release_flag(remote_lease_release_safe_for_task)
+                    .with_best_effort_lease_release_flag(best_effort_lease_release_safe_for_task),
                     move || {
                         let storeapi = route_probe_store.clone();
                         let remote_lease_probe = remote_lease_probe.clone();
@@ -3059,13 +3062,19 @@ where
         } else {
             DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded)
         };
+    } else if !best_effort_lease_release_safe.load(Ordering::Acquire) {
+        // The authoritative or certified update already committed cleanly, while
+        // a trailing best-effort display-only observation timed out mid-write.
+        // Keep remote grants until natural expiry without downgrading the
+        // already-committed certified outcome.
     } else if let Some((notification_system, grants)) = remote_publication_leases.take() {
         let release_result = notification_system.release_scanner_publication_leases(grants).await;
         let lease_release_failed = release_result.is_err();
-        if lease_expired || lease_release_failed {
+        if (lease_expired || lease_release_failed) && !usage_publication_result.committed_within_lease_before_trailing() {
             // A lease that expired or could not be released is never treated
-            // as a successful authoritative publication. The peer may have
-            // admitted movement immediately after the lease ended.
+            // as a successful authoritative publication unless the higher-priority
+            // update already committed while leases were valid before a trailing
+            // best-effort display observation ran.
             usage_persist_outcome = if usage_persist_outcome == DataUsagePersistOutcome::Failed {
                 DataUsagePersistOutcome::Failed
             } else if lease_release_failed {
@@ -5675,9 +5684,10 @@ pub(crate) use activity::{
     LOCAL_SCANNER_ACTIVITY_NODE, ScannerActivityGuardrailVeto, ScannerActivitySnapshot, ScannerDirtyUsageAcknowledgement,
     ScannerDirtyUsageAcknowledgementKind, probe_scanner_activity, scanner_activity_allows_read_only_handoff,
     scanner_activity_allows_usage_publication, scanner_activity_bucket_reuse_digest, scanner_activity_coverage_digest,
-    scanner_activity_dirty_usage_state_for_host, scanner_activity_guardrail_veto, scanner_activity_local_dirty_usage_generation,
-    scanner_activity_publication_lease_targets, scanner_activity_snapshot_digest, scanner_activity_structural_digest,
-    scanner_activity_usage_watch_structure_digest, scanner_dirty_usage_acknowledgements, scanner_peer_dirty_usage_moved,
+    scanner_activity_coverage_digest_with_maintenance, scanner_activity_dirty_usage_state_for_host,
+    scanner_activity_guardrail_veto, scanner_activity_local_dirty_usage_generation, scanner_activity_publication_lease_targets,
+    scanner_activity_snapshot_digest, scanner_activity_structural_digest, scanner_activity_usage_watch_structure_digest,
+    scanner_dirty_usage_acknowledgements, scanner_peer_dirty_usage_moved,
 };
 pub(crate) use activity::{ScannerCycleOutcome, scanner_cycle_outcome_with_pending_maintenance};
 pub use backlog::{

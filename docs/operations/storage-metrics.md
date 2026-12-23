@@ -44,7 +44,7 @@ OTEL_RESOURCE_ATTRIBUTES=rustfs.cluster.id=production-a
 Keep existing resource attributes in the comma-separated value. The example
 Compose files accept `OTEL_RESOURCE_ATTRIBUTES` and default to the development
 cluster ID `rustfs-dev`; set a distinct ID for each deployment. The Collector's
-`resource_to_telemetry_conversion.enabled: true` promotes it to
+`resource_constant_labels` promotes it to
 `rustfs_cluster_id` on scraped samples. Prometheus `external_labels` are not a
 substitute: they do not add a cluster label to the local time series.
 
