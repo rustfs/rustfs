@@ -1595,10 +1595,16 @@ pub struct ServerOpts {
     )]
     pub console_enable: bool,
 
-    /// Console server bind address
+    /// Set false to isolate management or true to temporarily retain legacy Admin on S3.
+    /// Omit to keep existing listener behavior during the client migration.
+    #[arg(long, env = rustfs_config::ENV_RUSTFS_ADMIN_LEGACY_ON_S3, action = clap::ArgAction::Set)]
+    pub admin_legacy_on_s3: Option<bool>,
+
+    /// Console and management bind address. Explicit migration defaults to loopback.
     #[arg(
         long,
         default_value_t = rustfs_config::DEFAULT_CONSOLE_ADDRESS.to_string(),
+        default_value_if("admin_legacy_on_s3", clap::builder::ArgPredicate::IsPresent, "127.0.0.1:9001"),
         env = "RUSTFS_CONSOLE_ADDRESS"
     )]
     pub console_address: String,
@@ -1738,6 +1744,7 @@ pub fn default_server_opts() -> ServerOpts {
         secret_key: None,
         secret_key_file: None,
         console_enable: DEFAULT_CONSOLE_ENABLE,
+        admin_legacy_on_s3: None,
         console_address: DEFAULT_CONSOLE_ADDRESS.to_string(),
         obs_endpoint: DEFAULT_OBS_ENDPOINT.to_string(),
         tls_path: None,

@@ -263,6 +263,31 @@ mod tests {
 
     #[test]
     #[serial]
+    fn admin_listener_migration_is_explicit_and_defaults_to_loopback() {
+        let option = rustfs_config::ENV_RUSTFS_ADMIN_LEGACY_ON_S3;
+        temp_env::with_vars([(option, None::<&str>), (rustfs_config::ENV_RUSTFS_CONSOLE_ADDRESS, None)], || {
+            let original = Opt::try_parse_from(["rustfs", "/data"]).unwrap();
+            assert_eq!(original.admin_legacy_on_s3, None);
+            assert_eq!(original.console_address, DEFAULT_CONSOLE_ADDRESS);
+            for value in [false, true] {
+                let arg = format!("--admin-legacy-on-s3={value}");
+                let opts = Opt::try_parse_from(["rustfs", "server", &arg, "/data"]).unwrap();
+                let config = Config::from_opt(opts).unwrap();
+                assert_eq!(config.admin_legacy_on_s3, Some(value));
+                assert_eq!(config.console_address, "127.0.0.1:9001");
+            }
+            assert!(Opt::try_parse_from(["rustfs", "--admin-legacy-on-s3=invalid", "/data"]).is_err());
+            temp_env::with_var(option, Some("false"), || {
+                let opts = Opt::try_parse_from(["rustfs", "--console-address", "127.0.0.1:9627", "/data"]).unwrap();
+                assert_eq!(opts.admin_legacy_on_s3, Some(false));
+                assert_eq!(opts.console_address, "127.0.0.1:9627");
+                assert_eq!(Opt::try_parse_from(["rustfs", "/data"]).unwrap().console_address, "127.0.0.1:9001");
+            });
+        });
+    }
+
+    #[test]
+    #[serial]
     fn test_default_console_configuration() {
         // Test that default console configuration is correct
         let args = vec!["rustfs", "/test/volume"];

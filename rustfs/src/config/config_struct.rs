@@ -127,6 +127,10 @@ pub struct Config {
     /// Enable console server
     pub console_enable: bool,
 
+    /// Explicit migration mode. None keeps pre-migration listeners. Some(true)
+    /// temporarily allows legacy admin traffic on the data listener.
+    pub admin_legacy_on_s3: Option<bool>,
+
     /// Console server bind address
     pub console_address: String,
 
@@ -189,6 +193,7 @@ impl Config {
             access_key: DEFAULT_ACCESS_KEY.to_string(),
             secret_key: DEFAULT_SECRET_KEY.to_string(),
             console_enable: DEFAULT_CONSOLE_ENABLE,
+            admin_legacy_on_s3: None,
             console_address: DEFAULT_CONSOLE_ADDRESS.to_string(),
             obs_endpoint: rustfs_config::DEFAULT_OBS_ENDPOINT.to_string(),
             tls_path: None,
@@ -233,6 +238,7 @@ impl Config {
             secret_key,
             secret_key_file,
             console_enable,
+            admin_legacy_on_s3,
             console_address,
             obs_endpoint,
             tls_path,
@@ -278,6 +284,7 @@ impl Config {
             access_key,
             secret_key,
             console_enable,
+            admin_legacy_on_s3,
             console_address,
             obs_endpoint,
             tls_path,
@@ -321,6 +328,7 @@ impl std::fmt::Debug for Config {
             .field("access_key", &self.access_key)
             .field("secret_key", &Masked(Some(&self.secret_key))) // Hide sensitive values
             .field("console_enable", &self.console_enable)
+            .field("admin_legacy_on_s3", &self.admin_legacy_on_s3)
             .field("console_address", &self.console_address)
             .field("obs_endpoint", &self.obs_endpoint)
             .field("tls_path", &self.tls_path)

@@ -231,6 +231,9 @@ pub const ENV_RUSTFS_CONSOLE_ENABLE: &str = "RUSTFS_CONSOLE_ENABLE";
 /// Environment variable for console server address.
 pub const ENV_RUSTFS_CONSOLE_ADDRESS: &str = "RUSTFS_CONSOLE_ADDRESS";
 
+/// Explicitly select isolated listeners and, if true, retain legacy admin on S3 during migration.
+pub const ENV_RUSTFS_ADMIN_LEGACY_ON_S3: &str = "RUSTFS_ADMIN_LEGACY_ON_S3";
+
 /// URL path prefix for the embedded console, read once at server startup.
 pub const ENV_RUSTFS_CONSOLE_PREFIX: &str = "RUSTFS_CONSOLE_PREFIX";
 /// Optional URL path prefix for the embedded console's admin, STS and S3 requests.

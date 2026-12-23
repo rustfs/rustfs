@@ -16,7 +16,7 @@ use super::health::HealthResponseParts;
 use super::runtime_sources;
 use crate::admin::console::is_console_path;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
-use crate::server::RemoteAddr;
+use crate::server::{ListenerRole, RemoteAddr};
 use crate::server::cors;
 use crate::server::hybrid::{HybridBody, is_grpc_request};
 use crate::server::rate_limit::virtual_host_bucket;
@@ -319,6 +319,122 @@ fn rewrite_console_api_prefixed_uri(uri: &Uri, remainder: &str) -> Option<Uri> {
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(path_and_query.parse().ok()?);
     Uri::from_parts(parts).ok()
+}
+
+/// Enforce the accepted socket's role after API prefix stripping and before
+/// auth, website routing, alternate protocols and static site fallback.
+#[derive(Clone, Copy)]
+pub(crate) struct ListenerBoundaryLayer {
+    role: ListenerRole,
+    legacy_on_s3: Option<bool>,
+    console: bool,
+}
+
+impl ListenerBoundaryLayer {
+    pub(crate) fn new(role: ListenerRole, legacy_on_s3: Option<bool>, console: bool) -> Self {
+        Self { role, legacy_on_s3, console }
+    }
+
+    fn permits<B>(&self, request: &HttpRequest<B>) -> bool {
+        let path = request.uri().path();
+        let v5 = crate::admin::route_table::is_admin_v5_path(path);
+        // An unconfigured installation keeps its original listener topology
+        // and cannot accidentally advertise a new management endpoint.
+        let Some(legacy) = self.legacy_on_s3 else {
+            return !v5;
+        };
+        let admin = has_path_prefix(path, ADMIN_PREFIX) || has_path_prefix(path, MINIO_ADMIN_PREFIX);
+        let profile = request.method() == Method::GET && matches!(path, PROFILE_CPU_PATH | PROFILE_MEMORY_PATH);
+        if self.role == ListenerRole::Data {
+            if !admin {
+                return !profile || legacy;
+            }
+            let suffix = path.strip_prefix(ADMIN_PREFIX).or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX)).unwrap_or_default();
+            return legacy && (has_path_prefix(suffix, "/v3") || has_path_prefix(suffix, "/v4")
+                || has_path_prefix(suffix, "/debug") || matches!(suffix, "/export-bucket-metadata" | "/import-bucket-metadata"));
+        }
+
+        if is_grpc_request(request)
+            || request.headers().contains_key("x-amz-target")
+            || super::vector::claims_scope_service(request, "s3vectors")
+            || super::vector::claims_scope_service(request, "s3tables")
+            || crate::admin::router::is_object_lambda_request(request.method(), request.uri())
+            || crate::admin::handlers::s3_extension::route_key(request.method(), request.uri()).is_some()
+        {
+            return false;
+        }
+        if admin {
+            return !(v5 && has_path_prefix(path, MINIO_ADMIN_PREFIX))
+                && !has_path_prefix(path, "/rustfs/admin/auth") && !has_path_prefix(path, "/minio/admin/auth");
+        }
+        profile || management_probe(path).is_some() || (self.console
+            && matches!(*request.method(), Method::GET | Method::HEAD)
+            && !crate::auth::has_s3_signature_markers(request.headers(), request.uri().query())
+            && (is_console_path(path) || is_console_redirect_request(request)))
+    }
+}
+
+impl<S> Layer<S> for ListenerBoundaryLayer {
+    type Service = ListenerBoundaryService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ListenerBoundaryService { inner, boundary: *self }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ListenerBoundaryService<S> {
+    inner: S,
+    boundary: ListenerBoundaryLayer,
+}
+
+impl<S, ReqBody, ResBody> Service<HttpRequest<ReqBody>> for ListenerBoundaryService<S>
+where
+    S: Service<HttpRequest<ReqBody>, Response = Response<ResBody>>,
+    S::Future: Send + 'static,
+    ResBody: Default + From<Bytes>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Either<S::Future, BoxFuture<'static, Result<Self::Response, S::Error>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: HttpRequest<ReqBody>) -> Self::Future {
+        let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
+        let head = request.method() == Method::HEAD;
+        let permitted = self.boundary.permits(&request);
+        let token = request.headers().contains_key("x-auth-token") || request.headers().contains_key("x-storage-token");
+        if !permitted || (v5 && token) {
+            let http1 = request.version() < http::Version::HTTP_2;
+            return Either::Right(Box::pin(async move {
+                let mut response = Response::new(ResBody::default());
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                if v5 {
+                    let status = if permitted { StatusCode::UNAUTHORIZED } else { StatusCode::NOT_FOUND };
+                    crate::admin::handlers::admin_v5::write_error(&mut response, status, head);
+                }
+                if http1 {
+                    response.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                }
+                Ok(response)
+            }));
+        }
+        let future = self.inner.call(request);
+        if !v5 {
+            return Either::Left(future);
+        }
+        Either::Right(Box::pin(async move {
+            let mut response = future.await?;
+            let status = response.status();
+            if !status.is_success() && !response.headers().get(http::header::CONTENT_TYPE).is_some_and(|v| v == "application/json") {
+                crate::admin::handlers::admin_v5::write_error(&mut response, status, head);
+            }
+            Ok(response)
+        }))
+    }
 }
 
 /// Creates a server-owned context and response ID for S3 requests while
@@ -2471,6 +2587,81 @@ pub(in crate::server) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temp_env::{async_with_vars, with_var};
     use tracing_subscriber::{Registry, fmt::MakeWriter, layer::SubscriberExt};
+
+    #[test]
+    fn listener_boundary_keeps_admin_and_s3_roles_independent_of_hosts() {
+        let data = ListenerBoundaryLayer::new(ListenerRole::Data, Some(false), false);
+        let compat = ListenerBoundaryLayer::new(ListenerRole::Data, Some(true), false);
+        let management = ListenerBoundaryLayer::new(ListenerRole::Management, Some(false), false);
+        let bundled = ListenerBoundaryLayer::new(ListenerRole::Management, Some(true), true);
+        for (method, path, expected) in [
+            ("GET", "/rustfs/admin/v5/apiCapabilities", [false, false, true, true]),
+            ("GET", "/rustfs/admin/v5/account?lambdaArn=x", [false, false, true, true]),
+            ("GET", "/rustfs/admin/media/v5/upload", [false, false, true, true]),
+            ("GET", "/minio/admin/v5/account", [false; 4]),
+            ("OPTIONS", "/minio/admin/media/v5", [false; 4]),
+            ("GET", "/rustfs/admin/auth/login", [false; 4]),
+            ("GET", "/rustfs/admin/v3/info", [false, true, true, true]),
+            ("GET", "/minio/admin/v4/unknown", [false, true, true, true]),
+            ("PUT", "/minio/admin/import-bucket-metadata", [false, true, true, true]),
+            ("GET", "/profile/cpu", [false, true, true, true]),
+            ("GET", "/rustfs/administrator/object", [true, true, false, false]),
+            ("GET", "/minio/admin-files/item", [true, true, false, false]),
+            ("GET", "/iceberg/v1/config", [true, true, false, false]),
+            ("GET", "/_iceberg/v1/config", [true, true, false, false]),
+            ("GET", "/bucket/object", [true, true, false, false]),
+            ("GET", "/?events=", [true, true, false, false]),
+            ("POST", "/", [true, true, false, false]),
+            ("GET", "/health/ready", [true; 4]),
+            ("GET", "/rustfs/admin/v3/info?lambdaArn=x", [false, true, false, false]),
+        ] {
+            let request = Request::builder().method(method).uri(path)
+                .header("host", "elsewhere:9000")
+                .header("origin", "https://elsewhere:9001")
+                .header("x-forwarded-host", "elsewhere:9001")
+                .body(()).unwrap();
+            assert_eq!([data, compat, management, bundled].map(|layer| layer.permits(&request)), expected, "{method} {path}");
+        }
+        let page = Request::builder().uri(format!("{}/buckets", console_prefix())).body(()).unwrap();
+        assert!(bundled.permits(&page));
+        assert!(!management.permits(&page));
+        let grpc = Request::builder().uri("/rustfs/admin/v5/account").version(http::Version::HTTP_2)
+            .header("content-type", "application/grpc").body(()).unwrap();
+        assert!(!management.permits(&grpc));
+        let alternate = Request::builder().uri("/rustfs/admin/v3/info")
+            .header("authorization", "AWS4-HMAC-SHA256 Credential=key/20261223/us-east-1/s3vectors/aws4_request, SignedHeaders=host, Signature=abc")
+            .body(()).unwrap();
+        assert!(!management.permits(&alternate));
+    }
+
+    #[tokio::test]
+    async fn listener_boundary_refuses_the_wrong_socket_before_any_inner_service() {
+        use tower::ServiceExt as _;
+        let path = "/rustfs/admin/v5/account";
+        for layer in [
+            ListenerBoundaryLayer::new(ListenerRole::Data, None, false),
+            ListenerBoundaryLayer::new(ListenerRole::Data, Some(false), false),
+            ListenerBoundaryLayer::new(ListenerRole::Data, Some(true), false),
+            ListenerBoundaryLayer::new(ListenerRole::Management, None, true),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let handler_calls = Arc::clone(&calls);
+            let inner = tower::service_fn(move |_: Request<()>| {
+                handler_calls.fetch_add(1, Ordering::Relaxed);
+                ready(Ok::<_, Infallible>(Response::new(Full::<Bytes>::default())))
+            });
+            let request = Request::builder().uri(path).header("accept", "text/html").body(()).unwrap();
+            let response = layer.layer(inner).oneshot(request).await.unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            assert!(!response.headers().contains_key("location"));
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["status"], "NOT_FOUND");
+        }
+    }
 
     fn strip_under_p(path: &str) -> ApiPathMatch<'_> {
         let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
