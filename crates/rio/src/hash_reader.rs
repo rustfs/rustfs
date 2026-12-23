@@ -722,6 +722,10 @@ impl EtagResolvable for HashReader {
         !self.diskable_md5 && self.inner.is_etag_reader()
     }
 
+    fn is_content_md5_reader(&self) -> bool {
+        !self.diskable_md5 && self.inner.is_content_md5_reader()
+    }
+
     fn try_resolve_etag(&mut self) -> Option<String> {
         if self.diskable_md5 {
             return None;
