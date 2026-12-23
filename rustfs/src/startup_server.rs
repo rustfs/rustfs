@@ -413,13 +413,17 @@ fn console_listener_address(config: &Config) -> Result<Option<&str>> {
         return Ok((config.console_enable && !address.is_empty()).then_some(address));
     }
 
-    // The generic address resolver automatically picks a free port for :0.
-    // Migrated deployments require a fixed, explicitly reachable management endpoint.
-    if address.is_empty() || address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>() == Ok(0)) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "RUSTFS_CONSOLE_ADDRESS requires a management address with a nonzero port",
-        ));
+    // Resolving :0 twice could advertise a different port from the one bound.
+    for (name, endpoint) in [("RUSTFS_ADDRESS", config.address.trim()), ("RUSTFS_CONSOLE_ADDRESS", address)] {
+        if !endpoint
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| port.parse::<u16>().is_ok_and(|p| p != 0))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("{name} requires an address with a nonzero port"),
+            ));
+        }
     }
     Ok(Some(address))
 }
@@ -572,6 +576,12 @@ mod tests {
             assert_eq!(management.address, "127.0.0.1:9755");
             assert_eq!(management.admin_legacy_on_s3, Some(legacy));
             validate_console_listener_address(&config, data).expect("different management endpoint");
+            for invalid in ["", "127.0.0.1:0", "[::1]:000", ":0", "localhost"] {
+                config.address = invalid.to_owned();
+                let error = validate_console_listener_address(&config, data).expect_err("fixed data port");
+                assert!(error.to_string().contains("RUSTFS_ADDRESS"));
+            }
+            config.address = data.to_string();
             for invalid in [
                 "",
                 "   ",
