@@ -69,7 +69,7 @@ mod tests {
 
     #[tokio::test]
     async fn express_listing_hint_is_scoped_to_a_service_root() {
-        let resolver = ListingHosts(super::super::rustfs_host_resolver(["example.org"]).expect("domains"));
+        let resolver = ListingHosts(rustfs_gateway_adapter::rustfs_host_resolver(["example.org"]).expect("domains"));
         let classify = |host: &str, path: &str| {
             let req = http::Request::get(path).header("host", host).body(()).expect("request");
             let host = rustfs_gateway_http::effective_host(&req).expect("host");
