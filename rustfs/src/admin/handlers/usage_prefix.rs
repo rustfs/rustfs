@@ -66,6 +66,16 @@ fn parse_usage_prefix_query(query: Option<&str>) -> S3Result<(String, usize)> {
     Ok((prefix.unwrap_or_default(), max_entries))
 }
 
+fn map_prefix_usage_error(err: rustfs_scanner::ScannerError) -> S3Error {
+    match err {
+        rustfs_scanner::ScannerError::BucketNotFound(_) => s3_error!(NoSuchBucket),
+        rustfs_scanner::ScannerError::SourceUnavailable(source) => {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("{source}"))
+        }
+        other => s3_error!(InvalidArgument, "{other}"),
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for BucketPrefixUsageHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -94,7 +104,7 @@ impl Operation for BucketPrefixUsageHandler {
         // scanner layer, which rejects reserved/invalid names.
         let response = rustfs_scanner::bucket_prefix_usage(&bucket, &prefix, max_entries)
             .await
-            .map_err(|err| s3_error!(InvalidArgument, "{}", err))?;
+            .map_err(map_prefix_usage_error)?;
 
         let data = serde_json::to_vec(&response)
             .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "parse prefix usage failed"))?;
@@ -170,5 +180,21 @@ mod tests {
             query("prefixes=x").is_err(),
             "a typo'd parameter must fail the request, not widen the query"
         );
+    }
+
+    #[test]
+    fn prefix_usage_error_mapping_preserves_not_found_and_internal_error_semantics() {
+        let not_found = super::map_prefix_usage_error(rustfs_scanner::ScannerError::BucketNotFound("alpha".to_string()));
+        assert_eq!(not_found.code(), &rustfs_s3_types::S3ErrorCode::NoSuchBucket);
+
+        let unavailable = super::map_prefix_usage_error(rustfs_scanner::ScannerError::source_unavailable_io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "disk read timed out"),
+        ));
+        assert_eq!(unavailable.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
+        assert!(unavailable.message().is_some_and(|msg| msg.contains("disk read timed out")));
+
+        let invalid =
+            super::map_prefix_usage_error(rustfs_scanner::ScannerError::Other("invalid bucket name: .rustfs.sys".to_string()));
+        assert_eq!(invalid.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
     }
 }

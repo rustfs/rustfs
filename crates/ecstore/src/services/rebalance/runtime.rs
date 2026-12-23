@@ -1026,6 +1026,7 @@ impl ECStore {
             };
 
             apply_rebalance_save_option(meta, pool_idx, opt, now);
+            self.ctx.advance_rebalance_status_fence_gen();
             meta.clone()
         };
 
