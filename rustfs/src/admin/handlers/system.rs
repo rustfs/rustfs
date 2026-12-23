@@ -788,7 +788,7 @@ pub struct ReplicationCapabilities {
 }
 
 impl ReplicationCapabilities {
-    fn current() -> Self {
+    pub(super) fn current() -> Self {
         let remote_target_routes = [
             admin_route_capability(HttpMethod::Get, "/rustfs/admin/v3/list-remote-targets"),
             admin_route_capability(HttpMethod::Put, "/rustfs/admin/v3/set-remote-target"),
@@ -1047,7 +1047,7 @@ pub struct StorageClassCapabilities {
 }
 
 impl StorageClassCapabilities {
-    fn current() -> Self {
+    pub(super) fn current() -> Self {
         Self {
             contract_version: storage_class_contract::CAPABILITY_CONTRACT_VERSION,
             supported_write_classes: storage_class_contract::SUPPORTED_WRITE_CLASSES,
@@ -1103,7 +1103,7 @@ pub(crate) fn build_runtime_capabilities_response()
     })
 }
 
-fn build_runtime_capabilities_summary(
+pub(super) fn build_runtime_capabilities_summary(
     observability: &crate::admin::storage_api::cluster::ObservabilitySnapshot,
     topology: Option<&TopologySnapshot>,
     topology_status: &CapabilityStatus,
@@ -1239,7 +1239,7 @@ fn admin_route_capability_from_inventory(
     }
 }
 
-fn runtime_capabilities_gate_actions() -> Vec<Action> {
+pub(super) fn runtime_capabilities_gate_actions() -> Vec<Action> {
     vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]
 }
 

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::reservation::{LedgerView, read_durable_usage};
 use super::{
     BucketQuota, QUOTA_RESERVATION_PROTOCOL_V2, QuotaCheckResult, QuotaError, QuotaMigrationSkipReason, QuotaOperation,
     QuotaProtocolMigration,
@@ -52,6 +53,8 @@ pub struct BucketQuotaSnapshot {
     pub bucket_incarnation: uuid::Uuid,
     pub quota_revision: OffsetDateTime,
     pub used_bytes: Option<u64>,
+    /// Outstanding growth, available only for statistics with a verified ledger.
+    pub reserved_bytes: Option<u64>,
 }
 
 impl BucketQuotaSnapshot {
@@ -62,23 +65,44 @@ impl BucketQuotaSnapshot {
     /// Returns the storage error for a missing bucket, unreadable identity or
     /// configuration, or loss of the metadata transaction lock.
     pub async fn read(store: Arc<crate::store::ECStore>, bucket: &str, include_usage: bool) -> Result<Self, StorageError> {
+        Self::read_projection(store, bucket, include_usage.then_some(LedgerView::Settled)).await
+    }
+
+    /// Read measurements and reservations separately without initializing a
+    /// ledger or migrating the bucket's reservation protocol.
+    ///
+    /// # Errors
+    /// Returns the same identity and configuration errors as [Self::read].
+    pub async fn read_stats(store: Arc<crate::store::ECStore>, bucket: &str) -> Result<Self, StorageError> {
+        Self::read_projection(store, bucket, Some(LedgerView::Stats)).await
+    }
+
+    async fn read_projection(
+        store: Arc<crate::store::ECStore>,
+        bucket: &str,
+        view: Option<LedgerView>,
+    ) -> Result<Self, StorageError> {
         // Release the metadata locks before consulting the scanner or ledgers.
         let (config, bucket_incarnation, quota_revision) =
             crate::bucket::metadata_sys::read_scoped_quota_snapshot(&store, bucket).await?;
-        let config = config.unwrap_or_default();
-        let used_bytes = if !include_usage {
-            None
-        } else if let Some(bytes) = crate::data_usage::quota_snapshot_usage(&store, bucket, bucket_incarnation).await {
-            Some(bytes)
-        } else {
-            super::reservation::read_durable_settled_usage(store, bucket, bucket_incarnation, quota_revision, &config).await
-        };
-        Ok(Self {
-            config,
+        let mut snapshot = Self {
+            config: config.unwrap_or_default(),
             bucket_incarnation,
             quota_revision,
-            used_bytes,
-        })
+            used_bytes: None,
+            reserved_bytes: None,
+        };
+        if let Some(view) = view {
+            snapshot.used_bytes = crate::data_usage::quota_snapshot_usage(&store, bucket, bucket_incarnation).await;
+            if (view == LedgerView::Stats || snapshot.used_bytes.is_none())
+                && let Some(ledger) =
+                    read_durable_usage(store, bucket, bucket_incarnation, quota_revision, &snapshot.config, view).await
+            {
+                snapshot.used_bytes = snapshot.used_bytes.or(ledger.used_bytes);
+                snapshot.reserved_bytes = ledger.reserved_bytes;
+            }
+        }
+        Ok(snapshot)
     }
 }
 

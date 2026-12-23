@@ -62,6 +62,65 @@
           "default": { "$ref": "#/components/responses/Error" }
         }
       }
+    },
+    "/buckets/{bucket}/kvOverview": {
+      "get": {
+        "operationId": "GetKvOverview",
+        "description": "Read the placement of the current KV binding with s3:GetObject. Requesting a sample also checks s3:ListBucket at the empty prefix.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
+          { "name": "includeSample", "in": "query", "schema": { "type": "boolean", "default": false } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bound engine's placement and, if requested and authorized, at most four entries without their values",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/KvOverview" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/buckets/{bucket}/quotaStats": {
+      "get": {
+        "operationId": "GetBucketQuotaStats",
+        "description": "Requires s3:GetBucketQuota on the bucket or admin:SetBucketQuota for a vector storage bucket. Usage and outstanding reservations are independent observations and must not be added together.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Quota statistics for one bucket instance. Unavailable measurements are omitted.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QuotaStats" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/runtimeCapabilities": {
+      "get": {
+        "operationId": "GetRuntimeCapabilities",
+        "description": "Requires admin:ServerInfo. Read runtime feature support. Use GetApiCapabilities to discover API methods. Feature support does not grant access.",
+        "responses": {
+          "200": {
+            "description": "Runtime features sampled on the serving node",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RuntimeCapabilities" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/releaseInfo": {
+      "get": {
+        "operationId": "GetReleaseInfo",
+        "description": "Requires admin:ServerInfo. Read the running version and the last successful update check. This never contacts the update service or performs an upgrade.",
+        "responses": {
+          "200": {
+            "description": "Release information cached on the serving node",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseInfo" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
     }
   },
   "components": {
@@ -169,6 +228,114 @@
               "enrollmentAvailable": { "type": "boolean" }
             }
           }
+        }
+      },
+      "KvOverview": {
+        "type": "object",
+        "required": ["name", "bindingEtag", "placement"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/kvOverview$" },
+          "bindingEtag": { "$ref": "#/components/schemas/Etag" },
+          "placement": {
+            "type": "object",
+            "required": ["version", "hash", "replicas", "nodes"],
+            "properties": {
+              "version": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+              "hash": { "type": "string", "minLength": 1 },
+              "replicas": { "type": "integer", "minimum": 1, "maximum": 255 },
+              "nodes": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["node", "drives"],
+                  "properties": {
+                    "node": { "type": "string" },
+                    "drives": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                  }
+                }
+              }
+            }
+          },
+          "sampleState": { "type": "string", "enum": ["AVAILABLE", "PERMISSION_DENIED", "UNAVAILABLE"] },
+          "sample": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "required": ["key", "sizeBytes", "etag", "lastModified"],
+              "properties": {
+                "key": { "type": "string", "minLength": 1 },
+                "sizeBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "etag": { "type": "string" },
+                "lastModified": { "type": "string", "format": "date-time" }
+              }
+            }
+          }
+        },
+        "allOf": [{
+          "if": { "required": ["sampleState"], "properties": { "sampleState": { "const": "AVAILABLE" } } },
+          "then": { "required": ["sample"] },
+          "else": { "not": { "required": ["sample"] } }
+        }]
+      },
+      "QuotaStats": {
+        "type": "object",
+        "required": ["name", "usageState"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/quotaStats$" },
+          "limitBytes": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "usageState": { "type": "string", "enum": ["MEASURED", "UNKNOWN"] },
+          "usedBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "reservedBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Positive growth held by outstanding reservations, excluding unused shard credit. Omitted if the active ledger cannot be verified."
+          },
+          "sampleTime": { "type": "string", "format": "date-time", "description": "Time of the usage sample, when known." }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "usageState": { "const": "MEASURED" } } },
+            "then": { "required": ["usedBytes"] },
+            "else": { "not": { "anyOf": [{ "required": ["usedBytes"] }, { "required": ["sampleTime"] }] } }
+          }
+        ]
+      },
+      "RuntimeCapabilities": {
+        "type": "object",
+        "required": ["name", "features"],
+        "properties": {
+          "name": { "type": "string", "const": "runtimeCapabilities" },
+          "features": {
+            "type": "array",
+            "description": "Feature IDs are unique. Missing or unknown features must be treated as unsupported.",
+            "items": { "$ref": "#/components/schemas/Feature" }
+          },
+          "sampleTime": { "type": "string", "format": "date-time", "description": "UTC time of the local sample." }
+        }
+      },
+      "Feature": {
+        "type": "object",
+        "required": ["id", "supported"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Replication groups use replication.bucketReplication and replication.remoteTargets. Their field IDs append .fields. and the original case-sensitive field name. Writable storage classes use storageClasses.write. followed by the class name."
+          },
+          "supported": { "type": "boolean" },
+          "reason": { "type": "string", "enum": ["UNKNOWN", "DISABLED", "UNSUPPORTED", "READ_ONLY_HISTORICAL"] }
+        }
+      },
+      "ReleaseInfo": {
+        "type": "object",
+        "required": ["name", "currentVersion"],
+        "properties": {
+          "name": { "type": "string", "const": "releaseInfo" },
+          "currentVersion": { "type": "string", "minLength": 1 },
+          "availableVersion": { "type": "string", "minLength": 1, "description": "Only present if the cached check found a newer version." },
+          "checkTime": { "type": "string", "format": "date-time", "description": "UTC time of the last successful check. Absent if no result has been cached." }
         }
       },
       "ErrorEnvelope": {

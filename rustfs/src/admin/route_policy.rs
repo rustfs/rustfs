@@ -165,6 +165,13 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     public(HttpMethod::Post, "/", PublicRouteKind::StsFormPost, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/profile/cpu", PROFILING, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/profile/memory", PROFILING, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/runtimeCapabilities",
+        SERVER_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/releaseInfo", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v3/is-admin", ALL_ADMIN, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v3/list-users", LIST_USERS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Delete, "/rustfs/admin/v3/remove-user", DELETE_USER, RouteRiskLevel::High),
@@ -1968,6 +1975,16 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(
         HttpMethod::Get,
         "/rustfs/admin/v5/buckets/{bucket}/quota",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/buckets/{bucket}/kvOverview",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/buckets/{bucket}/quotaStats",
         DeferredRoutePolicyReason::S3Action,
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v5/account", DeferredRoutePolicyReason::CredentialOnly),

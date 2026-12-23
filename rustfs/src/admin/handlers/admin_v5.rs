@@ -3,7 +3,13 @@
 
 //! Read-only Admin v5 operations. Legacy clients retain their own wire formats.
 
-use super::{account::GetAccountV5Handler, quota::GetBucketQuotaV5Handler, storage_units::GetStorageUnitsV5Handler};
+use super::{
+    account::GetAccountV5Handler,
+    kv_overview::GetKvOverviewV5Handler,
+    quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
+    runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
+    storage_units::GetStorageUnitsV5Handler,
+};
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -26,7 +32,23 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetBucketQuotaV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/account", AdminOperation(&GetAccountV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))
+    router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/kvOverview",
+        AdminOperation(&GetKvOverviewV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/quotaStats",
+        AdminOperation(&GetBucketQuotaStatsV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/runtimeCapabilities",
+        AdminOperation(&GetRuntimeCapabilitiesV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/releaseInfo", AdminOperation(&GetReleaseInfoV5Handler))
 }
 
 struct GetApiCapabilitiesHandler;
@@ -100,10 +122,24 @@ fn capabilities(single_node: bool) -> Value {
     if !single_node {
         return json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []});
     }
+    let methods = [
+        "GetApiCapabilities",
+        "GetBucketQuota",
+        "GetAccount",
+        "GetStorageUnits",
+        "GetKvOverview",
+        "GetBucketQuotaStats",
+        "GetRuntimeCapabilities",
+        "GetReleaseInfo",
+    ];
+    let enabled: Vec<_> = methods
+        .into_iter()
+        .filter(|name| *name != "GetKvOverview" || cfg!(feature = "bucket-engines"))
+        .collect();
     json!({
         "name": "apiCapabilities",
         "apiVersion": "v5",
-        "methods": ["GetApiCapabilities", "GetBucketQuota", "GetAccount", "GetStorageUnits"],
+        "methods": enabled,
         "supportedViews": [
             {"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]},
             {"method": "GetAccount", "views": ["BASIC"]}
@@ -159,7 +195,7 @@ mod tests {
         use std::collections::BTreeSet;
         let doc: Value = serde_json::from_str(include_str!("../openapi.v5.json")).expect("v5 OpenAPI document");
         let paths = doc["paths"].as_object().unwrap();
-        let declared: BTreeSet<_> = paths
+        let mut declared: BTreeSet<_> = paths
             .values()
             .map(|entry| {
                 assert_eq!(entry.as_object().unwrap().len(), 1);
@@ -169,6 +205,9 @@ mod tests {
         let local = capabilities(true);
         let methods = local["methods"].as_array().unwrap();
         assert_eq!(declared.len(), paths.len());
+        if !cfg!(feature = "bucket-engines") {
+            assert!(declared.remove("GetKvOverview"));
+        }
         assert_eq!(declared.len(), methods.len());
         assert_eq!(declared, methods.iter().map(|method| method.as_str().unwrap()).collect());
         for views in local["supportedViews"].as_array().unwrap() {

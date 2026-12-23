@@ -2873,29 +2873,34 @@ pub(crate) fn read_durable_accounted_usage<'a>(
     quota_revision: OffsetDateTime,
     quota: &'a crate::bucket::quota::BucketQuota,
 ) -> BoxFuture<'a, Option<u64>> {
-    read_durable_usage(store, bucket, bucket_incarnation, quota_revision, quota, false)
+    read_durable_usage(store, bucket, bucket_incarnation, quota_revision, quota, LedgerView::Accounted)
+        .map(|usage| usage?.used_bytes)
+        .boxed()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LedgerView {
+    Accounted,
+    Settled,
+    Stats,
+}
+
+pub(super) struct LedgerUsage {
+    pub(super) used_bytes: Option<u64>,
+    pub(super) reserved_bytes: Option<u64>,
 }
 
 /// Admission charges growth before publication and may retain it across a
 /// shrink or uncertain commit. Only settled ledgers can supply a v5 sample.
-pub(super) fn read_durable_settled_usage<'a>(
+/// Stats can still report the outstanding growth from a verified ledger.
+pub(super) fn read_durable_usage<'a>(
     store: Arc<ECStore>,
     bucket: &'a str,
     bucket_incarnation: Uuid,
     quota_revision: OffsetDateTime,
     quota: &'a crate::bucket::quota::BucketQuota,
-) -> BoxFuture<'a, Option<u64>> {
-    read_durable_usage(store, bucket, bucket_incarnation, quota_revision, quota, true)
-}
-
-fn read_durable_usage<'a>(
-    store: Arc<ECStore>,
-    bucket: &'a str,
-    bucket_incarnation: Uuid,
-    quota_revision: OffsetDateTime,
-    quota: &'a crate::bucket::quota::BucketQuota,
-    settled_only: bool,
-) -> BoxFuture<'a, Option<u64>> {
+    view: LedgerView,
+) -> BoxFuture<'a, Option<LedgerUsage>> {
     Box::pin(async move {
         if !quota.uses_durable_reservations() {
             return None;
@@ -2903,17 +2908,19 @@ fn read_durable_usage<'a>(
         let base = ledger_object(bucket);
         if !quota.uses_sharded_reservations() {
             let ledger = load_ledger_locked(store, &base).await.ok()?;
-            if settled_only
-                && (ledger.writer_revision.is_nil()
-                    || ledger.scan_seed.is_some()
-                    || ledger.reconcile_required
-                    || !ledger.reservations.is_empty())
+            if !ledger.matches(bucket_incarnation, quota_revision)
+                || (view != LedgerView::Accounted && ledger.writer_revision.is_nil())
             {
                 return None;
             }
-            return ledger
-                .matches(bucket_incarnation, quota_revision)
-                .then_some(ledger.accounted_usage);
+            let settled = ledger.scan_seed.is_none() && !ledger.reconcile_required && ledger.reservations.is_empty();
+            return Some(LedgerUsage {
+                used_bytes: (view == LedgerView::Accounted || settled).then_some(ledger.accounted_usage),
+                reserved_bytes: (view == LedgerView::Stats)
+                    .then(|| ledger.pending_growth())
+                    .transpose()
+                    .ok()?,
+            });
         }
         let alloc_path = allocator_object(&base, bucket_incarnation, quota_revision);
         let allocator = load_allocator_locked(Arc::clone(&store), &alloc_path).await.ok()?;
@@ -2923,14 +2930,14 @@ fn read_durable_usage<'a>(
             return None;
         }
         // An empty grant map establishes zero only after the bootstrap usage walk.
-        if settled_only
+        if view != LedgerView::Accounted
             && (allocator.generation < SHARDED_BOOTSTRAP_GENERATION || quota.get_quota_limit() != Some(allocator.quota_limit))
         {
             return None;
         }
         let mut funded = [false; SHARDED_LEDGER_COUNT as usize];
         for grant in allocator.grants.values() {
-            if settled_only
+            if view != LedgerView::Accounted
                 && (grant.shard_index >= SHARDED_LEDGER_COUNT || grant.amount == 0 || grant.initial_usage > grant.amount)
             {
                 return None;
@@ -2939,19 +2946,20 @@ fn read_durable_usage<'a>(
                 *slot = true;
             }
         }
-        let mut total: u64 = 0;
+        let mut used_bytes = Some(0_u64);
+        let mut reserved_bytes = (view == LedgerView::Stats).then_some(0_u64);
         for index in 0..SHARDED_LEDGER_COUNT {
             if !funded[usize::from(index)] {
                 continue;
             }
             let path = shard_object(&base, index, bucket_incarnation, quota_revision);
-            match load_current_shard_locked(
+            let (shard, _) = load_current_shard_locked(
                 Arc::clone(&store),
                 &path,
                 bucket_incarnation,
                 quota_revision,
                 index,
-                if settled_only {
+                if view != LedgerView::Accounted {
                     MissingShard::SettledSnapshot
                 } else {
                     MissingShard::Snapshot
@@ -2959,17 +2967,32 @@ fn read_durable_usage<'a>(
                 &allocator,
             )
             .await
-            {
-                Ok((shard, _)) => {
-                    if settled_only && (shard.reconcile_required || !shard.reservations.is_empty()) {
-                        return None;
-                    }
-                    total = total.saturating_add(shard.accounted_usage);
+            .ok()?;
+            if shard.reconcile_required || !shard.reservations.is_empty() {
+                match view {
+                    LedgerView::Accounted => {}
+                    LedgerView::Settled => return None,
+                    LedgerView::Stats => used_bytes = None,
                 }
-                Err(_) => return None,
             }
+            if let Some(reserved) = &mut reserved_bytes {
+                // Allocator credit is reusable headroom. Only the growth held
+                // by open operations is reserved against the bucket's usage.
+                let pending = shard
+                    .reservations
+                    .values()
+                    .try_fold(0_u64, |sum, item| sum.checked_add(item.growth()))?;
+                if pending > shard.accounted_usage {
+                    return None;
+                }
+                *reserved = reserved.checked_add(pending)?;
+            }
+            used_bytes = used_bytes.map(|total| total.saturating_add(shard.accounted_usage));
         }
-        Some(total)
+        Some(LedgerUsage {
+            used_bytes,
+            reserved_bytes,
+        })
     })
 }
 
@@ -4110,6 +4133,13 @@ mod tests {
             .used_bytes
     }
 
+    async fn snapshot_stats(job: &ReconcileJob) -> (Option<u64>, Option<u64>) {
+        let stats = super::super::checker::BucketQuotaSnapshot::read_stats(Arc::clone(&job.store), &job.bucket)
+            .await
+            .expect("read quota statistics");
+        (stats.used_bytes, stats.reserved_bytes)
+    }
+
     #[tokio::test]
     #[serial]
     async fn quota_snapshot_excludes_pending_growth_in_both_protocols() {
@@ -4120,6 +4150,7 @@ mod tests {
                 reconciliation_fixture(100).await
             };
             assert_eq!(snapshot_usage(&job).await, None, "no ledger or scanner sample");
+            assert_eq!(snapshot_stats(&job).await, (None, None));
             let quota = if sharded {
                 super::super::BucketQuota::new_sharded(100)
             } else {
@@ -4128,8 +4159,10 @@ mod tests {
             };
             let mut pending = quota_reservation(&job, 0, 7).await.expect("precharge growth");
             assert_eq!(snapshot_usage(&job).await, None, "growth is still reserved");
+            assert_eq!(snapshot_stats(&job).await, (None, Some(7)));
             pending.mark_commit_started().await.expect("start publication");
             assert_eq!(snapshot_usage(&job).await, None, "publication is uncertain");
+            assert_eq!(snapshot_stats(&job).await, (None, Some(7)));
             assert_eq!(
                 read_durable_accounted_usage(
                     Arc::clone(&job.store),
@@ -4144,7 +4177,36 @@ mod tests {
             );
             pending.abort().await;
             assert_eq!(snapshot_usage(&job).await, Some(10), "unspent credit is not usage");
+            assert_eq!(snapshot_stats(&job).await, (Some(10), Some(0)));
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_stats_sums_only_net_growth_across_funded_shards() {
+        let (_dirs, job) = sharded_reconciliation_fixture(100).await;
+        let key = (0..100)
+            .map(|index| format!("new-{index}"))
+            .find(|key| shard_index(key) != shard_index("seed"))
+            .expect("another shard");
+        let opts = ObjectOptions::default();
+        let overwrite = begin(&job.store.ctx, &job.bucket, "seed", &opts, 0, 0)
+            .await
+            .expect("begin overwrite")
+            .reserve(10, 13)
+            .await
+            .expect("reserve overwrite");
+        let create = begin(&job.store.ctx, &job.bucket, &key, &opts, 0, 0)
+            .await
+            .expect("begin create")
+            .reserve(0, 4)
+            .await
+            .expect("reserve create");
+        assert_eq!(snapshot_stats(&job).await, (None, Some(7)));
+        overwrite.abort().await;
+        assert_eq!(snapshot_stats(&job).await, (None, Some(4)));
+        create.abort().await;
+        assert_eq!(snapshot_stats(&job).await, (Some(10), Some(0)));
     }
 
     #[tokio::test]
@@ -4159,6 +4221,7 @@ mod tests {
         assert!(ledger.reconcile_required && ledger.reservations.is_empty());
         assert_eq!(ledger.accounted_usage, 10);
         assert_eq!(snapshot_usage(&job).await, None);
+        assert_eq!(snapshot_stats(&job).await, (None, Some(0)));
         expire_reconciliation_backoff(&job).await;
         job.run().await.expect("recount");
         assert_eq!(snapshot_usage(&job).await, Some(3));
@@ -4181,6 +4244,7 @@ mod tests {
         let mut allocator = QuotaAllocatorLedger::new(job.bucket_incarnation, job.quota_revision, 100);
         save(&allocator).await;
         assert_eq!(snapshot_usage(&job).await, None, "no bootstrap walk");
+        assert_eq!(snapshot_stats(&job).await, (None, None));
         allocator.generation = SHARDED_BOOTSTRAP_GENERATION;
         let id = Uuid::new_v4();
         let seed = shard_index("seed");
@@ -4200,6 +4264,7 @@ mod tests {
             );
             save(&allocator).await;
             assert_eq!(snapshot_usage(&job).await, expected);
+            assert_eq!(snapshot_stats(&job).await, (expected, expected.map(|_| 0)));
         }
         let shard_path = shard_object(&ledger_object(&job.bucket), seed, job.bucket_incarnation, job.quota_revision);
         let mut shard = QuotaShardLedger::new(job.bucket_incarnation, job.quota_revision, seed);

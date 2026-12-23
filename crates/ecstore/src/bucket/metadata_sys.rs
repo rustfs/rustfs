@@ -2500,12 +2500,12 @@ pub(crate) fn integrity_migration_metadata_in<'a>(
     })
 }
 
-/// Read a quota for a scoped admin request. The legacy metadata helpers may
-/// fall back to the process store while another instance is still starting.
-pub(crate) fn read_scoped_quota_snapshot<'a>(
+/// Admin snapshots must never fall back to another instance's process store.
+fn read_scoped_authority<'a>(
     store: &'a Arc<ECStore>,
     bucket: &'a str,
-) -> BoxFuture<'a, Result<(Option<BucketQuota>, Uuid, OffsetDateTime)>> {
+    operation: &'static str,
+) -> BoxFuture<'a, Result<BucketMetadataAuthority>> {
     Box::pin(async move {
         // Keep the metadata store binding stable across a live topology cutover.
         let _topology_guard = store.ctx.bucket_topology_gate().read_owned().await;
@@ -2514,13 +2514,56 @@ pub(crate) fn read_scoped_quota_snapshot<'a>(
         if !Arc::ptr_eq(store, &owner) {
             return Err(Error::PreconditionFailed);
         }
-        let transaction =
-            acquire_metadata_transaction_guard(owner, bucket, "bucket_quota_read", rustfs_lock::LockType::Shared).await?;
+        let transaction = acquire_metadata_transaction_guard(owner, bucket, operation, rustfs_lock::LockType::Shared).await?;
         let authority = sys
             .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
             .await?;
         BucketMetadataSys::ensure_transaction_lock_held(bucket, &transaction)?;
+        Ok(authority)
+    })
+}
+
+pub(crate) fn read_scoped_quota_snapshot<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<(Option<BucketQuota>, Uuid, OffsetDateTime)>> {
+    Box::pin(async move {
+        let authority = read_scoped_authority(store, bucket, "bucket_quota_read").await?;
         quota_config_and_incarnation_from_authority(bucket, authority)
+    })
+}
+
+/// A persisted binding and its identity from a single bucket metadata revision.
+#[derive(PartialEq, Eq)]
+pub struct BucketEngineSnapshot {
+    pub binding: Vec<u8>,
+    pub bucket_incarnation: Uuid,
+    pub updated_at: OffsetDateTime,
+}
+
+/// Read a bucket engine binding without upgrading legacy metadata or attaching an engine.
+///
+/// # Errors
+/// Returns a storage error if the bucket is missing, its identity cannot be verified,
+/// or the request's store no longer owns the authoritative metadata.
+pub fn read_scoped_engine_snapshot<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<Option<BucketEngineSnapshot>>> {
+    Box::pin(async move {
+        match read_scoped_authority(store, bucket, "bucket_engine_read").await? {
+            BucketMetadataAuthority::Authoritative(metadata)
+                if metadata.bucket_incarnation_sidecar && !metadata.bucket_incarnation_id.is_nil() =>
+            {
+                Ok(metadata.engine_config().map(|(binding, updated_at)| BucketEngineSnapshot {
+                    binding: binding.to_vec(),
+                    bucket_incarnation: metadata.bucket_incarnation_id,
+                    updated_at,
+                }))
+            }
+            BucketMetadataAuthority::MissingBucket => Err(Error::BucketNotFound(bucket.to_owned())),
+            _ => Err(Error::PreconditionFailed),
+        }
     })
 }
 

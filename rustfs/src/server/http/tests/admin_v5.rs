@@ -11,7 +11,7 @@ const ACCOUNT: &str = "/rustfs/admin/v5/account";
 const UNITS: &str = "/rustfs/admin/v5/storageUnits";
 const QUOTA: &str = "/rustfs/admin/v5/buckets/quota-test/quota";
 
-fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), expected: StatusCode) -> Value {
+pub(super) fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), expected: StatusCode) -> Value {
     assert_eq!(status, expected, "unexpected Admin v5 response: {body:?}");
     assert_eq!(headers[CONTENT_TYPE], "application/json");
     assert!(
@@ -118,10 +118,19 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert_eq!(capabilities["apiVersion"], "v5");
         assert_eq!(capabilities["name"], "apiCapabilities");
         let methods = capabilities["methods"].as_array().expect("advertised methods");
-        for method in ["GetApiCapabilities", "GetBucketQuota", "GetAccount", "GetStorageUnits"] {
+        for method in [
+            "GetApiCapabilities",
+            "GetBucketQuota",
+            "GetAccount",
+            "GetStorageUnits",
+            "GetBucketQuotaStats",
+            "GetRuntimeCapabilities",
+            "GetReleaseInfo",
+        ] {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
-        assert_eq!(methods.len(), 4);
+        assert_eq!(methods.iter().any(|m| m == "GetKvOverview"), cfg!(feature = "bucket-engines"));
+        assert_eq!(methods.len(), 7 + usize::from(cfg!(feature = "bucket-engines")));
         assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
 
         let account = v5_json(get(READER, ACCOUNT, "view=BASIC").await, StatusCode::OK);

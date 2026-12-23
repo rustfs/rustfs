@@ -54,6 +54,15 @@ use wire::{PEER_GET_RDMA, PEER_PUT_RDMA, RdmaKeyRequest, RdmaReply};
 
 pub const KV_CACHE_ENGINE: &str = "kv-cache";
 
+pub(crate) fn placement_reply(view: &rustfs_bucket_engine::PlacementView) -> PlacementReply {
+    PlacementReply {
+        version: view.version,
+        hash: PLACEMENT_HASH.to_owned(),
+        replicas: 1,
+        nodes: view.nodes.clone(),
+    }
+}
+
 /// Deadline for a forwarded single-key operation (a 28 MB value on a loaded
 /// link stays well inside it).
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -902,15 +911,7 @@ impl BucketEngine for KvCacheEngine {
                 let results = self.write_many(bucket, header.items, values).await?;
                 json_response(&WriteReply { results })
             }
-            PLACEMENT_VIEW => {
-                let placement = self.environment.placement();
-                json_response(&PlacementReply {
-                    version: placement.version,
-                    hash: PLACEMENT_HASH.to_owned(),
-                    replicas: 1,
-                    nodes: placement.nodes.clone(),
-                })
-            }
+            PLACEMENT_VIEW => json_response(&placement_reply(&self.environment.placement())),
             _ => Err(EngineError::UnknownOperation {
                 engine: self.descriptor.name.clone(),
                 operation: request.operation,
