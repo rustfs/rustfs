@@ -3407,6 +3407,45 @@ pub fn get_bucket_usage_memory(bucket: &str) -> BoxFuture<'_, Option<u64>> {
     })
 }
 
+/// A single-node PUT can commit after the last certified scanner sample. Only
+/// the published store owns the process-local usage caches, and a name alone
+/// cannot bind a mutation to the requested bucket generation.
+pub(crate) async fn quota_snapshot_usage(store: &Arc<ECStore>, bucket: &str, incarnation: uuid::Uuid) -> Option<u64> {
+    if incarnation.is_nil() {
+        return None;
+    }
+    let topology = store.ctx.bucket_topology_gate().read_owned().await;
+    if runtime_sources::object_store_handle().is_none_or(|active| !Arc::ptr_eq(&active, store)) {
+        // Embedded stores must neither consume nor populate the shared scanner cache.
+        drop(topology);
+        let loaded = load_data_usage_from_backend_with_baseline(Arc::clone(store)).await.ok()?;
+        return UsageSnapshot::new(loaded.info, loaded.invalid_certification_claim)
+            .bucket_usage_certification(bucket, incarnation)
+            .certified_bytes();
+    }
+
+    let single_node = store.ctx.is_erasure_sd().await || (store.ctx.is_erasure().await && !store.ctx.is_dist_erasure().await);
+    if single_node
+        && let Some(cached) = memory_cache().read().await.get(bucket)
+        && cached.authoritative
+        && cached.dirty
+        && cached
+            .usage
+            .bucket_incarnation
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            == Some(incarnation)
+    {
+        // Pending deletes remain charged for admission, not for usage reporting.
+        return Some(cached.usage.size);
+    }
+    drop(topology);
+    load_bucket_usage_from_backend_cached(Arc::clone(store), bucket, incarnation)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Read-only statistics show the post-delete value. The local hold on deleted
 /// bytes is an admission precaution, not part of the bucket's measured size.
 pub(crate) fn get_bucket_usage_for_statistics(bucket: &str) -> BoxFuture<'_, Option<u64>> {
@@ -9801,6 +9840,98 @@ mod tests {
         let mut baseline = HashMap::new();
         backfill_degraded_baseline_from_observed(&mut baseline, &base_partial);
         assert_eq!(baseline.get("quota-bucket"), Some(&0));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_snapshot_uses_only_local_committed_usage_for_the_current_incarnation() {
+        use crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+        use crate::bucket::quota::checker::BucketQuotaSnapshot;
+        use crate::config::com::save_config;
+        use crate::layout::endpoints::SetupType;
+        use crate::runtime::global::GLOBAL_OBJECT_API;
+
+        struct RestoreStore(Option<Arc<ECStore>>);
+        impl Drop for RestoreStore {
+            fn drop(&mut self) {
+                GLOBAL_OBJECT_API.store(self.0.take());
+            }
+        }
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let (_other_dirs, other) = isolated_store_over_temp_disks().await;
+        let bucket = format!("quota-usage-{}", uuid::Uuid::new_v4().simple());
+        let mut baseline = data_usage_info_for_test(&bucket, 0, 0, SystemTime::now());
+        baseline.scanner_epoch = Some(1);
+        baseline.scanner_cycle = Some(1);
+        baseline.usage_snapshot_converged = Some(true);
+        bind_admin_usage_test_identities(&store, &mut baseline).await;
+        store.ctx.update_erasure_type(SetupType::Erasure).await;
+        other.ctx.update_erasure_type(SetupType::Erasure).await;
+        let _restore = RestoreStore(GLOBAL_OBJECT_API.swap(Some(Arc::clone(&store))));
+        save_config(
+            Arc::clone(&store),
+            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+            serde_json::to_vec(&baseline).expect("encode empty scanner baseline"),
+        )
+        .await
+        .expect("save scanner baseline");
+        invalidate_data_usage_snapshot_cache().await;
+        replace_bucket_usage_memory_from_authoritative(&bucket, baseline.buckets_usage[&bucket].clone(), SystemTime::now()).await;
+        let before = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, true)
+            .await
+            .expect("empty quota");
+        let incarnation = before.bucket_incarnation;
+        assert_eq!(before.used_bytes, Some(0));
+
+        let mut payload = PutObjReader::from_vec(vec![1; 4096]);
+        store
+            .put_object(&bucket, "sample.bin", &mut payload, &ObjectOptions::default())
+            .await
+            .expect("commit PUT");
+        // Apply the successful PUT receipt exactly as the S3 request path does.
+        record_bucket_object_write_memory(&bucket, None, 4096).await;
+        let after = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, true)
+            .await
+            .expect("updated usage");
+        assert_eq!(after.used_bytes, Some(4096));
+        assert_eq!(after.quota_revision, before.quota_revision);
+        assert_eq!(
+            load_bucket_usage_from_backend_cached(Arc::clone(&store), &bucket, incarnation)
+                .await
+                .expect("unchanged scanner"),
+            Some(0)
+        );
+
+        // Even a caller passing the published bucket's exact UUID cannot read
+        // its process-local counters or cached scanner result through another store.
+        assert_eq!(quota_snapshot_usage(&other, &bucket, incarnation).await, None);
+        for setup in [SetupType::DistErasure, SetupType::Unknown] {
+            store.ctx.update_erasure_type(setup).await;
+            assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(0));
+        }
+        store.ctx.update_erasure_type(SetupType::ErasureSD).await;
+        assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(4096));
+        record_bucket_object_delete_memory(&bucket, 4096, true).await;
+        assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(0));
+
+        for (authoritative, stamp) in [
+            (false, Some(incarnation.to_string())),
+            (true, None),
+            (true, Some("invalid".to_owned())),
+            (true, Some(uuid::Uuid::new_v4().to_string())),
+        ] {
+            {
+                let mut cache = memory_cache().write().await;
+                let entry = cache.get_mut(&bucket).expect("local bucket statistics");
+                entry.authoritative = authoritative;
+                entry.usage.bucket_incarnation = stamp;
+                entry.usage.size = 9999;
+            }
+            assert_eq!(quota_snapshot_usage(&store, &bucket, incarnation).await, Some(0));
+        }
+        memory_cache().write().await.remove(&bucket);
+        invalidate_data_usage_snapshot_cache().await;
     }
 
     #[tokio::test]
