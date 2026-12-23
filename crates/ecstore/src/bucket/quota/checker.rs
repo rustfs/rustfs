@@ -68,9 +68,7 @@ impl BucketQuotaSnapshot {
         let config = config.unwrap_or_default();
         let used_bytes = if !include_usage {
             None
-        } else if let Ok(Some(bytes)) =
-            crate::data_usage::load_bucket_usage_from_backend_cached(Arc::clone(&store), bucket, bucket_incarnation).await
-        {
+        } else if let Some(bytes) = crate::data_usage::quota_snapshot_usage(&store, bucket, bucket_incarnation).await {
             Some(bytes)
         } else {
             super::reservation::read_durable_accounted_usage(store, bucket, bucket_incarnation, quota_revision, &config).await
