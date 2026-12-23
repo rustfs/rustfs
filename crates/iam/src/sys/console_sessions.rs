@@ -366,6 +366,8 @@ mod tests {
         );
     }
 
+    // TestECStoreEnv initializes the process-wide deployment ID. Serialize its
+    // callers with the other IAM store tests while keeping login races inside each test.
     async fn site() -> (tempfile::TempDir, rustfs_test_utils::TestECStoreEnv) {
         if crate::root_credentials::credentials().is_none() {
             let _ = rustfs_credentials::init_global_action_credentials(
@@ -400,6 +402,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn oidc_console_logout_survives_restart_and_preserves_other_grants() {
         let (_dir, env) = site().await;
         let node = || async { IamSys::new(IamCache::new(ObjectStore::new(env.ecstore.clone())).await.unwrap()) };
@@ -493,6 +496,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn oidc_console_site_logout_survives_reordered_and_repeated_sts_delivery() {
         let (_local_dir, local) = site().await;
         let (_replica_dir, replica) = site().await;
