@@ -273,11 +273,11 @@ mod tests {
     }
 
     /// Sends `request` through a gateway whose only handler is the probe, registered for `O`, and
-    /// returns what the probe built.
-    async fn envelope_of<O: OperationCodec>(
+    /// returns the response even if the gateway rejected the request.
+    async fn probe_request<O: OperationCodec>(
         request: Request<Empty<Bytes>>,
         server_ctx: &Arc<ServerContextSlot>,
-    ) -> RequestEnvelope
+    ) -> (http::Response<rustfs_gateway::Body>, Arc<Probe>)
     where
         O::Output: Default,
     {
@@ -296,7 +296,19 @@ mod tests {
             .build()
             .expect("the probe service assembles");
 
-        let response = service.call(request).await;
+        (service.call(request).await, probe)
+    }
+
+    /// Sends `request` through a gateway whose only handler is the probe, registered for `O`, and
+    /// returns what the probe built.
+    async fn envelope_of<O: OperationCodec>(
+        request: Request<Empty<Bytes>>,
+        server_ctx: &Arc<ServerContextSlot>,
+    ) -> RequestEnvelope
+    where
+        O::Output: Default,
+    {
+        let (response, probe) = probe_request::<O>(request, server_ctx).await;
         let status = response.status();
         if status != StatusCode::OK {
             let body = response
@@ -524,9 +536,23 @@ mod tests {
         assert_eq!(conditions.get("authType"), Some(&vec!["REST-QUERY-STRING".to_owned()]));
         assert_eq!(conditions.get("signatureversion"), Some(&vec!["AWS4-HMAC-SHA256".to_owned()]));
 
-        let anon_request = list_buckets_request("/")
+        // A signed-stream marker needs a signer and must never reach the probe.
+        let streaming = list_buckets_request("/")
             .header("awsaccesskeyid", "x")
             .header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .header("action", "AssumeRole")
+            .body(Empty::new())
+            .expect("static request");
+        let (response, probe) = probe_request::<dto::ListBuckets>(streaming, &ServerContextSlot::new()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("<Code>InvalidRequest</Code>"));
+        assert!(probe.seen.lock().unwrap().is_none());
+
+        let anon_request = list_buckets_request("/")
+            .header("awsaccesskeyid", "x")
+            .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
             .header("content-type", "multipart/form-data; boundary=x")
             .header("action", "AssumeRole")
             .body(Empty::new())

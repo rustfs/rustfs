@@ -1,0 +1,7 @@
+{
+  "bucket": "analytics-lake",
+  "quota": 1610612736,
+  "quota_type": "HARD",
+  "reservation_protocol": 2,
+  "size": null
+}

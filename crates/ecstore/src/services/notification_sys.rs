@@ -130,7 +130,8 @@ const DECOMMISSION_TARGET_FENCE_POLICY_SUPPORTED_VERSION: u32 = 4;
 // Keep this synchronized with the version served by node_service. Including
 // the local member in the minimum prevents an older coordinator from
 // self-authorizing a policy implemented only by newer remote peers.
-const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 7;
+const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 8;
+const RESTORE_COPYBACK_RETIREMENT_VERSION: u32 = 8;
 const VERSION_PLACEMENT_POLICY_SUPPORTED_VERSION: u32 = 7;
 const SHARDED_QUOTA_POLICY_SUPPORTED_VERSION: u32 = 6;
 /// Version 5 preserves explicit transition state/destination bindings and
@@ -996,6 +997,16 @@ pub fn configured_fleet_topology_fingerprint() -> Option<String> {
 // Placement records are durable. Only send them to peers that implement
 // create-only publication and understand the check on RenameData.
 pub(crate) async fn version_placement_fleet() -> Result<(Arc<String>, BTreeMap<String, Uuid>)> {
+    probe_writer_fleet(VERSION_PLACEMENT_POLICY_SUPPORTED_VERSION).await
+}
+
+// Older disks clear the restore markers but keep the directory. Choose one
+// metadata representation for the whole write, even during a rolling upgrade.
+pub(crate) async fn restore_copyback_retirement_supported() -> bool {
+    probe_writer_fleet(RESTORE_COPYBACK_RETIREMENT_VERSION).await.is_ok()
+}
+
+async fn probe_writer_fleet(required_version: u32) -> Result<(Arc<String>, BTreeMap<String, Uuid>)> {
     let topology = configured_fleet_topology_fingerprint_shared().ok_or(Error::ErasureWriteQuorum)?;
     let notification_sys = get_global_notification_sys().ok_or(Error::ErasureWriteQuorum)?;
     let (peers, minimum) = timeout(
@@ -1004,13 +1015,18 @@ pub(crate) async fn version_placement_fleet() -> Result<(Arc<String>, BTreeMap<S
     )
     .await
     .map_err(|_| Error::ErasureWriteQuorum)??;
-    if peers.is_empty()
-        || minimum < VERSION_PLACEMENT_POLICY_SUPPORTED_VERSION
-        || configured_fleet_topology_fingerprint_shared().as_ref() != Some(&topology)
-    {
+    if configured_fleet_topology_fingerprint_shared().as_ref() != Some(&topology) {
         return Err(Error::ErasureWriteQuorum);
     }
+    require_writer_fleet(&peers, minimum, required_version)?;
     Ok((topology, peers))
+}
+
+fn require_writer_fleet(peers: &BTreeMap<String, Uuid>, minimum: u32, required_version: u32) -> Result<()> {
+    if peers.is_empty() || minimum < required_version {
+        return Err(Error::ErasureWriteQuorum);
+    }
+    Ok(())
 }
 
 pub fn cross_pool_fence_fleet_proof_matches(proof: &CrossPoolFenceFleetProofToken) -> bool {
@@ -5311,6 +5327,23 @@ mod tests {
             unavailable_nodes: vec!["node-b:9000".to_string()],
         };
         assert!(!partial.is_complete(), "a silent member must make the sum partial");
+    }
+
+    #[test]
+    fn copyback_retirement_requires_support_from_every_peer() {
+        let peers = BTreeMap::from([("node-b:9000".to_string(), Uuid::new_v4())]);
+        assert!(require_writer_fleet(&peers, 7, VERSION_PLACEMENT_POLICY_SUPPORTED_VERSION).is_ok());
+        assert!(require_writer_fleet(&peers, 7, RESTORE_COPYBACK_RETIREMENT_VERSION).is_err());
+        assert!(require_writer_fleet(&BTreeMap::new(), 8, RESTORE_COPYBACK_RETIREMENT_VERSION).is_err());
+        assert!(require_writer_fleet(&peers, 8, RESTORE_COPYBACK_RETIREMENT_VERSION).is_ok());
+        assert!(
+            require_writer_fleet(
+                &peers,
+                LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION,
+                RESTORE_COPYBACK_RETIREMENT_VERSION
+            )
+            .is_ok()
+        );
     }
 
     #[test]

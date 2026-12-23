@@ -254,6 +254,19 @@ pub(crate) fn capture_command_logs(
     Ok(())
 }
 
+fn trusted_https_client(
+    ca_pem: Vec<u8>,
+) -> Result<aws_sdk_s3::config::SharedHttpClient, Box<dyn std::error::Error + Send + Sync>> {
+    use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore, rustls_provider::CryptoMode};
+    let tls = TlsContext::builder()
+        .with_trust_store(TrustStore::empty().with_pem_certificate(ca_pem))
+        .build()?;
+    Ok(SmithyHttpClientBuilder::new()
+        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+        .tls_context(tls)
+        .build_https())
+}
+
 pub(crate) fn build_test_s3_config(
     endpoint_url: &str,
     access_key: &str,
@@ -430,6 +443,7 @@ pub(crate) async fn signed_s3_request_with_headers(
     extra_headers: &http::HeaderMap,
 ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
     signed_s3_request_with_session_token(
+        &local_http_client(),
         method,
         url,
         body,
@@ -451,6 +465,7 @@ struct SigningCredentials<'a> {
 }
 
 async fn signed_s3_request_with_session_token(
+    client: &HttpClient,
     method: http::Method,
     url: &str,
     body: Option<String>,
@@ -482,7 +497,7 @@ async fn signed_s3_request_with_session_token(
         "us-east-1",
     );
 
-    let mut request = local_http_client().request(method, url);
+    let mut request = client.request(method, url);
     for (name, value) in signed.headers() {
         request = request.header(name, value);
     }
@@ -516,6 +531,7 @@ pub(crate) async fn admin_request_with_session_token(
     let url = format!("{base_url}{path_and_query}");
     let content_type = body.as_ref().map(|_| "application/json");
     let response = signed_s3_request_with_session_token(
+        &local_http_client(),
         method,
         &url,
         body,
@@ -533,6 +549,33 @@ pub(crate) async fn admin_request_with_session_token(
     Ok((status, body))
 }
 
+impl RustFSTestEnvironment {
+    /// Sign and send a root request with this fixture's transport and trust roots.
+    pub(crate) async fn signed_s3_request(
+        &self,
+        method: http::Method,
+        url: &str,
+        body: Option<String>,
+        content_type: Option<&str>,
+        headers: &http::HeaderMap,
+    ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
+        signed_s3_request_with_session_token(
+            &self.http_client_builder().build()?,
+            method,
+            url,
+            body,
+            content_type,
+            SigningCredentials {
+                access_key: &self.access_key,
+                secret_key: &self.secret_key,
+                session_token: None,
+            },
+            headers,
+        )
+        .await
+    }
+}
+
 /// Sends a root-credential admin request and returns its successful response body.
 pub(crate) async fn admin_ok(
     env: &RustFSTestEnvironment,
@@ -540,8 +583,13 @@ pub(crate) async fn admin_ok(
     path_and_query: &str,
     body: Option<String>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let (status, response_body) =
-        admin_request(&env.url, method.clone(), path_and_query, body, &env.access_key, &env.secret_key).await?;
+    let url = format!("{}{path_and_query}", env.url);
+    let content_type = body.as_ref().map(|_| "application/json");
+    let response = env
+        .signed_s3_request(method.clone(), &url, body, content_type, &http::HeaderMap::new())
+        .await?;
+    let status = response.status();
+    let response_body = response.text().await?;
     if !status.is_success() {
         return Err(format!("{method} {path_and_query} failed: {status} {response_body}").into());
     }
@@ -702,6 +750,12 @@ pub fn init_logging() {
     });
 }
 
+struct LoopbackTls {
+    directory: tempfile::TempDir,
+    certificate: reqwest::Certificate,
+    client: aws_sdk_s3::config::SharedHttpClient,
+}
+
 /// RustFS server environment for E2E testing
 pub struct RustFSTestEnvironment {
     pub temp_dir: String,
@@ -710,6 +764,7 @@ pub struct RustFSTestEnvironment {
     pub access_key: String,
     pub secret_key: String,
     pub process: Option<Child>,
+    tls: Option<LoopbackTls>,
     /// When set, the spawned server's stdout+stderr are redirected (append) to
     /// this file instead of being inherited by the test process. Lets a test
     /// grep the child's logs (e.g. to confirm which GET reader path ran).
@@ -723,6 +778,23 @@ impl RustFSTestEnvironment {
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let port = Self::find_available_port().await?;
         Self::with_address(&format!("127.0.0.1:{port}")).await
+    }
+
+    /// Use an isolated certificate for loopback tests that send customer keys.
+    pub(crate) async fn new_https() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut env = Self::new().await?;
+        let directory = tempfile::tempdir()?;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])?;
+        let pem = cert.cert.pem();
+        fs::write(directory.path().join("rustfs_cert.pem"), &pem).await?;
+        fs::write(directory.path().join("rustfs_key.pem"), cert.signing_key.serialize_pem()).await?;
+        env.url = format!("https://{}", env.address);
+        env.tls = Some(LoopbackTls {
+            directory,
+            certificate: reqwest::Certificate::from_pem(pem.as_bytes())?,
+            client: trusted_https_client(pem.into_bytes())?,
+        });
+        Ok(env)
     }
 
     /// Create a new test environment with specific address
@@ -746,6 +818,7 @@ impl RustFSTestEnvironment {
             access_key: fixture_access_key(DEFAULT_ACCESS_KEY),
             secret_key: DEFAULT_SECRET_KEY.to_string(),
             process: None,
+            tls: None,
             capture_log_path,
             #[cfg(windows)]
             private_console: false,
@@ -845,6 +918,9 @@ impl RustFSTestEnvironment {
         // collides with unrelated local services (e.g. Docker Desktop). Tests
         // that need the console can still override this via extra_env.
         command.env("RUSTFS_CONSOLE_ENABLE", "false");
+        if let Some(tls) = &self.tls {
+            command.env("RUSTFS_TLS_PATH", tls.directory.path());
+        }
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -953,7 +1029,7 @@ impl RustFSTestEnvironment {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("Waiting for RustFS server to be ready on {}", self.address);
         let client = self.create_s3_client();
-        let health_client = HttpClient::builder().no_proxy().timeout(Duration::from_secs(2)).build()?;
+        let health_client = self.http_client_builder().timeout(Duration::from_secs(2)).build()?;
 
         for i in 0..60 {
             if let Some(process) = self.process.as_mut()
@@ -986,6 +1062,14 @@ impl RustFSTestEnvironment {
         Ok(())
     }
 
+    pub(crate) fn http_client_builder(&self) -> reqwest::ClientBuilder {
+        let builder = HttpClient::builder().no_proxy();
+        match &self.tls {
+            Some(tls) => builder.tls_certs_only([tls.certificate.clone()]),
+            None => builder,
+        }
+    }
+
     /// Create an AWS S3 client configured for this RustFS instance
     pub fn create_s3_client(&self) -> Client {
         self.create_s3_client_with_credentials(&self.access_key, &self.secret_key)
@@ -993,7 +1077,15 @@ impl RustFSTestEnvironment {
 
     /// Create an AWS S3 client with explicit credentials for this RustFS instance.
     pub fn create_s3_client_with_credentials(&self, access_key: &str, secret_key: &str) -> Client {
-        Client::from_conf(build_test_s3_config(&self.url, access_key, secret_key, None, "e2e-test"))
+        Client::from_conf(self.s3_config(access_key, secret_key))
+    }
+
+    pub(crate) fn s3_config(&self, access_key: &str, secret_key: &str) -> Config {
+        let config = build_test_s3_config(&self.url, access_key, secret_key, None, "e2e-test");
+        match &self.tls {
+            Some(tls) => config.to_builder().http_client(tls.client.clone()).build(),
+            None => config,
+        }
     }
 
     /// Create test bucket
@@ -1942,14 +2034,7 @@ impl RustFSTestClusterEnvironment {
         let mut config =
             build_test_s3_config(&self.nodes[node_idx].url, &self.access_key, &self.secret_key, None, "cluster-test");
         if let Some(ca_pem) = &self.tls_ca_pem {
-            use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore, rustls_provider::CryptoMode};
-            let tls = TlsContext::builder()
-                .with_trust_store(TrustStore::empty().with_pem_certificate(ca_pem.clone()))
-                .build()?;
-            let client = SmithyHttpClientBuilder::new()
-                .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
-                .tls_context(tls)
-                .build_https();
+            let client = trusted_https_client(ca_pem.clone())?;
             config = config.to_builder().http_client(client).build();
         }
         Ok(Client::from_conf(config))
