@@ -23,7 +23,7 @@
 //!
 //! Upstream: `router::S3Router` registers routes and dispatches through it.
 
-use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, is_admin_path};
+use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, has_path_prefix, is_admin_path};
 use hyper::Method;
 use matchit::Router;
 
@@ -33,8 +33,17 @@ pub(crate) struct RouteTable<T> {
     registered_routes: Vec<String>,
 }
 
+/// Reserve both spellings before legacy path normalization. Only the RustFS
+/// spelling has routes, including for future byte transfers.
+pub(crate) fn is_admin_v5_path(path: &str) -> bool {
+    path.strip_prefix(ADMIN_PREFIX)
+        .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
+        .is_some_and(|suffix| has_path_prefix(suffix, "/v5") || has_path_prefix(suffix, "/media/v5"))
+}
+
 pub(crate) fn canonicalize_admin_path(path: &str) -> std::borrow::Cow<'_, str> {
     if is_admin_path(path)
+        && !is_admin_v5_path(path)
         && let Some(suffix) = path.strip_prefix(MINIO_ADMIN_PREFIX)
     {
         return std::borrow::Cow::Owned(format!("{ADMIN_PREFIX}{suffix}"));

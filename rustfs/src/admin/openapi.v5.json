@@ -1,0 +1,204 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "RustFS Admin API", "version": "5.0.0-draft" },
+  "servers": [{ "url": "/rustfs/admin/v5" }],
+  "security": [{ "SigV4": [] }],
+  "paths": {
+    "/apiCapabilities": {
+      "get": {
+        "operationId": "GetApiCapabilities",
+        "description": "Discover enabled methods, not the caller's permissions.",
+        "responses": {
+          "200": {
+            "description": "Methods and views supported by this management endpoint",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiCapabilities" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/buckets/{bucket}/quota": {
+      "get": {
+        "operationId": "GetBucketQuota",
+        "description": "FULL requires s3:GetBucketQuota for ordinary buckets. Vector buckets and CONFIG require admin:SetBucketQuota. CONFIG never returns usage.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
+          { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["FULL", "CONFIG"], "default": "FULL" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "A quota for one bucket instance, with a configuration etag independent of usage",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketQuota" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/account": {
+      "get": {
+        "operationId": "GetAccount",
+        "description": "Read the authenticated caller's own account. No target identity can be supplied.",
+        "parameters": [
+          { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["BASIC"], "default": "BASIC" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Self-service profile without policy documents or credentials",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Account" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/storageUnits": {
+      "get": {
+        "operationId": "GetStorageUnits",
+        "description": "Read the display preference. Only admin:ConfigUpdate grants permission to change it.",
+        "responses": {
+          "200": {
+            "description": "Deployment-wide storage unit preference",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StorageUnits" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "SigV4": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "Sign the final request with AWS Signature Version 4 for service s3. Include the session token for temporary credentials. Static tokens and query signatures are not accepted."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "HTTP error with a stable ErrorInfo reason",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+      }
+    },
+    "schemas": {
+      "ApiCapabilities": {
+        "type": "object",
+        "required": ["name", "apiVersion", "methods"],
+        "properties": {
+          "name": { "type": "string", "const": "apiCapabilities" },
+          "apiVersion": { "type": "string", "const": "v5" },
+          "methods": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+          "supportedViews": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["method", "views"],
+              "properties": {
+                "method": { "type": "string" },
+                "views": { "type": "array", "uniqueItems": true, "items": { "type": "string" } }
+              }
+            }
+          },
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" } }
+        }
+      },
+      "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
+      "BucketQuota": {
+        "type": "object",
+        "required": ["name", "etag", "mode", "usageState"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/quota$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "mode": { "type": "string", "enum": ["HARD", "UNLIMITED"] },
+          "limitBytes": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "reservationProtocol": { "type": "integer", "enum": [1, 2] },
+          "usageState": { "type": "string", "enum": ["MEASURED", "UNKNOWN"] },
+          "usedBytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "mode": { "const": "HARD" } } },
+            "then": { "required": ["limitBytes"] },
+            "else": { "not": { "required": ["limitBytes"] } }
+          },
+          {
+            "if": { "properties": { "usageState": { "const": "MEASURED" } } },
+            "then": { "required": ["usedBytes"] },
+            "else": { "not": { "required": ["usedBytes"] } }
+          }
+        ]
+      },
+      "StorageUnits": {
+        "type": "object",
+        "required": ["name", "mode", "canUpdate", "etag"],
+        "properties": {
+          "name": { "type": "string", "const": "storageUnits" },
+          "mode": { "type": "string", "enum": ["BINARY", "DECIMAL"] },
+          "canUpdate": { "type": "boolean" },
+          "etag": { "$ref": "#/components/schemas/Etag" }
+        }
+      },
+      "Account": {
+        "type": "object",
+        "required": ["name", "accessKey", "identityType", "credentialsSource", "status", "isOwner", "isAdmin", "memberOf", "mutable", "mfa"],
+        "properties": {
+          "name": { "type": "string", "const": "account" },
+          "accessKey": { "type": "string" },
+          "sessionAccessKey": { "type": "string" },
+          "identityType": { "type": "string", "enum": ["ROOT", "IAM", "STS", "SERVICE_ACCOUNT"] },
+          "credentialsSource": { "type": "string", "enum": ["ENV", "IAM"] },
+          "displayName": { "type": "string" },
+          "email": { "type": "string" },
+          "picture": { "type": "string" },
+          "status": { "type": "string" },
+          "isOwner": { "type": "boolean" },
+          "isAdmin": { "type": "boolean" },
+          "memberOf": { "type": "array", "items": { "type": "string" } },
+          "mutable": {
+            "type": "object",
+            "required": ["password", "username"],
+            "properties": { "password": { "type": "boolean" }, "username": { "type": "boolean" } }
+          },
+          "mfa": {
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "activatedAt": { "type": "string", "format": "date-time" },
+              "lastVerifiedAt": { "type": "string", "format": "date-time" },
+              "remainingCodes": { "type": "integer", "minimum": 0 },
+              "enrollmentAvailable": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "status", "message", "details"],
+            "properties": {
+              "code": { "type": "integer", "minimum": 400, "maximum": 599 },
+              "status": { "type": "string" },
+              "message": { "type": "string" },
+              "details": {
+                "type": "array",
+                "items": { "type": "object", "required": ["@type"] },
+                "contains": {
+                  "type": "object",
+                  "required": ["@type", "domain", "reason"],
+                  "properties": {
+                    "@type": { "const": "type.googleapis.com/google.rpc.ErrorInfo" },
+                    "domain": { "const": "admin.rustfs.com" },
+                    "reason": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]+$" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

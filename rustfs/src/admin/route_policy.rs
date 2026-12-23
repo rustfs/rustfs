@@ -1961,6 +1961,22 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
 
 pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/apiCapabilities",
+        DeferredRoutePolicyReason::CredentialOnly,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/buckets/{bucket}/quota",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(HttpMethod::Get, "/rustfs/admin/v5/account", DeferredRoutePolicyReason::CredentialOnly),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/storageUnits",
+        DeferredRoutePolicyReason::CredentialOnly,
+    ),
+    deferred(
         HttpMethod::Post,
         "/rustfs/admin/v3/replication/replica-tags/{bucket}",
         DeferredRoutePolicyReason::S3Action,

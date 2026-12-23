@@ -117,6 +117,10 @@ fn registered_admin_router() -> S3Router<AdminOperation> {
 
 fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
     vec![
+        admin_route(Method::GET, "/v5/apiCapabilities"),
+        admin_route_sample(Method::GET, "/v5/buckets/{bucket}/quota", "/v5/buckets/photos/quota"),
+        admin_route(Method::GET, "/v5/account"),
+        admin_route(Method::GET, "/v5/storageUnits"),
         admin_route_sample(Method::GET, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
         admin_route_sample(Method::PUT, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
         admin_route(Method::POST, "/v3/plugin-delegations"),
@@ -1005,6 +1009,39 @@ fn test_reverse_probe_targets_a_registered_devnull_route() {
 
 #[test]
 #[serial]
+fn v5_openapi_matches_registered_methods_and_paths() {
+    let spec: serde_json::Value = serde_json::from_str(include_str!("openapi.v5.json")).unwrap();
+    let base = spec["servers"][0]["url"].as_str().unwrap();
+    assert_eq!(base, "/rustfs/admin/v5");
+    let mut declared = BTreeSet::new();
+    for (path, operations) in spec["paths"].as_object().unwrap() {
+        for verb in operations.as_object().unwrap().keys() {
+            declared.insert(format!("{}|{base}{path}", verb.to_ascii_uppercase()));
+        }
+    }
+    let router = registered_admin_router();
+    let registered = router
+        .registered_routes()
+        .iter()
+        .filter(|key| {
+            key.split_once('|')
+                .is_some_and(|(_, path)| super::route_table::is_admin_v5_path(path))
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(registered, declared);
+    for key in [
+        "GET|/minio/admin/v5/account",
+        "GET|/rustfs/admin/v5/buckets/photos/quota:clear",
+        "PATCH|/rustfs/admin/v5/buckets/photos/quota",
+    ] {
+        let (method, path) = key.split_once('|').unwrap();
+        assert!(!router.contains_compatible_route(method.parse().unwrap(), path), "{key}");
+    }
+}
+
+#[test]
+#[serial]
 fn test_admin_route_matrix_matches_registered_routes() {
     let router = registered_admin_router();
 
@@ -1098,9 +1135,10 @@ fn test_admin_route_matrix_preserves_minio_admin_aliases() {
             .strip_prefix(ADMIN_PREFIX)
             .expect("matrix route is already filtered by admin prefix");
         let alias = compat_admin_alias_path(suffix);
-        assert!(
+        assert_eq!(
             router.contains_compatible_route(route.method.clone(), &alias),
-            "expected MinIO admin alias path to match: {} {}",
+            !route.pattern.starts_with("/rustfs/admin/v5/"),
+            "unexpected MinIO admin alias behavior: {} {}",
             route.method.as_str(),
             alias
         );
