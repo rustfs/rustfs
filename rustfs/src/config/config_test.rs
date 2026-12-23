@@ -263,6 +263,24 @@ mod tests {
 
     #[test]
     #[serial]
+    fn admin_v5_method_switches_accept_cli_and_environment_lists() {
+        temp_env::with_var(
+            rustfs_config::ENV_RUSTFS_ADMIN_V5_DISABLED_METHODS,
+            Some("GetBucketQuota,GetStorageUnits"),
+            || {
+                let opts = Opt::try_parse_from(["rustfs", "server", "/data"]).unwrap();
+                assert_eq!(
+                    Config::from_opt(opts).unwrap().admin_v5_disabled_methods,
+                    ["GetBucketQuota", "GetStorageUnits"]
+                );
+                let opts = Opt::try_parse_from(["rustfs", "--admin-v5-disabled-methods=GetKvOverview", "/data"]).unwrap();
+                assert_eq!(opts.admin_v5_disabled_methods, ["GetKvOverview"]);
+            },
+        );
+    }
+
+    #[test]
+    #[serial]
     fn admin_listener_migration_is_explicit_and_defaults_to_loopback() {
         let option = rustfs_config::ENV_RUSTFS_ADMIN_LEGACY_ON_S3;
         temp_env::with_vars([(option, None::<&str>), (rustfs_config::ENV_RUSTFS_CONSOLE_ADDRESS, None)], || {

@@ -2053,6 +2053,7 @@ fn assemble_s3_stack(
     let server_ctx = Arc::clone(&assembly.server_ctx);
     let native_admin = GatewayEdgeService(GatewayStack::assemble_admin(assembly.clone()).map_err(Error::other)?);
     let mut router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
+    router.disable_v5_methods(&config.admin_v5_disabled_methods)?;
     router.set_management_listener(assembly.console_origin);
     let control_plane =
         GatewayEdgeService(GatewayStack::assemble_control_plane(assembly.clone(), Arc::new(router)).map_err(Error::other)?);

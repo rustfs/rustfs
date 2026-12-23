@@ -433,7 +433,7 @@ impl GatewayStack {
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
         let v5 = self.control_plane && crate::admin::route_table::is_admin_v5_path(request.uri().path());
-        // The four read-only methods have no payload. A body-discarding codec
+        // The v5 GET methods have no payload. A body-discarding codec
         // must never turn a request with data into a successful signed read.
         let v5_body = v5
             && request.method() == http::Method::GET

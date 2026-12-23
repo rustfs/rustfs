@@ -47,6 +47,40 @@ pub(super) fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), e
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_method_rollback_updates_discovery_and_existing_signed_clients() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-rollout", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let original = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
+        for invalid in ["GetBucketQuotaa", "GetApiCapabilities", ""] {
+            config.admin_v5_disabled_methods = vec![invalid.to_owned()];
+            assert!(assemble_s3_stack(&config, None, assembly(slot.clone())).is_err());
+        }
+        config.admin_v5_disabled_methods = vec!["GetBucketQuota".into(), "GetAccount".into(), "GetAccount".into()];
+        let restricted = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let request = |path| signed(path, "", AUTHORITY, READER, USER_SECRET, Signed::Header);
+        let caps = v5_json(answer(restricted.clone(), request(CAPABILITIES)).await, StatusCode::OK);
+        for disabled in ["GetAccount", "GetBucketQuota"] {
+            assert!(!caps["methods"].as_array().unwrap().iter().any(|m| m == disabled));
+            assert!(
+                !caps["supportedViews"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["method"] == disabled)
+            );
+        }
+        for disabled in [ACCOUNT, QUOTA] {
+            v5_json(answer(restricted.clone(), request(disabled)).await, StatusCode::NOT_FOUND);
+        }
+        v5_json(answer(restricted, request(UNITS)).await, StatusCode::OK);
+        v5_json(answer(original, request(ACCOUNT)).await, StatusCode::OK);
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_federated_service_account_uses_its_virtual_parent() {
     use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
     use rustfs_iam::sys::{NewServiceAccountOpts, POLICYNAME};

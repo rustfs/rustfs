@@ -116,7 +116,7 @@ pub(crate) fn write_error<B>(
     *response.body_mut() = make_body(if head { Bytes::new() } else { body });
 }
 
-fn capabilities(single_node: bool) -> Value {
+fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     // A single node can speak for its whole deployment. Until peer support is
     // known, a distributed endpoint must not opt a client into any operation.
     if !single_node {
@@ -135,15 +135,20 @@ fn capabilities(single_node: bool) -> Value {
     let enabled: Vec<_> = methods
         .into_iter()
         .filter(|name| *name != "GetKvOverview" || cfg!(feature = "bucket-engines"))
+        .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect();
+    let mut views = Vec::new();
+    if enabled.contains(&"GetBucketQuota") {
+        views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
+    }
+    if enabled.contains(&"GetAccount") {
+        views.push(json!({"method": "GetAccount", "views": ["BASIC"]}));
+    }
     json!({
         "name": "apiCapabilities",
         "apiVersion": "v5",
         "methods": enabled,
-        "supportedViews": [
-            {"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]},
-            {"method": "GetAccount", "views": ["BASIC"]}
-        ]
+        "supportedViews": views
     })
 }
 
@@ -165,7 +170,11 @@ impl Operation for GetApiCapabilitiesHandler {
                     !endpoints.is_empty() && endpoints.iter().all(|endpoint| endpoint.is_local)
                 })
         });
-        Ok(AdminResponse::new(StatusCode::OK, Body::from(capabilities(single_node).to_string())))
+        let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
+        Ok(AdminResponse::new(
+            StatusCode::OK,
+            Body::from(capabilities(single_node, disabled).to_string()),
+        ))
     }
 }
 
@@ -187,7 +196,10 @@ mod tests {
 
     #[test]
     fn unknown_peer_support_cannot_enable_a_method_or_view() {
-        assert_eq!(capabilities(false), json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []}));
+        assert_eq!(
+            capabilities(false, &[]),
+            json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
+        );
     }
 
     #[test]
@@ -202,7 +214,7 @@ mod tests {
                 entry["get"]["operationId"].as_str().unwrap()
             })
             .collect();
-        let local = capabilities(true);
+        let local = capabilities(true, &[]);
         let methods = local["methods"].as_array().unwrap();
         assert_eq!(declared.len(), paths.len());
         if !cfg!(feature = "bucket-engines") {

@@ -34,9 +34,19 @@ fn admin_v5_kv_overview_scopes_placement_and_each_optional_sample() {
         let get = |key, query| answer(edge.clone(), signed(PATH, query, "localhost:9001", key, USER_SECRET, Signed::Header));
         v5_json(get("list-allowed", "").await, StatusCode::FORBIDDEN);
         v5_json(get("info-no-policy", "").await, StatusCode::BAD_REQUEST);
-        for invalid in ["includeSample=1", "includeSample=true&includeSample=false", "prefix=private"] {
+        for invalid in ["includeSample=1", "prefix=private"] {
             v5_json(get("info-no-policy", invalid).await, StatusCode::BAD_REQUEST);
         }
+        let mut repeated = signed(
+            PATH,
+            "includeSample=true",
+            "localhost:9001",
+            "info-no-policy",
+            USER_SECRET,
+            Signed::Header,
+        );
+        *repeated.uri_mut() = format!("{PATH}?includeSample=true&includeSample=false").parse().unwrap();
+        v5_json(answer(edge.clone(), repeated).await, StatusCode::BAD_REQUEST);
 
         let temp = tempfile::tempdir().unwrap();
         let view = PlacementView::from_nodes(vec![NodeTargets {

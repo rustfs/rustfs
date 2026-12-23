@@ -912,6 +912,7 @@ pub(crate) fn serve_object_lambda<'a>(
 
 pub struct S3Router<T> {
     table: RouteTable<T>,
+    disabled_v5_methods: Option<Arc<[String]>>,
     console_enabled: bool,
     management_listener: bool,
     #[cfg(test)]
@@ -1013,6 +1014,39 @@ impl<T> S3Router<T> {
         self.management_listener = management_listener;
     }
 
+    /// Disable both negotiation and direct dispatch, including a client that
+    /// cached an older capability response. Only called during stack assembly.
+    pub(crate) fn disable_v5_methods(&mut self, methods: &[String]) -> std::io::Result<()> {
+        let mut disabled = methods.to_vec();
+        if !cfg!(feature = "bucket-engines") {
+            disabled.push("GetKvOverview".into());
+        }
+        if disabled.is_empty() {
+            return Ok(());
+        }
+        disabled.sort_unstable();
+        disabled.dedup();
+        let spec: serde_json::Value = serde_json::from_str(include_str!("openapi.v5.json"))?;
+        let paths = spec["paths"]
+            .as_object()
+            .ok_or_else(|| std::io::Error::other("invalid Admin v5 contract"))?;
+        for method in &disabled {
+            // Discovery is the path back to the old protocol for a disabled method.
+            if method == "GetApiCapabilities" {
+                return Err(std::io::Error::other("Admin v5 discovery must remain available"));
+            }
+            let (path, _) = paths
+                .iter()
+                .find(|(_, item)| item["get"]["operationId"] == method.as_str())
+                .ok_or_else(|| std::io::Error::other(format!("unknown Admin v5 method {method}")))?;
+            if !self.table.remove(&Method::GET, &format!("/rustfs/admin/v5{path}")) {
+                return Err(std::io::Error::other(format!("unregistered Admin v5 method {method}")));
+            }
+        }
+        self.disabled_v5_methods = Some(disabled.into());
+        Ok(())
+    }
+
     pub fn new(console_enabled: bool) -> Self {
         #[cfg(test)]
         let console_router = if console_enabled {
@@ -1023,6 +1057,7 @@ impl<T> S3Router<T> {
 
         Self {
             table: RouteTable::new(),
+            disabled_v5_methods: None,
             console_enabled,
             management_listener: console_enabled,
             #[cfg(test)]
@@ -1268,7 +1303,8 @@ pub(crate) fn dispatch<T: OwnedOperation>(
             let path = envelope.uri().path();
             let key = route_key(envelope.method(), path);
             let result = if let Ok(mat) = router.table.at(&key) {
-                let request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
+                let mut request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
+                request.disabled_v5_methods.clone_from(&router.disabled_v5_methods);
                 mat.value
                     .call(request, mat.params)
                     .await

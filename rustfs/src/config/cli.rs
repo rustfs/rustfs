@@ -1600,6 +1600,10 @@ pub struct ServerOpts {
     #[arg(long, env = rustfs_config::ENV_RUSTFS_ADMIN_LEGACY_ON_S3, action = clap::ArgAction::Set)]
     pub admin_legacy_on_s3: Option<bool>,
 
+    /// Disable individual Admin v5 operations (comma-separated IDs, e.g. GetBucketQuota,GetKvOverview).
+    #[arg(long, env = rustfs_config::ENV_RUSTFS_ADMIN_V5_DISABLED_METHODS, value_delimiter = ',')]
+    pub admin_v5_disabled_methods: Vec<String>,
+
     /// Console and management bind address. Explicit migration defaults to loopback.
     #[arg(
         long,
@@ -1745,6 +1749,7 @@ pub fn default_server_opts() -> ServerOpts {
         secret_key_file: None,
         console_enable: DEFAULT_CONSOLE_ENABLE,
         admin_legacy_on_s3: None,
+        admin_v5_disabled_methods: Vec::new(),
         console_address: DEFAULT_CONSOLE_ADDRESS.to_string(),
         obs_endpoint: DEFAULT_OBS_ENDPOINT.to_string(),
         tls_path: None,

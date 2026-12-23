@@ -56,7 +56,9 @@ Both modes reserve the two addresses before serving. An unspecified management a
 
 Use fixed, nonzero ports on both listeners. Configure `RUSTFS_CONSOLE_API_PREFIX` on the management side only. A proxy that forwards this prefix must preserve the signed host and port. Sign the path after removing the prefix once. The embedded Console uses the same origin. For an external Console, list its exact origins in `RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS`, for example `https://console.example.org,https://ops.example.org:9443`. The management API ignores wildcards and S3 CORS settings.
 
-Configure each client with the actual management origin. Sign each request for that origin using SigV4 headers, the deployment region and service `s3`. The [read-only contract](../../rustfs/src/admin/openapi.v5.json) covers capability discovery, bucket quota, the caller's basic account and storage units. Discovery advertises no methods when the server cannot verify support across the deployment. The pilot does not enable updates. Keep legacy clients on the management origin for rollback. Switching protocols does not require reopening the data listener to Admin.
+Configure each client with the actual management origin. Sign each request for that origin using SigV4 headers, the deployment region and service `s3`. Use the operation IDs in the [read-only contract](../../rustfs/src/admin/openapi.v5.json) to negotiate individual reads. Discovery advertises no methods when the server cannot verify support across the deployment. The pilot does not enable updates.
+
+To roll back selected reads, set `RUSTFS_ADMIN_V5_DISABLED_METHODS=GetBucketQuota,GetBucketQuotaStats` or use `--admin-v5-disabled-methods=GetBucketQuota,GetBucketQuotaStats` and restart the management listener. Discovery omits those operations and their views. Requests from clients with stale discovery results receive HTTP 404. Unknown names and disabling `GetApiCapabilities` cause startup to fail. Keep legacy clients on the management origin during rollback. Switching protocols does not require reopening the data listener to Admin.
 
 ## Probe Semantics
 

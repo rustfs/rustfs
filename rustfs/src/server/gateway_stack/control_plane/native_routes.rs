@@ -73,7 +73,11 @@ native_routes!(
     get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::GetV4HealMrfClusterResponsibilitiesByNodeIdById,
     get_v5_account::GetV5Account,
     get_v5_api_capabilities::GetV5ApiCapabilities,
+    get_v5_buckets_by_bucket_kv_overview::GetV5BucketsByBucketKvOverview,
     get_v5_buckets_by_bucket_quota::GetV5BucketsByBucketQuota,
+    get_v5_buckets_by_bucket_quota_stats::GetV5BucketsByBucketQuotaStats,
+    get_v5_release_info::GetV5ReleaseInfo,
+    get_v5_runtime_capabilities::GetV5RuntimeCapabilities,
     get_v5_storage_units::GetV5StorageUnits,
     post_v3_pools_config_check::PostV3PoolsConfigCheck,
     post_v3_pools_maintenance_enter::PostV3PoolsMaintenanceEnter,
@@ -134,7 +138,7 @@ mod tests {
             ],
             "unexpected routes on the control-plane catch-all"
         );
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 18);
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 22);
         assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 19);
         assert_eq!(ROWS.len() + deferred.len(), added.len());
 

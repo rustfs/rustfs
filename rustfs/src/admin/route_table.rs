@@ -92,6 +92,13 @@ impl<T> RouteTable<T> {
         Ok(())
     }
 
+    pub(crate) fn remove(&mut self, method: &Method, path: &str) -> bool {
+        let key = route_key(method, path);
+        #[cfg(test)]
+        self.registered_routes.retain(|registered| registered != &key);
+        self.router.remove(key).is_some()
+    }
+
     /// Looks up a key built by [`route_key_canonical`] or [`route_key`].
     pub(crate) fn at<'m, 'k>(&'m self, key: &'k str) -> Result<matchit::Match<'m, 'k, &'m T>, matchit::MatchError> {
         self.router.at(key)

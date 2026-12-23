@@ -165,3 +165,25 @@ impl Operation for GetKvOverviewV5Handler {
         Ok(AdminResponse::new(StatusCode::OK, result.to_string().into()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn only_one_explicit_true_requests_the_sample(extra in ".{0,128}") {
+            let appended = format!("includeSample=true&{extra}");
+            let prepended = format!("{extra}&includeSample=false");
+            prop_assert!(include_sample(Some(&appended)).is_err());
+            prop_assert!(include_sample(Some(&prepended)).is_err());
+            let expected = match extra.as_str() {
+                "" | "includeSample=false" => Some(false),
+                "includeSample=true" => Some(true),
+                _ => None,
+            };
+            prop_assert_eq!(include_sample(Some(&extra)).ok(), expected);
+        }
+    }
+}

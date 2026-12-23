@@ -26,6 +26,7 @@ pub struct AdminRequest {
     envelope: RequestEnvelope,
     body: Body,
     management_listener: bool,
+    pub(super) disabled_v5_methods: Option<std::sync::Arc<[String]>>,
 }
 
 impl AdminRequest {
@@ -34,6 +35,7 @@ impl AdminRequest {
             envelope,
             body,
             management_listener: false,
+            disabled_v5_methods: None,
         }
     }
 
