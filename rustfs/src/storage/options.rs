@@ -272,6 +272,18 @@ pub async fn get_opts(
     headers: &HeaderMap<HeaderValue>,
 ) -> Result<ObjectOptions> {
     let versioning_cfg = bucket_versioning_config(bucket).await;
+    get_opts_with_versioning(bucket, object, vid, part_num, headers, &versioning_cfg)
+}
+
+/// Build read options from the same bucket revision used to authorize the request.
+pub(crate) fn get_opts_with_versioning(
+    bucket: &str,
+    object: &str,
+    vid: Option<String>,
+    part_num: Option<usize>,
+    headers: &HeaderMap<HeaderValue>,
+    versioning_cfg: &VersioningConfiguration,
+) -> Result<ObjectOptions> {
     let versioned = versioning_cfg.prefix_enabled(object);
     let version_suspended = versioning_cfg.prefix_suspended(object);
 

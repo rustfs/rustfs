@@ -167,7 +167,6 @@ fn admin_v5_inspection_requires_a_bounded_signed_json_object_and_can_be_disabled
 #[serial_test::serial]
 fn admin_v5_inspection_checks_existing_tags_on_the_historical_null_version() {
     use crate::admin::storage_api::bucket::metadata::BUCKET_VERSIONING_CONFIG;
-    use crate::app::storage_api::bucket_usecase::contract::bucket::BucketOperations as _;
 
     crate::app::gating_test_env::run_large_stack_test("admin-v5-inspect-null-tags", || async {
         const ALLOWED: &str = "null-history/allowed";

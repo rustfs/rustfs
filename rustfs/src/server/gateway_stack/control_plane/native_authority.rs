@@ -51,6 +51,7 @@ pub(super) async fn authorize(
             | ops::get_v5_buckets_by_bucket_object_entries::NAME
             | ops::get_v5_buckets_by_bucket_quota::NAME
             | ops::get_v5_buckets_by_bucket_quota_stats::NAME
+            | ops::get_v5_buckets_by_bucket_settings::NAME
             | ops::get_v5_cluster::NAME
             | ops::get_v5_cluster_snapshot::NAME
             | ops::get_v5_data_usage::NAME
@@ -59,9 +60,11 @@ pub(super) async fn authorize(
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
+            | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
+            | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
     ) {
-        // Bodyless reads authenticate and evaluate policy in the serving
-        // instance. The quota handler selects the action by view and bucket.
+        // After checking the edge binding, the serving instance evaluates
+        // each read against the actual section, object key and version.
         permission(request)?;
         return Ok(());
     }
@@ -247,6 +250,11 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_buckets_by_bucket_object_entries::NAME => Some(ops::get_v5_buckets_by_bucket_object_entries::AUTH),
         ops::get_v5_buckets_by_bucket_quota::NAME => Some(ops::get_v5_buckets_by_bucket_quota::AUTH),
         ops::get_v5_buckets_by_bucket_quota_stats::NAME => Some(ops::get_v5_buckets_by_bucket_quota_stats::AUTH),
+        ops::get_v5_buckets_by_bucket_settings::NAME => Some(ops::get_v5_buckets_by_bucket_settings::AUTH),
+        ops::post_v5_buckets_by_bucket_object_versions_search::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_object_versions_search::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_objects_inspect::NAME => Some(ops::post_v5_buckets_by_bucket_objects_inspect::AUTH),
         _ => None,
     };
     if let Some(auth) = v5_bucket {
@@ -447,6 +455,29 @@ mod tests {
         listing.route_bucket = Some(&bucket);
         listing.action = "s3:ListAllMyBuckets";
         assert!(permission(&listing).is_err());
+    }
+
+    #[test]
+    fn v5_settings_and_signed_object_reads_are_bound_to_the_path_bucket() {
+        use ops::{
+            get_v5_buckets_by_bucket_settings as settings, post_v5_buckets_by_bucket_object_versions_search as versions,
+            post_v5_buckets_by_bucket_objects_inspect as inspect,
+        };
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("different").unwrap();
+        for (name, auth) in [
+            (settings::NAME, settings::AUTH),
+            (inspect::NAME, inspect::AUTH),
+            (versions::NAME, versions::AUTH),
+        ] {
+            let mut request = route(name, auth, Some(&bucket));
+            assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+            request.route_bucket = Some(&other);
+            assert!(permission(&request).is_err());
+            request.route_bucket = Some(&bucket);
+            request.action = "s3:PutObject";
+            assert!(permission(&request).is_err());
+        }
     }
 
     #[test]

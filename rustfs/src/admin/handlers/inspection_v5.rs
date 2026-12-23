@@ -20,14 +20,15 @@ use crate::storage::authorization::{
     ObjectTagConditions, authorize_missing_object_disclosure, authorize_object_request, authorize_request,
 };
 use crate::storage::authorization_actions::{versioned_read_action, versioned_tagging_action};
-use crate::storage::options::{collect_object_metadata_btree, get_opts};
+use crate::storage::options::{collect_object_metadata_btree, get_opts_with_versioning};
 use crate::storage::sse::{read_response_etag, validate_sse_headers_for_read, validate_ssec_for_read};
 use crate::storage::storage_api::{
-    StorageObjectInfo, decode_tags_to_map, ecstore_bucket::utils::check_object_args, is_err_object_not_found,
-    is_err_version_not_found,
+    StorageObjectInfo, StorageObjectOptions, decode_tags_to_map, ecstore_bucket::utils::check_object_args,
+    is_err_object_not_found, is_err_version_not_found,
 };
 use http::{HeaderMap, StatusCode};
 use matchit::Params;
+use rustfs_gateway_types::persistence::parse_versioning;
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::{
@@ -56,6 +57,21 @@ fn present_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
 }
 
 impl Inspect {
+    fn read_options(&self, bucket: &str, versioning_xml: &[u8]) -> S3Result<StorageObjectOptions> {
+        // A process-wide lookup by name may describe another instance's bucket.
+        let config = if versioning_xml.is_empty() {
+            Default::default()
+        } else {
+            let config = parse_versioning(versioning_xml).map_err(|_| s3_error!(ServiceUnavailable))?;
+            if !matches!(config.status.as_deref(), Some("Enabled" | "Suspended")) {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            config
+        };
+        get_opts_with_versioning(bucket, &self.object, self.version_id.clone(), None, &HeaderMap::new(), &config)
+            .map_err(|_| s3_error!(InvalidArgument))
+    }
+
     fn validate(&self, bucket: &str) -> S3Result<()> {
         if self.object.contains(['\n', '\r'])
             || self.object.contains(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
@@ -222,9 +238,7 @@ impl Operation for InspectObjectV5Handler {
         let incarnation = row.bucket_incarnation_id;
         // Only the signed JSON selector can influence the object read. In particular,
         // forwarded replication and range headers must not change the generation.
-        let opts = get_opts(bucket, key, input.version_id.clone(), None, &HeaderMap::new())
-            .await
-            .map_err(|_| s3_error!(InvalidArgument))?;
+        let opts = input.read_options(bucket, &row.versioning_config_xml)?;
         let info = match store.get_object_info_for_delete(bucket, key, &opts).await {
             Ok(info) if local_replication_delete_code(&info, version.is_some()).is_none() => info,
             Ok(_) => return Err(s3_error!(NoSuchKey)),
@@ -302,6 +316,34 @@ impl Operation for InspectObjectV5Handler {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn inspect_object_uses_only_the_request_bucket_versioning_revision() {
+        let mut input = Inspect {
+            object: "item".into(),
+            version_id: None,
+        };
+        let read = |raw| input.read_options("same-bucket", raw).unwrap();
+        let enabled = read(b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
+        let plain = read(b"");
+        let suspended = read(b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>");
+        assert!(enabled.versioned && !enabled.version_suspended);
+        assert!(!plain.versioned && !plain.version_suspended);
+        assert!(!suspended.versioned && suspended.version_suspended);
+        assert!(plain.version_id.is_none());
+        for bad in [
+            "<",
+            "<VersioningConfiguration/>",
+            "<VersioningConfiguration><Status>Unknown</Status></VersioningConfiguration>",
+        ] {
+            assert!(matches!(
+                input.read_options("same-bucket", bad.as_bytes()),
+                Err(err) if err.code() == &S3ErrorCode::ServiceUnavailable
+            ));
+        }
+        input.version_id = Some("null".into());
+        assert_eq!(input.read_options("same-bucket", b"").unwrap().version_id, Some(Uuid::nil().to_string()));
+    }
 
     #[test]
     fn inspect_object_selectors_are_literal_and_never_downgrade_a_version() {
