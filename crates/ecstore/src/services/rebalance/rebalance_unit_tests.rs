@@ -3589,7 +3589,7 @@ fn test_validate_rebalance_disk_stats_coverage_rejects_missing_pool_capacity() {
         DiskStat::default(),
     ];
 
-    let err = validate_rebalance_disk_stats_coverage(&disk_stats)
+    let err = validate_rebalance_disk_stats_coverage(&disk_stats, &crate::core::pools::PoolMeta::default())
         .expect_err("missing pool capacity should reject rebalance initialization");
 
     assert!(err.to_string().contains("pool 1 has no reported capacity"));
@@ -3608,7 +3608,7 @@ fn test_validate_rebalance_disk_stats_coverage_accepts_all_pools() {
         },
     ];
 
-    assert!(validate_rebalance_disk_stats_coverage(&disk_stats).is_ok());
+    assert!(validate_rebalance_disk_stats_coverage(&disk_stats, &crate::core::pools::PoolMeta::default()).is_ok());
 }
 
 #[test]
