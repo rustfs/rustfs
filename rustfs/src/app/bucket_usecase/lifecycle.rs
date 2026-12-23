@@ -259,9 +259,10 @@ impl DefaultBucketUsecase {
     /// Validates and persists a lifecycle configuration fenced to the authorized bucket incarnation.
     ///
     /// # Errors
-    /// Returns the original configuration validation or storage error. Missing configuration or an
-    /// unknown transition minimum is `InvalidArgument`. Invalid status is `MalformedXML`, rule
-    /// errors retain the gateway's S3 code, and conversion errors are `InternalError`.
+    /// Returns the original configuration validation or storage error. A missing body returns
+    /// `MissingRequestBodyError`, an unknown transition minimum returns `InvalidArgument`, and
+    /// an invalid status returns `MalformedXML`. Rule errors retain the gateway's S3 code, and
+    /// conversion errors are `InternalError`.
     #[instrument(level = "debug", skip(self, envelope, bucket, prepared_configuration))]
     pub(crate) async fn execute_put_bucket_lifecycle_configuration(
         &self,
@@ -279,7 +280,9 @@ impl DefaultBucketUsecase {
                         let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
                         let request_context = envelope.request_context().cloned();
                         let prepared_configuration = match prepared_configuration {
-                            PreparedLifecycleConfiguration::Missing => return Err(rustfs_s3_types::s3_error!(InvalidArgument)),
+                            PreparedLifecycleConfiguration::Missing => {
+                                return Err(rustfs_s3_types::s3_error!(MissingRequestBodyError, "Request body is empty."));
+                            }
                             PreparedLifecycleConfiguration::InvalidStatus => {
                                 return Err(rustfs_s3_types::s3_error!(MalformedXML, "Malformed XML: {ERR_LIFECYCLE_RULE_STATUS}"));
                             }
@@ -855,6 +858,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::MissingRequestBodyError);
+        assert_eq!(err.message(), Some("Request body is empty."));
     }
 }
