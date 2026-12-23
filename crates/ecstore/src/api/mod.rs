@@ -296,7 +296,7 @@ pub mod bucket {
         };
 
         pub mod checker {
-            pub use crate::bucket::quota::checker::{QuotaChecker, record_reservation_protocol_migration};
+            pub use crate::bucket::quota::checker::{BucketQuotaSnapshot, QuotaChecker, record_reservation_protocol_migration};
         }
     }
 
