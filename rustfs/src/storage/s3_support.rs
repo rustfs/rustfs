@@ -974,7 +974,9 @@ pub(crate) async fn apply_cors_headers(bucket: &str, method: &http::Method, requ
         .requested_headers
         .as_ref()
         .filter(|_| is_preflight)
-        .and_then(|value| value.to_str().ok().map(|names| (value, names)));
+        .and_then(|value| value.to_str().ok().map(|names| (value, names)))
+        // A blank list requests no headers and must not be echoed.
+        .filter(|(_, names)| !names.trim().is_empty());
     if let Some((_, names)) = requested_headers
         && names
             .split(',')
