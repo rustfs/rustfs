@@ -31,6 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub(crate) enum ScriptedResponse {
     Http { status: u16, body: String },
     Close,
+    Stall,
 }
 
 impl ScriptedResponse {
@@ -155,13 +156,14 @@ impl ScriptedVault {
                 let response = responses
                     .next()
                     .unwrap_or_else(|| ScriptedResponse::error(599, "scripted vault: script exhausted"));
-                if let ScriptedResponse::Http { status, body } = response {
-                    let payload = format!(
-                        "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len(),
-                    );
-                    let _ = stream.write_all(payload.as_bytes()).await;
-                    let _ = stream.shutdown().await;
+                match response {
+                    ScriptedResponse::Stall => {
+                        // Leave the request unanswered until the client disconnects.
+                        tokio::spawn(async move {
+                            let _ = stream.read(&mut [0; 1]).await;
+                        });
+                    }
+                    response => write_response(stream, response).await,
                 }
             }
         });

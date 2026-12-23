@@ -105,7 +105,7 @@ pub(crate) async fn wrap_object_dek(
 ) -> Result<(DataKey, Vec<u8>), SseError> {
     let context = bucket_context(bucket, provided)?;
     let aad = object_aad(&context, object, key_id)?;
-    let (bucket_key, wrapped_bucket_key, nonce) = service
+    let write = service
         .bucket_key_for_write(key_id, requester, &context)
         .await
         .map_err(kms_operation_error)?;
@@ -114,17 +114,17 @@ pub(crate) async fn wrap_object_dek(
         nonce: rand::random(),
     };
     let mut sealed = dek.clone();
-    let tag = Aes256Gcm::new(&Key::<Aes256Gcm>::from(bucket_key.plaintext_key))
-        .encrypt_inout_detached(&Nonce::from(nonce), &aad, sealed.plaintext_key.as_mut_slice().into())
+    let tag = Aes256Gcm::new(&Key::<Aes256Gcm>::from(write.data_key.plaintext_key))
+        .encrypt_inout_detached(&Nonce::from(write.nonce), &aad, sealed.plaintext_key.as_mut_slice().into())
         .map_err(|_| SseError::internal("Failed to seal the SSE-KMS object key"))?;
     let tag: [u8; 16] = tag.into();
     let envelope = BucketEnvelope {
-        nonce: &nonce,
+        nonce: &write.nonce,
         sealed: &sealed.plaintext_key,
         tag: &tag,
-        wrapped_bucket_key: &wrapped_bucket_key,
+        wrapped_bucket_key: &write.wrapped,
     };
-    Ok((dek, envelope.with_wrapped_key(&wrapped_bucket_key)?))
+    Ok((dek, envelope.with_wrapped_key(&write.wrapped)?))
 }
 
 pub(crate) async fn unwrap_object_dek(

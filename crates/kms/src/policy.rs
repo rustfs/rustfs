@@ -205,6 +205,23 @@ impl RetryPolicy {
         Self::for_capacity(config, backend, endpoint, namespace, scope, CapacityClass::Credentials)
     }
 
+    /// Give an optional operation its own breaker without widening backend admission.
+    #[cfg(feature = "vault")]
+    pub(crate) fn isolated_single_attempt(&self, scope: &'static str) -> Self {
+        let mut runtime = BackendRuntime::new(
+            self.runtime.backend,
+            scope,
+            Arc::clone(&self.runtime.capacity),
+            self.runtime.capacity_class,
+        );
+        runtime.queued = Arc::clone(&self.runtime.queued);
+        Self {
+            max_attempts: 1,
+            runtime: Arc::new(runtime),
+            ..self.clone()
+        }
+    }
+
     fn for_capacity(
         config: &KmsConfig,
         backend: &'static str,
@@ -1117,6 +1134,52 @@ mod tests {
                 attempt == DEFAULT_CIRCUIT_FAILURE_THRESHOLD
             );
         }
+    }
+
+    #[cfg(feature = "vault")]
+    #[tokio::test(start_paused = true)]
+    async fn isolated_optional_bucket_key_attempts_cannot_reset_or_take_the_required_probe() {
+        let required = policy_of(1_000, 60_000, 1, 1, 1);
+        let optional = required.isolated_single_attempt("fixture_optional");
+        assert!(required.shares_active_capacity_with(&optional));
+        assert!(Arc::ptr_eq(&required.runtime.queued, &optional.runtime.queued));
+        let cancel = CancellationToken::new();
+
+        for _ in 0..DEFAULT_CIRCUIT_FAILURE_THRESHOLD - 1 {
+            let admission = required.runtime.admit(Instant::now()).expect("state").expect("closed");
+            assert!(!required.runtime.complete(admission, Some(ErrorClass::RetryableConn)));
+        }
+        for result in [Ok(()), Err(AttemptError::fatal(KmsError::backend_error("fixture denied")))] {
+            let succeeded = result.is_ok();
+            let mut result = Some(result);
+            assert_eq!(
+                execute("optional", OpClass::ReadIdempotent, &optional, &cancel, || {
+                    std::future::ready(result.take().expect("only one attempt"))
+                })
+                .await
+                .is_ok(),
+                succeeded
+            );
+        }
+        let last = required.runtime.admit(Instant::now()).expect("state").expect("closed");
+        assert!(required.runtime.complete(last, Some(ErrorClass::RetryableConn)));
+
+        tokio::time::advance(DEFAULT_CIRCUIT_OPEN_DURATION).await;
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            execute("optional", OpClass::ReadIdempotent, &optional, &cancel, || {
+                std::future::pending::<AttemptResult<()>>()
+            }),
+        )
+        .await;
+        assert!(result.is_err(), "cancel the optional request at its short deadline");
+        let probe = required
+            .runtime
+            .admit(Instant::now())
+            .expect("state")
+            .expect("probe available");
+        assert!(probe.probe, "only a required request may consume its probe");
+        assert!(!required.runtime.complete(probe, None));
     }
 
     /// Scripted answers for one record, counting how often it was read.
