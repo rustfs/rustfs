@@ -77,6 +77,15 @@ pub trait ManagedBucketStorage: Send + Sync {
     ) -> Result<BucketIncarnationFenceGuard, StorageError>;
 
     fn validate_managed_bucket_fence(&self, guard: &BucketIncarnationFenceGuard, bucket: &str) -> Result<(), StorageError>;
+
+    async fn set_vector_bucket_retiring_state(
+        &self,
+        identity: &self::table::managed::BucketHandle,
+        retiring: bool,
+    ) -> Result<(), StorageError> {
+        let _ = (identity, retiring);
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -95,6 +104,14 @@ impl ManagedBucketStorage for EcstoreStore {
 
     fn validate_managed_bucket_fence(&self, guard: &BucketIncarnationFenceGuard, bucket: &str) -> Result<(), StorageError> {
         self.validate_bucket_incarnation_fence(guard, bucket)
+    }
+
+    async fn set_vector_bucket_retiring_state(
+        &self,
+        identity: &self::table::managed::BucketHandle,
+        retiring: bool,
+    ) -> Result<(), StorageError> {
+        EcstoreStore::set_vector_bucket_retiring_state(self, identity, retiring).await
     }
 }
 

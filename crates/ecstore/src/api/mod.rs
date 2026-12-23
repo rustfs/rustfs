@@ -41,7 +41,7 @@ pub mod bitrot {
 }
 
 pub mod bucket {
-    pub use crate::store::BucketIncarnationFenceGuard;
+    pub use crate::store::{BucketIncarnationFenceGuard, ManagedBucketRetirementOutcome};
     pub mod bandwidth {
         pub mod monitor {
             pub use crate::bucket::bandwidth::monitor::{BandwidthDetails, Monitor};
