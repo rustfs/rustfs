@@ -41,7 +41,8 @@ use super::replication_resync_boundary::{
 use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
     get_heal_replicate_object_info, owed_replication_arns, persist_pending_replication_status_writeback,
-    replicate_delete_attempt, replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
+    replicate_delete_attempt, replicate_delete_with_outcome, replicate_object_with_claims, replicate_object_with_outcome,
+    update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -49,8 +50,10 @@ use super::replication_storage_boundary::{
     ReplicationStorage, WriteCommitGuard,
 };
 use super::replication_target_boundary::{BucketTargetError, ReplicationTargetStore, replication_object_is_ssec_encrypted};
+use super::replication_upload_lanes::{Admission, LaneOperation, ObjectKey, UploadLanes};
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
+use crate::bucket::endpoint_upload_slots::{EndpointUploadSlots, UploadClaims};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
@@ -1016,6 +1019,19 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
     retry_entries: &'a mut Vec<MrfReplicateEntry>,
 ) -> BoxFuture<'a, Option<ReplicationQueueAdmission>> {
     Box::pin(async move {
+        // Replay is serial and holds the cluster-wide recovery lock, so waiting
+        // here for an upload slot would hold up every other entry's target. A
+        // later pass finds the slot free once the endpoint's queue drains.
+        let claims = if entry.pending_replication_status_writeback.is_none() {
+            let endpoints = capped_upload_endpoints(&entry.bucket, &entry.target_arns).await;
+            let Some(claims) = UploadClaims::try_new(&endpoints) else {
+                retry_entries.push(entry.clone());
+                return None;
+            };
+            claims
+        } else {
+            UploadClaims::default()
+        };
         let opts = ObjectOptions {
             version_id: entry.version_id.map(|u| u.to_string()),
             ..Default::default()
@@ -1095,7 +1111,7 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
             let carried_generation_matches = mrf_carried_generation_matches(entry, &oi);
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
             let (_, disposition, pending_status_writeback) =
-                replicate_object_with_outcome(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay).await;
+                replicate_object_with_claims(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay, claims).await;
             if let Some(pending) = pending_status_writeback {
                 let mut pending_entry = entry.clone();
                 pending_entry.pending_replication_status_writeback = Some(pending);
@@ -1548,6 +1564,9 @@ pub struct ReplicationPool<S: ReplicationStorage> {
     // Worker size tracking
     mrf_worker_size: AtomicI32,
 
+    /// Operations waiting for an upload slot, off the workers.
+    upload_lanes: Arc<UploadLanes<ReplicationOperation>>,
+
     // Task handles for cleanup
     task_handles: Mutex<Vec<JoinHandle<()>>>,
 
@@ -1581,6 +1600,15 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             let fast_retry = FastRetryContext::new(mrf_replica_tx.clone());
             let mrf_replay_notify = Arc::new(tokio::sync::Notify::new());
 
+            let in_flight = Arc::new(ReplicationInFlight::default());
+            let upload_lanes = replication_upload_lanes(ReplicationTaskContext {
+                stats: stats.clone(),
+                storage: storage.clone(),
+                in_flight: in_flight.clone(),
+                mrf_save_tx: mrf_save_tx.clone(),
+                fast_retry: fast_retry.clone(),
+            });
+
             let pool = Arc::new(Self {
                 active_workers: Arc::new(AtomicI32::new(0)),
                 active_lrg_workers: Arc::new(AtomicI32::new(0)),
@@ -1592,7 +1620,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 storage,
                 workers: RwLock::new(Vec::new()),
                 lrg_workers: RwLock::new(Vec::new()),
-                in_flight: Arc::new(ReplicationInFlight::default()),
+                in_flight,
                 mrf_replica_tx,
                 mrf_replica_rx: Arc::new(Mutex::new(mrf_replica_rx)),
                 mrf_save_tx,
@@ -1602,6 +1630,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 mrf_worker_cancellations: Mutex::new(Vec::with_capacity(worker_counts.mrf_workers)),
                 mrf_stop_tx,
                 mrf_worker_size: AtomicI32::new(0),
+                upload_lanes,
                 task_handles: Mutex::new(Vec::new()),
                 resyncer: Arc::new(ReplicationResyncer::new().await),
             });
@@ -1636,6 +1665,19 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         self.active_lrg_workers.load(Ordering::SeqCst)
     }
 
+    fn worker_context(&self) -> ReplicationWorkerContext<S> {
+        ReplicationWorkerContext {
+            task: ReplicationTaskContext {
+                stats: self.stats.clone(),
+                storage: self.storage.clone(),
+                in_flight: self.in_flight.clone(),
+                mrf_save_tx: self.mrf_save_tx.clone(),
+                fast_retry: self.fast_retry.clone(),
+            },
+            upload_lanes: self.upload_lanes.clone(),
+        }
+    }
+
     /// Resizes the large workers pool
     pub fn resize_lrg_workers(&self, n: usize, check_old: usize) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -1651,25 +1693,13 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 lrg_workers.push(tx);
 
                 let active_counter = self.active_lrg_workers.clone();
-                let storage = self.storage.clone();
-                let stats = self.stats.clone();
-                let in_flight = self.in_flight.clone();
-                let mrf_save_tx = self.mrf_save_tx.clone();
-                let fast_retry = self.fast_retry.clone();
+                let worker = self.worker_context();
 
                 let handle = tokio::spawn(async move {
                     let mut rx = rx;
                     while let Some(operation) = rx.recv().await {
                         let _active = ActiveWorkerGuard::new(active_counter.clone());
-                        process_replication_operation_with_retry(
-                            operation,
-                            stats.clone(),
-                            storage.clone(),
-                            in_flight.clone(),
-                            &mrf_save_tx,
-                            Some(&fast_retry),
-                        )
-                        .await;
+                        worker.run(operation).await;
                     }
                 });
 
@@ -1723,25 +1753,13 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 workers.push(tx);
 
                 let active_counter = self.active_workers.clone();
-                let stats = self.stats.clone();
-                let storage = self.storage.clone();
-                let in_flight = self.in_flight.clone();
-                let mrf_save_tx = self.mrf_save_tx.clone();
-                let fast_retry = self.fast_retry.clone();
+                let worker = self.worker_context();
 
                 let handle = tokio::spawn(async move {
                     let mut rx = rx;
                     while let Some(operation) = rx.recv().await {
                         let _active = ActiveWorkerGuard::new(active_counter.clone());
-                        process_replication_operation_with_retry(
-                            operation,
-                            stats.clone(),
-                            storage.clone(),
-                            in_flight.clone(),
-                            &mrf_save_tx,
-                            Some(&fast_retry),
-                        )
-                        .await;
+                        worker.run(operation).await;
                     }
                 });
 
@@ -1780,11 +1798,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 cancellations.push(cancellation.clone());
 
                 let active_counter = self.active_mrf_workers.clone();
-                let stats = self.stats.clone();
-                let storage = self.storage.clone();
-                let in_flight = self.in_flight.clone();
-                let mrf_save_tx = self.mrf_save_tx.clone();
-                let fast_retry = self.fast_retry.clone();
+                let worker = self.worker_context();
                 let mrf_rx = Arc::clone(&self.mrf_replica_rx);
 
                 let handle = tokio::spawn(async move {
@@ -1804,15 +1818,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                         let Some(operation) = operation else { break };
 
                         let _active = ActiveWorkerGuard::new(active_counter.clone());
-                        process_replication_operation_with_retry(
-                            operation,
-                            stats.clone(),
-                            storage.clone(),
-                            in_flight.clone(),
-                            &mrf_save_tx,
-                            Some(&fast_retry),
-                        )
-                        .await;
+                        worker.run(operation).await;
                     }
                 });
                 self.task_handles.lock().await.push(handle);
@@ -3336,6 +3342,104 @@ fn spawn_fast_delete_retry(
     });
 }
 
+/// What one replication operation needs to run, on a worker or in a lane.
+struct ReplicationTaskContext<S> {
+    stats: Arc<ReplicationStats>,
+    storage: Arc<S>,
+    in_flight: Arc<ReplicationInFlight>,
+    mrf_save_tx: Sender<MrfReplicateEntry>,
+    fast_retry: FastRetryContext,
+}
+
+impl<S: ReplicationStorage> ReplicationTaskContext<S> {
+    fn run(&self, operation: ReplicationOperation, claims: UploadClaims) -> BoxFuture<'_, ()> {
+        process_replication_operation_with_retry(
+            operation,
+            claims,
+            self.stats.clone(),
+            self.storage.clone(),
+            self.in_flight.clone(),
+            &self.mrf_save_tx,
+            Some(&self.fast_retry),
+        )
+    }
+}
+
+struct ReplicationWorkerContext<S> {
+    task: ReplicationTaskContext<S>,
+    upload_lanes: Arc<UploadLanes<ReplicationOperation>>,
+}
+
+impl<S: ReplicationStorage> ReplicationWorkerContext<S> {
+    /// Run `operation`, or leave it to a lane when it would have to wait for an
+    /// upload slot.
+    async fn run(&self, operation: ReplicationOperation) {
+        if let Some((operation, claims)) = self.upload_lanes.submit(operation).await {
+            self.task.run(operation, claims).await;
+        }
+    }
+}
+
+fn replication_upload_lanes<S: ReplicationStorage>(task: ReplicationTaskContext<S>) -> Arc<UploadLanes<ReplicationOperation>> {
+    let task = Arc::new(task);
+    UploadLanes::new(move |operation| {
+        let task = Arc::clone(&task);
+        Box::pin(async move {
+            let claims = UploadClaims::new(&operation_upload_endpoints(&operation).await);
+            task.run(operation, claims).await;
+        })
+    })
+}
+
+/// The capped endpoints `target_arns` of `bucket` upload to, each once and in a
+/// fixed order. An offline target is left out: its upload is skipped, not sent.
+/// So is one without a client. Looking for it is up to the attempt, since that
+/// reloads all targets of the bucket and forgets which ones are offline.
+async fn capped_upload_endpoints(bucket: &str, target_arns: &[String]) -> Vec<Arc<EndpointUploadSlots>> {
+    let mut endpoints: Vec<Arc<EndpointUploadSlots>> = Vec::new();
+    for arn in target_arns {
+        let Some(target) = ReplicationTargetStore::published_target_client(bucket, arn).await else {
+            continue;
+        };
+        let Some(slots) = target.upload_slots.as_ref() else {
+            continue;
+        };
+        if endpoints.iter().any(|known| Arc::ptr_eq(known, slots)) || ReplicationTargetStore::target_is_offline(&target).await {
+            continue;
+        }
+        endpoints.push(Arc::clone(slots));
+    }
+    endpoints.sort_by(|a, b| a.endpoint().cmp(b.endpoint()));
+    endpoints
+}
+
+/// Deletes send no object data and take no upload slot.
+async fn operation_upload_endpoints(operation: &ReplicationOperation) -> Vec<Arc<EndpointUploadSlots>> {
+    match operation {
+        ReplicationOperation::Object(object) => capped_upload_endpoints(&object.bucket, &object.admitted_target_arns()).await,
+        ReplicationOperation::Delete(_) => Vec::new(),
+    }
+}
+
+impl LaneOperation for ReplicationOperation {
+    fn key(&self) -> ObjectKey {
+        match self {
+            Self::Object(object) => (object.bucket.clone(), object.name.clone()),
+            Self::Delete(delete) => (delete.bucket.clone(), delete.delete_object.object_name.clone()),
+        }
+    }
+
+    fn admission(&self) -> BoxFuture<'_, Admission> {
+        Box::pin(async move {
+            let endpoints = operation_upload_endpoints(self).await;
+            match UploadClaims::try_new(&endpoints) {
+                Some(claims) => Admission::Run(claims),
+                None => Admission::Park(endpoints),
+            }
+        })
+    }
+}
+
 fn process_replication_operation<S: ReplicationStorage>(
     operation: ReplicationOperation,
     stats: Arc<ReplicationStats>,
@@ -3344,7 +3448,8 @@ fn process_replication_operation<S: ReplicationStorage>(
     mrf_save_tx: &Sender<MrfReplicateEntry>,
 ) -> BoxFuture<'_, ()> {
     Box::pin(async move {
-        process_replication_operation_with_retry(operation, stats, storage, in_flight, mrf_save_tx, None).await;
+        let claims = UploadClaims::default();
+        process_replication_operation_with_retry(operation, claims, stats, storage, in_flight, mrf_save_tx, None).await;
     })
 }
 
@@ -3412,6 +3517,7 @@ async fn handle_object_replication_disposition(
 
 fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
     operation: ReplicationOperation,
+    claims: UploadClaims,
     stats: Arc<ReplicationStats>,
     storage: Arc<S>,
     in_flight: Arc<ReplicationInFlight>,
@@ -3424,7 +3530,7 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
                 let backlog = ReplicationBacklogGuard::for_object(stats.clone(), obj_info.as_ref());
                 let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), obj_info.as_ref());
                 let (_, disposition, pending_status_writeback) =
-                    replicate_object_with_outcome(obj_info.as_ref(), storage, ReplicationAttemptOrigin::Live).await;
+                    replicate_object_with_claims(obj_info.as_ref(), storage, ReplicationAttemptOrigin::Live, claims).await;
                 handle_object_replication_disposition(
                     disposition,
                     pending_status_writeback,
@@ -4684,6 +4790,7 @@ mod tests {
         DeletedObject, FileInfo, GetObjectReader, HTTPRangeSpec, ListOperations, ObjectIO, ObjectOperations, PutObjReader,
         StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageNamespaceLocking, StorageObjectInfoOrErr, WalkOptions,
     };
+    use super::super::replication_target_boundary::TargetClient;
     use super::*;
     use std::collections::{HashMap, VecDeque};
     use std::fmt::{Debug, Formatter};
@@ -5183,6 +5290,15 @@ mod tests {
         let (mrf_stop_tx, _) = mpsc::channel(1);
         let fast_retry = FastRetryContext::new(mrf_replica_tx.clone());
         let mrf_replay_notify = Arc::new(tokio::sync::Notify::new());
+        let stats = Arc::new(ReplicationStats::new());
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let upload_lanes = replication_upload_lanes(ReplicationTaskContext {
+            stats: stats.clone(),
+            storage: storage.clone(),
+            in_flight: in_flight.clone(),
+            mrf_save_tx: mrf_save_tx.clone(),
+            fast_retry: fast_retry.clone(),
+        });
 
         Arc::new(ReplicationPool {
             active_workers: Arc::new(AtomicI32::new(0)),
@@ -5192,10 +5308,10 @@ mod tests {
             priority: RwLock::new(ReplicationPoolOpts::default().priority),
             max_workers: RwLock::new(WORKER_MAX_LIMIT),
             max_l_workers: RwLock::new(LARGE_WORKER_COUNT),
-            stats: Arc::new(ReplicationStats::new()),
+            stats,
             workers: RwLock::new(Vec::new()),
             lrg_workers: RwLock::new(Vec::new()),
-            in_flight: Arc::new(ReplicationInFlight::default()),
+            in_flight,
             mrf_replica_tx,
             mrf_replica_rx: Arc::new(Mutex::new(mrf_replica_rx)),
             mrf_save_tx,
@@ -5205,6 +5321,7 @@ mod tests {
             mrf_worker_cancellations: Mutex::new(Vec::new()),
             mrf_stop_tx,
             mrf_worker_size: AtomicI32::new(0),
+            upload_lanes,
             task_handles: Mutex::new(Vec::new()),
             resyncer: Arc::new(ReplicationResyncer::new().await),
         })
@@ -5588,6 +5705,168 @@ mod tests {
 
         assert_eq!(admission, ReplicationQueueAdmission::Queued);
         wait_for_current_queue(&pool, "regular-drain-bucket", (0, 0)).await;
+    }
+
+    /// Publish a target of `bucket` whose endpoint is capped by `slots`.
+    async fn register_capped_target(bucket: &str, slots: &Arc<EndpointUploadSlots>) -> String {
+        let arn = format!("arn:rustfs:replication:us-east-1:target:{}", Uuid::new_v4());
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .build();
+        ReplicationTargetStore::register_test_target(&Arc::new(TargetClient {
+            source_bucket: bucket.to_string(),
+            capabilities: Default::default(),
+            upload_slots: Some(Arc::clone(slots)),
+            endpoint: slots.endpoint().to_string(),
+            credentials: None,
+            bucket: "target".to_string(),
+            storage_class: String::new(),
+            disable_proxy: false,
+            arn: arn.clone(),
+            reset_id: String::new(),
+            site_peer_deployment_id: String::new(),
+            secure: false,
+            health_check_duration: Duration::from_secs(5),
+            replicate_sync: false,
+            client: Arc::new(aws_sdk_s3::Client::from_conf(config)),
+            timeouts: Default::default(),
+        }))
+        .await;
+        arn
+    }
+
+    #[tokio::test]
+    async fn workers_serve_other_targets_while_an_endpoint_has_no_upload_slot() {
+        // Room for every entry the workers journal: nothing drains the channel here.
+        let storage = Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()));
+        let pool = new_test_replication_pool_with_mrf_capacity(storage, 64).await;
+        pool.resize_workers(1, 0).await;
+        pool.resize_lrg_workers(1, 0).await;
+        pool.resize_failed_workers(1).await;
+
+        let slots = Arc::new(EndpointUploadSlots::new("http://127.0.0.1:1".to_string(), 1));
+        let slot = slots.acquire().await.expect("another upload holds the only slot");
+        let running = slots.try_claim().expect("and its claim");
+        let arn = register_capped_target("slot-wait-slow", &slots).await;
+        let object = |bucket: &str, arn: &str, size: i64, op_type: ReplicationType| ReplicateObjectInfo {
+            bucket: bucket.to_string(),
+            name: format!("object-{size}-{op_type:?}"),
+            size,
+            dsc: test_replicate_decision(&[arn]),
+            op_type,
+            ..Default::default()
+        };
+
+        // Each pool has one worker, and the saturated endpoint's object reaches it first.
+        for (size, op_type) in [
+            (4096, ReplicationType::Object),
+            (128 * 1024 * 1024, ReplicationType::Object),
+            (4096, ReplicationType::Heal),
+        ] {
+            for (bucket, arn) in [
+                ("slot-wait-slow", arn.as_str()),
+                ("slot-wait-other", "arn:rustfs:replication:other"),
+            ] {
+                assert_eq!(
+                    pool.queue_replica_task(object(bucket, arn, size, op_type)).await,
+                    ReplicationQueueAdmission::Queued
+                );
+                // The heal channel of a test pool holds one operation.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while pool.mrf_replica_tx.capacity() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the heal worker takes each operation");
+            }
+            wait_for_current_queue(&pool, "slot-wait-other", (0, 0)).await;
+        }
+        assert_eq!(
+            current_queue(&pool, "slot-wait-slow").await.0,
+            3,
+            "objects waiting for a slot still count as queued"
+        );
+        assert_eq!(pool.in_flight.len(), 3, "and are not queued a second time meanwhile");
+
+        drop((slot, running));
+        wait_for_current_queue(&pool, "slot-wait-slow", (0, 0)).await;
+        assert_eq!(pool.in_flight.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_operation_waiting_for_a_slow_target_leaves_its_other_endpoints_free() {
+        let storage = Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()));
+        let pool = new_test_replication_pool_with_mrf_capacity(storage, 64).await;
+        pool.resize_workers(1, 0).await;
+        let fast = Arc::new(EndpointUploadSlots::new("http://127.0.0.1:2".to_string(), 1));
+        let slow = Arc::new(EndpointUploadSlots::new("http://127.0.0.1:1".to_string(), 2));
+        let fast_arn = register_capped_target("slot-wait-both", &fast).await;
+        let slow_arn = register_capped_target("slot-wait-both", &slow).await;
+        let object = |name: &str| ReplicateObjectInfo {
+            bucket: "slot-wait-both".to_string(),
+            name: name.to_string(),
+            size: 4096,
+            dsc: test_replicate_decision(&[&fast_arn, &slow_arn]),
+            op_type: ReplicationType::Object,
+            ..Default::default()
+        };
+
+        // Other uploads hold the slow slots, and at first the claims as well.
+        let slot = (slow.acquire().await, slow.acquire().await);
+        let mut running = Some((slow.claim(), slow.claim()));
+        for (name, claimed) in [("lane", 1), ("worker", 2)] {
+            assert_eq!(pool.queue_replica_task(object(name)).await, ReplicationQueueAdmission::Queued);
+            let others = if running.is_some() { 2 } else { 0 };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while slow.claimed() != claimed + others || fast.claimed() != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name}: slow is claimed {} times, fast {}", slow.claimed(), fast.claimed()));
+            running = None;
+        }
+        drop(slot);
+        wait_for_current_queue(&pool, "slot-wait-both", (0, 0)).await;
+        assert_eq!(slow.claimed(), 0);
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_keeps_an_entry_instead_of_waiting_for_an_upload_slot() {
+        let storage = Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()));
+        let slots = Arc::new(EndpointUploadSlots::new("http://127.0.0.1:1".to_string(), 1));
+        let slot = slots.acquire().await.expect("another upload holds the only slot");
+        let running = slots.try_claim().expect("and its claim");
+        let arn = register_capped_target("slot-replay", &slots).await;
+        let entry = MrfReplicateEntry {
+            bucket: "slot-replay".to_string(),
+            object: "object".to_string(),
+            op: MrfOpKind::Object,
+            target_arns: vec![arn],
+            ..Default::default()
+        };
+
+        let mut retained = Vec::new();
+        let admission = tokio::time::timeout(Duration::from_secs(10), replay_mrf_object_entry(&entry, &storage, &mut retained))
+            .await
+            .expect("replay must not wait for the slot");
+        assert!(admission.is_none());
+        assert_eq!(retained, vec![entry.clone()], "the entry stays in the journal for a later pass");
+        assert_eq!(
+            storage.shared.delete_storage_calls.load(Ordering::SeqCst),
+            0,
+            "a pass over a long journal reads no source metadata for entries it cannot send"
+        );
+
+        drop((slot, running));
+        let mut retained = Vec::new();
+        replay_mrf_object_entry(&entry, &storage, &mut retained).await;
+        assert_eq!(
+            storage.shared.delete_storage_calls.load(Ordering::SeqCst),
+            1,
+            "the entry is attempted once the endpoint has a slot"
+        );
     }
 
     #[tokio::test]
@@ -8982,6 +9261,7 @@ mod tests {
         for attempt in 0..SOURCE_DEFERRED_FAST_RETRY_MAX {
             process_replication_operation_with_retry(
                 current,
+                UploadClaims::default(),
                 stats.clone(),
                 storage.clone(),
                 in_flight.clone(),
@@ -9001,6 +9281,7 @@ mod tests {
         // Exhausted attempt: journals to MRF and schedules no further fast retry.
         process_replication_operation_with_retry(
             current,
+            UploadClaims::default(),
             stats.clone(),
             storage.clone(),
             in_flight.clone(),
@@ -9023,6 +9304,7 @@ mod tests {
         let version_purge = purged_on_target_delete(arn, Uuid::new_v4(), VersionPurgeStatusType::Complete);
         process_replication_operation_with_retry(
             ReplicationOperation::Delete(Box::new(version_purge)),
+            UploadClaims::default(),
             stats.clone(),
             storage.clone(),
             in_flight.clone(),
@@ -9053,6 +9335,7 @@ mod tests {
         for attempt in 0..SOURCE_DEFERRED_FAST_RETRY_MAX {
             process_replication_operation_with_retry(
                 current_obj,
+                UploadClaims::default(),
                 stats.clone(),
                 storage.clone(),
                 in_flight.clone(),
@@ -9071,6 +9354,7 @@ mod tests {
         }
         process_replication_operation_with_retry(
             current_obj,
+            UploadClaims::default(),
             stats.clone(),
             storage.clone(),
             in_flight.clone(),
