@@ -769,7 +769,6 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 .await?;
             let mut processed_bytes = 0_usize;
             let mut decoded_bytes = 0_usize;
-            let max_decoded_bytes = page_permit.max_decoded_bytes();
             let mut vectors = Vec::with_capacity(max_results.min(64));
             let mut more = false;
             'scan: while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
@@ -801,10 +800,23 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     let next_decoded_bytes = decoded_bytes
                         .checked_add(row_decoded_bytes)
                         .ok_or(VectorDatasetError::InvalidOffset)?;
-                    if !vectors.is_empty() && next_decoded_bytes > max_decoded_bytes {
-                        drop(row);
-                        more = true;
-                        break 'scan;
+                    if next_decoded_bytes > page_permit.max_decoded_bytes() {
+                        if vectors.is_empty() {
+                            if !page_permit.try_grow_to_decoded(next_decoded_bytes) {
+                                drop(row);
+                                drop(batch);
+                                drop(stream);
+                                return Err(ProtocolError::new(
+                                    ErrorCode::ServiceUnavailable,
+                                    "Vector service is temporarily overloaded",
+                                )
+                                .into());
+                            }
+                        } else {
+                            drop(row);
+                            more = true;
+                            break 'scan;
+                        }
                     }
                     processed_bytes = next_bytes;
                     decoded_bytes = next_decoded_bytes;

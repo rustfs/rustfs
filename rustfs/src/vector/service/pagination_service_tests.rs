@@ -853,13 +853,29 @@ async fn list_vectors_bounds_concurrent_large_page_memory_and_releases_on_mid_st
         };
         assert_eq!(recovered.vectors.len(), 48);
 
-        // 4. Sub-quantum 512-byte budget never panics (`limit_bytes < 1024`) and guarantees single-row
-        //    forward progress across continuation pages until all 48 vectors are returned.
+        // 4. Sub-quantum 512-byte budget never panics (`limit_bytes < 1024`), enforces its single-permit
+        //    decoded ceiling without stalling when rows fit (`~95 B` key-only rows -> 5 rows/page across
+        //    48 vectors), and fails safely (`503 ServiceUnavailable`) before retaining an oversized first row.
         let tiny_budget = Arc::new(ListVectorsMemoryBudget::new(NonZeroUsize::new(512).expect("512 B")));
         let tiny_service = index_service(&fixture).with_list_budget(Arc::clone(&tiny_budget));
+        let oversized_tiny_ctx = make_list_ctx();
+        let oversized_tiny = tiny_service.execute_with_permit(&oversized_tiny_ctx).await;
+        assert!(matches!(
+            oversized_tiny,
+            Err(VectorServiceError::Protocol(err)) if err.code() == ErrorCode::ServiceUnavailable
+        ));
+        assert_eq!(tiny_budget.live_decoded_bytes(), 0);
+        assert_eq!(tiny_budget.peak_decoded_bytes(), 0);
+        assert_eq!(tiny_budget.reserved_bytes(), 0);
+
         let mut tiny_ctx = make_list_ctx();
+        if let Request::ListVectors(input) = &mut tiny_ctx.request {
+            input.return_data = Some(false);
+            input.return_metadata = Some(false);
+        }
         let mut tiny_token = None;
         let mut tiny_keys = Vec::new();
+        let mut tiny_pages = 0_usize;
         loop {
             let Request::ListVectors(input) = &mut tiny_ctx.request else {
                 panic!("expected ListVectors request");
@@ -868,19 +884,24 @@ async fn list_vectors_bounds_concurrent_large_page_memory_and_releases_on_mid_st
             let (VectorExecution::Complete(Response::ListVectors(page)), permit) = tiny_service
                 .execute_with_permit(&tiny_ctx)
                 .await
-                .expect("512-byte budget page must succeed without panicking")
+                .expect("512-byte budget key-only page must succeed without panicking")
             else {
                 panic!("expected ListVectors output");
             };
             let permit = permit.expect("ListVectors must return held page permit");
             assert_eq!(permit.granted_bytes(), 512);
-            assert_eq!(
-                page.vectors.len(),
-                1,
-                "32 KiB metadata rows under 512 B budget must advance 1 row per page"
+            assert!(
+                !page.vectors.is_empty() && page.vectors.len() <= 5,
+                "key-only rows (~95 B decoded) under 512 B budget must advance 1..=5 rows per page"
             );
+            assert!(
+                tiny_budget.live_decoded_bytes() <= 512,
+                "live decoded bytes {} must never exceed 512 B budget",
+                tiny_budget.live_decoded_bytes()
+            );
+            tiny_pages += 1;
             let mut page = page;
-            tiny_keys.push(page.vectors[0].key.clone());
+            tiny_keys.extend(page.vectors.drain(..).map(|v| v.key));
             tiny_token = page.next_token.take();
             drop(page);
             drop(permit);
@@ -891,6 +912,7 @@ async fn list_vectors_bounds_concurrent_large_page_memory_and_releases_on_mid_st
             }
         }
         assert_eq!(tiny_keys.len(), 48);
+        assert!(tiny_pages >= 9, "48 key-only rows under 512 B budget must paginate across >= 9 pages");
     })
     .await
     .expect("concurrency and cancellation test must complete within timeout");
@@ -1054,4 +1076,186 @@ async fn list_vectors_bounds_decoded_json_value_memory_for_500_rows_of_40000_zer
     })
     .await
     .expect("500 x 40,000-zero actual allocation test must complete within timeout");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn list_vectors_bounds_concurrent_one_row_ten_thousand_map_requests_and_fails_safely_before_retaining_oversized_first_row()
+{
+    use crate::vector::engine::{
+        LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, ListVectorsMemoryBudget, estimate_decoded_vector_bytes,
+    };
+    use serde_json::Value;
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let fixture = catalog_fixture().await;
+        let mut setup = service_request(&fixture);
+        let Request::CreateIndex(create) = &mut setup.request else {
+            panic!("expected CreateIndex");
+        };
+        create.metadata_configuration = Some(dto::MetadataConfiguration {
+            text_search_configurations: Vec::new(),
+            non_filterable_metadata_keys: vec!["m".into()],
+        });
+        execute(&fixture, &setup).await.expect("create index with non-filterable m");
+
+        // Exact payload from review: `{"m":[{"a":0}, ...]}` with 10,000 single-key objects = 80,007 JSON bytes,
+        // expanding to >= 6,320,000 B of decoded BTreeMap + Value heap allocations per row.
+        let single_key_obj = serde_json::json!({ "a": 0 });
+        let mut dense_map = serde_json::Map::with_capacity(1);
+        dense_map.insert("m".into(), Value::Array(vec![single_key_obj; 10_000]));
+        let raw_json_len = serde_json::to_vec(&dense_map).expect("serialize dense map").len();
+        assert_eq!(raw_json_len, 80_007);
+        let estimated_one_row =
+            estimate_decoded_vector_bytes(std::mem::size_of::<dto::ListOutputVector>(), "map-0000", None, Some(&dense_map));
+        assert!(
+            estimated_one_row >= 6_320_000,
+            "10,000 single-key maps must estimate >= 6.32 MB ({estimated_one_row} B)"
+        );
+
+        setup.request = Request::PutVectors(dto::PutVectorsInput {
+            vector_bucket_name: Some("vectors".into()),
+            index_name: Some("service-index".into()),
+            index_arn: None,
+            vectors: (0..2)
+                .map(|ordinal| dto::PutInputVector {
+                    key: format!("map-{ordinal:04}"),
+                    data: dto::VectorData {
+                        float32: vec![1.0, 2.0, 3.0],
+                    },
+                    metadata: Some(Value::Object(dense_map.clone())),
+                })
+                .collect(),
+        });
+        execute(&fixture, &setup).await.expect("insert 2 x 10,000-map rows");
+        drop(dense_map);
+
+        let make_one_row_ctx = || {
+            let mut ctx = setup.clone();
+            ctx.request = Request::ListVectors(dto::ListVectorsInput {
+                vector_bucket_name: Some("vectors".into()),
+                index_name: Some("service-index".into()),
+                index_arn: None,
+                max_results: Some(1),
+                next_token: None,
+                segment_count: None,
+                segment_index: None,
+                return_data: Some(false),
+                return_metadata: Some(true),
+            });
+            ctx
+        };
+
+        // 1. Fail-safe pre-retention check: when the budget (`4 MiB`) cannot cover row 0's decoded
+        //    footprint (`~6.65 MiB`), `ListVectors` drops the decoded row and returns `503 ServiceUnavailable`
+        //    before retaining it in `vectors` (`peak_decoded_bytes == 0`).
+        let undersized_budget = Arc::new(ListVectorsMemoryBudget::new(NonZeroUsize::new(4 * 1024 * 1024).expect("4 MiB")));
+        let undersized_service = index_service(&fixture).with_list_budget(Arc::clone(&undersized_budget));
+        let rejected = undersized_service.execute_with_permit(&make_one_row_ctx()).await;
+        assert!(matches!(
+            rejected,
+            Err(VectorServiceError::Protocol(err)) if err.code() == ErrorCode::ServiceUnavailable
+        ));
+        assert_eq!(undersized_budget.live_decoded_bytes(), 0);
+        assert_eq!(
+            undersized_budget.peak_decoded_bytes(),
+            0,
+            "oversized row 0 must be dropped before recording or retaining decoded bytes"
+        );
+        assert_eq!(undersized_budget.reserved_bytes(), 0);
+        assert_eq!(undersized_budget.active_requests(), 0);
+
+        // 2. 64 concurrent `maxResults = 1, returnMetadata = true, returnData = false` requests against
+        //    the default 256 MiB node budget: previously 62 requests fit simultaneously (`62 * 4.10 MiB`)
+        //    and retained > 373 MiB on row 0. Now at most 16 (`16 * 16 MiB = 256 MiB`) hold permits
+        //    concurrently while the remaining 48 queue in FIFO order, keeping both estimated and actual
+        //    `GlobalAlloc` heap memory strictly within the 256 MiB node budget.
+        let default_budget = Arc::new(ListVectorsMemoryBudget::default());
+        let shared_service = Arc::new(index_service(&fixture).with_list_budget(Arc::clone(&default_budget)));
+        let holding_count = Arc::new(AtomicUsize::new(0));
+        let sixteen_holding = Arc::new(tokio::sync::Notify::new());
+        let release_holders = Arc::new(tokio::sync::Notify::new());
+
+        let baseline_live = TrackingTestAllocator::reset_window_peak();
+        let mut handles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let svc = Arc::clone(&shared_service);
+            let ctx = make_one_row_ctx();
+            let holding = Arc::clone(&holding_count);
+            let ready = Arc::clone(&sixteen_holding);
+            let release = Arc::clone(&release_holders);
+            handles.push(tokio::spawn(async move {
+                let (execution, permit) = svc
+                    .execute_with_permit(&ctx)
+                    .await
+                    .expect("concurrent 1-row 10,000-map ListVectors");
+                let permit = permit.expect("held ListVectorsPagePermit");
+                let VectorExecution::Complete(Response::ListVectors(output)) = execution else {
+                    panic!("expected ListVectors output");
+                };
+                assert_eq!(output.vectors.len(), 1);
+                assert_eq!(output.vectors[0].key, "map-0000");
+                assert!(output.vectors[0].data.is_none());
+                assert!(output.next_token.is_some());
+
+                let slot = holding.fetch_add(1, Ordering::AcqRel) + 1;
+                if slot == 16 {
+                    ready.notify_one();
+                }
+                if slot <= 16 {
+                    release.notified().await;
+                }
+
+                let http_resp = Response::ListVectors(output)
+                    .into_response()
+                    .expect("serialize 1-row 10,000-map HTTP JSON");
+                assert_eq!(http_resp.status(), http::StatusCode::OK);
+                drop(http_resp);
+                drop(permit);
+            }));
+        }
+
+        sixteen_holding.notified().await;
+        // Let tasks 17..=64 contend on `acquire_page_upfront` while the first 16 retain decoded maps.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let concurrent_live_delta = (TrackingTestAllocator::live_bytes() - baseline_live).max(0);
+        let budget_limit_isize = isize::try_from(LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES).expect("isize");
+        assert_eq!(
+            default_budget.active_requests(),
+            16,
+            "at most 16 x 16 MiB 1-row metadata requests may execute concurrently on a 256 MiB budget"
+        );
+        assert_eq!(default_budget.reserved_bytes(), LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES);
+        assert!(default_budget.live_decoded_bytes() >= 16 * 6_320_000);
+        assert!(default_budget.live_decoded_bytes() <= LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES);
+        assert!(
+            concurrent_live_delta <= budget_limit_isize,
+            "16 concurrent retained 10,000-map responses allocated {concurrent_live_delta} actual heap bytes > {budget_limit_isize} B"
+        );
+
+        release_holders.notify_waiters();
+        for handle in handles {
+            handle.await.expect("join concurrent 1-row ListVectors task");
+        }
+
+        let window_peak_delta = (TrackingTestAllocator::window_peak_bytes() - baseline_live).max(0);
+        assert!(
+            window_peak_delta <= budget_limit_isize,
+            "64 concurrent 1-row 10,000-map requests peaked at {window_peak_delta} actual heap bytes > {budget_limit_isize} B"
+        );
+        assert_eq!(default_budget.peak_active_requests(), 16);
+        assert!(default_budget.peak_reserved_bytes() <= LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES);
+        assert!(default_budget.peak_decoded_bytes() <= LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES);
+        assert_eq!(default_budget.active_requests(), 0);
+        assert_eq!(default_budget.reserved_bytes(), 0);
+        assert_eq!(default_budget.live_decoded_bytes(), 0);
+        assert_eq!(default_budget.live_arrow_batch_bytes(), 0);
+    })
+    .await
+    .expect("64 concurrent 1-row 10,000-map test must complete within timeout");
 }

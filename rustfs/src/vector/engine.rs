@@ -22,8 +22,6 @@ use crate::{
 
 use super::{filter::ValidatedFilter, model::VectorDistanceMetric};
 
-#[cfg(test)]
-pub(crate) use super::lance::LIST_VECTORS_MAX_DECODED_BYTES;
 pub(crate) use super::lance::{
     DatasetError as VectorDatasetError, LIST_VECTORS_MAX_PROCESSED_BYTES, LanceManifestError as VectorManifestError,
     LanceNumericProofCache as VectorEngineCache, LanceOperationContext as VectorOperationContext, ListVectorsMemoryBudget,
@@ -33,6 +31,8 @@ pub(crate) use super::lance::{
     decode_initialization_payload, encode_initialization_payload, estimate_decoded_vector_bytes, plan_initial_manifest,
     validate_record_keys,
 };
+#[cfg(test)]
+pub(crate) use super::lance::{LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_DECODED_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QueryExecutionObservation {

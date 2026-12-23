@@ -56,6 +56,19 @@ const MAX_PROTOCOL_KEY_UTF8_BYTES: usize = 4 * 1024;
 const METADATA_SCAN_BASE_OVERHEAD_BYTES: usize = 4 * 1024 * 1024;
 const DATA_SCAN_BASE_OVERHEAD_BYTES: usize = 2 * 1024 * 1024;
 const KEY_SCAN_BASE_OVERHEAD_BYTES: usize = 512 * 1024;
+const METADATA_LIVE_BATCH_RESERVE_BYTES: usize = 2 * 1024 * 1024;
+const DATA_LIVE_BATCH_RESERVE_BYTES: usize = 1024 * 1024;
+const KEY_LIVE_BATCH_RESERVE_BYTES: usize = 256 * 1024;
+/// Worst-case decoded heap footprint of a single valid metadata-bearing vector record.
+///
+/// S3 Vectors caps total serialized metadata per record at `100 KiB` (`102,400` B); packed
+/// 1-key JSON objects (`{"a":0}`) can expand up to `~10.6 MiB` of `BTreeMap` leaves and
+/// `serde_json::Value` slots, plus up to `4 KiB` key and `16 KiB` `4096`-D `float32` data.
+/// Flooring metadata-enabled page reservations at `12 MiB` payload (`4 MiB` scan overhead +
+/// `12 MiB` = `16 MiB` upfront, admitting at most `16` concurrent one-row metadata scans on
+/// the `256 MiB` default node budget) ensures valid first rows fit within their upfront FIFO
+/// reservation without multi-step semaphore waits.
+const FIRST_METADATA_ROW_DECODED_FLOOR_BYTES: usize = 12 * 1024 * 1024;
 const JSON_MAP_BUCKET_ESTIMATE_BYTES: usize = 72;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -68,6 +81,16 @@ pub enum ListVectorsBudgetError {
     Closed,
     #[error("timed out waiting for {requested_bytes} bytes from {limit_bytes}-byte ListVectors memory budget")]
     AcquireTimeout { requested_bytes: usize, limit_bytes: usize },
+}
+
+fn live_batch_reserve_bytes(projection: VectorProjection) -> usize {
+    if projection.metadata {
+        METADATA_LIVE_BATCH_RESERVE_BYTES
+    } else if projection.data {
+        DATA_LIVE_BATCH_RESERVE_BYTES
+    } else {
+        KEY_LIVE_BATCH_RESERVE_BYTES
+    }
 }
 
 /// Estimates the upper-bound working memory (scan buffers + page payload) for one `ListVectors` page.
@@ -93,7 +116,13 @@ pub fn estimate_list_page_memory_bytes(max_results: usize, dimension: NonZeroU32
     let per_row_max = MAX_PROTOCOL_KEY_UTF8_BYTES
         .saturating_add(vector_bytes)
         .saturating_add(metadata_bytes);
-    let page_payload_bytes = max_results.saturating_mul(per_row_max).min(LIST_VECTORS_MAX_PROCESSED_BYTES);
+    let raw_payload_bytes = max_results.saturating_mul(per_row_max);
+    let floored_payload_bytes = if projection.metadata && max_results > 0 {
+        raw_payload_bytes.max(FIRST_METADATA_ROW_DECODED_FLOOR_BYTES)
+    } else {
+        raw_payload_bytes
+    };
+    let page_payload_bytes = floored_payload_bytes.min(LIST_VECTORS_MAX_PROCESSED_BYTES);
     base_overhead.saturating_add(page_payload_bytes)
 }
 
@@ -334,7 +363,9 @@ impl ListVectorsMemoryBudget {
         projection: VectorProjection,
     ) -> Result<ListVectorsPagePermit, ListVectorsBudgetError> {
         let estimated = estimate_list_page_memory_bytes(max_results, dimension, projection);
-        self.acquire_bytes(estimated).await
+        let mut permit = self.acquire_bytes(estimated).await?;
+        permit.batch_reserve_bytes = live_batch_reserve_bytes(projection);
+        Ok(permit)
     }
 
     /// Acquires an RAII reservation for `requested_bytes` (clamped to `[min(1 KiB, limit_bytes), limit_bytes]`).
@@ -365,6 +396,7 @@ impl ListVectorsMemoryBudget {
             budget: Arc::clone(self),
             permits_held: permits,
             granted_bytes,
+            batch_reserve_bytes: 0,
             decoded_bytes: 0,
         })
     }
@@ -432,6 +464,7 @@ pub struct ListVectorsPagePermit {
     budget: Arc<ListVectorsMemoryBudget>,
     permits_held: u32,
     granted_bytes: usize,
+    batch_reserve_bytes: usize,
     decoded_bytes: usize,
 }
 
@@ -441,14 +474,63 @@ impl ListVectorsPagePermit {
     }
 
     /// Maximum decoded in-memory output payload bytes allowed on this page, bounded both by
-    /// [`LIST_VECTORS_MAX_DECODED_BYTES`] and by this permit's granted reservation from the pool.
+    /// [`LIST_VECTORS_MAX_DECODED_BYTES`] and by this permit's granted reservation from the pool
+    /// (preserving live Arrow batch headroom whenever `granted_bytes > batch_reserve_bytes`).
     pub fn max_decoded_bytes(&self) -> usize {
-        self.granted_bytes.min(LIST_VECTORS_MAX_DECODED_BYTES)
+        let available = if self.granted_bytes > self.batch_reserve_bytes {
+            self.granted_bytes - self.batch_reserve_bytes
+        } else {
+            self.granted_bytes
+        };
+        available.min(LIST_VECTORS_MAX_DECODED_BYTES)
+    }
+
+    /// Attempts to non-blockingly expand this reservation to cover `required_decoded_bytes`
+    /// without waiting on the semaphore (preventing hold-and-wait deadlocks).
+    pub fn try_grow_to_decoded(&mut self, required_decoded_bytes: usize) -> bool {
+        if required_decoded_bytes <= self.max_decoded_bytes() {
+            return true;
+        }
+        if required_decoded_bytes > LIST_VECTORS_MAX_DECODED_BYTES {
+            return false;
+        }
+        let limit = self.budget.limit_bytes();
+        if required_decoded_bytes > limit {
+            return false;
+        }
+        let target_total = if limit > self.batch_reserve_bytes {
+            let with_batch = required_decoded_bytes.saturating_add(self.batch_reserve_bytes);
+            if with_batch > limit {
+                return false;
+            }
+            with_batch
+        } else {
+            required_decoded_bytes
+        };
+        let (_, target_permits, target_granted_bytes) = self.budget.quantize_request(target_total);
+        if target_permits > self.permits_held {
+            let extra_permits = target_permits - self.permits_held;
+            let Ok(extra) = Arc::clone(&self.budget.semaphore).try_acquire_many_owned(extra_permits) else {
+                return false;
+            };
+            self._permit.merge(extra);
+            let added_bytes = target_granted_bytes.saturating_sub(self.granted_bytes);
+            self.permits_held = target_permits;
+            self.granted_bytes = target_granted_bytes;
+            let reserved = self
+                .budget
+                .reserved_bytes
+                .fetch_add(added_bytes, Ordering::AcqRel)
+                .saturating_add(added_bytes);
+            record_peak(&self.budget.peak_reserved_bytes, reserved);
+        }
+        required_decoded_bytes <= self.max_decoded_bytes()
     }
 
     /// Releases excess semaphore permits immediately once the index's actual `dimension` is known,
     /// without re-acquiring or awaiting.
     pub fn shrink_to_dimension(&mut self, max_results: usize, dimension: NonZeroU32, projection: VectorProjection) {
+        self.batch_reserve_bytes = live_batch_reserve_bytes(projection);
         let target_estimated = estimate_list_page_memory_bytes(max_results, dimension, projection);
         let (_, target_permits, target_granted_bytes) = self.budget.quantize_request(target_estimated);
         if target_permits < self.permits_held {
@@ -634,5 +716,45 @@ mod tests {
             decoded_bytes >= min_value_slots,
             "decoded estimate {decoded_bytes} B must cover at least {min_value_slots} B of Value slots"
         );
+    }
+
+    #[tokio::test]
+    async fn single_row_metadata_reservation_covers_ten_thousand_single_key_maps_and_try_grow_is_nonblocking() {
+        let mut meta = Map::new();
+        meta.insert("m".to_owned(), Value::Array(vec![json!({"a": 0}); 10_000]));
+        let raw_json = serde_json::to_vec(&meta).expect("serialize 10,000 maps");
+        assert_eq!(raw_json.len(), 80_007, "exact 80,007 JSON bytes for 10,000 single-key maps");
+
+        let decoded_row_bytes = estimate_decoded_vector_bytes(88, "map-0000", None, Some(&meta));
+        assert!(
+            decoded_row_bytes >= 6_320_000,
+            "10,000 single-key maps must estimate >= 6.32 MB ({decoded_row_bytes} B)"
+        );
+
+        let projection = VectorProjection {
+            data: false,
+            metadata: true,
+        };
+        let default_budget = Arc::new(ListVectorsMemoryBudget::default());
+        let permit = default_budget
+            .acquire_page_upfront(1, projection)
+            .await
+            .expect("acquire 1-row metadata permit");
+        assert_eq!(permit.granted_bytes(), 16 * 1024 * 1024);
+        assert!(
+            permit.max_decoded_bytes() >= decoded_row_bytes,
+            "1-row metadata permit max_decoded_bytes {} must cover 10,000-map row ({decoded_row_bytes} B)",
+            permit.max_decoded_bytes()
+        );
+        drop(permit);
+
+        // Non-blocking try_grow_to_decoded succeeds when spare capacity exists and refuses cleanly when saturated.
+        let small_pool = Arc::new(ListVectorsMemoryBudget::new(NonZeroUsize::new(16 * 1024 * 1024).expect("16 MiB")));
+        let mut growable = small_pool.acquire_bytes(4 * 1024 * 1024).await.expect("4 MiB initial");
+        assert!(growable.try_grow_to_decoded(decoded_row_bytes));
+        assert!(growable.max_decoded_bytes() >= decoded_row_bytes);
+        assert!(!growable.try_grow_to_decoded(20 * 1024 * 1024));
+        drop(growable);
+        assert_eq!(small_pool.reserved_bytes(), 0);
     }
 }
