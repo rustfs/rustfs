@@ -140,14 +140,14 @@ pub enum AuthType {
 
 /// Owner status of a validated Keystone identity, shared by both request edges.
 ///
-/// Owner status requires an admin role carried by a domain- or system-scoped
-/// token. A project-scoped `admin` role only grants authority inside that
+/// Owner status requires an admin role carried by a system-scoped token. Domain-
+/// and project-scoped admin roles only grant authority inside that domain or
 /// project and must not become global root.
 pub(crate) fn keystone_is_owner(credentials: &Credentials) -> bool {
     let Some(claims) = credentials.claims.as_ref() else {
         return false;
     };
-    if !matches!(claims.get("keystone_scope").and_then(|scope| scope.as_str()), Some("domain" | "system")) {
+    if claims.get("keystone_scope").and_then(|scope| scope.as_str()) != Some("system") {
         return false;
     }
     claims
@@ -3963,7 +3963,7 @@ mod tests {
     // ========== KEYSTONE AUTHENTICATION TESTS ==========
 
     #[test]
-    fn keystone_owner_status_requires_domain_or_system_scope() {
+    fn keystone_owner_status_requires_system_scope() {
         let keystone_owner = |roles: &[&str], scope: Option<&str>| {
             let mut claims: HashMap<String, serde_json::Value> = HashMap::new();
             claims.insert("keystone_roles".to_string(), json!(roles));
@@ -3978,7 +3978,9 @@ mod tests {
 
         for (roles, scope, expected) in [
             (&["admin"][..], Some("system"), true),
-            (&["reseller_admin"][..], Some("domain"), true),
+            (&["reseller_admin"][..], Some("system"), true),
+            (&["admin"][..], Some("domain"), false),
+            (&["reseller_admin"][..], Some("domain"), false),
             (&["admin"][..], Some("project"), false),
             (&["reseller_admin"][..], Some("project"), false),
             (&["admin"][..], Some("unscoped"), false),

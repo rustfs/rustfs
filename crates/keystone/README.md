@@ -221,7 +221,7 @@ IAMAuth (Authentication)
 check_key_valid (Authorization)
     ├─ Keystone credential?
     │   ├─ Get credentials from task-local storage
-    │   ├─ Check scope and roles (domain/system-scoped admin/reseller_admin = owner)
+    │   ├─ Check scope and roles (system-scoped admin/reseller_admin = owner)
     │   └─ Return (Credentials, is_owner)
     └─ Standard credential? → Normal IAM validation
     ↓
@@ -255,8 +255,8 @@ curl -X GET http://rustfs:9000/mybucket/myobject \
 6. **Authentication**: IAMAuth detects `keystone:` prefix, returns empty secret (bypasses AWS signature check)
 7. **Authorization**: `check_key_valid()` retrieves credentials from task-local storage
 8. **Role Check**: Determines if user is owner based on token scope and roles:
-   - `admin` or `reseller_admin` in a domain- or system-scoped token → owner permissions (full access)
-   - `admin` or `reseller_admin` in a project-scoped or unscoped token → non-owner permissions (restricted to that project)
+   - `admin` or `reseller_admin` in a system-scoped token → owner permissions (full access)
+   - `admin` or `reseller_admin` in a domain-, project-scoped, or unscoped token → non-owner permissions (restricted to that scope)
    - Other roles → non-owner permissions (restricted access)
 9. **S3 Operation**: Proceeds with appropriate permissions
 
@@ -299,12 +299,12 @@ When a token is invalid or expired:
 The integration uses Keystone roles to determine RustFS permissions:
 
 **Owner Permissions (is_owner=true):**
-- Granted to users with `admin` or `reseller_admin` roles in a domain- or system-scoped token
+- Granted to users with `admin` or `reseller_admin` roles in a system-scoped token
 - Full access to all operations (equivalent to root/admin access)
 - Can create/delete buckets, manage policies, access all objects
 
 **Non-Owner Permissions (is_owner=false):**
-- Granted to users with other roles (member, reader, etc.), or with an admin role in a project-scoped or unscoped token
+- Granted to users with other roles (member, reader, etc.), or with an admin role in a domain-, project-scoped, or unscoped token
 - Restricted access based on bucket policies and IAM policies
 - Cannot perform administrative operations
 
@@ -658,7 +658,7 @@ time curl -X GET http://localhost:9000/ \
 
 **Issue: Permissions denied**
 - Verify user's Keystone roles and token scope
-- Check if user needs a domain- or system-scoped `admin` or `reseller_admin` role
+- Check if user needs a system-scoped `admin` or `reseller_admin` role
 - Review RustFS logs for `is_owner` value
 
 ## Token Cache

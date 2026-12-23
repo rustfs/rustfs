@@ -15,7 +15,7 @@
 use crate::{EC2Credential, KeystoneError, KeystoneToken, KeystoneTokenScope, KeystoneVersion, Result};
 use reqwest::{Client, StatusCode};
 use rustfs_utils::egress::{OutboundDnsResolver, OutboundPolicy};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
@@ -297,11 +297,11 @@ impl KeystoneClient {
             })
             .unwrap_or_default();
 
-        let scope = if project.is_some_and(|value| !value.is_null()) {
+        let scope = if token_data.get("project").is_some_and(scope_object_has_identity) {
             KeystoneTokenScope::Project
-        } else if token_data.get("domain").is_some_and(|value| !value.is_null()) {
+        } else if token_data.get("domain").is_some_and(scope_object_has_identity) {
             KeystoneTokenScope::Domain
-        } else if token_data.get("system").is_some_and(|value| !value.is_null()) {
+        } else if token_data.get("system").is_some_and(scope_system_all) {
             KeystoneTokenScope::System
         } else {
             KeystoneTokenScope::Unscoped
@@ -529,6 +529,21 @@ impl KeystoneClient {
     }
 }
 
+fn scope_object_has_identity(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        ["id", "name"].iter().any(|field| {
+            object
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+    })
+}
+
+fn scope_system_all(value: &Value) -> bool {
+    value.get("all").and_then(Value::as_bool) == Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +583,26 @@ mod tests {
             ),
             ("system", None, None, Some(json!({"all": true})), KeystoneTokenScope::System),
             ("unscoped", None, None, None, KeystoneTokenScope::Unscoped),
+            ("malformed project false", Some(json!(false)), None, None, KeystoneTokenScope::Unscoped),
+            ("malformed project empty", Some(json!({})), None, None, KeystoneTokenScope::Unscoped),
+            (
+                "malformed project blank id",
+                Some(json!({"id": "  "})),
+                None,
+                None,
+                KeystoneTokenScope::Unscoped,
+            ),
+            ("malformed domain empty", None, Some(json!({})), None, KeystoneTokenScope::Unscoped),
+            ("malformed domain false", None, Some(json!(false)), None, KeystoneTokenScope::Unscoped),
+            (
+                "malformed system all false",
+                None,
+                None,
+                Some(json!({"all": false})),
+                KeystoneTokenScope::Unscoped,
+            ),
+            ("malformed system empty", None, None, Some(json!({})), KeystoneTokenScope::Unscoped),
+            ("malformed system string", None, None, Some(json!("all")), KeystoneTokenScope::Unscoped),
         ] {
             let mut token = json!({
                 "user": {

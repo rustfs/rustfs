@@ -96,6 +96,10 @@ impl KeystoneStub {
                         token_body["roles"] = serde_json::json!([{"name": "admin"}]);
                         token_body["project"] = serde_json::json!({"id": "project-id", "name": "project-name"});
                     }
+                    "domain_admin" => {
+                        token_body["roles"] = serde_json::json!([{"name": "admin"}]);
+                        token_body["domain"] = serde_json::json!({"id": "domain-id", "name": "domain-name"});
+                    }
                     _ => {}
                 }
                 let body = serde_json::json!({"token": token_body}).to_string();
@@ -270,6 +274,7 @@ fn keystone_http_tokens_authorize_real_s3_by_roles_groups_and_username() {
         for (token, expected) in [
             ("admin", StatusCode::OK),
             ("reseller_admin", StatusCode::OK),
+            ("domain_admin", StatusCode::FORBIDDEN),
             ("project_admin", StatusCode::FORBIDDEN),
             (group, StatusCode::OK),
             ("keystone-bridge-reader-wrong", StatusCode::FORBIDDEN),
