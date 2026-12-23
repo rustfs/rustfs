@@ -3479,7 +3479,7 @@ impl SetDisks {
             return Ok(ret);
         };
 
-        let object_parts = Self::read_parts(
+        let mut object_parts = Self::read_parts(
             &online_disks,
             &part_path,
             part_numbers,
@@ -3501,24 +3501,22 @@ impl SetDisks {
         {
             return Err(Error::PartMissingOrCorrupt);
         }
-        let valid_parts: Vec<ObjectPartInfo> = object_parts
-            .into_iter()
-            .filter(|part| {
-                if let Some(err) = &part.error {
-                    warn!("list_object_parts skipping unavailable part {}: {:?}", part.number, err);
-                    return false;
-                }
-                if part.etag.is_empty() {
-                    warn!("list_object_parts skipping part {} without etag", part.number);
-                    return false;
-                }
-                true
-            })
-            .collect();
+        let listed = object_parts.len();
+        object_parts.retain(|part| part.error.is_none() && !part.etag.is_empty());
+        if object_parts.len() < listed {
+            warn!(
+                event = EVENT_SET_DISK_MULTIPART,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_SET_DISK,
+                state = "unavailable_parts_skipped",
+                skipped = listed - object_parts.len(),
+                "ListParts skipped unavailable parts"
+            );
+        }
 
-        ret.is_truncated = valid_parts.len() > max_parts;
-        ret.parts = Vec::with_capacity(valid_parts.len().min(max_parts));
-        for part in valid_parts.into_iter().take(max_parts) {
+        ret.is_truncated = object_parts.len() > max_parts;
+        ret.parts = Vec::with_capacity(object_parts.len().min(max_parts));
+        for part in object_parts.into_iter().take(max_parts) {
             ret.parts.push(PartInfo {
                 etag: Some(part.etag),
                 part_num: part.number,

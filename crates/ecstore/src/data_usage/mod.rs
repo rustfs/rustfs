@@ -3063,13 +3063,12 @@ fn persisted_bucket_usage(store: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, Op
         .ok()
         .flatten()?;
 
-        if let Some(recorded) = recorded_incarnation.as_deref()
-            && let Ok(current) = store.bucket_incarnation_id(bucket).await
-            && !current.is_nil()
-        {
-            match uuid::Uuid::parse_str(recorded) {
-                Ok(recorded_id) if !recorded_id.is_nil() && recorded_id == current => {}
-                _ => return None,
+        // Legacy snapshots have no stamp. A stamped row requires a matching
+        // sidecar even if the peer still caches a previous bucket generation.
+        if let Some(recorded) = recorded_incarnation {
+            let recorded = uuid::Uuid::parse_str(&recorded).ok()?;
+            if recorded.is_nil() || store.bucket_incarnation_id_from_disk(bucket).await.ok()? != recorded {
+                return None;
             }
         }
 
@@ -9600,6 +9599,23 @@ mod tests {
             persisted_bucket_usage(Arc::clone(&store), &bucket).await,
             Some(4096),
             "persisted_bucket_usage must accept usage matching the current bucket incarnation"
+        );
+
+        save_config(
+            Arc::clone(&store),
+            &format!(
+                "{}/{bucket}/{}",
+                crate::disk::BUCKET_META_PREFIX,
+                crate::bucket::metadata::BUCKET_INCARNATION_FILE
+            ),
+            vec![0_u8; 15],
+        )
+        .await
+        .expect("corrupt the sidecar while the matching identity is cached");
+        assert_eq!(
+            persisted_bucket_usage(store, &bucket).await,
+            None,
+            "cached identity must not authorize stamped usage when the sidecar is unreadable"
         );
         invalidate_data_usage_snapshot_cache().await;
     }
