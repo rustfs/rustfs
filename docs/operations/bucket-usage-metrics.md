@@ -15,7 +15,7 @@ OTEL_RESOURCE_ATTRIBUTES=rustfs.cluster.id=production-a
 Append the cluster ID to any existing resource attributes. The shipped
 [Collector configuration](../../.docker/observability/otel-collector-config.yaml)
 receives OTLP and exposes Prometheus samples on port 8889; its
-`resource_to_telemetry_conversion` promotes the cluster ID to
+`resource_constant_labels` promotes the cluster ID to
 `rustfs_cluster_id`. Prometheus scrapes the Collector. See
 [storage metrics](storage-metrics.md#configure-the-pipeline) for pipeline setup
 and resource identity.

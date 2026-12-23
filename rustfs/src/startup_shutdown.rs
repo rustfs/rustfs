@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::storage_api::startup::shutdown::{shutdown_background_services, wait_for_detached_mutations};
+use crate::storage_api::startup::shutdown::{
+    drain_background_deliveries, shutdown_background_services, wait_for_detached_mutations,
+};
 use crate::{
     server::{
         SHUTDOWN_TIMEOUT, ServiceState, ServiceStateManager, ShutdownHandle, ShutdownReceipt, ShutdownSignal, ShutdownWaitError,
@@ -25,7 +27,6 @@ use crate::{
 };
 use futures::FutureExt as _;
 use rustfs_heal::shutdown_ahm_services;
-use rustfs_notify::NotificationLifecycleTransition;
 use rustfs_object_capacity::capacity_manager::CapacityBackgroundTasks;
 use rustfs_utils::get_env_bool_with_aliases;
 use std::future::Future;
@@ -105,9 +106,9 @@ impl EmbeddedRuntimeOwners {
         }
 
         let completion = CancellationToken::new();
-        // The disable generation must be accepted while registration is excluded;
-        // otherwise a concurrently starting owner can enable targets first and be
-        // overwritten by this last-owner release.
+        // Publish the cleanup barrier while registration is excluded so a
+        // concurrently starting owner waits for this last-owner cleanup instead
+        // of racing its process-global drains and notification target disable.
         let cleanup = prepare_cleanup(completion.clone());
         state.pending_cleanup = Some(completion);
         Some(cleanup)
@@ -128,19 +129,12 @@ pub(crate) struct EmbeddedRuntimeOwner {
 
 pub(crate) struct EmbeddedRuntimeCleanup {
     completion: CancellationToken,
-    notification: Option<NotificationLifecycleTransition>,
     runtime: tokio::runtime::Handle,
 }
 
 impl EmbeddedRuntimeCleanup {
     fn prepare(completion: CancellationToken, runtime: tokio::runtime::Handle) -> Self {
-        let _runtime_guard = runtime.enter();
-        let system = rustfs_notify::ensure_live_events();
-        Self {
-            completion,
-            notification: Some(system.publish_targets_enabled(false, None)),
-            runtime,
-        }
+        Self { completion, runtime }
     }
 }
 
@@ -347,6 +341,66 @@ where
     }
     clear_unclean_shutdown_markers.await;
     true
+}
+
+async fn stop_deliveries_then_targets<D, DFut, NF, NFut, AF, AFut>(
+    timeout: std::time::Duration,
+    drain_deliveries: D,
+    stop_notifier: NF,
+    stop_audit: AF,
+) where
+    D: FnOnce(std::time::Duration) -> DFut,
+    DFut: Future<Output = bool>,
+    NF: FnOnce() -> NFut,
+    NFut: Future,
+    AF: FnOnce() -> AFut,
+    AFut: Future,
+{
+    let _ = drain_deliveries(timeout).await;
+    let _ = stop_notifier().await;
+    let _ = stop_audit().await;
+}
+
+struct ServerPostFrontShutdownInputs<'a> {
+    heal_handoff_complete: bool,
+    front_result: &'a FrontShutdownReport,
+    detached_mutation_timeout: std::time::Duration,
+}
+
+async fn finish_server_shutdown_after_fronts<S, SFut, W, WaitFut, ClearFut, D, DFut, NF, NFut, AF, AFut>(
+    inputs: ServerPostFrontShutdownInputs<'_>,
+    stop_catalog: S,
+    wait_for_detached_mutations: W,
+    clear_unclean_shutdown_markers: ClearFut,
+    drain_deliveries: D,
+    stop_notifier: NF,
+    stop_audit: AF,
+) -> std::io::Result<()>
+where
+    S: FnOnce() -> SFut,
+    SFut: Future<Output = std::io::Result<()>>,
+    W: FnOnce(std::time::Duration) -> WaitFut,
+    WaitFut: Future<Output = bool>,
+    ClearFut: Future<Output = ()>,
+    D: FnOnce(std::time::Duration) -> DFut,
+    DFut: Future<Output = bool>,
+    NF: FnOnce() -> NFut,
+    NFut: Future,
+    AF: FnOnce() -> AFut,
+    AFut: Future,
+{
+    let maintenance_result = stop_catalog().await;
+    finish_detached_mutations_and_clear_unclean_shutdown_markers(
+        inputs.heal_handoff_complete,
+        &maintenance_result,
+        inputs.front_result,
+        inputs.detached_mutation_timeout,
+        wait_for_detached_mutations,
+        clear_unclean_shutdown_markers,
+    )
+    .await;
+    stop_deliveries_then_targets(inputs.detached_mutation_timeout, drain_deliveries, stop_notifier, stop_audit).await;
+    maintenance_result
 }
 
 type PendingCapacityShutdown = std::pin::Pin<Box<dyn Future<Output = std::result::Result<(), tokio::task::JoinError>> + Send>>;
@@ -875,54 +929,6 @@ pub(crate) async fn run_startup_shutdown_sequence(
 
         info!(
             target: "rustfs::main::handle_shutdown",
-            event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stopping",
-            "Event notifier shutdown started"
-        );
-        if let Err(err) = shutdown_event_notifier().await {
-            error!(
-                target: "rustfs::main::handle_shutdown",
-                event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STARTUP,
-                state = "stop_failed",
-                error = %err,
-                "Event notifier shutdown failed"
-            );
-        }
-
-        info!(
-            target: "rustfs::main::handle_shutdown",
-            event = EVENT_AUDIT_SYSTEM_STATE,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stopping",
-            "Audit runtime stopping"
-        );
-        match stop_audit_system().await {
-            Ok(_) => info!(
-                target: "rustfs::main::handle_shutdown",
-                event = EVENT_AUDIT_SYSTEM_STATE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STARTUP,
-                state = "stopped",
-                "Audit runtime stopped"
-            ),
-            Err(e) => error!(
-                target: "rustfs::main::handle_shutdown",
-                event = EVENT_AUDIT_SYSTEM_STATE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STARTUP,
-                state = "stop_failed",
-                error = %e,
-                "Audit runtime failed to stop"
-            ),
-        }
-
-        info!(
-            target: "rustfs::main::handle_shutdown",
             event = EVENT_PROFILING_SHUTDOWN,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
@@ -951,48 +957,120 @@ pub(crate) async fn run_startup_shutdown_sequence(
             &mut front_failures,
         )
         .await;
-        let front_result = front_failures;
-        let (maintenance_result, recovery_result, vector_result) = tokio::join!(
-            stop_catalog_background_task(table_maintenance),
-            stop_catalog_background_task(table_rename_recovery),
-            stop_catalog_background_task(vector_maintenance),
-        );
-        let maintenance_result = maintenance_result.and(recovery_result).and(vector_result);
+
+        let clear_unclean_shutdown_markers = async {
+            if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
+                && store.current().scanner_namespace_mutation_generation() == 0
+                && rustfs_scanner::scanner_process_was_read_only()
+            {
+                let owner = rustfs_common::get_global_local_node_name().await;
+                if let Err(error) =
+                    rustfs_heal::heal::save_read_only_scanner_handoff(&owner, rustfs_scanner::scanner_checkpoint_instance_id())
+                        .await
+                {
+                    warn!(
+                        event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        state = "scanner_handoff_failed",
+                        error = %error,
+                        "Scanner shutdown receipt was not saved"
+                    );
+                }
+            } else {
+                rustfs_heal::heal::clear_unclean_shutdown_markers().await;
+            }
+        };
         // Unknown front leaves cannot authorize the downstream fence. A retired HTTP
         // scope may finish cleanup after a late/failed receipt, while its marker stays dirty.
-        finish_detached_mutations_and_clear_unclean_shutdown_markers(
-            heal_handoff_complete && scanner_stopped && capacity_report.allows_marker_clear(),
-            &maintenance_result,
-            &front_result,
-            DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
+        // Detached mutations and catalog workers retire before delivery drain so records
+        // produced by the last mutation are still delivered before audit/notify targets close.
+        let maintenance_result = finish_server_shutdown_after_fronts(
+            ServerPostFrontShutdownInputs {
+                heal_handoff_complete: heal_handoff_complete && scanner_stopped && capacity_report.allows_marker_clear(),
+                front_result: &front_failures,
+                detached_mutation_timeout: DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
+            },
+            move || async move {
+                let (maintenance_result, recovery_result, vector_result) = tokio::join!(
+                    stop_catalog_background_task(table_maintenance),
+                    stop_catalog_background_task(table_rename_recovery),
+                    stop_catalog_background_task(vector_maintenance),
+                );
+                maintenance_result.and(recovery_result).and(vector_result)
+            },
             wait_for_detached_mutations,
-            async {
-                if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
-                    && store.current().scanner_namespace_mutation_generation() == 0
-                    && rustfs_scanner::scanner_process_was_read_only()
-                {
-                    let owner = rustfs_common::get_global_local_node_name().await;
-                    if let Err(error) = rustfs_heal::heal::save_read_only_scanner_handoff(
-                        &owner,
-                        rustfs_scanner::scanner_checkpoint_instance_id(),
-                    )
-                    .await
-                    {
-                        warn!(
-                            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                            component = LOG_COMPONENT_MAIN,
-                            subsystem = LOG_SUBSYSTEM_STARTUP,
-                            state = "scanner_handoff_failed",
-                            error = %error,
-                            "Scanner shutdown receipt was not saved"
-                        );
-                    }
-                } else {
-                    rustfs_heal::heal::clear_unclean_shutdown_markers().await;
+            clear_unclean_shutdown_markers,
+            |timeout| async move {
+                let drained = drain_background_deliveries(timeout).await;
+                if !drained {
+                    warn!(
+                        target: "rustfs::main::handle_shutdown",
+                        event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        state = "drain_incomplete",
+                        timeout_secs = timeout.as_secs(),
+                        "Timed out draining background audit and notification deliveries before shutdown"
+                    );
                 }
+                drained
+            },
+            || async {
+                info!(
+                    target: "rustfs::main::handle_shutdown",
+                    event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STARTUP,
+                    state = "stopping",
+                    "Event notifier shutdown started"
+                );
+                if let Err(err) = shutdown_event_notifier().await {
+                    error!(
+                        target: "rustfs::main::handle_shutdown",
+                        event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        state = "stop_failed",
+                        error = %err,
+                        "Event notifier shutdown failed"
+                    );
+                }
+                Ok::<(), ()>(())
+            },
+            || async {
+                info!(
+                    target: "rustfs::main::handle_shutdown",
+                    event = EVENT_AUDIT_SYSTEM_STATE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STARTUP,
+                    state = "stopping",
+                    "Audit runtime stopping"
+                );
+                match stop_audit_system().await {
+                    Ok(_) => info!(
+                        target: "rustfs::main::handle_shutdown",
+                        event = EVENT_AUDIT_SYSTEM_STATE,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        state = "stopped",
+                        "Audit runtime stopped"
+                    ),
+                    Err(e) => error!(
+                        target: "rustfs::main::handle_shutdown",
+                        event = EVENT_AUDIT_SYSTEM_STATE,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        state = "stop_failed",
+                        error = %e,
+                        "Audit runtime failed to stop"
+                    ),
+                }
+                Ok::<(), ()>(())
             },
         )
         .await;
+        let front_result = front_failures;
         let remaining_lock_releases = rustfs_lock::wait_for_pending_lock_releases(std::time::Duration::from_millis(2500)).await;
         if remaining_lock_releases > 0 {
             warn!(
@@ -1021,39 +1099,95 @@ pub(crate) async fn run_startup_shutdown_sequence(
     .await
 }
 
-async fn run_embedded_runtime_cleanup(mut cleanup: EmbeddedRuntimeCleanup) {
-    if let Some(notification) = cleanup.notification.take()
-        && let Err(err) = notification.wait().await
-    {
+async fn run_embedded_runtime_cleanup(cleanup: EmbeddedRuntimeCleanup) {
+    run_embedded_runtime_cleanup_with(
+        cleanup,
+        || wait_for_detached_mutations(DETACHED_MUTATION_SHUTDOWN_TIMEOUT),
+        |timeout| async move {
+            let drained = drain_background_deliveries(timeout).await;
+            if !drained {
+                warn!(
+                    component = LOG_COMPONENT_EMBEDDED,
+                    subsystem = LOG_SUBSYSTEM_EMBEDDED,
+                    event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
+                    service = "background_deliveries",
+                    state = "drain_incomplete",
+                    reason = "timeout",
+                    timeout_secs = timeout.as_secs(),
+                    "Embedded shutdown cleanup failed"
+                );
+            }
+            drained
+        },
+        || async {
+            let system = rustfs_notify::ensure_live_events();
+            if let Err(err) = system.publish_targets_enabled(false, None).wait().await {
+                warn!(
+                    component = LOG_COMPONENT_EMBEDDED,
+                    subsystem = LOG_SUBSYSTEM_EMBEDDED,
+                    event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
+                    service = "notification",
+                    error = %err,
+                    "Embedded shutdown cleanup failed"
+                );
+            }
+        },
+        || async {
+            if let Err(err) = stop_audit_system().await {
+                warn!(
+                    component = LOG_COMPONENT_EMBEDDED,
+                    subsystem = LOG_SUBSYSTEM_EMBEDDED,
+                    event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
+                    service = "audit",
+                    error = %err,
+                    "Embedded shutdown cleanup failed"
+                );
+            }
+            if let Err(err) = startup_runtime_sources::shutdown_observability_guard() {
+                warn!(
+                    component = LOG_COMPONENT_EMBEDDED,
+                    subsystem = LOG_SUBSYSTEM_EMBEDDED,
+                    event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
+                    service = "observability",
+                    error = %err,
+                    "Embedded shutdown cleanup failed"
+                );
+            }
+        },
+    )
+    .await;
+}
+
+async fn run_embedded_runtime_cleanup_with<W, WFut, D, DFut, N, NFut, A, AFut>(
+    cleanup: EmbeddedRuntimeCleanup,
+    wait_detached_mutations: W,
+    drain_deliveries: D,
+    disable_notification: N,
+    stop_audit: A,
+) where
+    W: FnOnce() -> WFut,
+    WFut: Future<Output = bool>,
+    D: FnOnce(std::time::Duration) -> DFut,
+    DFut: Future<Output = bool>,
+    N: FnOnce() -> NFut,
+    NFut: Future<Output = ()>,
+    A: FnOnce() -> AFut,
+    AFut: Future<Output = ()>,
+{
+    let detached_mutations_drained = wait_detached_mutations().await;
+    if !detached_mutations_drained {
         warn!(
             component = LOG_COMPONENT_EMBEDDED,
             subsystem = LOG_SUBSYSTEM_EMBEDDED,
             event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
-            service = "notification",
-            error = %err,
+            service = "detached_mutations",
+            state = "stop_failed",
+            reason = "timeout",
+            timeout_secs = DETACHED_MUTATION_SHUTDOWN_TIMEOUT.as_secs(),
             "Embedded shutdown cleanup failed"
         );
     }
-    if let Err(err) = stop_audit_system().await {
-        warn!(
-            component = LOG_COMPONENT_EMBEDDED,
-            subsystem = LOG_SUBSYSTEM_EMBEDDED,
-            event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
-            service = "audit",
-            error = %err,
-            "Embedded shutdown cleanup failed"
-        );
-    }
-    if let Err(err) = startup_runtime_sources::shutdown_observability_guard() {
-        warn!(
-            component = LOG_COMPONENT_EMBEDDED,
-            subsystem = LOG_SUBSYSTEM_EMBEDDED,
-            event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED,
-            service = "observability",
-            error = %err,
-            "Embedded shutdown cleanup failed"
-        );
-    }
+    stop_deliveries_then_targets(DETACHED_MUTATION_SHUTDOWN_TIMEOUT, drain_deliveries, disable_notification, stop_audit).await;
     cleanup.completion.cancel();
 }
 
@@ -1088,18 +1222,24 @@ async fn release_embedded_runtime_after_drain(
     table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
     vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
 ) {
-    let (rename_result, vector_result) = tokio::join!(
-        stop_catalog_background_task(table_rename_recovery),
-        stop_catalog_background_task(vector_maintenance),
-    );
-    if let Err(error) = rename_result.and(vector_result) {
+    // Stop this server's catalog workers before releasing ownership so the last
+    // owner's process-global cleanup never runs while another server's workers
+    // are still active. Non-last releases return None and leave process-global
+    // state to the last owner's cleanup task.
+    let catalog_result = async {
+        let (rename_result, vector_result) = tokio::join!(
+            stop_catalog_background_task(table_rename_recovery),
+            stop_catalog_background_task(vector_maintenance),
+        );
+        rename_result.and(vector_result)
+    }
+    .await;
+    if let Err(error) = catalog_result {
         warn!(component = LOG_COMPONENT_EMBEDDED, subsystem = LOG_SUBSYSTEM_EMBEDDED,
             event = EVENT_EMBEDDED_SHUTDOWN_CLEANUP_FAILED, service = "catalog_background_tasks", error = %error,
             "Embedded shutdown cleanup failed");
     }
-    if let Some(runtime_owner) = runtime_owner.as_mut()
-        && let Some(cleanup) = runtime_owner.release()
-    {
+    if let Some(cleanup) = runtime_owner.as_mut().and_then(EmbeddedRuntimeOwner::release) {
         run_embedded_shutdown_cleanup(cleanup).await;
     }
 }
@@ -1231,7 +1371,8 @@ mod tests {
     use super::{
         BackgroundShutdownStep, EmbeddedRuntimeOwners, background_shutdown_steps,
         finish_detached_mutations_and_clear_unclean_shutdown_markers, finish_embedded_server_cleanup,
-        run_embedded_server_drop_cleanup, signal_embedded_startup_shutdown,
+        finish_server_shutdown_after_fronts, release_embedded_runtime_after_drain, run_embedded_runtime_cleanup_with,
+        run_embedded_server_drop_cleanup, signal_embedded_startup_shutdown, stop_deliveries_then_targets,
     };
     use crate::server::ShutdownHandle;
     use std::sync::{Arc, mpsc};
@@ -1646,6 +1787,242 @@ mod tests {
         assert!(outcome.scanner_stopped);
         assert!(outcome.heal_handoff_complete);
         assert_eq!(*events.lock().unwrap(), vec!["stop_scanner", "scanner_cleanup_done", "stop_ahm"]);
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_after_fronts_orders_catalog_detached_drain_and_target_close() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let catalog_order = Arc::clone(&order);
+        let detached_order = Arc::clone(&order);
+        let marker_order = Arc::clone(&order);
+        let drain_order = Arc::clone(&order);
+        let notifier_order = Arc::clone(&order);
+        let audit_order = Arc::clone(&order);
+        let front_result = super::FrontShutdownReport::default();
+        let maintenance_result = finish_server_shutdown_after_fronts(
+            super::ServerPostFrontShutdownInputs {
+                heal_handoff_complete: true,
+                front_result: &front_result,
+                detached_mutation_timeout: Duration::from_secs(1),
+            },
+            move || async move {
+                catalog_order.lock().expect("shutdown order").push("catalog");
+                Ok::<(), std::io::Error>(())
+            },
+            move |_| async move {
+                detached_order.lock().expect("shutdown order").push("detached");
+                true
+            },
+            async move {
+                marker_order.lock().expect("shutdown order").push("markers");
+            },
+            move |_| async move {
+                drain_order.lock().expect("shutdown order").push("drain");
+                true
+            },
+            move || async move {
+                notifier_order.lock().expect("shutdown order").push("notify");
+                Ok::<(), ()>(())
+            },
+            move || async move {
+                audit_order.lock().expect("shutdown order").push("audit");
+                Ok::<(), ()>(())
+            },
+        )
+        .await;
+        assert!(maintenance_result.is_ok());
+        assert_eq!(
+            &*order.lock().expect("shutdown order"),
+            &["catalog", "detached", "markers", "drain", "notify", "audit"]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn embedded_runtime_cleanup_drains_tracked_deliveries_before_completing() {
+        assert!(
+            crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_secs(5)).await,
+            "prior serial deliveries must drain before the test starts"
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        crate::storage_api::server::event::spawn_delivery(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+        });
+        started_rx.await.expect("tracked delivery starts");
+        let completion = CancellationToken::new();
+        let observed_completion = completion.clone();
+        let cleanup = super::EmbeddedRuntimeCleanup {
+            completion,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let cleanup_task = tokio::spawn(run_embedded_runtime_cleanup_with(
+            cleanup,
+            || async { true },
+            |timeout| async move { crate::storage_api::startup::shutdown::drain_background_deliveries(timeout).await },
+            || async {},
+            || async {},
+        ));
+        tokio::task::yield_now().await;
+        assert!(!cleanup_task.is_finished(), "embedded cleanup must wait for tracked deliveries");
+        assert!(!observed_completion.is_cancelled());
+        release_tx.send(()).expect("release tracked delivery");
+        tokio::time::timeout(Duration::from_secs(5), cleanup_task)
+            .await
+            .expect("embedded cleanup should finish")
+            .expect("embedded cleanup task should not panic");
+        assert!(observed_completion.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn embedded_runtime_cleanup_orders_detached_drain_notification_and_audit() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let detached_order = Arc::clone(&order);
+        let drain_order = Arc::clone(&order);
+        let notify_order = Arc::clone(&order);
+        let audit_order = Arc::clone(&order);
+        let completion = CancellationToken::new();
+        let observed_completion = completion.clone();
+        let cleanup = super::EmbeddedRuntimeCleanup {
+            completion,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        run_embedded_runtime_cleanup_with(
+            cleanup,
+            move || async move {
+                detached_order.lock().expect("shutdown order").push("detached");
+                true
+            },
+            move |_| async move {
+                drain_order.lock().expect("shutdown order").push("drain");
+                true
+            },
+            move || async move {
+                notify_order.lock().expect("shutdown order").push("notify");
+            },
+            move || async move {
+                audit_order.lock().expect("shutdown order").push("audit");
+            },
+        )
+        .await;
+        assert_eq!(
+            &*order.lock().expect("shutdown order"),
+            &["detached", "drain", "notify", "audit"],
+            "embedded cleanup must finish detached mutations and deliveries before disabling targets"
+        );
+        assert!(observed_completion.is_cancelled());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn real_embedded_owner_release_defers_process_global_cleanup_until_last_owner() {
+        assert!(
+            crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_secs(5)).await,
+            "prior serial deliveries must drain before the test starts"
+        );
+        assert_eq!(
+            super::EMBEDDED_RUNTIME_OWNERS.owner_count(),
+            0,
+            "prior serial tests must release real embedded owners"
+        );
+        let mut first = super::register_embedded_runtime_owner().await;
+        let second = super::register_embedded_runtime_owner().await;
+        let mut third = super::register_embedded_runtime_owner().await;
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 3);
+        assert!(first.release().is_none(), "a non-last owner release must not return cleanup");
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 2);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        crate::storage_api::server::event::spawn_delivery(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+        });
+        started_rx.await.expect("tracked delivery starts");
+
+        let catalog_shutdown = CancellationToken::new();
+        let (catalog_started_tx, catalog_started_rx) = tokio::sync::oneshot::channel();
+        let (catalog_stopping_tx, catalog_stopping_rx) = tokio::sync::oneshot::channel();
+        let (release_catalog_tx, release_catalog_rx) = tokio::sync::oneshot::channel();
+        let recovery = crate::table_catalog::CatalogBackgroundTask::start(&catalog_shutdown, move |stop| async move {
+            let _ = catalog_started_tx.send(());
+            stop.cancelled().await;
+            let _ = catalog_stopping_tx.send(());
+            let _ = release_catalog_rx.await;
+        });
+        catalog_started_rx.await.expect("catalog worker starts");
+
+        let release_task = tokio::spawn(release_embedded_runtime_after_drain(Some(second), Some(recovery), None));
+        catalog_stopping_rx.await.expect("release requests catalog worker stop");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            super::EMBEDDED_RUNTIME_OWNERS.owner_count(),
+            2,
+            "the non-last owner must stop its catalog workers before releasing ownership"
+        );
+        assert!(
+            !release_task.is_finished(),
+            "the non-last release must wait for its blocked catalog worker"
+        );
+        release_catalog_tx.send(()).expect("release blocked catalog worker");
+        tokio::time::timeout(Duration::from_secs(5), release_task)
+            .await
+            .expect("non-last owner release should finish after its catalog worker stops")
+            .expect("non-last owner release task should not panic");
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 1);
+        assert!(
+            !crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_millis(20)).await,
+            "non-last release must leave tracked deliveries to the last owner"
+        );
+
+        let cleanup = third.release().expect("last owner receives cleanup barrier");
+        assert_eq!(super::EMBEDDED_RUNTIME_OWNERS.owner_count(), 0);
+        assert!(
+            !crate::storage_api::startup::shutdown::drain_background_deliveries(Duration::from_millis(20)).await,
+            "release() itself must not drain process-global deliveries before cleanup runs"
+        );
+        let completion = cleanup.completion.clone();
+        let cleanup_task = tokio::spawn(run_embedded_runtime_cleanup_with(
+            cleanup,
+            || async { true },
+            |timeout| async move { crate::storage_api::startup::shutdown::drain_background_deliveries(timeout).await },
+            || async {},
+            || async {},
+        ));
+        tokio::task::yield_now().await;
+        assert!(!cleanup_task.is_finished(), "deferred cleanup must wait for tracked deliveries");
+        release_tx.send(()).expect("release tracked delivery");
+        tokio::time::timeout(Duration::from_secs(5), cleanup_task)
+            .await
+            .expect("deferred cleanup should finish")
+            .expect("deferred cleanup task should not panic");
+        assert!(completion.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn embedded_delivery_shutdown_drains_before_notification_and_audit_targets() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drain_order = Arc::clone(&order);
+        let notifier_order = Arc::clone(&order);
+        let audit_order = Arc::clone(&order);
+        stop_deliveries_then_targets(
+            Duration::from_secs(1),
+            move |_| async move {
+                drain_order.lock().expect("shutdown order").push("drain");
+                false
+            },
+            move || async move {
+                notifier_order.lock().expect("shutdown order").push("notify");
+                Ok::<(), ()>(())
+            },
+            move || async move {
+                audit_order.lock().expect("shutdown order").push("audit");
+                Ok::<(), ()>(())
+            },
+        )
+        .await;
+        assert_eq!(&*order.lock().expect("shutdown order"), &["drain", "notify", "audit"]);
     }
 
     async fn finish_shutdown_with_marker(

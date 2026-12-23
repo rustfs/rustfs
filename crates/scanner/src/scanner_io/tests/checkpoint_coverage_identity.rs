@@ -80,6 +80,7 @@ fn completed_checkpoint_reuse_requires_unpublished_unchanged_coverage() {
             checkpoint_identity: Some(identity),
             checkpoint_plan_digest: Some(coverage),
             completed_checkpoint_cycle_floor: Some(ScannerPublicationFloor::Published(7)),
+            has_active_lifecycle: false,
         };
         match case {
             "published" => options.completed_checkpoint_cycle_floor = Some(ScannerPublicationFloor::Published(8)),
@@ -1335,5 +1336,115 @@ async fn remote_checkpoint_resumes_across_restart_and_maintenance_identity_chang
                 assert_eq!(progress.requested_plan, coverage);
             }
         }
+    }
+}
+
+#[test]
+fn unpublished_completion_does_not_short_circuit_active_lifecycle_buckets() {
+    let source = DataUsageCacheSource::new(0, 0);
+    let plan = DataUsageScanPlanDigest([1; 32]);
+    let coverage = DataUsageScanPlanDigest([2; 32]);
+    let identity = crate::DataUsageScanIdentity {
+        version: 1,
+        bucket_incarnation: Uuid::new_v4(),
+        set_layout: DataUsageScanPlanDigest([3; 32]),
+        publication_epoch: 1,
+        tier_registry_generation: 2,
+        scan_mode: HealScanMode::Normal,
+    };
+    let active_lifecycle = Arc::new(rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+        rules: vec![rustfs_gateway_types::persistence::PersistedLifecycleRule {
+            id: Some("expire-all".to_string()),
+            status: "Enabled".to_string(),
+            expiration: Some(rustfs_gateway_types::persistence::PersistedLifecycleExpiration {
+                days: Some(1),
+                ..Default::default()
+            }),
+            abort_incomplete_multipart_upload: None,
+            del_marker_expiration: None,
+            filter: None,
+            noncurrent_version_expiration: None,
+            noncurrent_version_transitions: None,
+            prefix: None,
+            transitions: None,
+        }],
+        ..Default::default()
+    });
+    let active_hourly = Arc::new(rustfs_lifecycle::HourlyLifecycleConfiguration {
+        version: 1,
+        revision: Uuid::new_v4(),
+        rules: vec![rustfs_lifecycle::HourlyLifecycleRule {
+            id: "hourly-1h".to_string(),
+            status: rustfs_lifecycle::HourlyLifecycleStatus::Enabled,
+            hours: 1,
+            filter: rustfs_lifecycle::HourlyLifecycleFilter {
+                prefix: Some("logs/".to_string()),
+                ..Default::default()
+            },
+        }],
+    });
+    let mut base = DataUsageCache {
+        info: DataUsageCacheInfo {
+            name: "ilm-bucket".to_string(),
+            next_cycle: 8,
+            leader_epoch: 11,
+            last_update: Some(SystemTime::now()),
+            source: Some(source),
+            snapshot_complete: true,
+            scan_plan_digest: Some(plan),
+            scan_coverage_digest: Some(coverage),
+            scan_identity: Some(identity),
+            tier_registry_generation: Some(2),
+            cache_key_format: DATA_USAGE_CACHE_KEY_FORMAT,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    base.replace(
+        "ilm-bucket",
+        "",
+        DataUsageEntry {
+            objects: 3,
+            size: 48,
+            ..Default::default()
+        },
+    );
+
+    let options = DataUsageCacheReuseOptions {
+        require_source: true,
+        tier_registry_generation: Some(2),
+        checkpoint_identity: Some(identity),
+        checkpoint_plan_digest: Some(coverage),
+        completed_checkpoint_cycle_floor: Some(ScannerPublicationFloor::Published(7)),
+        has_active_lifecycle: false,
+    };
+
+    for (label, with_lifecycle, with_hourly, option_has_active_lifecycle) in [
+        ("standard_lifecycle", Some(active_lifecycle), None, false),
+        ("hourly_lifecycle", None, Some(active_hourly), false),
+        ("reloaded_hourly_lifecycle_via_option", None, None, true),
+    ] {
+        let mut case_options = options;
+        case_options.has_active_lifecycle = option_has_active_lifecycle;
+
+        let mut handoff_cache = base.clone();
+        handoff_cache.info.lifecycle = with_lifecycle.clone();
+        handoff_cache.info.hourly_lifecycle = with_hourly.clone();
+        let handoff =
+            current_cache_root_or_prepare_with_generation(&mut handoff_cache, "ilm-bucket", source, 9, 12, plan, case_options);
+        assert!(
+            matches!(handoff, DataUsageCacheScanState::Prepared { .. }),
+            "{label}: unpublished completion across leader handoff must not short-circuit active ILM"
+        );
+
+        let mut same_cycle_cache = base.clone();
+        same_cycle_cache.info.lifecycle = with_lifecycle;
+        same_cycle_cache.info.hourly_lifecycle = with_hourly;
+        let same_cycle =
+            current_cache_root_or_prepare_with_generation(&mut same_cycle_cache, "ilm-bucket", source, 8, 11, plan, case_options);
+        assert!(
+            matches!(same_cycle, DataUsageCacheScanState::Current(_)),
+            "{label}: same-cycle same-leader retry must reuse current snapshot without thrashing"
+        );
     }
 }

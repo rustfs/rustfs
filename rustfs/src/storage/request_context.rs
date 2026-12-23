@@ -31,7 +31,7 @@
 //!   → passes to deadlock_detector.register_request()
 //! OperationHelper
 //!   → reads RequestContext.request_id for audit log
-//!   → spawn_background_with_context() for audit/notify
+//!   → spawn_delivery_with_context() for audit/notify
 //! tokio::spawn (request-internal)
 //!   → spawn_traced() = tokio::spawn + .instrument(Span::current())
 //! ```
@@ -51,9 +51,11 @@
 //! ## tokio::spawn usage
 //! - **Request-internal tasks** (cache invalidation, metrics, read/write subtasks):
 //!   Use `spawn_traced()` which wraps `tokio::spawn` with `.instrument(Span::current())`
-//! - **Post-request side effects** (audit flush, notify, replication enqueue):
-//!   Use `spawn_background_with_context()` which creates a correlated child span
-//!   with explicit `request_id`
+//! - **Post-request audit/notification deliveries**:
+//!   Use `spawn_delivery_with_context()` so shutdown can drain them before targets
+//!   close; it creates a correlated child span with explicit `request_id`
+//! - **Long-running background jobs** (lifecycle scans, migration pulls, peer RPCs):
+//!   Use `spawn_background_with_context()`; they are not part of delivery drain
 //! - **Infrastructure tasks** (server loop, TLS reload, deadlock detection):
 //!   Plain `tokio::spawn` is acceptable; these are not request-scoped
 //! - NEVER use bare `tokio::spawn` in request-handling code paths
@@ -247,8 +249,8 @@ pub fn extract_request_id_from_headers(headers: &HeaderMap) -> String {
 /// (e.g., cache invalidation, metrics recording, read/write subtasks).
 ///
 /// # Rules
-/// - Do NOT use this for post-request side effects (audit, notify).
-///   Use `crate::storage::helper::spawn_background_with_context` instead.
+/// - Do NOT use this for post-request audit/notification deliveries.
+///   Use `crate::storage::helper::spawn_delivery_with_context` instead.
 /// - Do NOT use bare `tokio::spawn` in request-handling code paths.
 pub fn spawn_traced<F>(fut: F)
 where

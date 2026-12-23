@@ -636,6 +636,7 @@ mod tests {
             checkpoint_identity: None,
             checkpoint_plan_digest: None,
             completed_checkpoint_cycle_floor: None,
+            has_active_lifecycle: false,
         };
         assert!(matches!(
             current_cache_root_or_prepare_with_generation(&mut cache.clone(), "cold-bucket", source, 7, 11, old_plan, options()),

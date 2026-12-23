@@ -8383,12 +8383,43 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         request: VectorIndexCreateRequest,
     ) -> BoxFuture<'a, TableCatalogStoreResult<(VectorIndexCreateReservation, VectorCatalogOperationGuard)>> {
         Box::pin(async move {
+            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
+            self.reserve_vector_index_with_guard(bucket, lifecycle, request).await
+        })
+    }
+
+    /// Reserve a new Vector index under an already-held active bucket lifecycle guard
+    /// so `CreateIndex` and `DeleteVectorBucket` stay strictly mutually exclusive.
+    pub fn reserve_vector_index_with_lifecycle<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        lifecycle: Arc<BucketIncarnationFenceGuard>,
+        request: VectorIndexCreateRequest,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(VectorIndexCreateReservation, VectorCatalogOperationGuard)>> {
+        Box::pin(async move {
+            let lifecycle = self.backend.reuse_bucket_lifecycle_read(bucket, lifecycle).await?;
+            self.reserve_vector_index_with_guard(bucket, lifecycle, request).await
+        })
+    }
+
+    fn reserve_vector_index_with_guard<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        lifecycle: TableCatalogLockGuard,
+        request: VectorIndexCreateRequest,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(VectorIndexCreateReservation, VectorCatalogOperationGuard)>> {
+        Box::pin(async move {
             if request.resource_identity.vector_bucket() != Some(bucket)
                 || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
             {
                 return Err(TableCatalogStoreError::Conflict("Vector creation identity differs from the store".into()));
             }
-            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
+            if is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await? {
+                return Err(TableCatalogStoreError::NotFound(format!(
+                    "Vector bucket {}",
+                    bucket.public_name().as_str()
+                )));
+            }
             let guard = self
                 .retain_vector_resource_guard(
                     request.resource_identity.clone(),
@@ -9377,6 +9408,289 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 fence.ensure_held()
             };
             publication_preparation(&publication, prepare.boxed()).await
+        })
+    }
+
+    /// Verify under the held physical bucket lifecycle write guard that `bucket`
+    /// has zero active indexes and zero unfinished index creation or deletion
+    /// intents, returning every logically deleted index resource in `bucket` so
+    /// background necessary maintenance can immediately reclaim its artifacts.
+    pub fn ensure_no_active_vector_indexes<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        lifecycle: Arc<BucketIncarnationFenceGuard>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<VectorMaintenanceResourceV1>>> {
+        Box::pin(async move {
+            const MAX_EMPTY_REGISTRATION_BYTES: usize = 8 * 1024;
+            if self.paths.scope != CatalogScope::Vector || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
+            {
+                return Err(TableCatalogStoreError::Conflict(
+                    "Vector deletion identity differs from its Catalog store".into(),
+                ));
+            }
+            let lifecycle = self.backend.reuse_bucket_lifecycle_read(bucket, lifecycle).await?;
+            let registry = self.acquire_table_bucket_registry_write_permit().await?;
+            let fence =
+                TableCatalogObjectMutationFence::from_signals([lifecycle.lock_lost_signal(), registry.lock_lost_signal()]);
+            fence.ensure_held()?;
+
+            let storage_name = bucket.storage_bucket_id().as_str();
+            let parent_path = self.paths.table_bucket_entry_path(storage_name);
+            let namespace = Namespace::parse("indexes").map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let namespace_path = self.paths.namespace_entry_path(storage_name, &namespace);
+
+            let parent_present = if let Some((parent, _)) = self
+                .read_entry_with::<TableBucketEntry, _>(self.catalog_bucket(), &parent_path, |backend, meta_bucket, object| {
+                    Box::pin(async move {
+                        backend
+                            .read_object_limited(meta_bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
+                            .await
+                    })
+                })
+                .await?
+            {
+                validate_table_bucket_entry_object(&self.paths, &parent_path, &parent)?;
+                self.validate_store_bucket_entry(&parent)?;
+                let expected_parent = TableBucketEntry {
+                    vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
+                    version: 2,
+                    table_bucket: storage_name.into(),
+                    catalog_type: "s3vectors".into(),
+                    warehouse_root: format!("s3://{storage_name}/"),
+                    state: TableCatalogEntryState::Active,
+                    properties: BTreeMap::new(),
+                    active_rename_id: None,
+                    created_at: None,
+                    updated_at: None,
+                };
+                if parent != expected_parent {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "Vector parent differs from canonical empty registration".into(),
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+
+            if let Some((entry, _)) = self
+                .read_entry_with::<NamespaceEntry, _>(self.catalog_bucket(), &namespace_path, |backend, meta_bucket, object| {
+                    Box::pin(async move {
+                        backend
+                            .read_object_limited(meta_bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
+                            .await
+                    })
+                })
+                .await?
+            {
+                if !parent_present {
+                    return Err(TableCatalogStoreError::Invalid("Vector namespace has no parent registration".into()));
+                }
+                validate_namespace_entry_object(&self.paths, &namespace_path, &entry)?;
+                let expected_namespace = NamespaceEntry {
+                    version: 1,
+                    table_bucket: storage_name.into(),
+                    namespace: namespace.public_name(),
+                    namespace_id: namespace.storage_id(),
+                    state: TableCatalogEntryState::Active,
+                    properties: BTreeMap::new(),
+                    created_at: None,
+                    updated_at: None,
+                };
+                if entry != expected_namespace {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "Vector namespace differs from canonical empty registration".into(),
+                    ));
+                }
+            }
+
+            let page_limit = NonZeroUsize::new(128).unwrap_or(NonZeroUsize::MIN);
+            let entries_prefix = self.paths.table_entries_prefix(storage_name, &namespace);
+            let mut cursor: Option<String> = None;
+            loop {
+                fence.ensure_held()?;
+                let page = self
+                    .backend
+                    .list_catalog_objects_page(self.catalog_bucket(), &entries_prefix, cursor.as_deref(), page_limit)
+                    .await?;
+                if page.objects.len() > page_limit.get() || (page.is_truncated && page.objects.is_empty()) {
+                    return Err(TableCatalogStoreError::Unavailable(
+                        "Vector deletion active-index check received an invalid Catalog page".into(),
+                    ));
+                }
+                for object in page.objects {
+                    if !object.key.starts_with(&entries_prefix) || cursor.as_ref().is_some_and(|previous| object.key <= *previous)
+                    {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "Vector deletion Catalog scan did not advance within its prefix".into(),
+                        ));
+                    }
+                    if object.delete_marker || object.version_id.is_some() {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "Vector deletion encountered versioned or deleted Catalog metadata".into(),
+                        ));
+                    }
+                    let tail = object
+                        .key
+                        .strip_prefix(&entries_prefix)
+                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector table entry key escaped its prefix".into()))?;
+                    let mut parts = tail.split('/');
+                    let (Some(raw_name), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "unexpected object path under Vector table entries prefix".into(),
+                        ));
+                    };
+                    let parsed_name =
+                        CatalogName::parse(raw_name).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+                    match file {
+                        TABLE_ENTRY_FILE => {
+                            let (entry, _) = self
+                                .read_entry::<TableEntry>(self.catalog_bucket(), &object.key)
+                                .await?
+                                .ok_or_else(|| {
+                                    TableCatalogStoreError::Conflict(
+                                        "Vector table entry disappeared during active-index check".into(),
+                                    )
+                                })?;
+                            if entry.table_bucket != storage_name
+                                || entry.namespace != namespace.public_name()
+                                || entry.table != parsed_name.as_str()
+                            {
+                                return Err(TableCatalogStoreError::Invalid(
+                                    "Vector table entry identity does not match its Catalog path".into(),
+                                ));
+                            }
+                            self.verify_vector_replaced_entry(&entry).await?;
+                        }
+                        "create-intent.json" => {
+                            let (intent, _) = self
+                                .read_entry::<VectorIndexCreateIntentV1>(self.catalog_bucket(), &object.key)
+                                .await?
+                                .ok_or_else(|| {
+                                    TableCatalogStoreError::Conflict(
+                                        "Vector create intent disappeared during active-index check".into(),
+                                    )
+                                })?;
+                            validate_vector_create_intent_object(&self.paths, &object.key, &intent)?;
+                            if intent.bucket.to_handle()? != *bucket {
+                                return Err(TableCatalogStoreError::Conflict(
+                                    "Vector create intent belongs to another bucket lifetime".into(),
+                                ));
+                            }
+                            match intent.phase {
+                                VectorIndexCreatePhase::Published => {
+                                    let delete_path = self.paths.vector_delete_intent_path(storage_name, &intent.table_id);
+                                    let (delete_intent, _) = self
+                                        .read_entry::<VectorIndexDeleteIntent>(self.catalog_bucket(), &delete_path)
+                                        .await?
+                                        .ok_or_else(|| {
+                                            TableCatalogStoreError::Conflict("Vector bucket contains an active index".into())
+                                        })?;
+                                    validate_vector_delete_intent_object(&self.paths, &delete_path, &delete_intent)?;
+                                    if !matches!(
+                                        delete_intent.phase,
+                                        VectorIndexDeletePhase::LogicallyDeleted | VectorIndexDeletePhase::Complete
+                                    ) {
+                                        return Err(TableCatalogStoreError::Conflict(
+                                            "Vector index deletion is incomplete".into(),
+                                        ));
+                                    }
+                                }
+                                VectorIndexCreatePhase::Aborted
+                                | VectorIndexCreatePhase::Reserved
+                                | VectorIndexCreatePhase::CandidateReady
+                                | VectorIndexCreatePhase::ManualReview => {
+                                    return Err(TableCatalogStoreError::Conflict(
+                                        "Vector bucket has an unfinished index creation".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(TableCatalogStoreError::Invalid(
+                                "unrecognized record under Vector table entries prefix".into(),
+                            ));
+                        }
+                    }
+                    cursor = Some(object.key);
+                }
+                if !page.is_truncated {
+                    break;
+                }
+            }
+
+            let resources_prefix = format!("{}resources/", self.paths.table_bucket_root_prefix(storage_name));
+            let mut deleted_resources = Vec::new();
+            let mut resource_cursor: Option<String> = None;
+            loop {
+                fence.ensure_held()?;
+                let page = self
+                    .backend
+                    .list_catalog_objects_page(self.catalog_bucket(), &resources_prefix, resource_cursor.as_deref(), page_limit)
+                    .await?;
+                if page.objects.len() > page_limit.get() || (page.is_truncated && page.objects.is_empty()) {
+                    return Err(TableCatalogStoreError::Unavailable(
+                        "Vector deletion resource check received an invalid Catalog page".into(),
+                    ));
+                }
+                for object in page.objects {
+                    if !object.key.starts_with(&resources_prefix)
+                        || resource_cursor.as_ref().is_some_and(|previous| object.key <= *previous)
+                    {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "Vector deletion resource scan did not advance within its prefix".into(),
+                        ));
+                    }
+                    if object.delete_marker || object.version_id.is_some() {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "Vector deletion encountered versioned or deleted Catalog resource metadata".into(),
+                        ));
+                    }
+                    if let Some(tail) = object.key.strip_prefix(&resources_prefix)
+                        && let Some((owner_hash, "delete-intent.json")) = tail.split_once('/')
+                        && decode_catalog_digest(owner_hash).is_ok()
+                    {
+                        let (delete_intent, _) = self
+                            .read_entry::<VectorIndexDeleteIntent>(self.catalog_bucket(), &object.key)
+                            .await?
+                            .ok_or_else(|| {
+                                TableCatalogStoreError::Conflict(
+                                    "Vector delete intent disappeared during active-index check".into(),
+                                )
+                            })?;
+                        validate_vector_delete_intent_object(&self.paths, &object.key, &delete_intent)?;
+                        if delete_intent.bucket.to_handle()? != *bucket {
+                            return Err(TableCatalogStoreError::Conflict(
+                                "Vector delete intent belongs to another bucket lifetime".into(),
+                            ));
+                        }
+                        if !matches!(
+                            delete_intent.phase,
+                            VectorIndexDeletePhase::LogicallyDeleted | VectorIndexDeletePhase::Complete
+                        ) {
+                            return Err(TableCatalogStoreError::Conflict("Vector index deletion is incomplete".into()));
+                        }
+                        let head = CatalogHead::from_vector_entry(&delete_intent.deleted_entry)?;
+                        let del_ns = Namespace::parse(&delete_intent.namespace)
+                            .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+                        let del_name = CatalogName::parse(&delete_intent.name)
+                            .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+                        deleted_resources.push(VectorMaintenanceResourceV1::try_new(
+                            head.resource_identity(),
+                            &del_ns,
+                            &del_name,
+                        )?);
+                    }
+                    resource_cursor = Some(object.key);
+                }
+                if !page.is_truncated {
+                    break;
+                }
+            }
+
+            self.backend.revalidate_bucket_handle(bucket).await?;
+            fence.ensure_held()?;
+            Ok(deleted_resources)
         })
     }
 

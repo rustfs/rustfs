@@ -46,7 +46,7 @@ pub(super) type ObjectKey = (String, String);
 pub(super) type LaneId = Arc<[String]>;
 
 pub(super) enum Admission {
-    /// Run now, with a share of every endpoint's cap.
+    /// Run now, with a share of every endpoint's limit.
     Run(UploadClaims),
     /// One of these endpoints, sorted by name, has no slot to spare.
     Park(Vec<Arc<EndpointUploadSlots>>),
@@ -286,7 +286,9 @@ mod tests {
     }
 
     fn endpoint(name: &str, limit: usize) -> Arc<EndpointUploadSlots> {
-        Arc::new(EndpointUploadSlots::new(name.to_string(), limit))
+        let slots = EndpointUploadSlots::new(name.to_string(), 500);
+        slots.set_limit(limit);
+        Arc::new(slots)
     }
 
     /// Lanes whose operations take their slots and then report their name.
@@ -459,14 +461,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_lane_keeps_the_slots_of_its_tightest_endpoint_busy() {
-        for (limits, expected) in [(vec![1], 33), (vec![100], 132), (vec![100, 4], 36)] {
-            assert_eq!(peak_of_lane_to(&limits).await, expected, "{limits:?}");
+        for (limits, raised, expected) in [
+            (vec![1], vec![1], 33),
+            (vec![100], vec![100], 132),
+            (vec![100, 4], vec![100, 4], 36),
+            (vec![4], vec![100], 132),
+        ] {
+            assert_eq!(peak_of_lane_to(&limits, &raised).await, expected, "{limits:?} raised to {raised:?}");
         }
     }
 
     /// The most operations that a lane to endpoints with `limits` ran at once
-    /// while it drained a backlog.
-    async fn peak_of_lane_to(limits: &[usize]) -> usize {
+    /// while it drained a backlog, with the limits `raised` meanwhile.
+    async fn peak_of_lane_to(limits: &[usize], raised: &[usize]) -> usize {
         const BACKLOG: usize = 400;
         let peak = Arc::new(AtomicUsize::new(0));
         let running = Arc::new(AtomicUsize::new(0));
@@ -499,6 +506,9 @@ mod tests {
             );
         }
         drop(claimed);
+        for (slots, limit) in endpoints.iter().zip(raised) {
+            slots.set_limit(*limit);
+        }
         for _ in 0..BACKLOG {
             next(&mut reports).await;
         }

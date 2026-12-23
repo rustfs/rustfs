@@ -264,7 +264,14 @@ impl MaintenanceExecutor {
                 .await?;
             // Account for both exact references and map keys while constructing the bounded proof.
             let _proof_memory = control.reserve_memory(64 * 1024 * 1024)?;
-            bound.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
+            let reclaimed_failed_commits = bound.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
+            let bucket_committed_for_retirement = if snapshot.state() == VectorMaintenanceResourceState::Deleted
+                && let Some(vector_bucket) = identity.vector_bucket()
+            {
+                crate::table_catalog::is_committed_pending_vector_bucket_retirement(&self.source.backend, vector_bucket).await?
+            } else {
+                false
+            };
 
             let retention =
                 if snapshot.state() == VectorMaintenanceResourceState::Active && kind == VectorMaintenanceKind::HistoryGc {
@@ -305,6 +312,9 @@ impl MaintenanceExecutor {
                     next_key,
                     &control,
                 )?;
+                if reclaimed_failed_commits > 0 && bucket_committed_for_retirement {
+                    self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+                }
                 return Ok(());
             }
             let mut history_refs = BTreeMap::new();
@@ -391,7 +401,12 @@ impl MaintenanceExecutor {
                     continue;
                 }
                 let target = VectorRetirementTargetV1::from_object_metadata(&identity, key, &metadata)?;
-                if vector_retirement_target_is_old_enough(&target, retention.clone(), OffsetDateTime::now_utc())? {
+                if crate::table_catalog::vector_retirement_target_is_old_enough_for_bucket(
+                    &target,
+                    retention.clone(),
+                    OffsetDateTime::now_utc(),
+                    bucket_committed_for_retirement,
+                )? {
                     targets.push(target);
                 }
             }
@@ -405,6 +420,9 @@ impl MaintenanceExecutor {
                     next_key,
                     &control,
                 )?;
+                if reclaimed_failed_commits > 0 && bucket_committed_for_retirement {
+                    self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+                }
                 return Ok(());
             }
             let source = match snapshot.source_intent() {
