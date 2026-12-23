@@ -462,8 +462,10 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
     let Some(mut object_store) = context.object_store.clone() else {
         return;
     };
-    let key = (object_store.id, bucket.clone());
-    if !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(key.clone()) {
+    if !TABLE_BUCKET_ENABLEMENT_COMPLETERS
+        .lock()
+        .insert((object_store.id, bucket.clone()))
+    {
         return;
     }
     tokio::spawn(async move {
@@ -493,24 +495,35 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_secs(30));
                 }
-                // A cancelled enablement, or an entry left without its marker, has nothing to finish.
-                TableBucketEnablement::Inactive => {
-                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&key);
-                    return;
-                }
-                TableBucketEnablement::Active => {
-                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&key);
-                    // A read failure counts as still enabling, so the completer keeps trying.
-                    let enabling = store.get_table_bucket(&bucket).await.map_or(true, |entry| {
-                        entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
-                    });
-                    if !enabling || !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(key.clone()) {
+                TableBucketEnablement::Active | TableBucketEnablement::Inactive => {
+                    if stop_table_bucket_enablement_completer(&object_store, &store, &bucket).await {
                         return;
                     }
                 }
             }
         }
     });
+}
+
+/// Deregisters the completer of `bucket` and returns whether it stops. It goes on for an
+/// enablement that started before it deregistered, which got no completer of its own. An
+/// `Enabling` entry without its marker, which a cancelled or failed enable leaves, has nothing to
+/// finish.
+pub(crate) async fn stop_table_bucket_enablement_completer<S>(
+    object_store: &crate::storage::storage_api::ECStore,
+    store: &S,
+    bucket: &str,
+) -> bool
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    let key = (object_store.id, bucket.to_string());
+    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&key);
+    // A read failure counts as still enabling, so the completer keeps trying.
+    let enabling = store.get_table_bucket(bucket).await.map_or(true, |entry| {
+        entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
+    }) && object_store.table_bucket_enabled(bucket).await.unwrap_or(true);
+    !enabling || !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(key)
 }
 
 /// Starts a completer for every table bucket whose enablement was pending when this node

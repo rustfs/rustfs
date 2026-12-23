@@ -917,6 +917,31 @@ async fn enablement_stays_pending_while_peers_cannot_be_reached() {
         .expect("disable cancels the enablement");
 }
 
+/// A cancelled completer that is still registered suppresses the completer of a re-enablement.
+#[tokio::test]
+#[serial]
+async fn a_stopping_completer_takes_over_an_enablement_that_started_meanwhile() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let bucket = anonymous_writable_bucket(&store, "enable-handoff").await;
+    let (catalog, publication) = table_catalog_for(&store);
+    let stops = || enablement::stop_table_bucket_enablement_completer(&store, &catalog, &bucket);
+    assert!(stops().await, "no entry");
+    let entry = crate::table_catalog::TableBucketEntry {
+        state: Enabling,
+        ..enablement::table_bucket_entry_from_metadata_marker(&bucket)
+    };
+    catalog.ensure_table_bucket(entry).await.expect("store an enabling entry");
+    assert!(stops().await, "an entry without its marker has nothing to finish");
+    enablement::enable_table_bucket_marker(store.as_ref(), &bucket)
+        .await
+        .expect("publish the table marker");
+    assert!(!stops().await, "the re-enablement has no other completer");
+    enablement::disable_table_bucket_response(&catalog, &publication, store.as_ref(), &bucket)
+        .await
+        .expect("disable cancels the enablement");
+    assert!(stops().await, "a cancelled enablement has nothing to finish");
+}
+
 /// The process default context is server A's, as in a process that hosts several servers.
 #[tokio::test]
 #[serial]
