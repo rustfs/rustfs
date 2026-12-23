@@ -1167,6 +1167,9 @@ impl fmt::Display for ObjectLockDiagMode {
     }
 }
 
+// Under `feature = "dst"`, `rustfs-lock`'s `LockRuntime` carries `DstLockClock`
+// instead of its zero-sized production type, widening `NamespaceLockGuard`.
+#[cfg_attr(feature = "dst", allow(clippy::large_enum_variant))]
 enum ObjectLockOwner {
     Read(rustfs_lock::NamespaceLockGuard),
     Write(Arc<rustfs_lock::NamespaceLockGuard>),

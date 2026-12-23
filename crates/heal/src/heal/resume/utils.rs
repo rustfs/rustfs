@@ -260,7 +260,7 @@ impl ResumeUtils {
     /// cleanup expired resume states
     pub async fn cleanup_expired_states(disk: &DiskStore, max_age_hours: u64) -> Result<()> {
         let task_ids = Self::get_resumable_tasks(disk).await?;
-        let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
         for task_id in task_ids {
             if let Ok(resume_manager) = ResumeManager::load_from_disk(disk.clone(), &task_id).await {
