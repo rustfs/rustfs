@@ -416,12 +416,21 @@ mod console_prefix_tests {
         }
         crate::admin::console::init_console_cfg(std::net::Ipv4Addr::LOCALHOST.into(), 9001);
         let router = crate::admin::console::make_console_server();
+        let probes = tower::ServiceBuilder::new()
+            .layer(crate::server::layer::PublicHealthEndpointLayer::management(
+                crate::runtime_sources::ServerContextSlot::new(),
+                tokio_util::sync::CancellationToken::new(),
+            ))
+            .map_response(|response: axum::response::Response| {
+                response.map(|rest_body| crate::server::hybrid::HybridBody::<Body, Body>::Rest { rest_body })
+            })
+            .service(router.clone());
         for (suffix, expected_status, expected_ready) in [
             ("/health", StatusCode::OK, None),
             ("/health/live", StatusCode::OK, None),
             ("/health/ready", StatusCode::SERVICE_UNAVAILABLE, Some(false)),
         ] {
-            let response = router
+            let response = probes
                 .clone()
                 .oneshot(
                     Request::builder()
@@ -432,7 +441,9 @@ mod console_prefix_tests {
                 .await
                 .expect("health response");
             assert_eq!(response.status(), expected_status, "{suffix}");
-            let body = axum::body::to_bytes(response.into_body(), 65536).await.expect("health body");
+            let body = axum::body::to_bytes(Body::new(response.into_body()), 65536)
+                .await
+                .expect("health body");
             let payload: serde_json::Value = serde_json::from_slice(&body).expect("health JSON");
             assert_eq!(payload.get("ready").and_then(serde_json::Value::as_bool), expected_ready, "{suffix}");
         }

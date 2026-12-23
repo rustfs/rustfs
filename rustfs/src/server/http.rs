@@ -2243,7 +2243,7 @@ fn console_api_prefix_layer(is_console: bool) -> Option<ApiPrefixLayer> {
 macro_rules! external_service_stack {
     ($service:expr, $remote_addr:expr, $trusted_proxy_layer:expr, $is_console:expr,
      $rate_limit_layer:expr, $connection_is_tls:expr, $readiness:expr, $keystone_auth:expr,
-     $compression_config:expr, $server_ctx:expr, $vh_domain_hosts:expr) => {{
+     $compression_config:expr, $server_ctx:expr, $vh_domain_hosts:expr, $management_shutdown:expr) => {{
         let remote_addr = $remote_addr;
         let trusted_proxy_layer = $trusted_proxy_layer;
         let is_console = $is_console;
@@ -2253,6 +2253,10 @@ macro_rules! external_service_stack {
         let keystone_auth = $keystone_auth;
         let compression_config = $compression_config;
         let server_ctx = $server_ctx;
+        let health = match $management_shutdown {
+            Some(shutdown) => PublicHealthEndpointLayer::management(server_ctx, shutdown),
+            None => PublicHealthEndpointLayer::new(server_ctx, Arc::clone(&readiness)),
+        };
         let vh_domain_hosts: std::sync::Arc<[String]> = $vh_domain_hosts;
         ServiceBuilder::new()
             // NOTE: Both extension types are intentionally inserted to maintain compatibility:
@@ -2305,7 +2309,7 @@ macro_rules! external_service_stack {
             .layer(SsecTransportLayer::new(connection_is_tls))
             // CRITICAL: Insert ReadinessGateLayer before business logic
             // This stops requests from hitting IAMAuth or Storage if they are not ready.
-            .layer(ReadinessGateLayer::new(readiness.clone()))
+            .layer(ReadinessGateLayer::new(readiness))
             // Add Keystone authentication middleware
             // This validates X-Auth-Token headers and stores credentials in task-local storage
             // Must be placed AFTER ReadinessGateLayer but BEFORE business logic
@@ -2380,7 +2384,7 @@ macro_rules! external_service_stack {
             .option_layer(if is_console { Some(RedirectLayer) } else { None })
             .layer(BodylessStatusFixLayer)
             .layer(HeadRequestBodyFixLayer)
-            .layer(PublicHealthEndpointLayer::new(server_ctx, readiness))
+            .layer(health)
             .service($service)
     }};
 }
@@ -2803,7 +2807,8 @@ async fn start_http_server_inner(
                 h3_keystone.clone(),
                 h3_compression.clone(),
                 h3_server_ctx.clone(),
-                h3_vh_domain_hosts.clone()
+                h3_vh_domain_hosts.clone(),
+                None
             ))
         };
 
@@ -3402,6 +3407,7 @@ fn build_tcp_external_stack(
     compression_config: HttpCompressionConfig,
     server_ctx: Arc<ServerContextSlot>,
     vh_domain_hosts: Arc<[String]>,
+    management_shutdown: Option<tokio_util::sync::CancellationToken>,
 ) -> TcpExternalService {
     TcpExternalService::new(
         ServiceBuilder::new()
@@ -3418,7 +3424,8 @@ fn build_tcp_external_stack(
                 keystone_auth,
                 compression_config,
                 server_ctx,
-                vh_domain_hosts
+                vh_domain_hosts,
+                management_shutdown
             )),
     )
 }
@@ -3720,6 +3727,7 @@ fn process_connection(
                 compression_config.clone(),
                 server_ctx,
                 vh_domain_hosts,
+                is_console.then(|| tls_handshake_stop.clone()),
             );
             let internode_stack_service = build_tcp_internode_stack(
                 core_service,
@@ -4550,62 +4558,110 @@ mod tests {
     use tracing::Level;
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn native_console_edge_service_injects_bound_server_context_slot() {
         use tower::ServiceExt;
-        temp_env::async_with_vars([(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"))], async {
-            let stalled_health =
-                Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
-            let stalled_guard = stalled_health.track_write_storage().expect("write tracking must be enabled");
-            let stalled_ctx =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&stalled_health)).await;
-            let stalled_slot = ServerContextSlot::new();
-            assert!(stalled_slot.install(stalled_ctx));
+        let slot = ServerContextSlot::new();
+        let mut cfg = config::Config::new("127.0.0.1:9001", Vec::new());
+        cfg.console_enable = true;
+        let mut service = NativeConsoleEdgeService::for_config(&cfg, slot.clone()).expect("console service enabled");
+        service.router = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |axum::Extension(bound): axum::Extension<Arc<ServerContextSlot>>| async move {
+                assert!(Arc::ptr_eq(&slot, &bound));
+                StatusCode::OK
+            }),
+        );
+        let response = service
+            .oneshot(HttpRequest::new(Empty::<Bytes>::new()))
+            .await
+            .expect("console response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 
-            let healthy_health = Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(
-                Duration::from_secs(60),
-            ));
-            let healthy_ctx =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&healthy_health)).await;
-            let healthy_slot = ServerContextSlot::new();
-            assert!(healthy_slot.install(healthy_ctx));
+    #[test]
+    #[serial_test::serial]
+    fn production_management_probes_follow_listener_context() {
+        use crate::app::gating_test_env::{app_context_from_current_environment, shared_gating_ambient};
+        use crate::app::object_traffic_health::ObjectTrafficHealth;
+        use crate::server::{HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, console_prefix};
+        use serde_json::json;
+        crate::app::gating_test_env::run_large_stack_test("management-probes", || async {
+            temp_env::async_with_vars(
+                [
+                    (rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("true")),
+                    (rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false")),
+                ],
+                async {
+                    let ambient = shared_gating_ambient().await;
+                    let slot = ServerContextSlot::new();
+                    let mut cfg = config::Config::new("127.0.0.1:0", Vec::new());
+                    cfg.console_enable = true;
+                    let (mut shutdown, address) = start_http_server(&cfg, Arc::new(GlobalReadiness::new()), Arc::clone(&slot))
+                        .await
+                        .expect("management listener");
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .expect("probe client");
+                    let probe = async |path: &str, status| {
+                        let url = format!("http://{address}{path}");
+                        let response = client.get(&url).send().await.expect("GET probe");
+                        assert_eq!(response.status(), status, "GET {path}");
+                        assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
+                        assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+                        let head = client.head(&url).send().await.expect("HEAD probe");
+                        assert_eq!(head.status(), status, "HEAD {path}");
+                        assert!(head.bytes().await.expect("HEAD bytes").is_empty());
+                        serde_json::from_slice::<serde_json::Value>(&response.bytes().await.expect("probe body"))
+                            .expect("probe JSON")
+                    };
 
-            let mut cfg = config::Config::new("127.0.0.1:9001", Vec::new());
-            cfg.console_enable = true;
+                    assert_eq!(probe(HEALTH_PREFIX, StatusCode::OK).await, json!({"status":"ok"}));
+                    assert_eq!(probe(HEALTH_READY_PATH, StatusCode::SERVICE_UNAVAILABLE).await, json!({"ready":false}));
+                    assert!(
+                        slot.install(Arc::new(app_context_from_current_environment(&ambient).with_empty_action_credentials()))
+                    );
+                    assert_eq!(probe(HEALTH_READY_PATH, StatusCode::SERVICE_UNAVAILABLE).await, json!({"ready":false}));
 
-            let stalled_service = NativeConsoleEdgeService::for_config(&cfg, stalled_slot).expect("console service enabled");
-            let healthy_service = NativeConsoleEdgeService::for_config(&cfg, healthy_slot).expect("console service enabled");
-
-            let readiness_req = || {
-                HttpRequest::builder()
-                    .method(Method::GET)
-                    .uri(format!("{}{}", crate::server::CONSOLE_PREFIX, crate::server::HEALTH_READY_PATH))
-                    .body(Empty::<Bytes>::new())
-                    .expect("console readiness request")
-            };
-
-            let stalled_resp = stalled_service.oneshot(readiness_req()).await.expect("stalled readiness");
-            assert_eq!(
-                stalled_resp.status(),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "NativeConsoleEdgeService must inject its bound ServerContextSlot rather than falling back to global context"
-            );
-            let stalled_body = stalled_resp.into_body().collect().await.expect("body").to_bytes();
-            let stalled_json: serde_json::Value = serde_json::from_slice(&stalled_body).expect("readiness JSON");
-            assert_eq!(stalled_json["ready"], false);
-            assert_eq!(stalled_json["degradedReasons"], serde_json::json!(["object_write_stalled"]));
-
-            let healthy_resp = healthy_service.oneshot(readiness_req()).await.expect("healthy readiness");
-            let healthy_body = healthy_resp.into_body().collect().await.expect("body").to_bytes();
-            let healthy_json: serde_json::Value = serde_json::from_slice(&healthy_body).expect("readiness JSON");
-            assert_ne!(
-                healthy_json["degradedReasons"],
-                serde_json::json!(["object_write_stalled"]),
-                "distinct ServerContextSlot must not inherit another server's stalled traffic state"
-            );
-            drop(stalled_guard);
-        })
-        .await;
+                    let traffic = Arc::new(ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
+                    let _stalled = traffic.track_write_storage().expect("track write");
+                    let context =
+                        app_context_from_current_environment(&ambient).with_test_object_traffic_health(Arc::clone(&traffic));
+                    assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                        access_key: "management-test-root".to_owned(),
+                        secret_key: "management-test-secret".to_owned(),
+                        ..Default::default()
+                    }));
+                    slot.swap_app_context(Arc::new(context))
+                        .expect("install authenticated context");
+                    assert_eq!(probe(HEALTH_READY_PATH, StatusCode::OK).await, json!({"ready":true}));
+                    let prefix = console_prefix();
+                    for path in [HEALTH_PREFIX, HEALTH_COMPAT_LIVE_PATH] {
+                        let live = probe(&format!("{prefix}{path}"), StatusCode::OK).await;
+                        assert_eq!(live["status"], "ok");
+                        assert!(live.get("ready").is_none());
+                        assert!(live.get("degradedReasons").is_none());
+                    }
+                    let legacy_ready = format!("{prefix}{HEALTH_READY_PATH}");
+                    let stalled = probe(&legacy_ready, StatusCode::SERVICE_UNAVAILABLE).await;
+                    assert_eq!(stalled["ready"], false);
+                    assert_eq!(stalled["degradedReasons"], json!(["object_write_stalled"]));
+                    slot.swap_app_context(Arc::new(app_context_from_current_environment(&ambient)))
+                        .expect("swap listener context");
+                    let healthy = probe(&legacy_ready, StatusCode::OK).await;
+                    assert_eq!(healthy["ready"], true);
+                    assert_eq!(healthy["degradedReasons"], json!([]));
+                    shutdown.signal();
+                    tokio::time::timeout(Duration::from_secs(5), shutdown.wait_checked())
+                        .await
+                        .expect("management listener shutdown deadline")
+                        .expect("management listener shutdown");
+                },
+            )
+            .await;
+        });
     }
 
     #[test]
@@ -7330,7 +7386,8 @@ mod tests {
             None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
             HttpCompressionConfig::default(),
             ServerContextSlot::new(),
-            Arc::default()
+            Arc::default(),
+            None
         ))
     }
 
@@ -11957,7 +12014,7 @@ mod tests {
                 let inner = Http3CoreService::new(inner);
                 Http3ExternalService::new(external_service_stack!(inner, Some(RemoteAddr(peer)), None::<rustfs_trusted_proxies::TrustedProxyLayer>, false,
                     Some(rate.clone()), true, server_readiness.clone(), Some(provider.clone()),
-                    HttpCompressionConfig::default(), ServerContextSlot::new(), Arc::default()))
+                    HttpCompressionConfig::default(), ServerContextSlot::new(), Arc::default(), None))
             }, 0, Duration::from_secs(1), receiver)?;
             let client_endpoint = client_endpoint(vec![cert])?;
             let (quic, mut client, driver) = connect(&client_endpoint, endpoint.local_addr()?).await?;
@@ -12011,7 +12068,8 @@ mod tests {
                     None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
                     HttpCompressionConfig::default(),
                     ServerContextSlot::new(),
-                    Arc::default()
+                    Arc::default(),
+                    None
                 ))
             },
             0,
@@ -12317,7 +12375,8 @@ mod tests {
             None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
             HttpCompressionConfig::default(),
             ServerContextSlot::new(),
-            Arc::default()
+            Arc::default(),
+            None
         );
         fn pin_request_type<S: Service<HttpRequest<Incoming>>>(_: &S) {}
         pin_request_type(&stack);
