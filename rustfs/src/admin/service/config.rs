@@ -2627,6 +2627,7 @@ mod tests {
         kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
         kvs.insert(MQTT_BROKER.to_string(), broker.to_string());
         kvs.insert(MQTT_TOPIC.to_string(), "events".to_string());
+        // The notify defaults pair QoS 0 with a queue_dir, which is rejected before the outbound policy runs.
         kvs.insert(MQTT_QOS.to_string(), "1".to_string());
         let mut config = ServerConfig::new();
         config

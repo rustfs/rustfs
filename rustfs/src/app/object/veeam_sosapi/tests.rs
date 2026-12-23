@@ -1119,7 +1119,12 @@ fn veeam_sosapi_http_contract() {
                     Bytes::from_static(b"<RestoreRequest><Days>1</Days></RestoreRequest>"),
                 ),
             ];
-            for (method, uri, headers, body) in mutations {
+            for (method, uri, mut headers, body) in mutations {
+                // Let metadata writes reach the read-only namespace guard.
+                if method == Method::PUT && !body.is_empty() {
+                    use md5::Digest;
+                    headers.push(("content-md5", base64_simd::STANDARD.encode_to_string(md5::Md5::digest(&body))));
+                }
                 let response = owner
                     .call(owner_call(method.clone(), uri.clone(), headers, body))
                     .await

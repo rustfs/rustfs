@@ -275,7 +275,13 @@ fn get_boundary(stack: Option<&str>) {
                                         Some(&b"bytes */7"[..])
                                     );
                                 } else {
-                                    assert!(error.headers().is_none());
+                                    if expected == 416 {
+                                        let headers = error.headers().expect("known size on an unsatisfied range");
+                                        assert_eq!(headers.len(), 1);
+                                        assert_eq!(headers[http::header::CONTENT_RANGE], "bytes */7");
+                                    } else {
+                                        assert!(error.headers().is_none());
+                                    }
                                     assert_eq!(
                                         error.code(),
                                         &match expected {

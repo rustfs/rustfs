@@ -433,7 +433,7 @@ async fn test_step5_all_encryption_types_multipart() -> Result<(), Box<dyn std::
     init_logging();
     info!("🧪 Step 5: test multipart uploads for every encryption mode");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 

@@ -443,7 +443,7 @@ fn admin_snapshot_transient_fallback_expires_from_the_last_success() {
     });
     let expiry = Duration::from_secs(2 * DATA_USAGE_CACHE_TTL_SECS);
     assert_eq!(
-        recent_admin_snapshot(&cache, measured + expiry / 2).unwrap().buckets_usage["known"].size,
+        recent_admin_snapshot(&cache, measured + expiry / 2).unwrap().0.buckets_usage["known"].size,
         42
     );
     assert!(recent_admin_snapshot(&cache, measured + expiry).is_none());

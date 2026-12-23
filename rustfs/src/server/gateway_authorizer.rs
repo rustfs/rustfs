@@ -109,7 +109,6 @@ impl Authorizer for EarlyAuthorizer {
             // generic checksum check can return InvalidRequest during decoding.
             if decision == Decision::Allow
                 && matches!(context.auth_scheme(), AuthSchemeRef::SigV2Header | AuthSchemeRef::SigV2Presigned)
-                && (request.operation.starts_with("Put") || request.operation == "DeleteObjects")
                 && rustfs_gateway::CHECKSUM_REQUIRED_OPERATIONS.contains(&request.operation)
                 && let Some(headers) = context.headers()
             {
@@ -145,6 +144,8 @@ impl Authorizer for EarlyAuthorizer {
 
 impl EarlyAuthorizer {
     async fn decide_route(&self, context: &GatewayRequestContext<'_>, request: &AuthzRequest<'_>) -> Decision {
+        // Some operations, including POST policies, defer authorization to the handler.
+        crate::server::gateway_stack::compatibility::observe(context, None);
         let operation = request.operation;
         let served = serves(self.table, operation)
             || metadata_listing::NAMES.contains(&operation)

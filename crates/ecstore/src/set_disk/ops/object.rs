@@ -26400,6 +26400,7 @@ mod transition_upload_integrity_tests {
             .get_object_info(bucket, object, &ObjectOptions::default())
             .await
             .expect("cleaned object metadata should remain readable");
+        assert_eq!(cleaned.data_dir, None, "metadata must no longer reference the failed copy-back");
         assert!(!cleaned.user_defined.contains_key(rustfs_filemeta::metadata_keys::RESTORE));
         assert!(
             rustfs_utils::http::metadata_compat::get_consistent_str(
@@ -26409,6 +26410,136 @@ mod transition_upload_integrity_tests {
             .is_none(),
             "failed copy-back cleanup must remove the local routing marker"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restore_cleanup_retires_copyback_on_degraded_local_set() {
+        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "restore-cleanup-degraded-local-bucket";
+        let object = "degraded-local-object.bin";
+        let operation_id = Uuid::new_v4();
+        let restored = write_committed_restore(&set_disks, &disk_stores, bucket, object, operation_id).await;
+        let data_dir = restored
+            .data_dir
+            .expect("committed copy-back must have a local data directory");
+
+        // Take 1 of 4 local drives offline to simulate a degraded single-node local set.
+        set_disks.disks.write().await[3] = None;
+
+        set_disks
+            .update_restore_metadata(
+                bucket,
+                object,
+                &restored,
+                &ObjectOptions {
+                    user_defined: restore_operation_id_metadata(operation_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("degraded single-node local set must still retire matching copy-back");
+
+        for (idx, temp_dir) in temp_dirs.iter().enumerate().take(3) {
+            assert!(
+                !temp_dir.path().join(bucket).join(object).join(data_dir.to_string()).exists(),
+                "online local disk {idx} must reclaim its failed copy-back data directory"
+            );
+        }
+        assert!(
+            temp_dirs[3]
+                .path()
+                .join(bucket)
+                .join(object)
+                .join(data_dir.to_string())
+                .exists(),
+            "offline disk slot must remain untouched during degraded cleanup"
+        );
+
+        let cleaned = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("cleaned object metadata should remain readable on degraded set");
+        assert_eq!(
+            cleaned.data_dir, None,
+            "degraded local set must detach failed copy-back data_dir from metadata"
+        );
+        assert!(!cleaned.user_defined.contains_key(rustfs_filemeta::metadata_keys::RESTORE));
+        assert!(
+            rustfs_utils::http::metadata_compat::get_consistent_str(
+                cleaned.user_defined.as_ref(),
+                rustfs_utils::http::metadata_compat::SUFFIX_RESTORE_COPYBACK,
+            )
+            .is_none(),
+            "failed copy-back cleanup must remove the local routing marker"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restore_cleanup_skips_shard_deletion_when_retirement_unsupported() {
+        use crate::set_disk::core::io_primitives::rename_fanout_barrier;
+
+        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "restore-cleanup-mixed-version-bucket";
+        let object = "restore-cleanup-mixed-version-object.bin";
+        let operation_id = Uuid::new_v4();
+        let restored = write_committed_restore(&set_disks, &disk_stores, bucket, object, operation_id).await;
+        let data_dir = restored
+            .data_dir
+            .expect("committed copy-back must have a local data directory");
+
+        // Mark one endpoint non-local so the set must consult fleet support,
+        // which is unavailable here (mirroring a mixed v7/v8 rolling upgrade).
+        let mut mixed_set = (*set_disks).clone();
+        mixed_set.set_endpoints[3].is_local = false;
+        let mixed_set = Arc::new(mixed_set);
+
+        let cleanup_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_CLEANUP);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            mixed_set.update_restore_metadata(
+                bucket,
+                object,
+                &restored,
+                &ObjectOptions {
+                    user_defined: restore_operation_id_metadata(operation_id),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("mixed-version restore cleanup must not invoke commit_rename_data_dir_and_mark_capacity")
+        .expect("mixed-version restore cleanup should still clear restore markers");
+        assert!(
+            !cleanup_barrier.is_paused(),
+            "shard deletion must be skipped when expire_restored is false"
+        );
+
+        let cleaned = mixed_set
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("cleaned object metadata should remain readable");
+        assert_eq!(
+            cleaned.data_dir,
+            Some(data_dir),
+            "mixed-version cleanup must retain data_dir uniformly across drives"
+        );
+        assert!(!cleaned.user_defined.contains_key(rustfs_filemeta::metadata_keys::RESTORE));
+        assert!(
+            rustfs_utils::http::metadata_compat::get_consistent_str(
+                cleaned.user_defined.as_ref(),
+                rustfs_utils::http::metadata_compat::SUFFIX_RESTORE_COPYBACK,
+            )
+            .is_none(),
+            "mixed-version cleanup must still clear the copy-back routing marker"
+        );
+        for (idx, temp_dir) in temp_dirs.iter().enumerate() {
+            assert!(
+                temp_dir.path().join(bucket).join(object).join(data_dir.to_string()).exists(),
+                "disk {idx} must retain shard directory when retirement is disabled"
+            );
+        }
     }
 
     async fn assert_committed_restore_remains_pending(set_disks: &Arc<SetDisks>, bucket: &str, object: &str, operation_id: Uuid) {

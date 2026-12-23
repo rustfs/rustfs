@@ -5925,6 +5925,8 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
     use crate::storage_api::owner::ObjectOperations as _;
     for same_cycle in [false, true] {
         let (_temp_dir, store) = setup_local_scanner_store(1, 1).await;
+        // Bucket metadata lookups must follow the fresh store on the retry too.
+        select_test_rpc_store(&store);
         clear_dirty_usage_buckets_for_tests();
         let bucket = "status-bucket";
         let object = "cold/object";
@@ -5952,6 +5954,21 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
         .await
         .expect("persist initial object");
         wait_for_namespace_commit_tails(store.as_ref()).await;
+
+        // The first scan must cache the same active rule the retry reads from bucket metadata.
+        // A registered target without credentials keeps the accounting local.
+        crate::storage_api::scanner_io::update_bucket_metadata(
+            bucket,
+            crate::storage_api::scanner_io::BUCKET_REPLICATION_CONFIG,
+            br#"<ReplicationConfiguration><Role></Role><Rule><ID>status</ID><Priority>1</Priority><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:test</Bucket></Destination></Rule></ReplicationConfiguration>"#.to_vec(),
+        )
+        .await
+        .expect("persist the replication accounting rule");
+        let targets = BucketTargetSys::get();
+        let remotes = crate::storage_api::EcstoreBucketTargets {
+            targets: vec![serde_json::from_value(serde_json::json!({ "arn": "arn:test" })).expect("local accounting target")],
+        };
+        targets.update_all_targets(bucket, Some(&remotes)).await;
 
         let ctx = CancellationToken::new();
         let (updates, mut receiver) = mpsc::channel(1);
@@ -6014,22 +6031,6 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
             .await
             .expect("load complete bucket cache");
         assert!(cache.info.snapshot_complete);
-        // Keep an accounting context with no remote work in this local fixture.
-        let replication: ReplicationConfig = serde_json::from_value(serde_json::json!({
-            "config": {
-                "role": "",
-                "rules": [{
-                    "destination": { "bucket": "arn:test" },
-                    "id": "status",
-                    "prefix": "",
-                    "priority": 1,
-                    "status": "Enabled"
-                }]
-            },
-            "remotes": crate::storage_api::EcstoreBucketTargets::default(),
-        }))
-        .expect("decode the local replication accounting fixture");
-        cache.info.replication = Some(Arc::new(replication));
         // A complete compacted prefix is eligible for normal usage sampling.
         let mut compacted = cache.checked_flatten(bucket).expect("complete cached usage");
         compacted.children.clear();
@@ -6114,6 +6115,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
         )
         .await
         .expect("normal scan must refresh the status bucket");
+        targets.update_all_targets(bucket, None).await;
         assert_eq!(result.status, ScannerCycleStatus::Complete);
         let refreshed = receiver.recv().await.expect("refreshed usage publication");
         assert_eq!(refreshed.buckets_usage[bucket].objects_count, 1);
