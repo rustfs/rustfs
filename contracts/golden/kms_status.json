@@ -1,0 +1,32 @@
+{
+  "backend_type": "VaultKV2",
+  "config_summary": {
+    "backend_summary": {
+      "address": "https://vault.internal:8200",
+      "auth_method_type": "token",
+      "backend_type": "vault-kv2",
+      "has_client_identity": true,
+      "has_custom_ca": true,
+      "has_stored_credentials": true,
+      "key_path_prefix": "rustfs/kms/keys",
+      "kv_mount": "secret",
+      "mount_path": "transit",
+      "namespace": "prod/storage",
+      "skip_tls_verify": false
+    },
+    "backend_type": "VaultKV2",
+    "cache_summary": {
+      "enable_metrics": true,
+      "max_keys": 1000,
+      "ttl_seconds": 600
+    },
+    "cache_ttl_seconds": 600,
+    "default_key_id": "rustfs-master-key",
+    "enable_cache": true,
+    "max_cached_keys": 1000,
+    "retry_attempts": 3,
+    "timeout_seconds": 30
+  },
+  "healthy": true,
+  "status": "Running"
+}
