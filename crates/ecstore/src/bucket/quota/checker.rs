@@ -62,17 +62,9 @@ impl BucketQuotaSnapshot {
     /// Returns the storage error for a missing bucket, unreadable identity or
     /// configuration, or loss of the metadata transaction lock.
     pub async fn read(store: Arc<crate::store::ECStore>, bucket: &str, include_usage: bool) -> Result<Self, StorageError> {
-        // Take the metadata transaction before the bucket namespace read. Release
-        // both before consulting the scanner snapshot or reservation ledgers.
-        let (config, bucket_incarnation, quota_revision) = {
-            let transaction =
-                crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&store.ctx, bucket).await?;
-            let snapshot = store.bucket_quota_and_incarnation_from_disk(bucket).await?;
-            if transaction.is_lock_lost() {
-                return Err(StorageError::PreconditionFailed);
-            }
-            snapshot
-        };
+        // Release the metadata locks before consulting the scanner or ledgers.
+        let (config, bucket_incarnation, quota_revision) =
+            crate::bucket::metadata_sys::read_scoped_quota_snapshot(&store, bucket).await?;
         let config = config.unwrap_or_default();
         let used_bytes = if !include_usage {
             None
@@ -974,6 +966,53 @@ mod tests {
             .update_bucket_metadata_config(bucket, rustfs_config::QUOTA_CONFIG_FILE, quota_json)
             .await
             .expect("persist quota config");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_snapshot_rejects_ambient_or_rebound_metadata() {
+        use crate::runtime::global::GLOBAL_OBJECT_API;
+        use crate::store::ECStore;
+
+        struct RestoreStore(Option<Arc<ECStore>>);
+        impl Drop for RestoreStore {
+            fn drop(&mut self) {
+                GLOBAL_OBJECT_API.store(self.0.take());
+            }
+        }
+
+        let (_ambient_dirs, ambient, _) = isolated_durable_quota_store().await;
+        let (_dirs, scoped) = isolated_store_over_temp_disks().await;
+        let bucket = format!("quota-scoped-{}", Uuid::new_v4().simple());
+        let quota_json = |limit| serde_json::to_vec(&BucketQuota::new(Some(limit))).expect("encode quota");
+        create_bucket_with_quota_json(&ambient, &bucket, quota_json(4096)).await;
+        {
+            let _restore = RestoreStore(GLOBAL_OBJECT_API.swap(Some(Arc::clone(&ambient))));
+            assert!(Arc::ptr_eq(&crate::runtime::global::current_ctx(), &ambient.ctx));
+            let published = BucketQuotaSnapshot::read(Arc::clone(&ambient), &bucket, false)
+                .await
+                .expect("the ambient bucket has a readable quota");
+            assert_eq!(published.config.quota, Some(4096));
+            assert!(scoped.ctx.bucket_metadata_sys().is_none());
+            for include_usage in [false, true] {
+                BucketQuotaSnapshot::read(Arc::clone(&scoped), &bucket, include_usage)
+                    .await
+                    .expect_err("admin reads must not inherit the ambient quota");
+            }
+        }
+
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&scoped), Vec::new()).await;
+        create_bucket_with_quota_json(&scoped, &bucket, quota_json(8192)).await;
+        let own = BucketQuotaSnapshot::read(Arc::clone(&scoped), &bucket, false)
+            .await
+            .expect("the initialized instance must read its own quota");
+        assert_eq!(own.config.quota, Some(8192));
+
+        scoped.ctx.rebind_bucket_metadata_store_sync(&ambient);
+        assert!(matches!(
+            BucketQuotaSnapshot::read(scoped, &bucket, false).await,
+            Err(StorageError::PreconditionFailed)
+        ));
     }
 
     /// Regression (rustfs/backlog#2904, decision D3 in rustfs/backlog#2872): a
