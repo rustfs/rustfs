@@ -348,8 +348,9 @@ where
 /// marker. After a cancellation it does not drain, so new ordinary-bucket admissions wait at
 /// most for a drain that was already queued.
 async fn drain_local_ordinary_bucket_writers(context: &TableBucketEnablementContext, bucket: &str) -> S3Result<()> {
+    // Without the owning server no write is known to drain, and enablement stays pending.
     let Some(object_store) = context.object_store.as_ref() else {
-        return crate::storage::authorization::drain_ordinary_bucket_writers(bucket, context.drain_timeout).await;
+        return Ok(());
     };
     crate::storage::storage_api::reload_bucket_metadata(std::sync::Arc::clone(object_store), bucket)
         .await
@@ -457,8 +458,8 @@ const TABLE_BUCKET_ENABLEMENT_WARN_EVERY: u32 = 10;
 /// backoff from 1 s to 30 s and a warning every ten attempts. The completer stops once no
 /// `Enabling` entry is left, and checks again after deregistering, so an enablement that starts
 /// while it stops is never left without a completer.
-pub(crate) fn spawn_table_bucket_enablement_completer(context: TableBucketEnablementContext, bucket: String) {
-    let Some(object_store) = context.object_store.clone() else {
+pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEnablementContext, bucket: String) {
+    let Some(mut object_store) = context.object_store.clone() else {
         return;
     };
     let key = (object_store.id, bucket.clone());
@@ -466,12 +467,15 @@ pub(crate) fn spawn_table_bucket_enablement_completer(context: TableBucketEnable
         return;
     }
     tokio::spawn(async move {
-        let store = crate::table_catalog::ObjectTableCatalogStore::new(
-            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store),
-        );
         let mut delay = std::time::Duration::from_secs(1);
         let mut attempts = 0u32;
         loop {
+            // A pool reload replaces the store this completer started with.
+            object_store = object_store.live_generation().unwrap_or(object_store);
+            context.object_store = Some(std::sync::Arc::clone(&object_store));
+            let store = crate::table_catalog::ObjectTableCatalogStore::new(
+                crate::table_catalog::EcStoreTableCatalogObjectBackend::new(std::sync::Arc::clone(&object_store)),
+            );
             match complete_table_bucket_enablement(&context, &store, &bucket).await {
                 TableBucketEnablement::Pending(detail) => {
                     attempts += 1;

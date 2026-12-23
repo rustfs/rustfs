@@ -12744,7 +12744,7 @@ mod tests {
                 scanner_maintenance_change: true,
             }))
         };
-        let admission = crate::storage::authorization::hold_ordinary_bucket_write_gate_for_test(&bucket).await;
+        let admission = crate::storage::authorization::hold_ordinary_bucket_write_gate_for_test(&store, &bucket).await;
 
         // An ordinary bucket's reload does not wait for its writes.
         let ordinary = tokio::time::timeout(std::time::Duration::from_secs(2), reload())

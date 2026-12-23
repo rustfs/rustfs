@@ -742,9 +742,10 @@ async fn enablement_activates_only_after_earlier_ordinary_writes_finish_also_aft
 
     // Later writes take the table-bucket path rather than queue behind a drain that waits for the
     // earlier write; the reserved prefix is protected.
-    let drain_bucket = bucket.clone();
+    let (drain_store, drain_bucket) = (Arc::clone(&store), bucket.clone());
     let drain = tokio::spawn(async move {
-        crate::storage::authorization::drain_ordinary_bucket_writers(&drain_bucket, std::time::Duration::from_secs(30)).await
+        let timeout = std::time::Duration::from_secs(30);
+        crate::storage::authorization::drain_ordinary_bucket_writers_after_reload(&drain_store, &drain_bucket, timeout).await
     });
     tokio::task::yield_now().await;
     let (later, allowed) = tokio::time::timeout(std::time::Duration::from_secs(1), admit_write(&server_ctx, &bucket, "other"))
@@ -930,20 +931,83 @@ async fn catalog_requests_complete_enablement_with_their_own_server() {
     // Server A has neither bucket, so it can complete neither enablement.
     for enabling in [false, true] {
         let bucket = anonymous_writable_bucket(&store_b, "enable-owner").await;
-        enablement::enable_table_bucket_marker(store_b.as_ref(), &bucket)
-            .await
-            .expect("publish the table marker");
         if enabling {
-            let entry = crate::table_catalog::TableBucketEntry {
-                state: Enabling,
-                ..enablement::table_bucket_entry_from_metadata_marker(&bucket)
-            };
-            catalog.ensure_table_bucket(entry).await.expect("store an enabling entry");
+            leave_enabling(&store_b, &bucket).await;
+        } else {
+            enablement::enable_table_bucket_marker(store_b.as_ref(), &bucket)
+                .await
+                .expect("publish the table marker");
         }
         let usable = enablement::ensure_table_bucket_entry(&catalog, &bucket, true).await;
         assert_eq!(usable.is_ok(), !enabling, "only a marker without an entry completes inline: {usable:?}");
         wait_for_entry_state(&table_catalog_for(&store_b).0, &bucket, Active).await;
     }
+}
+
+/// Publishes the table marker of `bucket` and stores its `Enabling` entry, with no completer.
+async fn leave_enabling(store: &Arc<crate::storage::storage_api::ECStore>, bucket: &str) {
+    enablement::enable_table_bucket_marker(store.as_ref(), bucket)
+        .await
+        .expect("publish the table marker");
+    let entry = crate::table_catalog::TableBucketEntry {
+        state: Enabling,
+        ..enablement::table_bucket_entry_from_metadata_marker(bucket)
+    };
+    let (catalog, _) = table_catalog_for(store);
+    catalog.ensure_table_bucket(entry).await.expect("store an enabling entry");
+}
+
+/// A write and a completer of server A's bucket must not hold up server B's bucket of that name.
+#[tokio::test]
+#[serial]
+async fn same_named_buckets_of_two_servers_enable_independently() {
+    let store_a = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let (_dir, _paths, store_b) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+    let bucket = anonymous_writable_bucket(&store_b, "enable-twins").await;
+    store_a
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create server A's bucket");
+    let _write_a = crate::storage::authorization::hold_ordinary_bucket_write_gate_for_test(&store_a, &bucket).await;
+    leave_enabling(&store_a, &bucket).await;
+    leave_enabling(&store_b, &bucket).await;
+    enablement::spawn_table_bucket_enablement_completer(
+        TableBucketEnablementContext::for_test(Arc::clone(&store_a), false),
+        bucket.clone(),
+    );
+
+    let req = request(Method::POST)
+        .server_context(&server_context(Arc::clone(&store_b)))
+        .build();
+    let catalog = crate::app::table_usecase::table_catalog_store_from_envelope(&req).expect("server B's catalog");
+    let pending = enablement::ensure_table_bucket_entry(&catalog, &bucket, true).await;
+    assert_eq!(pending.expect_err("still enabling").code(), &S3ErrorCode::ServiceUnavailable);
+    wait_for_entry_state(&table_catalog_for(&store_b).0, &bucket, Active).await;
+    assert_eq!(entry_state(&table_catalog_for(&store_a).0, &bucket).await, Some(Enabling));
+}
+
+/// The process's topology and notification system are a single-node server's.
+#[tokio::test]
+#[serial]
+async fn enablement_stays_pending_until_the_owning_servers_peers_confirm() {
+    crate::app::gating_test_env::shared_gating_ambient().await;
+    let (_dir, _paths, store, instance_ctx) = crate::app::gating_test_env::isolated_multi_pool_ecstore_with_context().await;
+    let bucket = anonymous_writable_bucket(&store, "enable-own-peers").await;
+    enablement::enable_table_bucket_marker(store.as_ref(), &bucket)
+        .await
+        .expect("publish the table marker");
+    let mut topology = store.instance_endpoints().expect("the store's topology");
+    let peer = "http://192.0.2.1:9000/disk".try_into().expect("a remote endpoint");
+    topology.0[0].endpoints.as_mut().push(peer);
+    instance_ctx.replace_endpoints(topology);
+
+    let req = request(Method::POST)
+        .server_context(&server_context(Arc::clone(&store)))
+        .build();
+    let catalog = crate::app::table_usecase::table_catalog_store_from_envelope(&req).expect("the server's catalog");
+    let pending = enablement::ensure_table_bucket_entry(&catalog, &bucket, true).await;
+    assert_eq!(pending.expect_err("a peer has not confirmed").code(), &S3ErrorCode::ServiceUnavailable);
+    assert_eq!(entry_state(&table_catalog_for(&store).0, &bucket).await, Some(Enabling));
 }
 
 #[tokio::test]
