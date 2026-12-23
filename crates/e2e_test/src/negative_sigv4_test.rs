@@ -1266,8 +1266,7 @@ async fn tampered_payload_is_rejected() -> Result<(), Box<dyn std::error::Error 
             assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "payload mismatch: {body}");
             assert_error_code(&body, "XAmzContentSHA256Mismatch");
             assert!(
-                body.replace("&apos;", "'")
-                    .contains("<Message>The provided 'x-amz-content-sha256' header does not match what was computed.</Message>"),
+                body.contains("<Message>the request body does not match x-amz-content-sha256</Message>"),
                 "wrong message: {body}"
             );
 
