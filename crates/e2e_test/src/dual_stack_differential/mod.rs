@@ -94,7 +94,7 @@ impl PairConfig {
 
 /// Starts one server of the binary under test, overriding its region only when asked.
 async fn start_under_test(region: Option<&str>) -> Result<RustFSTestEnvironment, BoxError> {
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_https().await?;
     let mut vars = Vec::new();
     if let Some(region) = region {
         vars.push(("RUSTFS_REGION", region));
@@ -105,7 +105,7 @@ async fn start_under_test(region: Option<&str>) -> Result<RustFSTestEnvironment,
 
 /// Starts one server of a released binary.
 async fn start_reference(binary: &Path, region: Option<&str>) -> Result<RustFSTestEnvironment, BoxError> {
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_https().await?;
     let mut vars = Vec::new();
     if let Some(region) = region {
         vars.push(("RUSTFS_REGION", region));
