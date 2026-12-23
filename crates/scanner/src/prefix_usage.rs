@@ -473,19 +473,9 @@ mod tests {
 
     #[test]
     fn set_cache_incarnation_guard_rejects_deleted_bucket_cache_after_recreate() {
-        use crate::data_usage_define::{DataUsageScanIdentity, DataUsageScanPlanDigest};
-        use rustfs_heal_contracts::heal_channel::HealScanMode;
-
         let old_id = uuid::Uuid::from_u128(10);
         let new_id = uuid::Uuid::from_u128(20);
-        let stale_identity = Some(DataUsageScanIdentity {
-            version: 1,
-            bucket_incarnation: old_id,
-            set_layout: DataUsageScanPlanDigest([2; 32]),
-            publication_epoch: 1,
-            tier_registry_generation: 0,
-            scan_mode: HealScanMode::Normal,
-        });
+        let stale_identity = Some(scan_identity(old_id));
         assert!(!super::set_cache_matches_bucket_incarnation(
             "alpha",
             stale_identity,
@@ -500,6 +490,13 @@ mod tests {
         ));
         // Identity-less rows must not cross into a newly created bucket.
         assert!(!super::set_cache_matches_bucket_incarnation("alpha", None, "alpha", Some(new_id)));
+        let nil = uuid::Uuid::nil();
+        assert!(!super::set_cache_matches_bucket_incarnation(
+            "alpha",
+            Some(scan_identity(nil)),
+            "alpha",
+            Some(nil)
+        ));
         assert!(super::set_cache_matches_bucket_incarnation("alpha", None, "alpha", None));
         // When live_incarnation is None, any cache carrying Some(identity) must be rejected.
         assert!(!super::set_cache_matches_bucket_incarnation("alpha", stale_identity, "alpha", None));
