@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +30,10 @@ pub struct RebalanceStats {
     pub info: RebalanceInfo, // Rebalance operation info
     #[serde(rename = "cw", default)]
     pub cleanup_warnings: RebalanceCleanupWarnings,
+    /// Buckets with deferred entry failures still pending retry on this pool.
+    /// Excluded from positional MessagePack persistence for wire compatibility.
+    #[serde(skip)]
+    pub deferred_entry_buckets: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

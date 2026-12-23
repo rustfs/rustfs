@@ -630,6 +630,11 @@ pub struct BucketMetadata {
     pub(crate) bucket_creation_committed: bool,
     // A legacy default is not proof of an interrupted creation.
     pub(crate) bucket_creation_commit_record_present: bool,
+    // Persisted before directory unbind so base-revision peers observe
+    // `BucketCreationCommitted = false` and never re-import retiring legacy
+    // 48-hex buckets, while upgraded nodes keep physical bucket metadata
+    // readable for background GC and retirement cleanup.
+    pub(crate) bucket_retirement_committed: bool,
     pub policy_config_json: Vec<u8>,
     pub notification_config_xml: Vec<u8>,
     pub lifecycle_config_xml: Vec<u8>,
@@ -711,6 +716,7 @@ impl Default for BucketMetadata {
             bucket_incarnation_sidecar: false,
             bucket_creation_committed: false,
             bucket_creation_commit_record_present: false,
+            bucket_retirement_committed: false,
             policy_config_json: Default::default(),
             notification_config_xml: Default::default(),
             lifecycle_config_xml: Default::default(),
@@ -815,7 +821,10 @@ impl BucketMetadata {
     }
 
     pub(crate) fn needs_bucket_creation_commit(&self) -> bool {
-        (self.lock_enabled || is_canonical_vector_storage_bucket_id(&self.name) || !self.bucket_identity_config_json.is_empty())
+        !self.bucket_retirement_committed
+            && (self.lock_enabled
+                || is_canonical_vector_storage_bucket_id(&self.name)
+                || !self.bucket_identity_config_json.is_empty())
             && !self.bucket_creation_committed
             && self.bucket_incarnation_sidecar
             && !self.bucket_incarnation_id.is_nil()
@@ -912,7 +921,9 @@ impl BucketMetadata {
             return Err(identity_config_error("bucket incarnation has not been persisted"));
         }
         let (public_name, storage_id) = if kind == BucketKind::Vector {
-            if !self.bucket_creation_commit_record_present || !self.bucket_creation_committed {
+            if !self.bucket_creation_commit_record_present
+                || (!self.bucket_creation_committed && !self.bucket_retirement_committed)
+            {
                 return Err(identity_config_error("managed bucket creation is incomplete"));
             }
             self.validate_managed_configuration()?;
@@ -939,7 +950,7 @@ impl BucketMetadata {
     }
 
     pub(crate) fn is_uncommitted_creation_intent(&self) -> bool {
-        self.bucket_creation_commit_record_present && !self.bucket_creation_committed
+        self.bucket_creation_commit_record_present && !self.bucket_creation_committed && !self.bucket_retirement_committed
     }
 
     pub(crate) fn validate_managed_creation_intent(&self, expected: &BucketHandle) -> Result<()> {
@@ -980,7 +991,7 @@ impl BucketMetadata {
         if (!self.bucket_incarnation_sidecar && !allow_missing_sidecar) || self.bucket_incarnation_id.is_nil() {
             return Err(identity_config_error("bucket incarnation has not been persisted"));
         }
-        if !self.bucket_creation_commit_record_present || !self.bucket_creation_committed {
+        if !self.bucket_creation_commit_record_present || (!self.bucket_creation_committed && !self.bucket_retirement_committed) {
             return Err(identity_config_error("managed bucket creation is incomplete"));
         }
         self.validate_managed_configuration()?;
@@ -1039,7 +1050,17 @@ impl BucketMetadata {
     pub fn is_uncommitted_vector_creation_intent(&self) -> Result<bool> {
         Ok(self.bucket_kind()? == BucketKind::Vector
             && !self.bucket_incarnation_id.is_nil()
+            && !self.bucket_retirement_committed
             && (!self.bucket_creation_commit_record_present || !self.bucket_creation_committed))
+    }
+
+    /// Returns `true` when this metadata belongs to a `BucketKind::Vector` bucket
+    /// that has been fenced for directory retirement (`BucketRetirementCommitted = true`).
+    ///
+    /// # Errors
+    /// Fails closed when the persisted bucket kind / identity JSON is corrupt.
+    pub fn is_retiring_vector_bucket(&self) -> Result<bool> {
+        Ok(self.bucket_kind()? == BucketKind::Vector && !self.bucket_incarnation_id.is_nil() && self.bucket_retirement_committed)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1362,6 +1383,9 @@ impl BucketMetadata {
                     self.bucket_creation_committed = read_msgp_bool(rd)?;
                     self.bucket_creation_commit_record_present = true;
                 }
+                "BucketRetirementCommitted" => {
+                    self.bucket_retirement_committed = read_msgp_bool(rd)?;
+                }
                 other => {
                     tracing::debug!(field = %other, "BucketMetadata decode_from: skipping unknown field");
                     skip_msgp_value(rd)?;
@@ -1375,9 +1399,13 @@ impl BucketMetadata {
     /// Encode to msgp bytes. Field order follows MinIO BucketMetadata for compatibility.
     pub fn encode_to<W: Write>(&self, wr: &mut W) -> Result<()> {
         // Preserve the absence of a legacy commit record across config rewrites.
-        let commit_record_present = self.bucket_creation_commit_record_present || self.bucket_creation_committed;
-        // Map size: MinIO fields (25) + RustFS extensions (25) + optional commit record.
-        let map_len: u32 = 50 + u32::from(commit_record_present) + u32::from(!self.bucket_identity_config_json.is_empty());
+        let commit_record_present =
+            self.bucket_creation_commit_record_present || self.bucket_creation_committed || self.bucket_retirement_committed;
+        // Map size: MinIO fields (25) + RustFS extensions (25) + optional commit/retirement records.
+        let map_len: u32 = 50
+            + u32::from(commit_record_present)
+            + u32::from(self.bucket_retirement_committed)
+            + u32::from(!self.bucket_identity_config_json.is_empty());
         rmp::encode::write_map_len(wr, map_len)?;
 
         // MinIO field order (same as Go struct)
@@ -1469,7 +1497,11 @@ impl BucketMetadata {
         write_msgp_time(wr, self.engine_config_updated_at)?;
         if commit_record_present {
             rmp::encode::write_str(wr, "BucketCreationCommitted")?;
-            rmp::encode::write_bool(wr, self.bucket_creation_committed)?;
+            rmp::encode::write_bool(wr, self.bucket_creation_committed && !self.bucket_retirement_committed)?;
+        }
+        if self.bucket_retirement_committed {
+            rmp::encode::write_str(wr, "BucketRetirementCommitted")?;
+            rmp::encode::write_bool(wr, true)?;
         }
 
         Ok(())
@@ -3639,5 +3671,72 @@ mod bucket_identity_tests {
             let metadata = BucketMetadata::new(canonical);
             assert!(metadata.bucket_kind().is_err(), "unconfigured canonical ID must fail closed");
         }
+    }
+
+    #[test]
+    fn retiring_vector_bucket_metadata_fences_base_revision_legacy_importer_and_preserves_upgraded_handle() {
+        let account = AccountNamespaceId::empty();
+        let region = "us-east-1";
+        let public_name = BucketPublicName::try_new("legacy-rolling-upgrade".to_owned()).expect("public name");
+        let storage_id =
+            StorageBucketId::try_new(format!("rustfs-v-{}", "a".repeat(48))).expect("48-hex legacy storage bucket ID");
+        let incarnation = BucketIncarnation::try_new(Uuid::new_v4()).expect("incarnation");
+        let identity =
+            BucketHandle::try_from_parts(BucketKind::Vector, account, region.to_owned(), public_name, storage_id, incarnation)
+                .expect("legacy vector bucket handle");
+
+        let mut retiring = committed_metadata(&identity);
+        retiring.bucket_retirement_committed = true;
+        retiring.bucket_creation_committed = false;
+        retiring.bucket_creation_commit_record_present = true;
+
+        let wire_bytes = retiring.marshal_msg().expect("marshal retiring metadata");
+
+        // 1. Upgraded binary round-trips `BucketRetirementCommitted = true`, distinguishes
+        //    retiring metadata from an uncommitted creation intent, keeps handle validation
+        //    readable for background GC/cleanup, and never triggers creation-commit migration.
+        let mut upgraded = BucketMetadata::unmarshal(&wire_bytes).expect("unmarshal retiring metadata");
+        upgraded.bucket_incarnation_sidecar = true;
+        assert!(upgraded.is_retiring_vector_bucket().expect("retiring check"));
+        assert!(!upgraded.is_uncommitted_vector_creation_intent().expect("intent check"));
+        assert!(!upgraded.is_uncommitted_creation_intent());
+        assert!(!upgraded.needs_bucket_creation_commit());
+        upgraded
+            .validate_bucket_handle(&identity)
+            .expect("upgraded background GC/cleanup still validates retiring bucket handle");
+        upgraded
+            .validate_managed_bucket_delete_identity(&identity)
+            .expect("upgraded cleanup validates retiring delete identity");
+
+        // 2. Simulate an unmodified base-revision (`origin/main`) binary decoding the exact
+        //    same `.metadata.bin` MessagePack payload: it skips unknown `BucketRetirementCommitted`,
+        //    reads `BucketCreationCommitted = false`, and treats the record as an uncommitted
+        //    creation intent so `import_legacy_vector_bucket` returns `Ok(())` without re-importing.
+        let mut rd = std::io::Cursor::new(wire_bytes.as_slice());
+        let mut fields = rmp::decode::read_map_len(&mut rd).expect("map len");
+        let mut saw_creation_committed = None;
+        let mut saw_retirement_committed = None;
+        while fields > 0 {
+            fields -= 1;
+            let key_len = rmp::decode::read_str_len(&mut rd).expect("key len");
+            let mut key_buf = vec![0u8; key_len as usize];
+            std::io::Read::read_exact(&mut rd, &mut key_buf).expect("key bytes");
+            let key = String::from_utf8(key_buf).expect("utf8 key");
+            match key.as_str() {
+                "BucketCreationCommitted" => {
+                    saw_creation_committed = Some(read_msgp_bool(&mut rd).expect("bool"));
+                }
+                "BucketRetirementCommitted" => {
+                    saw_retirement_committed = Some(read_msgp_bool(&mut rd).expect("bool"));
+                }
+                _ => skip_msgp_value(&mut rd).expect("skip field"),
+            }
+        }
+        assert_eq!(
+            saw_creation_committed,
+            Some(false),
+            "base-revision binary must observe BucketCreationCommitted=false on disk"
+        );
+        assert_eq!(saw_retirement_committed, Some(true));
     }
 }

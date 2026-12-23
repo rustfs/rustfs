@@ -377,15 +377,23 @@ impl InlineData {
     }
 
     pub(crate) fn remove_pair(&mut self, first: Uuid, second: Uuid, remove_null: bool) -> Result<bool> {
-        if self.after_version().is_empty() {
+        let Some(updated) = self.without_pair(first, second, remove_null)? else {
             return Ok(false);
+        };
+        *self = updated;
+        Ok(true)
+    }
+
+    pub(crate) fn without_pair(&self, first: Uuid, second: Uuid, remove_null: bool) -> Result<Option<Self>> {
+        if self.after_version().is_empty() {
+            return Ok(None);
         }
 
         let mut first_buf = Uuid::encode_buffer();
         let mut second_buf = Uuid::encode_buffer();
         let first_key = first.hyphenated().encode_lower(&mut first_buf).as_bytes();
         let second_key = second.hyphenated().encode_lower(&mut second_buf).as_bytes();
-        self.remove_keys_by(|key| {
+        self.without_keys_by(|key| {
             key == first_key || key == second_key || (remove_null && key == crate::NULL_VERSION_ID.as_bytes())
         })
     }

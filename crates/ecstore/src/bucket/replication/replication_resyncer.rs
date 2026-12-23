@@ -74,6 +74,7 @@ use super::replication_target_boundary::{
 use super::replication_target_config_bridge::ReplicationTargetConfigBridge;
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
+use crate::bucket::endpoint_upload_slots::UploadClaims;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::primitives::ByteStream;
@@ -6417,6 +6418,17 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
     storage: Arc<S>,
     origin: ReplicationAttemptOrigin,
 ) -> BoxFuture<'_, (ReplicationState, ReplicationAttemptDisposition, Option<PendingReplicationStatusWriteback>)> {
+    replicate_object_with_claims(roi, storage, origin, UploadClaims::default())
+}
+
+/// [`replicate_object_with_outcome`] for an operation admitted with `claims` on
+/// the endpoints it uploads to. Each is released once its targets are done.
+pub(crate) fn replicate_object_with_claims<S: ReplicationStorage>(
+    roi: &ReplicateObjectInfo,
+    storage: Arc<S>,
+    origin: ReplicationAttemptOrigin,
+    claims: UploadClaims,
+) -> BoxFuture<'_, (ReplicationState, ReplicationAttemptDisposition, Option<PendingReplicationStatusWriteback>)> {
     Box::pin(async move {
         async move {
             // Conflicting compatibility aliases, empty opaque timestamps, and invalid
@@ -6577,7 +6589,9 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 let roi_clone = roi.clone();
                 let storage_clone = storage.clone();
                 let is_site_peer = tgt_client.is_site_replication_peer();
+                let claim = claims.share(tgt_client.upload_slots.as_ref());
                 join_set.spawn(async move {
+                    let _claim = claim;
                     let tgt_info = if roi_clone.op_type == ReplicationType::Object {
                         roi_clone.replicate_object(storage_clone, tgt_client, write).await
                     } else {
@@ -6593,6 +6607,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                     tgt_info
                 });
             }
+            drop(claims);
 
             while let Some(result) = join_set.join_next().await {
                 match result {
@@ -19209,6 +19224,7 @@ mod tests {
     mod multipart_transport_tests {
         use super::super::super::replication_filemeta_boundary::ObjectPartInfo;
         use super::*;
+        use crate::bucket::endpoint_upload_slots::EndpointUploadSlots;
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
         use std::convert::Infallible;
@@ -19289,10 +19305,11 @@ mod tests {
                 ranges: StdMutex::new(Vec::new()),
                 full_reads: std::sync::atomic::AtomicUsize::new(0),
             };
-            let slots = Arc::new(Semaphore::new(1));
-            let mut target = test_target_client("http://127.0.0.1:1".to_string());
+            let target_url = "http://127.0.0.1:1";
+            let slots = Arc::new(EndpointUploadSlots::new(target_url.to_string(), 1));
+            let mut target = test_target_client(target_url.to_string());
             Arc::get_mut(&mut target).expect("test target is uniquely owned").upload_slots = Some(Arc::clone(&slots));
-            let held = Arc::clone(&slots).acquire_owned().await.expect("test takes the only slot");
+            let held = slots.acquire().await.expect("test takes the only slot");
 
             let opts = ObjectOptions::default();
             let open = open_upload_source(&source, &target, "source", "object", &opts);
@@ -19312,7 +19329,7 @@ mod tests {
             reader.expect("source opens once a slot is free");
             assert!(slot.is_some(), "the upload holds its slot");
             assert_eq!(source.full_reads.load(Ordering::Relaxed), 1);
-            assert_eq!(slots.available_permits(), 0, "the slot stays taken while the upload runs");
+            assert_eq!(slots.available(), 0, "the slot stays taken while the upload runs");
         }
 
         #[derive(Debug)]

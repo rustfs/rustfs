@@ -728,7 +728,6 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                         && !retried
                         && growth <= quota_limit
                         && current > quota_limit - growth
-                        && store.single_pool()
                     {
                         // A denied write may see deleted bytes still charged. Keep its operation
                         // lock, but release the allocator and shard before requesting a recount.
@@ -1634,13 +1633,23 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
             Err(StorageError::ConfigNotFound) => None,
             Err(error) => return Err(error),
         };
-        // The reconciliation throttle object of the retiring incarnation goes first,
-        // so a crash after the ledger delete cannot leave it behind; the requested
-        // incarnation is cleaned even when its ledger is already gone.
+        // The reconciliation throttle and sharded V2 objects of the retiring
+        // incarnation go first, so a crash after the V1 ledger delete cannot
+        // leave them behind; the requested incarnation is cleaned even when no
+        // V1 ledger exists (V2-only buckets).
         for retired in [Some(incarnation), ledger.filter(|retired| *retired != incarnation)]
             .into_iter()
             .flatten()
         {
+            if guard.is_lock_lost() {
+                return Err(StorageError::NamespaceLockQuorumUnavailable {
+                    mode: "quota_ledger_retirement",
+                    bucket: RUSTFS_META_BUCKET.to_string(),
+                    object,
+                    required: 1,
+                    achieved: 0,
+                });
+            }
             let control = reconcile_control_object(&object, retired);
             match store
                 .delete_object(
@@ -1657,6 +1666,10 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
                 Err(error) if is_err_object_not_found(&error) => {}
                 Err(error) => return Err(error),
             }
+            let allocator_prefix = format!("{object}.allocator.{retired}.");
+            delete_meta_objects_with_prefix(&store, &allocator_prefix).await?;
+            let shards_prefix = format!("{object}.shards/{retired}/");
+            delete_meta_objects_with_prefix(&store, &shards_prefix).await?;
         }
         if ledger.is_none() {
             return Ok(());
@@ -1681,6 +1694,55 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
             Err(error) => Err(error),
         }
     })
+}
+
+/// Delete all metadata objects under `prefix` in `RUSTFS_META_BUCKET` using an
+/// authoritative listing so retired V2 allocator and shard records are never
+/// leaked across pools or behind stale listing caches.
+async fn delete_meta_objects_with_prefix(store: &Arc<ECStore>, prefix: &str) -> Result<()> {
+    let mut marker = None;
+    loop {
+        let page = match Arc::clone(store)
+            .list_unversioned_objects_authoritative(RUSTFS_META_BUCKET, prefix, marker.clone(), 1_000)
+            .await
+        {
+            Ok(page) => page,
+            Err(error)
+                if is_err_object_not_found(&error)
+                    || matches!(error, StorageError::VolumeNotFound | StorageError::FileNotFound) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for listed in page.objects {
+            if !listed.name.starts_with(prefix) {
+                continue;
+            }
+            match store
+                .delete_object(
+                    RUSTFS_META_BUCKET,
+                    &listed.name,
+                    ObjectOptions {
+                        no_lock: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(error) if is_err_object_not_found(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !page.is_truncated {
+            return Ok(());
+        }
+        if page.next_marker.is_none() || page.next_marker == marker {
+            return Err(StorageError::PartMissingOrCorrupt);
+        }
+        marker = page.next_marker;
+    }
 }
 
 /// The reconciliation throttle object of one bucket incarnation. One object per
@@ -7325,5 +7387,109 @@ mod tests {
             assert_eq!(alloc_grant.amount, *amount);
         }
         donor_shard
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn multipool_sharded_quota_recounts_and_reclaims_deleted_bytes() {
+        use crate::object_api::PutObjReader;
+        use crate::storage_api_contracts::object::ObjectIO as _;
+
+        let (_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        assert!(!store.single_pool(), "fixture must be multi-pool");
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+
+        let bucket = format!("multipool-v2-recount-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create multi-pool bucket");
+        let limit = 128_u64;
+        let quota = super::super::BucketQuota::new_sharded(limit);
+        store
+            .update_bucket_metadata_config(&bucket, "quota.json", serde_json::to_vec(&quota).expect("encode quota"))
+            .await
+            .expect("enable v2 sharded quota");
+
+        let opts = ObjectOptions::default();
+        let mut fill = PutObjReader::from_vec(vec![0x41; limit as usize]);
+        store
+            .put_object(&bucket, "fill-object", &mut fill, &opts)
+            .await
+            .expect("initial write fills multi-pool sharded quota");
+
+        store
+            .delete_object(&bucket, "fill-object", opts.clone())
+            .await
+            .expect("delete frees quota bytes");
+
+        // Writing a new object on a different shard forces a refill + recount across pools.
+        let mut after_delete = PutObjReader::from_vec(vec![0x42; 64]);
+        store
+            .put_object(&bucket, "after-delete-object", &mut after_delete, &opts)
+            .await
+            .expect("multi-pool sharded quota must recount and reclaim deleted bytes instead of permanent lockout");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn cleanup_retired_bucket_ledger_removes_v2_allocator_and_shard_objects() {
+        let (_dirs, job) = sharded_reconciliation_fixture(128).await;
+        let store = Arc::clone(&job.store);
+        let bucket = job.bucket.clone();
+        let old_incarnation = job.bucket_incarnation;
+        let revision1 = job.quota_revision;
+        let revision2 = revision1 + time::Duration::seconds(1);
+
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "seed-a", 32, &opts).await.expect("seed shard a");
+        put_test_object(&job, "seed-b", 32, &opts).await.expect("seed shard b");
+
+        let base = ledger_object(&bucket);
+        let alloc1 = allocator_object(&base, old_incarnation, revision1);
+        let shard1_a = shard_object(&base, shard_index("seed-a"), old_incarnation, revision1);
+        let shard1_b = shard_object(&base, shard_index("seed-b"), old_incarnation, revision1);
+
+        // Also seed a second revision under the retiring incarnation and an active sibling incarnation.
+        let alloc2 = allocator_object(&base, old_incarnation, revision2);
+        let shard2 = shard_object(&base, shard_index("seed-a"), old_incarnation, revision2);
+        let other_incarnation = Uuid::new_v4();
+        let other_alloc = allocator_object(&base, other_incarnation, revision1);
+        let other_shard = shard_object(&base, shard_index("seed-a"), other_incarnation, revision1);
+        for extra in [&alloc2, &shard2, &other_alloc, &other_shard] {
+            crate::config::com::save_config(Arc::clone(&store), extra, b"{}".to_vec())
+                .await
+                .expect("seed extra v2 object");
+        }
+
+        // Verify V2 objects exist before cleanup.
+        for path in [&alloc1, &shard1_a, &shard1_b, &alloc2, &shard2, &other_alloc, &other_shard] {
+            read_config_no_lock(Arc::clone(&store), path)
+                .await
+                .unwrap_or_else(|err| panic!("expected v2 ledger object {path} before cleanup: {err:?}"));
+        }
+
+        crate::bucket::retirement::commit_retirement(Arc::clone(&store), &bucket, old_incarnation, &ObjectOptions::default())
+            .await
+            .expect("commit retirement proof");
+        cleanup_retired_bucket_ledger(Arc::clone(&store), &bucket, old_incarnation)
+            .await
+            .expect("cleanup retired bucket ledger should succeed");
+
+        for retired_path in [&alloc1, &shard1_a, &shard1_b, &alloc2, &shard2] {
+            assert!(
+                matches!(
+                    read_config_no_lock(Arc::clone(&store), retired_path).await,
+                    Err(StorageError::ConfigNotFound)
+                ),
+                "retired v2 ledger object must be deleted: {retired_path}"
+            );
+        }
+        for active_path in [&other_alloc, &other_shard] {
+            read_config_no_lock(Arc::clone(&store), active_path)
+                .await
+                .unwrap_or_else(|err| panic!("active incarnation v2 object {active_path} must remain intact: {err:?}"));
+        }
     }
 }

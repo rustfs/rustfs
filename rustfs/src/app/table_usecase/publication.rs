@@ -825,6 +825,14 @@ where
         self.backend.revalidate_bucket_handle(expected).await
     }
 
+    async fn set_vector_bucket_retiring_state(
+        &self,
+        expected: &crate::app::storage_api::managed::BucketHandle,
+        retiring: bool,
+    ) -> crate::table_catalog::TableCatalogStoreResult<()> {
+        self.backend.set_vector_bucket_retiring_state(expected, retiring).await
+    }
+
     async fn acquire_bucket_lifecycle_read(
         &self,
         expected: &crate::app::storage_api::managed::BucketHandle,

@@ -23,7 +23,7 @@
 
 #![cfg(feature = "dst")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io::{Cursor, Error as IoError, ErrorKind};
 use std::path::PathBuf;
@@ -55,6 +55,11 @@ use tokio::io::AsyncWrite;
 use uuid::Uuid;
 
 use crate::bucket::utils::is_meta_bucketname;
+use crate::cluster::rpc::peer_s3_client::S3PeerSys;
+use crate::core::{
+    pools::{PoolMeta, PoolMetaSaveGate},
+    sets::Sets,
+};
 use crate::disk::{
     BoundedDeleteRecoveryDiscovery, BoundedDeleteRecoveryInspection, BoundedDeleteRecoverySettlement,
     BoundedDeleteRecoverySettlementReply, CHECK_PART_FILE_CORRUPT, CHECK_PART_FILE_NOT_FOUND, CHECK_PART_SUCCESS,
@@ -73,9 +78,10 @@ use crate::disk::{
     part_transaction_path, validate_delete_recovery_options, validate_format_control_path,
 };
 use crate::erasure::coding::{self, bitrot_verify};
+use crate::layout::endpoints::{EndpointServerPools, Endpoints, PoolEndpoints};
 use crate::runtime::instance::InstanceContext;
 use crate::set_disk::SetDisks;
-use crate::store::init_format::save_format_file;
+use crate::store::{ECStore, init_format::save_format_file};
 
 const DST_DELETE_TX_DIR: &str = ".rustfs.sys/dst-del-tx";
 const DEFAULT_SIM_CAPACITY_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -1509,6 +1515,7 @@ impl DiskAPI for DstSimDisk {
 
         let mut xlmeta = FileMeta::new();
         let mut has_old_data_dir = None;
+        let mut rollback_data_dir = None;
         let old_current_size = match &existing_raw {
             None => Some(OldCurrentSize::Absent),
             Some(old_bytes) => {
@@ -1516,6 +1523,11 @@ impl DiskAPI for DstSimDisk {
                     xlmeta = loaded;
                     let vid = file_info.version_id.unwrap_or_default();
                     has_old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(vid));
+                    rollback_data_dir = has_old_data_dir.or_else(|| {
+                        xlmeta
+                            .has_decodable_version(Some(vid))
+                            .then(|| crate::disk::local::inline_metadata_rollback_dir(vid, &xlmeta))
+                    });
                     if let Some(old_dd) = has_old_data_dir {
                         let _ = xlmeta.data.remove_two(vid, old_dd);
                     }
@@ -1652,6 +1664,7 @@ impl DiskAPI for DstSimDisk {
 
         Ok(RenameDataResp {
             old_data_dir: has_old_data_dir,
+            rollback_data_dir,
             cleanup_data_dir: has_old_data_dir,
             old_current_size,
             old_current_source_checked: true,
@@ -2362,6 +2375,224 @@ pub async fn make_dst_sim_set_disks(
         disks: disk_stores,
         sim_disks,
         format,
+        crash_registry,
+        instance_ctx,
+    })
+}
+
+/// Complete multi-pool production [`ECStore`] backed by real [`Sets`] /
+/// [`SetDisks`] pools over deterministic [`DstSimDisk`] drives.
+pub struct DstSimMultiPoolFixture {
+    pub store: Arc<ECStore>,
+    pub pool_set_disks: Vec<Arc<SetDisks>>,
+    pub pool_disks: Vec<Vec<DiskStore>>,
+    pub pool_sim_disks: Vec<Vec<DstSimDisk>>,
+    pub pool_formats: Vec<FormatV3>,
+    pub crash_registry: CrashRegistry,
+    pub instance_ctx: Arc<InstanceContext>,
+}
+
+impl DstSimMultiPoolFixture {
+    /// Configure the power-loss crash semantics across every drive in every pool.
+    pub fn set_crash_semantics_all(&self, semantics: CrashSemantics) {
+        for pool in &self.pool_sim_disks {
+            for sim in pool {
+                sim.set_crash_semantics(semantics);
+            }
+        }
+    }
+
+    /// Clear ephemeral GET metadata caches across every [`SetDisks`] in every pool.
+    pub fn invalidate_all_set_caches(&self) {
+        for set in self.store.all_set_disks() {
+            set.invalidate_metadata_cache_for_dst();
+        }
+    }
+
+    /// Reboot all simulated drives in `pool_idx` under their configured
+    /// [`CrashSemantics`] and invalidate all set metadata caches.
+    pub fn crash_and_reboot_pool(&self, pool_idx: usize) {
+        if let Some(pool) = self.pool_sim_disks.get(pool_idx) {
+            for sim in pool {
+                sim.crash_and_reboot();
+            }
+        }
+        self.invalidate_all_set_caches();
+    }
+
+    /// Reboot every simulated drive across all pools under their configured
+    /// [`CrashSemantics`] and invalidate all set metadata caches.
+    pub fn crash_and_reboot_all(&self) {
+        for pool in &self.pool_sim_disks {
+            for sim in pool {
+                sim.crash_and_reboot();
+            }
+        }
+        self.invalidate_all_set_caches();
+    }
+}
+
+/// Build an isolated, formatted multi-pool production [`ECStore`] over
+/// `pool_count` pools, each backed by `drives_per_pool` deterministic
+/// [`DstSimDisk`] drives seeded from `seed`.
+pub async fn make_dst_sim_ecstore(
+    seed: u64,
+    pool_count: usize,
+    drives_per_pool: usize,
+    parity_count: usize,
+    capacity_bytes: Option<u64>,
+) -> crate::error::Result<DstSimMultiPoolFixture> {
+    if pool_count == 0 || drives_per_pool == 0 {
+        return Err(crate::error::Error::other(
+            "make_dst_sim_ecstore requires pool_count >= 1 and drives_per_pool >= 1",
+        ));
+    }
+
+    let instance_ctx = Arc::new(InstanceContext::new());
+    let crash_registry = CrashRegistry::new();
+    let root_rng = SimRng::from_seed(seed);
+    let mut deployment_id = root_rng.gen_uuid_v4();
+    if deployment_id.is_nil() {
+        deployment_id = Uuid::from_u128(1);
+    }
+
+    let mut pool_configs = Vec::with_capacity(pool_count);
+    let mut pool_formats = Vec::with_capacity(pool_count);
+    let mut pool_opt_disks = Vec::with_capacity(pool_count);
+    let mut pool_disks = Vec::with_capacity(pool_count);
+    let mut pool_sim_disks = Vec::with_capacity(pool_count);
+
+    for pool_idx in 0..pool_count {
+        let mut format = FormatV3::new(1, drives_per_pool);
+        format.id = deployment_id;
+        for (slot_idx, slot_id) in format.erasure.sets[0].iter_mut().take(drives_per_pool).enumerate() {
+            let mut id = root_rng.gen_uuid_v4();
+            if id.is_nil() {
+                id = Uuid::from_u128(((pool_idx as u128 + 1) << 32) | (slot_idx as u128 + 1));
+            }
+            *slot_id = id;
+        }
+
+        let mut sim_disks = Vec::with_capacity(drives_per_pool);
+        let mut disk_stores = Vec::with_capacity(drives_per_pool);
+        let mut opt_disks = Vec::with_capacity(drives_per_pool);
+        let mut endpoints = Vec::with_capacity(drives_per_pool);
+        let node_id = format!("dst-pool{pool_idx}");
+
+        for disk_idx in 0..drives_per_pool {
+            let drive_rng = root_rng.fork(&format!("dst-pool{pool_idx}-drive{disk_idx}"));
+            let sim_disk =
+                DstSimDisk::with_crash_registry(node_id.clone(), pool_idx, 0, disk_idx, drive_rng, crash_registry.clone());
+            if let Some(cap) = capacity_bytes {
+                sim_disk.set_capacity_bytes(Some(cap));
+            }
+
+            for sys_dir in [
+                RUSTFS_META_BUCKET,
+                RUSTFS_META_TMP_BUCKET,
+                RUSTFS_META_MULTIPART_BUCKET,
+                ".rustfs.sys/buckets",
+                DST_DELETE_TX_DIR,
+            ] {
+                sim_disk
+                    .sim()
+                    .create_dir_all(sys_dir)
+                    .await
+                    .map_err(map_sim_err)
+                    .map_err(crate::error::Error::from)?;
+                sim_disk
+                    .fsync_parent_chain(sys_dir)
+                    .await
+                    .map_err(crate::error::Error::from)?;
+            }
+
+            let endpoint = sim_disk.endpoint();
+            let store: DiskStore = Arc::new(Disk::Sim(Box::new(sim_disk.clone())));
+
+            let mut disk_format = format.clone();
+            disk_format.erasure.this = format.erasure.sets[0][disk_idx];
+            save_format_file(&Some(store.clone()), &Some(disk_format))
+                .await
+                .map_err(crate::error::Error::from)?;
+
+            endpoints.push(endpoint);
+            sim_disks.push(sim_disk);
+            opt_disks.push(Some(store.clone()));
+            disk_stores.push(store);
+        }
+
+        pool_configs.push(PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: drives_per_pool,
+            endpoints: Endpoints::from(endpoints),
+            cmd_line: format!("dst-sim-pool-{pool_idx}"),
+            platform: "dst-sim".into(),
+        });
+        pool_formats.push(format);
+        pool_opt_disks.push(opt_disks);
+        pool_disks.push(disk_stores);
+        pool_sim_disks.push(sim_disks);
+    }
+
+    let endpoint_pools = EndpointServerPools(pool_configs.clone());
+    let authority = instance_ctx
+        .bind_multipart_proof_topology(&endpoint_pools)
+        .map_err(crate::error::Error::other)?;
+    for opt_disks in &pool_opt_disks {
+        crate::disk::multipart_source::bind_multipart_proof_snapshot(opt_disks, &authority).map_err(crate::error::Error::from)?;
+    }
+
+    let mut pools = Vec::with_capacity(pool_count);
+    let mut pool_set_disks = Vec::with_capacity(pool_count);
+    let mut disk_map = HashMap::with_capacity(pool_count);
+
+    for pool_idx in 0..pool_count {
+        let sets = Sets::new_with_instance_ctx(
+            pool_opt_disks[pool_idx].clone(),
+            &pool_configs[pool_idx],
+            &pool_formats[pool_idx],
+            pool_idx,
+            parity_count,
+            Arc::clone(&instance_ctx),
+        )
+        .await?;
+        pool_set_disks.push(Arc::clone(&sets.disk_set[0]));
+        pools.push(sets);
+        disk_map.insert(pool_idx, pool_opt_disks[pool_idx].clone());
+    }
+
+    let peer_sys = S3PeerSys::new_with_instance_ctx(&endpoint_pools, Arc::clone(&instance_ctx));
+    let mut pool_meta = PoolMeta::new(&pools, &PoolMeta::default())?;
+    pool_meta.dont_save = true;
+
+    let store = Arc::new(ECStore {
+        id: deployment_id,
+        disk_map,
+        pools,
+        peer_sys,
+        pool_meta: tokio::sync::RwLock::new(pool_meta),
+        rebalance_meta: tokio::sync::RwLock::new(None),
+        decommission_cancelers: tokio::sync::RwLock::new(vec![None; pool_count]),
+        start_gate: tokio::sync::Mutex::new(()),
+        pool_meta_save_gate: PoolMetaSaveGate::default(),
+        ctx: Arc::clone(&instance_ctx),
+        bucket_fence_registry: std::sync::Arc::default(),
+        bucket_validation: Default::default(),
+    });
+
+    instance_ctx.set_deployment_id(deployment_id);
+    instance_ctx.set_endpoints(endpoint_pools);
+    instance_ctx.mark_startup_formats_ready();
+    instance_ctx.set_live_store(&store);
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+
+    Ok(DstSimMultiPoolFixture {
+        store,
+        pool_set_disks,
+        pool_disks,
+        pool_sim_disks,
+        pool_formats,
         crash_registry,
         instance_ctx,
     })
