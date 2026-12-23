@@ -568,6 +568,8 @@ pub async fn delete_container(account: &str, container: &str, credentials: &Cred
             }
         })?;
 
+    super::storage_api::finalize_swift_bucket_delete(&bucket_name).await;
+
     Ok(())
 }
 

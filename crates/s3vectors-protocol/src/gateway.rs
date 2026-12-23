@@ -48,6 +48,13 @@ pub trait VectorGatewayService: Send + Sync + 'static {
         authorization: Self::Authorization,
         request: Request,
     ) -> BoxFuture<'a, Result<Response, ProtocolError>>;
+    fn execute_http<'a>(
+        &'a self,
+        authorization: Self::Authorization,
+        request: Request,
+    ) -> BoxFuture<'a, Result<HttpResponse<Vec<u8>>, ProtocolError>> {
+        Box::pin(async move { self.execute(authorization, request).await?.into_response() })
+    }
 }
 
 pub struct Backend<S> {
@@ -185,8 +192,7 @@ impl<const N: usize> OperationCodec for Action<N> {
 
 impl<S: VectorGatewayService, const N: usize> Handler<Action<N>> for Backend<S> {
     async fn call(&self, request: Req<Action<N>>) -> HandlerResult<Action<N>> {
-        let answer = self.dispatch::<N>(&request).await;
-        let response = match answer.and_then(Response::into_response) {
+        let response = match self.dispatch_http::<N>(&request).await {
             Ok(response) => response,
             Err(error) => error.into_response(),
         };
@@ -196,7 +202,10 @@ impl<S: VectorGatewayService, const N: usize> Handler<Action<N>> for Backend<S> 
 }
 
 impl<S: VectorGatewayService> Backend<S> {
-    fn dispatch<'a, const N: usize>(&'a self, request: &'a Req<Action<N>>) -> BoxFuture<'a, Result<Response, ProtocolError>> {
+    fn dispatch_http<'a, const N: usize>(
+        &'a self,
+        request: &'a Req<Action<N>>,
+    ) -> BoxFuture<'a, Result<HttpResponse<Vec<u8>>, ProtocolError>> {
         Box::pin(async move {
             let context = request.context();
             let principal = context.principal().ok_or_else(access_denied)?;
@@ -214,7 +223,7 @@ impl<S: VectorGatewayService> Backend<S> {
                 .ok_or_else(|| ProtocolError::validation("request", "Unknown operation route"))?;
             let input = route.parse(Some(context.raw_query()), request.input(), &self.region)?;
             let authorization = self.service.authorize(context, &input).await?;
-            self.service.execute(authorization, input).await
+            self.service.execute_http(authorization, input).await
         })
     }
 }

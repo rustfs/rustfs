@@ -25,11 +25,38 @@ use std::net::SocketAddr;
 pub struct AdminRequest {
     envelope: RequestEnvelope,
     body: Body,
+    console_enabled: bool,
 }
 
 impl AdminRequest {
     pub(crate) fn new(envelope: RequestEnvelope, body: Body) -> Self {
-        Self { envelope, body }
+        Self {
+            envelope,
+            body,
+            console_enabled: false,
+        }
+    }
+
+    pub(crate) fn with_console_enabled(mut self, console_enabled: bool) -> Self {
+        self.console_enabled = console_enabled;
+        self
+    }
+
+    /// Whether the admin route was dispatched by the Console listener.
+    pub(crate) fn console_enabled(&self) -> bool {
+        self.console_enabled
+    }
+
+    /// The console API prefix browser-facing URLs for this request must carry.
+    ///
+    /// The Console listener serves the admin routes behind the configured prefix; the S3
+    /// listener serves them unprefixed.
+    pub(crate) fn console_api_prefix(&self) -> &'static str {
+        if self.console_enabled() {
+            crate::server::console_api_prefix().unwrap_or("")
+        } else {
+            ""
+        }
     }
 
     pub(crate) fn envelope(&self) -> &RequestEnvelope {
@@ -198,6 +225,7 @@ pub(crate) mod test_support {
         region: Option<String>,
         service: Option<String>,
         body: Body,
+        console_enabled: bool,
     }
 
     impl TestRequest {
@@ -215,6 +243,7 @@ pub(crate) mod test_support {
                 region: None,
                 service: None,
                 body: Body::empty(),
+                console_enabled: false,
             }
         }
 
@@ -276,6 +305,11 @@ pub(crate) mod test_support {
             self
         }
 
+        pub(crate) fn console_enabled(mut self, console_enabled: bool) -> Self {
+            self.console_enabled = console_enabled;
+            self
+        }
+
         pub(crate) fn build(self) -> AdminRequest {
             let credentials = self.credentials.map(|credentials| match credentials.session_token() {
                 Some(_) => credentials,
@@ -290,6 +324,7 @@ pub(crate) mod test_support {
                 service: self.service,
             };
             AdminRequest::new(RequestEnvelope::from_parts(head, self.extensions), self.body)
+                .with_console_enabled(self.console_enabled)
         }
     }
 }

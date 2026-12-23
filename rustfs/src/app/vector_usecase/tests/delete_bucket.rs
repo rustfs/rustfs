@@ -58,7 +58,7 @@ fn assert_successful_delete_diagnostics(
     }
 }
 
-fn assert_native_nonempty_diagnostics(
+fn assert_active_index_conflict_diagnostics(
     observer: &CatalogRetirementObservationHandle,
     identity: &BucketHandle,
     instance_id: Uuid,
@@ -67,10 +67,10 @@ fn assert_native_nonempty_diagnostics(
     let snapshot = observer.managed_delete_diagnostics();
     assert_eq!(snapshot["overflow"], false);
     let events = snapshot["events"].as_array().unwrap();
-    assert_eq!(events.len(), expected_invocations * 4, "{snapshot}");
+    assert_eq!(events.len(), expected_invocations * 6, "{snapshot}");
     let binding = json!(VectorBucketBindingV1::from_handle(identity).unwrap());
     let mut invocation_ids = std::collections::BTreeSet::new();
-    for invocation in events.as_chunks::<4>().0 {
+    for invocation in events.as_chunks::<6>().0 {
         let phases = invocation
             .iter()
             .map(|event| event["phase"].as_str().unwrap())
@@ -81,6 +81,8 @@ fn assert_native_nonempty_diagnostics(
                 "CatalogScopeStarted",
                 "CatalogScopeReturned",
                 "ManagedStarted",
+                "CallbackStarted",
+                "CallbackReturned",
                 "ManagedReturned"
             ]
         );
@@ -98,15 +100,17 @@ fn assert_native_nonempty_diagnostics(
                     .is_nil()
             );
         }
-        assert_eq!(invocation[0]["outcome"], Value::Null);
         assert_eq!(invocation[1]["outcome"], json!({"result":"Succeeded"}));
-        assert_eq!(invocation[2]["outcome"], Value::Null);
-        // Native object residue rejects deletion before the Catalog callback is polled.
-        assert_eq!(
-            invocation[3]["outcome"],
-            json!({"result":"Failed","error":{"domain":"Storage","category":"BucketNotEmpty"}}),
-            "{snapshot}"
-        );
+        for index in [4, 5] {
+            assert_eq!(invocation[index]["outcome"]["result"], "Failed", "{snapshot}");
+            assert_eq!(invocation[index]["outcome"]["error"]["domain"], "Storage", "{snapshot}");
+            assert_eq!(invocation[index]["outcome"]["error"]["category"], "Io", "{snapshot}");
+            assert_eq!(
+                invocation[index]["outcome"]["error"]["source"]["source"],
+                json!({"domain":"Catalog","category":"Conflict"}),
+                "{snapshot}"
+            );
+        }
     }
 }
 
@@ -272,7 +276,7 @@ fn vector_bucket_delete_rechecks_current_identity_and_resource_policies() {
 
 #[test]
 #[serial_test::serial]
-fn vector_bucket_delete_rejects_active_and_retained_indexes() {
+fn vector_bucket_delete_rejects_active_index_and_allows_delete_after_last_index_deleted() {
     run_large_stack_test("vector-delete-protected-index", || async {
         let fixture = Fixture::new().await;
         let bucket = format!("vectors-{}", Uuid::new_v4().simple());
@@ -300,7 +304,7 @@ fn vector_bucket_delete_rejects_active_and_retained_indexes() {
             .unwrap();
         let observer = observe_delete(&identity);
         assert_eq!(fixture.execute(delete_request(&bucket)).await.unwrap_err().code(), ErrorCode::Conflict);
-        assert_native_nonempty_diagnostics(&observer, &identity, fixture.app.object_store().id, 1);
+        assert_active_index_conflict_diagnostics(&observer, &identity, fixture.app.object_store().id, 1);
         fixture
             .execute(Request::GetIndex(
                 serde_json::from_value(json!({"vectorBucketName":bucket,"indexName":"index.one"})).unwrap(),
@@ -313,14 +317,34 @@ fn vector_bucket_delete_rejects_active_and_retained_indexes() {
             ))
             .await
             .unwrap();
-        assert_eq!(fixture.execute(delete_request(&bucket)).await.unwrap_err().code(), ErrorCode::Conflict);
-        assert_native_nonempty_diagnostics(&observer, &identity, fixture.app.object_store().id, 2);
-        fixture
-            .execute(Request::GetVectorBucket(
-                serde_json::from_value(json!({"vectorBucketName":bucket})).unwrap(),
-            ))
+        assert!(matches!(
+            fixture.execute(delete_request(&bucket)).await.unwrap(),
+            Response::DeleteVectorBucket(_)
+        ));
+        assert_eq!(
+            fixture
+                .execute(Request::GetVectorBucket(
+                    serde_json::from_value(json!({"vectorBucketName":bucket})).unwrap(),
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::NotFound
+        );
+        create_bucket(&fixture, &bucket).await;
+        let recreated = fixture
+            .service
+            .buckets()
+            .resolve_bucket_handle(
+                BucketKind::Vector,
+                &AccountNamespaceId::try_new(String::new()).unwrap(),
+                &fixture.service.region,
+                &BucketPublicName::try_new(bucket).unwrap(),
+            )
             .await
             .unwrap();
+        assert_ne!(recreated.storage_bucket_id(), identity.storage_bucket_id());
+        assert_ne!(recreated.incarnation(), identity.incarnation());
     });
 }
 
@@ -359,7 +383,7 @@ fn vector_bucket_delete_retains_writer_and_audit_after_waiter_cancellation() {
         .expect("deletion reaches the blocked namespace after acquiring its lifecycle writer");
 
         let buckets = fixture.service.buckets();
-        let mut next_operation = Box::pin(buckets.acquire_bucket_handle_guard(&identity));
+        let mut next_operation = Box::pin(buckets.acquire_active_vector_bucket_guard(&identity));
         assert!(futures::poll!(next_operation.as_mut()).is_pending());
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
@@ -502,6 +526,38 @@ fn vector_bucket_delete_diagnostics_record_direct_callback_drop() {
             ))
             .await
             .unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_delete_records_scanner_maintenance_change() {
+    run_large_stack_test("vector-delete-scanner-maintenance", || async {
+        let fixture = Fixture::new().await;
+        let bucket = format!("vectors-{}", Uuid::new_v4().simple());
+        create_bucket(&fixture, &bucket).await;
+        let identity = fixture
+            .service
+            .buckets()
+            .resolve_bucket_handle(
+                BucketKind::Vector,
+                &AccountNamespaceId::try_new(String::new()).unwrap(),
+                &fixture.service.region,
+                &BucketPublicName::try_new(bucket.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let generation_before = rustfs_scanner::scanner_maintenance_generation();
+        fixture
+            .service
+            .delete_vector_bucket_for_test(&identity)
+            .await
+            .expect("vector bucket delete should succeed");
+        assert!(
+            rustfs_scanner::scanner_maintenance_generation() > generation_before,
+            "deleting a vector bucket must advance scanner maintenance generation"
+        );
     });
 }
 

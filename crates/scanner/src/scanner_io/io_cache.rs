@@ -445,6 +445,7 @@ impl ScannerIOCache for SetDisks {
             digest: scan_plan_digest,
             bucket_coverage_digest,
             checkpoint_coverage_digest,
+            checkpoint_maintenance_coverage_digest,
             checkpoint_coverage_tracks_all_producers,
             local_activity_dirty_usage_generation,
             completed_checkpoint_cycle_floor,
@@ -1330,8 +1331,26 @@ impl ScannerIOCache for SetDisks {
                     } else {
                         None
                     };
+                    let (bucket_has_active_lifecycle, bucket_has_active_replication) =
+                        bucket_has_active_maintenance(watch_store.as_deref(), &bucket.name).await;
+                    let base_checkpoint_coverage_digest = if (bucket_has_active_lifecycle || bucket_has_active_replication)
+                        && let Some(maint_digest) = checkpoint_maintenance_coverage_digest
+                    {
+                        match bucket_usage_watch.as_ref() {
+                            Some(proof) => {
+                                let mut hash = Sha256::new();
+                                hash.update(b"scanner-usage-watch-maintenance-coverage-v1");
+                                hash.update(proof.structure.0);
+                                hash.update(maint_digest.0);
+                                DataUsageScanPlanDigest(hash.finalize().into())
+                            }
+                            None => maint_digest,
+                        }
+                    } else {
+                        bucket_usage_watch.as_ref().map_or(checkpoint_coverage_digest, |proof| proof.structure)
+                    };
                     let checkpoint_work_digest = scanner_bucket_checkpoint_work_digest(
-                        bucket_usage_watch.as_ref().map_or(checkpoint_coverage_digest, |proof| proof.structure),
+                        base_checkpoint_coverage_digest,
                         scan_mode,
                         prefix_scan_scope.as_ref(),
                     );
@@ -1722,6 +1741,7 @@ impl ScannerIOCache for SetDisks {
                             continue;
                         }
                     };
+                    let has_active_lifecycle = cache.info.snapshot_complete && bucket_has_active_lifecycle;
                     let scan_state = current_cache_root_or_prepare_with_generation(
                         &mut cache,
                         &bucket.name,
@@ -1735,6 +1755,7 @@ impl ScannerIOCache for SetDisks {
                             checkpoint_identity,
                             checkpoint_plan_digest: Some(bucket_checkpoint_plan_digest),
                             completed_checkpoint_cycle_floor,
+                            has_active_lifecycle,
                         },
                     );
                     let outcome = match scan_state {

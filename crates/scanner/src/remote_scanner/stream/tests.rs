@@ -605,6 +605,7 @@ async fn remote_worker_rechecks_real_producers_before_persisting_complete_usage(
             checkpoint_identity: Some(identity),
             checkpoint_plan_digest: Some(plan),
             completed_checkpoint_cycle_floor: None,
+            has_active_lifecycle: false,
         },
     );
     crate::scanner_io::bind_usage_watch_to_checkpoint(&mut cache, Some(&proof), plan);
@@ -3037,6 +3038,7 @@ async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_sta
             checkpoint_identity: Some(identity),
             checkpoint_plan_digest: Some(watch_plan),
             completed_checkpoint_cycle_floor: None,
+            has_active_lifecycle: false,
         },
     );
     crate::scanner_io::bind_usage_watch_to_checkpoint(&mut cache, Some(&proof_1), watch_plan);
@@ -3098,6 +3100,7 @@ async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_sta
             checkpoint_identity: Some(identity),
             checkpoint_plan_digest: Some(dirty_plan),
             completed_checkpoint_cycle_floor: None,
+            has_active_lifecycle: false,
         },
     );
     assert_eq!(
@@ -3157,6 +3160,7 @@ async fn remote_mixed_resumed_sweep_preserves_progress_when_watch_returns_to_sta
             checkpoint_identity: Some(identity),
             checkpoint_plan_digest: Some(watch_plan),
             completed_checkpoint_cycle_floor: None,
+            has_active_lifecycle: false,
         },
     );
     assert_eq!(
