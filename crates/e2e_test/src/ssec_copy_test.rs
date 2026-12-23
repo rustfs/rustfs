@@ -16,11 +16,10 @@
 
 use crate::common::{RustFSTestEnvironment, init_logging};
 use aws_sdk_s3::config::interceptors::{BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextRef};
-use aws_sdk_s3::config::{ConfigBag, Credentials, Intercept, Region, RuntimeComponents};
+use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::error::BoxError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, VersioningConfiguration};
-use aws_smithy_http_client::Builder as SmithyHttpClientBuilder;
 use md5::{Digest as Md5Digest, Md5};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -152,7 +151,7 @@ fn invalid_ssec_cases<'a>(correct_key: &'a CustomerKey, wrong_key: &'a CustomerK
 #[tokio::test]
 async fn copy_object_rotates_ssec_key_and_drops_source_encryption_metadata() -> TestResult {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_https().await?;
     env.start_rustfs_server(Vec::new()).await?;
     let client = env.create_s3_client();
     let bucket = "ssec-copy-object";
@@ -295,17 +294,12 @@ async fn copy_object_rotates_ssec_key_and_drops_source_encryption_metadata() -> 
 #[tokio::test]
 async fn multipart_copy_requires_keys_on_every_stage_and_abort_leaves_no_object() -> TestResult {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_https().await?;
     env.start_rustfs_server(Vec::new()).await?;
     let response_headers = ResponseHeaderCapture::default();
-    let credentials = Credentials::new(&env.access_key, &env.secret_key, None, None, "ssec-copy-e2e");
-    let config = aws_sdk_s3::Config::builder()
-        .credentials_provider(credentials)
-        .region(Region::new("us-east-1"))
-        .endpoint_url(&env.url)
-        .force_path_style(true)
-        .behavior_version_latest()
-        .http_client(SmithyHttpClientBuilder::new().build_http())
+    let config = env
+        .s3_config(&env.access_key, &env.secret_key)
+        .to_builder()
         .interceptor(response_headers.clone())
         .build();
     let client = aws_sdk_s3::Client::from_conf(config);

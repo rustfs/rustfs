@@ -404,6 +404,17 @@ async fn every_control_plane_class_answers_as_legacy_and_never_reaches_it() {
             new.1.get(http::header::CONTENT_TYPE),
             String::from_utf8_lossy(&new.2)
         );
+        if *label == "anonymous STS AssumeRole" {
+            // Gateway requires header authentication before looking up credentials.
+            assert_eq!(old.0, StatusCode::BAD_REQUEST);
+            assert_eq!(refusal(&old.2), ("InvalidRequest".to_owned(), "get cred failed".to_owned()));
+            assert_eq!(new.0, StatusCode::FORBIDDEN);
+            assert_eq!(
+                refusal(&new.2),
+                ("AccessDenied".to_owned(), "AssumeRole requires header authentication".to_owned())
+            );
+            continue;
+        }
         if old.0 != new.0 {
             failures.push(format!("{label}: status legacy={} gateway={}", old.0, new.0));
             continue;
