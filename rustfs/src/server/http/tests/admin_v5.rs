@@ -1,0 +1,156 @@
+use super::*;
+use crate::app::storage_api::bucket::{metadata_sys, quota::BucketQuota};
+use crate::app::storage_api::test::set_disk::initialize_quota_ledger_for_test;
+use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST};
+use serde_json::Value;
+
+const AUTHORITY: &str = "localhost:9001";
+const READER: &str = "quota-allowed";
+const CAPABILITIES: &str = "/rustfs/admin/v5/apiCapabilities";
+const ACCOUNT: &str = "/rustfs/admin/v5/account";
+const UNITS: &str = "/rustfs/admin/v5/storageUnits";
+const QUOTA: &str = "/rustfs/admin/v5/buckets/quota-test/quota";
+
+fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), expected: StatusCode) -> Value {
+    assert_eq!(status, expected, "unexpected Admin v5 response: {body:?}");
+    assert_eq!(headers[CONTENT_TYPE], "application/json");
+    assert!(
+        headers[CACHE_CONTROL]
+            .to_str()
+            .expect("cache directive")
+            .split(',')
+            .any(|v| v.trim() == "no-store")
+    );
+    let json: Value = serde_json::from_slice(&body).expect("Admin v5 JSON");
+    if !status.is_success() {
+        let error = &json["error"];
+        assert_eq!(error["code"], status.as_u16());
+        assert!(error["message"].as_str().is_some_and(|s| !s.is_empty()));
+        let info = error["details"]
+            .as_array()
+            .expect("error details")
+            .iter()
+            .find(|d| d["@type"] == "type.googleapis.com/google.rpc.ErrorInfo")
+            .expect("ErrorInfo");
+        assert_eq!(info["domain"], "admin.rustfs.com");
+        assert!(info["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        match status {
+            StatusCode::BAD_REQUEST => assert_eq!(error["status"], "INVALID_ARGUMENT"),
+            StatusCode::UNAUTHORIZED => assert_eq!(error["status"], "UNAUTHENTICATED"),
+            StatusCode::FORBIDDEN => assert_eq!(error["status"], "PERMISSION_DENIED"),
+            StatusCode::NOT_FOUND => assert_eq!(error["status"], "NOT_FOUND"),
+            _ => assert!(error["status"].is_string()),
+        }
+    }
+    json
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-reads", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket("quota-test", false).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).expect("management stack");
+        let get = |key, path, query| answer(edge.clone(), signed(path, query, AUTHORITY, key, USER_SECRET, Signed::Header));
+
+        let capabilities = v5_json(get(READER, CAPABILITIES, "").await, StatusCode::OK);
+        assert_eq!(capabilities["apiVersion"], "v5");
+        assert_eq!(capabilities["name"], "apiCapabilities");
+        let methods = capabilities["methods"].as_array().expect("advertised methods");
+        for method in ["GetApiCapabilities", "GetBucketQuota", "GetAccount", "GetStorageUnits"] {
+            assert!(methods.iter().any(|m| m == method), "missing {method}");
+        }
+        assert_eq!(methods.len(), 4);
+        assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
+
+        let account = v5_json(get(READER, ACCOUNT, "view=BASIC").await, StatusCode::OK);
+        assert_eq!(account["name"], "account");
+        assert_eq!(account["accessKey"], READER);
+        assert_eq!(account["identityType"], "IAM");
+        assert_eq!(account["isAdmin"], false);
+        assert_eq!(account["isOwner"], false);
+        assert!(!account.to_string().contains(USER_SECRET));
+        assert!(account.get("policies").is_none() && account.get("secretKey").is_none());
+        let units = v5_json(get(READER, UNITS, "").await, StatusCode::OK);
+        assert_eq!(units["name"], "storageUnits");
+        assert_eq!(units["mode"], "BINARY");
+        assert_eq!(units["canUpdate"], false);
+        assert!(units["etag"].is_string());
+
+        let unset = v5_json(get(READER, QUOTA, "").await, StatusCode::OK);
+        assert_eq!(unset["name"], "buckets/quota-test/quota");
+        assert_eq!(unset["mode"], "UNLIMITED");
+        assert_eq!(unset["usageState"], "UNKNOWN");
+        assert!(unset.get("limitBytes").is_none() && unset.get("usedBytes").is_none());
+
+        let quota = BucketQuota::new(Some(9_007_199_254_740_993));
+        env.ecstore
+            .update_bucket_metadata_config(
+                "quota-test",
+                rustfs_config::QUOTA_CONFIG_FILE,
+                quota.marshal_msg().expect("quota bytes"),
+            )
+            .await
+            .expect("configure a durable quota");
+        initialize_quota_ledger_for_test(env.ecstore.clone(), "quota-test")
+            .await
+            .expect("measure empty bucket");
+        let full = v5_json(get(READER, QUOTA, "view=FULL").await, StatusCode::OK);
+        assert_eq!(full["mode"], "HARD");
+        assert_eq!(full["limitBytes"], "9007199254740993");
+        assert_eq!(full["usageState"], "MEASURED");
+        assert_eq!(full["usedBytes"], "0");
+        assert_ne!(full["etag"], unset["etag"]);
+        let projection = v5_json(get("quota-writer", QUOTA, "view=CONFIG").await, StatusCode::OK);
+        assert_eq!(projection["etag"], full["etag"]);
+        assert_eq!(projection["limitBytes"], full["limitBytes"]);
+        assert_eq!(projection["usageState"], "UNKNOWN");
+        assert!(projection.get("usedBytes").is_none());
+
+        for (key, path, query, expected) in [
+            ("quota-denied", QUOTA, "", StatusCode::FORBIDDEN),
+            ("info-no-policy", QUOTA, "", StatusCode::FORBIDDEN),
+            (READER, QUOTA, "view=CONFIG", StatusCode::FORBIDDEN),
+            ("quota-writer", QUOTA, "", StatusCode::FORBIDDEN),
+            (READER, "/rustfs/admin/v5/buckets/missing/quota", "", StatusCode::NOT_FOUND),
+            ("quota-denied", "/rustfs/admin/v5/buckets/missing/quota", "", StatusCode::FORBIDDEN),
+            (READER, QUOTA, "view=OTHER", StatusCode::BAD_REQUEST),
+            (READER, ACCOUNT, "accessKey=other", StatusCode::BAD_REQUEST),
+            (READER, CAPABILITIES, "debug=1", StatusCode::BAD_REQUEST),
+            (READER, UNITS, "mode=BINARY", StatusCode::BAD_REQUEST),
+            (READER, "/rustfs/admin/v5/unknown", "", StatusCode::NOT_FOUND),
+        ] {
+            v5_json(get(key, path, query).await, expected);
+        }
+        for request in [
+            signed(CAPABILITIES, "", AUTHORITY, READER, "wrong-secret", Signed::Header),
+            signed(CAPABILITIES, "", AUTHORITY, READER, USER_SECRET, Signed::Query),
+            HttpRequest::builder()
+                .uri(CAPABILITIES)
+                .header(HOST, AUTHORITY)
+                .body(Empty::new())
+                .expect("unsigned request"),
+        ] {
+            v5_json(answer(edge.clone(), request).await, StatusCode::UNAUTHORIZED);
+        }
+        let headers = HeaderMap::from_iter([(HOST, HeaderValue::from_static(AUTHORITY))]);
+        let patch = signed_request_with_headers(Signed::Header, Method::PATCH, QUOTA, "", ROOT, ROOT_SECRET, headers);
+        v5_json(answer(edge.clone(), patch).await, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(v5_json(get(READER, QUOTA, "").await, StatusCode::OK), full);
+
+        let old = "/rustfs/admin/v3/quota/quota-test";
+        let (status, _, body) = get(READER, old, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let legacy: Value = serde_json::from_slice(&body).expect("legacy JSON");
+        assert_eq!(legacy["quota"], 9_007_199_254_740_993_u64);
+        assert_eq!(legacy["size"], 0);
+        assert!(legacy.get("etag").is_none());
+        let (status, _, body) = get("quota-denied", old, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(refusal(&body).0, "AccessDenied");
+    });
+}
