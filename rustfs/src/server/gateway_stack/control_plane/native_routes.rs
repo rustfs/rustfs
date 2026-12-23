@@ -71,6 +71,10 @@ native_routes!(
     get_v4_heal_mrf_cluster::GetV4HealMrfCluster,
     get_v4_heal_mrf_cluster_responsibilities::GetV4HealMrfClusterResponsibilities,
     get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::GetV4HealMrfClusterResponsibilitiesByNodeIdById,
+    get_v5_account::GetV5Account,
+    get_v5_api_capabilities::GetV5ApiCapabilities,
+    get_v5_buckets_by_bucket_quota::GetV5BucketsByBucketQuota,
+    get_v5_storage_units::GetV5StorageUnits,
     post_v3_pools_config_check::PostV3PoolsConfigCheck,
     post_v3_pools_maintenance_enter::PostV3PoolsMaintenanceEnter,
     post_v3_pools_maintenance_exit::PostV3PoolsMaintenanceExit,
@@ -130,7 +134,7 @@ mod tests {
             ],
             "unexpected routes on the control-plane catch-all"
         );
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 14);
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 18);
         assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 19);
         assert_eq!(ROWS.len() + deferred.len(), added.len());
 
@@ -162,8 +166,10 @@ mod tests {
                     .iter()
                     .any(|shadow| shadow.winner == record.operation && shadow.shadowed == NAME)
             );
-            assert_eq!(op.entries().len(), 2);
-            for (entry, path) in op.entries().iter().zip([record.path, record.alias.expect("MinIO alias")]) {
+            let v5 = record.path.starts_with("/rustfs/admin/v5/");
+            assert_eq!(record.alias.is_none(), v5, "{}", record.path);
+            assert_eq!(op.entries().len(), if v5 { 1 } else { 2 });
+            for (entry, path) in op.entries().iter().zip(std::iter::once(record.path).chain(record.alias)) {
                 let path = path
                     .split('/')
                     .map(|segment| if segment.starts_with('{') { "example" } else { segment })

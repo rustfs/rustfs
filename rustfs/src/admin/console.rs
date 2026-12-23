@@ -54,11 +54,14 @@ use tower_http::trace::TraceLayer;
 use tracing::{Span, debug, error, info, instrument, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+/// An isolated management listener serves only the exported routes and files.
+#[derive(Clone, Copy)]
+pub(crate) struct ExportedConsoleRoutes;
+
 /// Static file handler
 ///
 /// Serves static files embedded in the binary via `rustfs-console-assets`.
-/// If the requested file is not found, it serves index.html as a fallback.
-/// If index.html is also not found, it returns a 404 Not Found response.
+/// Only the original Console listener retains the root index fallback.
 ///
 /// # Arguments:
 /// - `uri`: The request URI.
@@ -66,12 +69,19 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// # Returns:
 /// - An `impl IntoResponse` containing the static file content or a 404 response.
 ///
-async fn static_handler(uri: Uri) -> impl IntoResponse {
+async fn static_handler(uri: Uri, exported: Option<axum::Extension<ExportedConsoleRoutes>>) -> impl IntoResponse {
+    // Nested fallbacks receive different paths for the mount point and its
+    // trailing-slash form. Resolve both against the same exported directory.
+    let path = uri
+        .path()
+        .strip_prefix(console_prefix())
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        .unwrap_or(uri.path());
     // The management listener owns these aliases even when probes or the UI are disabled.
-    if matches!(uri.path(), HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH | HEALTH_READY_PATH) {
+    if matches!(path, HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH | HEALTH_READY_PATH) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let mut path = uri.path().trim_start_matches('/');
+    let mut path = path.trim_start_matches('/');
     if path.is_empty() {
         path = "index.html"
     }
@@ -103,7 +113,11 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
             .unwrap();
     }
 
-    // SPA fallback: serve root index.html for client-side routing
+    if exported.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    // SPA fallback for legacy clients.
     if let Some(data) = rustfs_console_assets::get("index.html") {
         let mime_type = from_path("index.html").first_or_octet_stream();
         Response::builder()
@@ -616,7 +630,6 @@ fn setup_console_middleware_stack(
         .route(FAVICON_PATH, get(static_handler))
         .route(&format!("{console_prefix}{LICENSE}"), get(license_handler))
         .route(&format!("{console_prefix}{VERSION}"), get(version_handler))
-        .nest(console_prefix, Router::new().fallback_service(get(static_handler)))
         .fallback_service(get(static_handler));
 
     // Add comprehensive middleware layers using tower-http features
@@ -791,6 +804,35 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
     use tracing_subscriber::{Registry, layer::SubscriberExt};
+
+    #[tokio::test]
+    async fn management_console_serves_exported_files_without_masking_missing_routes() {
+        let legacy = make_console_server();
+        let management = legacy.clone().layer(axum::Extension(ExportedConsoleRoutes));
+        for (path, expected) in [
+            ("", StatusCode::OK),
+            ("/", StatusCode::OK),
+            ("/index.html", StatusCode::OK),
+            ("/route-fixture.txt", StatusCode::OK),
+            ("/_next/static/missing.js", StatusCode::NOT_FOUND),
+            ("/unknown-page/", StatusCode::NOT_FOUND),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("{}{path}", console_prefix()))
+                    .body(Body::empty())
+                    .unwrap();
+                let response = management.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), expected, "management {path}");
+            }
+        }
+        let request = Request::builder()
+            .uri(format!("{}/unknown-page/", console_prefix()))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(legacy.oneshot(request).await.unwrap().status(), StatusCode::OK);
+    }
 
     #[derive(Clone, Default)]
     struct SharedWriter {

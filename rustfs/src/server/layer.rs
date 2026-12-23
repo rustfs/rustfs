@@ -16,17 +16,17 @@ use super::health::HealthResponseParts;
 use super::runtime_sources;
 use crate::admin::console::is_console_path;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
-use crate::server::{ListenerRole, RemoteAddr};
 use crate::server::cors;
 use crate::server::hybrid::{HybridBody, is_grpc_request};
 use crate::server::rate_limit::virtual_host_bucket;
 use crate::server::{
     ADMIN_PREFIX, ApiPathMatch, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HealthProbe, MINIO_ADMIN_PREFIX,
     MINIO_HEALTH_CLUSTER_PATH, MINIO_HEALTH_CLUSTER_READ_PATH, MINIO_HEALTH_LIVE_PATH, MINIO_HEALTH_READY_PATH, PROFILE_CPU_PATH,
-    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness,
+    PROFILE_MEMORY_PATH, RPC_PREFIX, VERSION, active_http_requests, build_health_response_parts, collect_probe_readiness,
     console_api_prefix, console_prefix, has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit,
     kms_ready_from_probe, strip_console_api_prefix,
 };
+use crate::server::{ListenerRole, RemoteAddr};
 use crate::shared_types::ReadinessDegradedReason;
 use crate::storage_api::server::layer::apply_cors_headers;
 #[cfg(feature = "diagnostic-local-batch")]
@@ -332,7 +332,11 @@ pub(crate) struct ListenerBoundaryLayer {
 
 impl ListenerBoundaryLayer {
     pub(crate) fn new(role: ListenerRole, legacy_on_s3: Option<bool>, console: bool) -> Self {
-        Self { role, legacy_on_s3, console }
+        Self {
+            role,
+            legacy_on_s3,
+            console,
+        }
     }
 
     fn permits<B>(&self, request: &HttpRequest<B>) -> bool {
@@ -349,9 +353,15 @@ impl ListenerBoundaryLayer {
             if !admin {
                 return !profile || legacy;
             }
-            let suffix = path.strip_prefix(ADMIN_PREFIX).or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX)).unwrap_or_default();
-            return legacy && (has_path_prefix(suffix, "/v3") || has_path_prefix(suffix, "/v4")
-                || has_path_prefix(suffix, "/debug") || matches!(suffix, "/export-bucket-metadata" | "/import-bucket-metadata"));
+            let suffix = path
+                .strip_prefix(ADMIN_PREFIX)
+                .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
+                .unwrap_or_default();
+            return legacy
+                && (has_path_prefix(suffix, "/v3")
+                    || has_path_prefix(suffix, "/v4")
+                    || has_path_prefix(suffix, "/debug")
+                    || matches!(suffix, "/export-bucket-metadata" | "/import-bucket-metadata"));
         }
 
         if is_grpc_request(request)
@@ -365,12 +375,20 @@ impl ListenerBoundaryLayer {
         }
         if admin {
             return !(v5 && has_path_prefix(path, MINIO_ADMIN_PREFIX))
-                && !has_path_prefix(path, "/rustfs/admin/auth") && !has_path_prefix(path, "/minio/admin/auth");
+                && !has_path_prefix(path, "/rustfs/admin/auth")
+                && !has_path_prefix(path, "/minio/admin/auth");
         }
-        profile || management_probe(path).is_some() || (self.console
-            && matches!(*request.method(), Method::GET | Method::HEAD)
-            && !crate::auth::has_s3_signature_markers(request.headers(), request.uri().query())
-            && (is_console_path(path) || is_console_redirect_request(request)))
+        // The embedded Console signs its version request. Keep this exception
+        // on the exact endpoint, separate from static assets and S3 URLs.
+        if self.console && path.strip_prefix(console_prefix()) == Some(VERSION) && request.uri().query().is_none() {
+            return matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        }
+        profile
+            || management_probe(path).is_some()
+            || (self.console
+                && matches!(*request.method(), Method::GET | Method::HEAD)
+                && !crate::auth::has_s3_signature_markers(request.headers(), request.uri().query())
+                && (is_console_path(path) || is_console_redirect_request(request)))
     }
 }
 
@@ -388,11 +406,17 @@ pub(crate) struct ListenerBoundaryService<S> {
     boundary: ListenerBoundaryLayer,
 }
 
-impl<S, ReqBody, ResBody> Service<HttpRequest<ReqBody>> for ListenerBoundaryService<S>
+type BoundaryBody = tower_http::body::UnsyncBoxBody<Bytes, tower::BoxError>;
+
+fn boundary_body(bytes: Bytes) -> BoundaryBody {
+    use http_body_util::{BodyExt as _, Full};
+    BoundaryBody::new(Full::new(bytes).map_err(|never| -> tower::BoxError { match never {} }))
+}
+
+impl<S, ReqBody> Service<HttpRequest<ReqBody>> for ListenerBoundaryService<S>
 where
-    S: Service<HttpRequest<ReqBody>, Response = Response<ResBody>>,
+    S: Service<HttpRequest<ReqBody>, Response = Response<BoundaryBody>>,
     S::Future: Send + 'static,
-    ResBody: Default + From<Bytes>,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -410,14 +434,20 @@ where
         if !permitted || (v5 && token) {
             let http1 = request.version() < http::Version::HTTP_2;
             return Either::Right(Box::pin(async move {
-                let mut response = Response::new(ResBody::default());
+                let mut response = Response::new(BoundaryBody::default());
                 *response.status_mut() = StatusCode::NOT_FOUND;
                 if v5 {
-                    let status = if permitted { StatusCode::UNAUTHORIZED } else { StatusCode::NOT_FOUND };
-                    crate::admin::handlers::admin_v5::write_error(&mut response, status, head);
+                    let status = if permitted {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::NOT_FOUND
+                    };
+                    crate::admin::handlers::admin_v5::write_error(&mut response, status, head, boundary_body);
                 }
                 if http1 {
-                    response.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                    response
+                        .headers_mut()
+                        .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                 }
                 Ok(response)
             }));
@@ -429,8 +459,13 @@ where
         Either::Right(Box::pin(async move {
             let mut response = future.await?;
             let status = response.status();
-            if !status.is_success() && !response.headers().get(http::header::CONTENT_TYPE).is_some_and(|v| v == "application/json") {
-                crate::admin::handlers::admin_v5::write_error(&mut response, status, head);
+            if !status.is_success()
+                && !response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .is_some_and(|v| v == "application/json")
+            {
+                crate::admin::handlers::admin_v5::write_error(&mut response, status, head, boundary_body);
             }
             Ok(response)
         }))
@@ -1752,6 +1787,7 @@ where
 #[derive(Clone)]
 pub struct ConditionalCorsLayer {
     cors_origins: Option<String>,
+    management: bool,
     /// Port-stripped `RUSTFS_SERVER_DOMAINS` hosts, used to resolve the bucket
     /// of virtual-hosted-style requests. Empty when virtual hosting is off.
     vh_domain_hosts: Arc<[String]>,
@@ -1759,9 +1795,18 @@ pub struct ConditionalCorsLayer {
 
 impl ConditionalCorsLayer {
     pub fn new() -> Self {
-        let cors_origins = get_env_opt_str(rustfs_config::ENV_CORS_ALLOWED_ORIGINS).filter(|s| !s.is_empty());
+        Self::for_listener(false)
+    }
+
+    pub(crate) fn for_listener(management: bool) -> Self {
+        let variable = if management {
+            rustfs_config::ENV_CONSOLE_CORS_ALLOWED_ORIGINS
+        } else {
+            rustfs_config::ENV_CORS_ALLOWED_ORIGINS
+        };
         Self {
-            cors_origins,
+            cors_origins: get_env_opt_str(variable).filter(|s| !s.is_empty()),
+            management,
             vh_domain_hosts: Arc::default(),
         }
     }
@@ -1801,6 +1846,7 @@ enum GlobalCorsPolicy {
     Disabled,
     Any,
     Origins(Box<[HeaderValue]>),
+    Management(Box<[HeaderValue]>),
 }
 
 impl GlobalCorsPolicy {
@@ -1821,6 +1867,22 @@ impl GlobalCorsPolicy {
         Self::Origins(origins)
     }
 
+    fn management(config: Option<&str>) -> Self {
+        // A data-plane wildcard or the static site's "*" must not publish
+        // signed management APIs to arbitrary browser origins.
+        let origins = config
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| {
+                url::Url::parse(origin)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == *origin)
+            })
+            .filter_map(|origin| HeaderValue::from_str(origin).ok())
+            .collect();
+        Self::Management(origins)
+    }
+
     fn apply(&self, origin: Option<&HeaderValue>, response_headers: &mut HeaderMap) {
         let Some(origin) = origin.filter(|origin| origin.to_str().is_ok()) else {
             return;
@@ -1828,15 +1890,20 @@ impl GlobalCorsPolicy {
         let (allow_origin, allow_credentials) = match self {
             Self::Any => (HeaderValue::from_static("*"), false),
             Self::Origins(origins) if origins.contains(origin) => (origin.clone(), true),
-            Self::Disabled | Self::Origins(_) => return,
+            Self::Management(origins) if origins.contains(origin) => (origin.clone(), false),
+            Self::Disabled | Self::Origins(_) | Self::Management(_) => return,
         };
-
+        let (methods, headers) = if matches!(self, Self::Management(_)) {
+            (
+                "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+                "Authorization, Content-Type, If-Match, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token, X-Request-Id",
+            )
+        } else {
+            ("GET, POST, PUT, DELETE, OPTIONS, HEAD", "*")
+        };
         response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
-        response_headers.insert(
-            cors::response::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS, HEAD"),
-        );
-        response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+        response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(methods));
+        response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(headers));
         response_headers.insert(
             cors::response::ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static("x-request-id, x-amz-request-id, content-type, content-length, etag"),
@@ -1860,7 +1927,11 @@ impl<S> Layer<S> for ConditionalCorsLayer {
     fn layer(&self, inner: S) -> Self::Service {
         ConditionalCorsService {
             inner,
-            global_policy: Arc::new(GlobalCorsPolicy::parse(self.cors_origins.as_deref())),
+            global_policy: Arc::new(if self.management {
+                GlobalCorsPolicy::management(self.cors_origins.as_deref())
+            } else {
+                GlobalCorsPolicy::parse(self.cors_origins.as_deref())
+            }),
             vh_domain_hosts: self.vh_domain_hosts.clone(),
         }
     }
@@ -2001,7 +2072,8 @@ where
         let uri = req.uri().clone();
         let method = req.method().clone();
         let cors_request = cors::CorsRequest::from_headers(req.headers());
-        let is_s3 = ConditionalCorsLayer::is_s3_path(uri.path()) || is_health_bucket_request(&method, &uri, req.headers());
+        let is_s3 = !matches!(global_policy.as_ref(), GlobalCorsPolicy::Management(_))
+            && (ConditionalCorsLayer::is_s3_path(uri.path()) || is_health_bucket_request(&method, &uri, req.headers()));
         // A virtual-hosted-style request carries its bucket in the host, so its
         // path is the object key (or `/` for a bucket-level request).
         let vh_bucket = virtual_host_bucket(&req, &self.vh_domain_hosts).map(str::to_owned);
@@ -2615,22 +2687,59 @@ pub(in crate::server) mod tests {
             ("GET", "/health/ready", [true; 4]),
             ("GET", "/rustfs/admin/v3/info?lambdaArn=x", [false, true, false, false]),
         ] {
-            let request = Request::builder().method(method).uri(path)
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("host", "elsewhere:9000")
                 .header("origin", "https://elsewhere:9001")
                 .header("x-forwarded-host", "elsewhere:9001")
-                .body(()).unwrap();
-            assert_eq!([data, compat, management, bundled].map(|layer| layer.permits(&request)), expected, "{method} {path}");
+                .body(())
+                .unwrap();
+            assert_eq!(
+                [data, compat, management, bundled].map(|layer| layer.permits(&request)),
+                expected,
+                "{method} {path}"
+            );
         }
-        let page = Request::builder().uri(format!("{}/buckets", console_prefix())).body(()).unwrap();
+        let page = Request::builder()
+            .uri(format!("{}/buckets", console_prefix()))
+            .body(())
+            .unwrap();
         assert!(bundled.permits(&page));
         assert!(!management.permits(&page));
-        let grpc = Request::builder().uri("/rustfs/admin/v5/account").version(http::Version::HTTP_2)
-            .header("content-type", "application/grpc").body(()).unwrap();
+        for (method, suffix, allowed) in [
+            ("GET", "/version", true),
+            ("HEAD", "/version", true),
+            ("OPTIONS", "/version", true),
+            ("POST", "/version", false),
+            ("GET", "/version?key=item", false),
+            ("GET", "/version/other", false),
+            ("GET", "/index.html", false),
+        ] {
+            let signed = Request::builder()
+                .method(method)
+                .uri(format!("{}{suffix}", console_prefix()))
+                .header("authorization", "AWS4-HMAC-SHA256 Credential=key/20261223/us-east-1/s3/aws4_request")
+                .body(())
+                .unwrap();
+            assert_eq!(bundled.permits(&signed), allowed, "{method} {suffix}");
+            assert!(!management.permits(&signed));
+        }
+        let grpc = Request::builder()
+            .uri("/rustfs/admin/v5/account")
+            .version(http::Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
         assert!(!management.permits(&grpc));
-        let alternate = Request::builder().uri("/rustfs/admin/v3/info")
-            .header("authorization", "AWS4-HMAC-SHA256 Credential=key/20261223/us-east-1/s3vectors/aws4_request, SignedHeaders=host, Signature=abc")
-            .body(()).unwrap();
+        let alternate = Request::builder()
+            .uri("/rustfs/admin/v3/info")
+            .header(
+                "authorization",
+                "AWS4-HMAC-SHA256 Credential=key/20261223/us-east-1/s3vectors/aws4_request, SignedHeaders=host, Signature=abc",
+            )
+            .body(())
+            .unwrap();
         assert!(!management.permits(&alternate));
     }
 
@@ -2648,7 +2757,7 @@ pub(in crate::server) mod tests {
             let handler_calls = Arc::clone(&calls);
             let inner = tower::service_fn(move |_: Request<()>| {
                 handler_calls.fetch_add(1, Ordering::Relaxed);
-                ready(Ok::<_, Infallible>(Response::new(Full::<Bytes>::default())))
+                ready(Ok::<_, Infallible>(Response::new(BoundaryBody::default())))
             });
             let request = Request::builder().uri(path).header("accept", "text/html").body(()).unwrap();
             let response = layer.layer(inner).oneshot(request).await.unwrap();
@@ -4316,6 +4425,7 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     async fn conditional_cors_reuses_policy_captured_when_layered() {
         let mut layer = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("https://allowed.example".to_owned()),
             vh_domain_hosts: Arc::default(),
         };
@@ -4369,8 +4479,55 @@ pub(in crate::server) mod tests {
     }
 
     #[tokio::test]
+    async fn management_cors_grants_only_explicit_origins_for_signed_requests() {
+        let allowed = "https://console.example";
+        let mut service = ConditionalCorsLayer {
+            cors_origins: Some(format!("*, null, {allowed}, https://other.example:9443")),
+            management: true,
+            vh_domain_hosts: Arc::default(),
+        }
+        .layer(CorsOkService);
+        for (origin, grant) in [
+            (allowed, true),
+            ("https://other.example:9443", true),
+            ("https://other.example", false),
+            ("https://console.example.invalid", false),
+            ("null", false),
+        ] {
+            for method in [Method::OPTIONS, Method::GET] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri("/rustfs/admin/v5/apiCapabilities")
+                    .header("origin", origin)
+                    .header("access-control-request-method", "GET")
+                    .header(
+                        "access-control-request-headers",
+                        "authorization,x-amz-date,x-amz-content-sha256,x-amz-security-token",
+                    )
+                    .body(())
+                    .unwrap();
+                let response = service.call(request).await.unwrap();
+                let headers = response.headers();
+                assert_eq!(
+                    headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+                    grant.then_some(origin)
+                );
+                if grant {
+                    let names = headers["access-control-allow-headers"].to_str().unwrap().to_ascii_lowercase();
+                    for name in ["authorization", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token"] {
+                        assert!(names.split(", ").any(|entry| entry == name));
+                    }
+                    assert!(headers["access-control-allow-methods"].to_str().unwrap().contains("PATCH"));
+                    assert!(!headers.contains_key("access-control-allow-credentials"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn conditional_cors_passthrough_without_origin() {
         let layer = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("*".to_string()),
             vh_domain_hosts: Arc::default(),
         };
@@ -4391,6 +4548,7 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     async fn conditional_cors_applies_origin_headers() {
         let layer = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("*".to_string()),
             vh_domain_hosts: Arc::default(),
         };
@@ -5300,6 +5458,7 @@ pub(in crate::server) mod tests {
     async fn conditional_cors_calls_the_ready_non_clone_service() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut service = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("https://allowed.example".to_owned()),
             vh_domain_hosts: Arc::default(),
         }
@@ -5338,6 +5497,7 @@ pub(in crate::server) mod tests {
     async fn conditional_cors_options_preserves_inner_readiness_without_calling_it() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut service = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("https://allowed.example".to_owned()),
             vh_domain_hosts: Arc::default(),
         }
@@ -5376,6 +5536,7 @@ pub(in crate::server) mod tests {
                     async move { receiver.await.expect("controlled response") }
                 });
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: Some("https://allowed.example".to_owned()),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5436,6 +5597,7 @@ pub(in crate::server) mod tests {
                     async move { Ok::<_, Infallible>(receiver.await.expect("controlled response")) }
                 });
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: Some("https://allowed.example".to_owned()),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5518,6 +5680,7 @@ pub(in crate::server) mod tests {
                             )
                         });
                         let mut service = ConditionalCorsLayer {
+                            management: false,
                             cors_origins: config.map(str::to_owned),
                             vh_domain_hosts: Arc::default(),
                         }
@@ -5584,6 +5747,7 @@ pub(in crate::server) mod tests {
                     ready(Ok::<_, Infallible>(response))
                 });
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: Some("https://allowed.example".to_owned()),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5649,6 +5813,7 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     async fn malformed_s3_preflights_cannot_use_the_global_cors_fallback() {
         let mut service = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("*".to_owned()),
             vh_domain_hosts: Arc::default(),
         }
@@ -5698,6 +5863,7 @@ pub(in crate::server) mod tests {
                 ] {
                     for requested_method in [None, Some("GET")] {
                         let mut service = ConditionalCorsLayer {
+                            management: false,
                             cors_origins: config.map(str::to_owned),
                             vh_domain_hosts: Arc::default(),
                         }
@@ -5761,6 +5927,7 @@ pub(in crate::server) mod tests {
         for config in [None, Some("*"), Some("https://allowed.example")] {
             for origin in [None, Some("https://allowed.example"), Some("https://denied.example")] {
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: config.map(str::to_owned),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5796,6 +5963,7 @@ pub(in crate::server) mod tests {
                             Ok::<_, Infallible>(response)
                         });
                         let mut service = ConditionalCorsLayer {
+                            management: false,
                             cors_origins: config.map(str::to_owned),
                             vh_domain_hosts: Arc::default(),
                         }
@@ -5901,6 +6069,7 @@ pub(in crate::server) mod tests {
                     .expect("persist cache variant CORS rule");
             }
             let mut service = ConditionalCorsLayer {
+                management: false,
                 cors_origins: Some("*".to_owned()),
                 vh_domain_hosts: Arc::default(),
             }
@@ -6043,6 +6212,7 @@ pub(in crate::server) mod tests {
                     .expect("persist distinct bucket CORS rules");
             }
             let layer = ConditionalCorsLayer {
+                management: false,
                 cors_origins: Some("*".to_owned()),
                 vh_domain_hosts: Arc::from(["s3.example".to_owned(), "website.example".to_owned()]),
             };

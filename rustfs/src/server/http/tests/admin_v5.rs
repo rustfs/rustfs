@@ -126,6 +126,11 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         ] {
             v5_json(get(key, path, query).await, expected);
         }
+        for query in ["view=FULL&view=CONFIG", "view=FULL&%76iew=FULL"] {
+            let mut request = signed(QUOTA, "view=FULL", AUTHORITY, READER, USER_SECRET, Signed::Header);
+            *request.uri_mut() = format!("{QUOTA}?{query}").parse().expect("duplicate view URI");
+            v5_json(answer(edge.clone(), request).await, StatusCode::BAD_REQUEST);
+        }
         for request in [
             signed(CAPABILITIES, "", AUTHORITY, READER, "wrong-secret", Signed::Header),
             signed(CAPABILITIES, "", AUTHORITY, READER, USER_SECRET, Signed::Query),

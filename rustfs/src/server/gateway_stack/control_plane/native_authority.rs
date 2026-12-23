@@ -41,9 +41,16 @@ pub(super) async fn authorize(
         .identity
         .filter(|identity| context.auth_scheme() == AuthSchemeRef::SigV4Header && identity.origin() == IdentityOrigin::AccessKey)
         .ok_or_else(|| s3_error!(AccessDenied, "header-signed admin identity required"))?;
-    if request.operation == ops::get_v3_storage_units::NAME {
-        // GET is bodyless. The handler performs the single scoped IAM check
-        // and derives the optional update capability from that caller.
+    if matches!(
+        request.operation,
+        ops::get_v3_storage_units::NAME
+            | ops::get_v5_account::NAME
+            | ops::get_v5_api_capabilities::NAME
+            | ops::get_v5_buckets_by_bucket_quota::NAME
+            | ops::get_v5_storage_units::NAME
+    ) {
+        // Bodyless reads authenticate and evaluate policy in the serving
+        // instance. The quota handler selects the action by view and bucket.
         permission(request)?;
         return Ok(());
     }
@@ -114,6 +121,7 @@ pub(super) async fn authorize(
 enum Permission<'a> {
     Caller,
     StorageUnitsRead,
+    BucketQuotaRead,
     HourlyLifecycle,
     ReplicaRepair,
     Admin { action: Action, bucket: Option<&'a str> },
@@ -161,6 +169,42 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             return Ok(Permission::Caller);
         }
         return Err(s3_error!(AccessDenied, "permission queries require the caller subject"));
+    }
+    let v5_caller = match request.operation {
+        ops::get_v5_account::NAME => Some(ops::get_v5_account::AUTH.action),
+        ops::get_v5_api_capabilities::NAME => Some(ops::get_v5_api_capabilities::AUTH.action),
+        ops::get_v5_storage_units::NAME => Some(ops::get_v5_storage_units::AUTH.action),
+        _ => None,
+    };
+    if let Some(action) = v5_caller {
+        if request.action == action
+            && request.resource == ResourceShape::Service
+            && matches!(request.subject, Some(Subject::Caller))
+            && request.bucket.is_none()
+            && request.route_bucket.is_none()
+            && request.key.is_none()
+            && request.route_key.is_none()
+            && request.version_id.is_none()
+            && request.copy_source_identity.is_none()
+        {
+            return Ok(Permission::Caller);
+        }
+        return Err(s3_error!(AccessDenied, "v5 service reads require the caller subject"));
+    }
+    if request.operation == ops::get_v5_buckets_by_bucket_quota::NAME {
+        if request.action == ops::get_v5_buckets_by_bucket_quota::AUTH.action
+            && request.resource == ResourceShape::Bucket
+            && request.bucket.is_some()
+            && request.route_bucket == request.bucket
+            && request.subject.is_none()
+            && request.key.is_none()
+            && request.route_key.is_none()
+            && request.version_id.is_none()
+            && request.copy_source_identity.is_none()
+        {
+            return Ok(Permission::BucketQuotaRead);
+        }
+        return Err(s3_error!(AccessDenied, "unexpected quota read authorization requirement"));
     }
     let lifecycle_action = match request.operation {
         ops::get_v4_buckets_by_bucket_lifecycle_hourly::NAME => Some("s3:GetLifecycleConfiguration"),
@@ -268,6 +312,35 @@ mod tests {
             target_origin: TargetOrigin::Path,
             subject: None,
         }
+    }
+
+    #[test]
+    fn v5_reads_bind_the_declared_subject_and_quota_bucket() {
+        use ops::{
+            get_v5_account as account, get_v5_api_capabilities as discovery, get_v5_buckets_by_bucket_quota as quota,
+            get_v5_storage_units as units,
+        };
+
+        let bucket = BucketName::new("photos").unwrap();
+        for (name, auth) in [
+            (account::NAME, account::AUTH),
+            (discovery::NAME, discovery::AUTH),
+            (units::NAME, units::AUTH),
+        ] {
+            let mut read = route(name, auth, None);
+            assert!(permission(&read).is_err());
+            read.subject = Some(&Subject::Caller);
+            assert_eq!(permission(&read).unwrap(), Permission::Caller);
+            read.route_bucket = Some(&bucket);
+            assert!(permission(&read).is_err());
+        }
+
+        let mut read = route(quota::NAME, quota::AUTH, Some(&bucket));
+        assert_eq!(permission(&read).unwrap(), Permission::BucketQuotaRead);
+        let other = BucketName::new("other-bucket").unwrap();
+        read.route_bucket = Some(&other);
+        assert!(permission(&read).is_err());
+        assert!(permission(&route(quota::NAME, quota::AUTH, None)).is_err());
     }
 
     #[test]

@@ -86,6 +86,24 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The handler already encoded any IAM denial in JSON. At this edge a
+/// rejected signature or expired session still has a gateway S3 error.
+fn v5_gateway_status<B>(response: &Response<B>) -> http::StatusCode {
+    use http::StatusCode;
+    let code = response
+        .extensions()
+        .get::<rustfs_gateway::S3Error>()
+        .and_then(|error| error.code());
+    // The canonicalizer also uses AuthorizationHeaderMalformed for duplicate
+    // query names. Keep its 400 so a bad request cannot expire a valid session.
+    match response.status() {
+        _ if code == Some(&rustfs_gateway::ErrorCode::EXPIRED_TOKEN) => StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN => StatusCode::UNAUTHORIZED,
+        StatusCode::NOT_IMPLEMENTED => StatusCode::NOT_FOUND,
+        status => status,
+    }
+}
+
 /// What the assembly takes from the server it is built for.
 #[derive(Clone)]
 pub(crate) struct GatewayAssembly {
@@ -414,6 +432,14 @@ impl GatewayStack {
         // `Connection` is an HTTP/1 header; HTTP/2 and HTTP/3 forbid it and end only the stream.
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
+        let v5 = self.control_plane && crate::admin::route_table::is_admin_v5_path(request.uri().path());
+        // The four read-only methods have no payload. A body-discarding codec
+        // must never turn a request with data into a successful signed read.
+        let v5_body = v5
+            && request.method() == http::Method::GET
+            && (request.headers().contains_key(http::header::TRANSFER_ENCODING)
+                || request.headers().get(http::header::CONTENT_LENGTH).is_some_and(|v| v != "0")
+                || (!request.body().is_end_stream() && request.body().size_hint().exact() != Some(0)));
         let service = match self.object_lambda_fallback.as_ref() {
             Some(fallback) if crate::admin::router::object_lambda_target(request.method(), request.uri()).is_some() => {
                 fallback.clone()
@@ -421,6 +447,21 @@ impl GatewayStack {
             _ => self.service.clone(),
         };
         async move {
+            if v5 && (!valid || unsigned_extension_refusal.is_some() || v5_body) {
+                let status = if v5_body {
+                    http::StatusCode::BAD_REQUEST
+                } else {
+                    http::StatusCode::UNAUTHORIZED
+                };
+                let mut response = Response::new(rustfs_gateway::Body::empty());
+                crate::admin::handlers::admin_v5::write_error(&mut response, status, is_head, rustfs_gateway::Body::from_bytes);
+                if http1 {
+                    response
+                        .headers_mut()
+                        .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                }
+                return response;
+            }
             if !valid {
                 let mut response = Response::new(rustfs_gateway::Body::empty());
                 *response.status_mut() = http::StatusCode::FORBIDDEN;
@@ -443,6 +484,16 @@ impl GatewayStack {
             } else {
                 service.call(request).await
             };
+            if v5
+                && !response.status().is_success()
+                && !response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .is_some_and(|v| v == "application/json")
+            {
+                let status = v5_gateway_status(&response);
+                crate::admin::handlers::admin_v5::write_error(&mut response, status, is_head, rustfs_gateway::Body::from_bytes);
+            }
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();
             }

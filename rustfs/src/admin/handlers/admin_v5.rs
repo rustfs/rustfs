@@ -8,7 +8,8 @@ use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::object_store_from_envelope;
-use http::{Method, StatusCode};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;
 use rustfs_s3_types::{Body, S3Result, s3_error};
 use serde_json::{Value, json};
@@ -29,6 +30,69 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
 }
 
 struct GetApiCapabilitiesHandler;
+
+pub(crate) fn json_headers(headers: &mut HeaderMap) {
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+/// Do not expose S3 messages, IAM policy evaluations or dependency errors to the client.
+pub(crate) fn error_body(code: StatusCode) -> Bytes {
+    let (status, reason, message) = match code {
+        StatusCode::BAD_REQUEST => ("INVALID_ARGUMENT", "INVALID_REQUEST", "The request is invalid."),
+        StatusCode::UNAUTHORIZED => ("UNAUTHENTICATED", "INVALID_CREDENTIALS", "A valid SigV4 header signature is required."),
+        StatusCode::FORBIDDEN => ("PERMISSION_DENIED", "ACCESS_DENIED", "The caller does not have permission."),
+        StatusCode::NOT_FOUND => ("NOT_FOUND", "NOT_FOUND", "The requested resource was not found."),
+        StatusCode::METHOD_NOT_ALLOWED => (
+            "UNIMPLEMENTED",
+            "METHOD_NOT_ALLOWED",
+            "The HTTP method is not supported for this resource.",
+        ),
+        StatusCode::TOO_MANY_REQUESTS => ("RESOURCE_EXHAUSTED", "RATE_LIMITED", "Too many requests."),
+        StatusCode::SERVICE_UNAVAILABLE => ("UNAVAILABLE", "SERVICE_UNAVAILABLE", "The service is temporarily unavailable."),
+        _ => ("INTERNAL", "INTERNAL_ERROR", "The request could not be completed."),
+    };
+    Bytes::from(
+        json!({"error": {
+            "code": code.as_u16(), "status": status, "message": message,
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "domain": "admin.rustfs.com", "reason": reason}]
+        }})
+        .to_string(),
+    )
+}
+
+pub(crate) fn response(result: Result<AdminResponse, StatusCode>) -> AdminResponse {
+    let (status, mut headers, body) = match result {
+        Ok(response) => response.into_parts(),
+        Err(status) => (status, HeaderMap::new(), Body::from(error_body(status))),
+    };
+    json_headers(&mut headers);
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        headers.insert(header::ALLOW, HeaderValue::from_static("GET"));
+    }
+    AdminResponse::with_headers(status, body, headers)
+}
+
+/// Replace only the wire body of an edge rejection. Preserve request IDs, CORS
+/// and the transport's connection verdict, but never reuse the old framing.
+pub(crate) fn write_error<B>(
+    response: &mut http::Response<B>,
+    status: StatusCode,
+    head: bool,
+    make_body: impl FnOnce(Bytes) -> B,
+) {
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    json_headers(headers);
+    if status == StatusCode::UNAUTHORIZED {
+        headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("AWS4-HMAC-SHA256"));
+    }
+    headers.remove(header::CONTENT_ENCODING);
+    headers.remove(header::TRANSFER_ENCODING);
+    let body = error_body(status);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+    *response.body_mut() = make_body(if head { Bytes::new() } else { body });
+}
 
 fn capabilities(single_node: bool) -> Value {
     // A single node can speak for its whole deployment. Until peer support is
@@ -58,9 +122,12 @@ impl Operation for GetApiCapabilitiesHandler {
             return Err(s3_error!(InvalidArgument, "apiCapabilities takes no query parameters"));
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let single_node = store.instance_endpoints().is_some_and(|endpoints| {
-            let nodes = endpoints.get_nodes();
-            !nodes.is_empty() && nodes.iter().all(|node| node.is_local)
+        let single_node = store.instance_endpoint_snapshot().is_some_and(|pools| {
+            !pools.0.is_empty()
+                && pools.0.iter().all(|pool| {
+                    let endpoints = pool.endpoints.as_ref();
+                    !endpoints.is_empty() && endpoints.iter().all(|endpoint| endpoint.is_local)
+                })
         });
         Ok(AdminResponse::new(StatusCode::OK, Body::from(capabilities(single_node).to_string())))
     }

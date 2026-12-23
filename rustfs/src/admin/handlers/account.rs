@@ -51,10 +51,7 @@ use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_iam::mfa::service as mfa_service;
-use rustfs_madmin::account::{
-    AccountMfaSummary, AccountMutability, ChangePasswordRequest, CredentialsSource, IdentityType, SelfAccountInfo,
-    SetUserSecretKeyRequest,
-};
+use rustfs_madmin::account::{AccountMfaSummary, ChangePasswordRequest, IdentityType, SelfAccountInfo, SetUserSecretKeyRequest};
 use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq, SITE_REPL_API_VERSION, SRIAMItem, SRIAMUser};
 use rustfs_policy::auth::is_secret_key_valid;
 use rustfs_policy::policy::action::{Action, AdminAction};
@@ -184,7 +181,7 @@ struct AccountV5 {
     is_owner: bool,
     is_admin: bool,
     member_of: Vec<String>,
-    mutable: AccountMutability,
+    mutable: rustfs_madmin::account::AccountMutability,
     mfa: MfaSummaryV5,
 }
 
@@ -226,6 +223,8 @@ async fn account_admin_status(req: &AdminRequest, caller: &CallerIdentity) -> S3
 #[async_trait::async_trait]
 impl Operation for GetAccountV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use rustfs_madmin::account::CredentialsSource;
+
         if !matches!(req.uri().query(), None | Some("" | "view=BASIC")) {
             return Err(s3::error(S3ErrorCode::InvalidArgument, "unsupported account query"));
         }
@@ -741,6 +740,7 @@ mod tests {
             .expect_err("a credential without a secret key cannot rotate its password");
         assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
     }
+    use rustfs_madmin::account::{AccountMutability, CredentialsSource};
 
     #[test]
     fn self_account_info_response_adds_oidc_display_fields_without_changing_base_type() {

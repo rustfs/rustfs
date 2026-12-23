@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::route_table::{RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, route_key_canonical};
+use super::route_table::{
+    RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, is_admin_v5_path, route_key, route_key_canonical,
+};
 use super::storage_api::config::read_admin_config_without_migrate;
 use crate::admin::console::is_console_path;
 #[cfg(test)]
@@ -132,12 +134,15 @@ fn has_lambda_arn_query_key(uri: &Uri) -> bool {
 /// Avoids query parsing and allocation whenever the query string contains neither
 /// a literal `"lambdaArn"` substring nor a `'%'` percent-escape.
 pub(crate) fn is_object_lambda_request(method: &Method, uri: &Uri) -> bool {
-    method == Method::GET && has_lambda_arn_query_key(uri) && has_bucket_and_object_path(uri.path())
+    method == Method::GET
+        && has_lambda_arn_query_key(uri)
+        && !is_admin_v5_path(uri.path())
+        && has_bucket_and_object_path(uri.path())
 }
 
 /// The bucket and key an object lambda request names: `GET /{bucket}/{key}?lambdaArn=…`.
 fn parse_object_lambda_request(method: &Method, uri: &Uri) -> Option<(String, String)> {
-    if method != Method::GET || !has_lambda_arn_query_key(uri) {
+    if method != Method::GET || !has_lambda_arn_query_key(uri) || is_admin_v5_path(uri.path()) {
         return None;
     }
     extract_bucket_object_path(uri.path())
@@ -908,6 +913,7 @@ pub(crate) fn serve_object_lambda<'a>(
 pub struct S3Router<T> {
     table: RouteTable<T>,
     console_enabled: bool,
+    management_listener: bool,
     #[cfg(test)]
     console_router: Option<axum::routing::RouterIntoService<Body>>,
     /// This server's request-path context slot (backlog#1052 S2). Injected
@@ -1003,6 +1009,10 @@ impl<T> S3Router<T> {
         self.console_enabled
     }
 
+    pub(crate) fn set_management_listener(&mut self, management_listener: bool) {
+        self.management_listener = management_listener;
+    }
+
     pub fn new(console_enabled: bool) -> Self {
         #[cfg(test)]
         let console_router = if console_enabled {
@@ -1014,6 +1024,7 @@ impl<T> S3Router<T> {
         Self {
             table: RouteTable::new(),
             console_enabled,
+            management_listener: console_enabled,
             #[cfg(test)]
             console_router,
             server_ctx: None,
@@ -1174,6 +1185,12 @@ impl<T> S3Router<T> {
                 Err(access_denied("Signature is required"))
             }
         };
+        if is_admin_v5_path(path) {
+            if crate::auth::get_request_auth_type_with_query(headers, uri.query()) != crate::auth::AuthType::Signed {
+                return Err(access_denied("A SigV4 header signature is required"));
+            }
+            return signature_required();
+        }
         if s3_extension::route_key(method, uri).is_some() || parse_object_lambda_request(method, uri).is_some() {
             reject_unbound_custom_route_auth(method, uri, headers, signed)?;
             return signature_required();
@@ -1247,10 +1264,26 @@ pub(crate) fn dispatch<T: OwnedOperation>(
     body: rustfs_s3_types::Body,
 ) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
     Box::pin(async move {
+        if is_admin_v5_path(envelope.uri().path()) {
+            let path = envelope.uri().path();
+            let key = route_key(envelope.method(), path);
+            let result = if let Ok(mat) = router.table.at(&key) {
+                let request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
+                mat.value
+                    .call(request, mat.params)
+                    .await
+                    .map_err(|error| error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+            } else if envelope.method() != Method::GET && router.table.at(&route_key(&Method::GET, path)).is_ok() {
+                Err(StatusCode::METHOD_NOT_ALLOWED)
+            } else {
+                Err(StatusCode::NOT_FOUND)
+            };
+            return Ok(super::handlers::admin_v5::response(result));
+        }
         let key = s3_extension::route_key(envelope.method(), envelope.uri())
             .unwrap_or_else(|| route_key_canonical(envelope.method(), envelope.uri().path()));
         if let Ok(mat) = router.table.at(&key) {
-            let request = AdminRequest::new(envelope, body).with_console_enabled(router.console_enabled());
+            let request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
             return mat.value.call(request, mat.params).await;
         }
         if is_admin_v4_fallback_path(envelope.uri().path()) {
@@ -1505,7 +1538,7 @@ mod tests {
     #[async_trait::async_trait]
     impl OwnedOperation for ConsoleFlagOperation {
         async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
-            let body = if req.console_enabled() { "console" } else { "s3" };
+            let body = if req.management_listener() { "management" } else { "s3" };
             Ok(AdminResponse::new(StatusCode::OK, OwnedBody::from(body.to_owned())))
         }
     }
@@ -1596,9 +1629,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_scopes_console_enabled_to_console_listener_router() {
-        for (console_enabled, expected) in [(false, "s3"), (true, "console")] {
+    async fn dispatch_preserves_management_prefix_selection_with_static_assets_disabled() {
+        for (console_enabled, management, expected) in
+            [(false, false, "s3"), (true, true, "management"), (false, true, "management")]
+        {
             let mut router: S3Router<AdminOperation> = S3Router::new(console_enabled);
+            router.set_management_listener(management);
             router
                 .insert(Method::GET, "/__owned_admin/console-flag", AdminOperation(&CONSOLE_FLAG_OPERATION))
                 .expect("console flag test route should register");

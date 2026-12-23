@@ -1963,9 +1963,12 @@ impl crate::server::stack::StatelessReadyService for NativeConsoleEdgeService {}
 
 impl NativeConsoleEdgeService {
     fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Option<Self> {
-        config.console_enable.then(|| Self {
-            router: admin::console::make_console_server(),
-            server_ctx,
+        config.console_enable.then(|| {
+            let mut router = admin::console::make_console_server();
+            if config.admin_legacy_on_s3.is_some() {
+                router = router.layer(axum::Extension(admin::console::ExportedConsoleRoutes));
+            }
+            Self { router, server_ctx }
         })
     }
 }
@@ -2046,10 +2049,11 @@ fn assemble_s3_stack(
     website: Option<crate::app::website::WebsiteHost>,
     mut assembly: GatewayAssembly,
 ) -> Result<GatewayS3Service> {
-    assembly.console_origin = config.console_enable;
+    assembly.console_origin |= config.console_enable;
     let server_ctx = Arc::clone(&assembly.server_ctx);
     let native_admin = GatewayEdgeService(GatewayStack::assemble_admin(assembly.clone()).map_err(Error::other)?);
-    let router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
+    let mut router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
+    router.set_management_listener(assembly.console_origin);
     let control_plane =
         GatewayEdgeService(GatewayStack::assemble_control_plane(assembly.clone(), Arc::new(router)).map_err(Error::other)?);
     let reserved_console = (!config.console_enable)
@@ -2397,7 +2401,7 @@ macro_rules! external_service_stack {
             .option_layer(compression_config.enabled.then_some(PathCategoryInjectionLayer))
             .layer(IcebergRestErrorCompatLayer)
             .layer(PostObjectLocationFixLayer::new(vh_domain_hosts.clone(), connection_is_tls))
-            .layer(ConditionalCorsLayer::new().with_vh_domain_hosts(vh_domain_hosts))
+            .layer(ConditionalCorsLayer::for_listener(role == ListenerRole::Management && admin_legacy_on_s3.is_some()).with_vh_domain_hosts(vh_domain_hosts))
             .option_layer(if is_console { Some(RedirectLayer) } else { None })
             .layer(BodylessStatusFixLayer)
             .layer(HeadRequestBodyFixLayer)
@@ -2811,7 +2815,7 @@ async fn start_http_server_inner(
             root_secret_key: config.secret_key.clone(),
             region: config.region.clone(),
             server_domains: vh_domain_hosts.to_vec(),
-            console_origin: false,
+            console_origin: role == ListenerRole::Management,
             body_read_timeout: http_request_body_read_timeout,
             keystone_auth: keystone_provider_in_configuration().map_err(Error::other)?,
         },

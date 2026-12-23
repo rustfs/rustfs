@@ -43,6 +43,21 @@ an unknown or unsupported peer-health snapshot degrades readiness with
 
 In a distributed deployment, startup publishes `FullReady` only after that local condition holds and the peer re-admission gate has finished. The gate answers how the peers see this node, so a rolling update does not stop the next node while survivors still count this one as unavailable (rustfs/rustfs#8669). It asks over the authenticated internode channel rather than scraping peers' `/health/ready`, so it works before the peers' own HTTP admission opens. The peer answers from the same cached inputs as its `/health/ready` (lock-client reachability and the in-memory drive state), without disk I/O. While the gate waits, `/health/ready` returns 503 with `startup_finalization_pending` and the gated S3 surfaces report `startup_finalization`.
 
+## Management listener migration
+
+The Admin v5 read pilot requires an explicit `RUSTFS_ADMIN_LEGACY_ON_S3` setting and a restart. With the setting absent, existing listener selection stays in effect and v5 is disabled. Embedded S3 startup continues to bind only its requested socket.
+
+| Setting | Data listener (`RUSTFS_ADDRESS`) | Management listener (`RUSTFS_CONSOLE_ADDRESS`) |
+|---|---|---|
+| `false` | Data protocols and their existing probes | Admin, management probes and the optional Console |
+| `true` | Also accepts legacy Admin clients during migration | Same as `false` |
+
+Both modes reserve the two addresses before serving. An unspecified management address defaults to `127.0.0.1:9001` in these modes. An explicit address is preserved. Check firewall rules, published container ports and proxy routes before enabling the listener. Use a restricted management network and TLS. `RUSTFS_CONSOLE_ENABLE=false` disables the static site while keeping the management API and its probes available.
+
+Use fixed, nonzero ports on both listeners. Configure `RUSTFS_CONSOLE_API_PREFIX` on the management side only. A proxy that forwards this prefix must preserve the signed host and port. Sign the path after removing the prefix once. The embedded Console uses the same origin. For an external Console, list its exact origins in `RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS`, for example `https://console.example.org,https://ops.example.org:9443`. The management API ignores wildcards and S3 CORS settings.
+
+Configure each client with the actual management origin. Sign each request for that origin using SigV4 headers, the deployment region and service `s3`. The [read-only contract](../../rustfs/src/admin/openapi.v5.json) covers capability discovery, bucket quota, the caller's basic account and storage units. Discovery advertises no methods when the server cannot verify support across the deployment. The pilot does not enable updates. Keep legacy clients on the management origin for rollback. Switching protocols does not require reopening the data listener to Admin.
+
 ## Probe Semantics
 
 On the management listener, `GET /health` reports only listener status and `GET /health/ready` reports only the readiness boolean. A missing application context or unavailable authentication returns 503 on the readiness path. Both probes support bodyless `HEAD` and use `Cache-Control: no-store`. The existing `/health`, `/health/live` and `/health/ready` aliases under the configured Console prefix keep their original data health responses. `RUSTFS_HEALTH_ENDPOINT_ENABLE=false` disables the management probes and their prefixed aliases. The data listener retains the following probe semantics.
