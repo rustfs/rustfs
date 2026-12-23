@@ -82,8 +82,8 @@ async fn kms_rekey_sweep_rewraps_rotated_envelopes_and_converges() -> Result<(),
     env.setup_vault_transit().await?;
     env.start_rustfs_for_vault().await?;
     env.configure_vault_transit_kms().await?;
-    start_kms(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
-    wait_for_kms_ready(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+    start_kms(&env.base_env).await?;
+    wait_for_kms_ready(&env.base_env).await?;
 
     let base_url = env.base_env.url.clone();
     let access_key = env.base_env.access_key.clone();

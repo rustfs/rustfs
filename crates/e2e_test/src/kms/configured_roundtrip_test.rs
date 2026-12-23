@@ -27,13 +27,11 @@ use uuid::Uuid;
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 async fn assert_configured_status(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
+    env: &crate::common::RustFSTestEnvironment,
     expected_backend: &str,
     expected_default_key: &str,
 ) -> TestResult {
-    let body = get_kms_status(base_url, access_key, secret_key).await?;
+    let body = get_kms_status(env).await?;
     let status: serde_json::Value = serde_json::from_str(&body)?;
     assert_eq!(status["backend_type"], expected_backend);
     assert_eq!(status["backend_status"], "healthy");
@@ -390,7 +388,7 @@ async fn test_configured_local_kms_admin_and_versioned_cleanup() -> TestResult {
     let mut env = LocalKMSTestEnvironment::new().await?;
     env.base_env.start_rustfs_server(Vec::new()).await?;
 
-    let start_error = match start_kms(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await {
+    let start_error = match start_kms(&env.base_env).await {
         Ok(()) => return Err("unconfigured KMS start unexpectedly succeeded".into()),
         Err(error) => error,
     };
@@ -406,26 +404,18 @@ async fn test_configured_local_kms_admin_and_versioned_cleanup() -> TestResult {
         "default_key_id": "rustfs-e2e-test-default-key"
     })
     .to_string();
-    let configure_error =
-        match configure_kms(&env.base_env.url, &insecure_config, &env.base_env.access_key, &env.base_env.secret_key).await {
-            Ok(()) => return Err("insecure Local KMS configuration unexpectedly succeeded".into()),
-            Err(error) => error,
-        };
+    let configure_error = match configure_kms(&env.base_env, &insecure_config).await {
+        Ok(()) => return Err("insecure Local KMS configuration unexpectedly succeeded".into()),
+        Err(error) => error,
+    };
     assert!(
         configure_error.to_string().contains("requires a master key"),
         "invalid Local KMS configuration returned the wrong business error: {configure_error}"
     );
 
     let default_key_id = env.configure_local_kms().await?;
-    start_kms(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
-    assert_configured_status(
-        &env.base_env.url,
-        &env.base_env.access_key,
-        &env.base_env.secret_key,
-        "local",
-        &default_key_id,
-    )
-    .await?;
+    start_kms(&env.base_env).await?;
+    assert_configured_status(&env.base_env, "local", &default_key_id).await?;
     let key_id = create_and_verify_key(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
     assert_versioned_sse_kms_roundtrip_and_cleanup(&env.base_env, &key_id, "kms-local-configured").await?;
     assert_key_deletion_lifecycle(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key, &key_id).await?;
@@ -438,17 +428,10 @@ async fn test_admin_configured_local_kms_is_restored_after_restart() -> TestResu
     env.base_env.start_rustfs_server(Vec::new()).await?;
 
     let default_key_id = env.configure_local_kms().await?;
-    start_kms(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+    start_kms(&env.base_env).await?;
 
     env.base_env.restart_server_preserving_data(Vec::new(), &[]).await?;
-    assert_configured_status(
-        &env.base_env.url,
-        &env.base_env.access_key,
-        &env.base_env.secret_key,
-        "local",
-        &default_key_id,
-    )
-    .await?;
+    assert_configured_status(&env.base_env, "local", &default_key_id).await?;
 
     let bucket = format!("kms-restart-{}", Uuid::new_v4());
     env.base_env.create_test_bucket(&bucket).await?;
@@ -471,15 +454,8 @@ async fn test_configured_vault_kms_admin_and_versioned_cleanup() -> TestResult {
     env.setup_vault_transit().await?;
     env.start_rustfs_for_vault().await?;
     env.configure_vault_transit_kms().await?;
-    start_kms(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
-    assert_configured_status(
-        &env.base_env.url,
-        &env.base_env.access_key,
-        &env.base_env.secret_key,
-        "vault-transit",
-        VAULT_KEY_NAME,
-    )
-    .await?;
+    start_kms(&env.base_env).await?;
+    assert_configured_status(&env.base_env, "vault-transit", VAULT_KEY_NAME).await?;
 
     let key_id = create_and_verify_key(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
     assert_ne!(key_id, VAULT_KEY_NAME, "key lifecycle test must create a distinct Vault key");
