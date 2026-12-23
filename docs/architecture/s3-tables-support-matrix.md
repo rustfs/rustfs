@@ -22,7 +22,7 @@ RustFS S3 Tables is an Iceberg REST Catalog and table-bucket implementation on t
 
 | Surface | Status | Notes |
 |---|---|---|
-| `/iceberg/v1` | Supported | Canonical REST Catalog prefix; default REST signing name `s3`. |
+| `/iceberg/v1` | Supported | Canonical REST Catalog prefix; use `s3tables` for new catalogs. The smoke profile defaults to `s3` for compatibility. Enabling `catalog-service` in `RUSTFS_S3_STRICT_CHECKS` requires `s3tables` header signatures on both prefixes. |
 | `/_iceberg/v1` | Supported compatibility alias | MinIO AIStor-style alias; smoke profile defaults to signing name `s3tables`. |
 | Catalog authentication errors | Supported on both prefixes | An expired STS session or an unknown access key returns HTTP `401` with a SigV4 challenge. JSON error responses use `NotAuthorizedException`. Clients using temporary credentials can request a new session and retry. |
 | S3 object data plane | Supported | Data, metadata, manifest, and delete files are ordinary S3 objects with table-aware policy checks on warehouse paths. |
@@ -42,7 +42,7 @@ RustFS S3 Tables is an Iceberg REST Catalog and table-bucket implementation on t
 |---|---|---|
 | PyIceberg | Automated | Namespace and table create, append, exact-row reload/scan, metadata-location, refs, views, namespace properties, rename identity, maintenance, diagnostics, export, and credential negotiation against the object catalog. Optional vended credentials include an exact-prefix data-plane scope check. |
 | Spark Iceberg REST catalog | Manual/live harness | Pinned package inputs, catalog properties, atomic CTAS SQL through staged create, expected `row_count=2`, and a CI opt-in gate for create/refresh/count/cleanup. Live execution and commit-conflict probing remain manual unless enabled in the runner. |
-| Trino Iceberg REST catalog | Read-only by default, opt-in write smoke | Trino 477 with Iceberg v2 and Parquet on the object catalog. The write smoke covers single-table CREATE, INSERT, SELECT/reload, ADD COLUMN, concurrent appends, stale commits, write denials and PyIceberg cross-read on the selected REST prefix. Trino SQL DROP TABLE requests purge and returns HTTP 406. |
+| Trino Iceberg REST catalog | Read-only by default, opt-in write smoke | Trino 477 with Iceberg v2 and Parquet on the object catalog. Its REST writes require Base64 payload support. Keep `payload-sha256` off even when the catalog uses `s3tables`. The write smoke covers single-table CREATE, INSERT, SELECT/reload, ADD COLUMN, concurrent appends, stale commits, write denials and PyIceberg cross-read on the selected REST prefix. Trino SQL DROP TABLE requests purge and returns HTTP 406. |
 | DuckDB Iceberg 1.5.5 | Automated | `duckdb_smoke.py` covers metadata-location read, single-table create/insert/update/delete/merge, schema evolution, snapshots, concurrent writers, drop, PyIceberg cross-read, and both signing profiles. Purge-on-drop and format v3 are verified fail-closed. Two-table mode runs without claiming cross-table atomicity. AWS `ENDPOINT_TYPE S3_TABLES`, staged-create client integration, and vended-credential integration are not claimed. |
 | StarRocks Iceberg REST catalog | Documented, not automated | External catalog read-path reference only. |
 | Databend | Manual/live harness | S3 stage read probe for table data files only; Iceberg REST integration not claimed. |
