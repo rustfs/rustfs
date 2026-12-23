@@ -443,6 +443,7 @@ pub(crate) async fn signed_s3_request_with_headers(
     extra_headers: &http::HeaderMap,
 ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
     signed_s3_request_with_session_token(
+        &local_http_client(),
         method,
         url,
         body,
@@ -464,6 +465,7 @@ struct SigningCredentials<'a> {
 }
 
 async fn signed_s3_request_with_session_token(
+    client: &HttpClient,
     method: http::Method,
     url: &str,
     body: Option<String>,
@@ -495,7 +497,7 @@ async fn signed_s3_request_with_session_token(
         "us-east-1",
     );
 
-    let mut request = local_http_client().request(method, url);
+    let mut request = client.request(method, url);
     for (name, value) in signed.headers() {
         request = request.header(name, value);
     }
@@ -529,6 +531,7 @@ pub(crate) async fn admin_request_with_session_token(
     let url = format!("{base_url}{path_and_query}");
     let content_type = body.as_ref().map(|_| "application/json");
     let response = signed_s3_request_with_session_token(
+        &local_http_client(),
         method,
         &url,
         body,
@@ -546,6 +549,33 @@ pub(crate) async fn admin_request_with_session_token(
     Ok((status, body))
 }
 
+impl RustFSTestEnvironment {
+    /// Sign and send a root request with this fixture's transport and trust roots.
+    pub(crate) async fn signed_s3_request(
+        &self,
+        method: http::Method,
+        url: &str,
+        body: Option<String>,
+        content_type: Option<&str>,
+        headers: &http::HeaderMap,
+    ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
+        signed_s3_request_with_session_token(
+            &self.http_client_builder().build()?,
+            method,
+            url,
+            body,
+            content_type,
+            SigningCredentials {
+                access_key: &self.access_key,
+                secret_key: &self.secret_key,
+                session_token: None,
+            },
+            headers,
+        )
+        .await
+    }
+}
+
 /// Sends a root-credential admin request and returns its successful response body.
 pub(crate) async fn admin_ok(
     env: &RustFSTestEnvironment,
@@ -553,8 +583,13 @@ pub(crate) async fn admin_ok(
     path_and_query: &str,
     body: Option<String>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let (status, response_body) =
-        admin_request(&env.url, method.clone(), path_and_query, body, &env.access_key, &env.secret_key).await?;
+    let url = format!("{}{path_and_query}", env.url);
+    let content_type = body.as_ref().map(|_| "application/json");
+    let response = env
+        .signed_s3_request(method.clone(), &url, body, content_type, &http::HeaderMap::new())
+        .await?;
+    let status = response.status();
+    let response_body = response.text().await?;
     if !status.is_success() {
         return Err(format!("{method} {path_and_query} failed: {status} {response_body}").into());
     }
