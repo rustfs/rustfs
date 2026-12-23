@@ -1421,7 +1421,7 @@ fn create_view_handler_authorizes_explicit_warehouse_locations() {
     let src = table_catalog_handler_source();
     let block = operation_block(&src, "RestCreateViewHandler");
     assert!(
-        block.contains("authorize_table_warehouse_location_for_principal(&req, &principal, &warehouse, location).await?;"),
+        block.contains("authorize_view_warehouse_location_for_principal(&req, &principal, &warehouse, location).await?;"),
         "RestCreateViewHandler must require ClaimTableLocation for an explicit view location"
     );
 }

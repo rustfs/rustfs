@@ -44,7 +44,7 @@ impl Operation for RestCreateViewHandler {
         let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         let (request, raw_body) = read_json_body_with_value::<CreateViewRequest>(req.take_body()).await?;
         if let Some(location) = request.location.as_deref() {
-            authorize_table_warehouse_location_for_principal(&req, &principal, &warehouse, location).await?;
+            authorize_view_warehouse_location_for_principal(&req, &principal, &warehouse, location).await?;
         }
         let metadata_backend = table_catalog_backend_from_envelope(req.envelope())?;
         let store = table_catalog_store_from_backend(metadata_backend.clone())?;

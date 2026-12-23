@@ -14632,6 +14632,14 @@ async fn replace_view_requires_warehouse_location_authorization_for_location_upd
                 calls: Arc::clone(&calls),
             },
         );
+        let objects_before = metadata_backend
+            .state
+            .lock()
+            .await
+            .objects
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
         let result = replace_view_response(&store, &commit_backend, "warehouse", &namespace, "recent_events", request).await;
         let error = commit_backend
             .finish(result)
@@ -14645,6 +14653,18 @@ async fn replace_view_requires_warehouse_location_authorization_for_location_upd
                 .iter()
                 .any(|call| call == &format!("warehouse:{relocated_location}")),
             "view relocation must request ClaimTableLocation for the target location"
+        );
+        let objects_after = metadata_backend
+            .state
+            .lock()
+            .await
+            .objects
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            objects_after, objects_before,
+            "denied view relocation must not write metadata objects before authorization"
         );
         let current = store
             .load_view("warehouse", "analytics", "recent_events")

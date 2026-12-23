@@ -1311,6 +1311,12 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Authorize a view's caller-selected warehouse prefix, which may be deeper
+    /// than the table warehouse index depth limit.
+    async fn authorize_view_warehouse_location(&self, table_bucket: &str, location: &str) -> TableCatalogStoreResult<()> {
+        self.authorize_table_warehouse_location(table_bucket, location).await
+    }
+
     fn table_publication_preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         Arc::new(TablePublicationPreparation::default())
     }
