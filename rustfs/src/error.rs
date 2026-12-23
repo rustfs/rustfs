@@ -1233,7 +1233,6 @@ impl ApiError {
             | StorageError::RemoteClientUnavailable(_)
             | StorageError::DiskNotFound
             | StorageError::Timeout
-            | StorageError::RemoteClientUnavailable(_)
             | StorageError::TooManyOpenFiles => S3ErrorCode::ServiceUnavailable,
             // Write-safe default: a read-quorum failure on PUT/multipart/LIST
             // must not look like a GET "resource is unreadable" throttle. GET
