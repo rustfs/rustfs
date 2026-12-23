@@ -15,11 +15,14 @@ Install the client dependencies:
 python3 -m pip install 'pyiceberg[pyarrow]' boto3
 ```
 
+For new RustFS catalogs, sign both Iceberg REST prefixes with `s3tables`. The primary smoke profile keeps its older `s3` default for existing deployments. Pass `--rest-signing-name s3tables` or set `RUSTFS_TABLE_REST_SIGNING_NAME=s3tables` when testing the strict catalog check. Object data still uses `s3`.
+
 Start RustFS locally, then run:
 
 ```bash
 python3 scripts/table-catalog/pyiceberg_smoke.py \
   --endpoint http://127.0.0.1:9000 \
+  --rest-signing-name s3tables \
   --access-key rustfsadmin \
   --secret-key rustfsadmin \
   --bucket rustfs-s3table-smoke \
@@ -33,6 +36,7 @@ an output path and the operator-recorded deployment metadata:
 ```bash
 python3 scripts/table-catalog/pyiceberg_smoke.py \
   --endpoint http://127.0.0.1:9000 \
+  --rest-signing-name s3tables \
   --access-key rustfsadmin \
   --secret-key rustfsadmin \
   --bucket rustfs-s3table-smoke \
@@ -568,11 +572,11 @@ python3 scripts/table-catalog/engine_compatibility.py \
   --namespace smoke \
   --table events \
   --rest-path /iceberg \
-  --rest-signing-name s3 \
+  --rest-signing-name s3tables \
   --print-duckdb-rest-sql
 ```
 
-Generate the compatibility alias profile by changing the last three arguments:
+For the compatibility alias, keep the same signing name and change the REST path:
 
 ```bash
 python3 scripts/table-catalog/engine_compatibility.py \
@@ -587,7 +591,7 @@ keep DuckDB within RustFS's claimed single-table REST surface. Do not replace
 the explicit endpoint with DuckDB `ENDPOINT_TYPE S3_TABLES`; that shortcut is
 for AWS S3 Tables endpoint and warehouse shapes.
 
-Run the repeatable DuckDB 1.5.5 smoke against an already running RustFS:
+The DuckDB 1.5.5 smoke below checks legacy `s3` signing on `/iceberg` and `s3tables` on `/_iceberg`. Run it before enabling `catalog-service`. For a strict server, use the generated SQL above with both prefixes.
 
 ```bash
 python3 scripts/table-catalog/duckdb_smoke.py \
@@ -660,6 +664,7 @@ python3 scripts/table-catalog/engine_compatibility.py \
   --warehouse rustfs-s3table-smoke \
   --access-key rustfsadmin \
   --secret-key rustfsadmin \
+  --rest-signing-name s3tables \
   --print-spark-config
 ```
 
@@ -674,7 +679,7 @@ spark.sql.catalog.rustfs.io-impl=org.apache.iceberg.aws.s3.S3FileIO
 spark.sql.catalog.rustfs.s3.endpoint=http://127.0.0.1:9000
 spark.sql.catalog.rustfs.s3.path-style-access=true
 spark.sql.catalog.rustfs.rest.sigv4-enabled=true
-spark.sql.catalog.rustfs.rest.signing-name=s3
+spark.sql.catalog.rustfs.rest.signing-name=s3tables
 spark.sql.catalog.rustfs.rest.signing-region=us-east-1
 spark.sql.catalog.rustfs.s3.access-key-id=rustfsadmin
 spark.sql.catalog.rustfs.s3.secret-access-key=rustfsadmin
@@ -698,6 +703,10 @@ verified run with the exact RustFS build, Spark version, Iceberg version, and
 expected output recorded.
 
 ## Trino Write Smoke
+
+For new deployments, pass `--rest-signing-name s3tables` to `--print-trino-config` for both prefixes. This sets `iceberg.rest-catalog.signing-name` and leaves S3 file access unchanged. The compatibility smoke below still checks the legacy `/iceberg` profile. Run that profile before enabling `catalog-service`.
+
+Trino 477 bundles Iceberg 1.10.0. Its [REST signer](https://github.com/apache/iceberg/blob/apache-iceberg-1.10.0/aws/src/main/java/org/apache/iceberg/aws/RESTSigV4AuthSession.java#L87-L128) sends a Base64 payload digest on catalog writes. With `s3tables` signing, you can enable `catalog-service` on either prefix. Keep `payload-sha256` off until the client sends lowercase hex. Test a namespace or table write during migration. Reading catalog configuration alone can succeed with both checks enabled.
 
 Use Trino 477 with a disposable warehouse enabled on the RustFS object catalog. The runner creates a fresh namespace and an Iceberg v2 Parquet table. The generated catalog is read-only by default. Select `--trino-profile write` explicitly for a writable Trino catalog. RustFS still authorizes each REST and S3 request with the configured identity.
 
