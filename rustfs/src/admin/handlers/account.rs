@@ -277,7 +277,8 @@ impl Operation for GetAccountV5Handler {
                 enrollment_available: mfa.enrollment_available,
             },
         };
-        owned_admin_json_response(req.uri().path(), &caller.credentials.secret_key, StatusCode::OK, &info)
+        let body = serde_json::to_vec(&info).map_err(|_| s3::error(S3ErrorCode::InternalError, "failed to serialize account"))?;
+        Ok(AdminResponse::new(StatusCode::OK, body.into()))
     }
 }
 
