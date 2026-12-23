@@ -17,8 +17,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::aligned::{AlignedBuf, BLOCK_SIZE, round_up};
+use crate::capacity::AllocationReservation;
 use crate::error::{KvError, KvResult};
 use crate::format::{
     EntryMeta, FOOTER_RECORD_FIXED, Trailer, check_key, crc32c, decode_entry_header, decode_footer, decode_trailer,
@@ -97,17 +99,21 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     }
 }
 
-fn preallocate(file: &File, len: u64) -> std::io::Result<()> {
+/// Preallocates a segment file. Returns whether the filesystem allocated the
+/// blocks eagerly; a sparse fallback needs reservation accounting until writes
+/// or release make the space visible in filesystem usage.
+fn preallocate(file: &File, len: u64) -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, len) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(true),
             // Filesystems without fallocate fall back to a sparse file.
             Err(err) if err == rustix::io::Errno::OPNOTSUPP => {}
             Err(err) => return Err(err.into()),
         }
     }
-    file.set_len(len)
+    file.set_len(len)?;
+    Ok(false)
 }
 
 /// A segment opened for reading. Readers hold it (through an `Arc`) for the
@@ -117,15 +123,26 @@ pub struct SegmentFile {
     id: SegmentId,
     path: PathBuf,
     file: File,
+    _reservation: Option<Arc<AllocationReservation>>,
 }
 
 impl SegmentFile {
     pub fn open(path: &Path, id: SegmentId, direct_io: bool) -> KvResult<Self> {
+        Self::open_with_reservation(path, id, direct_io, None)
+    }
+
+    pub(crate) fn open_with_reservation(
+        path: &Path,
+        id: SegmentId,
+        direct_io: bool,
+        reservation: Option<Arc<AllocationReservation>>,
+    ) -> KvResult<Self> {
         let file = open_options(direct_io).read(true).open(path)?;
         Ok(Self {
             id,
             path: path.to_owned(),
             file,
+            _reservation: reservation,
         })
     }
 
@@ -163,11 +180,21 @@ pub struct SegmentWriter {
     entries: Vec<(u64, EntryMeta)>,
     footer_len: usize,
     sealed: bool,
+    reservation: Option<Arc<AllocationReservation>>,
 }
 
 impl SegmentWriter {
     /// Creates and preallocates a new segment file in `dir`.
     pub fn create(dir: &Path, id: SegmentId, options: WriterOptions) -> KvResult<Self> {
+        Self::create_with_reservation(dir, id, options, None)
+    }
+
+    pub(crate) fn create_with_reservation(
+        dir: &Path,
+        id: SegmentId,
+        options: WriterOptions,
+        reservation: Option<Arc<AllocationReservation>>,
+    ) -> KvResult<Self> {
         if !options.segment_bytes.is_multiple_of(BLOCK) || options.segment_bytes < 4 * BLOCK {
             return Err(KvError::Corrupt(format!(
                 "segment size {} is not a multiple of {BLOCK} of at least four blocks",
@@ -180,7 +207,8 @@ impl SegmentWriter {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        preallocate(&file, options.segment_bytes)?;
+        let preallocated = preallocate(&file, options.segment_bytes)?;
+        let reservation = if preallocated { None } else { reservation };
         Ok(Self {
             id,
             path,
@@ -190,6 +218,7 @@ impl SegmentWriter {
             entries: Vec::new(),
             footer_len: footer_len(std::iter::empty()),
             sealed: false,
+            reservation,
         })
     }
 
@@ -209,11 +238,16 @@ impl SegmentWriter {
             footer_len: footer_len(scanned.entries.iter().map(|(_, meta)| meta.key.as_str())),
             entries: scanned.entries.clone(),
             sealed: false,
+            reservation: None,
         })
     }
 
     pub fn id(&self) -> SegmentId {
         self.id
+    }
+
+    pub(crate) fn reservation_token(&self) -> Option<Arc<AllocationReservation>> {
+        self.reservation.clone()
     }
 
     pub fn path(&self) -> &Path {
@@ -285,6 +319,9 @@ impl SegmentWriter {
         encode_entry_header(&meta, &mut buf[..BLOCK_SIZE]);
         buf[BLOCK_SIZE..BLOCK_SIZE + value.len()].copy_from_slice(value);
         write_all_at(&self.file, &buf, self.offset)?;
+        if let Some(reservation) = &self.reservation {
+            reservation.consume(footprint as u64);
+        }
 
         let offset = self.offset;
         self.offset += footprint as u64;
@@ -314,6 +351,9 @@ impl SegmentWriter {
         write_all_at(&self.file, &block, self.options.segment_bytes - BLOCK)?;
         if self.options.sync_on_seal {
             self.file.sync_data()?;
+        }
+        if let Some(reservation) = self.reservation.take() {
+            reservation.release_remaining();
         }
         self.sealed = true;
         Ok(())

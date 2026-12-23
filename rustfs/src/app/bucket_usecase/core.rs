@@ -177,15 +177,19 @@ impl DefaultBucketUsecase {
             }
             let bucket = input.bucket.as_str().to_owned();
             let lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|v| v);
-            // Checked before the bucket exists so an invalid engine request creates nothing.
-            let engine_binding =
-                bucket_engine::lifecycle::create_bucket_binding(EngineRegistry::global(), envelope.headers(), lock_enabled)?;
-            if engine_binding.is_some() && !envelope.req_info().is_some_and(|info| info.is_owner) {
+            if !envelope.req_info().is_some_and(|info| info.is_owner)
+                && envelope
+                    .headers()
+                    .contains_key(rustfs_bucket_engine::CREATE_BUCKET_ENGINE_HEADER)
+            {
                 return Err(rustfs_s3_types::s3_error!(
                     AccessDenied,
                     "only the root identity may bind a bucket to a non-object engine"
                 ));
             }
+            // Checked before the bucket exists so an invalid engine request creates nothing.
+            let engine_binding =
+                bucket_engine::lifecycle::create_bucket_binding(EngineRegistry::global(), envelope.headers(), lock_enabled)?;
 
             let Some(store) = self.object_store() else {
                 return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
@@ -646,32 +650,40 @@ mod tests {
     async fn execute_create_bucket_refuses_engine_binding_for_non_root_callers() {
         let _ = crate::bucket_engine::EngineRegistry::global()
             .register_engine(std::sync::Arc::new(crate::bucket_engine::memory::MemoryEngine::new()));
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            rustfs_bucket_engine::CREATE_BUCKET_ENGINE_HEADER,
-            http::HeaderValue::from_static(crate::bucket_engine::memory::MEMORY_ENGINE),
-        );
-        let mut extensions = http::Extensions::new();
-        extensions.insert(ReqInfo {
-            is_owner: false,
-            ..Default::default()
-        });
-        let request = RequestEnvelope::from_parts(
-            crate::app::RequestHead {
-                method: Method::PUT,
-                uri: http::Uri::from_static("/"),
-                headers,
-                credentials: None,
-                region: None,
-                service: None,
-            },
-            extensions,
-        );
-        let error = DefaultBucketUsecase::without_context()
-            .execute_create_bucket(request, create_input("engine-binding-denied", None))
-            .await
-            .expect_err("a non-root caller must not bind a bucket to a non-object engine");
-        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
+        for (header_value, lock_enabled) in [
+            (crate::bucket_engine::memory::MEMORY_ENGINE, false),
+            (crate::bucket_engine::memory::MEMORY_ENGINE, true),
+            ("not-registered", false),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                rustfs_bucket_engine::CREATE_BUCKET_ENGINE_HEADER,
+                http::HeaderValue::from_static(header_value),
+            );
+            let mut extensions = http::Extensions::new();
+            extensions.insert(ReqInfo {
+                is_owner: false,
+                ..Default::default()
+            });
+            let request = RequestEnvelope::from_parts(
+                crate::app::RequestHead {
+                    method: Method::PUT,
+                    uri: http::Uri::from_static("/"),
+                    headers,
+                    credentials: None,
+                    region: None,
+                    service: None,
+                },
+                extensions,
+            );
+            let mut input = create_input("engine-binding-denied", None);
+            input.object_lock_enabled_for_bucket = lock_enabled.then_some(true);
+            let error = DefaultBucketUsecase::without_context()
+                .execute_create_bucket(request, input)
+                .await
+                .expect_err("a non-root caller must not probe or bind a bucket engine");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
+        }
     }
 
     #[tokio::test]

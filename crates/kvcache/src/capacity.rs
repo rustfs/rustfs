@@ -14,8 +14,11 @@
 
 //! Disk usage and the capacity policy the evictor applies.
 
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 /// Space on the filesystem holding a drive directory. Everything on the
 /// filesystem counts, not only the cache's own files.
@@ -53,6 +56,107 @@ impl FsStats for StatvfsFs {
             available_bytes: stats.free,
         })
     }
+}
+
+static RESERVATIONS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Bytes reserved for segment allocations on one filesystem that are not yet
+/// reflected in filesystem usage (in-flight allocations and sparse files).
+#[derive(Debug)]
+pub(crate) struct AllocationReservation {
+    key: u64,
+    remaining: Mutex<u64>,
+}
+
+impl AllocationReservation {
+    pub(crate) fn consume(&self, bytes: u64) {
+        let mut remaining = self.remaining.lock();
+        let released = (*remaining).min(bytes);
+        if released == 0 {
+            return;
+        }
+        *remaining -= released;
+        release_reserved_bytes(self.key, released);
+    }
+
+    pub(crate) fn release_remaining(&self) {
+        let remaining = std::mem::take(&mut *self.remaining.lock());
+        if remaining > 0 {
+            release_reserved_bytes(self.key, remaining);
+        }
+    }
+}
+
+impl Drop for AllocationReservation {
+    fn drop(&mut self) {
+        self.release_remaining();
+    }
+}
+
+fn release_reserved_bytes(key: u64, bytes: u64) {
+    let mut reserved = RESERVATIONS.lock();
+    if let Some(total) = reserved.get_mut(&key) {
+        *total = total.saturating_sub(bytes);
+        if *total == 0 {
+            reserved.remove(&key);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn filesystem_key(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().map(|metadata| metadata.dev())
+}
+
+#[cfg(windows)]
+fn filesystem_key(dir: &Path) -> Option<u64> {
+    let dir = dir.to_str()?;
+    rustfs_utils::os::get_volume_serial_number(dir).ok().map(u64::from)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn filesystem_key(_dir: &Path) -> Option<u64> {
+    None
+}
+
+fn reserve_for_key(
+    fs: &dyn FsStats,
+    dir: &Path,
+    key: u64,
+    segment_bytes: u64,
+    high: f64,
+    force: bool,
+) -> Option<Arc<AllocationReservation>> {
+    let mut reserved = RESERVATIONS.lock();
+    let usage = fs.usage(dir).ok()?;
+    let total = usage.total_bytes.max(1) as f64;
+    let used = usage.total_bytes.saturating_sub(usage.available_bytes);
+    let pending = reserved.get(&key).copied().unwrap_or(0);
+    let projected = used.saturating_add(pending).saturating_add(segment_bytes);
+    if !force && (projected as f64) / total >= high {
+        return None;
+    }
+    reserved.insert(key, pending.saturating_add(segment_bytes));
+    drop(reserved);
+    Some(Arc::new(AllocationReservation {
+        key,
+        remaining: Mutex::new(segment_bytes),
+    }))
+}
+
+/// Reserves `segment_bytes` against a filesystem's high watermark across every
+/// drive and store sharing that filesystem. Returns `None` when the projected
+/// usage would reach `high`, unless `force` allows the reservation.
+pub(crate) fn reserve_segment_allocation(
+    fs: &dyn FsStats,
+    dir: &Path,
+    segment_bytes: u64,
+    high: f64,
+    force: bool,
+) -> Option<Arc<AllocationReservation>> {
+    let key = filesystem_key(dir)?;
+    reserve_for_key(fs, dir, key, segment_bytes, high, force)
 }
 
 /// Usage fractions of a drive's filesystem.
@@ -102,6 +206,8 @@ pub struct CapacityPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::path::Path;
 
     #[test]
     fn watermarks_must_be_ordered() {
@@ -123,5 +229,77 @@ mod tests {
     fn missing_directory_has_no_capacity_estimate() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(StatvfsFs.usage(&dir.path().join("missing")).is_err());
+    }
+
+    struct FixedFs(DiskUsage);
+
+    impl FsStats for FixedFs {
+        fn usage(&self, _dir: &Path) -> io::Result<DiskUsage> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn segment_reservations_are_shared_and_released_by_consume_and_drop() {
+        let fs = FixedFs(DiskUsage {
+            total_bytes: 1_000,
+            available_bytes: 900,
+        });
+        let key = 0x5eed_0001;
+        let first = reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false).expect("first reservation fits");
+        assert!(
+            reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false).is_none(),
+            "a second reservation on the same filesystem must account for the first"
+        );
+        first.consume(300);
+        let third = reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false)
+            .expect("consumed bytes free the reservation headroom");
+        drop(third);
+        drop(first);
+        assert!(!RESERVATIONS.lock().contains_key(&key), "reservation drops to zero");
+    }
+
+    #[test]
+    fn concurrent_segment_reservations_do_not_overshoot_the_high_watermark() {
+        let fs = FixedFs(DiskUsage {
+            total_bytes: 1_000,
+            available_bytes: 900,
+        });
+        let key = 0x5eed_0002;
+        let barrier = std::sync::Barrier::new(4);
+        let grants = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let fs = &fs;
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    reserve_for_key(fs, Path::new("unused"), key, 400, 0.7, false)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("reservation thread joins"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(grants.iter().filter(|grant| grant.is_some()).count(), 1);
+        for grant in grants.into_iter().flatten() {
+            drop(grant);
+        }
+        assert!(!RESERVATIONS.lock().contains_key(&key));
+    }
+
+    #[test]
+    fn forced_reservations_allow_deletes_above_the_high_watermark() {
+        let fs = FixedFs(DiskUsage {
+            total_bytes: 1_000,
+            available_bytes: 900,
+        });
+        let key = 0x5eed_0003;
+        let forced = reserve_for_key(&fs, Path::new("unused"), key, 800, 0.7, true)
+            .expect("forced allocation reserves space above the high watermark");
+        assert_eq!(RESERVATIONS.lock().get(&key), Some(&800));
+        drop(forced);
+        assert!(!RESERVATIONS.lock().contains_key(&key));
     }
 }
