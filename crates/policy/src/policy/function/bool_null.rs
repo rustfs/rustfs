@@ -13,11 +13,18 @@
 // limitations under the License.
 
 use super::func::InnerFunc;
+use super::key::Key;
+use super::key_name::{AwsKeyName, KeyName};
 use serde::de::{Error, IgnoredAny, SeqAccess};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{collections::HashMap, fmt};
 
 pub type BoolFunc = InnerFunc<BoolFuncValue>;
+
+pub(super) fn key_empty_string_is_absent(key: &Key) -> bool {
+    key.variable.is_none() && matches!(key.name, KeyName::Aws(AwsKeyName::AWSSourceIP))
+}
+
 impl BoolFunc {
     pub fn evaluate_bool(&self, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
@@ -34,12 +41,18 @@ impl BoolFunc {
 
     pub fn evaluate_null(&self, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
-            // An empty string is the condition map's representation of a request
-            // fact that could not be determined (for example an unknown client
-            // address), so it counts as absent for Null.
+            // An empty string is the condition map's representation of an unknown
+            // client address, so only aws:SourceIp counts an empty value as absent
+            // for Null. Other keys keep empty values as present.
             let len = values
                 .get(inner.key.name().as_str())
-                .map(|values| values.iter().filter(|value| !value.is_empty()).count())
+                .map(|values| {
+                    if key_empty_string_is_absent(&inner.key) {
+                        values.iter().filter(|value| !value.is_empty()).count()
+                    } else {
+                        values.len()
+                    }
+                })
                 .unwrap_or(0);
             let r = if inner.values.0 { len == 0 } else { len != 0 };
 
@@ -148,6 +161,15 @@ mod tests {
             assert!(!null_true.evaluate_null(&values));
             assert!(null_false.evaluate_null(&values));
         }
+    }
+
+    #[test]
+    fn evaluate_null_keeps_empty_string_values_present_for_other_keys() {
+        let user_agent_null_true = new_func(Aws(AWSUserAgent), None, true);
+        let user_agent_null_false = new_func(Aws(AWSUserAgent), None, false);
+        let values = HashMap::from([("UserAgent".to_string(), vec![String::new()])]);
+        assert!(!user_agent_null_true.evaluate_null(&values));
+        assert!(user_agent_null_false.evaluate_null(&values));
     }
 
     #[test_case(r#"{"aws:SecureTransport": "true"}"#, new_func(Aws(AWSSecureTransport), None, true); "1")]
