@@ -526,7 +526,7 @@ mod tests {
 
         let anon_request = list_buckets_request("/")
             .header("awsaccesskeyid", "x")
-            .header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
             .header("content-type", "multipart/form-data; boundary=x")
             .header("action", "AssumeRole")
             .body(Empty::new())

@@ -265,13 +265,21 @@ fn get_boundary(stack: Option<&str>) {
                                 if expected == 304 {
                                     assert_eq!(error.code(), &S3ErrorCode::NotModified);
                                     assert_conditional_headers(error.headers().unwrap(), index, &info);
+                                } else if expected == 416 {
+                                    assert_eq!(error.code(), &S3ErrorCode::InvalidRange);
+                                    assert_eq!(
+                                        error
+                                            .headers()
+                                            .and_then(|headers| headers.get(http::header::CONTENT_RANGE))
+                                            .map(HeaderValue::as_bytes),
+                                        Some(&b"bytes */7"[..])
+                                    );
                                 } else {
                                     assert!(error.headers().is_none());
                                     assert_eq!(
                                         error.code(),
                                         &match expected {
                                             412 => S3ErrorCode::PreconditionFailed,
-                                            416 => S3ErrorCode::InvalidRange,
                                             _ => S3ErrorCode::InternalError,
                                         }
                                     );
@@ -305,7 +313,10 @@ fn get_boundary(stack: Option<&str>) {
                             412 => assert_error_body(&response, "PreconditionFailed"),
                             416 => {
                                 assert_error_body(&response, "InvalidRange");
-                                assert!(!response.headers().contains_key(http::header::CONTENT_RANGE));
+                                assert_eq!(
+                                    response.headers().get(http::header::CONTENT_RANGE).map(HeaderValue::as_bytes),
+                                    Some(&b"bytes */7"[..])
+                                );
                             }
                             _ => assert_error_body(&response, "InternalError"),
                         };

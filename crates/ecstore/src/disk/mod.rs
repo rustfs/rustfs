@@ -3403,6 +3403,16 @@ pub struct DeleteOptions {
     /// Deferred repair must compare both full metadata files under the publication lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_overwrite: Option<OverwriteRollbackProof>,
+    /// Restore cleanup has removed the copy-back markers and intentionally reclaims
+    /// the local copy-back directory that the recovered version still names. The
+    /// directory's payload parts may be removed without the retired-generation check;
+    /// user entries inside it are still preserved.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discard_restore_copyback: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub const DELETE_RECOVERY_PROTOCOL_VERSION: u32 = 1;

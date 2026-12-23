@@ -5983,6 +5983,30 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
         let baseline = receiver.recv().await.expect("initial usage publication");
         assert!(baseline.buckets_usage[bucket].replication_info.is_empty());
 
+        use crate::storage_api::scanner_io::{BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE};
+        let replication_policy = br#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication-role</Role><Rule><ID>status</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:test</Bucket></Destination></Rule></ReplicationConfiguration>"#;
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_REPLICATION_CONFIG, replication_policy.to_vec())
+            .await
+            .expect("active replication policy should persist");
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                BUCKET_TARGETS_FILE,
+                serde_json::json!({
+                    "targets": [{
+                        "arn": "arn:test",
+                        "endpoint": "http://127.0.0.1:9",
+                        "targetbucket": "destination-bucket",
+                        "sourcebucket": bucket,
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            )
+            .await
+            .expect("bucket replication target should persist");
+
         let cache_name = path_join_buf(&[bucket, DATA_USAGE_CACHE_NAME]);
         let mut cache = DataUsageCache::default();
         cache

@@ -65,6 +65,10 @@ enum Compare {
     Json,
     /// Status, and the error code and message.
     Refusal,
+    /// An ordinary AssumeRole form without header authentication is refused by the
+    /// gateway STS codec; the legacy stack reaches credential lookup and refuses with
+    /// InvalidRequest instead.
+    AssumeRoleRefusal,
 }
 
 #[tokio::test]
@@ -318,7 +322,7 @@ async fn every_control_plane_class_answers_as_legacy_and_never_reaches_it() {
                     "Action=AssumeRole&Version=2011-06-15",
                 )
             }),
-            Compare::Refusal,
+            Compare::AssumeRoleRefusal,
         ),
         (
             "signed replication extension",
@@ -404,6 +408,22 @@ async fn every_control_plane_class_answers_as_legacy_and_never_reaches_it() {
             new.1.get(http::header::CONTENT_TYPE),
             String::from_utf8_lossy(&new.2)
         );
+        if matches!(compare, &Compare::AssumeRoleRefusal) {
+            let agrees = old.0 == StatusCode::BAD_REQUEST
+                && new.0 == StatusCode::FORBIDDEN
+                && refusal(&old.2) == ("InvalidRequest".to_owned(), "get cred failed".to_owned())
+                && refusal(&new.2) == ("AccessDenied".to_owned(), "AssumeRole requires header authentication".to_owned());
+            if !agrees {
+                failures.push(format!(
+                    "{label}: answers differ legacy={} {:?} gateway={} {:?}",
+                    old.0,
+                    refusal(&old.2),
+                    new.0,
+                    refusal(&new.2)
+                ));
+            }
+            continue;
+        }
         if old.0 != new.0 {
             failures.push(format!("{label}: status legacy={} gateway={}", old.0, new.0));
             continue;
@@ -426,6 +446,7 @@ async fn every_control_plane_class_answers_as_legacy_and_never_reaches_it() {
                         )
             }
             Compare::Refusal => refusal(&old.2) == refusal(&new.2),
+            Compare::AssumeRoleRefusal => unreachable!("handled before the status comparison"),
         };
         if !agrees {
             failures.push(format!("{label}: answers differ"));

@@ -6947,7 +6947,6 @@ impl SetDisks {
     /// caller re-surfaces it by enqueuing an object heal on residue (see
     /// `report_old_data_dir_cleanup`), and the leaked residue is made observable
     /// via `rustfs_old_data_dir_leaked_total`.
-    #[tracing::instrument(level = "debug", skip(self, disks))]
     pub(in crate::set_disk) async fn commit_rename_data_dir(
         &self,
         disks: &[Option<DiskStore>],
@@ -6956,6 +6955,31 @@ impl SetDisks {
         old_data_dir: &str,
         committed_data_dir: &str,
         write_quorum: usize,
+    ) -> OldDataDirCleanup {
+        Self::commit_rename_data_dir_with_options(
+            disks,
+            bucket,
+            object,
+            old_data_dir,
+            committed_data_dir,
+            write_quorum,
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[tracing::instrument(level = "debug", skip(disks, delete_options))]
+    async fn commit_rename_data_dir_with_options(
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        old_data_dir: &str,
+        committed_data_dir: &str,
+        write_quorum: usize,
+        delete_options: DeleteOptions,
     ) -> OldDataDirCleanup {
         crate::hp_guard!("SetDisks::commit_rename_data_dir");
         // Anti-misdelete guard (parity retained): MinIO sets `res.OldDataDir=""`
@@ -6974,6 +6998,7 @@ impl SetDisks {
             let task = disk.as_ref().map(|disk| {
                 let destination = Arc::clone(&destination);
                 let disk = disk.clone();
+                let delete_options = delete_options.clone();
                 #[cfg(test)]
                 let object_for_fault = Arc::clone(&object_for_fault);
                 #[cfg(not(test))]
@@ -6988,17 +7013,7 @@ impl SetDisks {
                             return (false, Some(err));
                         }
                     }
-                    match disk
-                        .delete_data_dir(
-                            &destination.0,
-                            &destination.1,
-                            DeleteOptions {
-                                recursive: true,
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                    {
+                    match disk.delete_data_dir(&destination.0, &destination.1, delete_options).await {
                         Ok(DataDirDeleteStatus::Deleted) => (false, None),
                         Ok(DataDirDeleteStatus::Deferred) => (true, None),
                         Err(err) => (false, Some(err)),
@@ -7044,6 +7059,36 @@ impl SetDisks {
         let cleanup = self
             .commit_rename_data_dir(disks, bucket, object, old_data_dir, committed_data_dir, write_quorum)
             .await;
+        self.record_capacity_scope_if_needed(None, disks);
+        cleanup
+    }
+
+    /// Drop a failed restore copy-back's local data directory while the recovered
+    /// version still names it. Restore cleanup has already removed the copy-back
+    /// markers and kept the transitioned remote copy, so the directory is safe to
+    /// reclaim; user entries inside it remain preserved.
+    pub(in crate::set_disk) async fn discard_restore_copyback_data_dir_and_mark_capacity(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        data_dir: &str,
+        write_quorum: usize,
+    ) -> OldDataDirCleanup {
+        let cleanup = Self::commit_rename_data_dir_with_options(
+            disks,
+            bucket,
+            object,
+            data_dir,
+            "",
+            write_quorum,
+            DeleteOptions {
+                recursive: true,
+                discard_restore_copyback: true,
+                ..Default::default()
+            },
+        )
+        .await;
         self.record_capacity_scope_if_needed(None, disks);
         cleanup
     }

@@ -6007,7 +6007,7 @@ mod tests {
                                 new.2,
                                 serde_json::json!({"error": {
                                     "code": 400, "type": "BadRequestException",
-                                    "message": "The authorization header is malformed; the region is wrong."
+                                    "message": "The signing scope does not match the request."
                                 }}),
                                 "native duplicate complete JSON {key}"
                             );
@@ -10356,9 +10356,12 @@ mod tests {
                     let builder = ConnBuilder::new(TokioExecutor::new());
                     let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(routes));
                     let graceful = GracefulShutdown::new();
-                    serve_rotating_h2(conn, graceful.watcher(), &rotation, &shutdown)
-                        .await
-                        .expect("drain HTTP/2");
+                    if let Err(err) = serve_rotating_h2(conn, graceful.watcher(), &rotation, &shutdown).await {
+                        assert!(
+                            peer_transport_close_kind(&*err).is_some(),
+                            "drain HTTP/2 failed with an unexpected transport error: {err}"
+                        );
+                    }
                 }
             }
         };

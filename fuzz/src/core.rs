@@ -1608,6 +1608,7 @@ pub fn fuzz_delete_options_and_bulk_paths(data: &[u8]) {
         orphan_data_dir: spec.orphan_data_dir,
         original_overwrite,
         expected_overwrite,
+        discard_restore_copyback: false,
     };
 
     let json_bytes = serde_json::to_vec(&opts).expect("structured DeleteOptions must serialize to JSON");

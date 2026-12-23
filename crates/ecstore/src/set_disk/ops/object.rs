@@ -28769,9 +28769,13 @@ mod heterogeneous_pool_put_tests {
                 ),
             ],
             async {
+                let opts = ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                };
                 let mut first_reader = PutObjReader::from_vec(large_payload(0x11));
                 set_disks
-                    .put_object(bucket, object, &mut first_reader, &ObjectOptions::default())
+                    .put_object(bucket, object, &mut first_reader, &opts)
                     .await
                     .expect("first fenced PUT should commit");
                 let old_dir = current_data_dir(&disk_stores[0], bucket, object).await;
@@ -28779,7 +28783,7 @@ mod heterogeneous_pool_put_tests {
                 let fault = cleanup_fault_injection::fail_cleanup_on(object, &[0, 1, 2, 3]);
                 let mut overwrite_reader = PutObjReader::from_vec(large_payload(0x22));
                 set_disks
-                    .put_object(bucket, object, &mut overwrite_reader, &ObjectOptions::default())
+                    .put_object(bucket, object, &mut overwrite_reader, &opts)
                     .await
                     .expect("overwrite should commit even when old-data cleanup fails");
                 for disk in &disk_stores {
@@ -28836,9 +28840,13 @@ mod heterogeneous_pool_put_tests {
                 ),
             ],
             async {
+                let opts = ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                };
                 let mut first_reader = PutObjReader::from_vec(large_payload(0x31));
                 set_disks
-                    .put_object(bucket, object, &mut first_reader, &ObjectOptions::default())
+                    .put_object(bucket, object, &mut first_reader, &opts)
                     .await
                     .expect("first fenced PUT should commit");
                 let old_dir = current_data_dir(&disk_stores[0], bucket, object).await;
@@ -28846,14 +28854,14 @@ mod heterogeneous_pool_put_tests {
                 let fault = cleanup_fault_injection::fail_cleanup_on(object, &[0, 1, 2, 3]);
                 let mut second_reader = PutObjReader::from_vec(large_payload(0x32));
                 set_disks
-                    .put_object(bucket, object, &mut second_reader, &ObjectOptions::default())
+                    .put_object(bucket, object, &mut second_reader, &opts)
                     .await
                     .expect("second fenced PUT should commit and leave a receipt");
                 drop(fault);
 
                 let mut third_reader = PutObjReader::from_vec(large_payload(0x33));
                 set_disks
-                    .put_object(bucket, object, &mut third_reader, &ObjectOptions::default())
+                    .put_object(bucket, object, &mut third_reader, &opts)
                     .await
                     .expect("third fenced PUT should advance the current epoch");
 

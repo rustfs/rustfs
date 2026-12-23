@@ -368,12 +368,11 @@ impl SetDisks {
         self.invalidate_get_object_metadata_cache(bucket, object).await;
         if let Some(data_dir) = copyback_data_dir {
             let cleanup = self
-                .commit_rename_data_dir_and_mark_capacity(
+                .discard_restore_copyback_data_dir_and_mark_capacity(
                     &disks,
                     bucket,
                     object,
                     &data_dir.to_string(),
-                    "",
                     self.default_write_quorum(),
                 )
                 .await;

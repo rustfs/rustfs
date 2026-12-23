@@ -13756,6 +13756,13 @@ mod crash_consistency {
                     .expect("ordinary Abort must only remove upload staging");
                 let replayed = complete(&set_disks, bucket, object, &u_new, parts_retry).await.expect("replay the committed upload and reclaim its original source");
                 assert!(replayed.multipart_completion_replayed);
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while set_disks.ctx.namespace_commits_pending() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("replayed multipart publication owners must drain before restart");
 
                 let (body, _) = read_object(&set_disks, bucket, object).await;
                 assert_eq!(body, new, "the committed replacement must remain readable after the crash");

@@ -480,7 +480,7 @@ pub(crate) mod scanner_io {
     pub(crate) use rustfs_ecstore::api::{
         bucket::{
             lifecycle::bucket_lifecycle_ops::init_background_expiry,
-            metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG},
+            metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE},
             metadata_sys::update as update_bucket_metadata,
         },
         data_usage::{

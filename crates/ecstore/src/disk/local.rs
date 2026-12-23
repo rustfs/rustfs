@@ -311,6 +311,10 @@ fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<Vec<PathBuf>> {
             rollback.push(entry.path());
             continue;
         }
+        if retired && kind.is_file() && name == super::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE {
+            parts.push(entry.path());
+            continue;
+        }
         if retired
             && kind.is_file()
             && name
@@ -380,6 +384,7 @@ fn is_delete_transaction_marker(entry: &str, prefix: &str) -> bool {
 fn is_metadata_less_data_dir_entry(entry: &str) -> bool {
     !entry.ends_with(SLASH_SEPARATOR)
         && (delete_recovery_part_file(entry)
+            || entry == super::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE
             || entry == STORAGE_FORMAT_FILE_BACKUP
             || entry == DELETE_QUORUM_COMMITTED_FILE
             || entry == delete_recovery::PREPARED
@@ -11596,9 +11601,8 @@ impl LocalDisk {
             // As in publication: metadata gate before the data-dir namespace.
             let owner = os::acquire_metadata_mutation_lease(&object_path, owner).await?;
             let data_path = self.io_get_object_path(volume, path)?;
-            let result = self
-                .remove_user_data_dir(volume, &data_path, Some(data_dir), Some(owner))
-                .await;
+            let retired = (!opts.discard_restore_copyback).then_some(data_dir);
+            let result = self.remove_user_data_dir(volume, &data_path, retired, Some(owner)).await;
             self.io_backend.invalidate_cached_fds_under(volume, path);
             if result.is_ok() {
                 // Retirement also wakes the worker for previously detached payloads.

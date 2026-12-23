@@ -109,7 +109,7 @@ impl Authorizer for EarlyAuthorizer {
             // generic checksum check can return InvalidRequest during decoding.
             if decision == Decision::Allow
                 && matches!(context.auth_scheme(), AuthSchemeRef::SigV2Header | AuthSchemeRef::SigV2Presigned)
-                && request.operation.starts_with("Put")
+                && (request.operation.starts_with("Put") || request.operation == "DeleteObjects")
                 && rustfs_gateway::CHECKSUM_REQUIRED_OPERATIONS.contains(&request.operation)
                 && let Some(headers) = context.headers()
             {

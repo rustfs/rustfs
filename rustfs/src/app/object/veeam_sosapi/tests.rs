@@ -25,6 +25,11 @@ fn empty_member_archive(key: &str) -> Bytes {
     Bytes::from(archive)
 }
 
+fn crc32_checksum_header(body: &[u8]) -> (&'static str, String) {
+    let checksum = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, body).expect("fixture CRC32");
+    ("x-amz-checksum-crc32", checksum.encoded)
+}
+
 fn element_text<'a>(xml: &'a str, element: &str) -> &'a str {
     let start = format!("<{element}>");
     let end = format!("</{element}>");
@@ -1081,7 +1086,9 @@ fn veeam_sosapi_http_contract() {
                 (
                     Method::PUT,
                     format!("{system_uri}?tagging"),
-                    Vec::new(),
+                    vec![crc32_checksum_header(
+                        b"<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>",
+                    )],
                     Bytes::from_static(
                         b"<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>",
                     ),
@@ -1091,7 +1098,9 @@ fn veeam_sosapi_http_contract() {
                 (
                     Method::PUT,
                     format!("{system_uri}?retention"),
-                    Vec::new(),
+                    vec![crc32_checksum_header(
+                        b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2030-01-01T00:00:00.000Z</RetainUntilDate></Retention>",
+                    )],
                     Bytes::from_static(
                         b"<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2030-01-01T00:00:00.000Z</RetainUntilDate></Retention>",
                     ),
@@ -1100,7 +1109,7 @@ fn veeam_sosapi_http_contract() {
                 (
                     Method::PUT,
                     format!("{system_uri}?legal-hold"),
-                    Vec::new(),
+                    vec![crc32_checksum_header(b"<LegalHold><Status>ON</Status></LegalHold>")],
                     Bytes::from_static(b"<LegalHold><Status>ON</Status></LegalHold>"),
                 ),
                 (
