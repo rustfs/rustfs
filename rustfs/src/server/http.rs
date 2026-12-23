@@ -10343,7 +10343,7 @@ mod tests {
             let holder = holder.clone();
             let shutdown = shutdown.clone();
             async move {
-                for _ in 0..2 {
+                for step in 0..2 {
                     let (socket, _) = listener.accept().await.expect("control dial");
                     let (acceptor, rotation) = holder.handshake_snapshot();
                     let stream = acceptor.accept(socket).await.expect("handshake");
@@ -10356,9 +10356,14 @@ mod tests {
                     let builder = ConnBuilder::new(TokioExecutor::new());
                     let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(routes));
                     let graceful = GracefulShutdown::new();
-                    serve_rotating_h2(conn, graceful.watcher(), &rotation, &shutdown)
-                        .await
-                        .expect("drain HTTP/2");
+                    let result = serve_rotating_h2(conn, graceful.watcher(), &rotation, &shutdown).await;
+                    assert_eq!(rotation.is_cancelled(), step == 0);
+                    assert_eq!(shutdown.is_cancelled(), step == 1);
+                    // The peer can close after receiving trailers but before Hyper's final write.
+                    // The client below must still observe the exact terminal status and transport close.
+                    if let Err(err) = result {
+                        assert_eq!(peer_transport_close_kind(&*err), Some("broken_pipe"), "drain HTTP/2: {err:?}");
+                    }
                 }
             }
         };
@@ -10387,14 +10392,16 @@ mod tests {
                 assert_eq!(current_outbound_tls_state().await.generation, generation);
                 if step == 0 {
                     holder.swap(&replacement);
-                    assert_eq!(responses.message().await.expect_err("rotation").code(), tonic::Code::Aborted);
-                    drop(responses);
-                    while !state.transport_closed() {
-                        tokio::task::yield_now().await;
-                    }
+                    let status = responses.message().await.expect_err("rotation");
+                    assert_eq!(status.code(), tonic::Code::Aborted);
+                    assert_eq!(status.message(), rustfs_protos::READ_STREAM_TLS_RETIRED);
                 } else {
                     shutdown.cancel();
                     assert!(responses.message().await.expect("end").is_none());
+                }
+                drop(responses);
+                while !state.transport_closed() {
+                    tokio::task::yield_now().await;
                 }
             }
         };
