@@ -52,8 +52,8 @@ use crate::services::notification_sys::{
 };
 use crate::services::tier::tier::{TierConfigMgr, TierDestinationId, TierOperationLease, tier_destination_id_from_metadata};
 use crate::set_disk::{
-    SetDisks, get_lock_acquire_timeout, get_object_lock_diag_slow_acquire_threshold, get_object_lock_diag_slow_hold_threshold,
-    is_lock_optimization_enabled, is_object_lock_diag_enabled,
+    KeyAbsence, SetDisks, get_lock_acquire_timeout, get_object_lock_diag_slow_acquire_threshold,
+    get_object_lock_diag_slow_hold_threshold, is_lock_optimization_enabled, is_object_lock_diag_enabled,
 };
 use crate::storage_api_contracts::{
     namespace::NamespaceLocking as _,
@@ -3129,7 +3129,16 @@ fn check_batch_delete_condition(object: &ObjectToDelete, snapshot: &ConditionalD
             "invalid current-object delete condition".to_owned(),
         ));
     }
-    if !condition.matches(snapshot.current.etag.as_deref().unwrap_or_default()) {
+    let actual_size = if condition.expected_size().is_some() {
+        Some(snapshot.current.get_actual_size()?)
+    } else {
+        None
+    };
+    if !condition.matches_object(
+        snapshot.current.etag.as_deref().unwrap_or_default(),
+        snapshot.current.mod_time,
+        actual_size,
+    ) {
         return Err(StorageError::PreconditionFailed);
     }
     Ok(())
@@ -5624,7 +5633,9 @@ impl ECStore {
             } else {
                 self.completed_decommission_pools().await
             };
-            let history = self.read_object_version_history(bucket, &name, &retired).await?;
+            let history = self
+                .read_object_version_history(bucket, &name, &retired, KeyAbsence::EveryDrive)
+                .await?;
             had_live_version = history
                 .iter()
                 .any(|version| !version.deleted && version.version_purge_status().is_empty());

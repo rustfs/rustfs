@@ -477,4 +477,9 @@ mod ephyra_s3_stateful_model_test;
 #[cfg(test)]
 mod s3_express_test;
 
+// Ephyra v2 stateful differential, metamorphic (1-pool vs 2-pool, Pool 1 online
+// vs offline anti-resurrection), and deterministic RPC/lock budget suite.
+#[cfg(test)]
+mod ephyra_v2_metamorphic_budget_test;
+
 pub mod tls_gen;

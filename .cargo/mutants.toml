@@ -1,0 +1,39 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Targeted mutation testing configuration for safety-critical state reducers.
+# Run via: `cargo mutants` (uses `cargo-nextest` for fast isolated test runs).
+
+test_tool = "nextest"
+copy_vcs = false
+gitignore = true
+timeout_multiplier = 3.0
+minimum_test_timeout = 60
+
+# Focus mutation budgets on high-impact quorum, quota, incarnation, IAM,
+# conditional-delete, and scanner-cache reducer modules.
+examine_globs = [
+    "crates/ecstore/src/store/rebalance/support.rs",
+    "crates/ecstore/src/bucket/quota/reservation.rs",
+    "crates/ecstore/src/bucket/metadata_sys.rs",
+    "crates/iam/src/manager.rs",
+    "rustfs/src/app/object/delete.rs",
+    "crates/scanner/src/scanner_io/cache.rs",
+]
+
+# Skip non-semantic formatting and logging boilerplate mutations.
+exclude_re = [
+    "impl.*Debug for",
+    "impl.*Display for",
+]

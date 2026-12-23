@@ -25,6 +25,7 @@ mod common;
 mod bucket_access;
 mod bucket_configs;
 mod bucket_core;
+mod bucket_engine;
 mod bucket_replication_lifecycle;
 mod express;
 mod hourly_lifecycle;

@@ -142,6 +142,7 @@ impl PostObjectHandler for GatewayBackend {
             // A browser upload is never routed to a bucket engine.
             refuse_unrouted(input.bucket.as_str(), dto::PostObject::NAME).map_err(handler_error)?;
 
+            validate_post_kms_fields(&input.fields).map_err(handler_error)?;
             install_post_archive_form_metadata(&mut envelope, &input.metadata).map_err(handler_error)?;
             let extract = crate::app::object::is_put_object_extract_requested(envelope.headers());
             let archive_open = extract && !post_archive_admission_closed();
@@ -230,6 +231,35 @@ impl PostObjectHandler for GatewayBackend {
 
 fn is_specific_etag(value: Option<&str>) -> bool {
     value.is_some_and(|value| value != "*")
+}
+
+// The legacy form grammar preserves raw KMS qualifiers, but the PUT input drops
+// context and bucket-key settings. Validate them before projecting the form.
+fn validate_post_kms_fields(fields: &dto::PostObjectFields) -> S3Result<()> {
+    let algorithm = fields.server_side_encryption.as_ref().map(|algorithm| algorithm.as_str());
+    if matches!(algorithm, None | Some("AES256"))
+        && fields.ssekms_key_id.is_none()
+        && fields.ssekms_encryption_context.is_none()
+        && fields.bucket_key_enabled.is_none()
+    {
+        return Ok(());
+    }
+    if fields.ssekms_key_id.as_deref().is_some_and(str::is_empty) {
+        return Err(s3_error!(InvalidArgument, "The KMS key ID must not be empty"));
+    }
+
+    let channel = rustfs_gateway_core::sse::headers::ManagedChannel {
+        algorithm: algorithm.map(Into::into),
+        kms_key_id: fields.ssekms_key_id.as_deref().map(Into::into),
+        context: fields.ssekms_encryption_context.as_deref().map(Into::into),
+        bucket_key_enabled: fields
+            .bucket_key_enabled
+            .map(|enabled| if enabled { "true" } else { "false" }.into()),
+    };
+    channel
+        .validate()
+        .map_err(|_| s3_error!(InvalidArgument, "Invalid server-side encryption parameters for POST Object"))?;
+    Ok(())
 }
 
 fn has_ssec_form_fields(fields: &dto::PostObjectFields) -> bool {

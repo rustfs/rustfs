@@ -167,6 +167,19 @@ fn extract_metrics_init_params(uri: &Uri) -> MetricsParams {
     mp
 }
 
+fn resolve_metrics_interval(raw: &str) -> S3Result<StdDuration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(StdDuration::from_secs(3));
+    }
+    match parse_duration(trimmed) {
+        Ok(tick) if !tick.is_zero() => Ok(tick),
+        Ok(_) => Err(s3_error!(InvalidArgument, "interval must be greater than zero")),
+        Err(_) if trimmed == "0" => Err(s3_error!(InvalidArgument, "interval must be greater than zero")),
+        Err(_) => Ok(StdDuration::from_secs(3)),
+    }
+}
+
 fn resolve_sample_count(mp: &MetricsParams) -> u64 {
     let requested = if mp.n_set { mp.n } else { DEFAULT_METRICS_SAMPLES };
 
@@ -237,7 +250,10 @@ impl Operation for MetricsHandler {
             return Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(encoded), header));
         }
 
-        let tick = parse_duration(&mp.tick).unwrap_or_else(|_| StdDuration::from_secs(3));
+        let tick = resolve_metrics_interval(&mp.tick)?;
+        if tick.is_zero() {
+            return Err(s3_error!(InvalidArgument, "interval must be greater than zero"));
+        }
         let mut n = resolve_sample_count(&mp);
 
         let types = if mp.types != 0 {
@@ -394,6 +410,67 @@ mod tests {
 
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
             assert_eq!(err.message(), Some("Signature is required"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn metrics_handler_rejects_zero_duration_interval_without_panicking() {
+        use crate::admin::runtime_sources::{AppContext, IamInterface};
+        use rustfs_credentials::Credentials;
+        use rustfs_iam::store::{Store as _, object::ObjectStore};
+        use rustfs_kms::KmsServiceManager;
+        use std::sync::Arc;
+
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+
+        struct TestKms;
+        impl crate::admin::runtime_sources::KmsInterface for TestKms {
+            fn handle(&self) -> Arc<KmsServiceManager> {
+                Arc::new(KmsServiceManager::new())
+            }
+        }
+
+        let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("init IAM");
+        let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+        assert!(context.publish_action_credentials(Credentials {
+            access_key: "realtime-root".to_string(),
+            secret_key: "realtime-root-secret".to_string(),
+            status: "on".to_string(),
+            ..Default::default()
+        }));
+
+        for uri in [
+            "/rustfs/admin/v3/realtime?interval=0s",
+            "/rustfs/admin/v3/realtime?interval=0ms",
+        ] {
+            let req = crate::admin::operation::test_support::TestRequest::new(Method::GET, Uri::from_static(uri))
+                .credentials("realtime-root", "realtime-root-secret", None)
+                .body(Body::empty())
+                .build();
+            let err = crate::runtime_sources::with_test_global_app_context(Arc::clone(&context), async {
+                MetricsHandler {}.call(req, Params::new()).await
+            })
+            .await
+            .expect_err("zero-duration interval must return 400 InvalidArgument instead of panicking");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "uri={uri}");
+            assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST), "uri={uri}");
         }
     }
 }

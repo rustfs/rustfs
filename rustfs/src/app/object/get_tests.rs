@@ -6958,3 +6958,104 @@ fn build_get_object_checksums_preserves_part_number_checksums_with_synthesized_r
         .expect("byte-range checksum lookup must succeed");
     assert!(ranged.crc32.is_none());
 }
+
+#[test]
+#[serial_test::serial]
+fn get_object_handles_sparse_part_numbers_and_zero_byte_tail_part() {
+    crate::app::gating_test_env::run_large_stack_test("get-sparse-part-number", || async {
+        use crate::app::storage_api::multipart_usecase::contract::multipart::CompletePart;
+        use crate::app::storage_api::test::contract::multipart::MultipartOperations as _;
+
+        let (store, bucket) = crate::app::gating_test_env::durable_quota_test_bucket("get-sparse-parts", 16 * 1024 * 1024).await;
+        let key = "sparse-get-key";
+        let upload = store
+            .new_multipart_upload(&bucket, key, &ObjectOptions::default())
+            .await
+            .expect("create multipart upload");
+
+        let part2_data = vec![b'B'; 5 * 1024 * 1024];
+        let mut part2_reader = PutObjReader::from_vec(part2_data.clone());
+        let part2 = store
+            .put_object_part(&bucket, key, &upload.upload_id, 2, &mut part2_reader, &ObjectOptions::default())
+            .await
+            .expect("upload sparse part 2");
+
+        let mut part5_reader = PutObjReader::from_vec(Vec::new());
+        let part5 = store
+            .put_object_part(&bucket, key, &upload.upload_id, 5, &mut part5_reader, &ObjectOptions::default())
+            .await
+            .expect("upload 0-byte tail part 5");
+
+        Arc::clone(&store)
+            .complete_multipart_upload(
+                &bucket,
+                key,
+                &upload.upload_id,
+                vec![
+                    CompletePart {
+                        part_num: 2,
+                        etag: part2.etag,
+                        ..Default::default()
+                    },
+                    CompletePart {
+                        part_num: 5,
+                        etag: part5.etag,
+                        ..Default::default()
+                    },
+                ],
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("complete sparse multipart upload");
+
+        let usecase = DefaultObjectUsecase::from_global();
+
+        // GET ?partNumber=2 -> 206 Partial Content + Content-Range + Content-Length + parts_count: 2 + exact bytes
+        let mut input2 = get_object_input(&bucket, key, None);
+        input2.part_number = Some(2);
+        let resp2 = Box::pin(get_object_gateway(
+            &usecase,
+            get_envelope(HeaderMap::new(), http::Extensions::new()),
+            input2,
+        ))
+        .await
+        .expect("GET ?partNumber=2 must succeed");
+        assert_eq!(resp2.output.dto.content_length, Some(part2_data.len() as i64));
+        assert_eq!(resp2.output.dto.parts_count, Some(2));
+        let expected_range = format!("bytes 0-{}/{}", part2_data.len() - 1, part2_data.len());
+        assert_eq!(resp2.output.dto.content_range.as_deref(), Some(expected_range.as_str()));
+        let body2 = read_get_body(resp2.output.body.expect("body")).await;
+        assert_eq!(body2.len(), part2_data.len());
+        assert_eq!(&body2[..], part2_data.as_slice());
+
+        // GET ?partNumber=5 (0-byte tail part) -> 200 OK (no Content-Range), Content-Length: 0, parts_count: 2, empty body
+        let mut input5 = get_object_input(&bucket, key, None);
+        input5.part_number = Some(5);
+        let resp5 = Box::pin(get_object_gateway(
+            &usecase,
+            get_envelope(HeaderMap::new(), http::Extensions::new()),
+            input5,
+        ))
+        .await
+        .expect("GET ?partNumber=5 (0-byte tail part) must succeed");
+        assert_eq!(resp5.output.dto.content_length, Some(0));
+        assert_eq!(resp5.output.dto.parts_count, Some(2));
+        assert!(
+            resp5.output.dto.content_range.is_none(),
+            "0-byte tail part must omit Content-Range so HTTP status is 200 OK"
+        );
+        let body5 = read_get_body(resp5.output.body.expect("body")).await;
+        assert!(body5.is_empty(), "0-byte tail part must return empty body");
+
+        // Missing partNumber=1 on sparse [Part 2, Part 5] must be rejected
+        let mut input1 = get_object_input(&bucket, key, None);
+        input1.part_number = Some(1);
+        Box::pin(get_object_gateway(
+            &usecase,
+            get_envelope(HeaderMap::new(), http::Extensions::new()),
+            input1,
+        ))
+        .await
+        .expect_err("GET ?partNumber=1 on sparse [Part 2, Part 5] must fail");
+    });
+}

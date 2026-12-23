@@ -18528,6 +18528,75 @@ async fn get_object_path_for_io_rejects_symlink_leaf() {
     assert!(matches!(disk.get_object_path_for_io("bucket", "object"), Err(DiskError::InvalidPath)));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn read_version_distinguishes_inaccessible_drive_from_denied_prefix() {
+    use crate::disk::error_reduce::{OBJECT_OP_IGNORED_ERRS, reduce_read_quorum_errs};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    // Root bypasses mode bits. Run the entire fixture as its unprivileged owner.
+    if rustix::process::geteuid().is_root() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "disk::local::test::read_version_distinguishes_inaccessible_drive_from_denied_prefix",
+            ])
+            .gid(65534)
+            .uid(65534)
+            .output()
+            .expect("run unprivileged regression");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "unprivileged regression failed: {output:?}"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("disk root");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+    ensure_test_volume(&disk, "bucket").await;
+    let prefix = dir.path().join("bucket/object");
+    fs::create_dir_all(&prefix).await.expect("object prefix");
+    let version = Uuid::new_v4();
+    let metadata = test_meta(test_file_info("object", version, None, Some(Bytes::from_static(b"inline"))));
+    fs::write(prefix.join(STORAGE_FORMAT_FILE), metadata)
+        .await
+        .expect("object metadata");
+    let version_id = version.to_string();
+    for read_data in [false, true] {
+        let opts = ReadOptions {
+            read_data,
+            ..Default::default()
+        };
+        for (blocked, expected) in [
+            (prefix.as_path(), DiskError::FileAccessDenied),
+            (dir.path(), DiskError::DiskAccessDenied),
+        ] {
+            let original = fs::metadata(blocked).await.expect("directory mode").permissions();
+            fs::set_permissions(blocked, std::fs::Permissions::from_mode(0o000))
+                .await
+                .expect("deny traversal");
+            let result = disk.read_version("", "bucket", "object", &version_id, &opts).await;
+            fs::set_permissions(blocked, original).await.expect("restore traversal");
+            let error = result.expect_err("metadata must be inaccessible");
+            assert_eq!(error, expected, "blocked={blocked:?} read_data={read_data}");
+            if blocked == dir.path() {
+                assert_eq!(
+                    reduce_read_quorum_errs(&[Some(error)], OBJECT_OP_IGNORED_ERRS, 1),
+                    Some(DiskError::ErasureReadQuorum)
+                );
+            }
+        }
+        let restored = disk
+            .read_version("", "bucket", "object", &version_id, &opts)
+            .await
+            .expect("restored version");
+        assert_eq!(restored.version_id, Some(version));
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn read_version_rejects_symlink_prefix_and_leaf() {
@@ -21566,6 +21635,7 @@ fn cancelled_whole_file_io_retains_only_its_native_device() {
                 std::fs::write(dir.path().join("bucket/object"), CONTENT).expect("object");
                 let path = disk.io_get_object_open_path("bucket", "object").expect("native path");
                 let _sync_probe = durable_rename.then(|| os::file_sync_probe::set_blocking(&disk.root));
+                let queue = Arc::downgrade(&disk.blocking_queue);
                 let wrapper = LocalDiskWrapper::new(Arc::new(disk), false);
                 let first = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let second = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
@@ -21640,7 +21710,18 @@ fn cancelled_whole_file_io_retains_only_its_native_device() {
                 } else {
                     release_tx.send(()).expect("release native work before assertions");
                 }
-                tokio::task::spawn_blocking(|| ()).await.expect("native read queue drained");
+                if conditional {
+                    // Draining the caller's Tokio pool cannot fence a dedicated fsync worker.
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while queue.strong_count() != 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("conditional write worker released the fixture queue");
+                } else {
+                    tokio::task::spawn_blocking(|| ()).await.expect("native read queue drained");
+                }
                 assert_eq!([node.snapshot().active, first.snapshot().active, second.snapshot().active], [0, 0, 0]);
                 assert_eq!(node.completed(), Some(0), "cancellation is not completed work");
                 assert_eq!(
@@ -26104,6 +26185,43 @@ async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
             .expect("previous bytes should remain readable after rollback"),
         previous
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn conditional_mrf_manifest_uses_one_fsync_job_per_mutation() {
+    use tempfile::tempdir;
+
+    const MANIFEST: &str = ".heal-mrf-commit.0.bin";
+    let _mode = durability_mode_override::set(DurabilityMode::Relaxed);
+    let dir = tempdir().expect("create manifest disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open manifest disk");
+    disk.wait_for_multipart_index_bootstrap().await;
+    disk.wait_for_startup_cleanup().await;
+    let first = Bytes::from_static(b"first");
+    let second = Bytes::from_static(b"second");
+
+    for (expected, replacement) in [
+        (None, Some(first.clone())),
+        (Some(first), Some(second.clone())),
+        (Some(second), None),
+    ] {
+        let jobs = disk.blocking_queue.submitted_jobs_for_test();
+        let fsync_jobs = disk.blocking_queue.submitted_fsync_jobs_for_test();
+        assert_eq!(
+            disk.compare_and_update_file(RUSTFS_META_BUCKET, MANIFEST, expected, replacement)
+                .await
+                .expect("commit MRF manifest mutation"),
+            ConditionalFileUpdate::Updated
+        );
+        assert_eq!(
+            disk.blocking_queue.submitted_fsync_jobs_for_test() - fsync_jobs,
+            1,
+            "MRF manifest syncs must stay off the foreground blocking pool even under relaxed durability"
+        );
+        assert_eq!(disk.blocking_queue.submitted_jobs_for_test() - jobs, 1);
+    }
 }
 
 #[cfg(unix)]

@@ -36,6 +36,8 @@ mod list_objects_v1_marker;
 #[cfg(feature = "core")]
 mod multipart_list_parts_quorum;
 #[cfg(feature = "core")]
+mod multipool_and_admin_inputs;
+#[cfg(feature = "core")]
 mod s3_express;
 #[cfg(feature = "s3-select")]
 mod s3_select;
@@ -65,6 +67,8 @@ pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
 pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
 #[cfg(feature = "core")]
 pub use multipart_list_parts_quorum::fuzz_multipart_list_parts_quorum;
+#[cfg(feature = "core")]
+pub use multipool_and_admin_inputs::{fuzz_admin_inputs, fuzz_multipool_read_quorum};
 #[cfg(feature = "core")]
 pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "core")]

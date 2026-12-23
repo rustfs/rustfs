@@ -1250,6 +1250,7 @@ pub(crate) use core::read_budget;
 mod ctx;
 mod express;
 mod metadata;
+pub(crate) use metadata::KeyAbsence;
 mod ops;
 pub(crate) use ops::bucket::BucketInfoQuorum;
 pub use ops::delete_recovery::scoped::{

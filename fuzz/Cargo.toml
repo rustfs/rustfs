@@ -478,3 +478,19 @@ required-features = ["core"]
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_multipool_read_quorum"
+path = "fuzz_targets/fuzz_multipool_read_quorum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_admin_inputs"
+path = "fuzz_targets/fuzz_admin_inputs.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false

@@ -3389,6 +3389,120 @@ async fn recoverable_upload_chunks_drains_remaining_frames_on_early_invalid_argu
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn extract_commit_guard_keeps_shutdown_waiting_until_delivery_is_enqueued() {
+    use crate::app::storage_api::object_usecase::helper::MutationCompletionProbe;
+    use crate::app::storage_api::test::ReqInfo;
+    use crate::app::storage_api::test::bucket::metadata::BUCKET_POLICY_CONFIG;
+    use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+    use crate::storage_api::startup::shutdown::{drain_background_deliveries, wait_for_detached_mutations};
+    use http::Method;
+
+    assert!(
+        drain_background_deliveries(Duration::from_secs(5)).await,
+        "prior serial deliveries must drain before the test starts"
+    );
+    assert!(
+        wait_for_detached_mutations(Duration::from_secs(5)).await,
+        "prior serial mutation owners must drain before the test starts"
+    );
+
+    let (store, context) = real_store_test_context().await;
+    let bucket = format!("extract-shutdown-drain-{}", Uuid::new_v4());
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("extract shutdown test bucket should be created");
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": ["s3:PutObject"],
+            "Resource": format!("arn:aws:s3:::{bucket}/*")
+        }]
+    });
+    metadata_sys::update(&bucket, BUCKET_POLICY_CONFIG, serde_json::to_vec(&policy).expect("policy JSON"))
+        .await
+        .expect("install extract member policy");
+
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_size(17);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "member.txt", &b"extracted payload"[..])
+        .await
+        .expect("append archive member");
+    let archive = builder.into_inner().await.expect("finish archive");
+
+    let probe = MutationCompletionProbe::install(&bucket);
+    let (entered, resume) = probe.pause_after_commit();
+    let usecase = DefaultObjectUsecase::with_context(Some(context));
+    let mut extensions = http::Extensions::new();
+    extensions.insert(ReqInfo {
+        bucket: Some(bucket.clone()),
+        object: Some("archive.tar".to_owned()),
+        ..Default::default()
+    });
+    let input = archive_input(&bucket, "archive.tar", archive);
+    let mut extract = tokio::spawn(async move {
+        Box::pin(usecase.execute_put_object_extract_owned(archive_envelope(Method::PUT, extensions), input)).await
+    });
+    if tokio::time::timeout(Duration::from_secs(10), entered.wait()).await.is_err() {
+        match tokio::time::timeout(Duration::from_secs(2), &mut extract).await {
+            Ok(Ok(result)) => panic!("extract finished before post-commit pause: {result:?}"),
+            Ok(Err(error)) => panic!("extract task failed before post-commit pause: {error}"),
+            Err(_) => panic!("extract still running without reaching post-commit pause"),
+        }
+    }
+    assert!(
+        !wait_for_detached_mutations(Duration::from_millis(50)).await,
+        "shutdown must wait while the committed extract can still enqueue its completion delivery"
+    );
+
+    let mut shutdown = tokio::spawn(async move {
+        let mutations = wait_for_detached_mutations(Duration::from_secs(5)).await;
+        let deliveries = drain_background_deliveries(Duration::from_secs(5)).await;
+        (mutations, deliveries)
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut shutdown).await.is_err(),
+        "shutdown must wait for the paused extract owner"
+    );
+    resume.wait().await;
+    let output = extract
+        .await
+        .expect("extract task should join")
+        .expect("extract should succeed");
+    assert!(output.e_tag.is_some());
+    let (mutations, deliveries) = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("shutdown waiter should finish after the extract completes")
+        .expect("shutdown waiter should not panic");
+    assert!(mutations, "the detached mutation drain must complete before targets close");
+    assert!(deliveries, "the completion delivery must drain after the extract enqueues it");
+    probe.wait_for(1, 0).await;
+    let member = store
+        .get_object_info(&bucket, "member.txt", &ObjectOptions::default())
+        .await
+        .expect("extracted member should be stored");
+    assert_eq!(member.get_actual_size().expect("member size"), 17);
+
+    store
+        .delete_bucket(
+            &bucket,
+            &DeleteBucketOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("extract shutdown test bucket should be removed");
+}
+
+#[tokio::test]
 async fn recoverable_upload_chunks_skips_drain_when_never_polled() {
     let frames: Vec<Result<Bytes, StdError>> = vec![Ok(Bytes::from_static(b"unread"))];
     let raw: super::request_body::UploadChunks = Box::new(futures::stream::iter(frames));

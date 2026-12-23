@@ -34,6 +34,12 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use tracing::Instrument as _;
 
+enum BucketListScope<'a> {
+    All,
+    Set(DiskSetSelector),
+    Rebalance(&'a crate::core::pools::PoolMeta),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedBucketRetirementOutcome {
     ActiveInFlight,
@@ -2910,7 +2916,7 @@ impl ECStore {
                 let total_sets: usize = self.pools.iter().map(|pool| pool.disk_set.len()).sum();
                 let max_concurrency = Self::bucket_sets_concurrency_limit(total_sets).unwrap_or(usize::MAX);
                 Ok(self
-                    .list_bucket_from_sets(opts, max_concurrency, BucketInfoQuorum::Write, None)
+                    .list_bucket_from_sets(opts, max_concurrency, BucketInfoQuorum::Write, BucketListScope::All)
                     .await?
                     .buckets)
             }
@@ -2923,7 +2929,7 @@ impl ECStore {
         opts: &'a BucketOptions,
     ) -> futures::future::BoxFuture<'a, Result<crate::cluster::rpc::ScannerBucketListing>> {
         Box::pin(async move {
-            self.list_bucket_from_sets(opts, SCANNER_BUCKET_LIST_SET_CONCURRENCY, BucketInfoQuorum::Write, None)
+            self.list_bucket_from_sets(opts, SCANNER_BUCKET_LIST_SET_CONCURRENCY, BucketInfoQuorum::Write, BucketListScope::All)
                 .await
         })
     }
@@ -2942,7 +2948,7 @@ impl ECStore {
                     },
                     STARTUP_BUCKET_LIST_SET_CONCURRENCY,
                     BucketInfoQuorum::Read,
-                    None,
+                    BucketListScope::All,
                 )
                 .await?
                 .buckets)
@@ -2963,10 +2969,27 @@ impl ECStore {
                 },
                 SCANNER_BUCKET_LIST_SET_CONCURRENCY,
                 BucketInfoQuorum::HealCandidates,
-                selector,
+                selector.map_or(BucketListScope::All, BucketListScope::Set),
             )
             .await
         })
+    }
+
+    /// Keep the write quorum for every eligible set. Suspended pools may
+    /// lack namespace quorum and cannot contribute to a rebalance plan.
+    pub(crate) async fn list_rebalance_buckets(&self, pools: &crate::core::pools::PoolMeta) -> Result<Vec<String>> {
+        let listing = self
+            .list_bucket_from_sets(
+                &BucketOptions {
+                    no_metadata: true,
+                    ..Default::default()
+                },
+                SCANNER_BUCKET_LIST_SET_CONCURRENCY,
+                BucketInfoQuorum::Write,
+                BucketListScope::Rebalance(pools),
+            )
+            .await?;
+        Ok(listing.buckets.into_iter().map(|bucket| bucket.name).collect())
     }
 
     async fn list_bucket_from_sets(
@@ -2974,11 +2997,15 @@ impl ECStore {
         opts: &BucketOptions,
         max_concurrency: usize,
         quorum: BucketInfoQuorum,
-        selector: Option<DiskSetSelector>,
+        scope: BucketListScope<'_>,
     ) -> Result<crate::cluster::rpc::ScannerBucketListing> {
         let sets = self
             .bucket_sets()
-            .filter(|(pool, set, _)| selector.is_none_or(|scope| scope.pool_idx == *pool && scope.set_idx == *set))
+            .filter(|(pool, set, _)| match &scope {
+                BucketListScope::All => true,
+                BucketListScope::Set(selector) => selector.pool_idx == *pool && selector.set_idx == *set,
+                BucketListScope::Rebalance(pools) => !pools.is_suspended(*pool),
+            })
             .collect::<Vec<_>>();
         let set_count = sets.len();
         let concurrency = bucket_list_set_concurrency(set_count, max_concurrency);

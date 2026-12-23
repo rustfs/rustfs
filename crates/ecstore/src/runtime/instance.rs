@@ -428,6 +428,8 @@ pub struct InstanceContext {
     /// decommission, and topology hot-reload starts serialize even across
     /// generation retirement.
     movement_start_gate: Arc<Mutex<()>>,
+    // Bound inventory work without holding the movement or topology gates during a walk.
+    pub(crate) rebalance_planning_gate: Mutex<()>,
     /// Set once startup disk format discovery/creation and local disk-ID map
     /// prewarming have completed (before entering `pool_join_standby`).
     startup_formats_ready: AtomicBool,
@@ -706,6 +708,7 @@ impl InstanceContext {
             active_store_ptr: std::sync::atomic::AtomicUsize::new(0),
             active_generation_cancel: std::sync::Mutex::new(None),
             movement_start_gate: Arc::new(Mutex::new(())),
+            rebalance_planning_gate: Mutex::new(()),
             startup_formats_ready: AtomicBool::new(false),
             bucket_metadata_refresh_started: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),

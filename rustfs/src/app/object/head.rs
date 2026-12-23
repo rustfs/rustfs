@@ -37,6 +37,15 @@ fn err_meta(message: &'static str) -> S3Error {
     err
 }
 
+fn invalid_part_number_error() -> S3Error {
+    let mut err = S3Error::with_message(
+        S3ErrorCode::Custom("InvalidPartNumber".into()),
+        "The requested partnumber is not satisfiable",
+    );
+    err.set_status_code(StatusCode::RANGE_NOT_SATISFIABLE);
+    err
+}
+
 /// The DTO holds ordinary fields; ETag remains a native fact until either edge encodes it.
 #[derive(Debug)]
 pub(crate) struct HeadObjectOutputFacts {
@@ -575,7 +584,11 @@ impl DefaultObjectUsecase {
                     opts.no_lock = true;
                     opts.metadata_cache_safe = true;
                 }
-                let opts = internal_object_info_lookup_opts(opts);
+                let mut opts = internal_object_info_lookup_opts(opts);
+                // Keep `part_number` validation inside HEAD so SSE-C/KMS read checks,
+                // HTTP preconditions, sparse part lookup, and 416 InvalidPartNumber
+                // mapping run consistently for every missing part number.
+                opts.part_number = None;
 
                 prepare_odm_read_generation(&store, &mut req, &bucket).await;
 
@@ -704,8 +717,11 @@ impl DefaultObjectUsecase {
                 {
                     rs = None;
                 }
+                let part_slice = part_number
+                    .map(|number| Self::resolve_object_part_slice(&info, number).ok_or_else(invalid_part_number_error));
                 let conditions = check_preconditions_with_etag(req.headers(), &info, response_etag.as_deref());
-                if conditions.is_err() && !replication_check {
+                let part_failed = matches!(part_slice, Some(Err(_)));
+                if (conditions.is_err() || part_failed) && !replication_check {
                     let principal = SseKmsPrincipal::from_request(&req);
                     crate::storage::sse::validate_conditional_read(
                         &bucket,
@@ -717,6 +733,13 @@ impl DefaultObjectUsecase {
                     .await?;
                 }
                 conditions?;
+                let mut empty_part = false;
+                if let Some(part_slice) = part_slice {
+                    match part_slice? {
+                        PartSlice::Range(range) => rs = Some(range),
+                        PartSlice::Empty => empty_part = true,
+                    }
+                }
 
                 let expiration_header = resolve_put_object_expiration(&bucket, &info).await;
                 let last_modified = info.mod_time.map(timestamp);
@@ -725,7 +748,10 @@ impl DefaultObjectUsecase {
                     error!(error = %e, "Failed to resolve actual object size");
                     ApiError::from(e)
                 })?;
-                let content_range = if let Some(rs) = &rs {
+                let content_range = if empty_part {
+                    content_length = 0;
+                    None
+                } else if let Some(rs) = &rs {
                     let total_size = content_length;
                     let (start, length) = read_range_offsets(rs, total_size)?;
                     content_length = length;
@@ -755,10 +781,10 @@ impl DefaultObjectUsecase {
                     extra: extra_checksum_headers,
                 } = if let Some(checksum_mode) = req.headers().get(AMZ_CHECKSUM_MODE)
                     && checksum_mode.to_str().unwrap_or_default() == "ENABLED"
-                    && rs.is_none()
+                    && (rs.is_none() || part_number.is_some())
                 {
                     let (checksums, is_multipart) = info
-                        .decrypt_checksums(opts.part_number.unwrap_or(0), req.headers())
+                        .decrypt_checksums(part_number.unwrap_or(0), req.headers())
                         .map_err(ApiError::from)?;
                     classify_response_checksums(checksums, is_multipart)
                 } else {
@@ -792,6 +818,7 @@ impl DefaultObjectUsecase {
                     .transpose()?;
 
                 let effective_ec_block_size = info.effective_ec_block_size();
+                let parts_count = Self::get_object_parts_count(part_number, &info);
                 let dto = gateway_dto::HeadObjectOutput {
                     content_length: Some(content_length),
                     content_type: info.content_type,
@@ -820,6 +847,7 @@ impl DefaultObjectUsecase {
                     restore: None,
                     // x-amz-expiration from lifecycle prediction
                     expiration: expiration_header.map(Into::into),
+                    parts_count,
                     // metadata: object_metadata,
                     ..Default::default()
                 };
@@ -1879,6 +1907,114 @@ mod tests {
         sse_s3.insert("x-amz-server-side-encryption".to_string(), "AES256".to_string());
         let sse_fields = head_sse_response_fields(&sse_s3, None);
         assert_eq!(sse_fields.server_side_encryption.as_ref().map(|v| v.as_str()), Some("AES256"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn head_object_handles_sparse_part_numbers_and_zero_byte_tail_part() {
+        crate::app::gating_test_env::run_large_stack_test("head-sparse-part-number", || async {
+            use crate::app::storage_api::multipart_usecase::contract::multipart::CompletePart;
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use crate::app::storage_api::test::contract::multipart::MultipartOperations as _;
+
+            let (store, bucket) =
+                crate::app::gating_test_env::durable_quota_test_bucket("head-sparse-parts", 16 * 1024 * 1024).await;
+            let _ = store.make_bucket(&bucket, &MakeBucketOptions::default()).await;
+            let key = "sparse-head-key";
+            let upload = store
+                .new_multipart_upload(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("create multipart upload");
+
+            let part2_data = vec![b'A'; 5 * 1024 * 1024];
+            let mut part2_reader = PutObjReader::from_vec(part2_data.clone());
+            let part2 = store
+                .put_object_part(&bucket, key, &upload.upload_id, 2, &mut part2_reader, &ObjectOptions::default())
+                .await
+                .expect("upload sparse part 2");
+
+            let mut part5_reader = PutObjReader::from_vec(Vec::new());
+            let part5 = store
+                .put_object_part(&bucket, key, &upload.upload_id, 5, &mut part5_reader, &ObjectOptions::default())
+                .await
+                .expect("upload 0-byte tail part 5");
+
+            Arc::clone(&store)
+                .complete_multipart_upload(
+                    &bucket,
+                    key,
+                    &upload.upload_id,
+                    vec![
+                        CompletePart {
+                            part_num: 2,
+                            etag: part2.etag,
+                            ..Default::default()
+                        },
+                        CompletePart {
+                            part_num: 5,
+                            etag: part5.etag,
+                            ..Default::default()
+                        },
+                    ],
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("complete sparse multipart upload");
+
+            let usecase = DefaultObjectUsecase::from_global();
+
+            // HEAD ?partNumber=2 -> 206 Partial Content + Content-Range + Content-Length + x-amz-mp-parts-count: 2
+            let mut input2 = head_object_input(&bucket, key, None);
+            input2.part_number = Some(2);
+            let resp2 = Box::pin(head_object_gateway(
+                &usecase,
+                head_envelope(HeaderMap::new(), http::Extensions::new()),
+                input2,
+            ))
+            .await
+            .expect("HEAD ?partNumber=2 must succeed");
+            assert_eq!(resp2.status, Some(StatusCode::PARTIAL_CONTENT));
+            assert_eq!(resp2.output.dto.content_length, Some(part2_data.len() as i64));
+            assert_eq!(resp2.output.dto.parts_count, Some(2));
+            let expected_range = format!("bytes 0-{}/{}", part2_data.len() - 1, part2_data.len());
+            assert_eq!(
+                resp2.headers.get(http::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+                Some(expected_range.as_str())
+            );
+
+            // HEAD ?partNumber=5 (0-byte tail part) -> 200 OK, Content-Length: 0, NO Content-Range, x-amz-mp-parts-count: 2
+            let mut input5 = head_object_input(&bucket, key, None);
+            input5.part_number = Some(5);
+            let resp5 = Box::pin(head_object_gateway(
+                &usecase,
+                head_envelope(HeaderMap::new(), http::Extensions::new()),
+                input5,
+            ))
+            .await
+            .expect("HEAD ?partNumber=5 (0-byte tail part) must succeed");
+            assert_eq!(resp5.status, None, "0-byte part must return 200 OK (default status)");
+            assert_eq!(resp5.output.dto.content_length, Some(0));
+            assert_eq!(resp5.output.dto.parts_count, Some(2));
+            assert!(
+                resp5.headers.get(http::header::CONTENT_RANGE).is_none(),
+                "0-byte part must omit Content-Range"
+            );
+
+            // Missing sparse parts (1, 3, 6) -> 416 InvalidPartNumber
+            for missing in [1, 3, 6] {
+                let mut input = head_object_input(&bucket, key, None);
+                input.part_number = Some(missing);
+                let err = Box::pin(head_object_gateway(
+                    &usecase,
+                    head_envelope(HeaderMap::new(), http::Extensions::new()),
+                    input,
+                ))
+                .await
+                .expect_err("HEAD for missing sparse part must fail");
+                assert_eq!(err.code().as_str(), "InvalidPartNumber", "missing part {missing}");
+                assert_eq!(err.status_code(), Some(StatusCode::RANGE_NOT_SATISFIABLE), "missing part {missing}");
+            }
+        });
     }
 }
 
