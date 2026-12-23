@@ -34,7 +34,13 @@ impl BoolFunc {
 
     pub fn evaluate_null(&self, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
-            let len = values.get(inner.key.name().as_str()).map(Vec::len).unwrap_or(0);
+            // An empty string is the condition map's representation of a request
+            // fact that could not be determined (for example an unknown client
+            // address), so it counts as absent for Null.
+            let len = values
+                .get(inner.key.name().as_str())
+                .map(|values| values.iter().filter(|value| !value.is_empty()).count())
+                .unwrap_or(0);
             let r = if inner.values.0 { len == 0 } else { len != 0 };
 
             if !r {
@@ -115,6 +121,7 @@ mod tests {
         key_name::AwsKeyName::*,
         key_name::KeyName::{self, *},
     };
+    use std::collections::HashMap;
     use test_case::test_case;
 
     fn new_func(name: KeyName, variable: Option<String>, value: bool) -> BoolFunc {
@@ -123,6 +130,23 @@ mod tests {
                 key: Key { name, variable },
                 values: BoolFuncValue(value),
             }],
+        }
+    }
+
+    #[test]
+    fn evaluate_null_treats_empty_string_values_as_absent() {
+        let null_true = new_func(Aws(AWSSourceIP), None, true);
+        let null_false = new_func(Aws(AWSSourceIP), None, false);
+        for values in [HashMap::new(), HashMap::from([("SourceIp".to_string(), vec![String::new()])])] {
+            assert!(null_true.evaluate_null(&values));
+            assert!(!null_false.evaluate_null(&values));
+        }
+        for values in [
+            HashMap::from([("SourceIp".to_string(), vec!["203.0.113.7".to_string()])]),
+            HashMap::from([("SourceIp".to_string(), vec![String::new(), "203.0.113.7".to_string()])]),
+        ] {
+            assert!(!null_true.evaluate_null(&values));
+            assert!(null_false.evaluate_null(&values));
         }
     }
 
