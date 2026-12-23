@@ -10377,8 +10377,9 @@ mod tests {
                 assert_eq!(cached.connection_snapshot(), last);
                 let state = channel.connection_state().expect("tracked");
                 let mut client = ReadVersionServiceClient::new(channel);
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let mut responses = client
-                    .read_version_stream(signed_read_stream(&audience, futures::stream::pending()))
+                    .read_version_stream(signed_read_stream(&audience, tokio_stream::wrappers::ReceiverStream::new(rx)))
                     .await
                     .expect("open")
                     .into_inner();
@@ -10387,6 +10388,8 @@ mod tests {
                 assert_eq!(current_outbound_tls_state().await.generation, generation);
                 if step == 0 {
                     holder.swap(&replacement);
+                    // Finish the request half while the server drains the retired connection.
+                    drop(tx);
                     assert_eq!(responses.message().await.expect_err("rotation").code(), tonic::Code::Aborted);
                     drop(responses);
                     while !state.transport_closed() {
@@ -10394,6 +10397,7 @@ mod tests {
                     }
                 } else {
                     shutdown.cancel();
+                    drop(tx);
                     assert!(responses.message().await.expect("end").is_none());
                 }
             }
