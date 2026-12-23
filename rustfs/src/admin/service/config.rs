@@ -1103,7 +1103,7 @@ mod tests {
     use rustfs_config::notify::{ENV_NOTIFY_WEBHOOK_ENABLE, ENV_NOTIFY_WEBHOOK_ENDPOINT, NOTIFY_WEBHOOK_SUB_SYS};
     use rustfs_config::oidc::{OIDC_CLIENT_ID, OIDC_CONFIG_URL, OIDC_SCOPES};
     use rustfs_config::{ENV_SCANNER_CYCLE, HEAL_SUB_SYS, SCANNER_CYCLE, SCANNER_SUB_SYS};
-    use rustfs_config::{MQTT_BROKER, MQTT_QUEUE_DIR, MQTT_TOPIC, WEBHOOK_ENDPOINT, WEBHOOK_QUEUE_DIR};
+    use rustfs_config::{MQTT_BROKER, MQTT_QOS, MQTT_QUEUE_DIR, MQTT_TOPIC, WEBHOOK_ENDPOINT, WEBHOOK_QUEUE_DIR};
     use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
     use rustfs_kms::KmsServiceManager;
     use rustfs_utils::egress::ENV_OUTBOUND_ALLOW_ORIGINS;
@@ -2627,6 +2627,8 @@ mod tests {
         kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
         kvs.insert(MQTT_BROKER.to_string(), broker.to_string());
         kvs.insert(MQTT_TOPIC.to_string(), "events".to_string());
+        // The notify defaults pair QoS 0 with a queue_dir, which is rejected before the outbound policy runs.
+        kvs.insert(MQTT_QOS.to_string(), "1".to_string());
         let mut config = ServerConfig::new();
         config
             .0

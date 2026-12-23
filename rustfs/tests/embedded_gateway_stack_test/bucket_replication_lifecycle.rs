@@ -737,7 +737,11 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
         let previous = lifecycle_xml_on_disk(WRITER_BUCKET).await;
         assert!(!previous.is_empty());
+        let empty = put_lifecycle(&client, WRITER_BUCKET, "").await;
+        assert_eq!(answer(empty), refused("MissingRequestBodyError", 400));
+        assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
         for document in [
+            "<LifecycleConfiguration/>",
             NO_SCOPE,
             MISSING_SECOND_SCOPE,
             TWO_PREDICATES,
