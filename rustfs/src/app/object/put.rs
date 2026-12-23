@@ -982,7 +982,7 @@ pub(super) fn is_sse_kms_requested(input: &PutObjectWriteInput, headers: &Header
 }
 
 fn is_post_object_sse_kms_requested(input: &PutObjectWriteInput, headers: &HeaderMap) -> bool {
-    is_sse_kms_requested(input, headers)
+    is_sse_kms_requested(input, headers) || input.server_side_encryption.as_deref() == Some("aws:kms:dsse")
 }
 
 /// Returns true when raw request headers carry any `x-amz-server-side-encryption*`
