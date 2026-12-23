@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::{Mutex, RwLock};
 
 use crate::aligned::AlignedBuf;
-use crate::capacity::{CapacityPolicy, FsStats};
+use crate::capacity::{CapacityPolicy, FsStats, StatvfsFs, Watermarks};
 use crate::error::{KvError, KvResult};
 use crate::format::{check_key, entry_footprint};
 use crate::segment::{SegmentFile, SegmentId, SegmentWriter, WriterOptions, scan_segment, segment_file_name};
@@ -180,6 +180,10 @@ pub struct KvStore {
     options: StoreOptions,
     drives: Vec<DriveState>,
     index: Vec<RwLock<HashMap<String, Location>>>,
+    /// When set, a new segment is allocated only while the projected usage
+    /// stays below this watermark, so preallocation reserves no space a
+    /// drive cannot spare.
+    allocation_watermarks: RwLock<Option<Watermarks>>,
 }
 
 fn entry_info(location: &Location) -> EntryInfo {
@@ -227,6 +231,7 @@ impl KvStore {
                 })
                 .collect(),
             index: (0..INDEX_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            allocation_watermarks: RwLock::new(None),
         };
         let mut report = RecoveryReport::default();
         for drive in 0..store.drives.len() {
@@ -322,7 +327,30 @@ impl KvStore {
         Ok(())
     }
 
-    fn create_segment(&self, state: &DriveState) -> KvResult<SegmentWriter> {
+    /// Limits segment allocation to keep the drive below `watermarks`. The
+    /// caller sets it when the store serves a bucket with capacity settings;
+    /// without it the store allocates segments as before.
+    pub fn set_allocation_watermarks(&self, watermarks: Watermarks) {
+        *self.allocation_watermarks.write() = Some(watermarks);
+    }
+
+    fn allocation_within_watermarks(&self, state: &DriveState) -> bool {
+        let Some(watermarks) = *self.allocation_watermarks.read() else {
+            return true;
+        };
+        let Ok(usage) = StatvfsFs.usage(&state.dir) else {
+            return false;
+        };
+        let total = usage.total_bytes.max(1) as f64;
+        let used = usage.total_bytes.saturating_sub(usage.available_bytes);
+        let projected = used.saturating_add(self.options.segment_bytes);
+        (projected as f64) / total < watermarks.high
+    }
+
+    fn create_segment(&self, drive: u16, state: &DriveState) -> KvResult<SegmentWriter> {
+        if !self.allocation_within_watermarks(state) {
+            return Err(KvError::CacheFull { drive });
+        }
         let id = {
             let mut next = state.next_id.lock();
             let id = *next;
@@ -333,17 +361,24 @@ impl KvStore {
     }
 
     /// Tops every drive that is not full up to `per_drive` preallocated
-    /// spare segments. Returns the number created.
+    /// spare segments. Returns the number created. A drive whose projected
+    /// allocation would cross the high watermark receives none.
     pub fn replenish_spares(&self, per_drive: usize) -> KvResult<usize> {
         let mut created = 0;
-        for state in &self.drives {
+        for (drive, state) in self.drives.iter().enumerate() {
+            let drive = drive as u16;
             if state.full.load(Ordering::Acquire) {
                 continue;
             }
             while state.spares.lock().len() < per_drive {
-                let spare = self.create_segment(state)?;
-                state.spares.lock().push(spare);
-                created += 1;
+                match self.create_segment(drive, state) {
+                    Ok(spare) => {
+                        state.spares.lock().push(spare);
+                        created += 1;
+                    }
+                    Err(KvError::CacheFull { .. }) => break,
+                    Err(err) => return Err(err),
+                }
             }
         }
         Ok(created)
@@ -420,6 +455,15 @@ impl KvStore {
                     let _ = std::fs::remove_file(spare.path());
                 }
                 report.full_drives.push(drive);
+            } else if used / total >= policy.watermarks.high {
+                let mut spares = state.spares.lock();
+                while used / total >= policy.watermarks.low {
+                    let Some(spare) = spares.pop() else {
+                        break;
+                    };
+                    let _ = std::fs::remove_file(spare.path());
+                    used -= self.options.segment_bytes as f64;
+                }
             }
         }
         Ok(report)
@@ -472,7 +516,7 @@ impl KvStore {
         if self.contains(key) {
             return Ok(PutOutcome::Exists);
         }
-        let appended = self.append_locked(state, &mut writer_slot, key, value, now_ms, false)?;
+        let appended = self.append_locked(drive, &mut writer_slot, key, value, now_ms, false)?;
         let location = Location {
             drive,
             segment: Arc::clone(&appended.file),
@@ -494,18 +538,19 @@ impl KvStore {
     /// rotating full ones as needed.
     fn append_locked(
         &self,
-        state: &DriveState,
+        drive: u16,
         writer_slot: &mut Option<SegmentWriter>,
         key: &str,
         value: &[u8],
         now_ms: u64,
         tombstone: bool,
     ) -> KvResult<Appended> {
+        let state = &self.drives[usize::from(drive)];
         loop {
             if writer_slot.is_none() {
                 let writer = match state.spares.lock().pop() {
                     Some(spare) => spare,
-                    None => self.create_segment(state)?,
+                    None => self.create_segment(drive, state)?,
                 };
                 let id = writer.id();
                 let file = Arc::new(SegmentFile::open(writer.path(), id, self.options.direct_io)?);
@@ -610,7 +655,7 @@ impl KvStore {
         let state = &self.drives[usize::from(location.drive)];
         {
             let mut writer_slot = state.writer.lock();
-            self.append_locked(state, &mut writer_slot, key, &[], now_ms, true)?;
+            self.append_locked(location.drive, &mut writer_slot, key, &[], now_ms, true)?;
         }
         self.forget(key, &location);
         Ok(true)
@@ -1033,6 +1078,49 @@ mod tests {
         assert!(
             store.segments(0).iter().any(|segment| !segment.sealed),
             "the open segment is never evicted"
+        );
+    }
+
+    #[test]
+    fn allocation_guard_refuses_segments_that_would_cross_the_high_watermark() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        store.set_allocation_watermarks(Watermarks {
+            low: 0.0000001,
+            high: 0.0000002,
+            emergency: 0.0000003,
+        });
+        assert_eq!(store.replenish_spares(1).expect("spares"), 0);
+        assert!(
+            matches!(store.put(0, "k", b"value", 1), Err(KvError::CacheFull { drive: 0 })),
+            "a segment that would cross the high watermark must not be allocated"
+        );
+        assert!(
+            std::fs::read_dir(&dirs[0]).expect("read_dir").next().is_none(),
+            "refused allocation must leave no segment file"
+        );
+
+        store.set_allocation_watermarks(Watermarks::default());
+        assert_eq!(store.put(0, "k", b"value", 1).expect("put"), PutOutcome::Written);
+    }
+
+    #[test]
+    fn eviction_releases_preallocated_spares_above_the_high_watermark() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        assert_eq!(store.replenish_spares(2).expect("spares"), 2);
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.85);
+
+        let report = store.evict(&fs, &CapacityPolicy::default(), 1_000).expect("evict");
+        assert_eq!(report, EvictionReport::default());
+        assert_eq!(store.replenish_spares(0).expect("no spares"), 0);
+        assert_eq!(
+            std::fs::read_dir(&dirs[0]).expect("read_dir").count(),
+            0,
+            "spares are released when the drive is above the high watermark"
         );
     }
 
