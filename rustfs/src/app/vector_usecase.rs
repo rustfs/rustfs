@@ -469,11 +469,51 @@ impl DefaultVectorUsecase {
         request: Request,
     ) -> BoxFuture<'_, Result<Response, ProtocolError>> {
         async move {
+            let (response, _permit) = self.execute_authorized_with_permit(authorization, request).await?;
+            Ok(response)
+        }
+        .boxed()
+    }
+
+    fn execute_authorized_http(
+        &self,
+        authorization: AuthorizedVectorRequest,
+        request: Request,
+    ) -> BoxFuture<'_, Result<http::Response<Vec<u8>>, ProtocolError>> {
+        async move {
+            // Hold any `ListVectorsPagePermit` across JSON response body serialization so the
+            // decoded `ListVectorsOutput` (`Vec<ListOutputVector>` + `serde_json::Value` DOM)
+            // is dropped and freed before its memory reservation returns to the node pool.
+            let (response, _permit) = self.execute_authorized_with_permit(authorization, request).await?;
+            response.into_response()
+        }
+        .boxed()
+    }
+
+    fn execute_authorized_with_permit(
+        &self,
+        mut authorization: AuthorizedVectorRequest,
+        request: Request,
+    ) -> BoxFuture<'_, Result<(Response, Option<crate::vector::engine::ListVectorsPagePermit>), ProtocolError>> {
+        if matches!(request, Request::ListVectors(_)) {
+            // Execute read-only ListVectors inline on the caller's request future so client
+            // disconnects or timeouts immediately drop the Lance scan stream, Arrow batch
+            // buffers, and ListVectorsMemoryBudget permit. `OperationHelper::drop` records a
+            // failure audit if cancelled mid-scan, while `ManagedLanceObjects::create_only`
+            // retains `run_owned_mutation` for any already-started session object write.
+            return async move {
+                let helper = authorization.audit.take().ok_or_else(unavailable)?;
+                let result = self.execute_owned_with_permit(authorization, request).await;
+                complete_audit(helper, result.as_ref().err());
+                result
+            }
+            .boxed();
+        }
+        async move {
             let owner = self.clone();
             crate::app::storage_api::vector_usecase::run_owned_mutation(async move {
-                let mut authorization = authorization;
                 let helper = authorization.audit.take().ok_or_else(|| OwnedExecutionError(unavailable()))?;
-                let result = owner.execute_owned(authorization, request).await;
+                let result = owner.execute_owned_with_permit(authorization, request).await;
                 complete_audit(helper, result.as_ref().err());
                 result.map_err(OwnedExecutionError)
             })
@@ -483,11 +523,24 @@ impl DefaultVectorUsecase {
         .boxed()
     }
 
+    #[cfg(test)]
     fn execute_owned(
         &self,
         authorization: AuthorizedVectorRequest,
         request: Request,
     ) -> BoxFuture<'_, Result<Response, ProtocolError>> {
+        async move {
+            let (response, _permit) = self.execute_owned_with_permit(authorization, request).await?;
+            Ok(response)
+        }
+        .boxed()
+    }
+
+    fn execute_owned_with_permit(
+        &self,
+        authorization: AuthorizedVectorRequest,
+        request: Request,
+    ) -> BoxFuture<'_, Result<(Response, Option<crate::vector::engine::ListVectorsPagePermit>), ProtocolError>> {
         async move {
             let operation = request.operation();
             let result = async {
@@ -509,7 +562,7 @@ impl DefaultVectorUsecase {
                         let execution = VectorService::new(catalog, self.limits, self.max_write_attempts)
                             .with_numeric_proof_cache(self.numeric_proof_cache.clone())
                             .with_diagnostics(self.diagnostics.clone())
-                            .execute(&context)
+                            .execute_with_permit(&context)
                             .await;
                         #[cfg(test)]
                         if let Err(error) = &execution {
@@ -524,16 +577,18 @@ impl DefaultVectorUsecase {
                                 error,
                             );
                         }
-                        match execution.map_err(|error| service_error_for_operation(operation, error))? {
-                            VectorExecution::Complete(response) => Ok(response),
-                            VectorExecution::QueryVectors(prepared) => Ok(Response::QueryVectors(
+                        let (execution, permit) = execution.map_err(|error| service_error_for_operation(operation, error))?;
+                        let response = match execution {
+                            VectorExecution::Complete(response) => response,
+                            VectorExecution::QueryVectors(prepared) => Response::QueryVectors(
                                 prepared
                                     .into_output()
                                     .map_err(|error| service_error_for_operation(operation, error))?,
-                            )),
-                        }
+                            ),
+                        };
+                        Ok((response, permit))
                     }
-                    _ => self.execute_bucket(authorization, &request).await,
+                    _ => Ok((self.execute_bucket(authorization, &request).await?, None)),
                 }
             }
             .await;
@@ -694,6 +749,13 @@ impl VectorGatewayService for DefaultVectorUsecase {
         request: Request,
     ) -> rustfs_gateway::BoxFuture<'a, Result<Response, ProtocolError>> {
         self.execute_authorized(authorization, request)
+    }
+    fn execute_http<'a>(
+        &'a self,
+        authorization: Self::Authorization,
+        request: Request,
+    ) -> rustfs_gateway::BoxFuture<'a, Result<http::Response<Vec<u8>>, ProtocolError>> {
+        self.execute_authorized_http(authorization, request)
     }
 }
 
