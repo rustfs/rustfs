@@ -22,13 +22,12 @@ use crate::server::rate_limit::{
     apply_throttle_headers, client_ip,
 };
 use crate::server::{
-    APPLE_TOUCH_ICON_PATH, APPLE_TOUCH_ICON_PRECOMPOSED_PATH, FAVICON_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HeaderMapCarrier,
-    HealthProbe, LICENSE, RUSTFS_ADMIN_PREFIX, RequestContextLayer, VERSION, build_health_response_parts,
-    collect_probe_readiness, console_prefix,
+    APPLE_TOUCH_ICON_PATH, APPLE_TOUCH_ICON_PRECOMPOSED_PATH, FAVICON_PATH, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX,
+    HEALTH_READY_PATH, HeaderMapCarrier, LICENSE, RUSTFS_ADMIN_PREFIX, RequestContextLayer, VERSION, console_prefix,
 };
 use crate::version::{self, build};
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     body::Body,
     extract::Request,
     middleware,
@@ -68,6 +67,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// - An `impl IntoResponse` containing the static file content or a 404 response.
 ///
 async fn static_handler(uri: Uri) -> impl IntoResponse {
+    // The management listener owns these aliases even when probes or the UI are disabled.
+    if matches!(uri.path(), HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH | HEALTH_READY_PATH) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut path = uri.path().trim_start_matches('/');
     if path.is_empty() {
         path = "index.html"
@@ -616,31 +619,6 @@ fn setup_console_middleware_stack(
         .nest(console_prefix, Router::new().fallback_service(get(static_handler)))
         .fallback_service(get(static_handler));
 
-    if rustfs_utils::get_env_bool(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, rustfs_config::DEFAULT_HEALTH_ENDPOINT_ENABLE) {
-        app = app
-            .route(&format!("{console_prefix}{HEALTH_PREFIX}"), get(health_check).head(health_check))
-            .route(
-                &format!("{console_prefix}{}", crate::server::HEALTH_COMPAT_LIVE_PATH),
-                get(health_check).head(health_check),
-            )
-            .route(&format!("{console_prefix}{HEALTH_READY_PATH}"), get(health_check).head(health_check));
-    } else {
-        // Keep disabled health probes from falling through to the SPA fallback.
-        app = app
-            .route(
-                &format!("{console_prefix}{HEALTH_PREFIX}"),
-                get(health_route_disabled).head(health_route_disabled),
-            )
-            .route(
-                &format!("{console_prefix}{}", crate::server::HEALTH_COMPAT_LIVE_PATH),
-                get(health_route_disabled).head(health_route_disabled),
-            )
-            .route(
-                &format!("{console_prefix}{HEALTH_READY_PATH}"),
-                get(health_route_disabled).head(health_route_disabled),
-            );
-    }
-
     // Add comprehensive middleware layers using tower-http features
     app = app
         .layer(CatchPanicLayer::new())
@@ -735,114 +713,6 @@ fn setup_console_middleware_stack(
     app
 }
 
-/// Console health check handler with comprehensive health information
-///
-/// # Arguments:
-/// - `method`: The HTTP method of the request.
-///
-/// # Returns:
-/// - A `Response` containing the health check result.
-#[instrument]
-async fn health_check(
-    method: Method,
-    uri: Uri,
-    server_ctx: Option<Extension<Arc<crate::runtime_sources::ServerContextSlot>>>,
-) -> Response {
-    let probe = if uri.path().strip_prefix(console_prefix()) == Some(HEALTH_READY_PATH) {
-        HealthProbe::Readiness
-    } else {
-        HealthProbe::Liveness
-    };
-    let app_context = match server_ctx {
-        Some(Extension(server_ctx)) => server_ctx.installed_app_context(),
-        None => crate::runtime_sources::current_app_context(),
-    };
-    let object_traffic_health = app_context.map(|context| context.object_traffic_health());
-    let readiness_report = collect_probe_readiness(probe, object_traffic_health.as_deref()).await;
-    let uptime = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let response_parts =
-        build_health_response_parts(method.clone(), probe, readiness_report.as_ref(), "rustfs-console", Some(uptime), None);
-
-    let builder = Response::builder()
-        .status(response_parts.status_code)
-        .header("content-type", "application/json");
-
-    match method {
-        // GET: Returns complete JSON
-        Method::GET => {
-            let body_json = response_parts.payload.unwrap_or_else(|| {
-                serde_json::json!({
-                    "status": "error",
-                    "service": "rustfs-console",
-                })
-            });
-
-            // Return a minimal JSON when serialization fails to avoid panic
-            let body_str = serde_json::to_string(&body_json).unwrap_or_else(|e| {
-                error!(
-                    target: "rustfs::console::health",
-                    "failed to serialize health check body: {}",
-                    e
-                );
-                // Simplified back-up JSON
-                "{\"status\":\"error\",\"service\":\"rustfs-console\"}".to_string()
-            });
-            builder.body(Body::from(body_str)).unwrap_or_else(|e| {
-                error!(
-                    target: "rustfs::console::health",
-                    "failed to build GET health response: {}",
-                    e
-                );
-                Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::from("failed to build response"))
-                    .unwrap_or_else(|_| Response::new(Body::from("")))
-            })
-        }
-
-        // HEAD: Only status + headers are returned, body is empty
-        Method::HEAD => builder.body(Body::empty()).unwrap_or_else(|e| {
-            error!(
-                target: "rustfs::console::health",
-                "failed to build HEAD health response: {}",
-                e
-            );
-            Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from("failed to build response"))
-                .unwrap_or_else(|e| {
-                    error!(
-                        target: "rustfs::console::health",
-                        "failed to build HEAD health empty response, reason: {}",
-                        e
-                    );
-                    Response::new(Body::from(""))
-                })
-        }),
-
-        // Other methods: 405
-        _ => Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header("allow", "GET, HEAD")
-            .body(Body::from("Method Not Allowed"))
-            .unwrap_or_else(|e| {
-                error!(
-                    target: "rustfs::console::health",
-                    "failed to build 405 response: {}",
-                    e
-                );
-                Response::new(Body::from("Method Not Allowed"))
-            }),
-    }
-}
-
-async fn health_route_disabled() -> StatusCode {
-    StatusCode::NOT_FOUND
-}
-
 /// Parse CORS allowed origins from configuration.
 ///
 /// When no origins are configured (None or an empty string), the layer is
@@ -919,7 +789,6 @@ mod tests {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex};
-    use temp_env::async_with_vars;
     use tower::ServiceExt;
     use tracing_subscriber::{Registry, layer::SubscriberExt};
 
@@ -1027,14 +896,12 @@ mod tests {
         assert!(!is_console_path("/rustfs/admin/v3/info"));
     }
 
-    // setup_console_middleware_stack reads ENV_HEALTH_ENDPOINT_ENABLE; serialise
-    // with other tests that override that env var to avoid cross-task leakage.
     #[tokio::test]
     #[serial]
     async fn console_middleware_stack_propagates_request_id_header() {
         let app = setup_console_middleware_stack(parse_cors_origins(None), false, 0, 30);
         let request = Request::builder()
-            .uri(format!("{CONSOLE_PREFIX}{HEALTH_PREFIX}"))
+            .uri(format!("{CONSOLE_PREFIX}{LICENSE}"))
             .body(Body::empty())
             .expect("failed to build request");
 
@@ -1046,83 +913,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn console_readiness_uses_the_request_server_object_progress() {
-        temp_env::async_with_vars([(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"))], async {
-            let object_traffic_health =
-                Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
-            let stalled = object_traffic_health
-                .track_write_storage()
-                .expect("write tracking must be enabled");
-            let app_context =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&object_traffic_health)).await;
-            let server_ctx = crate::runtime_sources::ServerContextSlot::new();
-            assert!(server_ctx.install(app_context));
-
-            let response = health_check(
-                Method::GET,
-                format!("{CONSOLE_PREFIX}{HEALTH_READY_PATH}")
-                    .parse()
-                    .expect("console readiness URI"),
-                Some(Extension(server_ctx)),
-            )
-            .await;
-
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("console readiness body")
-                .to_bytes();
-            let payload: serde_json::Value = serde_json::from_slice(&body).expect("console readiness JSON");
-            assert_eq!(payload["ready"], false);
-            assert_eq!(payload["degradedReasons"], serde_json::json!(["object_write_stalled"]));
-            drop(stalled);
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn console_liveness_omits_readiness_state() {
-        temp_env::async_with_vars([(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"))], async {
-            let object_traffic_health =
-                Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
-            let _stalled = object_traffic_health
-                .track_write_storage()
-                .expect("write tracking must be enabled");
-            let app_context =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&object_traffic_health)).await;
-            let server_ctx = crate::runtime_sources::ServerContextSlot::new();
-            assert!(server_ctx.install(app_context));
-
-            let response = health_check(
-                Method::GET,
-                format!("{CONSOLE_PREFIX}{HEALTH_PREFIX}")
-                    .parse()
-                    .expect("console liveness URI"),
-                Some(Extension(server_ctx)),
-            )
-            .await;
-
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("console liveness body")
-                .to_bytes();
-            let payload: serde_json::Value = serde_json::from_slice(&body).expect("console liveness JSON");
-            assert_eq!(payload["status"], "ok");
-            assert!(payload.get("ready").is_none());
-            assert!(payload.get("degradedReasons").is_none());
-        })
-        .await;
-    }
-
-    // setup_console_middleware_stack reads ENV_HEALTH_ENDPOINT_ENABLE (see above).
     #[tokio::test]
     #[serial]
     async fn console_rate_limit_rejects_over_limit_clients_with_429() {
@@ -1348,38 +1138,22 @@ mod tests {
         );
     }
 
-    // Mutates the global ENV_HEALTH_ENDPOINT_ENABLE env var; serialise to
-    // avoid leaking the override into other async tests in the same module.
     #[tokio::test]
-    #[serial]
-    async fn console_middleware_stack_hides_health_routes_when_disabled() {
-        async_with_vars([(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("false"))], async {
-            let app = setup_console_middleware_stack(parse_cors_origins(None), false, 0, 30);
-
-            let health_response = app
+    async fn console_middleware_stack_never_serves_html_for_probe_paths() {
+        let app = setup_console_middleware_stack(parse_cors_origins(None), false, 0, 30);
+        for suffix in [HEALTH_PREFIX, HEALTH_COMPAT_LIVE_PATH, HEALTH_READY_PATH] {
+            let response = app
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .uri(format!("{CONSOLE_PREFIX}{HEALTH_PREFIX}"))
+                        .uri(format!("{CONSOLE_PREFIX}{suffix}"))
                         .body(Body::empty())
-                        .expect("failed to build health request"),
+                        .expect("health request"),
                 )
                 .await
-                .expect("health request should complete");
-            assert_eq!(health_response.status(), StatusCode::NOT_FOUND);
-
-            let readiness_response = app
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("{CONSOLE_PREFIX}{HEALTH_READY_PATH}"))
-                        .body(Body::empty())
-                        .expect("failed to build readiness request"),
-                )
-                .await
-                .expect("readiness request should complete");
-            assert_eq!(readiness_response.status(), StatusCode::NOT_FOUND);
-        })
-        .await;
+                .expect("health response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{suffix}");
+        }
     }
 
     #[tokio::test]

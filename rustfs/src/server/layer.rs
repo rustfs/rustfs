@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::health::HealthResponseParts;
 use super::runtime_sources;
 use crate::admin::console::is_console_path;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
@@ -62,6 +63,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tower::{Layer, Service};
 use tracing::{Level, debug, error, info, warn};
 use url::form_urlencoded;
@@ -1295,14 +1297,30 @@ pub(crate) fn is_sts_query_request(method: &Method, uri: &Uri, headers: &HeaderM
 }
 
 #[derive(Clone)]
+enum HealthListener {
+    Data(Arc<GlobalReadiness>),
+    Management(CancellationToken),
+}
+
+#[derive(Clone)]
 pub struct PublicHealthEndpointLayer {
     server_ctx: Arc<crate::runtime_sources::ServerContextSlot>,
-    readiness: Arc<GlobalReadiness>,
+    listener: HealthListener,
 }
 
 impl PublicHealthEndpointLayer {
     pub fn new(server_ctx: Arc<crate::runtime_sources::ServerContextSlot>, readiness: Arc<GlobalReadiness>) -> Self {
-        Self { server_ctx, readiness }
+        Self {
+            server_ctx,
+            listener: HealthListener::Data(readiness),
+        }
+    }
+
+    pub(super) fn management(server_ctx: Arc<crate::runtime_sources::ServerContextSlot>, shutdown: CancellationToken) -> Self {
+        Self {
+            server_ctx,
+            listener: HealthListener::Management(shutdown),
+        }
     }
 }
 
@@ -1312,8 +1330,7 @@ impl<S> Layer<S> for PublicHealthEndpointLayer {
     fn layer(&self, inner: S) -> Self::Service {
         PublicHealthEndpointService {
             inner,
-            server_ctx: Arc::clone(&self.server_ctx),
-            readiness: Arc::clone(&self.readiness),
+            health: self.clone(),
         }
     }
 }
@@ -1321,8 +1338,7 @@ impl<S> Layer<S> for PublicHealthEndpointLayer {
 #[derive(Clone)]
 pub struct PublicHealthEndpointService<S> {
     inner: S,
-    server_ctx: Arc<crate::runtime_sources::ServerContextSlot>,
-    readiness: Arc<GlobalReadiness>,
+    health: PublicHealthEndpointLayer,
 }
 
 fn health_endpoint_enabled() -> bool {
@@ -1445,6 +1461,12 @@ where
             0.0
         });
     }
+    health_http_response(response_parts)
+}
+
+fn health_http_response<RestBody: From<Bytes>, GrpcBody>(
+    response_parts: HealthResponseParts,
+) -> Response<HybridBody<RestBody, GrpcBody>> {
     let body = response_parts
         .payload
         .map(|payload| Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())))
@@ -1457,6 +1479,88 @@ where
             rest_body: RestBody::from(body),
         })
         .expect("failed to build health response")
+}
+
+enum ManagementProbe {
+    Live,
+    Ready,
+    Legacy(HealthProbe),
+    DataOnly,
+}
+
+fn management_probe(path: &str) -> Option<ManagementProbe> {
+    match path {
+        HEALTH_PREFIX => Some(ManagementProbe::Live),
+        HEALTH_READY_PATH => Some(ManagementProbe::Ready),
+        HEALTH_COMPAT_LIVE_PATH
+        | MINIO_HEALTH_LIVE_PATH
+        | MINIO_HEALTH_READY_PATH
+        | MINIO_HEALTH_CLUSTER_PATH
+        | MINIO_HEALTH_CLUSTER_READ_PATH => Some(ManagementProbe::DataOnly),
+        _ => match path.strip_prefix(console_prefix())? {
+            HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH => Some(ManagementProbe::Legacy(HealthProbe::Liveness)),
+            HEALTH_READY_PATH => Some(ManagementProbe::Legacy(HealthProbe::Readiness)),
+            _ => None,
+        },
+    }
+}
+
+async fn management_health_response(
+    method: Method,
+    probe: ManagementProbe,
+    server_ctx: &crate::runtime_sources::ServerContextSlot,
+    shutdown: &CancellationToken,
+) -> HealthResponseParts {
+    if !health_endpoint_enabled() || matches!(probe, ManagementProbe::DataOnly) {
+        return HealthResponseParts {
+            status_code: StatusCode::NOT_FOUND,
+            payload: None,
+        };
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return HealthResponseParts {
+            status_code: StatusCode::METHOD_NOT_ALLOWED,
+            payload: None,
+        };
+    }
+    // The original Console probes describe the data service even when the UI is off.
+    if let ManagementProbe::Legacy(probe) = probe {
+        let traffic = server_ctx
+            .installed_app_context()
+            .map(|context| context.object_traffic_health());
+        let report = collect_probe_readiness(probe, traffic.as_deref()).await;
+        let uptime = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        return build_health_response_parts(method, probe, report.as_ref(), "rustfs-console", Some(uptime), None);
+    }
+
+    // Only this listener's published authentication context can admit a signed request.
+    let ready = !shutdown.is_cancelled()
+        && (matches!(probe, ManagementProbe::Live)
+            || server_ctx.installed_app_context().is_some_and(|context| {
+                context.iam().is_ready()
+                    && context
+                        .action_credentials_ref()
+                        .get_shared()
+                        .is_some_and(|credentials| credentials.is_valid())
+            }));
+    let payload = (method == Method::GET).then(|| {
+        if matches!(probe, ManagementProbe::Live) {
+            serde_json::json!({"status": if ready { "ok" } else { "unavailable" }})
+        } else {
+            serde_json::json!({"ready": ready})
+        }
+    });
+    HealthResponseParts {
+        status_code: if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        payload,
+    }
 }
 
 type PublicHealthBoxFuture<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
@@ -1481,17 +1585,46 @@ where
         let method = req.method();
         let path = req.uri().path();
 
-        if is_public_health_endpoint_request(method, req.uri(), req.headers()) {
-            let method = method.clone();
-            let path = path.to_owned();
-            let object_traffic_health = self
-                .server_ctx
-                .installed_app_context()
-                .map(|context| context.object_traffic_health());
-            let readiness = Arc::clone(&self.readiness);
-            return futures::future::Either::Right(Box::pin(async move {
-                Ok(build_public_health_http_response(method, path, object_traffic_health, readiness.as_ref()).await)
-            }));
+        match &self.health.listener {
+            HealthListener::Management(shutdown) => {
+                if let Some(mut probe) = management_probe(path) {
+                    if is_health_bucket_request(method, req.uri(), req.headers())
+                        && (method == Method::GET || method == Method::HEAD)
+                    {
+                        probe = ManagementProbe::DataOnly;
+                    }
+                    let method = method.clone();
+                    let server_ctx = Arc::clone(&self.health.server_ctx);
+                    let shutdown = shutdown.clone();
+                    return Either::Right(Box::pin(async move {
+                        let parts = management_health_response(method, probe, &server_ctx, &shutdown).await;
+                        let mut response = health_http_response(parts);
+                        response
+                            .headers_mut()
+                            .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+                            response
+                                .headers_mut()
+                                .insert(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                        }
+                        Ok(response)
+                    }));
+                }
+            }
+            HealthListener::Data(readiness) if is_public_health_endpoint_request(method, req.uri(), req.headers()) => {
+                let method = method.clone();
+                let path = path.to_owned();
+                let object_traffic_health = self
+                    .health
+                    .server_ctx
+                    .installed_app_context()
+                    .map(|context| context.object_traffic_health());
+                let readiness = Arc::clone(readiness);
+                return Either::Right(Box::pin(async move {
+                    Ok(build_public_health_http_response(method, path, object_traffic_health, readiness.as_ref()).await)
+                }));
+            }
+            HealthListener::Data(_) => {}
         }
 
         futures::future::Either::Left(self.inner.call(req))
@@ -3179,6 +3312,91 @@ pub(in crate::server) mod tests {
                 })
                 .expect("response")))
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn management_probes_never_fall_back_to_static_or_data_routes() {
+        let shutdown = CancellationToken::new();
+        let inner = CountingHybridService::default();
+        let calls = inner.calls();
+        let mut service =
+            PublicHealthEndpointLayer::management(crate::runtime_sources::ServerContextSlot::new(), shutdown.clone())
+                .layer(inner);
+        let prefix = console_prefix();
+        let paths = [
+            HEALTH_PREFIX.to_owned(),
+            HEALTH_READY_PATH.to_owned(),
+            format!("{prefix}{HEALTH_PREFIX}"),
+            format!("{prefix}{HEALTH_COMPAT_LIVE_PATH}"),
+            format!("{prefix}{HEALTH_READY_PATH}"),
+        ];
+        async_with_vars([(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("false"))], async {
+            for path in &paths {
+                for method in [Method::GET, Method::HEAD] {
+                    let request = Request::builder().method(method).uri(path).body(()).expect("probe");
+                    let response = service.call(request).await.expect("disabled probe");
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+                    assert!(
+                        response
+                            .into_body()
+                            .collect()
+                            .await
+                            .expect("disabled body")
+                            .to_bytes()
+                            .is_empty()
+                    );
+                }
+            }
+        })
+        .await;
+
+        async_with_vars([(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("true"))], async {
+            for path in [
+                HEALTH_COMPAT_LIVE_PATH,
+                MINIO_HEALTH_LIVE_PATH,
+                MINIO_HEALTH_READY_PATH,
+                MINIO_HEALTH_CLUSTER_PATH,
+                MINIO_HEALTH_CLUSTER_READ_PATH,
+                "/health?list-type=2",
+                "/health/ready?versionId=1",
+            ] {
+                let response = service
+                    .call(Request::builder().uri(path).body(()).expect("data request"))
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            }
+            let signed = Request::builder()
+                .uri(HEALTH_READY_PATH)
+                .header(http::header::AUTHORIZATION, "AWS4-HMAC-SHA256 Credential=example")
+                .body(())
+                .expect("signed request");
+            assert_eq!(service.call(signed).await.expect("signed response").status(), StatusCode::NOT_FOUND);
+            for path in &paths {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(())
+                    .expect("POST probe");
+                let response = service.call(request).await.expect("wrong method");
+                assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+                assert_eq!(response.headers()[http::header::ALLOW], "GET, HEAD");
+            }
+            shutdown.cancel();
+            for path in [HEALTH_PREFIX, HEALTH_READY_PATH] {
+                let request = Request::builder().uri(path).body(()).expect("probe");
+                assert_eq!(
+                    service.call(request).await.expect("draining probe").status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let unrelated = Request::builder().uri("/healthcheck").body(()).expect("non-probe");
+            assert_eq!(service.call(unrelated).await.expect("forward").status(), StatusCode::IM_A_TEAPOT);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        })
+        .await;
     }
 
     #[tokio::test]

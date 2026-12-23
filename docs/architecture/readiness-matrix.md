@@ -7,7 +7,8 @@
 
 | Surface | Path examples | Before `FullReady` | After `FullReady` | Dependency notes |
 |---|---|---|---|---|
-| Health probe | `/health`, `/health/live`, `/health/ready`, `/minio/health/*` | Bypasses the HTTP readiness gate and returns probe-specific liveness or readiness state. | Same path-specific probe behavior. | Probe handlers compute health independently of the outer request gate. |
+| Data listener probe | `/health`, `/health/live`, `/health/ready`, `/minio/health/*` | Bypasses the HTTP readiness gate and returns probe-specific liveness or readiness state. | Same path-specific probe behavior. | Probe handlers compute health independently of the outer request gate. |
+| Management listener probe | `/health`, `/health/ready` | Liveness checks the listener. Readiness checks its installed application context, IAM and signing credentials. | Both return 503 during listener drain. | Independent of storage quorum and static assets. |
 | Admin and console | `/admin/*`, `/console/*`, `/rustfs/admin/*`, `/minio/admin/*` | Bypasses the outer readiness gate; route auth, handler setup, and handler-specific dependencies still apply. | Same handler behavior without outer gate rejection. | Do not use admin bypasses as proof that storage, IAM, or lock quorum is ready. |
 | Internode RPC and gRPC | `/rustfs/rpc/*`, `/minio/rpc/*`, tonic routes | Bypasses the HTTP readiness gate so control-plane peers can communicate during startup. | Same RPC routing behavior. | RPC signature, auth, transport, and handler failures remain authoritative. |
 | Table catalog | `/iceberg/*`, `/v1/*`, table-catalog routes | Bypasses the outer readiness gate when the route is registered. | Same registered route behavior. | Catalog handlers keep their own dependency checks. |
@@ -43,6 +44,8 @@ an unknown or unsupported peer-health snapshot degrades readiness with
 In a distributed deployment, startup publishes `FullReady` only after that local condition holds and the peer re-admission gate has finished. The gate answers how the peers see this node, so a rolling update does not stop the next node while survivors still count this one as unavailable (rustfs/rustfs#8669). It asks over the authenticated internode channel rather than scraping peers' `/health/ready`, so it works before the peers' own HTTP admission opens. The peer answers from the same cached inputs as its `/health/ready` (lock-client reachability and the in-memory drive state), without disk I/O. While the gate waits, `/health/ready` returns 503 with `startup_finalization_pending` and the gated S3 surfaces report `startup_finalization`.
 
 ## Probe Semantics
+
+On the management listener, `GET /health` reports only listener status and `GET /health/ready` reports only the readiness boolean. A missing application context or unavailable authentication returns 503 on the readiness path. Both probes support bodyless `HEAD` and use `Cache-Control: no-store`. The existing `/health`, `/health/live` and `/health/ready` aliases under the configured Console prefix keep their original data health responses. `RUSTFS_HEALTH_ENDPOINT_ENABLE=false` disables the management probes and their prefixed aliases. The data listener retains the following probe semantics.
 
 - Liveness reports process availability and must not depend on storage, IAM,
   lock quorum, or peer health.
