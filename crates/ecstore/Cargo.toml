@@ -126,7 +126,7 @@ hotpath-cpu = [
 test-util = []
 # Deterministic Simulation Testing backend (`DstSimDisk` over `SimDiskIo`).
 # Off by default so production builds carry zero extra dependencies or branches.
-dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults", "rustfs-lock/dst"]
 # Exposes internal bitrot/shard framing and gateway XML codec types to `fuzz/` targets only.
 fuzzing = ["dep:rustfs-gateway-core", "dep:rustfs-gateway-http"]
 # Observes real startup CAS only in the dedicated E2E binary.

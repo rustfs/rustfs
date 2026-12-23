@@ -714,6 +714,17 @@ pub(crate) fn find_bucket_incarnation_id_in<'a>(
     })
 }
 
+pub(crate) fn find_live_bucket_incarnation_id_in<'a>(
+    ctx: &'a crate::runtime::instance::InstanceContext,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<Option<Uuid>>> {
+    Box::pin(async move {
+        let sys = bucket_metadata_sys_of(ctx)?;
+        let sys = sys.read().await.clone();
+        sys.find_live_bucket_incarnation_id_from_disk(bucket).await
+    })
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DataMovementBucketConfigs {
     pub(crate) bucket_incarnation_id: Option<Uuid>,
@@ -4404,6 +4415,35 @@ impl BucketMetadataSys {
             )
             .await?;
             self.find_bucket_incarnation_id_under_transaction_lock(bucket, &_transaction_guard)
+                .await
+        })
+    }
+
+    fn find_live_bucket_incarnation_id_from_disk<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<Option<Uuid>>> {
+        Box::pin(async move {
+            if is_meta_bucketname(bucket) {
+                return Err(Error::BucketNotFound(bucket.to_string()));
+            }
+            let transaction_guard = acquire_metadata_transaction_guard(
+                self.object_store(),
+                bucket,
+                "bucket_incarnation_disk_read",
+                rustfs_lock::LockType::Shared,
+            )
+            .await?;
+            await_bucket_namespace_operation(Some(&transaction_guard), bucket, "bucket live existence disk read", async {
+                match self
+                    .object_store()
+                    .get_bucket_info_from_sets(bucket, &crate::storage_api_contracts::bucket::BucketOptions::default())
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_err_strict_volume_not_found(&err) => Err(Error::BucketNotFound(bucket.to_string())),
+                    Err(err) => Err(err),
+                }
+            })
+            .await?;
+            self.find_bucket_incarnation_id_under_transaction_lock(bucket, &transaction_guard)
                 .await
         })
     }

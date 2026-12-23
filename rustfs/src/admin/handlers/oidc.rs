@@ -233,36 +233,66 @@ pub fn is_oidc_path(method: &Method, path: &str) -> bool {
 }
 
 #[derive(Debug, Serialize)]
-struct OidcConfigListResponse {
-    providers: Vec<OidcConfigView>,
-    restart_required: bool,
+pub struct OidcConfigListResponse {
+    pub providers: Vec<OidcConfigView>,
+    pub restart_required: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct OidcConfigView {
-    provider_id: String,
-    source: rustfs_iam::oidc::OidcProviderConfigSource,
-    editable: bool,
-    enabled: bool,
-    display_name: String,
-    config_url: String,
-    issuer: Option<String>,
-    client_id: String,
-    client_secret_configured: bool,
-    scopes: Vec<String>,
-    other_audiences: Vec<String>,
-    redirect_uri: Option<String>,
-    redirect_uri_dynamic: bool,
-    claim_name: String,
-    claim_prefix: String,
-    role_policy: String,
-    groups_claim: String,
-    allowed_groups: Vec<String>,
-    allowed_groups_claim: String,
-    roles_claim: String,
-    email_claim: String,
-    username_claim: String,
-    hide_from_ui: bool,
+pub struct OidcConfigView {
+    pub provider_id: String,
+    pub source: rustfs_iam::oidc::OidcProviderConfigSource,
+    pub editable: bool,
+    pub enabled: bool,
+    pub display_name: String,
+    pub config_url: String,
+    pub issuer: Option<String>,
+    pub client_id: String,
+    pub client_secret_configured: bool,
+    pub scopes: Vec<String>,
+    pub other_audiences: Vec<String>,
+    pub redirect_uri: Option<String>,
+    pub redirect_uri_dynamic: bool,
+    pub claim_name: String,
+    pub claim_prefix: String,
+    pub role_policy: String,
+    pub groups_claim: String,
+    pub allowed_groups: Vec<String>,
+    pub allowed_groups_claim: String,
+    pub roles_claim: String,
+    pub email_claim: String,
+    pub username_claim: String,
+    pub hide_from_ui: bool,
+}
+
+impl From<rustfs_iam::oidc::SourcedOidcProviderConfig> for OidcConfigView {
+    fn from(provider: rustfs_iam::oidc::SourcedOidcProviderConfig) -> Self {
+        Self {
+            provider_id: provider.config.id,
+            source: provider.source,
+            editable: provider.source != rustfs_iam::oidc::OidcProviderConfigSource::Env,
+            enabled: provider.config.enabled,
+            display_name: provider.config.display_name,
+            config_url: provider.config.config_url,
+            issuer: provider.config.issuer,
+            client_id: provider.config.client_id,
+            client_secret_configured: provider.config.client_secret.is_some(),
+            scopes: provider.config.scopes,
+            other_audiences: provider.config.other_audiences,
+            redirect_uri: provider.config.redirect_uri,
+            redirect_uri_dynamic: provider.config.redirect_uri_dynamic,
+            claim_name: provider.config.claim_name,
+            claim_prefix: provider.config.claim_prefix,
+            role_policy: provider.config.role_policy,
+            groups_claim: provider.config.groups_claim,
+            allowed_groups: provider.config.allowed_groups,
+            allowed_groups_claim: provider.config.allowed_groups_claim,
+            roles_claim: provider.config.roles_claim,
+            email_claim: provider.config.email_claim,
+            username_claim: provider.config.username_claim,
+            hide_from_ui: provider.config.hide_from_ui,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -312,31 +342,7 @@ impl Operation for GetOidcConfigHandler {
             .snapshot
             .into_providers()
             .into_iter()
-            .map(|provider| OidcConfigView {
-                provider_id: provider.config.id.clone(),
-                source: provider.source,
-                editable: provider.source != rustfs_iam::oidc::OidcProviderConfigSource::Env,
-                enabled: provider.config.enabled,
-                display_name: provider.config.display_name.clone(),
-                config_url: provider.config.config_url.clone(),
-                issuer: provider.config.issuer.clone(),
-                client_id: provider.config.client_id.clone(),
-                client_secret_configured: provider.config.client_secret.is_some(),
-                scopes: provider.config.scopes.clone(),
-                other_audiences: provider.config.other_audiences.clone(),
-                redirect_uri: provider.config.redirect_uri.clone(),
-                redirect_uri_dynamic: provider.config.redirect_uri_dynamic,
-                claim_name: provider.config.claim_name.clone(),
-                claim_prefix: provider.config.claim_prefix.clone(),
-                role_policy: provider.config.role_policy.clone(),
-                groups_claim: provider.config.groups_claim.clone(),
-                allowed_groups: provider.config.allowed_groups.clone(),
-                allowed_groups_claim: provider.config.allowed_groups_claim.clone(),
-                roles_claim: provider.config.roles_claim.clone(),
-                email_claim: provider.config.email_claim.clone(),
-                username_claim: provider.config.username_claim,
-                hide_from_ui: provider.config.hide_from_ui,
-            })
+            .map(OidcConfigView::from)
             .collect();
 
         owned_json_response(
