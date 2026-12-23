@@ -48,10 +48,11 @@ existing-object resync does before writing again:
   encrypted source the replica counts when its size matches the bytes
   replication sent (plaintext for SSE-S3 / SSE-KMS, ciphertext for SSE-C) and
   it was written no earlier than the source version.
+- A target that was removed and added again gets a new ARN, so its ledger entries start empty, while the id its bucket assigned to each replica stays recorded under the former ARN. That id is tried next, before any listing: on the same bucket it still addresses the replica exactly, so same-size generations of an encrypted key are told apart and nothing is written again. It counts only for a replica stored no earlier than the source version was written, that was not on the target before the version's first write to it, and that no other version of the key claims. When several versions of a key carry the same recorded id, it belongs to the oldest of them: a version restored through CopyObject can carry the records of the version it was copied from. For the same reason the first write of a version never reads a former record. If the versions of the key cannot all be read, the lookup is retried; if another version's records are inconsistent, former records are not used. Ids recorded for targets the bucket still has are not tried, and an id the bucket does not know (the former target pointed elsewhere) is skipped.
 - Without a ledger entry (for example a PUT whose response was lost), the
   replica is located through `ListObjectVersions` by the same size and
   write-time rule, after removing versions that other generations of the key
-  already claim. Only a single remaining match is adopted and recorded in the
+  recorded for any target, former ones included. Only a single remaining match is adopted and recorded in the
   ledger. Several matches are never resolved by picking one: convergence writes
   the replica again, and a version purge is refused with the usual backoff.
   The `null` version of an unversioned target is never matched this way, and
@@ -59,8 +60,9 @@ existing-object resync does before writing again:
   which writes the replica again.
 - Plaintext sources keep exact ETag identity. A target that adopts the source
   ETag still matches encrypted sources by ETag first.
+- A plaintext replica addressed through a ledger entry (its own or a former target's) can report another ETag than the source. It counts when its size is exact and either the target reports it as KMS-encrypted, or the two ETags are not both plain MD5 values (a replica uploaded in a part layout the source ETag does not describe). Two plain MD5 values that differ prove different bytes, and the version is written again.
 
-Two same-size generations of a key whose own ledgers were both lost can still
+Two same-size generations of a key with no ledger entry under any ARN can still
 be confused, and a version purge with no ledger and no shape match reports the
 replica as already gone. Delete a leftover replica on the target by hand if a
 `replication-check` VersionFidelity report shows one.

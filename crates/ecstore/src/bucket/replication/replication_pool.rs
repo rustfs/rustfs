@@ -5202,6 +5202,13 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl super::super::replication_storage_boundary::ReplicationVersionHistory for LoadResyncNodeStore {
+        async fn object_version_history(&self, _bucket: &str, _object: &str) -> Result<Vec<ObjectInfo>, EcstoreError> {
+            Err(EcstoreError::NotImplemented)
+        }
+    }
+
+    #[async_trait::async_trait]
     impl ListOperations for LoadResyncNodeStore {
         type Error = EcstoreError;
         type ListObjectsV2Info = TestListObjectsV2Info;
