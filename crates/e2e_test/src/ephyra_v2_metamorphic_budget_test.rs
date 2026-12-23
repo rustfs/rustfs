@@ -1579,21 +1579,24 @@ mod tests {
         let offline_get = p0_client.get_object().bucket(ar_bucket).key(ar_key).send().await;
         let offline_head = p0_client.head_object().bucket(ar_bucket).key(ar_key).send().await;
 
-        let get_failed_closed = offline_get.is_err();
-        let head_failed_closed = offline_head.is_err();
-        if strict {
-            assert!(
-                get_failed_closed,
-                "P0-1 anti-resurrection violation: GET succeeded and resurrected Pool 0 v1 while Pool 1 was offline!"
-            );
-            assert!(
-                head_failed_closed,
-                "P0-1 anti-resurrection violation: HEAD succeeded and resurrected Pool 0 v1 while Pool 1 was offline!"
-            );
-        } else if !(get_failed_closed && head_failed_closed) {
-            eprintln!(
-                "[TRACK1-GATE P0-1] Detected unpatched multi-pool read resurrection while Pool 1 offline: get_failed_closed={get_failed_closed}, head_failed_closed={head_failed_closed} (set RUSTFS_VERIFY_TRACK1_FIXES=1 to enforce)"
-            );
+        let get_outcome = classify_degraded_read_outcome("GET", &offline_get, true);
+        let head_outcome = classify_degraded_read_outcome("HEAD", &offline_head, false);
+        for (op, outcome) in [("GET", get_outcome), ("HEAD", head_outcome)] {
+            match outcome {
+                DegradedReadOutcome::QuorumServiceError => {}
+                DegradedReadOutcome::InvalidError(msg) => panic!("{msg}"),
+                DegradedReadOutcome::Resurrected => {
+                    if strict {
+                        panic!(
+                            "P0-1 anti-resurrection violation: {op} succeeded and resurrected Pool 0 v1 while Pool 1 was offline"
+                        );
+                    } else {
+                        eprintln!(
+                            "[TRACK1-GATE P0-1] Detected unpatched multi-pool read resurrection on {op} while Pool 1 offline (set RUSTFS_VERIFY_TRACK1_FIXES=1 to enforce)"
+                        );
+                    }
+                }
+            }
         }
 
         // Recovery: bring Pool 1 back online and verify v1 becomes readable again.
@@ -1819,5 +1822,127 @@ mod tests {
 
         cluster.stop();
         Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DegradedReadOutcome {
+        QuorumServiceError,
+        Resurrected,
+        InvalidError(String),
+    }
+
+    fn classify_degraded_read_outcome<T, E>(
+        op: &str,
+        res: &Result<T, aws_sdk_s3::error::SdkError<E, aws_sdk_s3::config::http::HttpResponse>>,
+        require_error_code: bool,
+    ) -> DegradedReadOutcome
+    where
+        E: aws_sdk_s3::error::ProvideErrorMetadata + std::fmt::Debug,
+    {
+        match res {
+            Ok(_) => DegradedReadOutcome::Resurrected,
+            Err(aws_sdk_s3::error::SdkError::ServiceError(ctx)) => {
+                let status = ctx.raw().status().as_u16();
+                let code = ctx.err().code();
+                if status == 404 || matches!(code, Some("NoSuchKey" | "NotFound")) {
+                    return DegradedReadOutcome::InvalidError(format!(
+                        "P0-1 regression: {op} returned false absence (status={status}, code={code:?}) instead of S3 read-quorum 503"
+                    ));
+                }
+                if status != 503 {
+                    return DegradedReadOutcome::InvalidError(format!(
+                        "P0-1 regression: {op} returned unexpected HTTP status {status} (code={code:?}); expected 503 read-quorum response"
+                    ));
+                }
+                if require_error_code && !matches!(code, Some("SlowDownRead" | "ServiceUnavailable" | "SlowDown")) {
+                    return DegradedReadOutcome::InvalidError(format!(
+                        "P0-1 regression: {op} returned unexpected S3 error code {code:?} (status={status}); expected SlowDownRead/ServiceUnavailable/SlowDown"
+                    ));
+                }
+                DegradedReadOutcome::QuorumServiceError
+            }
+            Err(other) => DegradedReadOutcome::InvalidError(format!(
+                "P0-1 test invalid: {op} hit transport/client failure instead of an S3 quorum ServiceError: {other:?}"
+            )),
+        }
+    }
+
+    #[test]
+    fn degraded_read_quorum_classifier_accepts_only_s3_503_quorum_and_rejects_404_and_transport_failures() {
+        use aws_sdk_s3::config::http::HttpResponse;
+        use aws_sdk_s3::error::{ConnectorError, ErrorMetadata, SdkError};
+        use aws_sdk_s3::operation::get_object::GetObjectError;
+        use aws_sdk_s3::operation::head_object::HeadObjectError;
+        use aws_sdk_s3::primitives::SdkBody;
+
+        let make_get_service_err = |status: u16, code: Option<&str>| -> SdkError<GetObjectError, HttpResponse> {
+            let mut meta = ErrorMetadata::builder();
+            if let Some(code) = code {
+                meta = meta.code(code);
+            }
+            let raw = HttpResponse::new(status.try_into().expect("valid status"), SdkBody::empty());
+            SdkError::service_error(GetObjectError::generic(meta.build()), raw)
+        };
+
+        let make_head_service_err = |status: u16, code: Option<&str>| -> SdkError<HeadObjectError, HttpResponse> {
+            let mut meta = ErrorMetadata::builder();
+            if let Some(code) = code {
+                meta = meta.code(code);
+            }
+            let raw = HttpResponse::new(status.try_into().expect("valid status"), SdkBody::empty());
+            SdkError::service_error(HeadObjectError::generic(meta.build()), raw)
+        };
+
+        assert_eq!(
+            classify_degraded_read_outcome("GET", &Err::<(), _>(make_get_service_err(503, Some("SlowDownRead"))), true),
+            DegradedReadOutcome::QuorumServiceError
+        );
+        assert_eq!(
+            classify_degraded_read_outcome("GET", &Err::<(), _>(make_get_service_err(503, Some("ServiceUnavailable"))), true),
+            DegradedReadOutcome::QuorumServiceError
+        );
+        assert_eq!(
+            classify_degraded_read_outcome("HEAD", &Err::<(), _>(make_head_service_err(503, None)), false),
+            DegradedReadOutcome::QuorumServiceError
+        );
+        assert_eq!(
+            classify_degraded_read_outcome("GET", &Ok::<(), SdkError<GetObjectError, HttpResponse>>(()), true),
+            DegradedReadOutcome::Resurrected
+        );
+
+        assert!(matches!(
+            classify_degraded_read_outcome("GET", &Err::<(), _>(make_get_service_err(404, Some("NoSuchKey"))), true),
+            DegradedReadOutcome::InvalidError(msg) if msg.contains("false absence")
+        ));
+        assert!(matches!(
+            classify_degraded_read_outcome("HEAD", &Err::<(), _>(make_head_service_err(404, Some("NotFound"))), false),
+            DegradedReadOutcome::InvalidError(msg) if msg.contains("false absence")
+        ));
+        assert!(matches!(
+            classify_degraded_read_outcome(
+                "GET",
+                &Err::<(), _>(make_get_service_err(500, Some("InternalError"))),
+                true
+            ),
+            DegradedReadOutcome::InvalidError(msg) if msg.contains("unexpected HTTP status 500")
+        ));
+        assert!(matches!(
+            classify_degraded_read_outcome("GET", &Err::<(), _>(make_get_service_err(503, Some("AccessDenied"))), true),
+            DegradedReadOutcome::InvalidError(msg) if msg.contains("unexpected S3 error code")
+        ));
+        let timeout_err: Result<(), SdkError<GetObjectError, HttpResponse>> = Err(SdkError::timeout_error("client read timeout"));
+        assert!(matches!(
+            classify_degraded_read_outcome("GET", &timeout_err, true),
+            DegradedReadOutcome::InvalidError(msg) if msg.contains("transport/client failure")
+        ));
+        let dispatch_err: Result<(), SdkError<HeadObjectError, HttpResponse>> =
+            Err(SdkError::dispatch_failure(ConnectorError::other(
+                Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused")),
+                None,
+            )));
+        assert!(matches!(
+            classify_degraded_read_outcome("HEAD", &dispatch_err, false),
+            DegradedReadOutcome::InvalidError(msg) if msg.contains("transport/client failure")
+        ));
     }
 }
