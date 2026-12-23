@@ -438,8 +438,12 @@ pub(super) fn mark_rebalance_bucket_done(meta: Option<&mut RebalanceMeta>, pool_
             remaining_bucket_count = pool_stat.buckets.len(),
             "Removed bucket from rebalance queue"
         );
-        pool_stat.deferred_entry_buckets.remove(bucket);
-        if has_deferred_rebalance_error(pool_stat) && pool_stat.deferred_entry_buckets.is_empty() {
+        // Checkpoints persist the marker but not the owner set. Without
+        // ownership evidence, only an empty queue proves all retries finished.
+        let finished_deferred = pool_stat.deferred_entry_buckets.remove(bucket);
+        if has_deferred_rebalance_error(pool_stat)
+            && (pool_stat.buckets.is_empty() || (finished_deferred && pool_stat.deferred_entry_buckets.is_empty()))
+        {
             pool_stat.info.last_error = None;
         }
         Ok(())
@@ -765,6 +769,9 @@ pub(super) fn merge_rebalance_bucket_lists(remote: &mut Vec<String>, local: &[St
 pub(super) fn remove_rebalanced_buckets_from_queue(pool_stat: &mut RebalanceStats) {
     let rebalanced_buckets: HashSet<String> = pool_stat.rebalanced_buckets.iter().cloned().collect();
     pool_stat.buckets.retain(|bucket| !rebalanced_buckets.contains(bucket));
+    pool_stat
+        .deferred_entry_buckets
+        .retain(|bucket| !rebalanced_buckets.contains(bucket));
 }
 
 pub(super) fn merge_rebalance_cleanup_warnings(remote: &mut RebalanceCleanupWarnings, local: &RebalanceCleanupWarnings) {
@@ -831,13 +838,11 @@ pub(super) fn merge_rebalance_pool_stats(remote: &mut RebalanceStats, local: &Re
 
     merge_rebalance_bucket_lists(&mut remote.buckets, &local.buckets);
     merge_rebalance_bucket_lists(&mut remote.rebalanced_buckets, &local.rebalanced_buckets);
-    remove_rebalanced_buckets_from_queue(remote);
     remote
         .deferred_entry_buckets
         .extend(local.deferred_entry_buckets.iter().cloned());
-    remote
-        .deferred_entry_buckets
-        .retain(|bucket| !remote.rebalanced_buckets.iter().any(|done| done == bucket));
+    let had_known_defer = !remote.deferred_entry_buckets.is_empty();
+    remove_rebalanced_buckets_from_queue(remote);
 
     let local_is_newer = local.num_versions >= remote.num_versions;
     remote.num_objects = remote.num_objects.max(local.num_objects);
@@ -890,7 +895,18 @@ pub(super) fn merge_rebalance_pool_stats(remote: &mut RebalanceStats, local: &Re
             if !is_rebalance_terminal_status(remote.info.status) {
                 remote.info.status = RebalStatus::Started;
                 remote.info.stopping |= local.info.stopping;
-                remote.info.last_error = local.info.last_error.clone();
+                // A status read may predate a worker's next checkpoint. An
+                // absent marker alone does not prove that a retry succeeded.
+                let retries_done = remote.buckets.is_empty() || (had_known_defer && remote.deferred_entry_buckets.is_empty());
+                if retries_done && has_deferred_rebalance_error(local) {
+                    remote.info.last_error = None;
+                } else if remote.info.stopping
+                    || retries_done
+                    || !has_deferred_rebalance_error(remote)
+                    || has_deferred_rebalance_error(local)
+                {
+                    remote.info.last_error = local.info.last_error.clone();
+                }
             }
         }
         RebalStatus::None => {}

@@ -1682,7 +1682,11 @@ impl ECStore {
             };
 
             defer_bucket_in_rebalance_queue(pool_stat, &bucket)?;
-            if kind == RebalanceDeferKind::Entry {
+            // A deferred marker without owners came from a checkpoint. Do not
+            // mistake the next deferral for the only one still outstanding.
+            if kind == RebalanceDeferKind::Entry
+                && (!pool_stat.deferred_entry_buckets.is_empty() || !super::meta::has_deferred_rebalance_error(pool_stat))
+            {
                 pool_stat.deferred_entry_buckets.insert(bucket.clone());
             }
             let pending_entry_defer = pool_stat.info.last_error.clone();
