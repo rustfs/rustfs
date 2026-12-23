@@ -363,7 +363,9 @@ impl DiskInventory {
             } else {
                 complete = false;
             }
-            if state != "UNKNOWN" {
+            // Only a live probe observes these booleans. Missing drives and
+            // capacity-only snapshots leave both fields at their defaults.
+            if state != "UNKNOWN" && disk.capacity_observation_source.as_deref() == Some("live_probe") {
                 drive["healing"] = json!(disk.healing);
                 drive["rootDisk"] = json!(disk.root_disk);
             } else {
@@ -717,7 +719,10 @@ mod tests {
         let drives = &full["inventory"][0]["drives"];
         assert_eq!(drives[0]["id"], limited["inventory"][0]["drives"][0]["id"]);
         assert_eq!(drives[0]["totalBytes"], storage["totalBytes"]);
+        assert_eq!(drives[0]["healing"], false);
+        assert_eq!(drives[0]["rootDisk"], false);
         assert_eq!(drives[1]["state"], "OFFLINE");
+        assert!(drives[1].get("healing").is_none() && drives[1].get("rootDisk").is_none());
         assert_eq!(drives[2]["state"], "UNKNOWN");
         assert!(drives[2].get("id").is_none() && drives[2].get("totalBytes").is_none());
         let body = full.to_string();

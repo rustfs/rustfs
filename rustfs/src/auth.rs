@@ -520,16 +520,21 @@ pub fn get_condition_values_with_client_info(
     condition_values(header, &principal, version_id, region, remote_addr, None, client_info)
 }
 
-/// Derive admin policy conditions using the root of the serving instance.
+/// Derive admin policy conditions using the serving instance's root and IAM.
 pub(crate) fn get_scoped_admin_condition_values(
     header: &HeaderMap,
     cred: &Credentials,
     remote_addr: Option<SocketAddr>,
     client_info: Option<&ClientInfo>,
     root_access_key: &str,
+    groups_for: impl FnOnce(&str) -> Vec<String>,
 ) -> HashMap<String, Vec<String>> {
-    let principal = AuthzPrincipal::new(cred, root_access_key);
-    condition_values(header, &principal, None, None, remote_addr, None, client_info)
+    let principal = AuthzPrincipal::new(cred, root_access_key).with_live_groups(groups_for);
+    let mut conditions = condition_values(header, &principal, None, None, remote_addr, None, client_info);
+    // Admin inventory checks have no S3 listing query, even when the caller
+    // includes headers named like list parameters.
+    facts::clear_list_query_conditions(&mut conditions);
+    conditions
 }
 
 /// Get condition values for policy evaluation with optional query-string values.
@@ -2703,6 +2708,25 @@ mod tests {
         let conditions = get_condition_values(&headers, &cred, None, None, None);
 
         assert_eq!(conditions.get("roles"), None);
+    }
+
+    #[test]
+    fn scoped_admin_conditions_use_parent_groups_from_the_serving_instance_only() {
+        let mut headers = HeaderMap::new();
+        for key in ["prefix", "delimiter", "max-keys", "groups"] {
+            headers.insert(key, "from-header".parse().unwrap());
+        }
+        let cred = create_temp_credentials();
+        let first = get_scoped_admin_condition_values(&headers, &cred, None, None, "root", |user| {
+            assert_eq!(user, "parent-user");
+            vec!["test-group".into(), "ops".into()]
+        });
+        assert_eq!(first["groups"], ["test-group", "ops"]);
+        let second = get_scoped_admin_condition_values(&headers, &cred, None, None, "other-root", |_| Vec::new());
+        assert_eq!(second["groups"], ["test-group"]);
+        for key in ["prefix", "delimiter", "max-keys"] {
+            assert!(!second.contains_key(key));
+        }
     }
 
     #[test]

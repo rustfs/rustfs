@@ -47,6 +47,7 @@ use rustfs_policy::policy::{Args, is_server_derived_condition_key};
 use rustfs_trusted_proxies::ClientInfo;
 use rustfs_utils::http::{AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, AMZ_OBJECT_LOCK_MODE_LOWER, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -467,12 +468,16 @@ pub(crate) fn merge_list_query_conditions(
     if !is_list_action(action) {
         return;
     }
-    // The query alone names the listing: a header of the same name must not.
-    for key in LIST_QUERY_KEYS {
-        conditions.remove(key);
-    }
+    clear_list_query_conditions(conditions);
     for (key, value) in list_query {
         conditions.insert(key.clone(), vec![value.clone()]);
+    }
+}
+
+/// Only an actual listing query can supply listing conditions.
+pub(crate) fn clear_list_query_conditions(conditions: &mut HashMap<String, Vec<String>>) {
+    for key in LIST_QUERY_KEYS {
+        conditions.remove(key);
     }
 }
 
@@ -504,6 +509,7 @@ pub(crate) struct AuthzPrincipal<'a> {
     username: &'a str,
     principal_type: PrincipalType,
     groups: &'a Option<Vec<String>>,
+    live_groups: Option<Vec<String>>,
     claims: Option<&'a HashMap<String, Value>>,
     /// Whether the credential is a short-lived STS session (not a static service account).
     is_temporary_credential: bool,
@@ -548,11 +554,26 @@ impl<'a> AuthzPrincipal<'a> {
             username,
             principal_type,
             groups: &credentials.groups,
+            live_groups: None,
             claims: credentials.claims.as_ref(),
             is_temporary_credential: is_temp && !is_service_account,
             is_service_account,
             is_owner: false,
         }
+    }
+
+    fn effective_user(&self) -> &str {
+        if self.username.is_empty() {
+            self.account
+        } else {
+            self.username
+        }
+    }
+
+    /// An empty result from the serving instance is authoritative.
+    pub(crate) fn with_live_groups(mut self, groups_for: impl FnOnce(&str) -> Vec<String>) -> Self {
+        self.live_groups = Some(groups_for(self.effective_user()));
+        self
     }
 
     /// Whether the principal owns the deployment (root, or acting for root).
@@ -680,14 +701,14 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
     }
     // Live IAM membership joins the credential's groups, so a group policy
     // condition sees memberships granted after the credential was issued.
-    let effective_user = if principal.username.is_empty() {
-        principal.account
-    } else {
-        principal.username
+    let live_groups = match principal.live_groups.as_deref() {
+        Some(groups) => Cow::Borrowed(groups),
+        None => Cow::Owned(
+            current_ready_iam_handle()
+                .map(|iam| iam.user_group_memberships(principal.effective_user()))
+                .unwrap_or_default(),
+        ),
     };
-    let live_groups = current_ready_iam_handle()
-        .map(|iam| iam.user_group_memberships(effective_user))
-        .unwrap_or_default();
     for group in principal.groups.iter().flatten().chain(live_groups.iter()) {
         let groups = args.entry("groups".to_owned()).or_default();
         if !groups.contains(group) {

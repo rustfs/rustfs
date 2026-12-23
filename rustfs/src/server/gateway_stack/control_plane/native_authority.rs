@@ -49,8 +49,13 @@ pub(super) async fn authorize(
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
             | ops::get_v5_buckets_by_bucket_quota::NAME
             | ops::get_v5_buckets_by_bucket_quota_stats::NAME
+            | ops::get_v5_cluster::NAME
+            | ops::get_v5_cluster_snapshot::NAME
+            | ops::get_v5_data_usage::NAME
+            | ops::get_v5_health_report::NAME
             | ops::get_v5_release_info::NAME
             | ops::get_v5_runtime_capabilities::NAME
+            | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
     ) {
         // Bodyless reads authenticate and evaluate policy in the serving
@@ -126,6 +131,7 @@ enum Permission<'a> {
     Caller,
     StorageUnitsRead,
     BucketRead,
+    SectionRead,
     HourlyLifecycle,
     ReplicaRepair,
     Admin { action: Action, bucket: Option<&'a str> },
@@ -194,6 +200,44 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             return Ok(Permission::Caller);
         }
         return Err(s3_error!(AccessDenied, "v5 service reads require the caller subject"));
+    }
+    // Aggregate operations authorize the individual sections and their visible buckets in
+    // the handler. A successful check for one action never grants another section.
+    let v5_service = match request.operation {
+        ops::get_v5_cluster::NAME => Some((ops::get_v5_cluster::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_cluster_snapshot::NAME => Some((ops::get_v5_cluster_snapshot::AUTH, None)),
+        ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
+        ops::get_v5_health_report::NAME => Some((ops::get_v5_health_report::AUTH, Some(AdminAction::HealthInfoAdminAction))),
+        ops::get_v5_release_info::NAME => Some((ops::get_v5_release_info::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_runtime_capabilities::NAME => {
+            Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
+        ops::get_v5_storage::NAME => Some((ops::get_v5_storage::AUTH, Some(AdminAction::StorageInfoAdminAction))),
+        _ => None,
+    };
+    if let Some((auth, required)) = v5_service {
+        if !auth.actions().contains(&request.action)
+            || request.resource != ResourceShape::Service
+            || request.subject.is_some()
+            || request.bucket.is_some()
+            || request.route_bucket.is_some()
+            || request.key.is_some()
+            || request.route_key.is_some()
+            || request.version_id.is_some()
+            || request.copy_source_identity.is_some()
+        {
+            return Err(s3_error!(AccessDenied, "unexpected v5 service read authorization requirement"));
+        }
+        return match required {
+            Some(admin) => {
+                let action = Action::AdminAction(admin);
+                if request.action != <&str>::from(&action) {
+                    return Err(s3_error!(AccessDenied, "unexpected v5 service action"));
+                }
+                Ok(Permission::Admin { action, bucket: None })
+            }
+            None => Ok(Permission::SectionRead),
+        };
     }
     let v5_bucket = match request.operation {
         ops::get_v5_buckets_by_bucket_kv_overview::NAME => Some(ops::get_v5_buckets_by_bucket_kv_overview::AUTH),
@@ -269,9 +313,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
-        ops::get_v3_version_check::NAME | ops::get_v5_release_info::NAME | ops::get_v5_runtime_capabilities::NAME => {
-            (AdminAction::ServerInfoAdminAction, ResourceShape::Service)
-        }
+        ops::get_v3_version_check::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -376,6 +418,40 @@ mod tests {
                 }
             );
             read.action = "admin:StorageInfo";
+            assert!(permission(&read).is_err());
+        }
+    }
+
+    #[test]
+    fn v5_service_reads_validate_scope_before_dispatching_independent_sections() {
+        use ops::{
+            get_v5_cluster as cluster, get_v5_cluster_snapshot as snapshot, get_v5_data_usage as usage,
+            get_v5_health_report as health, get_v5_storage as storage,
+        };
+        let bucket = BucketName::new("other-bucket").unwrap();
+        for (name, auth, expected) in [
+            (cluster::NAME, cluster::AUTH, Some(AdminAction::ServerInfoAdminAction)),
+            (storage::NAME, storage::AUTH, Some(AdminAction::StorageInfoAdminAction)),
+            (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),
+            (snapshot::NAME, snapshot::AUTH, None),
+            (usage::NAME, usage::AUTH, None),
+        ] {
+            let mut read = route(name, auth, None);
+            let expected = expected.map_or(Permission::SectionRead, |action| Permission::Admin {
+                action: Action::AdminAction(action),
+                bucket: None,
+            });
+            for &action in auth.actions() {
+                read.action = action;
+                assert_eq!(permission(&read).unwrap(), expected);
+            }
+            read.action = "admin:Heal";
+            assert!(permission(&read).is_err());
+            read.action = auth.action;
+            read.route_bucket = Some(&bucket);
+            assert!(permission(&read).is_err());
+            read.route_bucket = None;
+            read.subject = Some(&Subject::Caller);
             assert!(permission(&read).is_err());
         }
     }

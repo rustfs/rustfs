@@ -76,8 +76,13 @@ native_routes!(
     get_v5_buckets_by_bucket_kv_overview::GetV5BucketsByBucketKvOverview,
     get_v5_buckets_by_bucket_quota::GetV5BucketsByBucketQuota,
     get_v5_buckets_by_bucket_quota_stats::GetV5BucketsByBucketQuotaStats,
+    get_v5_cluster::GetV5Cluster,
+    get_v5_cluster_snapshot::GetV5ClusterSnapshot,
+    get_v5_data_usage::GetV5DataUsage,
+    get_v5_health_report::GetV5HealthReport,
     get_v5_release_info::GetV5ReleaseInfo,
     get_v5_runtime_capabilities::GetV5RuntimeCapabilities,
+    get_v5_storage::GetV5Storage,
     get_v5_storage_units::GetV5StorageUnits,
     post_v3_pools_config_check::PostV3PoolsConfigCheck,
     post_v3_pools_maintenance_enter::PostV3PoolsMaintenanceEnter,
@@ -108,7 +113,7 @@ pub(super) fn contains(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustfs_gateway_dialect_rustfs_admin::{ROUTES, native};
+    use rustfs_gateway_dialect_rustfs_admin::{ROUTES, RouteRecord, native};
 
     #[test]
     fn native_admin_route_precedence_and_tier_mutation_control_plane_dispatch() {
@@ -138,8 +143,28 @@ mod tests {
             ],
             "unexpected routes on the control-plane catch-all"
         );
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 22);
-        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 19);
+        let (v5, legacy) = added
+            .iter()
+            .copied()
+            .partition::<Vec<&RouteRecord>, _>(|record| record.path.starts_with("/rustfs/admin/v5/"));
+        assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 14);
+        assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 19);
+
+        // A newly declared method must reach the native dialect on its exact verb and path.
+        let spec: serde_json::Value = serde_json::from_str(include_str!("../../../admin/openapi.v5.json")).unwrap();
+        let mut declared = Vec::new();
+        for (path, verbs) in spec["paths"].as_object().unwrap() {
+            for verb in verbs.as_object().unwrap().keys() {
+                declared.push(format!("{} /rustfs/admin/v5{path}", verb.to_ascii_uppercase()));
+            }
+        }
+        let mut mounted = v5
+            .iter()
+            .map(|record| format!("{} {}", record.method, record.path))
+            .collect::<Vec<_>>();
+        declared.sort_unstable();
+        mounted.sort_unstable();
+        assert_eq!(mounted, declared);
         assert_eq!(ROWS.len() + deferred.len(), added.len());
 
         for record in added {

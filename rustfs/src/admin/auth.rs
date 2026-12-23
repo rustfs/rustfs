@@ -60,6 +60,14 @@ pub struct AdminRequestOrigin<'a> {
 }
 
 impl<'a> AdminRequestOrigin<'a> {
+    fn scoped_root_key(&self) -> Option<String> {
+        self.server_context_envelope.map(|envelope| {
+            action_credentials_from_envelope(envelope)
+                .map(|credentials| credentials.access_key)
+                .unwrap_or_default()
+        })
+    }
+
     /// Thread both verified proxy [`ClientInfo`] and the request's
     /// `ServerContextSlot` for handlers that authenticate and execute against
     /// the same request-scoped server context.
@@ -173,13 +181,7 @@ fn validate_admin_request_boxed<'a>(
             deny_only,
             remote_addr: origin.remote_addr,
             client_info: origin.client_info,
-            scoped_root_key: origin.server_context_envelope.and_then(|envelope| {
-                envelope.server_context().map(|_| {
-                    action_credentials_from_envelope(envelope)
-                        .map(|credentials| credentials.access_key)
-                        .unwrap_or_default()
-                })
-            }),
+            scoped_root_key: origin.scoped_root_key(),
         };
 
         evaluate_admin_actions(iam_store, &ctx, &actions, resource.bucket, resource.object).await
@@ -300,7 +302,11 @@ async fn check_admin_request_auth<S: Store>(
     object: &str,
 ) -> S3Result<()> {
     let conditions = match ctx.scoped_root_key.as_deref() {
-        Some(root_key) => get_scoped_admin_condition_values(ctx.headers, ctx.cred, ctx.remote_addr, ctx.client_info, root_key),
+        Some(root_key) => {
+            get_scoped_admin_condition_values(ctx.headers, ctx.cred, ctx.remote_addr, ctx.client_info, root_key, |user| {
+                iam_store.user_group_memberships(user)
+            })
+        }
         None => get_condition_values_with_client_info(ctx.headers, ctx.cred, None, None, ctx.remote_addr, ctx.client_info),
     };
 
@@ -369,6 +375,11 @@ fn validate_admin_action_with_bucket_object_for_iam_boxed<'a, S: Store>(
     resource: AdminResourceScope<'a>,
 ) -> BoxFuture<'a, S3Result<()>> {
     async move {
+        let context = origin
+            .server_context_envelope
+            .map(scoped_app_context_for_auth)
+            .transpose()?
+            .flatten();
         let ctx = AuthContext {
             headers,
             cred,
@@ -376,9 +387,13 @@ fn validate_admin_action_with_bucket_object_for_iam_boxed<'a, S: Store>(
             deny_only: false,
             remote_addr: origin.remote_addr,
             client_info: origin.client_info,
-            scoped_root_key: None,
+            scoped_root_key: origin.scoped_root_key(),
         };
-        evaluate_admin_actions(iam_store, &ctx, &[action], resource.bucket, resource.object).await
+        with_admin_root_credentials(
+            context.as_deref(),
+            evaluate_admin_actions(iam_store, &ctx, &[action], resource.bucket, resource.object),
+        )
+        .await
     }
     .boxed()
 }
@@ -548,7 +563,7 @@ impl<S: Store> UsageSnapshotAccess<S> {
             &self.cred,
             self.owner,
             action,
-            req.envelope(),
+            AdminRequestOrigin::with_server_context(req.envelope()),
             AdminResourceScope::bucket(bucket),
         )
         .await

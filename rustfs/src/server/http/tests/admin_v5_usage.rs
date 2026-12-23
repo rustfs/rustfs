@@ -101,6 +101,29 @@ fn admin_v5_data_usage_only_counts_permitted_current_measurements() {
         assert_eq!(partial["objects"], "0");
         assert_eq!(partial["partial"], true);
         assert_eq!(partial["converged"], false);
+        let prefix_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::*","Condition":{"StringEquals":{"s3:prefix":"team/"}}}
+        ]}"#,
+        ).unwrap();
+        iam.set_policy("usage-scoped", prefix_only).await.unwrap();
+        for (path, query) in [(PATH, ""), ("/rustfs/admin/v5/clusterSnapshot", "sections=usage")] {
+            let mut request = signed(path, query, "localhost:9001", SCOPED, USER_SECRET, Signed::Header);
+            request.headers_mut().insert("prefix", "team/".parse().unwrap());
+            v5_json(answer(edge.clone(), request).await, StatusCode::FORBIDDEN);
+        }
+
+        let group_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::*","Condition":{"StringEquals":{"aws:groups":"usage-ops"}}}
+        ]}"#,
+        ).unwrap();
+        iam.set_policy("usage-scoped", group_only).await.unwrap();
+        v5_json(get(SCOPED, "").await, StatusCode::FORBIDDEN);
+        iam.add_users_to_group("usage-ops", vec![SCOPED.into()]).await.unwrap();
+        v5_json(get(SCOPED, "").await, StatusCode::OK);
+        iam.remove_users_from_group("usage-ops", vec![SCOPED.into()]).await.unwrap();
+        v5_json(get(SCOPED, "").await, StatusCode::FORBIDDEN);
         assert_eq!(live_bucket_usage_computations(), scans, "inventory reads must not enumerate objects");
     });
 }
