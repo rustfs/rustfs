@@ -14,7 +14,7 @@
 
 use super::harness::{
     TestResult, assert_object_bytes, cluster_admin_ok, configure_node_logs, payload_for, retrying_put, sha256_hex, unique_bucket,
-    wait_until,
+    wait_for_ready, wait_until,
 };
 use crate::common::{ClusterTopology, RustFSTestClusterEnvironment, upgrade_volume_url_path};
 use crate::rpc_fault_proxy::{RpcFaultProxy, RpcPause};
@@ -2037,6 +2037,292 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
         assert_object_bytes_after_fault(client, &bucket, quorum_key, &quorum_committed).await?;
     }
     eprintln!("MPU certified residual: exact write-quorum (12/16) retry reclaimed all five surviving roots");
+    Ok(())
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+/// The abort certificate files that `docs/operations/internode-rpc-secret.md` tells operators
+/// to search for, relative to the staging directory of an upload.
+fn is_abort_record(path: &Path) -> bool {
+    let mut components = path.components().map(|component| component.as_os_str().to_string_lossy());
+    components.next().as_deref() == Some(".mpu-completions")
+        && components.next().is_some()
+        && matches!(
+            components.next().as_deref(),
+            Some("abort-0.msgpack" | "abort-1.msgpack" | "abort-v2-0.msgpack" | "abort-v2-1.msgpack")
+        )
+        && components.next().is_none()
+}
+
+/// Give one node another RPC secret file the way an operator does: stop the server, replace
+/// the file, start the server. The node must report that it loaded the file.
+async fn restart_node_with_rpc_secret_file(
+    cluster: &mut RustFSTestClusterEnvironment,
+    node: usize,
+    secret_path: &Path,
+    file: &str,
+    log_path: &Path,
+) -> TestResult {
+    let logged_before = std::fs::metadata(log_path)?.len() as usize;
+    cluster.stop_node(node)?;
+    std::fs::write(secret_path, file)?;
+    cluster.start_node(node).await?;
+    wait_for_ready(cluster).await?;
+    let log = std::fs::read(log_path)?;
+    if !bytes_contain(log.get(logged_before..).unwrap_or(&log), b"rpc_secret_file_loaded") {
+        return Err(format!("node {node} did not report loading its RPC secret file after the restart").into());
+    }
+    Ok(())
+}
+
+/// An abort certificate signed with the old internode RPC secret, left on disk by an abort
+/// that did not finish, across a replacement of the secret.
+///
+/// Every node signs with the old value when the abort stops below write quorum, so each of
+/// the sixteen proofs in the certificate that five drives keep is signed with it. The
+/// certificate is never signed again. The nodes then go through the step 1 and step 2 files
+/// of `docs/operations/internode-rpc-secret.md`, one restart at a time, and the kept files
+/// must not change. With step 2 on every node no node signs with the old value any more,
+/// and every node restarts once more during step 2. The abort can then only finish because
+/// every node still accepts the old value. The retry must succeed and leave no staging
+/// directory on any drive. Only then do the nodes get the step 3 file, after which every
+/// node must still reach every drive.
+#[tokio::test]
+async fn old_secret_abort_record_survives_step_two_restarts_and_drains_before_step_three() -> TestResult {
+    use super::rpc_secret_rotation_test::{NEW_SECRET, OLD_SECRET, REJECTED_SIGNATURE_LOG, secret_file};
+
+    let (mut cluster, proxies, clients, bucket) = fixture_from_binary(4, "EC:4", None, false, "2", Some("3")).await?;
+
+    // Put every node on its own RPC secret file with the old value only. The fixture has
+    // already started the cluster, so all nodes stop and start together: they would not
+    // accept each other while some sign with the secret derived from the root credentials.
+    cluster.stop();
+    let scratch = PathBuf::from(&cluster.temp_dir);
+    let log_dir = scratch.join("rpc-secret-abort-record-logs");
+    configure_node_logs(&mut cluster, Some(&log_dir))?;
+    // The fixture logs at warn; the event that reports a loaded RPC secret file is info.
+    cluster.set_env("RUST_LOG", "warn,rustfs::main::run=info");
+    let nodes = cluster.nodes.len();
+    let log_paths = (0..nodes)
+        .map(|node| log_dir.join(format!("node-{node}.log")))
+        .collect::<Vec<_>>();
+    let mut secret_paths = Vec::with_capacity(nodes);
+    for node in 0..nodes {
+        let path = scratch.join(format!("rpc-secret-node-{node}.json"));
+        std::fs::write(&path, secret_file(OLD_SECRET, None))?;
+        cluster.set_node_env(node, rustfs_credentials::ENV_RPC_SECRET_FILE, path.to_string_lossy().into_owned())?;
+        secret_paths.push(path);
+    }
+    cluster.start().await?;
+    wait_for_ready(&cluster).await?;
+    for (node, log_path) in log_paths.iter().enumerate() {
+        assert!(
+            bytes_contain(&std::fs::read(log_path)?, b"rpc_secret_file_loaded"),
+            "node {node} must take its RPC secret from the file"
+        );
+    }
+
+    // Leave an unfinished abort, as `native_certified_partial_abort_retry_reclaims_survivors_below_metadata_quorum`
+    // does: all sixteen drives commit the certificate, then five deletes are withheld.
+    let key = "abort-record-across-rpc-secret-replacement";
+    let committed = payload_for("committed-before-abort", 4096);
+    clients[0]
+        .put_object()
+        .bucket(&bucket)
+        .key(key)
+        .body(ByteStream::from(committed.clone()))
+        .send()
+        .await?;
+    let upload = clients[0].create_multipart_upload().bucket(&bucket).key(key).send().await?;
+    let upload_id = upload.upload_id().ok_or("missing upload ID")?;
+    clients[0]
+        .upload_part()
+        .bucket(&bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .part_number(1)
+        .body(ByteStream::from(vec![0x62; 8 * 1024 * 1024]))
+        .send()
+        .await?;
+    let path = upload_path_scope(&bucket, key, upload_id)?;
+    let roots = cluster
+        .nodes
+        .iter()
+        .flat_map(|node| &node.data_dirs)
+        .map(|root| Path::new(root).join(RUSTFS_META_MULTIPART_BUCKET).join(&path))
+        .collect::<Vec<_>>();
+    // The certificate covers all sixteen drives only when each of them holds the upload.
+    wait_until(
+        DEADLINE,
+        || async { Ok(roots.iter().all(|root| root.exists())) },
+        "the upload is staged on all sixteen drives",
+    )
+    .await?;
+    let pauses = vec![
+        proxies[1].pause(ABORT_VOTES, 1, Some(&path))?,
+        proxies[2].pause(ABORT_VOTES, usize::MAX, Some(&path))?,
+    ];
+    let request = clients[0]
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key(key)
+        .upload_id(upload_id);
+    let caller = tokio::spawn(async move { request.send().await });
+    pauses[0].wait_for_hits(1).await?;
+    pauses[1].wait_for_hits(4).await?;
+    let first = tokio::time::timeout(DEADLINE, caller)
+        .await??
+        .expect_err("eleven deletes cannot acknowledge Abort");
+    assert_unavailable(&first, "storage_write_quorum", None);
+    for pause in &pauses {
+        pause.discard_pending();
+    }
+    drop(pauses);
+    wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, upload_id, 4).await?;
+
+    // The record is on disk. Every proof in it carries a MAC, and every node signed with the
+    // old value when it was made.
+    assert_eq!(
+        roots.iter().filter(|root| root.exists()).count(),
+        5,
+        "five drives keep the unfinished abort"
+    );
+    let hash = sha256_hex(format!("{bucket}/{key}").as_bytes());
+    let retained = multipart_sources(&cluster, Some(&hash))?;
+    assert_eq!(retained.len(), 5);
+    assert!(
+        retained.values().all(|source| matches!(source.participant.0, 1 | 2)),
+        "nodes 1 and 2 keep the unfinished abort"
+    );
+    for source in retained.values() {
+        let records = source
+            .files
+            .iter()
+            .filter(|(file, _)| is_abort_record(file))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1, "each kept staging directory holds one abort certificate");
+        let name = records[0].0.file_name().and_then(|name| name.to_str());
+        assert!(
+            matches!(name, Some("abort-0.msgpack" | "abort-1.msgpack")),
+            "the certificate has the v1 form"
+        );
+        let record = records[0].1;
+        assert_eq!(
+            record
+                .windows(b"cluster_hmac".len())
+                .filter(|window| window == b"cluster_hmac")
+                .count(),
+            16,
+            "each of the sixteen proofs carries a MAC"
+        );
+        assert!(!bytes_contain(record, b"native_local"), "no proof is a local one without a MAC");
+    }
+
+    // Steps 1 and 2, one node at a time. Nodes 1 and 2 own the kept directories, so both
+    // restart with the record on disk in each step.
+    for file in [
+        secret_file(OLD_SECRET, Some(NEW_SECRET)),
+        secret_file(NEW_SECRET, Some(OLD_SECRET)),
+    ] {
+        for node in 0..nodes {
+            restart_node_with_rpc_secret_file(&mut cluster, node, &secret_paths[node], &file, &log_paths[node]).await?;
+            wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, upload_id, 4).await?;
+            assert!(
+                multipart_sources(&cluster, Some(&hash))? == retained,
+                "a restart during the replacement must not change the kept record"
+            );
+        }
+    }
+
+    // Step 2 is on every node: all sign with the new value and accept the old one. Restart
+    // every node once more on the unchanged step 2 file, which is a restart during step 2
+    // with the record on disk.
+    let step_two = secret_file(NEW_SECRET, Some(OLD_SECRET));
+    for node in 0..nodes {
+        restart_node_with_rpc_secret_file(&mut cluster, node, &secret_paths[node], &step_two, &log_paths[node]).await?;
+        wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, upload_id, 4).await?;
+        assert!(
+            multipart_sources(&cluster, Some(&hash))? == retained,
+            "a restart during step 2 must not change the kept record"
+        );
+    }
+
+    // The certificate still holds the proofs made with the old value, and no node signs
+    // with it any more. The abort finishes.
+    clients[0]
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .send()
+        .await
+        .expect("the abort must finish while every node still accepts the old value");
+    assert!(
+        roots.iter().all(|root| !root.exists()),
+        "the retry must remove every kept staging directory"
+    );
+    assert!(multipart_sources(&cluster, None)?.is_empty(), "no staging directory or record may remain");
+    assert_no_uploads_after_fault(&clients, &bucket).await?;
+    for client in &clients {
+        assert_object_bytes_after_fault(client, &bucket, key, &committed).await?;
+    }
+
+    // Nothing depends on the old value any more: step 3.
+    let file = secret_file(NEW_SECRET, None);
+    for node in 0..nodes {
+        restart_node_with_rpc_secret_file(&mut cluster, node, &secret_paths[node], &file, &log_paths[node]).await?;
+        wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, upload_id, 4).await?;
+    }
+    let drives = cluster
+        .nodes
+        .iter()
+        .flat_map(|node| &node.data_dirs)
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    for (node, client) in clients.iter().enumerate() {
+        // A write returns at quorum, so allow the remaining drives a moment, and try again
+        // under a new key while a writer has not yet reconnected to a restarted peer.
+        wait_until(
+            DEADLINE,
+            || async {
+                let key = format!("after-step-three-node{node}-{}", uuid::Uuid::new_v4().simple());
+                let body = ByteStream::from(payload_for(&key, 4096));
+                if client.put_object().bucket(&bucket).key(&key).body(body).send().await.is_err() {
+                    return Ok(false);
+                }
+                for _ in 0..40 {
+                    if drives
+                        .iter()
+                        .all(|drive| drive.join(&bucket).join(&key).join("xl.meta").is_file())
+                    {
+                        return Ok(true);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok(false)
+            },
+            &format!("a write through node {node} reaches all sixteen drives on the step 3 file"),
+        )
+        .await?;
+    }
+    for (node, log_path) in log_paths.iter().enumerate() {
+        // The logs are removed with the cluster, so a failure carries the line itself.
+        let log = std::fs::read(log_path)?;
+        if let Some(line) = log
+            .split(|byte| *byte == b'\n')
+            .find(|line| bytes_contain(line, REJECTED_SIGNATURE_LOG.as_bytes()))
+        {
+            return Err(format!("node {node} logged a rejected internode signature: {}", String::from_utf8_lossy(line)).into());
+        }
+    }
+    assert!(
+        multipart_sources(&cluster, None)?.is_empty(),
+        "nothing of the upload may remain after step 3"
+    );
+    assert_no_uploads_after_fault(&clients, &bucket).await?;
     Ok(())
 }
 
