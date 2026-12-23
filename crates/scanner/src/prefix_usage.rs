@@ -167,11 +167,10 @@ fn set_cache_matches_bucket_incarnation(
     }
     match (live_incarnation, scan_identity) {
         (Some(expected), Some(identity)) => identity.bucket_incarnation == expected,
-        // Pre-incarnation legacy set caches remain readable, but a bucket with
-        // `live_incarnation == None` must never accept a set cache stamped with
-        // `Some(identity)` from an incarnation-bearing generation.
-        (Some(_), None) | (None, None) => true,
-        (None, Some(_)) => false,
+        // Disk lookup already proved the bucket exists. Only a live legacy
+        // bucket may use a cache from before incarnation tracking.
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -490,12 +489,12 @@ mod tests {
             "alpha",
             Some(old_id)
         ));
-        // Legacy pre-incarnation cache remains readable when scan_identity is absent.
-        assert!(super::set_cache_matches_bucket_incarnation("alpha", None, "alpha", Some(new_id)));
+        // Identity-less rows must not cross into a newly created bucket.
+        assert!(!super::set_cache_matches_bucket_incarnation("alpha", None, "alpha", Some(new_id)));
         assert!(super::set_cache_matches_bucket_incarnation("alpha", None, "alpha", None));
         // When live_incarnation is None, any cache carrying Some(identity) must be rejected.
         assert!(!super::set_cache_matches_bucket_incarnation("alpha", stale_identity, "alpha", None));
-        assert!(!super::set_cache_matches_bucket_incarnation("beta", None, "alpha", Some(new_id)));
+        assert!(!super::set_cache_matches_bucket_incarnation("beta", None, "alpha", None));
     }
 
     #[test]
@@ -666,7 +665,7 @@ mod tests {
         use crate::storage_api::scan::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
 
         invalidate_prefix_usage_cache("");
-        let (_temp_dir, store) = setup_prefix_usage_test_store().await;
+        let (temp_dir, store) = setup_prefix_usage_test_store().await;
         let set0 = store.all_set_disks().into_iter().next().expect("set0");
 
         // 1. Live bucket populates cache, then deletion returns BucketNotFound and evicts cache
@@ -706,6 +705,24 @@ mod tests {
                 .is_some_and(|map| map.keys().any(|(cached_bucket, ..)| cached_bucket == "alpha"));
             assert!(!has_alpha, "BucketNotFound must evict cached alpha entries");
         }
+
+        store
+            .make_bucket("alpha", &MakeBucketOptions::default())
+            .await
+            .expect("recreate alpha");
+        let successor = store
+            .find_live_bucket_incarnation_id_from_disk("alpha")
+            .await
+            .expect("read successor incarnation")
+            .expect("recreated bucket has an incarnation");
+        assert_ne!(alpha_inc, successor);
+        write_set_usage_cache(set0.clone(), "alpha", None, 2, 42).await;
+        let identityless = super::bucket_prefix_usage_for_store(store.clone(), "alpha", "", 10)
+            .await
+            .expect("query recreated bucket with a legacy set cache");
+        assert_eq!(identityless.sets_reporting, 0);
+        assert_eq!(identityless.usage.objects, 0);
+        assert_eq!(identityless.usage.size, 0);
 
         // 2. Legacy bucket without `.bucket-incarnation` stays unmigrated on disk, rejects
         // incarnation-stamped set caches, and accepts pre-incarnation (`None`) set caches.
@@ -786,5 +803,20 @@ mod tests {
             .expect_err("unreadable incarnation must fail closed instead of collapsing to None");
         assert!(matches!(corrupt_err, ScannerError::SourceUnavailable(_)));
         invalidate_prefix_usage_cache("");
+        drop(set0);
+        drop(store);
+        temp_dir.close().expect("remove prefix usage fixture");
+        println!(
+            "usage_assertion: {}",
+            serde_json::json!({
+                "case_id": "USAGE-11", "assertion_id": "USAGE-11-A04", "status": "PASS",
+                "evidence": {
+                    "incarnation_changed": alpha_inc != successor, "previous_bytes": initial.usage.size,
+                    "legacy_bytes": accepted.usage.size, "sets_reporting": identityless.sets_reporting,
+                    "objects": identityless.usage.objects, "bytes": identityless.usage.size
+                }
+            })
+        );
+        println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-11", "status": "PASS"}));
     }
 }
