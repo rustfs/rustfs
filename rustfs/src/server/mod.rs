@@ -56,12 +56,20 @@ const EVENT_SERVER_SHUTDOWN_STATE: &str = "server_shutdown_state";
 const LOG_COMPONENT_SERVER: &str = "server";
 const LOG_SUBSYSTEM_TRANSPORT: &str = "transport";
 
+/// The transport and routing boundary chosen by startup, independent of UI availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerRole {
+    Data,
+    Management,
+}
+
 // Items used by main.rs (binary crate) and/or embedded.rs — must be fully pub.
 pub(crate) use audit::apply_audit_module_switch_for_context;
 pub use audit::{is_audit_module_enabled, refresh_audit_module_enabled, start_audit_system, stop_audit_system};
 pub use event::{init_event_notifier, is_notify_module_enabled, refresh_notify_module_enabled, shutdown_event_notifier};
 #[cfg(test)]
 pub(crate) use gateway_handlers::test_support::{Signed, signed_request_with_headers};
+pub(crate) use http::BoundHttpListener;
 pub use http::start_http_server;
 #[cfg(test)]
 pub(crate) use http::{test_retire_http12_scope, test_retire_http12_scope_with_panicked_child};

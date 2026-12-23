@@ -14,7 +14,7 @@
 
 use crate::{
     config::Config,
-    server::{ServiceState, ServiceStateManager, ShutdownHandle, start_http_server},
+    server::{BoundHttpListener, ListenerRole, ServiceState, ServiceStateManager, ShutdownHandle},
     startup_runtime_sources,
     storage_api::server::http::ServerContextSlot,
     storage_api::startup::runtime_sources::InstanceContext,
@@ -269,7 +269,9 @@ pub(crate) async fn start_embedded_http_server(
 ) -> Result<EmbeddedHttpServer> {
     async move {
         let s3_config = s3_http_server_config(config);
-        let (shutdown_handle, bound_addr) = start_http_server(&s3_config, readiness, server_ctx).await?;
+        let (shutdown_handle, bound_addr) = BoundHttpListener::bind(&s3_config, ListenerRole::Data)?
+            .start(&s3_config, readiness, server_ctx)
+            .await?;
 
         Ok(EmbeddedHttpServer {
             shutdown_handle,
@@ -286,12 +288,21 @@ pub(crate) async fn init_startup_http_servers(
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<StartupHttpServers> {
     async move {
+        // Reserve both endpoints before either starts serving. A failed second
+        // bind drops the first socket without starting a task or a readiness hold.
+        let s3_config = s3_http_server_config(config);
+        let console_config = console_http_server_config(config)?;
+        let data = BoundHttpListener::bind(&s3_config, ListenerRole::Data)?;
+        let management = console_config
+            .as_ref()
+            .map(|config| BoundHttpListener::bind(config, ListenerRole::Management))
+            .transpose()?;
+
         let state_manager = Arc::new(ServiceStateManager::new());
         state_manager.update(ServiceState::Starting);
         readiness.arm_startup_hold(rustfs_common::default_startup_readiness_hold_duration());
 
-        let s3_config = s3_http_server_config(config);
-        let (s3_shutdown_tx, _) = match start_http_server(&s3_config, readiness.clone(), server_ctx.clone()).await {
+        let (s3_shutdown_tx, _) = match data.start(&s3_config, readiness.clone(), server_ctx.clone()).await {
             Ok(started) => started,
             Err(err) => {
                 readiness.disarm_startup_hold();
@@ -299,20 +310,26 @@ pub(crate) async fn init_startup_http_servers(
             }
         };
 
-        let console_shutdown_tx = match console_http_server_config(config) {
-            // The console shares the S3 server's context slot: it is the same
-            // logical server on a second listener.
-            Some(console_config) => match start_http_server(&console_config, readiness.clone(), server_ctx).await {
+        let console_shutdown_tx = if let Some((management, config)) = management.zip(console_config) {
+            // Both roles share a single logical server and context slot.
+            match management.start(&config, readiness.clone(), server_ctx).await {
                 Ok((handle, _)) => Some(handle),
                 Err(err) => {
+                    s3_shutdown_tx.shutdown().await;
                     readiness.disarm_startup_hold();
                     return Err(err);
                 }
-            },
-            None => None,
+            }
+        } else {
+            None
         };
 
         if let Err(err) = init_cuobject_servers().await {
+            s3_shutdown_tx.signal();
+            if let Some(management) = console_shutdown_tx {
+                management.shutdown().await;
+            }
+            s3_shutdown_tx.wait().await;
             readiness.disarm_startup_hold();
             return Err(err);
         }
@@ -381,24 +398,34 @@ fn s3_http_server_config(config: &Config) -> Config {
     s3_config
 }
 
-fn console_http_server_config(config: &Config) -> Option<Config> {
-    if let Some(console_address) = console_listener_address(config) {
+fn console_http_server_config(config: &Config) -> Result<Option<Config>> {
+    Ok(console_listener_address(config)?.map(|console_address| {
         let mut console_config = config.clone();
-        console_config.address = console_address.to_string();
-        console_config.console_address = console_address.to_string();
-        Some(console_config)
-    } else {
-        None
-    }
+        console_config.address = console_address.to_owned();
+        console_config.console_address = console_address.to_owned();
+        console_config
+    }))
 }
 
-fn console_listener_address(config: &Config) -> Option<&str> {
-    let console_address = config.console_address.trim();
-    (config.console_enable && !console_address.is_empty()).then_some(console_address)
+fn console_listener_address(config: &Config) -> Result<Option<&str>> {
+    let address = config.console_address.trim();
+    if config.admin_legacy_on_s3.is_none() {
+        return Ok((config.console_enable && !address.is_empty()).then_some(address));
+    }
+
+    // The generic address resolver automatically picks a free port for :0.
+    // Migrated deployments require a fixed, explicitly reachable management endpoint.
+    if address.is_empty() || address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>() == Ok(0)) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "RUSTFS_CONSOLE_ADDRESS requires a management address with a nonzero port",
+        ));
+    }
+    Ok(Some(address))
 }
 
 fn validate_console_listener_address(config: &Config, s3_addr: SocketAddr) -> Result<()> {
-    let Some(console_address) = console_listener_address(config) else {
+    let Some(console_address) = console_listener_address(config)? else {
         return Ok(());
     };
 
@@ -410,7 +437,7 @@ fn validate_console_listener_address(config: &Config, s3_addr: SocketAddr) -> Re
             ErrorKind::AddrInUse,
             format!(
                 "console address '{}' resolves to {console_addr} and conflicts with S3 address '{}' ({s3_addr}); \
-                 set RUSTFS_CONSOLE_ADDRESS to a different port or disable the console with RUSTFS_CONSOLE_ENABLE=false",
+                 set RUSTFS_CONSOLE_ADDRESS to a different port",
                 config.console_address, config.address
             ),
         ));
@@ -438,7 +465,9 @@ fn parse_region_list(region_str: &str) -> Result<(rustfs_s3_types::Region, Vec<r
 }
 
 fn listener_addresses_overlap(left: SocketAddr, right: SocketAddr) -> bool {
-    left.port() == right.port() && (left.ip() == right.ip() || left.ip().is_unspecified() || right.ip().is_unspecified())
+    let left_ip = left.ip().to_canonical();
+    let right_ip = right.ip().to_canonical();
+    left.port() == right.port() && (left_ip == right_ip || left_ip.is_unspecified() || right_ip.is_unspecified())
 }
 
 #[cfg(test)]
@@ -490,7 +519,7 @@ mod tests {
         config.console_enable = true;
         config.console_address = "127.0.0.1:9001".to_string();
 
-        let Some(console_config) = console_http_server_config(&config) else {
+        let Some(console_config) = console_http_server_config(&config).expect("valid console address") else {
             panic!("enabled console should build config");
         };
 
@@ -505,7 +534,7 @@ mod tests {
         config.console_enable = true;
         config.console_address = " 127.0.0.1:9001 ".to_string();
 
-        let Some(console_config) = console_http_server_config(&config) else {
+        let Some(console_config) = console_http_server_config(&config).expect("valid console address") else {
             panic!("enabled console should build config");
         };
 
@@ -518,14 +547,69 @@ mod tests {
         let mut config = Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
         config.console_enable = false;
         config.console_address = "127.0.0.1:9001".to_string();
-        assert!(console_http_server_config(&config).is_none());
+        assert!(console_http_server_config(&config).expect("legacy config").is_none());
 
         config.console_enable = true;
         config.console_address.clear();
-        assert!(console_http_server_config(&config).is_none());
+        assert!(console_http_server_config(&config).expect("legacy config").is_none());
 
         config.console_address = "   ".to_string();
-        assert!(console_http_server_config(&config).is_none());
+        assert!(console_http_server_config(&config).expect("legacy config").is_none());
+    }
+
+    #[test]
+    fn migrated_management_listener_requires_a_fixed_address_even_without_ui() {
+        let mut config = Config::new("127.0.0.1:9000", Vec::new());
+        let data = config.address.parse().expect("data address");
+        config.console_enable = false;
+        for legacy in [false, true] {
+            config.admin_legacy_on_s3 = Some(legacy);
+            config.console_address = " 127.0.0.1:9755 ".to_owned();
+            let management = console_http_server_config(&config)
+                .expect("valid address")
+                .expect("management listener");
+            assert!(!management.console_enable);
+            assert_eq!(management.address, "127.0.0.1:9755");
+            assert_eq!(management.admin_legacy_on_s3, Some(legacy));
+            validate_console_listener_address(&config, data).expect("different management endpoint");
+            for invalid in [
+                "",
+                "   ",
+                ":0",
+                "127.0.0.1:000",
+                "[::1]:0",
+                ":invalid",
+                ":9000",
+                "127.0.0.1:9000",
+            ] {
+                config.console_address = invalid.to_owned();
+                assert!(validate_console_listener_address(&config, data).is_err(), "{invalid:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn management_bind_failure_releases_the_prebound_data_socket() {
+        use crate::storage_api::server::http::ServerContextSlot;
+        use std::net::TcpListener;
+
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("occupy management port");
+        let reserved = TcpListener::bind("127.0.0.1:0").expect("reserve data port");
+        let data = reserved.local_addr().expect("data address");
+        let mut config = Config::new(data.to_string(), Vec::new());
+        config.console_enable = false;
+        config.admin_legacy_on_s3 = Some(false);
+        config.console_address = occupied.local_addr().expect("management address").to_string();
+        drop(reserved);
+
+        let result =
+            super::init_startup_http_servers(&config, Arc::new(rustfs_common::GlobalReadiness::new()), ServerContextSlot::new())
+                .await;
+        let Err(error) = result else {
+            panic!("startup must not silently fall back to a different listener");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        let _released = TcpListener::bind(data).expect("prebound data socket released before returning");
     }
 
     #[test]
@@ -585,6 +669,10 @@ mod tests {
 
     #[test]
     fn listener_addresses_overlap_treats_unspecified_as_covering_the_port() {
+        assert!(listener_addresses_overlap(
+            SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 9001),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001),
+        ));
         assert!(listener_addresses_overlap(
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 9001),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001),
