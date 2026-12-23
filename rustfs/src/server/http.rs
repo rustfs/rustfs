@@ -10382,8 +10382,9 @@ mod tests {
                 assert_eq!(cached.connection_snapshot(), last);
                 let state = channel.connection_state().expect("tracked");
                 let mut client = ReadVersionServiceClient::new(channel);
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
                 let mut responses = client
-                    .read_version_stream(signed_read_stream(&audience, futures::stream::pending()))
+                    .read_version_stream(signed_read_stream(&audience, tokio_stream::wrappers::ReceiverStream::new(rx)))
                     .await
                     .expect("open")
                     .into_inner();
@@ -10392,11 +10393,14 @@ mod tests {
                 assert_eq!(current_outbound_tls_state().await.generation, generation);
                 if step == 0 {
                     holder.swap(&replacement);
+                    // Finish the request half while the server drains the retired connection.
+                    drop(tx);
                     let status = responses.message().await.expect_err("rotation");
                     assert_eq!(status.code(), tonic::Code::Aborted);
                     assert_eq!(status.message(), rustfs_protos::READ_STREAM_TLS_RETIRED);
                 } else {
                     shutdown.cancel();
+                    drop(tx);
                     assert!(responses.message().await.expect("end").is_none());
                 }
                 drop(responses);
