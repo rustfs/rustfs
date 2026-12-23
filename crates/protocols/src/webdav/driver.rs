@@ -1341,7 +1341,7 @@ where
             return Ok((String::new(), None));
         }
 
-        if object.contains(path::GLOBAL_DIR_SUFFIX) {
+        if path::contains_dir_marker(&object) {
             return Err(FsError::GeneralFailure);
         }
 
@@ -3402,13 +3402,23 @@ mod tests {
     #[test]
     fn parse_path_rejects_internal_directory_marker() {
         let driver = driver();
-        let path = DavPath::new("/bucket/__XLDIR__").expect("path should parse");
-
-        let err = driver
-            .parse_path(&path)
-            .expect_err("internal directory marker should be rejected");
-
-        assert_eq!(err, FsError::GeneralFailure);
+        for marker_path in [
+            "/bucket/__XLDIR__",
+            "/bucket/__XLDIR__/",
+            "/bucket/prefix__XLDIR__/file",
+            "/bucket/dir/__XLDIR__/child",
+        ] {
+            let path = DavPath::new(marker_path).expect("path should parse");
+            let err = driver
+                .parse_path(&path)
+                .expect_err("internal directory marker should be rejected");
+            assert_eq!(err, FsError::GeneralFailure);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let path = DavPath::new("/bucket/__xldir__").expect("path should parse");
+            assert_eq!(driver.parse_path(&path).expect_err("case variant"), FsError::GeneralFailure);
+        }
     }
 
     proptest::proptest! {
@@ -3434,7 +3444,7 @@ mod tests {
                         proptest::prop_assert!(!k.chars().any(char::is_control));
                         proptest::prop_assert!(!k.starts_with('/'));
                         proptest::prop_assert!(!k.split('/').any(|segment| segment == ".."));
-                        proptest::prop_assert!(!k.contains(rustfs_utils::path::GLOBAL_DIR_SUFFIX));
+                        proptest::prop_assert!(!rustfs_utils::path::contains_dir_marker(k));
                     }
                 }
             }
