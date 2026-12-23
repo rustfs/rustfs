@@ -49,6 +49,7 @@
 //! `NoSuchBucket`.
 
 mod admin;
+pub(in crate::server) mod compatibility;
 mod control_plane;
 pub(in crate::server) mod indeterminate_audit;
 mod reserved_console;
@@ -76,7 +77,7 @@ use rustfs_gateway::{
 use rustfs_gateway::{Decision, decide_with};
 use rustfs_gateway_adapter::{
     IamCredentials, IamKeyLookup, KeystoneEstablished, KeystoneVerifier, RequestIdCarrier, RootCredentials, RootCredentialsError,
-    RootSource, establish_keystone_identity, host_request_id, keystone_header_token_claim, rustfs_host_resolver,
+    RootSource, establish_keystone_identity, host_request_id, keystone_header_token_claim,
 };
 use rustfs_iam::error::Error as IamError;
 use rustfs_policy::auth::UserIdentity;
@@ -145,6 +146,8 @@ pub(crate) enum GatewayAssemblyError {
     Region { region: String },
     #[error("the server domains cannot be served by the gateway stack: {0:?}")]
     ServerDomains(rustfs_gateway::LegacyDomainError),
+    #[error("RUSTFS_S3_STRICT_CHECKS must contain only payload-sha256, catalog-service, region or paths")]
+    StrictChecks,
     #[error("the gateway service refused its assembly: {0:?}")]
     Service(AssemblyError),
     #[error("the native admin overlay has no server-info operation")]
@@ -188,6 +191,7 @@ impl GatewayStack {
         // servers, not only when optional protocol gateways (FTP/FTPS/WebDAV/SFTP) are enabled.
         rustfs_io_metrics::init_s3_metrics();
         rustfs_io_metrics::init_list_objects_metrics();
+        compatibility::init_metrics();
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });
@@ -309,12 +313,13 @@ impl GatewayStack {
         let regions = RegionSet::new(region.split(',').map(str::trim)).map_err(|_| GatewayAssemblyError::Region {
             region: region.to_owned(),
         })?;
-        let hosts = rustfs_host_resolver(&assembly.server_domains).map_err(GatewayAssemblyError::ServerDomains)?;
+        let checks = compatibility::checks()?;
+        let hosts = compatibility::hosts(&assembly.server_domains, &checks)?;
         // Every legacy RustFS reading of a request, a credential scope and an answer, in the
         // gateway's one reviewable preset; its other half is on the authenticator.
         let credentials = Arc::new(IamCredentials::new(iam, root));
         let builder = base
-            .rustfs_profile()
+            .rustfs_profile_with_checks(&checks)
             // Widen the wire-body limit for aws-chunked framing overhead while `service_config`
             // enforces the 5 GiB single-request ceiling on the decoded object payload.
             .limits(Limits {
@@ -324,7 +329,9 @@ impl GatewayStack {
             // Shipped RustFS authorizes before it judges an SSE header; the handler entry answers
             // the refusal once authorization succeeds.
             .defer_encryption_header_refusals_to_handlers()
-            .authenticator(authenticator(SigV4Authenticator::new(credentials, regions).rustfs_profile()))
+            .authenticator(authenticator(
+                SigV4Authenticator::new(credentials, regions).rustfs_profile_with_checks(&checks),
+            ))
             .authorizer(authorizer)
             .authz_audit(indeterminate_audit::IndeterminateAudit)
             .observer(indeterminate_audit::IndeterminateAudit)
