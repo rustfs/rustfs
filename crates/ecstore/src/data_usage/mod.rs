@@ -1715,7 +1715,9 @@ fn backfill_degraded_baseline_from_observed(degraded_baseline: &mut HashMap<Stri
     // `observation_only` provenance — `observed.buckets_usage` reflects only a
     // subset of sets and would under-report quota baselines (e.g. seeding `0`
     // bytes when all objects hash to unfinished sets).
-    if observed_has_incomplete_live_set_bucket_usage(observed) {
+    if (observed.usage_snapshot_partial && observed.usage_snapshot_set_states.iter().all(|state| state.tombstone))
+        || observed_has_incomplete_live_set_bucket_usage(observed)
+    {
         return;
     }
     for (bucket, usage) in &observed.buckets_usage {
@@ -1724,12 +1726,10 @@ fn backfill_degraded_baseline_from_observed(degraded_baseline: &mut HashMap<Stri
 }
 
 fn observed_has_incomplete_live_set_bucket_usage(observed: &DataUsageInfo) -> bool {
-    observed.usage_snapshot_partial
-        && (observed.usage_snapshot_set_states.is_empty()
-            || observed
-                .usage_snapshot_set_states
-                .iter()
-                .any(|state| !state.tombstone && (state.scanner_cycle.is_none() || state.observation_only)))
+    observed
+        .usage_snapshot_set_states
+        .iter()
+        .any(|state| !state.tombstone && (state.scanner_cycle.is_none() || state.observation_only))
 }
 
 /// `Ok(None)` means the observed snapshot is absent or invalid (a settled
@@ -1933,7 +1933,8 @@ fn merge_bootstrap_certified_into_admin_observation(
     bootstrap_certified: DataUsageInfo,
     certified_identity: rustfs_data_usage::DataUsageSnapshotIdentity,
 ) -> (DataUsageInfo, Option<rustfs_data_usage::DataUsageSnapshotIdentity>) {
-    let incomplete_sets = observed_has_incomplete_live_set_bucket_usage(&normalized);
+    let incomplete_sets = normalized.usage_snapshot_partial
+        && (normalized.usage_snapshot_set_states.is_empty() || observed_has_incomplete_live_set_bucket_usage(&normalized));
     if incomplete_sets {
         normalized.buckets_usage.clear();
     }
@@ -3190,10 +3191,27 @@ fn get_persisted_bucket_usage(bucket: &str) -> BoxFuture<'_, Option<u64>> {
 
 fn persisted_bucket_usage(store: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, Option<u64>> {
     Box::pin(async move {
-        project_data_usage_from_backend_cached(store, |snapshot| snapshot.info.buckets_usage.get(bucket).map(|usage| usage.size))
-            .await
-            .ok()
-            .flatten()
+        let (size, recorded_incarnation) = project_data_usage_from_backend_cached(Arc::clone(&store), |snapshot| {
+            snapshot
+                .info
+                .buckets_usage
+                .get(bucket)
+                .map(|usage| (usage.size, usage.bucket_incarnation.clone()))
+        })
+        .await
+        .ok()
+        .flatten()?;
+
+        // Legacy snapshots have no stamp. A stamped row requires a matching
+        // sidecar even if the peer still caches a previous bucket generation.
+        if let Some(recorded) = recorded_incarnation {
+            let recorded = uuid::Uuid::parse_str(&recorded).ok()?;
+            if recorded.is_nil() || store.bucket_incarnation_id_from_disk(bucket).await.ok()? != recorded {
+                return None;
+            }
+        }
+
+        Some(size)
     })
 }
 
@@ -9674,5 +9692,187 @@ mod tests {
             .expect("shutdown should complete once in-flight guard drops")
             .expect("shutdown task must not panic");
         assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn backfill_degraded_baseline_rejects_incomplete_or_empty_partial_set_states() {
+        let mut base_partial = DataUsageInfo {
+            last_update: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10)),
+            scanner_epoch: Some(4),
+            scanner_cycle: Some(11),
+            buckets_count: 1,
+            buckets_usage: HashMap::from([(
+                "quota-bucket".to_string(),
+                BucketUsageInfo {
+                    size: 0,
+                    ..Default::default()
+                },
+            )]),
+            bucket_sizes: HashMap::from([("quota-bucket".to_string(), 0)]),
+            usage_snapshot_complete: false,
+            usage_snapshot_partial: true,
+            usage_snapshot_converged: Some(false),
+            ..Default::default()
+        };
+
+        // Case 1: Empty set states on a partial snapshot must not inject a 0-byte baseline.
+        let mut baseline = HashMap::new();
+        backfill_degraded_baseline_from_observed(&mut baseline, &base_partial);
+        assert!(
+            baseline.is_empty(),
+            "partial snapshot with empty set states must not backfill 0-byte quota baseline"
+        );
+
+        base_partial
+            .usage_snapshot_set_states
+            .push(rustfs_data_usage::DataUsageSnapshotSetState {
+                tombstone: true,
+                ..Default::default()
+            });
+        backfill_degraded_baseline_from_observed(&mut baseline, &base_partial);
+        assert!(baseline.is_empty(), "tombstones alone cannot establish quota usage");
+
+        // Case 2: Missing live set (scanner_cycle = None) must not backfill a partial 0-byte baseline.
+        base_partial.usage_snapshot_set_states = vec![
+            rustfs_data_usage::DataUsageSnapshotSetState {
+                pool_index: 0,
+                set_index: 0,
+                scanner_epoch: Some(4),
+                scanner_cycle: Some(11),
+                scan_plan_digest: Some([1; 32]),
+                complete: true,
+                ..Default::default()
+            },
+            rustfs_data_usage::DataUsageSnapshotSetState {
+                pool_index: 1,
+                set_index: 0,
+                scan_plan_digest: Some([1; 32]),
+                ..Default::default()
+            },
+        ];
+        let mut baseline = HashMap::new();
+        backfill_degraded_baseline_from_observed(&mut baseline, &base_partial);
+        assert!(
+            baseline.is_empty(),
+            "partial snapshot with an uncontributed live set must not backfill 0-byte quota baseline"
+        );
+
+        // Case 3: observation_only live set must not backfill a partial 0-byte baseline.
+        base_partial.usage_snapshot_set_states[1].scanner_epoch = Some(4);
+        base_partial.usage_snapshot_set_states[1].scanner_cycle = Some(11);
+        base_partial.usage_snapshot_set_states[1].observation_only = true;
+        let mut baseline = HashMap::new();
+        backfill_degraded_baseline_from_observed(&mut baseline, &base_partial);
+        assert!(
+            baseline.is_empty(),
+            "partial snapshot with an observation_only live set must not backfill 0-byte quota baseline"
+        );
+
+        base_partial.usage_snapshot_partial = false;
+        backfill_degraded_baseline_from_observed(&mut baseline, &base_partial);
+        assert!(baseline.is_empty(), "a complete flag cannot override missing live usage");
+        base_partial.usage_snapshot_partial = true;
+
+        // Control: when every live set has a usable scanned or retained generation, backfill is permitted.
+        base_partial.usage_snapshot_set_states[1].observation_only = false;
+        let mut baseline = HashMap::new();
+        backfill_degraded_baseline_from_observed(&mut baseline, &base_partial);
+        assert_eq!(baseline.get("quota-bucket"), Some(&0));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn persisted_bucket_usage_rejects_stale_bucket_incarnation() {
+        use crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+        use crate::config::com::save_config;
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+
+        let bucket = format!("fenced-usage-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let live_incarnation = store.bucket_incarnation_id(&bucket).await.expect("live bucket incarnation");
+        assert!(!live_incarnation.is_nil());
+
+        let stale_incarnation = uuid::Uuid::new_v4();
+        assert_ne!(stale_incarnation, live_incarnation);
+
+        let mut stale_snapshot = data_usage_info_for_test(&bucket, 2, 4096, SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+        stale_snapshot.scanner_epoch = Some(1);
+        stale_snapshot.scanner_cycle = Some(5);
+        stale_snapshot.buckets_usage.get_mut(&bucket).unwrap().bucket_incarnation = Some(stale_incarnation.to_string());
+        save_config(
+            Arc::clone(&store),
+            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+            serde_json::to_vec(&stale_snapshot).expect("encode stale snapshot"),
+        )
+        .await
+        .expect("persist stale snapshot");
+        invalidate_data_usage_snapshot_cache().await;
+
+        let stale = persisted_bucket_usage(Arc::clone(&store), &bucket).await;
+        assert_eq!(
+            stale, None,
+            "persisted_bucket_usage must reject usage stamped with a previous bucket incarnation"
+        );
+
+        let mut matching_snapshot = stale_snapshot;
+        matching_snapshot.last_update = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(20));
+        matching_snapshot.scanner_cycle = Some(6);
+        matching_snapshot.buckets_usage.get_mut(&bucket).unwrap().bucket_incarnation = Some(live_incarnation.to_string());
+        save_config(
+            Arc::clone(&store),
+            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+            serde_json::to_vec(&matching_snapshot).expect("encode matching snapshot"),
+        )
+        .await
+        .expect("persist matching snapshot");
+        invalidate_data_usage_snapshot_cache().await;
+
+        let matching = persisted_bucket_usage(Arc::clone(&store), &bucket).await;
+        assert_eq!(
+            matching,
+            Some(4096),
+            "persisted_bucket_usage must accept usage matching the current bucket incarnation"
+        );
+
+        save_config(
+            Arc::clone(&store),
+            &format!(
+                "{}/{bucket}/{}",
+                crate::disk::BUCKET_META_PREFIX,
+                crate::bucket::metadata::BUCKET_INCARNATION_FILE
+            ),
+            vec![0_u8; 15],
+        )
+        .await
+        .expect("corrupt the sidecar while the matching identity is cached");
+        let after_corruption = persisted_bucket_usage(Arc::clone(&store), &bucket).await;
+        assert_eq!(
+            after_corruption, None,
+            "cached identity must not authorize stamped usage when the sidecar is unreadable"
+        );
+        let unreadable = store.bucket_incarnation_id_from_disk(&bucket).await.is_err();
+        assert!(unreadable, "the damaged sidecar must fail a disk lookup");
+        invalidate_data_usage_snapshot_cache().await;
+        drop(store);
+        for dir in dirs {
+            dir.close().expect("remove quota usage fixture");
+        }
+        println!(
+            "usage_assertion: {}",
+            serde_json::json!({
+                "case_id": "USAGE-11", "assertion_id": "USAGE-11-A03", "status": "PASS",
+                "evidence": {
+                    "stale_bytes": stale, "matching_bytes": matching,
+                    "disk_lookup_failed": unreadable, "after_corruption_bytes": after_corruption
+                }
+            })
+        );
+        println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-11", "status": "PASS"}));
     }
 }
