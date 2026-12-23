@@ -4,7 +4,8 @@
 
 //! Advisory, caller-bound permission queries. A result never authorizes a later operation.
 //!
-//! `POST /rustfs/admin/v4/account/permissions` accepts at most 128 checks in a 64 KiB JSON body.
+//! `POST /rustfs/admin/v4/account/permissions` and `POST /rustfs/admin/v5/account:checkPermissions`
+//! accept at most 128 checks in a 64 KiB JSON body. V5 uses uppercase decisions.
 //! Each check has a unique `id`, concrete `action`, and optional `bucket`, `object`, `versionId`,
 //! `keyId`, and list `prefix`. Supported operation facts are retention date/mode, legal hold,
 //! request tags, standard planned S3 `authType`, and structured `copySource`. They cannot supply
@@ -18,14 +19,16 @@
 //! S3 bucket-only actions ignore unrelated object/version targets. Namespace-root checks explicitly
 //! use an empty object; table/view creation checks use their parent namespace resource.
 
+use super::admin_v5::read_json_body;
 use crate::admin::auth::{
-    AdminResourceScope, authenticate_envelope_credentials_with_context, validate_admin_action_with_bucket_object_for_iam,
+    AdminRequestOrigin, AdminResourceScope, action_credentials_from_envelope, authenticate_envelope_credentials_with_context,
+    validate_admin_action_with_bucket_object_for_iam,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::current_ready_iam_handle;
 use crate::app::RequestEnvelope;
-use crate::auth::get_condition_values_with_client_info;
+use crate::auth::get_scoped_admin_condition_values;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::authorization::AuthorizationRequest;
 use crate::storage::authorization::{authorize_request_core, query_list_buckets_permission, s3_action_potential};
@@ -43,13 +46,15 @@ use rustfs_policy::policy::{
     action::{Action, S3Action},
 };
 use rustfs_s3_types::{Body, S3ErrorCode, S3Result, s3_error};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use time::OffsetDateTime;
 
 const MAX_CHECKS: usize = 128;
-const MAX_BODY_SIZE: usize = 64 * 1024;
+pub(super) const MAX_BODY_SIZE: usize = 64 * 1024;
 const MAX_OBJECT_SIZE: usize = 1024;
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +103,67 @@ struct CopySourceFacts {
     version_id: Option<String>,
 }
 
+// The legacy decoder also accepts positional structs and duplicate map keys.
+// V5 requires named fields, including in each check, copy source and tag map.
+// Only the three nullable facts can explicitly represent known absence.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V5PermissionBody {
+    #[serde(deserialize_with = "named_checks")]
+    checks: Vec<PermissionCheck>,
+}
+
+fn named_checks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PermissionCheck>, D::Error> {
+    struct Fields<const CHECK: bool>(Value);
+
+    impl<'de, const CHECK: bool> Deserialize<'de> for Fields<CHECK> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct NamedFields<const CHECK: bool>;
+            impl<'de, const CHECK: bool> Visitor<'de> for NamedFields<CHECK> {
+                type Value = Fields<CHECK>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("an object with unique field names")
+                }
+
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                    let mut fields = serde_json::Map::new();
+                    while let Some(name) = map.next_key::<String>()? {
+                        if fields.contains_key(&name) {
+                            return Err(M::Error::custom("duplicate permission field"));
+                        }
+                        let value = match name.as_str() {
+                            "ifMatch" | "ifNoneMatch" if CHECK => Value::from(map.next_value::<Option<String>>()?),
+                            "copySource" if CHECK => map.next_value::<Option<Fields<false>>>()?.map_or(Value::Null, |v| v.0),
+                            "requestTags" if CHECK => map.next_value::<Fields<false>>()?.0,
+                            _ => Value::String(map.next_value()?),
+                        };
+                        fields.insert(name, value);
+                    }
+                    Ok(Fields(Value::Object(fields)))
+                }
+            }
+            deserializer.deserialize_map(NamedFields::<CHECK>)
+        }
+    }
+
+    Vec::<Fields<true>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|fields| {
+            let mut check = PermissionCheck::deserialize(fields.0).map_err(D::Error::custom)?;
+            if check.prefix.is_some() && !check.supports_prefix() {
+                return Err(D::Error::custom("unexpected list prefix"));
+            }
+            // ExistingObjectTag reads use the storage selector. IAM converts
+            // it back to the literal "null" for the version condition.
+            if check.version_id.as_deref() == Some("null") {
+                check.version_id = Some(uuid::Uuid::nil().to_string());
+            }
+            Ok(check)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Decision {
@@ -107,19 +173,20 @@ enum Decision {
 }
 
 #[derive(Debug, Serialize)]
-struct PermissionResult {
+struct PermissionResult<D = Decision> {
     id: String,
-    decision: Decision,
+    decision: D,
     #[serde(skip_serializing_if = "Option::is_none")]
     potential: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
-struct PermissionsResponse {
-    results: Vec<PermissionResult>,
+struct PermissionsResponse<D> {
+    results: Vec<PermissionResult<D>>,
 }
 
 pub struct AccountPermissionsHandler;
+pub(super) struct CheckAccountPermissionsV5Handler;
 
 pub fn register_account_permissions_route(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     router.insert(
@@ -130,6 +197,26 @@ pub fn register_account_permissions_route(router: &mut S3Router<AdminOperation>)
 }
 
 impl PermissionsRequest {
+    async fn evaluate<D>(
+        &self,
+        envelope: &RequestEnvelope,
+        cred: &Credentials,
+        owner: bool,
+        wire_decision: fn(Decision) -> D,
+    ) -> S3Result<PermissionsResponse<D>> {
+        let actions = self.validate()?;
+        let mut results = Vec::with_capacity(self.checks.len());
+        for (check, action) in self.checks.iter().zip(actions) {
+            let PermissionResult { id, decision, potential } = evaluate_check(envelope, cred, owner, check, action).await?;
+            results.push(PermissionResult {
+                id,
+                decision: wire_decision(decision),
+                potential,
+            });
+        }
+        Ok(PermissionsResponse { results })
+    }
+
     fn validate(&self) -> S3Result<Vec<Action>> {
         if self.checks.is_empty() || self.checks.len() > MAX_CHECKS {
             return Err(s3_error!(InvalidRequest, "permission check count must be between 1 and 128"));
@@ -199,6 +286,10 @@ impl PermissionsRequest {
 }
 
 impl PermissionCheck {
+    fn supports_prefix(&self) -> bool {
+        matches!(self.action.as_str(), "s3:ListBucket" | "s3:ListBucketVersions")
+    }
+
     fn validate_operation_facts(&self, action: Action) -> S3Result<()> {
         let is_s3 = matches!(action, Action::S3Action(_));
         if self.operation.as_deref().is_some_and(|operation| {
@@ -485,10 +576,11 @@ fn probe_method(action: Action) -> Method {
 }
 
 fn probe_uri(check: &PermissionCheck) -> S3Result<Uri> {
-    let list_action = matches!(check.action.as_str(), "s3:ListBucket" | "s3:ListBucketVersions");
-    let path = if list_action {
+    let path = if check.supports_prefix()
+        && let Some(prefix) = &check.prefix
+    {
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("prefix", check.prefix.as_deref().unwrap_or_default())
+            .append_pair("prefix", prefix)
             .finish();
         format!("/?{query}")
     } else {
@@ -566,13 +658,14 @@ fn evaluate_check<'a>(
                     potential: None,
                 });
             };
-            let conditions = get_condition_values_with_client_info(
+            let root = action_credentials_from_envelope(envelope);
+            let conditions = get_scoped_admin_condition_values(
                 probe.headers(),
                 cred,
-                None,
-                None,
                 envelope.policy_source_addr(),
                 envelope.client_info(),
+                root.as_ref().map_or("", |credentials| credentials.access_key.as_str()),
+                |user| iam.user_group_memberships(user),
             );
             let bucket = bucket.unwrap_or_default();
             let object = check.key_id.as_deref().or(object).unwrap_or_default();
@@ -587,7 +680,11 @@ fn evaluate_check<'a>(
                 claims: cred.claims_or_empty(),
                 deny_only: false,
             };
-            let prepared = iam.prepare_auth(&args).await;
+            let prepared = if envelope.server_context().is_some() {
+                rustfs_iam::sys::with_scoped_root_credentials(root, iam.prepare_auth(&args)).await
+            } else {
+                iam.prepare_auth(&args).await
+            };
             if missing {
                 (Decision::Unknown, Some(prepared.action_potential(&args).await))
             } else if prepared.has_unknown_probe_conditions(&args).await {
@@ -602,7 +699,7 @@ fn evaluate_check<'a>(
                             cred,
                             owner,
                             action,
-                            envelope,
+                            AdminRequestOrigin::with_server_context(envelope),
                             scope,
                         )
                         .await,
@@ -619,29 +716,50 @@ fn evaluate_check<'a>(
     })
 }
 
+// Every authenticated caller can inspect their own permissions, including
+// callers with only bucket policy grants. No ServerInfo grant is required.
+async fn permission_caller(envelope: &RequestEnvelope) -> S3Result<(Credentials, bool)> {
+    let credentials = envelope
+        .credentials()
+        .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
+    authenticate_envelope_credentials_with_context(credentials, envelope).await
+}
+
+#[async_trait::async_trait]
+impl Operation for CheckAccountPermissionsV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (cred, owner) = permission_caller(req.envelope()).await?;
+        let V5PermissionBody { checks } = read_json_body::<V5PermissionBody>(&mut req).await?;
+        let response = PermissionsRequest { checks }
+            .evaluate(req.envelope(), &cred, owner, |decision| match decision {
+                Decision::Allowed => "ALLOWED",
+                Decision::Denied => "DENIED",
+                Decision::Unknown => "UNKNOWN",
+            })
+            .await?;
+        crate::admin::utils::owned_json_response(StatusCode::OK, &response)
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for AccountPermissionsHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        // Every authenticated caller may inspect their own permissions, including callers whose
-        // grants live only in bucket policies. This route requires no admin or ServerInfo action.
-        let credentials = req
-            .credentials()
-            .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
-        let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+        let (cred, owner) = permission_caller(req.envelope()).await?;
         let body = req
             .take_body()
             .store_all_limited(MAX_BODY_SIZE)
             .await
             .map_err(|_| s3_error!(InvalidRequest, "invalid permission request body"))?;
-        let request: PermissionsRequest =
+        let mut request: PermissionsRequest =
             serde_json::from_slice(&body).map_err(|_| s3_error!(InvalidRequest, "invalid permission request"))?;
-        let actions = request.validate()?;
-        let mut results = Vec::with_capacity(request.checks.len());
-        for (check, action) in request.checks.iter().zip(actions) {
-            results.push(evaluate_check(req.envelope(), &cred, owner, check, action).await?);
+        // Only v4 treats an omitted prefix as a known root listing.
+        for check in &mut request.checks {
+            if check.supports_prefix() {
+                check.prefix.get_or_insert_default();
+            }
         }
-        let body = serde_json::to_vec(&PermissionsResponse { results })
-            .map_err(|_| s3_error!(InternalError, "failed to serialize permissions"))?;
+        let response = request.evaluate(req.envelope(), &cred, owner, std::convert::identity).await?;
+        let body = serde_json::to_vec(&response).map_err(|_| s3_error!(InternalError, "failed to serialize permissions"))?;
         let mut headers = HeaderMap::new();
         headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1248,6 +1366,46 @@ mod tests {
         request.checks[0].object = Some("/object".into());
         assert!(!missing_target(&request.checks[0], action));
         assert_eq!(request.checks[0].object.as_deref(), Some("/object"));
+    }
+
+    #[test]
+    fn v5_permission_facts_keep_known_absence_separate_from_unknown() {
+        let request: V5PermissionBody = serde_json::from_str(r#"{"checks":[
+            {"id":"unspecified","action":"s3:PutObject"},
+            {"id":"absent","action":"s3:PutObject","ifMatch":null,"ifNoneMatch":null,"copySource":null},
+            {"id":"supplied","action":"s3:PutObject","ifMatch":"tag","ifNoneMatch":"*","copySource":{"bucket":"source","object":"a+%","versionId":"null"},"requestTags":{"copySource":"x","ifMatch":"y"}}
+        ]}"#).unwrap();
+        let [unknown, absent, supplied] = request.checks.as_slice() else { panic!("three checks") };
+        assert!(unknown.if_match.is_none() && unknown.if_none_match.is_none() && unknown.copy_source.is_none());
+        assert_eq!(absent.if_match, Some(None));
+        assert_eq!(absent.if_none_match, Some(None));
+        assert!(matches!(absent.copy_source, Some(None)));
+        assert_eq!(supplied.if_match, Some(Some("tag".into())));
+        assert_eq!(supplied.if_none_match, Some(Some("*".into())));
+        let source = supplied.copy_source.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(source.object, "a+%");
+        assert_eq!(source.version_id.as_deref(), Some("null"));
+        assert_eq!(supplied.request_tags.as_ref().unwrap()["ifMatch"], "y");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn v5_permission_maps_reject_duplicate_names_and_positional_arrays(
+            key in "[a-zA-Z0-9_]{1,30}",
+            value in ".{0,32}",
+        ) {
+            let name = serde_json::to_string(&key).unwrap();
+            let text = serde_json::to_string(&value).unwrap();
+            let valid = format!(r#"{{"checks":[{{"id":"x","action":"s3:PutObject","requestTags":{{{name}:{text}}}}}]}}"#);
+            proptest::prop_assert!(serde_json::from_str::<V5PermissionBody>(&valid).is_ok());
+            for invalid in [
+                format!(r#"{{"checks":[{{"id":"x","action":"s3:PutObject","requestTags":{{{name}:{text},{name}:"second"}}}}]}}"#),
+                format!(r#"{{"checks":[{{"id":"x","action":"s3:PutObject","copySource":[{name},{text},null]}}]}}"#),
+                format!(r#"{{"checks":[[{name},{text}]]}}"#),
+            ] {
+                proptest::prop_assert!(serde_json::from_str::<V5PermissionBody>(&invalid).is_err());
+            }
+        }
     }
 
     #[test]

@@ -677,7 +677,7 @@ pub fn get_env_bool(key: &str, default: bool) -> bool {
     get_env_bool_with_aliases(key, &[], default)
 }
 
-/// Parse a string into a boolean value.
+/// Parse an environment boolean without recording its value in logs.
 ///
 /// #Parameters
 /// - `s`: The string to parse.
@@ -685,7 +685,7 @@ pub fn get_env_bool(key: &str, default: bool) -> bool {
 /// #Returns
 /// - `Option<bool>`: The parsed boolean value if successful, otherwise None.
 ///
-fn parse_bool_str(s: &str) -> Option<bool> {
+pub fn parse_bool_str(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
         "1" | "t" | "true" | "on" | "yes" | "ok" | "success" | "active" | "enabled" => Some(true),
         "0" | "f" | "false" | "off" | "no" | "not_ok" | "failure" | "inactive" | "disabled" => Some(false),

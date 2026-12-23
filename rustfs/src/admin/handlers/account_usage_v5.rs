@@ -1,0 +1,255 @@
+// Copyright 2024 RustFS Team
+// Licensed under the Apache License, Version 2.0.
+
+//! Self-service usage. No cluster totals, other users' buckets or policy documents.
+
+use crate::admin::auth::{
+    action_credentials_from_envelope, authenticate_envelope_credentials_with_context, ready_iam_handle_from_envelope,
+};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::app_context_from_envelope;
+use crate::admin::storage_api::bucket::metadata::BucketMetadata;
+use crate::admin::storage_api::contract::bucket::BucketOptions;
+use crate::admin::storage_api::data_usage::{AdminUsageSnapshot, load_admin_usage_snapshot};
+use crate::admin::utils::owned_json_response;
+use crate::auth::get_scoped_admin_condition_values;
+use http::StatusCode;
+use jiff::Timestamp;
+use matchit::Params;
+use rustfs_data_usage::{BucketUsageInfo, BucketUsageValueState};
+use rustfs_policy::policy::{
+    Args,
+    action::{Action, S3Action},
+};
+use rustfs_s3_types::{S3Result, s3_error};
+use serde::Serialize;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+pub(super) struct GetAccountUsageV5Handler;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageEntry {
+    prefix: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objects: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountUsage {
+    name: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used_bytes: Option<String>,
+    bucket_count: String,
+    entries: Vec<UsageEntry>,
+}
+
+fn project(names: Vec<String>, samples: &HashMap<String, BucketUsageInfo>) -> S3Result<AccountUsage> {
+    let mut entries = Vec::with_capacity(names.len());
+    let mut total = 0u64;
+    let mut complete = !names.is_empty();
+    let mut oldest = None;
+    for prefix in names {
+        // A carried sample has no stale indicator in UsageEntry. Do not
+        // silently promote it or partial progress to a current measurement.
+        let sample = samples
+            .get(&prefix)
+            .filter(|row| row.usage_value_state == Some(BucketUsageValueState::Certified) && row.usage_certification.is_some());
+        if let Some(sample) = sample {
+            total = total.checked_add(sample.size).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            if let Some(cert) = sample.usage_certification {
+                oldest = Some(oldest.map_or(cert.certified_at, |time| std::cmp::min(time, cert.certified_at)));
+            }
+        } else {
+            complete = false;
+        }
+        entries.push(UsageEntry {
+            prefix,
+            size_bytes: sample.map(|row| row.size.to_string()),
+            objects: sample.map(|row| row.objects_count.to_string()),
+        });
+    }
+    Ok(AccountUsage {
+        name: "account/usage",
+        sample_time: oldest
+            .filter(|_| complete)
+            .and_then(|time| Timestamp::try_from(time).ok())
+            .map(|time| time.to_string()),
+        used_bytes: complete.then(|| total.to_string()),
+        bucket_count: entries.len().to_string(),
+        entries,
+    })
+}
+
+async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
+    let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+    let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+    let root = action_credentials_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;
+    let conditions = get_scoped_admin_condition_values(
+        req.headers(),
+        &cred,
+        req.policy_source_addr(),
+        req.client_info(),
+        &root.access_key,
+        |user| iam.user_group_memberships(user),
+    );
+    let base = Args {
+        account: &cred.access_key,
+        groups: &cred.groups,
+        action: Action::None,
+        bucket: "",
+        object: "",
+        conditions: &conditions,
+        claims: cred.claims_or_empty(),
+        is_owner: owner,
+        deny_only: false,
+    };
+    let prepared = rustfs_iam::sys::with_scoped_root_credentials(Some(root), iam.prepare_auth(&base)).await;
+    if prepared.uses_policy_plugin() {
+        // An external evaluator has no equivalent batched resource decision.
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let store = context.object_store();
+    let generation = store.topology_generation();
+    let sys = store
+        .instance_bucket_metadata_sys()
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    let metadata_generation = sys.summary_generation(&store);
+    let listing = store
+        .list_bucket_for_scanner(&BucketOptions {
+            no_metadata: true,
+            ..Default::default()
+        })
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    if !listing.topology_complete {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let mut names = Vec::new();
+    for bucket in listing.buckets {
+        if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
+        // Preserve v3 accountinfo's read-or-write visibility. ListAllMyBuckets
+        // alone does not grant access to individual bucket measurements.
+        for action in [
+            S3Action::ListBucketAction,
+            S3Action::GetBucketLocationAction,
+            S3Action::PutObjectAction,
+        ] {
+            let args = Args {
+                bucket: &bucket.name,
+                action: Action::S3Action(action),
+                ..base.clone()
+            };
+            if iam.eval_prepared(&prepared, &args).await {
+                names.push(bucket.name);
+                break;
+            }
+        }
+    }
+    names.sort_unstable();
+    let samples = if names.is_empty() {
+        HashMap::new()
+    } else {
+        let current = sys
+            .cached_bucket_summaries(&store, &names)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        if metadata_generation.is_some() && current.len() == names.len() {
+            let ids = current
+                .into_iter()
+                .map(|(name, metadata)| (name, metadata.incarnation().to_string()))
+                .collect();
+            AdminUsageSnapshot::load_for_page(store.clone(), &ids)
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?
+        } else {
+            // A distributed or cold index cannot establish the live bucket identities.
+            // Verify the authorized set under one bounded snapshot read, never mixing revisions.
+            load_admin_usage_snapshot(store.clone(), &names)
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?
+                .usage
+                .buckets_usage
+        }
+    };
+    if store.topology_generation() != generation
+        || sys.summary_generation(&store) != metadata_generation
+        || !app_context_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, &context))
+    {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    project(names, &samples)
+}
+
+#[async_trait::async_trait]
+impl Operation for GetAccountUsageV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if !matches!(req.uri().query(), None | Some("" | "view=SNAPSHOT" | "view=snapshot")) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let usage = tokio::time::timeout(Duration::from_secs(5), read(&req))
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))??;
+        owned_json_response(StatusCode::OK, &usage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustfs_data_usage::BucketUsageCertification;
+    use std::time::SystemTime;
+
+    fn measured(size: u64) -> BucketUsageInfo {
+        let mut sample = BucketUsageInfo {
+            size,
+            ..Default::default()
+        };
+        sample.certify(BucketUsageCertification {
+            epoch: 1,
+            cycle: 1,
+            certified_at: SystemTime::UNIX_EPOCH + Duration::from_secs(50),
+        });
+        sample
+    }
+
+    #[test]
+    fn account_usage_skips_hidden_values_and_distinguishes_unknown_from_zero() {
+        let mut carried = measured(100);
+        carried.usage_value_state = Some(BucketUsageValueState::Carried);
+        let samples = HashMap::from([
+            ("hidden".to_owned(), measured(92)),
+            ("zero".to_owned(), measured(0)),
+            ("old".to_owned(), carried),
+        ]);
+        let current = project(vec!["zero".to_owned()], &samples).unwrap();
+        assert_eq!(current.used_bytes.as_deref(), Some("0"));
+        assert_eq!(current.sample_time.as_deref(), Some("1970-01-01T00:00:50Z"));
+        let partial = project(vec!["empty".to_owned(), "old".to_owned(), "zero".to_owned()], &samples).unwrap();
+        let body = serde_json::to_value(partial).unwrap();
+        assert!(body.get("sampleTime").is_none() && body.get("usedBytes").is_none());
+        assert_eq!(body["bucketCount"], "3");
+        assert!(body["entries"][0].get("sizeBytes").is_none());
+        assert!(body["entries"][1].get("sizeBytes").is_none());
+        assert_eq!(body["entries"][2]["sizeBytes"], "0");
+        assert!(!body.to_string().contains("hidden"));
+    }
+
+    #[test]
+    fn account_usage_preserves_uint64_and_rejects_overflow() {
+        let samples = HashMap::from([("max".to_owned(), measured(u64::MAX)), ("one".to_owned(), measured(1))]);
+        let result = project(vec!["max".to_owned()], &samples).unwrap();
+        assert_eq!(result.used_bytes.as_deref(), Some("18446744073709551615"));
+        assert!(project(vec!["max".to_owned(), "one".to_owned()], &samples).is_err());
+    }
+}

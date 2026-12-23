@@ -16,6 +16,7 @@ pub mod account;
 pub(crate) mod account_audit;
 pub mod account_info;
 pub mod account_permissions;
+pub(crate) mod account_usage_v5;
 pub(crate) mod admin_v5;
 pub mod audit;
 mod audit_runtime_config;

@@ -4,13 +4,16 @@
 //! Read-only Admin v5 operations. Legacy clients retain their own wire formats.
 
 use super::{
-    account::GetAccountV5Handler,
+    account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
+    account_permissions::CheckAccountPermissionsV5Handler,
+    account_usage_v5::GetAccountUsageV5Handler,
     bucket_settings_v5::GetBucketSettingsV5Handler,
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     health_report_v5::GetHealthReportV5Handler,
     inspection_v5::InspectObjectV5Handler,
     kv_overview::GetKvOverviewV5Handler,
+    module_switch::GetModuleSwitchesV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
     quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
@@ -40,7 +43,24 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetBucketQuotaV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/account", AdminOperation(&GetAccountV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/account/usage", AdminOperation(&GetAccountUsageV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/account/adminStatus",
+        AdminOperation(&GetAccountAdminStatusV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/account/mfa", AdminOperation(&GetAccountMfaV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/account:checkPermissions",
+        AdminOperation(&CheckAccountPermissionsV5Handler),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/moduleSwitches",
+        AdminOperation(&GetModuleSwitchesV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/kvOverview",
@@ -95,7 +115,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
 
 struct GetApiCapabilitiesHandler;
 
-/// The edge verifies the signed payload before dispatch. Both read-only POST
+/// The edge verifies the signed payload before dispatch. Read-only POST
 /// methods accept a single, bounded JSON object and no query overrides.
 pub(super) async fn read_json_body<T: serde::de::DeserializeOwned>(req: &mut AdminRequest) -> S3Result<T> {
     let mut types = req.headers().get_all(header::CONTENT_TYPE).iter();
@@ -112,9 +132,13 @@ pub(super) async fn read_json_body<T: serde::de::DeserializeOwned>(req: &mut Adm
     {
         return Err(s3_error!(InvalidRequest));
     }
+    let limit = match req.uri().path() {
+        "/rustfs/admin/v5/account:checkPermissions" => super::account_permissions::MAX_BODY_SIZE,
+        _ => 16 * 1024,
+    };
     let body = req
         .take_body()
-        .store_all_limited(16 * 1024)
+        .store_all_limited(limit)
         .await
         .map_err(|_| s3_error!(InvalidRequest))?;
     // serde also accepts a positional array for structs. Decode the named
@@ -216,7 +240,12 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetApiCapabilities",
         "GetBucketQuota",
         "GetAccount",
+        "GetAccountUsage",
+        "GetAccountAdminStatus",
+        "GetAccountMfa",
+        "CheckAccountPermissions",
         "GetStorageUnits",
+        "GetModuleSwitches",
         "GetKvOverview",
         "GetBucketQuotaStats",
         "GetRuntimeCapabilities",
@@ -246,7 +275,10 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
     }
     if enabled.contains(&"GetAccount") {
-        views.push(json!({"method": "GetAccount", "views": ["BASIC"]}));
+        views.push(json!({"method": "GetAccount", "views": ["BASIC", "SESSION"]}));
+    }
+    if enabled.contains(&"GetAccountUsage") {
+        views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot"]}));
     }
     if enabled.contains(&"ListBucketSummaries") {
         views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]}));

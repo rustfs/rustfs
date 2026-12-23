@@ -14,8 +14,8 @@
 
 use super::runtime_sources;
 use crate::storage_api::server::module_switch::{
-    Error as StorageError, read_config, read_config_no_lock, save_config_no_lock, with_config_object_read_lock,
-    with_config_object_write_lock,
+    Error as StorageError, ObjectOptions, read_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts,
+    save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
 };
 use crate::storage_api::server::runtime_sources::ECStore;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,41 @@ pub(crate) struct ModuleSwitchSnapshot {
     pub(crate) persisted_audit_enabled: bool,
     pub(crate) notify_source: ModuleSwitchSource,
     pub(crate) audit_source: ModuleSwitchSource,
+}
+
+pub(crate) struct ObservedModuleSwitches {
+    pub(crate) persisted: Option<(PersistedModuleSwitches, uuid::Uuid)>,
+    pub(crate) notify_enabled: bool,
+    pub(crate) audit_enabled: bool,
+}
+
+impl PersistedModuleSwitches {
+    /// Observe this store and the published local gates without refreshing either cache.
+    pub(crate) async fn observe_from(store: Arc<ECStore>) -> Result<ObservedModuleSwitches, StorageError> {
+        // Use the same local-before-object lock order as a console update.
+        serialize_module_switch_rmw(|| async move {
+            let options = ObjectOptions {
+                suppress_read_repair: true,
+                ..Default::default()
+            };
+            let persisted = match read_config_preserve_empty_with_metadata_opts(store, MODULE_SWITCH_CONFIG_PATH, &options).await
+            {
+                Ok((bytes, info)) => {
+                    let generation = info.data_dir.filter(|id| !id.is_nil()).ok_or(StorageError::CorruptedFormat)?;
+                    let value = serde_json::from_slice(&bytes).map_err(|_| StorageError::CorruptedFormat)?;
+                    Some((value, generation))
+                }
+                Err(StorageError::ConfigNotFound) => None,
+                Err(error) => return Err(error),
+            };
+            Ok(ObservedModuleSwitches {
+                persisted,
+                notify_enabled: super::is_notify_module_enabled(),
+                audit_enabled: super::is_audit_module_enabled(),
+            })
+        })
+        .await
+    }
 }
 
 pub(crate) fn current_persisted_module_switches() -> PersistedModuleSwitches {

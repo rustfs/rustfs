@@ -233,6 +233,34 @@ fn bucket_quota_limit(bucket: &str) -> BoxFuture<'_, Option<u64>> {
     })
 }
 
+/// Resolve the self-service display policy. This is a presentation snapshot,
+/// never a substitute for a permission check on the actual request.
+pub(super) async fn account_display_policy(
+    iam: &rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>,
+    cred: &rustfs_credentials::Credentials,
+    owner: bool,
+    is_root: bool,
+) -> Option<rustfs_policy::policy::Policy> {
+    if is_root {
+        return DEFAULT_POLICIES
+            .iter()
+            .find_map(|(name, policy)| (*name == "consoleAdmin").then(|| policy.clone()));
+    }
+    let conditions = HashMap::new();
+    let args = Args {
+        account: &cred.access_key,
+        groups: &cred.groups,
+        action: Action::None,
+        bucket: "",
+        conditions: &conditions,
+        is_owner: owner,
+        object: "",
+        claims: cred.claims_or_empty(),
+        deny_only: false,
+    };
+    iam.prepare_auth(&args).await.combined_policy_for_view().cloned()
+}
+
 #[async_trait::async_trait]
 impl Operation for AccountInfoHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -333,36 +361,9 @@ impl Operation for AccountInfoHandler {
             ));
         };
 
-        let mut effective_policy: rustfs_policy::policy::Policy = Default::default();
-
-        if account_name == admin_cred.access_key {
-            for (name, p) in DEFAULT_POLICIES.iter() {
-                if *name == "consoleAdmin" {
-                    effective_policy = p.clone();
-                    break;
-                }
-            }
-        } else {
-            // Reuse the canonical IAM preparation path so accountinfo policy view
-            // stays in sync with real authorization semantics (STS/group fallback included).
-            let empty_conditions = HashMap::new();
-            let auth_args = Args {
-                account: &cred.access_key,
-                groups: &cred.groups,
-                action: Action::None,
-                bucket: "",
-                conditions: &empty_conditions,
-                is_owner: owner,
-                object: "",
-                claims,
-                deny_only: false,
-            };
-            let prepared = iam_store.prepare_auth(&auth_args).await;
-            if let Some(policy) = prepared.combined_policy_for_view() {
-                effective_policy = policy.clone();
-            }
-        };
-
+        let effective_policy = account_display_policy(&iam_store, &cred, owner, account_name == admin_cred.access_key)
+            .await
+            .unwrap_or_default();
         let policy_str = serde_json::to_string(&effective_policy)
             .map_err(|_e| S3Error::with_message(S3ErrorCode::InternalError, "parse policy failed"))?;
 

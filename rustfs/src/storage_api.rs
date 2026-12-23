@@ -311,9 +311,10 @@ pub(crate) mod server {
     }
 
     pub(crate) mod module_switch {
+        pub(crate) use crate::storage::storage_api::ecstore_config::com::read_config_preserve_empty_with_metadata_opts;
         pub(crate) use crate::storage::storage_api::{
-            Error, read_config, read_config_no_lock, save_config_no_lock, with_config_object_read_lock,
-            with_config_object_write_lock,
+            Error, StorageObjectOptions as ObjectOptions, read_config, read_config_no_lock, save_config_no_lock,
+            with_config_object_read_lock, with_config_object_write_lock,
         };
     }
 

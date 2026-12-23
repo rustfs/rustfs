@@ -270,6 +270,12 @@ pub(crate) fn decrypt_iam_blob(data: &[u8]) -> Result<Vec<u8>> {
     ObjectStore::decrypt_data_with_source(data).map(|outcome| outcome.plain)
 }
 
+/// MFA enrollment uses the IAM master key. Never try a different instance's
+/// process-wide root credentials when reading an administrative summary.
+pub(crate) fn decrypt_mfa_summary_blob(data: &[u8]) -> Result<Vec<u8>> {
+    ObjectStore::decrypt_data_with_keys(data, false).map(|outcome| outcome.plain)
+}
+
 #[derive(Clone)]
 pub struct ObjectStore {
     object_api: Arc<ArcSwap<IamStore>>,
@@ -343,6 +349,10 @@ impl ObjectStore {
     }
 
     fn decrypt_data_with_source(data: &[u8]) -> Result<DecryptOutcome> {
+        Self::decrypt_data_with_keys(data, true)
+    }
+
+    fn decrypt_data_with_keys(data: &[u8], allow_legacy_root: bool) -> Result<DecryptOutcome> {
         if Self::is_plaintext_json(data) {
             return Ok(DecryptOutcome {
                 plain: data.to_vec(),
@@ -351,7 +361,7 @@ impl ObjectStore {
         }
 
         const STREAM_IO_HEADER_LEN: usize = 41;
-        let cred = root_credentials::credentials_or_default();
+        let cred = allow_legacy_root.then(root_credentials::credentials_or_default);
         let mut last_err = None;
 
         let mut try_decrypt_with_key = |key: &[u8], source: DecryptSource| -> Option<DecryptOutcome> {
@@ -383,21 +393,23 @@ impl ObjectStore {
             }
         }
 
-        let secret_key = cred.secret_key;
-        let mut legacy_keys = Vec::new();
-        if !secret_key.is_empty() {
-            legacy_keys.push((secret_key.clone().into_bytes(), DecryptSource::LegacySecretKey));
-        }
-        if !cred.access_key.is_empty() && !secret_key.is_empty() {
-            legacy_keys.push((
-                format!("{}:{secret_key}", cred.access_key).into_bytes(),
-                DecryptSource::LegacyAccessSecretKey,
-            ));
-        }
+        if let Some(cred) = cred {
+            let secret_key = cred.secret_key;
+            let mut legacy_keys = Vec::new();
+            if !secret_key.is_empty() {
+                legacy_keys.push((secret_key.clone().into_bytes(), DecryptSource::LegacySecretKey));
+            }
+            if !cred.access_key.is_empty() && !secret_key.is_empty() {
+                legacy_keys.push((
+                    format!("{}:{secret_key}", cred.access_key).into_bytes(),
+                    DecryptSource::LegacyAccessSecretKey,
+                ));
+            }
 
-        for (key, source) in legacy_keys {
-            if let Some(outcome) = try_decrypt_with_key(&key, source) {
-                return Ok(outcome);
+            for (key, source) in legacy_keys {
+                if let Some(outcome) = try_decrypt_with_key(&key, source) {
+                    return Ok(outcome);
+                }
             }
         }
 
@@ -2658,6 +2670,24 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn mfa_summary_does_not_try_the_process_root_credential() {
+        let cred = test_cred();
+        let plain = br#"{"version":1}"#;
+        let encrypted = rustfs_crypto::encrypt_data(cred.secret_key.as_bytes(), plain).expect("legacy fixture");
+        with_vars(
+            [
+                (keyring::ENV_IAM_MASTER_KEY, None::<&str>),
+                (keyring::ENV_IAM_MASTER_KEY_OLD_KEYS, None),
+            ],
+            || {
+                assert!(super::decrypt_iam_blob(&encrypted).is_ok());
+                assert!(super::decrypt_mfa_summary_blob(&encrypted).is_err());
+            },
+        );
+    }
+
+    #[test]
     fn test_decrypt_data_accepts_access_secret_encryption() {
         let cred = test_cred();
         let plain = br#"{"Version":1,"updatedAt":"2025-03-07T12:00:00Z"}"#;
@@ -2791,6 +2821,7 @@ mod tests {
                 let by_object_store = ObjectStore::decrypt_data_with_source(&encrypted).expect("decrypt via object store");
                 assert_eq!(by_object_store.plain, plain);
                 assert_eq!(by_object_store.source, DecryptSource::CurrentMasterKey);
+                assert_eq!(super::decrypt_mfa_summary_blob(&encrypted).unwrap(), plain);
             },
         );
     }
@@ -2821,6 +2852,7 @@ mod tests {
                 let decrypted = ObjectStore::decrypt_data_with_source(&encrypted).expect("decrypt via old-key fallback");
                 assert_eq!(decrypted.plain, plain);
                 assert_eq!(decrypted.source, DecryptSource::OldMasterKey);
+                assert_eq!(super::decrypt_mfa_summary_blob(&encrypted).unwrap(), plain);
             },
         );
     }

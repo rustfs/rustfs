@@ -168,11 +168,16 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert_eq!(capabilities["apiVersion"], "v5");
         assert_eq!(capabilities["name"], "apiCapabilities");
         let methods = capabilities["methods"].as_array().expect("advertised methods");
-        for method in [
+        let expected_methods = [
             "GetApiCapabilities",
             "GetBucketQuota",
             "GetAccount",
+            "GetAccountUsage",
+            "GetAccountAdminStatus",
+            "GetAccountMfa",
+            "CheckAccountPermissions",
             "GetStorageUnits",
+            "GetModuleSwitches",
             "GetBucketQuotaStats",
             "GetRuntimeCapabilities",
             "GetReleaseInfo",
@@ -186,11 +191,12 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetBucketSettings",
             "SearchObjectVersions",
             "InspectObject",
-        ] {
+        ];
+        for method in expected_methods {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
         assert_eq!(methods.iter().any(|m| m == "GetKvOverview"), cfg!(feature = "bucket-engines"));
-        assert_eq!(methods.len(), 17 + usize::from(cfg!(feature = "bucket-engines")));
+        assert_eq!(methods.len(), expected_methods.len() + usize::from(cfg!(feature = "bucket-engines")));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));

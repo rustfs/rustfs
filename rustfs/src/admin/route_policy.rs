@@ -172,6 +172,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/releaseInfo", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/moduleSwitches", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/cluster", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/storage", STORAGE_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healthReport", HEALTH_INFO, RouteRiskLevel::Sensitive),
@@ -2012,6 +2013,18 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         DeferredRoutePolicyReason::S3Action,
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v5/account", DeferredRoutePolicyReason::CredentialOnly),
+    deferred(HttpMethod::Get, "/rustfs/admin/v5/account/usage", DeferredRoutePolicyReason::S3Action),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/account/adminStatus",
+        DeferredRoutePolicyReason::CredentialOnly,
+    ),
+    deferred(HttpMethod::Get, "/rustfs/admin/v5/account/mfa", DeferredRoutePolicyReason::CredentialOnly),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/account:checkPermissions",
+        DeferredRoutePolicyReason::CredentialOnly,
+    ),
     deferred(
         HttpMethod::Get,
         "/rustfs/admin/v5/clusterSnapshot",

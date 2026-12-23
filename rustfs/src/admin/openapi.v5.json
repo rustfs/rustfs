@@ -34,19 +34,84 @@
         }
       }
     },
+    "/moduleSwitches": {
+      "get": {
+        "operationId": "GetModuleSwitches",
+        "description": "Read the serving node's module switches with admin:ServerInfo. This operation does not reload configuration or attest to cluster-wide convergence.",
+        "responses": {
+          "200": {
+            "description": "Published switches and the persisted configuration revision.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ModuleSwitches"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/account": {
       "get": {
         "operationId": "GetAccount",
-        "description": "Read the authenticated caller's own account. No target identity can be supplied.",
-        "parameters": [
-          { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["BASIC"], "default": "BASIC" } }
-        ],
+        "description": "Read the authenticated identity only. BASIC omits policies. SESSION adds a display-only IAM policy snapshot when visible, without bucket listings or usage. Use CheckAccountPermissions for authorization decisions.",
+        "parameters": [{"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "SESSION"], "default": "BASIC"}}],
         "responses": {
           "200": {
-            "description": "Self-service profile without policy documents or credentials",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Account" } } }
+            "description": "Caller profile and optional session policy view",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Account"}}}
           },
-          "default": { "$ref": "#/components/responses/Error" }
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account/adminStatus": {
+      "get": {
+        "operationId": "GetAccountAdminStatus",
+        "description": "Read only the authenticated caller's administrator status.",
+        "responses": {
+          "200": {
+            "description": "Read only the authenticated caller's administrator status.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AdminStatus"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account/mfa": {
+      "get": {
+        "operationId": "GetAccountMfa",
+        "description": "Read the authenticated caller's MFA summary without secrets or recovery codes.",
+        "responses": {
+          "200": {
+            "description": "Read the authenticated caller's MFA summary without secrets or recovery codes.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccountMfa"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account/usage": {
+      "get": {
+        "operationId": "GetAccountUsage",
+        "description": "Read the caller's authorized bucket inventory with completed usage measurements only. Accept the legacy snapshot spelling. ListBucket, GetBucketLocation or PutObject on a bucket supplies the same visibility as accountinfo.",
+        "parameters": [{"name": "view", "in": "query", "schema": {"type": "string", "enum": ["SNAPSHOT", "snapshot"], "default": "SNAPSHOT"}}],
+        "responses": {
+          "200": {
+            "description": "No global totals or progress. Omit usage fields and sample time for incomplete measurements.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccountUsage"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account:checkPermissions": {
+      "post": {
+        "operationId": "CheckAccountPermissions",
+        "description": "Check the authenticated caller's own permissions. The signed JSON body is limited to 64 KiB and 128 checks. Supply unique field names and unique check IDs. Identity, source address, TLS and session facts come from the server. A decision is advisory. Each actual operation authorizes the current caller again.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CheckAccountPermissionsRequest"}}}},
+        "responses": {
+          "200": {
+            "description": "One decision per check, associated by id. Denied and unknown decisions may occur in a successful response.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PermissionResults"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
         }
       }
     },
@@ -379,37 +444,190 @@
           "etag": { "$ref": "#/components/schemas/Etag" }
         }
       },
+      "ModuleSwitches": {
+        "type": "object",
+        "required": ["name", "switches", "etag"],
+        "properties": {
+          "name": {"type": "string", "const": "moduleSwitches"},
+          "switches": {"type": "array", "items": {"$ref": "#/components/schemas/ModuleSwitch"}},
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "Identifies the stored generation or absence in this deployment. This read-only API accepts no write precondition."
+          }
+        }
+      },
+      "ModuleSwitch": {
+        "type": "object",
+        "required": ["module", "enabled", "source", "canUpdate"],
+        "properties": {
+          "module": {"type": "string", "enum": ["NOTIFY", "AUDIT"]},
+          "enabled": {"type": "boolean", "description": "The effective value published on the serving node."},
+          "persistedEnabled": {"type": "boolean", "description": "The stored value, omitted when no configuration has been saved."},
+          "source": {"type": "string", "enum": ["ENV", "CONSOLE", "DEFAULT", "UNKNOWN"]},
+          "canUpdate": {
+            "type": "boolean",
+            "description": "Whether admin:ConfigUpdate and the switch source allow changes. It does not indicate availability of a write method."
+          },
+          "reason": {"type": "string", "enum": ["ENVIRONMENT_OVERRIDE", "INVALID_ENVIRONMENT", "RUNTIME_MISMATCH", "PERMISSION_DENIED"]}
+        }
+      },
       "Account": {
         "type": "object",
         "required": ["name", "accessKey", "identityType", "credentialsSource", "status", "isOwner", "isAdmin", "memberOf", "mutable", "mfa"],
         "properties": {
-          "name": { "type": "string", "const": "account" },
-          "accessKey": { "type": "string" },
-          "sessionAccessKey": { "type": "string" },
-          "identityType": { "type": "string", "enum": ["ROOT", "IAM", "STS", "SERVICE_ACCOUNT"] },
-          "credentialsSource": { "type": "string", "enum": ["ENV", "IAM"] },
-          "displayName": { "type": "string" },
-          "email": { "type": "string" },
-          "picture": { "type": "string" },
-          "status": { "type": "string" },
-          "isOwner": { "type": "boolean" },
-          "isAdmin": { "type": "boolean" },
-          "memberOf": { "type": "array", "items": { "type": "string" } },
-          "mutable": {
-            "type": "object",
-            "required": ["password", "username"],
-            "properties": { "password": { "type": "boolean" }, "username": { "type": "boolean" } }
-          },
+          "name": {"type": "string", "const": "account"},
+          "accessKey": {"type": "string"},
+          "sessionAccessKey": {"type": "string"},
+          "identityType": {"type": "string", "enum": ["ROOT", "IAM", "STS", "SERVICE_ACCOUNT"]},
+          "credentialsSource": {"type": "string", "enum": ["ENV", "IAM"]},
+          "displayName": {"type": "string"},
+          "email": {"type": "string"},
+          "picture": {"type": "string"},
+          "status": {"type": "string"},
+          "isOwner": {"type": "boolean"},
+          "isAdmin": {"type": "boolean", "description": "Result of the legacy is-admin check. This is distinct from ownership and does not grant permissions."},
+          "memberOf": {"type": "array", "items": {"type": "string"}},
+          "mutable": {"type": "object", "required": ["password", "username"], "properties": {"password": {"type": "boolean"}, "username": {"type": "boolean"}}},
           "mfa": {
             "type": "object",
             "required": ["enabled"],
             "properties": {
-              "enabled": { "type": "boolean" },
-              "activatedAt": { "type": "string", "format": "date-time" },
-              "lastVerifiedAt": { "type": "string", "format": "date-time" },
-              "remainingCodes": { "type": "integer", "minimum": 0 },
-              "enrollmentAvailable": { "type": "boolean" }
+              "enabled": {"type": "boolean"},
+              "activatedAt": {"type": "string", "format": "date-time"},
+              "lastVerifiedAt": {"type": "string", "format": "date-time"},
+              "remainingCodes": {"type": "integer", "minimum": 0},
+              "enrollmentAvailable": {"type": "boolean"}
             }
+          },
+          "policies": {"type": "array", "items": {"type": "string"}, "description": "Policy names visible to this session. Omitted when unavailable or denied."},
+          "policyStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "policy": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Display-only IAM policy in its original JSON shape. Never use it to authorize a request."
+          }
+        }
+      },
+      "AdminStatus": {
+        "type": "object",
+        "required": ["name", "isAdmin"],
+        "properties": {"name": {"type": "string", "const": "account/adminStatus"}, "isAdmin": {"type": "boolean"}}
+      },
+      "AccountMfa": {
+        "type": "object",
+        "required": ["name", "enabled"],
+        "properties": {
+          "name": {"type": "string", "const": "account/mfa"},
+          "enabled": {"type": "boolean"},
+          "activatedAt": {"type": "string", "format": "date-time"},
+          "remainingCodes": {"type": "integer", "minimum": 0}
+        }
+      },
+      "AccountUsage": {
+        "type": "object",
+        "required": ["name", "bucketCount", "entries"],
+        "properties": {
+          "name": {"type": "string", "const": "account/usage"},
+          "sampleTime": {"type": "string", "format": "date-time"},
+          "usedBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "bucketCount": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "entries": {"type": "array", "items": {"$ref": "#/components/schemas/UsageEntry"}}
+        }
+      },
+      "UsageEntry": {
+        "type": "object",
+        "required": ["prefix"],
+        "properties": {
+          "prefix": {"type": "string", "description": "The visible bucket name."},
+          "sizeBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "objects": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+        }
+      },
+      "CheckAccountPermissionsRequest": {
+        "type": "object",
+        "required": ["checks"],
+        "additionalProperties": false,
+        "properties": {"checks": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/components/schemas/PermissionCheck"}}}
+      },
+      "PermissionCheck": {
+        "type": "object",
+        "required": ["id", "action"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Unique within this request, at most 128 UTF-8 bytes."},
+          "action": {"type": "string", "minLength": 1, "pattern": "^(s3|admin|kms):[^*?]+$", "description": "A concrete, recognized S3, Admin or KMS action."},
+          "bucket": {"type": "string", "maxLength": 255, "description": "Bucket name, at most 255 UTF-8 bytes."},
+          "object": {"type": "string", "maxLength": 1024, "description": "Literal object key or catalog scope, at most 1024 UTF-8 bytes."},
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Use version-specific S3 actions where applicable. A null version uses the literal string null."
+          },
+          "keyId": {"type": "string", "maxLength": 2048, "description": "KMS key scope, at most 2048 UTF-8 bytes."},
+          "prefix": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "List prefix, at most 1024 UTF-8 bytes. Omit when unknown. An empty string means the bucket root."
+          },
+          "retainUntilDate": {"type": "string", "format": "date-time", "description": "RFC 3339 retention time supplied with retentionMode."},
+          "retentionMode": {"type": "string", "enum": ["GOVERNANCE", "COMPLIANCE"]},
+          "legalHoldStatus": {"type": "string", "enum": ["ON", "OFF"]},
+          "requestTags": {
+            "type": "object",
+            "description": "Proposed S3 tags. Omit when unknown, or supply an empty map for a known empty tag set.",
+            "maxProperties": 10,
+            "propertyNames": {"minLength": 1, "maxLength": 128},
+            "additionalProperties": {"type": "string", "maxLength": 256}
+          },
+          "authType": {"type": "string", "enum": ["REST-HEADER", "REST-QUERY-STRING"], "description": "Simulate the planned S3 signing method for this check only."},
+          "copySource": {
+            "description": "Unknown when omitted. Null means no copy source. The destination check does not imply source read or tagging access.",
+            "anyOf": [{"$ref": "#/components/schemas/PermissionCopySource"}, {"type": "null"}]
+          },
+          "ifMatch": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 2048,
+            "description": "Omit for unknown, use null for known absence or supply the actual If-Match header value."
+          },
+          "ifNoneMatch": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 2048,
+            "description": "Omit for unknown, use null for known absence or supply the actual If-None-Match header value."
+          },
+          "operation": {
+            "type": "string",
+            "enum": ["PutObject", "CopyObject", "CreateMultipartUpload", "UploadPart", "UploadPartCopy", "CompleteMultipartUpload"],
+            "description": "The planned s3:PutObject operation."
+          }
+        }
+      },
+      "PermissionCopySource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bucket", "object"],
+        "properties": {
+          "bucket": {"type": "string", "minLength": 1, "maxLength": 255},
+          "object": {"type": "string", "minLength": 1, "maxLength": 1024},
+          "versionId": {"type": "string", "minLength": 1, "maxLength": 1024}
+        }
+      },
+      "PermissionResults": {
+        "type": "object",
+        "required": ["results"],
+        "properties": {"results": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/components/schemas/PermissionDecision"}}}
+      },
+      "PermissionDecision": {
+        "type": "object",
+        "required": ["id", "decision"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "decision": {"type": "string", "enum": ["ALLOWED", "DENIED", "UNKNOWN"]},
+          "potential": {
+            "type": "boolean",
+            "description": "Present only for some UNKNOWN decisions. A discoverability hint that cannot authorize access to a particular target."
           }
         }
       },

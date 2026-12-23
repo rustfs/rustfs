@@ -40,23 +40,28 @@ use crate::admin::auth::{
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
-use crate::admin::runtime_sources::{current_action_credentials, current_ready_iam_handle, object_store_from_envelope};
+use crate::admin::runtime_sources::{
+    AppContext, app_context_from_envelope, current_action_credentials, current_ready_iam_handle, object_store_from_envelope,
+};
 use crate::admin::service::caller_identity::{CallerIdentity, OidcProfileFields, oidc_profile_fields};
 use crate::admin::storage_api::s3::{self, S3ErrorCode, S3Result};
-use crate::admin::utils::read_compatible_admin_body;
+use crate::admin::utils::{owned_json_response, read_compatible_admin_body};
 use crate::auth::constant_time_eq;
 use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
-use rustfs_iam::mfa::service as mfa_service;
-use rustfs_iam::sys::is_rustfs_oidc_claims;
+use rustfs_iam::mfa::{service as mfa_service, store as mfa_store};
+use rustfs_iam::sys::{
+    PLUGIN_ATTEMPT_CREDENTIAL_CLAIM, claims_have_policy_boundary, is_rustfs_oidc_claims, with_scoped_root_credentials,
+};
 use rustfs_madmin::account::{AccountMfaSummary, ChangePasswordRequest, IdentityType, SelfAccountInfo, SetUserSecretKeyRequest};
 use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq, SITE_REPL_API_VERSION, SRIAMItem, SRIAMUser};
 use rustfs_policy::auth::is_secret_key_valid;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_utils::MaskedAccessKey;
+use std::sync::Arc;
 use time::OffsetDateTime;
 use tracing::{info, warn};
 
@@ -178,6 +183,8 @@ async fn account_mfa(req: &AdminRequest, caller: &CallerIdentity) -> S3Result<Ac
 
 /// The BASIC view deliberately omits policy documents, policy attachments, and credential material.
 pub struct GetAccountV5Handler;
+pub struct GetAccountAdminStatusV5Handler;
+pub struct GetAccountMfaV5Handler;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,9 +207,105 @@ struct AccountV5 {
     member_of: Vec<String>,
     mutable: rustfs_madmin::account::AccountMutability,
     mfa: MfaSummaryV5,
+    #[serde(flatten)]
+    session: Option<SessionPolicyV5>,
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionPolicyV5 {
+    policy_status: PolicyStatusV5,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<rustfs_policy::policy::Policy>,
+}
+
+#[derive(serde::Serialize)]
+struct PolicyStatusV5 {
+    state: &'static str,
+}
+
+impl SessionPolicyV5 {
+    fn hidden(state: &'static str) -> Self {
+        Self {
+            policy_status: PolicyStatusV5 { state },
+            policies: None,
+            policy: None,
+        }
+    }
+}
+
+async fn session_policy(
+    req: &AdminRequest,
+    caller: &CallerIdentity,
+    iam: &rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>,
+) -> S3Result<SessionPolicyV5> {
+    use rustfs_madmin::account::CredentialsSource;
+
+    let cred = &caller.credentials;
+    let claims = cred.claims_or_empty();
+    // The combined IAM document does not express credential-specific boundaries.
+    // Never show an unconstrained parent's grants to a delegated credential.
+    if matches!(caller.identity_type, IdentityType::ServiceAccount)
+        || (matches!(caller.identity_type, IdentityType::Sts) && caller.session_access_key.is_none())
+        || claims_have_policy_boundary(claims)
+        || [
+            PLUGIN_ATTEMPT_CREDENTIAL_CLAIM,
+            "rustfs:table-bucket",
+            "rustfs:table-id",
+            "rustfs:credential-scope-prefix",
+        ]
+        .iter()
+        .any(|key| claims.contains_key(*key))
+    {
+        return Ok(SessionPolicyV5::hidden("PERMISSION_DENIED"));
+    }
+    if caller.federated && !is_rustfs_oidc_claims(claims) {
+        return Ok(SessionPolicyV5::hidden("UNSUPPORTED"));
+    }
+    let root = action_credentials_from_envelope(req.envelope())
+        .ok_or_else(|| s3::error(S3ErrorCode::ServiceUnavailable, "account authority unavailable"))?;
+    let is_root = matches!(caller.credentials_source, CredentialsSource::Env) && !caller.federated;
+    with_scoped_root_credentials(Some(root), async {
+        // The effective role document is prepared by IAM, not by the parent's attachments.
+        let names = if is_root || claims.contains_key("roleArn") {
+            Ok(Vec::new())
+        } else if matches!(caller.identity_type, IdentityType::Sts) {
+            match iam
+                .sts_policy_db_get_with_identity_mapping(&caller.access_key, &cred.groups)
+                .await
+            {
+                Ok((names, mapped)) if caller.federated || mapped => Ok(names),
+                Ok(_) => iam.policy_db_get(&caller.access_key, &cred.groups).await,
+                Err(err) => Err(err),
+            }
+        } else {
+            iam.policy_db_get(&caller.access_key, &cred.groups).await
+        };
+        let Ok(mut names) = names else {
+            return Ok(SessionPolicyV5::hidden("UNAVAILABLE"));
+        };
+        let policy = super::account_info::account_display_policy(iam, cred, caller.is_owner, is_root).await;
+        let state = if policy.is_some() {
+            "AVAILABLE"
+        } else if matches!(caller.identity_type, IdentityType::Iam) && names.is_empty() {
+            "NOT_CONFIGURED"
+        } else {
+            return Ok(SessionPolicyV5::hidden("UNAVAILABLE"));
+        };
+        names.sort_unstable();
+        names.dedup();
+        Ok(SessionPolicyV5 {
+            policy_status: PolicyStatusV5 { state },
+            policies: Some(names),
+            policy,
+        })
+    })
+    .await
+}
+
+#[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MfaSummaryV5 {
     enabled: bool,
@@ -237,15 +340,93 @@ async fn account_admin_status(req: &AdminRequest, caller: &CallerIdentity) -> S3
     }
 }
 
+async fn v5_account_mfa(context: &AppContext, caller: &CallerIdentity) -> S3Result<MfaSummaryV5> {
+    if caller.federated {
+        // A virtual parent never identifies a local MFA record.
+        return Ok(MfaSummaryV5::default());
+    }
+    let summary = mfa_store::account_enrollment(context.object_store(), &caller.access_key)
+        .await
+        .map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "account MFA status unavailable"))?;
+    Ok(MfaSummaryV5 {
+        enabled: summary.enabled,
+        activated_at: summary.activated_at,
+        last_verified_at: summary.last_verified_at,
+        remaining_codes: summary.recovery_codes_remaining,
+        enrollment_available: caller.mfa_denial.is_none() && mfa_store::at_rest_protection_available(),
+    })
+}
+
+async fn account_caller(req: &AdminRequest) -> S3Result<(Arc<AppContext>, CallerIdentity)> {
+    let context = app_context_from_envelope(req.envelope())
+        .ok_or_else(|| s3::error(S3ErrorCode::ServiceUnavailable, "account authority unavailable"))?;
+    let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
+    Ok((context, caller))
+}
+
+async fn summary_caller(req: &AdminRequest) -> S3Result<(Arc<AppContext>, CallerIdentity)> {
+    if req.uri().query().is_some_and(|query| !query.is_empty()) {
+        return Err(s3::error(S3ErrorCode::InvalidArgument, "unexpected account query"));
+    }
+    account_caller(req).await
+}
+
+fn account_response(req: &AdminRequest, context: &Arc<AppContext>, value: &impl serde::Serialize) -> S3Result<AdminResponse> {
+    // Do not combine credentials, policy and MFA from different server generations.
+    if !app_context_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, context)) {
+        return Err(s3::error(S3ErrorCode::ServiceUnavailable, "account authority changed"));
+    }
+    owned_json_response(StatusCode::OK, value)
+}
+
+#[async_trait::async_trait]
+impl Operation for GetAccountAdminStatusV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (context, caller) = summary_caller(&req).await?;
+        let is_admin = account_admin_status(&req, &caller).await?;
+        account_response(&req, &context, &serde_json::json!({"name":"account/adminStatus", "isAdmin":is_admin}))
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountMfaV5 {
+    name: &'static str,
+    enabled: bool,
+    #[serde(with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    activated_at: Option<OffsetDateTime>,
+    remaining_codes: u32,
+}
+
+#[async_trait::async_trait]
+impl Operation for GetAccountMfaV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (context, caller) = summary_caller(&req).await?;
+        let mfa = v5_account_mfa(&context, &caller).await?;
+        account_response(
+            &req,
+            &context,
+            &AccountMfaV5 {
+                name: "account/mfa",
+                enabled: mfa.enabled,
+                activated_at: mfa.activated_at,
+                remaining_codes: mfa.remaining_codes,
+            },
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for GetAccountV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         use rustfs_madmin::account::CredentialsSource;
 
-        if !matches!(req.uri().query(), None | Some("" | "view=BASIC")) {
-            return Err(s3::error(S3ErrorCode::InvalidArgument, "unsupported account query"));
-        }
-        let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
+        let session_view = match req.uri().query() {
+            None | Some("" | "view=BASIC") => false,
+            Some("view=SESSION") => true,
+            _ => return Err(s3::error(S3ErrorCode::InvalidArgument, "unsupported account query")),
+        };
+        let (context, caller) = account_caller(&req).await?;
         let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;
         let (status, member_of) = if matches!(caller.credentials_source, CredentialsSource::Env) || caller.federated {
             // Neither bootstrap credentials nor federated subjects have a local IAM user record.
@@ -259,10 +440,11 @@ impl Operation for GetAccountV5Handler {
             (status, user.member_of.unwrap_or_default())
         };
         let is_admin = account_admin_status(&req, &caller).await?;
-        let mfa = if caller.federated {
-            AccountMfaSummary::default()
+        let mfa = v5_account_mfa(&context, &caller).await?;
+        let session = if session_view {
+            Some(session_policy(&req, &caller, &iam).await?)
         } else {
-            account_mfa(&req, &caller).await?
+            None
         };
         let profile = oidc_profile_fields(&caller.credentials);
         let info = AccountV5 {
@@ -287,16 +469,10 @@ impl Operation for GetAccountV5Handler {
             is_owner: caller.is_owner,
             is_admin,
             member_of,
-            mfa: MfaSummaryV5 {
-                enabled: mfa.enabled,
-                activated_at: mfa.activated_at,
-                last_verified_at: mfa.last_verified_at,
-                remaining_codes: mfa.recovery_codes_remaining,
-                enrollment_available: mfa.enrollment_available,
-            },
+            session,
+            mfa,
         };
-        let body = serde_json::to_vec(&info).map_err(|_| s3::error(S3ErrorCode::InternalError, "failed to serialize account"))?;
-        Ok(AdminResponse::new(StatusCode::OK, body.into()))
+        account_response(&req, &context, &info)
     }
 }
 
@@ -708,12 +884,14 @@ mod tests {
     use crate::server::ADMIN_PREFIX;
 
     #[tokio::test]
-    async fn basic_account_rejects_target_identities_and_unimplemented_views() {
+    async fn account_rejects_target_identities_and_unimplemented_views() {
         use crate::admin::operation::test_support::TestRequest;
         for query in [
             "target=other",
             "accessKey=root",
-            "view=SESSION",
+            "view=FULL",
+            "view=SESSION&view=BASIC",
+            "view=SESSION&target=other",
             "view=BASIC&view=BASIC",
             "view=BASIC&target=other",
         ] {
@@ -723,7 +901,7 @@ mod tests {
             let error = GetAccountV5Handler
                 .call(TestRequest::new(Method::GET, uri).build(), Params::new())
                 .await
-                .expect_err("only the caller's basic profile is available");
+                .expect_err("only the caller's supported account views are available");
             assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
         }
     }
