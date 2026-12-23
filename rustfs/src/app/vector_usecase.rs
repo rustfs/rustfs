@@ -5,6 +5,8 @@
 
 mod admission;
 mod bucket;
+#[cfg(test)]
+pub(in crate::app) use bucket::maybe_pause_vector_bucket_after_physical_delete;
 mod dataset;
 mod encryption;
 pub(crate) mod maintenance;

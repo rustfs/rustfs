@@ -2067,3 +2067,82 @@ async fn inbound_authenticator_verifies_sigv4_sigv2_and_selects_expected_crypto_
     assert!(body.contains("<Code>SignatureDoesNotMatch</Code>"), "{body}");
     assert_eq!(list_probe.0.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn console_api_prefix_layer_preserves_gateway_sigv4_and_presigned_auth() {
+    const CHILD_ENV: &str = "RUSTFS_TEST_GATEWAY_CONSOLE_API_PREFIX_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("current test binary"))
+            .args([
+                "console_api_prefix_layer_preserves_gateway_sigv4_and_presigned_auth",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+            .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+            .output()
+            .expect("run isolated console API prefix gateway test");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    use crate::server::layer::ApiPrefixLayer;
+    use http_body_util::Full;
+    use rustfs_gateway::dto::ListBuckets;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::{Layer as _, Service as _, ServiceExt as _};
+
+    crate::server::init_console_prefix().expect("console API prefix initializes");
+    assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+
+    let probe = Arc::new(SigV4aProbe(AtomicUsize::new(0)));
+    let stack = Arc::new(authenticated_probe_stack(|builder| {
+        builder.register::<ListBuckets, _>(Arc::clone(&probe))
+    }));
+    let stack_for_service = Arc::clone(&stack);
+    let inner = tower::service_fn(move |request: Request<Empty<Bytes>>| {
+        let stack = Arc::clone(&stack_for_service);
+        async move {
+            let response = stack.call(request).await;
+            let (parts, body) = response.into_parts();
+            let bytes = body.collect().await.expect("gateway response body").to_bytes();
+            Ok::<_, Infallible>(Response::from_parts(parts, Full::new(bytes)))
+        }
+    });
+    let mut service = ApiPrefixLayer.layer(inner);
+
+    for (label, form) in [("header", Signed::Header), ("presigned", Signed::Query)] {
+        let mut request = signed_request(form, Method::GET, "/", "", ROOT_ACCESS_KEY, ROOT_SECRET_KEY);
+        let prefixed: http::Uri = format!("/tools/rustfs/api{}", request.uri())
+            .parse()
+            .expect("prefixed request URI");
+        *request.uri_mut() = prefixed;
+        service.ready().await.expect("service ready");
+        let response = service.call(request).await.expect("infallible response");
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.expect("response body").to_bytes();
+        assert_eq!(
+            parts.status,
+            StatusCode::OK,
+            "prefixed {label} SigV4 must verify through the gateway: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    assert_eq!(probe.0.load(Ordering::SeqCst), 2);
+
+    let double_slash = Request::builder()
+        .method(Method::GET)
+        .uri("/tools/rustfs/api//bucket/key")
+        .body(Empty::new())
+        .expect("double slash request");
+    service.ready().await.expect("service ready");
+    let response = service.call(double_slash).await.expect("infallible response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(probe.0.load(Ordering::SeqCst), 2, "double slash must not reach the gateway");
+}

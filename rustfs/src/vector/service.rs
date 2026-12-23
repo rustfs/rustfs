@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    storage_api::vector::{BucketHandle, ManagedObjectAccess, ManagedTableId},
+    storage_api::vector::{BucketHandle, BucketIncarnationFenceGuard, ManagedObjectAccess, ManagedTableId},
     table_catalog::{
         CatalogCommitId, CatalogCommitParts, CatalogName, CatalogResourceIdentity, Namespace, ObjectTableCatalogStore,
         TableCatalogObjectBackend, TableCatalogStoreError, VectorCatalogEntry, VectorCatalogOperationGuard,
@@ -120,6 +120,12 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
         definition: &VectorIndexDefinitionV1,
         operation: Option<&VectorCatalogOperationGuard>,
     ) -> Result<(), VectorServiceError>;
+
+    /// Acquire a physical bucket lifecycle read guard after verifying that the
+    /// Vector bucket remains currently bound and committed in the directory.
+    async fn acquire_active_bucket_lifecycle(&self) -> Result<Option<Arc<BucketIncarnationFenceGuard>>, VectorServiceError> {
+        Ok(None)
+    }
 
     /// Resolve approved inheritance and explicit encryption using the actual bucket configuration.
     async fn resolve_index_definition(
@@ -453,7 +459,14 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 initialization_payload: encode_initialization_payload(&index)?,
                 planned_manifest: plan.reference.clone(),
             };
-            let (reservation, guard) = self.catalog.reserve_vector_index(context.bucket(), request).await?;
+            let (reservation, guard) = match context.acquire_active_bucket_lifecycle().await? {
+                Some(lifecycle) => {
+                    self.catalog
+                        .reserve_vector_index_with_lifecycle(context.bucket(), lifecycle, request)
+                        .await?
+                }
+                None => self.catalog.reserve_vector_index(context.bucket(), request).await?,
+            };
             self.publish_reserved_index(context, &reservation, Arc::new(guard)).await?;
             Ok(dto::CreateIndexOutput {
                 index_arn: index_arn(context.bucket(), context.index_name()),
