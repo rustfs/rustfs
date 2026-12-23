@@ -2745,8 +2745,37 @@ where
             PutObjectReader = PutObjReader,
         >,
 {
+    Ok(read_optional_server_config_with_generation(api)
+        .await?
+        .map(|read| read.config))
+}
+
+/// Persisted configuration and the generation observed in the same read.
+#[derive(Debug)]
+pub struct PersistedServerConfig {
+    pub config: Config,
+    pub generation: Option<Uuid>,
+}
+
+/// Read the config and its object generation together without initializing a missing config.
+/// An existing object without a usable generation is distinct from an absent object.
+pub async fn read_optional_server_config_with_generation<S>(api: Arc<S>) -> Result<Option<PersistedServerConfig>>
+where
+    S: ObjectIO<
+            Error = Error,
+            RangeSpec = HTTPRangeSpec,
+            HeaderMap = HeaderMap,
+            ObjectOptions = ObjectOptions,
+            ObjectInfo = ObjectInfo,
+            GetObjectReader = GetObjectReader,
+            PutObjectReader = PutObjReader,
+        >,
+{
     match read_config_with_metadata_inner(api, &server_config_path(), &ObjectOptions::default(), true, None).await {
-        Ok((raw, _)) => Ok(Some(decode_persisted_server_config(&raw)?.merge())),
+        Ok((raw, info)) => Ok(Some(PersistedServerConfig {
+            config: decode_persisted_server_config(&raw)?.merge(),
+            generation: info.data_dir.filter(|id| !id.is_nil()),
+        })),
         Err(Error::ConfigNotFound) => Ok(None),
         Err(error) => Err(error),
     }
@@ -5921,6 +5950,19 @@ mod tests {
                 .expect("scanner config preserved")
                 .get(SCANNER_CYCLE),
             "61"
+        );
+        let read = super::read_optional_server_config_with_generation(store.clone())
+            .await
+            .expect("read without acquiring the transaction lock")
+            .expect("saved config exists");
+        assert_eq!(read.generation, reloaded.generation());
+        assert!(read.generation.is_some());
+        assert_eq!(
+            read.config
+                .get_value(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("preference")
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE),
+            "decimal"
         );
         assert!(
             !save_server_config_snapshot(store, &reloaded.config, &reloaded)

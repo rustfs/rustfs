@@ -949,8 +949,8 @@ pub(crate) fn read_admin_server_config_snapshot(api: Arc<ECStore>) -> BoxFuture<
 
 pub(crate) fn read_optional_admin_server_config(
     api: Arc<ECStore>,
-) -> BoxFuture<'static, Result<Option<rustfs_config::server_config::Config>>> {
-    Box::pin(async move { ecstore_config::com::read_optional_server_config(api).await })
+) -> BoxFuture<'static, Result<Option<ecstore_config::com::PersistedServerConfig>>> {
+    Box::pin(async move { ecstore_config::com::read_optional_server_config_with_generation(api).await })
 }
 
 pub(crate) fn save_admin_server_config_snapshot<'a>(
