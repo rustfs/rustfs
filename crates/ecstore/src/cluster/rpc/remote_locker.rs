@@ -527,8 +527,11 @@ enum AcquisitionCleanup {
 }
 
 // A single PUT can release several locks together. Keep small bursts on
-// the unary path without taking the queue mutex or yielding to the runtime.
-const DIRECT_UNLOCKS: usize = 3;
+// the unary path. After a burst, collect smaller groups briefly, but
+// leave room for two slow releases and two new callers to run directly.
+const DIRECT_UNLOCKS: usize = 8;
+const BUSY_DIRECT_UNLOCKS: usize = 4;
+const BUSY_UNLOCK_WINDOW: usize = 32;
 const MAX_UNLOCK_BATCH: usize = 32;
 
 type PendingUnlock = (LockId, oneshot::Sender<LockCleanupOutcome>);
@@ -536,7 +539,24 @@ type PendingUnlock = (LockId, oneshot::Sender<LockCleanupOutcome>);
 #[derive(Default)]
 struct UnlockQueue {
     active: AtomicUsize,
+    busy_remaining: AtomicUsize,
     pending: parking_lot::Mutex<Vec<PendingUnlock>>,
+}
+
+impl UnlockQueue {
+    fn should_batch(&self, active: usize) -> bool {
+        if active >= DIRECT_UNLOCKS {
+            self.busy_remaining.store(BUSY_UNLOCK_WINDOW, Ordering::Relaxed);
+            return true;
+        }
+
+        // Count unary calls too, so the lower threshold expires even if
+        // traffic drops. Only the pending mutex protects the queued IDs.
+        self.busy_remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+            .is_ok()
+            && active >= BUSY_DIRECT_UNLOCKS
+    }
 }
 
 struct UnlockAttempt<'a> {
@@ -2472,7 +2492,7 @@ impl LockClient for RemoteClient {
             queue: &self.unlocks,
             collecting: false,
         };
-        if active >= DIRECT_UNLOCKS
+        if self.unlocks.should_batch(active)
             && let Some(outcome) = self.cleanup_busy(lock_id, &mut attempt).await
         {
             return Ok(outcome);
@@ -2721,16 +2741,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unlock_batch_threshold_recovers_after_a_burst() {
+        let queue = UnlockQueue::default();
+        for active in 0..8 {
+            assert!(!queue.should_batch(active));
+        }
+        assert!(queue.should_batch(8));
+        for active in 0..4 {
+            assert!(!queue.should_batch(active));
+        }
+        assert!(queue.should_batch(4));
+
+        // A new burst refreshes the window. Even single unlocks consume it.
+        assert!(queue.should_batch(8));
+        for _ in 1..32 {
+            assert!(!queue.should_batch(0));
+        }
+        assert!(queue.should_batch(4));
+        assert!(!queue.should_batch(4));
+        assert!(!queue.should_batch(7));
+    }
+
     #[tokio::test]
     async fn quiet_unlocks_bypass_the_queue_and_cancelled_collectors_free_waiters() {
         ensure_test_rpc_secret();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pending-handshake peer");
         let client = RemoteClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let other = client.clone();
-        let ids: Vec<_> = (0..DIRECT_UNLOCKS + MAX_UNLOCK_BATCH + 1)
+        let count = DIRECT_UNLOCKS + MAX_UNLOCK_BATCH + 1;
+        let ids: Vec<_> = (0..count + 2)
             .map(|i| LockId::new_unique(&ObjectKey::new("bucket", format!("cleanup-{i}"))))
             .collect();
 
+        let (ids, quiet) = ids.split_at(count);
         // Hold the unary RPCs at the handshake. Poll once per call so the
         // collector cannot start dispatching until all other requests arrive.
         let mut calls = Vec::new();
@@ -2757,6 +2801,15 @@ mod tests {
             assert!(futures::poll!(call).is_pending());
         }
         assert!(client.unlocks.pending.lock().is_empty());
+        // Two slow calls can outlive the burst. The next pair must still
+        // bypass the queue while the lower threshold is active.
+        calls.truncate(2);
+        for id in quiet {
+            let mut call = client.cleanup_grant(id);
+            assert!(futures::poll!(&mut call).is_pending());
+            calls.push(call);
+            assert!(client.unlocks.pending.lock().is_empty());
+        }
         drop(calls);
         assert_eq!(client.unlocks.active.load(Ordering::Relaxed), 0);
         let mut next = client.cleanup_grant(&ids[0]);
@@ -2791,6 +2844,82 @@ mod tests {
         assert!(client.unlocks.pending.lock().is_empty());
         drop(calls);
         assert_eq!(client.unlocks.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rejected_unlock_batch_retries_each_id_once_without_claiming_success() {
+        use http_body_util::BodyExt as _;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tonic_prost::prost::Message as _;
+
+        ensure_test_rpc_secret();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind unlock peer");
+        let addr = format!("http://{}", listener.local_addr().expect("unlock peer address"));
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept unlock peer");
+            let service = service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                let tx = tx.clone();
+                async move {
+                    let batch = request.uri().path().ends_with("/UnLockBatch");
+                    assert!(batch || request.uri().path().ends_with("/UnLock"));
+                    let body = request.into_body().collect().await.expect("unlock payload").to_bytes();
+                    let args = if batch {
+                        BatchGenerallyLockRequest::decode(&body[5..]).expect("batch unlock").args
+                    } else {
+                        vec![GenerallyLockRequest::decode(&body[5..]).expect("unary unlock").args]
+                    };
+                    tx.send((batch, args)).expect("record RPC");
+                    let rejection = tonic::Status::unimplemented("unlock rejected");
+                    Ok::<_, std::convert::Infallible>(rejection.into_http::<tonic::body::Body>())
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+
+        let channel = TonicEndpoint::from_shared(addr.clone())
+            .expect("unlock endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        runtime_sources::cache_test_node_channel(addr.clone(), channel).await;
+        let client = RemoteClient::new(addr.clone());
+        // Exercise both the first large burst and the smaller group immediately afterwards.
+        for direct in [DIRECT_UNLOCKS, BUSY_DIRECT_UNLOCKS] {
+            let ids: Vec<_> = (0..direct + 2)
+                .map(|i| LockId::new_unique(&ObjectKey::new("bucket", format!("fallback-{i}"))))
+                .collect();
+            let results = futures::future::join_all(ids.iter().map(|id| client.cleanup_grant(id))).await;
+            assert!(results.iter().all(Result::is_err));
+            let mut batches = Vec::new();
+            let mut unary = ids.clone();
+            while let Ok((batch, args)) = received.try_recv() {
+                let mut sent = args
+                    .into_iter()
+                    .map(|arg| serde_json::from_str::<LockRequest>(&arg).expect("unlock JSON").lock_id);
+                if batch {
+                    batches.push(sent.collect::<Vec<_>>());
+                } else {
+                    let id = sent.next().expect("unary ID");
+                    let pos = unary
+                        .iter()
+                        .position(|expected| *expected == id)
+                        .expect("unexpected or repeated retry");
+                    unary.swap_remove(pos);
+                }
+            }
+            assert_eq!(batches, [ids[direct..].to_vec()]);
+            assert!(unary.is_empty());
+            assert_eq!(client.unlocks.active.load(Ordering::Relaxed), 0);
+            assert!(client.unlocks.pending.lock().is_empty());
+        }
+        rustfs_protos::evict_failed_connection(&addr).await;
+        server.abort();
+        let _ = server.await;
     }
 
     #[test]
