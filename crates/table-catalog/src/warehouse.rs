@@ -28,6 +28,11 @@ fn normalize_warehouse_object_prefix(object_prefix: &str, max_prefix_depth: Opti
             "table warehouse location contains an invalid path separator".to_string(),
         ));
     }
+    if object_prefix.contains(['*', '?', '[', ']']) {
+        return Err(TableCatalogStoreError::Invalid(
+            "table warehouse location cannot contain wildcard characters".to_string(),
+        ));
+    }
     let mut segment_count = 0;
     for segment in object_prefix.split('/') {
         segment_count += 1;

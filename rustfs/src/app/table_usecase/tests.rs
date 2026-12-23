@@ -14558,6 +14558,106 @@ async fn replace_view_holds_table_bucket_fence_for_warehouse_relocation() {
         .expect("view replacement should succeed");
 }
 
+struct DenyWarehouseLocationAuthorizer {
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl crate::app::table_usecase::publication::TableCommitRequestAuthorizer for DenyWarehouseLocationAuthorizer {
+    fn authorize_s3_actions<'a>(
+        &'a mut self,
+        _bucket: &'a str,
+        _object: &'a str,
+        _actions: &'a [S3Action],
+    ) -> futures::future::BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn authorize_warehouse_location<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        location: &'a str,
+    ) -> futures::future::BoxFuture<'a, S3Result<()>> {
+        let call = format!("{table_bucket}:{location}");
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.lock().expect("authorization calls lock").push(call);
+            Err(rustfs_s3_types::s3_error!(
+                AccessDenied,
+                "view warehouse relocation requires ClaimTableLocation"
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn replace_view_requires_warehouse_location_authorization_for_location_updates() {
+    let store = TestTableCatalogStore::default();
+    let metadata_backend = TestTableCatalogObjectBackend::default();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    let created = create_standard_recent_events_view(&store, &metadata_backend, &namespace).await;
+    let original_location = created.metadata["location"]
+        .as_str()
+        .expect("original view location")
+        .to_owned();
+    let current_metadata_key = table_metadata_location_for_catalog("warehouse", &created.metadata_location)
+        .expect("created metadata location should normalize");
+    let metadata_directory = current_metadata_key
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+        .expect("created metadata key should have a directory");
+    let relocated_location = "s3://warehouse/other-tenant/views";
+    let target_metadata_key = format!("{metadata_directory}/relocated.metadata.json");
+    let mut target_metadata = created.metadata.clone();
+    target_metadata["location"] = serde_json::Value::String(relocated_location.to_string());
+    metadata_backend
+        .put_json("warehouse", &target_metadata_key, target_metadata)
+        .await;
+
+    for request in [
+        serde_json::json!({
+            "requirements": [],
+            "updates": [{"action": "set-location", "location": relocated_location}]
+        }),
+        serde_json::json!({
+            "new-metadata-location": table_metadata_location_for_client("warehouse", &target_metadata_key),
+            "requirements": [],
+            "updates": []
+        }),
+    ] {
+        let request: RestCommitViewRequest = serde_json::from_value(request).expect("replace view request should parse");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let commit_backend = TableCommitObjectBackend::for_authorizer(
+            metadata_backend.clone(),
+            DenyWarehouseLocationAuthorizer {
+                calls: Arc::clone(&calls),
+            },
+        );
+        let result = replace_view_response(&store, &commit_backend, "warehouse", &namespace, "recent_events", request).await;
+        let error = commit_backend
+            .finish(result)
+            .await
+            .expect_err("unauthorized view relocation must fail");
+        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
+        assert!(
+            calls
+                .lock()
+                .expect("authorization calls lock")
+                .iter()
+                .any(|call| call == &format!("warehouse:{relocated_location}")),
+            "view relocation must request ClaimTableLocation for the target location"
+        );
+        let current = store
+            .load_view("warehouse", "analytics", "recent_events")
+            .await
+            .expect("view lookup")
+            .expect("view exists");
+        assert_eq!(
+            current.warehouse_location, original_location,
+            "denied relocation must not change the view"
+        );
+    }
+}
+
 #[tokio::test]
 async fn external_view_metadata_replacement_repairs_legacy_incomplete_metadata() {
     let store = TestTableCatalogStore::default();

@@ -1417,6 +1417,16 @@ fn namespace_write_handlers_bound_request_bodies() {
 }
 
 #[test]
+fn create_view_handler_authorizes_explicit_warehouse_locations() {
+    let src = table_catalog_handler_source();
+    let block = operation_block(&src, "RestCreateViewHandler");
+    assert!(
+        block.contains("authorize_table_warehouse_location_for_principal(&req, &principal, &warehouse, location).await?;"),
+        "RestCreateViewHandler must require ClaimTableLocation for an explicit view location"
+    );
+}
+
+#[test]
 fn table_pointer_write_handlers_install_commit_publication_guard() {
     let src = table_catalog_handler_source();
     for handler in [

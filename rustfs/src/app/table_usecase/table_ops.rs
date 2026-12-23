@@ -571,13 +571,20 @@ where
             (next_metadata_location, next_metadata)
         };
 
+        let target_warehouse_location = metadata_table_location(&next_metadata)?;
+        if target_warehouse_location != current.warehouse_location {
+            metadata_backend
+                .authorize_table_warehouse_location(bucket, target_warehouse_location)
+                .await
+                .map_err(catalog_store_error)?;
+        }
         let expected_metadata_location = request
             .expected_metadata_location
             .as_deref()
             .map(|location| table_metadata_location_for_catalog(bucket, location))
             .transpose()?
             .unwrap_or_else(|| current.metadata_location.clone());
-        let table_bucket_fence_required = metadata_table_location(&next_metadata)? != current.warehouse_location;
+        let table_bucket_fence_required = target_warehouse_location != current.warehouse_location;
 
         let result = store
             .replace_view_with_publication(
