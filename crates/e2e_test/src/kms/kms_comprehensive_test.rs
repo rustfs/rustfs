@@ -32,7 +32,7 @@ async fn test_comprehensive_kms_full_workflow() -> Result<(), Box<dyn std::error
     init_logging();
     info!("🏁 Start the KMS full-featured synthesis test");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 
@@ -47,7 +47,7 @@ async fn test_comprehensive_kms_full_workflow() -> Result<(), Box<dyn std::error
 
     // Phase 2: Test KMS key management APIs
     info!("📋 Phase 2: Test the KMS Key Management API");
-    test_kms_key_management(&kms_env.base_env.url, &kms_env.base_env.access_key, &kms_env.base_env.secret_key).await?;
+    test_kms_key_management(&kms_env.base_env).await?;
 
     // Phase 3: Test all multipart encryption types
     info!("📋 Phase 3: Test all shard upload encryption types");
@@ -100,7 +100,7 @@ async fn test_comprehensive_stress_test() -> Result<(), Box<dyn std::error::Erro
     init_logging();
     info!("💪 Start the KMS stress test");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 
@@ -134,7 +134,7 @@ async fn test_comprehensive_key_isolation() -> Result<(), Box<dyn std::error::Er
     init_logging();
     info!("🔐 Begin the comprehensive test of encryption key isolation");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 
@@ -211,7 +211,7 @@ async fn test_comprehensive_concurrent_operations() -> Result<(), Box<dyn std::e
     init_logging();
     info!("⚡ Started comprehensive testing of concurrent encryption operations");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 
