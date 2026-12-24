@@ -59,6 +59,8 @@ pub(super) async fn authorize(
             | ops::get_v5_buckets_by_bucket_object_entries::NAME
             | ops::get_v5_buckets_by_bucket_quota::NAME
             | ops::get_v5_buckets_by_bucket_quota_stats::NAME
+            | ops::get_v5_buckets_by_bucket_replication::NAME
+            | ops::get_v5_buckets_by_bucket_replication_targets::NAME
             | ops::get_v5_buckets_by_bucket_settings::NAME
             | ops::get_v5_cluster::NAME
             | ops::get_v5_cluster_snapshot::NAME
@@ -361,6 +363,8 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_buckets_by_bucket_object_entries::NAME => Some(ops::get_v5_buckets_by_bucket_object_entries::AUTH),
         ops::get_v5_buckets_by_bucket_quota::NAME => Some(ops::get_v5_buckets_by_bucket_quota::AUTH),
         ops::get_v5_buckets_by_bucket_quota_stats::NAME => Some(ops::get_v5_buckets_by_bucket_quota_stats::AUTH),
+        ops::get_v5_buckets_by_bucket_replication::NAME => Some(ops::get_v5_buckets_by_bucket_replication::AUTH),
+        ops::get_v5_buckets_by_bucket_replication_targets::NAME => Some(ops::get_v5_buckets_by_bucket_replication_targets::AUTH),
         ops::get_v5_buckets_by_bucket_settings::NAME => Some(ops::get_v5_buckets_by_bucket_settings::AUTH),
         ops::patch_v5_buckets_by_bucket_quota::NAME => Some(ops::patch_v5_buckets_by_bucket_quota::AUTH),
         ops::patch_v5_buckets_by_bucket_settings::NAME => Some(ops::patch_v5_buckets_by_bucket_settings::AUTH),
@@ -691,6 +695,37 @@ mod tests {
             request.route_bucket = Some(&bucket);
             request.action = "s3:PutObject";
             assert!(permission(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn v5_bucket_replication_auth_stays_in_the_handler() {
+        use ops::{get_v5_buckets_by_bucket_replication as snapshot, get_v5_buckets_by_bucket_replication_targets as targets};
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("different").unwrap();
+        for (name, auth, allowed_actions) in [
+            (
+                snapshot::NAME,
+                snapshot::AUTH,
+                &["s3:GetReplicationConfiguration", "admin:GetBucketTarget"][..],
+            ),
+            (targets::NAME, targets::AUTH, &["admin:GetBucketTarget"][..]),
+        ] {
+            let mut request = route(name, auth, Some(&bucket));
+            assert_eq!(auth.actions(), allowed_actions);
+            for &action in allowed_actions {
+                request.action = action;
+                assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+            }
+            request.route_bucket = Some(&other);
+            assert!(permission(&request).is_err());
+            request.route_bucket = Some(&bucket);
+            request.action = "s3:PutReplicationConfiguration";
+            assert!(permission(&request).is_err());
+            if name == targets::NAME {
+                request.action = "s3:GetReplicationConfiguration";
+                assert!(permission(&request).is_err());
+            }
         }
     }
 

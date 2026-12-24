@@ -2731,6 +2731,19 @@ impl BucketSettingsSnapshot {
         self.metadata.as_deref()
     }
 
+    /// Decode the replication sections from the same authoritative snapshot used for authorization.
+    /// Raw bytes are retained so callers can distinguish unreadable configurations from absent ones.
+    pub fn with_replication_configs(mut self) -> Self {
+        if let Some(metadata) = self.metadata.as_mut()
+            && (!metadata.replication_config_xml.is_empty() || !metadata.bucket_targets_config_json.is_empty())
+        {
+            let row = Arc::make_mut(metadata);
+            row.replication_config = super::utils::deserialize(&row.replication_config_xml).ok();
+            row.bucket_target_config = serde_json::from_slice(&row.bucket_targets_config_json).ok();
+        }
+        self
+    }
+
     /// Resolve the policy once, only for a request on this exact store and bucket.
     ///
     /// # Errors

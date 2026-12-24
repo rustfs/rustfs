@@ -86,6 +86,8 @@ native_routes!(
     get_v5_buckets_by_bucket_object_entries::GetV5BucketsByBucketObjectEntries,
     get_v5_buckets_by_bucket_quota::GetV5BucketsByBucketQuota,
     get_v5_buckets_by_bucket_quota_stats::GetV5BucketsByBucketQuotaStats,
+    get_v5_buckets_by_bucket_replication::GetV5BucketsByBucketReplication,
+    get_v5_buckets_by_bucket_replication_targets::GetV5BucketsByBucketReplicationTargets,
     get_v5_buckets_by_bucket_settings::GetV5BucketsByBucketSettings,
     get_v5_cluster::GetV5Cluster,
     get_v5_cluster_snapshot::GetV5ClusterSnapshot,

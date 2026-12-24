@@ -281,6 +281,7 @@ impl Operation for GetBucketReplicationV5Handler {
             }
             return Err(s3_error!(AccessDenied));
         }
+        let snapshot = snapshot.with_replication_configs();
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
         let mut output = json!({"name": format!("buckets/{bucket}/replication")});
         let refs = match rule_access {
@@ -333,6 +334,7 @@ impl Operation for ListReplicationTargetsV5Handler {
         let snapshot = BucketSettingsSnapshot::read(store, bucket)
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
+        let snapshot = snapshot.with_replication_configs();
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
         let (targets, next) = page(&req, row, query, target_rows(row)?)?;
         let mut output = json!({"replicationTargets":targets});
