@@ -852,7 +852,11 @@ fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent()
 
         v5_json(get("info-allowed", PATH, "").await, StatusCode::FORBIDDEN);
         v5_json(get(READER, TIERS, "view=BASIC").await, StatusCode::FORBIDDEN);
-        v5_json(get(TIER_READER, TIERS, "view=WITH_STATS").await, StatusCode::BAD_REQUEST);
+        v5_json(get(READER, TIERS, "view=WITH_STATS").await, StatusCode::FORBIDDEN);
+        v5_json(get(TIER_READER, TIERS, "view=UNKNOWN").await, StatusCode::BAD_REQUEST);
+        let stats = v5_json(get(TIER_READER, TIERS, "view=WITH_STATS").await, StatusCode::OK);
+        assert_eq!(stats["tiers"], json!([]));
+        assert!(matches!(stats["statsStatus"]["status"].as_str(), Some("not-accounted" | "unavailable")));
         let empty = v5_json(get(READER, PATH, "").await, StatusCode::OK);
         assert_eq!(empty["sections"]["standard"]["state"], "NOT_CONFIGURED");
         assert_eq!(empty["sections"]["hourly"]["state"], "NOT_CONFIGURED");
@@ -905,6 +909,7 @@ fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent()
         assert_eq!(versions["versioning"], "ENABLED");
 
         let basic = v5_json(get(TIER_READER, TIERS, "view=BASIC").await, StatusCode::OK);
+        assert!(basic.get("statsStatus").is_none());
         let with_tiers = v5_json(get(TIER_READER, PATH, "").await, StatusCode::OK);
         assert_eq!(with_tiers["sections"]["tiers"]["state"], "AVAILABLE");
         assert_eq!(basic["tiers"], with_tiers["tierChoices"]);

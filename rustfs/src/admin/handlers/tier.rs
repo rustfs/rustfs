@@ -15,6 +15,7 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
+use crate::admin::storage_api::NotificationSys;
 use crate::admin::storage_api::runtime_sources::TierConfigMgr;
 use crate::admin::storage_api::s3;
 use crate::admin::storage_api::tier::{
@@ -931,11 +932,11 @@ impl From<TierStats> for TierStatsBody {
 /// absent per-tier accounting means "not accounted", never "zero").
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TierInventoryStatusBody {
-    status: &'static str,
+pub(super) struct TierInventoryStatusBody {
+    pub(super) status: &'static str,
     /// Scanner snapshot time the inventory was taken from, RFC 3339.
     #[serde(skip_serializing_if = "Option::is_none")]
-    updated_at: Option<String>,
+    pub(super) updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
 }
@@ -1033,7 +1034,7 @@ impl Operation for GetTierInfo {
 fn tier_stats_body<'a>(store: Option<Arc<ECStore>>, tier_name: Option<&'a str>) -> BoxFuture<'a, TierStatsBodyV2> {
     Box::pin(async move {
         let (inventory_status, inventory) = tier_inventory(store).await;
-        let activity = cluster_tier_daily_stats().await;
+        let activity = cluster_tier_daily_stats(current_daily_tier_stats(), current_notification_system()).await;
         let tier_types = {
             let tier_config_mgr_handle = current_tier_config_handle();
             let tier_config_mgr = tier_config_mgr_handle.read().await;
@@ -1111,22 +1112,24 @@ fn tier_stats_wants_legacy_format(query: &TierStatsQuery) -> S3Result<bool> {
 /// Without a notification system this process is the whole cluster it can
 /// speak for, so its own ring is reported as a complete single-member result
 /// rather than as a cluster total it cannot prove.
-fn cluster_tier_daily_stats() -> BoxFuture<'static, ClusterTierDailyStats> {
-    Box::pin(async move {
-        let local = current_daily_tier_stats();
-        match current_notification_system() {
-            Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
-            None => ClusterTierDailyStats {
-                stats: local,
-                nodes_reporting: 1,
-                nodes_expected: 1,
-                unavailable_nodes: Vec::new(),
-            },
-        }
-    })
+pub(super) async fn cluster_tier_daily_stats(
+    local: DailyAllTierStats,
+    notification: Option<Arc<NotificationSys>>,
+) -> ClusterTierDailyStats {
+    match notification {
+        Some(notification) => notification.tier_daily_stats(local).await,
+        None => ClusterTierDailyStats {
+            stats: local,
+            nodes_reporting: 1,
+            nodes_expected: 1,
+            unavailable_nodes: Vec::new(),
+        },
+    }
 }
 
-fn tier_inventory(store: Option<Arc<ECStore>>) -> BoxFuture<'static, (TierInventoryStatusBody, HashMap<String, TierStats>)> {
+pub(super) fn tier_inventory(
+    store: Option<Arc<ECStore>>,
+) -> BoxFuture<'static, (TierInventoryStatusBody, HashMap<String, TierStats>)> {
     Box::pin(async move {
         let Some(store) = store else {
             return (
@@ -1177,7 +1180,7 @@ fn tier_inventory(store: Option<Arc<ECStore>>) -> BoxFuture<'static, (TierInvent
     })
 }
 
-fn format_rfc3339(at: OffsetDateTime) -> Option<String> {
+pub(super) fn format_rfc3339(at: OffsetDateTime) -> Option<String> {
     at.format(&time::format_description::well_known::Rfc3339).ok()
 }
 

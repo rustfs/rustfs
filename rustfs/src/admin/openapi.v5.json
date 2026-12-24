@@ -587,7 +587,7 @@
         "/tiers": {
           "get": {
             "operationId": "ListTiers",
-            "description": "List tier names and provider types with admin:ListTier. BASIC is the only supported view.",
+            "description": "List tiers with admin:ListTier. BASIC returns names and providers. WITH_STATS returns display fields and the available statistics for this page. Its substring filter also searches provider and destination bucket. Page tokens are specific to each view.",
             "parameters": [
               {
                 "name": "filter",
@@ -602,7 +602,8 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "BASIC"
+                    "BASIC",
+                    "WITH_STATS"
                   ]
                 }
               },
@@ -624,7 +625,7 @@
             ],
             "responses": {
               "200": {
-                "description": "A page of tier selectors.",
+                "description": "A page of tier selectors or management summaries.",
                 "content": {
                   "application/json": {
                     "schema": {
@@ -2313,16 +2314,54 @@
               "tiers": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/TierChoice"
+                  "$ref": "#/components/schemas/TierListEntry"
                 }
               },
               "nextPageToken": {
                 "type": "string"
+              },
+              "statsStatus": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "nodesReporting", "nodesExpected", "activityComplete"],
+                "properties": {
+                  "status": {"type": "string", "enum": ["accounted", "not-accounted", "unavailable"]},
+                  "sampleTime": {"type": "string", "format": "date-time"},
+                  "nodesReporting": {"type": "integer", "minimum": 0},
+                  "nodesExpected": {"type": "integer", "minimum": 0},
+                  "activityComplete": {"type": "boolean"}
+                }
               }
             },
             "required": [
               "tiers"
             ]
+          },
+          "TierListEntry": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "provider"],
+            "properties": {
+              "name": {"type": "string"},
+              "provider": {"type": "string"},
+              "endpoint": {"type": "string"},
+              "bucket": {"type": "string"},
+              "prefix": {"type": "string"},
+              "region": {"type": "string"},
+              "inventory": {"$ref": "#/components/schemas/TierCounters"},
+              "transitionsLast24h": {"$ref": "#/components/schemas/TierCounters"},
+              "transitionsUpdatedAt": {"type": "string", "format": "date-time"}
+            }
+          },
+          "TierCounters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["totalSize", "numVersions", "numObjects"],
+            "properties": {
+              "totalSize": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+              "numVersions": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+              "numObjects": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+            }
           },
         "BucketNotifications": {
           "type": "object",

@@ -492,7 +492,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));
     }
     if enabled.contains(&"ListTiers") {
-        views.push(json!({"method": "ListTiers", "views": ["BASIC"]}));
+        views.push(json!({"method": "ListTiers", "views": ["BASIC", "WITH_STATS"]}));
     }
     if enabled.contains(&"ListPools") {
         views.push(json!({"method": "ListPools", "views": ["BASIC", "OPERATIONS"]}));
