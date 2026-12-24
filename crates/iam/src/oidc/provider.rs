@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use super::{
-    config::{OidcProviderConfig, OidcProviderValidationResult, SourcedOidcProviderConfig, ensure_oidc_url_transport_security},
+    config::{
+        OidcProviderConfig, OidcProviderValidationResult, SourcedOidcProviderConfig, ensure_oidc_url_transport_security,
+        normalize_config_url, normalize_issuer,
+    },
     transport::{DiscoveryRequest, OidcHttpError, ReqwestHttpClient, oidc_extra_root_certs, oidc_http_error_diagnostics},
 };
 use crate::{EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC};
@@ -326,22 +329,30 @@ impl ProviderRuntime {
             .read()
             .map_err(|e| format!("provider state lock poisoned: {e}"))
             .ok()?;
-        for (id, state) in map.iter() {
-            let provider_issuer = state.metadata.issuer().as_str();
-            let Some((provider_scheme, provider_host, provider_port, provider_path)) = normalize_issuer(provider_issuer) else {
-                continue;
-            };
-
-            if issuer_scheme == provider_scheme
-                && issuer_host == provider_host
-                && issuer_port == provider_port
-                && issuer_path == provider_path
-                && let Some(config) = configs.get(id)
-            {
-                return Some((id.clone(), config.config.clone(), state.clone()));
-            }
-        }
-        None
+        let mut matched: Vec<(&String, &ProviderState)> = map
+            .iter()
+            .filter(|(_, state)| {
+                normalize_issuer(state.metadata.issuer().as_str()).is_some_and(
+                    |(provider_scheme, provider_host, provider_port, provider_path)| {
+                        issuer_scheme == provider_scheme
+                            && issuer_host == provider_host
+                            && issuer_port == provider_port
+                            && issuer_path == provider_path
+                    },
+                )
+            })
+            .filter(|(id, _)| configs.contains_key(*id))
+            .collect();
+        matched.sort_by(|(left, _), (right, _)| {
+            (left.as_str() != "default")
+                .cmp(&(right.as_str() != "default"))
+                .then_with(|| left.cmp(right))
+        });
+        matched.into_iter().next().and_then(|(id, state)| {
+            configs
+                .get(id)
+                .map(|config| (id.clone(), config.config.clone(), state.clone()))
+        })
     }
 
     pub(super) fn get_provider_state(&self, provider_id: &str) -> Result<ProviderState, String> {
@@ -686,57 +697,6 @@ async fn discover_provider_from_config_url(
         metadata: provider_metadata.set_jwks(jwks),
         discovered_at: Instant::now(),
     })
-}
-
-pub(super) fn normalize_issuer(raw: &str) -> Option<(String, String, u16, String)> {
-    let parsed = Url::parse(raw).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
-    }
-
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    let port = parsed.port_or_known_default()?;
-    let normalized_path = {
-        let path = parsed.path().trim_end_matches('/').to_string();
-        if path.is_empty() { "/".to_string() } else { path }
-    };
-
-    Some((parsed.scheme().to_string(), host, port, normalized_path))
-}
-
-pub(super) fn normalize_config_url(config_url: &str) -> Result<String, String> {
-    let config_url = config_url.trim();
-    let url = Url::parse(config_url).map_err(|e| format!("invalid config_url: {e}"))?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(format!("invalid config_url scheme: {}", url.scheme()));
-    }
-    let host = url.host_str().ok_or_else(|| "config_url missing host".to_string())?;
-    let path = url.path();
-
-    // Strip `/.well-known/openid-configuration` (with optional trailing slash) if present.
-    // Everything else is preserved exactly so the issuer URL matches the provider's discovery
-    // document (e.g. Authentik includes a trailing slash, Keycloak does not).
-    let normalized_path = path
-        .strip_suffix('/')
-        .unwrap_or(path)
-        .strip_suffix("/.well-known/openid-configuration")
-        .unwrap_or(if path == "/" { "" } else { path });
-
-    if normalized_path.contains("/.well-known/") {
-        return Err("config_url uses an unsupported .well-known discovery URL".into());
-    }
-
-    let mut issuer = format!("{}://{host}", url.scheme());
-    if let Some(port) = url.port() {
-        issuer.push(':');
-        issuer.push_str(&port.to_string());
-    }
-
-    if !normalized_path.is_empty() {
-        issuer.push_str(normalized_path);
-    }
-
-    Ok(issuer)
 }
 
 pub(super) fn discovery_url_from_config_url(config_url: &str) -> Result<Url, String> {

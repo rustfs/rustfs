@@ -347,14 +347,48 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: CopyObjectWriteInput,
     ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
-        self.execute_copy_object_body(envelope, input)
+        self.execute_copy_object_body(envelope, input, None)
     }
-    #[inline(never)]
-    fn execute_copy_object_body(
+
+    #[cfg(feature = "ftps")]
+    pub(crate) async fn execute_rename_object(
         &self,
+        copy: RequestEnvelope,
+        input: CopyObjectWriteInput,
+        delete: RequestEnvelope,
+    ) -> S3Result<()> {
+        let Some(CopySourceValue::Bucket {
+            bucket,
+            key,
+            version_id: None,
+        }) = &input.copy_source
+        else {
+            return Err(s3_error!(InvalidRequest, "Rename requires a current source object"));
+        };
+        let (bucket, key) = (bucket.clone(), key.clone());
+        let mut observed = None;
+        self.execute_copy_object_body(copy, input, Some(&mut observed)).await?;
+        let source = observed.ok_or_else(|| s3_error!(PreconditionFailed))?;
+        // Release the copy's source reader and bucket fences before acquiring
+        // delete locks. The snapshot is revalidated under the write lock.
+        let owner = self.clone();
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::DeleteObject);
+        run_owned_mutation(async move {
+            owner
+                .execute_delete_object_owned(delete, bucket, key, None, Some(source))
+                .await
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_copy_object_body<'a>(
+        &'a self,
         mut envelope: RequestEnvelope,
         mut input: CopyObjectWriteInput,
-    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        rename_source: Option<&'a mut Option<RenameSource>>,
+    ) -> futures::future::BoxFuture<'a, S3Result<CopyObjectWriteOutput>> {
         async move {
         reject_presigned_put_max_content_length_for_other_operation(
             envelope.headers(),
@@ -560,6 +594,9 @@ impl DefaultObjectUsecase {
         let dst_lock_object = copy_namespace_lock_object(&key, backslash_is_separator);
         let self_copy_lock = cp_src_dst_same
             || (src_bucket == bucket && copy_namespace_lock_object(&src_key, backslash_is_separator) == dst_lock_object);
+        if rename_source.is_some() && self_copy_lock {
+            return Err(s3_error!(InvalidRequest, "Rename requires distinct objects"));
+        }
         let expected_current_version_id = expected_current_version_id(envelope.headers())?;
         if expected_current_version_id.is_some()
             && (!cp_src_dst_same || version_id.is_none() || dest_version_id.is_some() || !dst_opts.versioned)
@@ -746,6 +783,12 @@ impl DefaultObjectUsecase {
         .await?;
 
         let mut src_info = gr.object_info;
+        if let Some(receipt) = rename_source {
+            *receipt = Some(RenameSource {
+                bucket_incarnation: current_source_incarnation_id,
+                snapshot: store.capture_rename_source(&src_info).map_err(ApiError::from)?,
+            });
+        }
 
         // Capture the version actually read from the source before src_info is mutated/consumed
         // below. This is the exact source version copied (issue #4976): the response must echo it

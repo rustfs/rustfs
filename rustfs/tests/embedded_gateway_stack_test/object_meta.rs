@@ -842,6 +842,56 @@ fn the_gateway_stack_swaps_the_tagging_action_for_a_named_version() {
     with_stack(GATEWAY, the_tagging_action_follows_the_named_version);
 }
 
+/// An explicit version selects the versioned ACL action before the handler looks up
+/// the version, so a caller without `s3:GetObjectVersionAcl` cannot tell an existing
+/// historical version from a missing one.
+async fn the_acl_action_follows_the_named_version(server: rustfs::embedded::RustFSServer) {
+    const BUCKET: &str = "object-meta-acl-swap";
+    create_bucket_in_the_store(BUCKET).await;
+    put_object_in_the_store(BUCKET, KEY, HashMap::new()).await;
+    let objects = format!("{BUCKET}/*");
+    let endpoint = server.endpoint();
+    create_user_allowed_on_one_bucket("objectmetaaclunversioned", "s3:GetObjectAcl", &objects).await;
+    create_user_allowed_on_one_bucket("objectmetaaclversioned", "s3:GetObjectVersionAcl", &objects).await;
+    let unversioned = s3_client(&endpoint, "objectmetaaclunversioned", USER_SECRET_KEY);
+    let versioned = s3_client(&endpoint, "objectmetaaclversioned", USER_SECRET_KEY);
+    let read = |client: &Client, version: Option<&str>| {
+        let request = client
+            .get_object_acl()
+            .bucket(BUCKET)
+            .key(KEY)
+            .set_version_id(version.map(str::to_owned));
+        async move { outcome(request.send().await).map_err(|refusal| (refusal.code, refusal.status)) }
+    };
+    let denied = Err((Some("AccessDenied".to_owned()), Some(403)));
+
+    assert_eq!(read(&unversioned, None).await, Ok(()), "the unversioned ACL action without a version");
+    assert_eq!(
+        read(&unversioned, Some("null")).await,
+        denied,
+        "the unversioned ACL action with a version"
+    );
+    assert_eq!(
+        read(&unversioned, Some("00000000-0000-4000-8000-000000000000")).await,
+        denied,
+        "denial must not reveal whether the named version exists"
+    );
+    assert_eq!(read(&versioned, Some("null")).await, Ok(()), "the versioned ACL action with a version");
+    assert_eq!(read(&versioned, None).await, denied, "the versioned ACL action without a version");
+    assert_eq!(
+        read(&versioned, Some("00000000-0000-4000-8000-000000000000")).await,
+        Err((Some("NoSuchVersion".to_owned()), Some(404))),
+        "the authorized versioned ACL read reports a missing version"
+    );
+
+    server.shutdown().await;
+}
+
+#[test]
+fn the_gateway_stack_swaps_the_acl_action_for_a_named_version() {
+    with_stack(GATEWAY, the_acl_action_follows_the_named_version);
+}
+
 /// The gateway rejects boundary keys before consulting the bucket. RustFS serves no torrents,
 /// so a NUL key on GetObjectTorrent retains the release's NoSuchKey response.
 async fn keys_outside_the_floor_are_refused(server: rustfs::embedded::RustFSServer) {

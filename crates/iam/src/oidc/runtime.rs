@@ -14,7 +14,7 @@
 use super::{
     config::{
         OidcConfigQuery, OidcConfigSnapshot, OidcProviderConfig, OidcProviderSummary, OidcSiteReplicationSnapshot,
-        SourcedOidcProviderConfig, load_oidc_config_snapshot,
+        SourcedOidcProviderConfig, load_oidc_config_snapshot, validate_unique_provider_issuers,
     },
     provider::{ProviderRuntime, discover_provider_for_recovery, verify_id_token_claims},
     state::{OidcAuthSession, OidcLogoutSession, OidcStateStore},
@@ -101,6 +101,8 @@ impl OidcSys {
         let mut configs = HashMap::new();
         let mut provider_states = HashMap::new();
         let mut pending_discovery = Vec::new();
+        validate_unique_provider_issuers(parsed_configs.providers())
+            .map_err(|err| format!("invalid OIDC provider configuration: {err}"))?;
 
         for sourced_config in parsed_configs.into_providers() {
             let config = &sourced_config.config;
