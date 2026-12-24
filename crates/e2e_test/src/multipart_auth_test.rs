@@ -1485,6 +1485,7 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .send()
         .await
         .expect_err("plain PUT must be denied");
+    assert_eq!(plain_put.raw_response().map(|response| response.status().as_u16()), Some(403));
     assert_eq!(plain_put.as_service_error().and_then(|error| error.code()), Some("AccessDenied"));
     let plain_start = writer
         .create_multipart_upload()
@@ -1493,6 +1494,7 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .send()
         .await
         .expect_err("plain multipart initiation must be denied");
+    assert_eq!(plain_start.raw_response().map(|response| response.status().as_u16()), Some(403));
     assert_eq!(plain_start.as_service_error().and_then(|error| error.code()), Some("AccessDenied"));
 
     let upload = writer
@@ -1503,7 +1505,12 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .send()
         .await?;
     let upload_id = upload.upload_id().expect("encrypted multipart upload ID");
-    let content = vec![0x42; 6 * 1024 * 1024];
+    // Mark each page so a duplicated or reordered page cannot pass the full readback.
+    let mut content = vec![0x42; 6 * 1024 * 1024];
+    for (index, page) in (0_u64..).zip(content.as_chunks_mut::<4096>().0) {
+        page[..8].copy_from_slice(&index.to_le_bytes());
+    }
+    let content = bytes::Bytes::from(content);
     let part = writer
         .upload_part()
         .bucket(bucket)
@@ -1533,18 +1540,16 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .expect("headerless CompleteMultipartUpload must succeed after AES256 initiation");
     let head = writer.head_object().bucket(bucket).key("encrypted").send().await?;
     assert_eq!(head.server_side_encryption().map(|value| value.as_str()), Some("AES256"));
-    let body = writer
-        .get_object()
-        .bucket(bucket)
-        .key("encrypted")
-        .send()
-        .await?
-        .body
-        .collect()
-        .await?
-        .into_bytes();
-    assert_eq!(body.len(), content.len());
-    assert!(body.as_ref() == content.as_slice(), "writer must read back the original part bytes");
+    let mut body = writer.get_object().bucket(bucket).key("encrypted").send().await?.body;
+    let mut offset = 0;
+    while let Some(chunk) = body.try_next().await? {
+        assert!(
+            content[offset..].starts_with(&chunk),
+            "unexpected multipart data in chunk at offset {offset}"
+        );
+        offset += chunk.len();
+    }
+    assert_eq!(offset, content.len(), "incomplete multipart readback");
     Ok(())
 }
 
