@@ -426,25 +426,42 @@ impl KvStore {
                 }
             }
 
-            let usage = fs.usage(&state.dir)?;
-            let total = usage.total_bytes.max(1) as f64;
-            let mut used = usage.total_bytes.saturating_sub(usage.available_bytes) as f64;
+            let measure = || -> std::io::Result<(f64, f64)> {
+                let usage = fs.usage(&state.dir)?;
+                let used = usage.total_bytes.saturating_sub(usage.available_bytes) as f64;
+                let total = usage.total_bytes.max(1) as f64;
+                // Keep writes gated if eviction or a subsequent measurement fails.
+                if used / total >= policy.watermarks.emergency {
+                    state.full.store(true, Ordering::Release);
+                }
+                Ok((used, total))
+            };
+            let (mut used, mut total) = measure()?;
             if used / total >= policy.watermarks.high {
-                // Empty preallocated spares cost space but hold no cached
-                // entries; release them before dropping live sealed segments.
-                let mut spares = state.spares.lock();
-                while used / total >= policy.watermarks.low {
-                    let Some(spare) = spares.pop() else {
+                // A sparse spare may free no blocks. Close the file before
+                // measuring what was reclaimed, outside the spare pool lock.
+                let spare_count = state.spares.lock().len();
+                for _ in 0..spare_count {
+                    if used / total < policy.watermarks.low {
+                        break;
+                    }
+                    let Some(spare) = state.spares.lock().pop() else {
                         break;
                     };
-                    let _ = std::fs::remove_file(spare.path());
-                    used = (used - self.options.segment_bytes as f64).max(0.0);
+                    match std::fs::remove_file(spare.path()) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                    drop(spare);
+                    (used, total) = measure()?;
                 }
             }
             if used / total >= policy.watermarks.high {
                 let mut candidates: Vec<SegmentStat> =
                     self.segments(drive).into_iter().filter(|segment| segment.sealed).collect();
                 candidates.sort_by_key(|segment| (segment.newest_write_ms, segment.id));
+                let evicted = !candidates.is_empty();
                 for segment in candidates {
                     if used / total < policy.watermarks.low {
                         break;
@@ -453,14 +470,15 @@ impl KvStore {
                     report.capacity_segments += 1;
                     used = (used - self.options.segment_bytes as f64).max(0.0);
                 }
+                // Readers may still own unlinked segments. Use an estimate
+                // for the eviction batch, but real usage for write admission.
+                if evicted {
+                    (used, total) = measure()?;
+                }
             }
             let full = used / total >= policy.watermarks.emergency;
             state.full.store(full, Ordering::Release);
             if full {
-                // Spares hold space a full drive needs; release them.
-                for spare in state.spares.lock().drain(..) {
-                    let _ = std::fs::remove_file(spare.path());
-                }
                 report.full_drives.push(drive);
             }
         }
@@ -1156,12 +1174,14 @@ mod tests {
         let dirs = drives(root.path(), 1);
         let (store, _) = open(&dirs);
         store.put(0, "only", &value(1, 1_000), 1).expect("put");
+        assert_eq!(store.replenish_spares(1).expect("spare"), 1);
         let fs = FakeFs::new();
         let policy = CapacityPolicy::default();
 
-        // Nothing sealed to drop: still at 95% after the pass.
+        // A sparse spare can disappear without freeing any physical blocks.
         fs.set(&dirs[0], 0.95);
         let report = store.evict(&fs, &policy, 10).expect("evict");
+        assert!(store.drives[0].spares.lock().is_empty());
         assert_eq!(report.full_drives, vec![0]);
         assert!(store.is_full(0));
         assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
@@ -1175,6 +1195,40 @@ mod tests {
     }
 
     #[test]
+    fn unlinked_segments_held_by_readers_must_not_reopen_writes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        store.put(0, "only", b"x", 1).expect("put");
+        store.seal_open_segments(2).expect("seal");
+        let reader = store.locate("only").expect("entry");
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.95);
+
+        let report = store.evict(&fs, &CapacityPolicy::default(), 10).expect("evict");
+        assert_eq!(report.capacity_segments, 1);
+        assert!(!reader.segment.path().exists());
+        assert_eq!(report.full_drives, vec![0]);
+        assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
+    }
+
+    #[test]
+    fn failed_spare_removal_keeps_the_emergency_write_gate_closed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        assert_eq!(store.replenish_spares(1).expect("spare"), 1);
+        let path = store.drives[0].spares.lock()[0].path().to_owned();
+        std::fs::remove_file(&path).expect("unlink spare");
+        std::fs::create_dir(&path).expect("block file removal");
+
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.95);
+        assert!(matches!(store.evict(&fs, &CapacityPolicy::default(), 10), Err(KvError::Io(_))));
+        assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
+    }
+
+    #[test]
     fn eviction_releases_spares_before_dropping_live_sealed_segments() {
         let root = tempfile::tempdir().expect("tempdir");
         let dirs = drives(root.path(), 1);
@@ -1182,10 +1236,19 @@ mod tests {
         fill(&store, 6);
         assert_eq!(store.replenish_spares(2).expect("spares"), 2);
         let files_before = std::fs::read_dir(&dirs[0]).expect("read_dir").count();
-        let fs = FakeFs::new();
-        fs.set(&dirs[0], 0.85);
+        // Eight allocated files plus half a segment of unrelated data initially use 85%.
+        struct AllocatedFs;
+        impl FsStats for AllocatedFs {
+            fn usage(&self, dir: &Path) -> std::io::Result<DiskUsage> {
+                let files = u64::try_from(std::fs::read_dir(dir)?.count()).expect("file count fits");
+                Ok(DiskUsage {
+                    total_bytes: 10 * SEGMENT,
+                    available_bytes: (10 - files) * SEGMENT - SEGMENT / 2,
+                })
+            }
+        }
 
-        let report = store.evict(&fs, &CapacityPolicy::default(), 1_000).expect("evict");
+        let report = store.evict(&AllocatedFs, &CapacityPolicy::default(), 1_000).expect("evict");
         assert_eq!(report.capacity_segments, 0);
         assert_eq!(report.keys_removed, 0, "empty spares must be released before live segments");
         assert!(store.contains("s0e0"), "live cached entries remain while spares cover the excess");
