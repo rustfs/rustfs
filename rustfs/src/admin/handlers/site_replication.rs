@@ -8437,12 +8437,26 @@ impl Operation for SRPeerReplicateBucketItemHandler {
     }
 }
 
+fn peer_idp_settings_caller_allowed(is_owner: bool, access_key: &str) -> bool {
+    is_owner || access_key == SITE_REPLICATOR_SERVICE_ACCOUNT
+}
+
+async fn authorize_peer_idp_settings_request(req: &AdminRequest, cred: &rustfs_credentials::Credentials) -> S3Result<()> {
+    let is_owner = req.req_info().is_some_and(|info| info.is_owner);
+    if peer_idp_settings_caller_allowed(is_owner, &cred.access_key) {
+        return Ok(());
+    }
+    validate_site_replication_admin_request(req, AdminAction::ServerInfoAdminAction).await?;
+    Ok(())
+}
+
 pub struct SRPeerGetIDPSettingsHandler {}
 
 #[async_trait::async_trait]
 impl Operation for SRPeerGetIDPSettingsHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
+        authorize_peer_idp_settings_request(&req, &cred).await?;
 
         owned_json_response(StatusCode::OK, &local_idp_settings())
     }
