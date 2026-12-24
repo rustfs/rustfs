@@ -13,9 +13,29 @@
 # limitations under the License.
 
 services:
+  rustfs-decommission-init:
+    image: ${RUSTFS_DOCKER_IMAGE:-rustfs-local:decommission-latest}
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -lc
+      - |
+          set -eu
+          mkdir -p /data /logs
+          chown "${RUSTFS_HOST_UID:-10001}:${RUSTFS_HOST_GID:-10001}" /data /logs
+    volumes:
+      - ./deploy/data/decommission:/data
+      - ./deploy/logs/decommission:/logs
+    restart: "no"
+    networks:
+      - rustfs-decommission-network
+
   rustfs-decommission-latest:
     image: ${RUSTFS_DOCKER_IMAGE:-rustfs-local:decommission-latest}
     user: "${RUSTFS_HOST_UID:-10001}:${RUSTFS_HOST_GID:-10001}"
+    depends_on:
+      rustfs-decommission-init:
+        condition: service_completed_successfully
     entrypoint:
       - /bin/sh
       - -lc

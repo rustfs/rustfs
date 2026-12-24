@@ -47,6 +47,12 @@ for dockerfile in Dockerfile Dockerfile.glibc Dockerfile.source Dockerfile.decom
   fi
 done
 
+compose_file="$ROOT_DIR/docker-compose.decommission.yml"
+assert_contains "$compose_file" "rustfs-decommission-init:"
+assert_contains "$compose_file" 'user: "0:0"'
+assert_contains "$compose_file" "condition: service_completed_successfully"
+assert_contains "$compose_file" "chown \"\${RUSTFS_HOST_UID:-10001}:\${RUSTFS_HOST_GID:-10001}\" /data /logs"
+
 if [ "$(jq -c . "$ROOT_DIR/bootstrap/buckets.json")" != "[]" ]; then
   echo "The bundled default buckets.json must be an empty array" >&2
   exit 1
