@@ -142,6 +142,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v5/users/{user}/mfa", "/v5/users/example/mfa"),
         admin_route(Method::GET, "/v5/serviceAccounts"),
         admin_route_sample(Method::GET, "/v5/serviceAccounts/{service_account}", "/v5/serviceAccounts/example"),
+        admin_route_sample(Method::GET, "/v5/temporaryAccounts/{temporary_account}", "/v5/temporaryAccounts/example"),
         admin_route(Method::GET, "/v5/identityProviders"),
         admin_route_sample(Method::GET, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
         admin_route(Method::GET, "/v5/groups"),
@@ -1074,7 +1075,8 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     for (path, operations) in spec["paths"].as_object().unwrap() {
         let path = path
             .replace("{vectorBucket}", "{vector_bucket}")
-            .replace("{serviceAccount}", "{service_account}");
+            .replace("{serviceAccount}", "{service_account}")
+            .replace("{temporaryAccount}", "{temporary_account}");
         for verb in operations.as_object().unwrap().keys() {
             declared.insert(format!("{}|{base}{path}", verb.to_ascii_uppercase()));
         }
@@ -1098,9 +1100,13 @@ fn v5_openapi_matches_registered_methods_and_paths() {
         let (method, path) = key.split_once('|').unwrap();
         assert!(!router.contains_compatible_route(method.parse().unwrap(), path), "{key}");
     }
-    router.disable_v5_methods(&["GetServiceAccount".into()]).unwrap();
+    router
+        .disable_v5_methods(&["GetServiceAccount".into(), "GetTemporaryAccount".into()])
+        .unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts"));
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/temporaryAccounts/example"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/temporary-account-info"));
 }
 
 #[test]

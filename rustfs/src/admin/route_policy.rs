@@ -244,6 +244,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/temporaryAccounts/{temporary_account}",
+        LIST_TEMPORARY_ACCOUNTS,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
         HttpMethod::Put,
         "/rustfs/admin/v3/add-service-accounts",
         CREATE_SERVICE_ACCOUNT,

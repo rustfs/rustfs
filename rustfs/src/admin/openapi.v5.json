@@ -832,6 +832,22 @@
           }
         }
       },
+    "/temporaryAccounts/{temporaryAccount}": {
+      "get": {
+        "operationId": "GetTemporaryAccount",
+        "description": "Read metadata for one temporary account with admin:ListTemporaryAccounts. The parent is the stored IAM principal identifier, which may identify a federated subject. No token, secret or policy document is returned.",
+        "parameters": [
+          {"name": "temporaryAccount", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized temporary account metadata.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TemporaryAccount"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/account": {
       "get": {
         "operationId": "GetAccount",
@@ -2889,6 +2905,16 @@
           "mode": { "type": "string", "enum": ["GOVERNANCE", "COMPLIANCE"] },
           "retainUntilTime": { "type": "string", "format": "date-time" }
         }
+      },
+      "TemporaryAccount": {
+        "type": "object",
+        "required": ["name", "parent", "expireTime"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^temporaryAccounts/.+$"},
+          "parent": {"type": "string", "minLength": 1, "description": "The stored IAM parent principal identifier."},
+          "expireTime": {"type": "string", "format": "date-time"}
+        },
+        "additionalProperties": false
       },
       "ErrorEnvelope": {
         "type": "object",

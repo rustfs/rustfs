@@ -5789,6 +5789,8 @@ mod tests {
         mod admin_v5_switches;
         #[path = "../admin_v5_targets.rs"]
         mod admin_v5_targets;
+        #[path = "../admin_v5_temporary_accounts.rs"]
+        mod admin_v5_temporary_accounts;
         #[path = "../admin_v5_usage.rs"]
         mod admin_v5_usage;
         #[path = "../admin_v5_user_detail.rs"]

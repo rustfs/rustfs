@@ -103,6 +103,7 @@ mod target_descriptor;
 mod target_directory_v5;
 mod target_lists_v5;
 mod target_read;
+mod temporary_accounts_v5;
 pub mod tier;
 pub mod tls_certificate;
 pub mod tls_debug;

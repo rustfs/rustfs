@@ -1052,7 +1052,8 @@ impl<T> S3Router<T> {
             // Matchit requires the registered parameter names when removing a route.
             let path = path
                 .replace("{vectorBucket}", "{vector_bucket}")
-                .replace("{serviceAccount}", "{service_account}");
+                .replace("{serviceAccount}", "{service_account}")
+                .replace("{temporaryAccount}", "{temporary_account}");
             if !self.table.remove(&verb, &format!("/rustfs/admin/v5{path}")) {
                 return Err(std::io::Error::other(format!("unregistered Admin v5 method {method}")));
             }

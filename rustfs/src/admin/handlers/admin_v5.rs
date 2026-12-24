@@ -27,6 +27,7 @@ use super::{
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
+    temporary_accounts_v5::GetTemporaryAccountV5Handler,
     usage_v5::GetDataUsageV5Handler,
     users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler},
     vector_keys_v5::CheckVectorKeysV5Handler,
@@ -78,6 +79,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/serviceAccounts/{service_account}",
         AdminOperation(&GetServiceAccountV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/temporaryAccounts/{temporary_account}",
+        AdminOperation(&GetTemporaryAccountV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -339,6 +345,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetUserMfa",
         "ListServiceAccounts",
         "GetServiceAccount",
+        "GetTemporaryAccount",
         "ListIdentityProviders",
         "GetIdentityProvider",
         "ListGroups",
