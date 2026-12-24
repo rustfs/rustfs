@@ -114,6 +114,14 @@ pin_project! {
     }
 }
 
+impl<RestBody: From<bytes::Bytes>, GrpcBody> From<bytes::Bytes> for HybridBody<RestBody, GrpcBody> {
+    fn from(bytes: bytes::Bytes) -> Self {
+        Self::Rest {
+            rest_body: RestBody::from(bytes),
+        }
+    }
+}
+
 impl<RestBody, GrpcBody> Default for HybridBody<RestBody, GrpcBody>
 where
     RestBody: Default,

@@ -3361,6 +3361,21 @@ fn test_purge_deleted_bucket_result_tolerates_only_missing_bucket() {
     assert_ne!(*err.code(), S3ErrorCode::NoSuchBucket);
 }
 
+#[tokio::test]
+async fn test_finalize_site_replication_bucket_delete_records_maintenance_change() {
+    let req = crate::admin::operation::test_support::TestRequest::new(
+        Method::PUT,
+        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=sr-deleted&operation=delete-bucket",
+    )
+    .build();
+    let generation_before = rustfs_scanner::scanner_maintenance_generation();
+    finalize_site_replication_bucket_delete("sr-deleted", req.envelope()).await;
+    assert!(
+        rustfs_scanner::scanner_maintenance_generation() > generation_before,
+        "site-replication bucket delete must advance scanner maintenance generation"
+    );
+}
+
 /// C5 red-light: the site-replication devnull drain must accept bodies
 /// beyond the 1MB admin body cap — MinIO's link check streams large
 /// probe bodies and treats a 400 as a broken link.
@@ -3497,6 +3512,30 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
         .await
         .expect("acquire after release must not wait")
         .expect("acquire after release");
+}
+
+/// The 30-second retry drain holds the lifecycle lock for its admission check
+/// at every instant the 600-second reconciler fires. The reconciler must wait
+/// that out; giving up skipped every pass after startup, so IAM and
+/// bucket-metadata changes made while a peer was down never reached it.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
+    let drain = SiteReplicationLifecycleGuard::try_acquire().expect("the retry drain takes the lock first");
+    let mut reconcile = reconcile_site_replication_wiring();
+    assert!(
+        futures::poll!(reconcile.as_mut()).is_pending(),
+        "a held lifecycle lock must delay the heavyweight pass, not cancel it"
+    );
+
+    drop(drain);
+    tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, reconcile)
+        .await
+        .expect("the pass proceeds once the drain released the lock");
+    assert!(
+        SiteReplicationLifecycleGuard::try_acquire().is_some(),
+        "the finished pass released the lock"
+    );
 }
 
 #[derive(Clone)]

@@ -11,7 +11,7 @@ The stack is composed of the following best-in-class open-source components:
 - **Loki** (v3.1.0): A horizontally-scalable, highly-available, multi-tenant log aggregation system.
 - **Tempo** (v2.5.0): A high-volume, minimal dependency distributed tracing backend.
 - **Jaeger** (v1.59.0): Distributed tracing system (configured as a secondary UI/storage).
-- **OpenTelemetry Collector** (v0.104.0): A vendor-agnostic implementation for receiving, processing, and exporting telemetry data.
+- **OpenTelemetry Collector Contrib** receives and exports telemetry. The Compose files use `latest`. If you pin an image, check that its Prometheus exporter supports `resource_constant_labels` and validate the [Collector configuration](otel-collector-config.yaml) before upgrading.
 
 By default, this stack uses Tempo in single-binary mode and does not require Kafka/Redpanda.
 If you want the Kafka-backed HA Tempo path, use `docker-compose-example-for-rustfs.yml` together with `docker-compose-tempo-ha-override.yml`.

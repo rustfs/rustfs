@@ -92,17 +92,84 @@ fn vector_list_error_normalization_rejects_unmodeled_conflicts_and_maps_catalog_
 
 #[test]
 #[serial_test::serial]
-fn vector_bucket_interrupted_delete_retains_identity_until_storage_cleanup_completes() {
+fn vector_bucket_interrupted_delete_preserves_pre_unbind_and_reclaims_post_unbind() {
     run_large_stack_test("vector-bucket-delete-recovery", || async {
-        use crate::table_catalog::{VectorBucketDirectoryPhase, lookup_vector_bucket_directory_entry};
+        use crate::app::bucket_usecase::VectorBucketRecoveryOutcome;
+        use crate::table_catalog::{
+            VectorBucketDirectoryPhase, lookup_pending_vector_bucket_retirement, lookup_vector_bucket_directory_entry,
+        };
         let fixture = Fixture::new().await;
         let store = fixture.app.object_store();
         let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+
+        // 1. Interruption BEFORE single conditional directory unbind preserves the original bucket intact.
+        {
+            let name = format!("interrupted-pre-{}", Uuid::new_v4().simple());
+            create_bucket(&fixture, &name).await;
+            let handle = resolve_handle(&fixture, &name).await;
+            let (paused_rx, _release, pause_state) = one_shot_pause();
+            let expected = handle.clone();
+            let _pause = VectorBucketPauseGuard::install(move |observed, stage| {
+                let state = pause_state.clone();
+                let expected = expected.clone();
+                async move {
+                    if stage == VectorBucketPausePoint::BeforeDirectoryUnbind && observed == expected {
+                        trigger_one_shot_pause(&state).await;
+                    }
+                }
+            });
+            let service = fixture.service.clone();
+            let target = handle.clone();
+            let task = tokio::spawn(async move { service.delete_vector_bucket_for_test(&target).await });
+            tokio::time::timeout(Duration::from_secs(10), paused_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            drop(_pause);
+
+            let dir_entry = lookup_vector_bucket_directory_entry(
+                &backend,
+                handle.account_namespace_id(),
+                handle.region(),
+                handle.public_name(),
+            )
+            .await
+            .unwrap()
+            .expect("Committed directory entry must remain intact before unbind");
+            assert_eq!(dir_entry.record.phase, VectorBucketDirectoryPhase::Committed);
+            assert_eq!(dir_entry.bucket_handle(), &handle);
+            let staged = lookup_pending_vector_bucket_retirement(&backend, &handle)
+                .await
+                .unwrap()
+                .expect("staged pending retirement record exists before reconciliation");
+            let id = handle.storage_bucket_id().as_str();
+            assert!(store.get_bucket_metadata_from_disk(id).await.is_ok());
+
+            let buckets = fixture.service.buckets();
+            assert_eq!(
+                buckets.recover_pending_vector_bucket_retirement(&staged, None).await.unwrap(),
+                VectorBucketRecoveryOutcome::CleanedUp
+            );
+            assert!(
+                lookup_pending_vector_bucket_retirement(&backend, &handle)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(resolve_handle(&fixture, &name).await, handle);
+            assert!(store.get_bucket_metadata_from_disk(id).await.is_ok());
+        }
+
+        // 2. Interruption AFTER conditional directory unbind (`AfterDeletePreparation`) and
+        //    AFTER physical volume cleanup (`AfterPhysicalDelete`) both allow immediate same-name
+        //    recreation and complete physical reclamation of the retired handle.
         for boundary in [
             VectorBucketPausePoint::AfterDeletePreparation,
             VectorBucketPausePoint::AfterPhysicalDelete,
         ] {
-            let name = format!("interrupted-{}", Uuid::new_v4().simple());
+            let name = format!("interrupted-post-{}", Uuid::new_v4().simple());
             create_bucket(&fixture, &name).await;
             let handle = resolve_handle(&fixture, &name).await;
             let (paused_rx, _release, pause_state) = one_shot_pause();
@@ -118,38 +185,90 @@ fn vector_bucket_interrupted_delete_retains_identity_until_storage_cleanup_compl
             });
             let service = fixture.service.clone();
             let target = handle.clone();
-            let task = tokio::spawn(async move { service.delete_vector_bucket_for_test(&target).await });
-            tokio::time::timeout(Duration::from_secs(10), paused_rx)
-                .await
-                .unwrap()
-                .unwrap();
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
-            let lookup = || {
+            if boundary == VectorBucketPausePoint::AfterDeletePreparation {
+                let task = tokio::spawn(async move { service.delete_vector_bucket_for_test(&target).await });
+                tokio::time::timeout(Duration::from_secs(10), paused_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                service.delete_vector_bucket_for_test(&target).await.unwrap();
+                let pending = lookup_pending_vector_bucket_retirement(&backend, &handle)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let task = tokio::spawn(async move {
+                    service
+                        .buckets()
+                        .recover_pending_vector_bucket_retirement(&pending, None)
+                        .await
+                });
+                tokio::time::timeout(Duration::from_secs(10), paused_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            drop(_pause);
+
+            assert!(
                 lookup_vector_bucket_directory_entry(
                     &backend,
                     handle.account_namespace_id(),
                     handle.region(),
                     handle.public_name(),
                 )
-            };
-            let pending = lookup().await.unwrap().unwrap();
-            assert_eq!(pending.record.phase, VectorBucketDirectoryPhase::Deleting);
-            assert_eq!(pending.bucket_handle(), &handle);
+                .await
+                .unwrap()
+                .is_none()
+            );
+            let pending = lookup_pending_vector_bucket_retirement(&backend, &handle)
+                .await
+                .unwrap()
+                .expect("pending retirement record remains until finalized");
             let id = handle.storage_bucket_id().as_str();
             assert_eq!(
                 store.get_bucket_metadata_from_disk(id).await.is_ok(),
                 boundary == VectorBucketPausePoint::AfterDeletePreparation
             );
-            let buckets = fixture.service.buckets();
-            buckets.recover_vector_bucket_reservation(&pending, false).await.unwrap();
-            assert!(lookup().await.unwrap().is_none());
-            assert!(matches!(store.get_bucket_metadata_from_disk(id).await, Err(StorageError::ConfigNotFound)));
+
+            // Immediate same-name CreateVectorBucket succeeds BEFORE background physical cleanup finishes!
             create_bucket(&fixture, &name).await;
             let replacement = resolve_handle(&fixture, &name).await;
             assert_ne!(replacement.storage_bucket_id(), handle.storage_bucket_id());
-            assert!(buckets.recover_vector_bucket_reservation(&pending, false).await.is_err());
+            assert_ne!(replacement.incarnation(), handle.incarnation());
+
+            let buckets = fixture.service.buckets();
+            assert_eq!(
+                buckets
+                    .recover_pending_vector_bucket_retirement(&pending, None)
+                    .await
+                    .unwrap(),
+                VectorBucketRecoveryOutcome::CleanedUp
+            );
+            assert!(
+                lookup_pending_vector_bucket_retirement(&backend, &handle)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(store.get_bucket_metadata_from_disk(id).await, Err(StorageError::ConfigNotFound)));
+            assert!(
+                store
+                    .is_bucket_incarnation_retired(id, handle.incarnation().as_uuid())
+                    .await
+                    .unwrap()
+            );
             assert_eq!(resolve_handle(&fixture, &name).await, replacement);
+            assert!(
+                store
+                    .get_bucket_metadata_from_disk(replacement.storage_bucket_id().as_str())
+                    .await
+                    .is_ok()
+            );
         }
     });
 }
@@ -898,5 +1017,132 @@ fn vector_list_indexes_handles_concurrent_delete_recreate_lookahead_parent_delet
             .expect("ephemeral ListIndexes task")
             .expect_err("deleted parent Vector bucket must fail ListIndexes with 404");
         assert_eq!(parent_err.code(), ErrorCode::NotFound);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_concurrent_create_index_and_delete_bucket_never_leave_orphan_index_in_unbound_bucket() {
+    run_large_stack_test("vector-create-index-vs-delete-bucket-mutual-exclusion", || async {
+        use crate::app::bucket_usecase::VectorBucketRecoveryOutcome;
+        use crate::table_catalog::{lookup_pending_vector_bucket_retirement, lookup_vector_bucket_directory_entry};
+
+        let fixture = Fixture::new().await;
+        let store = fixture.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+
+        for round in 0..8 {
+            let bucket = format!("race-ci-del-{round}-{}", Uuid::new_v4().simple());
+            create_bucket(&fixture, &bucket).await;
+            let handle = resolve_handle(&fixture, &bucket).await;
+
+            let create_req = Request::CreateIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": bucket,
+                    "indexName": "race.index",
+                    "dataType": "float32",
+                    "dimension": 2,
+                    "distanceMetric": "euclidean"
+                }))
+                .unwrap(),
+            );
+            let del_req = delete_request(&bucket);
+
+            // Pre-admit both requests while the bucket is Committed, then race execution concurrently
+            // across the physical bucket lifecycle lock!
+            let admitted_create = fixture.service.admit(fixture.verified(create_req.clone())).await.unwrap();
+            let admitted_del = fixture.service.admit(fixture.verified(del_req.clone())).await.unwrap();
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let svc_create = fixture.service.clone();
+            let b_create = barrier.clone();
+            let create_task = tokio::spawn(async move {
+                b_create.wait().await;
+                svc_create.execute_authorized(admitted_create, create_req).await
+            });
+
+            let svc_del = fixture.service.clone();
+            let b_del = barrier.clone();
+            let del_task = tokio::spawn(async move {
+                b_del.wait().await;
+                svc_del.execute_authorized(admitted_del, del_req).await
+            });
+
+            let (create_res, del_res) =
+                tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(create_task, del_task) })
+                    .await
+                    .expect("concurrent CreateIndex vs DeleteVectorBucket completes within timeout");
+            let create_res = create_res.unwrap();
+            let del_res = del_res.unwrap();
+
+            match (create_res, del_res) {
+                (Ok(Response::CreateIndex(_)), Err(del_err)) => {
+                    // CreateIndex won the lifecycle lock: DeleteVectorBucket must fail closed with 409 ConflictException
+                    // and keep the bucket + index intact!
+                    assert_eq!(del_err.code(), ErrorCode::Conflict, "round {round}: {del_err:?}");
+                    assert_eq!(resolve_handle(&fixture, &bucket).await, handle);
+                    assert!(
+                        lookup_pending_vector_bucket_retirement(&backend, &handle)
+                            .await
+                            .unwrap()
+                            .is_none(),
+                        "round {round}: rejected DeleteVectorBucket must not leave a pending retirement record"
+                    );
+                    let got_idx = fixture
+                        .execute(Request::GetIndex(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket,
+                                "indexName": "race.index"
+                            }))
+                            .unwrap(),
+                        ))
+                        .await
+                        .expect("winning CreateIndex remains readable");
+                    assert!(matches!(got_idx, Response::GetIndex(_)));
+                }
+                (Err(create_err), Ok(Response::DeleteVectorBucket(_))) => {
+                    // DeleteVectorBucket won the lifecycle lock: CreateIndex must fail with 404 NotFoundException
+                    // and NEVER write an orphan active index or create-intent into the unbound bucket!
+                    assert_eq!(create_err.code(), ErrorCode::NotFound, "round {round}: {create_err:?}");
+                    assert!(
+                        lookup_vector_bucket_directory_entry(
+                            &backend,
+                            handle.account_namespace_id(),
+                            handle.region(),
+                            handle.public_name(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                    );
+                    let pending = lookup_pending_vector_bucket_retirement(&backend, &handle)
+                        .await
+                        .unwrap()
+                        .expect("winning DeleteVectorBucket persists pending retirement record");
+                    let cat = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), handle.clone())
+                        .await
+                        .unwrap();
+                    let check_guard = fixture.service.buckets().acquire_bucket_handle_guard(&handle).await.unwrap();
+                    let deleted_in_unbound = cat
+                        .ensure_no_active_vector_indexes(&handle, Arc::new(check_guard))
+                        .await
+                        .expect("unbound bucket must have zero active indexes or unfinished create-intents");
+                    assert!(
+                        deleted_in_unbound.is_empty(),
+                        "round {round}: unbound bucket must have zero index resources, found {deleted_in_unbound:?}"
+                    );
+                    assert_eq!(
+                        fixture
+                            .service
+                            .buckets()
+                            .recover_pending_vector_bucket_retirement(&pending, None)
+                            .await
+                            .unwrap(),
+                        VectorBucketRecoveryOutcome::CleanedUp
+                    );
+                }
+                other => panic!("round {round}: unexpected concurrent CreateIndex vs DeleteVectorBucket outcome: {other:?}"),
+            }
+        }
     });
 }

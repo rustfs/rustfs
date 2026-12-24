@@ -75,6 +75,21 @@ impl<T> ReplicationObjectIO for T where
 {
 }
 
+/// The complete version history of one source key.
+#[async_trait::async_trait]
+pub trait ReplicationVersionHistory: Send + Sync {
+    /// Every version of `object`, including those with a pending purge. An
+    /// error means the history could not be read in full.
+    async fn object_version_history(&self, bucket: &str, object: &str) -> Result<Vec<ObjectInfo>, Error>;
+}
+
+#[async_trait::async_trait]
+impl ReplicationVersionHistory for ReplicationObjectStore {
+    async fn object_version_history(&self, bucket: &str, object: &str) -> Result<Vec<ObjectInfo>, Error> {
+        self.read_replication_version_history(bucket, object).await
+    }
+}
+
 pub trait ReplicationStorage:
     ObjectIO<
         Error = Error,
@@ -100,6 +115,7 @@ pub trait ReplicationStorage:
         WalkCancellation = CancellationToken,
         WalkResultSender = tokio::sync::mpsc::Sender<ObjectInfoOrErr>,
     > + StorageNamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
+    + ReplicationVersionHistory
 {
 }
 
@@ -155,5 +171,6 @@ impl<T> ReplicationStorage for T where
             WalkCancellation = CancellationToken,
             WalkResultSender = tokio::sync::mpsc::Sender<ObjectInfoOrErr>,
         > + StorageNamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
+        + ReplicationVersionHistory
 {
 }

@@ -49,6 +49,13 @@ impl ObjectMutationHook for ObjectDataCacheMutationHook {
             .invalidate_object(bucket, object, ObjectDataCacheInvalidationReason::AfterLifecycleExpiry)
             .await;
     }
+
+    async fn after_bucket_delete(&self, bucket: &str) {
+        let _ = self
+            .adapter
+            .invalidate_bucket(bucket, ObjectDataCacheInvalidationReason::AfterBucketDelete)
+            .await;
+    }
 }
 
 #[cfg(test)]
@@ -95,6 +102,23 @@ mod tests {
             adapter: Arc::clone(&adapter),
         };
         hook.after_object_mutation("b", "k").await;
+
+        assert!(matches!(adapter.lookup_body(&plan).await, ObjectDataCacheLookup::Miss));
+    }
+
+    #[tokio::test]
+    async fn mutation_hook_invalidates_cached_bucket_on_delete() {
+        let adapter = fill_enabled_adapter();
+        let plan = adapter.plan_get(request("b", "k"));
+        assert_eq!(
+            adapter.fill_body(&plan, Bytes::from_static(b"hello")).await,
+            ObjectDataCacheFillResult::Inserted
+        );
+
+        let hook = ObjectDataCacheMutationHook {
+            adapter: Arc::clone(&adapter),
+        };
+        hook.after_bucket_delete("b").await;
 
         assert!(matches!(adapter.lookup_body(&plan).await, ObjectDataCacheLookup::Miss));
     }

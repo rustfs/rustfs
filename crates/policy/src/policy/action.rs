@@ -736,7 +736,8 @@ impl AdminAction {
     pub(crate) fn is_table_resource_scoped(&self) -> bool {
         matches!(
             self,
-            AdminAction::GetTableBucketAction
+            AdminAction::GetTableCatalogAction
+                | AdminAction::GetTableBucketAction
                 | AdminAction::SetTableBucketAction
                 | AdminAction::MigrateTableCatalogAction
                 | AdminAction::GetTableNamespaceAction
@@ -1250,6 +1251,9 @@ mod tests {
         assert_eq!(migrate_action, AdminAction::MigrateTableCatalogAction);
         assert!(get_action.is_valid());
         assert!(migrate_action.is_valid());
+        assert!(get_action.is_table_resource_scoped());
+        assert!(get_action.is_resource_scoped());
+        assert!(migrate_action.is_table_resource_scoped());
     }
 
     #[test]

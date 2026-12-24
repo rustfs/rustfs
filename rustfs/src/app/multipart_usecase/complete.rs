@@ -233,6 +233,7 @@ struct CompletionUpload {
     bucket: String,
     key: String,
     user_defined: Option<HashMap<String, String>>,
+    recorded_completion: bool,
 }
 
 impl RecordedUpload for CompletionUpload {
@@ -399,41 +400,6 @@ impl DefaultMultipartUsecase {
             validate_table_catalog_object_mutation(&bucket, &key).await?;
         }
 
-        if !origin.is_managed() && (if_match.is_some() || if_none_match.is_some()) {
-            let Some(store) = self.object_store() else {
-                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-            };
-
-            match store.get_object_info(&bucket, &key, &ObjectOptions::default()).boxed().await {
-                Ok(info) => {
-                    if info.delete_marker {
-                        if if_match.is_some() {
-                            return Err(ApiError::from(StorageError::ObjectNotFound(bucket.clone(), key.clone())).into());
-                        }
-                    } else {
-                        if let Some(condition) = if_match.as_deref()
-                            && !if_match_admits(condition, info.etag.as_deref())
-                        {
-                            return Err(s3_error!(PreconditionFailed));
-                        }
-                        // The request guard permits only the wildcard here.
-                        if if_none_match.is_some() {
-                            return Err(s3_error!(PreconditionFailed));
-                        }
-                    }
-                }
-                Err(err) => {
-                    if !is_err_object_not_found(&err) && !is_err_version_not_found(&err) {
-                        return Err(ApiError::from(err).into());
-                    }
-
-                    if if_match.is_some() && (is_err_object_not_found(&err) || is_err_version_not_found(&err)) {
-                        return Err(ApiError::from(err).into());
-                    }
-                }
-            }
-        }
-
         let Some(multipart_upload) = multipart_upload else { return Err(s3_error!(InvalidPart)) };
         if multipart_upload.parts.is_empty() {
             return Err(S3Error::with_message(
@@ -489,11 +455,16 @@ impl DefaultMultipartUsecase {
                 .await
                 .map_err(multipart_upload_api_error)?;
             Ok::<_, S3Error>(match binding {
-                Some(binding) => Some(CompletionUpload {
-                    bucket: binding.bucket().to_owned(),
-                    key: binding.object().to_owned(),
-                    user_defined: binding.active_info().map(|info| info.user_defined.clone()),
-                }),
+                Some(binding) => {
+                    let user_defined = binding.active_info().map(|info| info.user_defined.clone());
+                    let recorded_completion = user_defined.is_none();
+                    Some(CompletionUpload {
+                        bucket: binding.bucket().to_owned(),
+                        key: binding.object().to_owned(),
+                        user_defined,
+                        recorded_completion,
+                    })
+                }
                 None => {
                     // Preserve quota and object-lock refusal order without claiming ownership.
                     // Final storage completion still resolves and checks the original request.
@@ -503,10 +474,10 @@ impl DefaultMultipartUsecase {
             })
         })
         .await?;
-        let (upload_id, upload_user_defined) = match resolved {
-            Ok((id, upload)) => (id.id().to_owned(), upload.user_defined),
+        let (upload_id, upload_user_defined, recorded_completion) = match resolved {
+            Ok((id, upload)) => (id.id().to_owned(), upload.user_defined, upload.recorded_completion),
             Err(_) => match absent_upload_id {
-                Some(id) => (id, None),
+                Some(id) => (id, None, false),
                 None => {
                     return Err(S3Error::with_message(
                         S3ErrorCode::NoSuchUpload,
@@ -515,6 +486,74 @@ impl DefaultMultipartUsecase {
                 }
             },
         };
+
+        let effective_if_match = if_match.or_else(|| {
+            opts.http_preconditions
+                .as_ref()
+                .and_then(|preconditions| preconditions.if_match_value().map(str::to_owned))
+        });
+        let effective_if_none_match = if_none_match.or_else(|| {
+            opts.http_preconditions
+                .as_ref()
+                .and_then(|preconditions| preconditions.if_none_match_value().map(str::to_owned))
+        });
+        if recorded_completion {
+            // Replaying an already-completed multipart upload must reach storage's
+            // idempotent replay path rather than tripping If-None-Match/If-Match on
+            // the object this upload itself already published.
+            opts.http_preconditions = None;
+        } else if !origin.is_managed() && (effective_if_match.is_some() || effective_if_none_match.is_some()) {
+            let mut commit_if_match = effective_if_match.clone();
+            match store.get_object_info(&bucket, &key, &ObjectOptions::default()).boxed().await {
+                Ok(info) => {
+                    if info.delete_marker {
+                        if effective_if_match.is_some() {
+                            return Err(ApiError::from(StorageError::ObjectNotFound(bucket.clone(), key.clone())).into());
+                        }
+                    } else {
+                        if let Some(condition) = effective_if_match.as_deref() {
+                            let response_etag = crate::storage::sse::read_response_etag(
+                                &bucket,
+                                &key,
+                                &info.user_defined,
+                                info.etag.as_deref(),
+                            )
+                            .await
+                            .or_else(|| info.etag.clone());
+                            if !if_match_admits(condition, response_etag.as_deref()) {
+                                return Err(s3_error!(PreconditionFailed));
+                            }
+                            if condition.trim() != "*" {
+                                // Forward the matched object's stored ETag so storage's atomic
+                                // write-lock check succeeds for KMS-sealed ETags while still
+                                // rejecting concurrent overwrites.
+                                commit_if_match = info.etag.clone();
+                            }
+                        }
+                        // The request guard permits only the wildcard here.
+                        if effective_if_none_match.is_some() {
+                            return Err(s3_error!(PreconditionFailed));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !is_err_object_not_found(&err) && !is_err_version_not_found(&err) {
+                        return Err(ApiError::from(err).into());
+                    }
+
+                    if effective_if_match.is_some() && (is_err_object_not_found(&err) || is_err_version_not_found(&err)) {
+                        return Err(ApiError::from(err).into());
+                    }
+                }
+            }
+            let preconditions = opts.http_preconditions.get_or_insert_with(Default::default);
+            if commit_if_match.is_some() {
+                preconditions.if_match = commit_if_match;
+            }
+            if effective_if_none_match.is_some() {
+                preconditions.if_none_match = effective_if_none_match;
+            }
+        }
 
         let completion_principal = origin.principal(&envelope);
         let completion_authorization = multipart_completion_authorization(
@@ -644,7 +683,7 @@ impl DefaultMultipartUsecase {
             };
 
         let requested_part_number = opts.part_number.unwrap_or(0);
-        let complete_commit = spawn_traced_join({
+        let complete_commit = spawn_detached_mutation_owner({
             let store = Arc::clone(&store);
             let bucket = bucket.clone();
             let key = key.clone();
@@ -2623,5 +2662,89 @@ mod tests {
             .await
             .expect("matching replay");
         assert_eq!(replayed.e_tag, output.e_tag);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn conditional_complete_multipart_replays_idempotently_and_validates_parts_before_preconditions() {
+        crate::app::gating_test_env::run_large_stack_test("conditional-mpu-replay-and-parts", || async {
+            let (store, bucket) = crate::app::gating_test_env::durable_quota_test_bucket("cond-mpu-replay", 16_384).await;
+            let key = "conditional-replay-key";
+            let usecase = DefaultMultipartUsecase::from_global();
+
+            let created = usecase
+                .execute_create_multipart_upload(
+                    completion_with_header(http::header::IF_NONE_MATCH, HeaderValue::from_static("*")),
+                    super::super::CreateMultipartUploadFields {
+                        bucket: bucket.clone(),
+                        key: key.to_owned(),
+                        metadata: None,
+                        tagging: None,
+                        storage_class: None,
+                        server_side_encryption: None,
+                        sse_customer_algorithm: None,
+                        sse_customer_key: None,
+                        sse_customer_key_md5: None,
+                        ssekms_key_id: None,
+                        bucket_key_enabled: None,
+                        object_lock_legal_hold_status: None,
+                        object_lock_mode: None,
+                        object_lock_retain_until_date: None,
+                    },
+                    None,
+                )
+                .await
+                .expect("create conditional upload");
+            let upload_id = created.upload_id;
+            let mut reader = PutObjReader::from_vec(b"idempotent-body".to_vec());
+            let part1 = store
+                .put_object_part(&bucket, key, &upload_id, 1, &mut reader, &ObjectOptions::default())
+                .await
+                .expect("stage part 1");
+
+            let make_input = || {
+                let mut input = completion_input(&bucket, key, &upload_id, vec![completion_part(1, part1.etag.as_deref())]);
+                input.if_none_match = Some("*".to_owned());
+                input
+            };
+
+            let first = usecase
+                .execute_complete_multipart_upload(
+                    completion_with_header(http::header::IF_NONE_MATCH, HeaderValue::from_static("*")),
+                    make_input(),
+                )
+                .await
+                .expect("first conditional complete must succeed");
+
+            // Invalid part list must be rejected before If-None-Match: * precondition check.
+            let mut bad_parts = completion_input(
+                &bucket,
+                key,
+                &upload_id,
+                vec![
+                    completion_part(2, part1.etag.as_deref()),
+                    completion_part(1, part1.etag.as_deref()),
+                ],
+            );
+            bad_parts.if_none_match = Some("*".to_owned());
+            let bad_err = usecase
+                .execute_complete_multipart_upload(
+                    completion_with_header(http::header::IF_NONE_MATCH, HeaderValue::from_static("*")),
+                    bad_parts,
+                )
+                .await
+                .expect_err("unordered parts must fail with InvalidPartOrder before 412");
+            assert_eq!(bad_err.code(), &S3ErrorCode::InvalidPartOrder);
+
+            // Idempotent retry of the same completed upload with If-None-Match: * must succeed with replay.
+            let replayed = usecase
+                .execute_complete_multipart_upload(
+                    completion_with_header(http::header::IF_NONE_MATCH, HeaderValue::from_static("*")),
+                    make_input(),
+                )
+                .await
+                .expect("idempotent retry of completed conditional upload must replay instead of 412");
+            assert_eq!(replayed.e_tag, first.e_tag);
+        });
     }
 }

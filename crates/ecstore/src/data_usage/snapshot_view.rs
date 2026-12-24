@@ -20,12 +20,15 @@ pub struct ObservedBucketUsage {
 }
 
 impl ObservedBucketUsage {
+    /// Oldest contributing source completion time in Unix milliseconds, when representable and non-zero.
+    pub fn completed_at_millis(&self) -> Option<u64> {
+        let completed_at = u64::try_from(self.completed_at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        (completed_at > 0 && self.sources > 0).then_some(completed_at)
+    }
+
     /// Show the verified observation as completed scan progress without replacing totals.
     pub fn scan_progress(&self) -> Option<BucketScanProgress> {
-        let updated_at = u64::try_from(self.completed_at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
-        if updated_at == 0 || self.sources == 0 {
-            return None;
-        }
+        let updated_at = self.completed_at_millis()?;
         Some(BucketScanProgress {
             stage: rustfs_data_usage::BucketScanStage::Completed,
             updated_at,
@@ -119,7 +122,7 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     // Check initial eligibility on unfiltered durable history. A timed-out or
     // unauthorized identity must never turn an existing row into a first scan.
     let mut initial_scan_progress = if history_available && initial_snapshot_available(&raw, source) {
-        scan_progress::load_initial_bucket_scan_progress(store.clone(), buckets, &raw).await
+        scan_progress::load_initial_bucket_scan_progress(store.clone(), buckets, &raw, &incarnations).await
     } else {
         HashMap::new()
     };

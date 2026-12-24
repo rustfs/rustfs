@@ -267,6 +267,23 @@ for silent in ${REAL_SPLIT_FILES[@]+"${REAL_SPLIT_FILES[@]}"}; do
   expect_silent "$ARCH_OUT" "$silent:" "architecture rules over real split code"
 done
 
+# Root startup facades must route storage helpers through rustfs/src/storage_api.rs.
+ROOT_PROBE="rustfs/src/startup_shutdown_probe.rs"
+printf 'use crate::storage::helper::spawn_delivery;\n' >"$FX/$ROOT_PROBE"
+ROOT_ARCH_OUT="$FX/.root-arch.out"
+if (cd "$FX" && ./scripts/check_architecture_migration_rules.sh) >"$ROOT_ARCH_OUT" 2>&1; then
+  fail "architecture rules passed over a root startup storage facade bypass"
+fi
+expect_reported "$ROOT_ARCH_OUT" "$ROOT_PROBE:1:" "RustFS root/server/startup storage facades must stay behind rustfs/src/storage_api.rs" "root startup storage facade bypass"
+printf 'use crate::storage_api::startup::shutdown::drain_background_deliveries;\n' >"$FX/$ROOT_PROBE"
+ROOT_ARCH_OK_OUT="$FX/.root-arch-ok.out"
+(cd "$FX" && ./scripts/check_architecture_migration_rules.sh) >"$ROOT_ARCH_OK_OUT" 2>&1 || true
+if ! grep -q "Architecture migration rule failed" "$ROOT_ARCH_OK_OUT"; then
+  fail "architecture rules did not report the existing planted violations: $(tail -3 "$ROOT_ARCH_OK_OUT")"
+fi
+expect_silent "$ROOT_ARCH_OK_OUT" "$ROOT_PROBE:" "storage_api-routed root startup helper must not be reported by architecture rules"
+rm -f "$FX/$ROOT_PROBE"
+
 # --- layer dependencies ------------------------------------------------------
 # Protocol edges may call the app; app code cannot call either public client path.
 mkdir -p "$FX/rustfs/src/protocols/client"

@@ -32,10 +32,13 @@ pub(crate) use rustfs_ecstore::api::error::{
 use rustfs_ecstore::api::notification::get_global_notification_sys;
 pub(crate) use rustfs_ecstore::api::object::{
     PreparedGetObjectReader as SwiftPreparedGetObjectReader, WriteCommitGuard as SwiftWriteCommitGuard,
-    WriteCompletion as SwiftWriteCompletion,
+    WriteCompletion as SwiftWriteCompletion, notify_bucket_delete as notify_swift_bucket_delete,
 };
 pub(crate) use rustfs_ecstore::api::rio::{WriteEncryption as SwiftWriteEncryption, WritePlan as SwiftWritePlan};
-pub(crate) use rustfs_ecstore::api::runtime::object_store_handle as resolve_swift_object_store_handle;
+pub(crate) use rustfs_ecstore::api::runtime::{
+    notify_scanner_maintenance_change as notify_swift_scanner_maintenance_change,
+    object_store_handle as resolve_swift_object_store_handle,
+};
 use rustfs_ecstore::api::storage::ECStore as SwiftStore;
 use rustfs_gateway_types::cors_tagging::{PersistedTag as Tag, PersistedTagging as Tagging};
 pub(crate) use rustfs_gateway_types::persistence::PersistedBucketEncryptionConfiguration as SwiftBucketEncryptionConfig;
@@ -212,6 +215,29 @@ where
     Ok(())
 }
 
+pub(crate) async fn finalize_swift_bucket_delete(bucket: &str) {
+    notify_swift_bucket_delete(bucket).await;
+    notify_swift_scanner_maintenance_change(bucket);
+    if let Some(notification_sys) = get_global_notification_sys() {
+        let bucket = bucket.to_string();
+        tokio::spawn(async move {
+            for peer_err in notification_sys
+                .delete_bucket_metadata(&bucket)
+                .await
+                .into_iter()
+                .filter(|e| e.err.is_some())
+            {
+                tracing::warn!(
+                    bucket = %bucket,
+                    host = %peer_err.host,
+                    error = ?peer_err.err,
+                    "failed to notify peer to delete bucket metadata after swift container delete"
+                );
+            }
+        });
+    }
+}
+
 pub(crate) async fn get_swift_bucket_usage() -> SwiftStorageResult<Option<HashMap<String, (u64, u64)>>> {
     let Some(store) = resolve_swift_object_store_handle() else {
         return Ok(None);
@@ -267,4 +293,48 @@ pub(crate) async fn record_swift_bucket_object_write_memory(bucket: &str, previo
 
 pub(crate) async fn record_swift_bucket_object_delete_memory(bucket: &str, deleted_size: u64, removed_current_object: bool) {
     rustfs_ecstore::api::data_usage::record_bucket_object_delete_memory(bucket, deleted_size, removed_current_object).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finalize_swift_bucket_delete;
+    use rustfs_ecstore::api::object::{ObjectMutationHook, register_object_mutation_hook, unregister_object_mutation_hook};
+    use rustfs_ecstore::api::runtime::register_scanner_maintenance_change_hook;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn finalize_swift_bucket_delete_invokes_cache_and_scanner_hooks() {
+        struct RecordingBucketDeleteHook {
+            deleted_buckets: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectMutationHook for RecordingBucketDeleteHook {
+            async fn after_object_mutation(&self, _bucket: &str, _object: &str) {}
+
+            async fn after_bucket_delete(&self, bucket: &str) {
+                self.deleted_buckets.lock().unwrap().push(bucket.to_string());
+            }
+        }
+
+        let deleted_buckets = Arc::new(Mutex::new(Vec::new()));
+        let scanner_changes = Arc::new(Mutex::new(Vec::new()));
+        register_object_mutation_hook(Arc::new(RecordingBucketDeleteHook {
+            deleted_buckets: Arc::clone(&deleted_buckets),
+        }));
+        let previous_scanner_hook = register_scanner_maintenance_change_hook(Some(Arc::new({
+            let scanner_changes = Arc::clone(&scanner_changes);
+            move |bucket| {
+                scanner_changes.lock().unwrap().push(bucket.to_string());
+            }
+        })));
+
+        finalize_swift_bucket_delete("tenant-container").await;
+
+        unregister_object_mutation_hook();
+        let _ = register_scanner_maintenance_change_hook(previous_scanner_hook);
+
+        assert_eq!(&*deleted_buckets.lock().unwrap(), &["tenant-container".to_string()]);
+        assert_eq!(&*scanner_changes.lock().unwrap(), &["tenant-container".to_string()]);
+    }
 }

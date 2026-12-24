@@ -171,6 +171,13 @@ pub trait EtagResolvable {
     fn try_resolve_etag(&mut self) -> Option<String> {
         None
     }
+    /// Whether the ETag this reader yields is the MD5 of the bytes it reads:
+    /// either hashed here or a client Content-MD5 verified against that hash.
+    /// XXH3, encrypted, and delegated ETags are not; the default is `false`
+    /// for a reader without an ETag.
+    fn is_content_md5_reader(&self) -> bool {
+        false
+    }
 }
 
 // Generic function that can work with any EtagResolvable type
@@ -229,6 +236,10 @@ where
 {
     fn is_etag_reader(&self) -> bool {
         self.as_ref().is_etag_reader()
+    }
+
+    fn is_content_md5_reader(&self) -> bool {
+        self.as_ref().is_content_md5_reader()
     }
 
     fn try_resolve_etag(&mut self) -> Option<String> {

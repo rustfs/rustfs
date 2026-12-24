@@ -17,6 +17,7 @@ mod dataset;
 mod files;
 mod filter;
 mod initial;
+mod list_budget;
 mod manifest;
 mod object_store;
 mod schema;
@@ -29,9 +30,15 @@ pub use commit::{
     ManifestPrepareRequest,
 };
 pub use dataset::{
-    DatasetError, ProjectedVector, QueryMatch, VectorProjection, VectorRecord, VectorSearchObservation, validate_record_keys,
+    DatasetError, MeteredVectorBatch, ProjectedVector, QueryMatch, VectorProjection, VectorRecord, VectorSearchObservation,
+    validate_record_keys,
 };
 pub use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
+pub use list_budget::{
+    LIST_VECTORS_DEFAULT_ACQUIRE_TIMEOUT, LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_DECODED_BYTES,
+    LIST_VECTORS_MAX_PROCESSED_BYTES, ListVectorsBudgetError, ListVectorsMemoryBudget, ListVectorsPagePermit,
+    estimate_decoded_vector_bytes, estimate_list_page_memory_bytes,
+};
 pub use object_store::ManagedObjectIoSnapshot;
 #[cfg(any(test, feature = "test-support"))]
 pub use schema::VectorDistanceMetric;

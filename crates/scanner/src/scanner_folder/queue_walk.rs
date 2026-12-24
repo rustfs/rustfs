@@ -82,7 +82,8 @@ impl FolderScanner {
                 }
                 continue;
             }
-            let reuse_covered = self.can_reuse_covered_namespace(&folder_item.name, into.compacted);
+            let reuse_covered = !(self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(&folder_item.name))
+                && self.can_reuse_covered_namespace(&folder_item.name, into.compacted);
             // Single-drive objects also store external parts below a UUID directory.
             let mut child_mode = if is_erasure_candidate(&folder_item.name) {
                 FolderScanMode::ErasureCandidate {
@@ -867,5 +868,208 @@ mod tests {
             checkpoint.scheduling_progress(&cache.info).1.is_none(),
             "failed object debt must keep the compacted directory aggregate uncertified"
         );
+    }
+
+    #[tokio::test]
+    async fn mixed_coverage_disables_covered_namespace_reuse_for_maintenance_prefix() {
+        let temp_dir = tempfile::tempdir().expect("create temp scanner dir");
+        std::fs::create_dir_all(temp_dir.path().join("bucket/a")).expect("create covered matching dir");
+        std::fs::create_dir_all(temp_dir.path().join("bucket/b")).expect("create covered non-matching dir");
+        let mut endpoint = Endpoint::try_from(temp_dir.path().to_string_lossy().as_ref()).expect("parse local endpoint");
+        endpoint.set_pool_index(0);
+        endpoint.set_set_index(0);
+        endpoint.set_disk_index(0);
+        let disk = new_disk(
+            &endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create local disk");
+
+        let source = DataUsageCacheSource::new(0, 0);
+        let started_plan = DataUsageScanPlanDigest([1; 32]);
+        let requested_plan = DataUsageScanPlanDigest([2; 32]);
+        let identity = DataUsageScanIdentity {
+            version: 1,
+            bucket_incarnation: uuid::Uuid::from_u128(1),
+            set_layout: DataUsageScanPlanDigest([9; 32]),
+            publication_epoch: 1,
+            tier_registry_generation: 0,
+            scan_mode: HealScanMode::Normal,
+        };
+        let mut cache = DataUsageCache::default();
+        cache.prepare_bucket_checkpoint_with_coverage("bucket", 1, 1, source, started_plan, started_plan, identity);
+        cache.info.scan_progress = Some(crate::DataUsageScanProgress {
+            started_plan,
+            requested_plan,
+        });
+        cache.replace(
+            "bucket/a",
+            "bucket",
+            DataUsageEntry {
+                objects: 1,
+                size: 10,
+                ..Default::default()
+            },
+        );
+        cache.replace(
+            "bucket/b",
+            "bucket",
+            DataUsageEntry {
+                objects: 1,
+                size: 20,
+                ..Default::default()
+            },
+        );
+        let active_lifecycle = Arc::new(rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+            rules: vec![rustfs_gateway_types::persistence::PersistedLifecycleRule {
+                id: Some("expire-a".to_string()),
+                status: "Enabled".to_string(),
+                filter: Some(rustfs_gateway_types::persistence::PersistedLifecycleFilter {
+                    prefix: Some("a/".to_string()),
+                    ..Default::default()
+                }),
+                expiration: Some(rustfs_gateway_types::persistence::PersistedLifecycleExpiration {
+                    days: Some(1),
+                    ..Default::default()
+                }),
+                abort_incomplete_multipart_upload: None,
+                del_marker_expiration: None,
+                noncurrent_version_expiration: None,
+                noncurrent_version_transitions: None,
+                prefix: None,
+                transitions: None,
+            }],
+            ..Default::default()
+        });
+        cache.info.lifecycle = Some(active_lifecycle.clone());
+
+        let update_current_path: UpdateCurrentPathFn = Arc::new(|_: &str| Box::pin(async {}));
+        let mut scanner = FolderScanner {
+            root: temp_dir.path().to_string_lossy().to_string(),
+            old_cache: cache.clone(),
+            new_cache: cache,
+            data_usage_scanner_debug: false,
+            heal_object_select: 0,
+            scan_mode: HealScanMode::Normal,
+            is_erasure_mode: false,
+            prefix_scan_scope: None,
+            failed_object_ttl_secs: u64::MAX,
+            failed_objects_max: usize::MAX,
+            failed_object_paths_seen: HashSet::new(),
+            failed_by_age: None,
+            resolved_failed_object_paths: HashSet::new(),
+            orphan_erasure_paths_seen: HashSet::new(),
+            sleeper: SCANNER_SLEEPER.clone(),
+            pacing_debt: PacingDebt::default(),
+            node_admission: None,
+            disks: Vec::new(),
+            disks_quorum: 0,
+            set_drive_count: None,
+            usage_updates: None,
+            checkpoint_tx: None,
+            checkpoint_ancestors: Vec::new(),
+            checkpoint_depth: 0,
+            checkpoint_objects: 0,
+            object_metadata_visits: metrics::Counter::noop(),
+            #[cfg(feature = "diagnostic-prefix-attribution")]
+            prefix_attribution: None,
+            last_checkpoint_objects: 0,
+            last_checkpoint_at: crate::sys::ScannerRuntime::prod().now_instant(),
+            last_checkpoint_build_time: Duration::ZERO,
+            update_current_path,
+            budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
+            skip_heal: Arc::new(AtomicBool::new(false)),
+            local_disk: disk,
+            notification_bucket_incarnation: None,
+            local_stop: None,
+            tier_registry: TierRegistrySnapshot {
+                generation: 0,
+                names: Arc::new([]),
+                refresh_failed: false,
+            },
+            pending_heals_changed: false,
+            coverage_frontier: Some("bucket/b".to_string()),
+            resume_frontier: Some("bucket/b".to_string()),
+            circular_root: false,
+            resume_failed_paths: Vec::new(),
+            coverage_gap: false,
+            raw_enumeration_progress: Vec::new(),
+            directory_checkpoints: HashMap::new(),
+            pending_size_reconciliation_keys: HashSet::new(),
+            pending_size_reconciliation_scopes: HashSet::new(),
+            pending_size_reconciliation_truncated: false,
+            list_path_raw_options_observer: None,
+            defer_abandoned_entries_until_finished: false,
+            partial_heal_candidate_limit: None,
+            partial_heal_discovery_observer: None,
+        };
+
+        let bucket_hash = hash_path("bucket");
+        let mut parent_frame = FolderFrame {
+            folder: CachedFolder {
+                name: "bucket".to_string(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            mode: FolderScanMode::Namespace,
+            hash: bucket_hash.clone(),
+            entry: DataUsageEntry::default(),
+            was_compacted: false,
+            started: Instant::now(),
+            trace_started_at: None,
+        };
+        let mut listing = FolderListing {
+            dir_reader: None,
+            queued_folders: vec![
+                QueuedFolder {
+                    folder: CachedFolder {
+                        name: "bucket/a".to_string(),
+                        parent: Some(bucket_hash.clone()),
+                        object_heal_prob_div: 1,
+                    },
+                    source: FolderScanSource::Existing,
+                },
+                QueuedFolder {
+                    folder: CachedFolder {
+                        name: "bucket/b".to_string(),
+                        parent: Some(bucket_hash),
+                        object_heal_prob_div: 1,
+                    },
+                    source: FolderScanSource::Existing,
+                },
+            ]
+            .into_iter(),
+            acknowledge_previous: None,
+            force_compact: false,
+            isolate_compacted_children: false,
+            found_object_metadata: false,
+            forward_sweep: true,
+            active_life_cycle: Some(active_lifecycle),
+            abandoned_children: DataUsageHashMap::new(),
+            healing: None,
+        };
+
+        let ctx = CancellationToken::new();
+        let next = scanner
+            .next_queued_child(&ctx, &mut parent_frame, &mut listing)
+            .await
+            .expect("next_queued_child must succeed");
+        let child = next.expect("mixed_coverage must walk covered prefix matching active maintenance rules");
+        assert_eq!(child.folder.name, "bucket/a");
+
+        // Non-matching covered sibling `bucket/b` must still be reused without walking.
+        let after = scanner
+            .next_queued_child(&ctx, &mut parent_frame, &mut listing)
+            .await
+            .expect("next_queued_child must succeed for non-matching sibling");
+        assert!(
+            after.is_none(),
+            "non-matching covered sibling bucket/b must still reuse covered cache entry"
+        );
+        assert!(parent_frame.entry.children.contains(&hash_path("bucket/b").0));
     }
 }

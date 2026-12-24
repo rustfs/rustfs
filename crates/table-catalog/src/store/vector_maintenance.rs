@@ -3222,7 +3222,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
 
 #[path = "vector_bucket_retirement.rs"]
 mod bucket_retirement;
-pub use bucket_retirement::CatalogCleanupExecution;
+pub use bucket_retirement::{CatalogCleanupExecution, is_vector_bucket_delete_draining_conflict};
 #[cfg(any(test, feature = "test-support"))]
 pub use bucket_retirement::{
     CatalogRetirementDeleteProbe, CatalogRetirementEvidenceCursor, CatalogRetirementEvidenceReader, CatalogRetirementObservation,

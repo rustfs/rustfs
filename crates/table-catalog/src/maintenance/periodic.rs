@@ -363,8 +363,59 @@ impl VectorTextBuildRequests {
     pub fn submit_deleted_index(&self, entry: &VectorCatalogEntry) {
         let head = entry.head();
         if let Ok(resource) = VectorMaintenanceResourceV1::try_new(head.resource_identity(), head.namespace(), head.name()) {
-            self.enqueue_resource_advance(resource, VectorMaintenanceResourceGcStage::History);
+            self.submit_deleted_resource(resource);
         }
+    }
+
+    /// Submit a logically deleted Vector index resource instance (for example when
+    /// an index is deleted on a live bucket). Avoids downgrading an already-queued
+    /// or in-flight continuation stage (such as `HistoryPrepared -> OrphanGc`) back
+    /// to `History`.
+    pub fn submit_deleted_resource(&self, resource: VectorMaintenanceResourceV1) {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return;
+        };
+        let target = VectorMaintenanceQueuedTarget::new(
+            resource,
+            VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History),
+        );
+        match queue.push_if_idle(target) {
+            Ok(true) => self.ready.notify_one(),
+            Ok(false) => {}
+            Err(_) => {
+                self.mark_overflow();
+                self.ready.notify_one();
+            }
+        }
+    }
+
+    /// Submit a logically deleted Vector index resource instance inside a committed
+    /// retiring Vector bucket. If an earlier pre-unbind pass already advanced past
+    /// `History` under the 15-minute live-bucket safety window, reset queued or
+    /// in-flight continuation back to `History` so the 0-second retiring cutoff runs.
+    pub fn submit_deleted_resource_for_retiring_bucket(&self, resource: VectorMaintenanceResourceV1) {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return;
+        };
+        let target = VectorMaintenanceQueuedTarget::new(
+            resource,
+            VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History),
+        );
+        match queue.push_for_retiring_bucket(target) {
+            Ok(true) => self.ready.notify_one(),
+            Ok(false) => {}
+            Err(_) => {
+                self.mark_overflow();
+                self.ready.notify_one();
+            }
+        }
+    }
+
+    fn take_retiring_history_reset(&self, resource: &VectorMaintenanceResourceV1) -> bool {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return false;
+        };
+        queue.take_retiring_history_reset(resource)
     }
 
     fn enqueue(&self, resource: VectorMaintenanceResourceV1, checkpoint: (Uuid, u64)) {
@@ -423,6 +474,18 @@ impl SharedVectorMaintenanceQueue {
         self.slots.lock().push(target)
     }
 
+    fn push_if_idle(&self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        self.slots.lock().push_if_idle(target)
+    }
+
+    fn push_for_retiring_bucket(&self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        self.slots.lock().push_for_retiring_bucket(target)
+    }
+
+    fn take_retiring_history_reset(&self, resource: &VectorMaintenanceResourceV1) -> bool {
+        self.slots.lock().take_retiring_history_reset(resource)
+    }
+
     fn len(&self) -> usize {
         self.slots.lock().len()
     }
@@ -463,6 +526,7 @@ impl SharedVectorMaintenanceQueue {
 struct VectorMaintenanceQueue {
     compute: Vec<VectorMaintenanceQueueSlot>,
     control: Vec<VectorMaintenanceQueueSlot>,
+    retiring_history_resets: Vec<CatalogResourceIdentity>,
     compute_bytes: usize,
     control_bytes: usize,
     base_bytes: usize,
@@ -502,6 +566,7 @@ impl VectorMaintenanceQueue {
         Ok(Self {
             compute: Vec::with_capacity(lane_capacity),
             control: Vec::with_capacity(lane_capacity),
+            retiring_history_resets: Vec::new(),
             compute_bytes: base_bytes,
             control_bytes: base_bytes,
             base_bytes,
@@ -523,6 +588,70 @@ impl VectorMaintenanceQueue {
 
     fn len(&self) -> usize {
         self.compute.len() + self.control.len()
+    }
+
+    fn push_if_idle(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        if self
+            .compute
+            .iter()
+            .chain(&self.control)
+            .any(|slot| slot.target.resource == target.resource)
+        {
+            return Ok(false);
+        }
+        if let Ok(identity) = target.resource.identity()
+            && self.budgets.is_resource_active(&identity)
+        {
+            return Ok(false);
+        }
+        self.push(target)
+    }
+
+    fn push_for_retiring_bucket(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        if let Some(slot) = self.control.iter_mut().find(|slot| {
+            slot.target.resource == target.resource
+                && matches!(slot.target.action, VectorMaintenanceQueuedAction::AdvanceResource(_))
+        }) {
+            slot.target.action = VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History);
+            if let Ok(identity) = target.resource.identity() {
+                self.retiring_history_resets.retain(|item| item != &identity);
+            }
+            return Ok(false);
+        }
+        if self
+            .compute
+            .iter()
+            .chain(&self.control)
+            .any(|slot| slot.target.resource == target.resource)
+        {
+            if let Ok(identity) = target.resource.identity()
+                && !self.retiring_history_resets.contains(&identity)
+            {
+                self.retiring_history_resets.push(identity);
+            }
+            return Ok(false);
+        }
+        if let Ok(identity) = target.resource.identity()
+            && self.budgets.is_resource_active(&identity)
+        {
+            if !self.retiring_history_resets.contains(&identity) {
+                self.retiring_history_resets.push(identity);
+            }
+            return Ok(false);
+        }
+        if let Ok(identity) = target.resource.identity() {
+            self.retiring_history_resets.retain(|item| item != &identity);
+        }
+        self.push(target)
+    }
+
+    fn take_retiring_history_reset(&mut self, resource: &VectorMaintenanceResourceV1) -> bool {
+        let Ok(identity) = resource.identity() else {
+            return false;
+        };
+        let before = self.retiring_history_resets.len();
+        self.retiring_history_resets.retain(|item| item != &identity);
+        self.retiring_history_resets.len() != before
     }
 
     fn push(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
@@ -1241,8 +1370,13 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let task_observation = observation.clone();
                 let shutdown = cancellation.clone();
                 let admission_deadline = control.admission_deadline;
+                let task_requests = self.config.text_build_requests.clone();
                 let execution = async move {
                     let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
+                    let post_permit_executor = context.executor.clone();
+                    let post_permit_resource = target.resource.clone();
+                    let mut deferred_job_finished: Option<(VectorMaintenanceKind, VectorMaintenanceJobState)> = None;
+                    let mut deferred_resource_terminal = false;
                     let mut allow_resource_continuation = true;
                     let result = async {
                         if let VectorMaintenanceQueuedAction::AdvanceResource(stage) = target.action {
@@ -1257,6 +1391,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             let Some((next_target, next_stage)) =
                                 context.source.next_resource_target(&target.resource, stage, &budget).await?
                             else {
+                                deferred_resource_terminal = true;
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
                             let Some(queued) = prepare_vector_maintenance_target(
@@ -1270,6 +1405,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             )
                             .await?
                             else {
+                                deferred_resource_terminal = true;
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
                             return Ok(VectorMaintenanceWorkerResult::NextTarget {
@@ -1333,17 +1469,22 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                     control,
                                 )
                                 .await?;
-                                allow_resource_continuation = store
+                                let inspected = store
                                     .read_vector_maintenance_job(&resource_identity, job_id)
                                     .await
                                     .ok()
-                                    .flatten()
-                                    .is_some_and(|snapshot| {
-                                        matches!(
-                                            snapshot.job().state(),
-                                            VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::RetryScheduled
-                                        )
-                                    });
+                                    .flatten();
+                                if let Some(snapshot) = &inspected
+                                    && *snapshot.job().state() == VectorMaintenanceJobState::Succeeded
+                                {
+                                    deferred_job_finished = Some((*snapshot.job().kind(), VectorMaintenanceJobState::Succeeded));
+                                }
+                                allow_resource_continuation = inspected.is_some_and(|snapshot| {
+                                    matches!(
+                                        snapshot.job().state(),
+                                        VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::RetryScheduled
+                                    )
+                                });
                                 Ok(result)
                             }
                             VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source } => {
@@ -1373,7 +1514,17 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                 .await
                             }
                             VectorMaintenanceQueuedAction::Job { job_id, .. } => {
-                                execute_vector_maintenance_job(store, target.resource, job_id, worker, context, control).await
+                                let (res, finished) = super::worker::execute_vector_maintenance_job_deferred_hook(
+                                    store,
+                                    target.resource,
+                                    job_id,
+                                    worker,
+                                    context,
+                                    control,
+                                )
+                                .await;
+                                deferred_job_finished = finished;
+                                res
                             }
                             VectorMaintenanceQueuedAction::Preparation { kind, expected } => {
                                 execute_vector_maintenance_preparation(store, target.resource, kind, expected, context, control)
@@ -1392,21 +1543,37 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                         &result,
                         Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged))
                     );
+                    let reset_to_history = task_requests
+                        .as_ref()
+                        .is_some_and(|requests| requests.take_retiring_history_reset(&post_permit_resource));
+                    if reset_to_history {
+                        if let Some(requests) = &task_requests {
+                            requests.enqueue_resource_advance(
+                                post_permit_resource.clone(),
+                                VectorMaintenanceResourceGcStage::History,
+                            );
+                        }
+                    } else if (completed || resource_changed)
+                        && allow_resource_continuation
+                        && let Some((requests, resource, stage)) = resource_continuation
+                    {
+                        requests.enqueue_resource_advance(resource, stage);
+                    }
                     if completed {
-                        permit.complete();
                         if let Some((requests, resource, progress)) = continuation
                             && let Some(&checkpoint) = progress.get()
                         {
                             requests.enqueue(resource, checkpoint);
                         }
+                        permit.complete();
                     } else {
                         drop(permit);
                     }
-                    if (completed || resource_changed)
-                        && allow_resource_continuation
-                        && let Some((requests, resource, stage)) = resource_continuation
-                    {
-                        requests.enqueue_resource_advance(resource, stage);
+                    if let Some((kind, state)) = deferred_job_finished {
+                        post_permit_executor.on_job_finished(&post_permit_resource, kind, state);
+                    }
+                    if deferred_resource_terminal && !reset_to_history {
+                        post_permit_executor.on_resource_terminal(&post_permit_resource);
                     }
                     // The descriptor allocation also remains owned while dispatch uses its strings.
                     drop(_memory);
