@@ -4,6 +4,7 @@
 use super::admin_v5::v5_json;
 use super::admin_v5_users::{policy, request};
 use super::*;
+use crate::server::gateway_handlers::test_support::signed_session_request;
 use rustfs_iam::sys::{NewServiceAccountOpts, with_scoped_root_credentials};
 use serde_json::json;
 
@@ -95,9 +96,16 @@ fn admin_v5_service_accounts_keep_owner_delegation_and_pagination_scoped() {
         v5_json(get(DELEGATE, OWN_ACCOUNT, "view=DETAIL").await, StatusCode::BAD_REQUEST);
         let mut headers = HeaderMap::new();
         headers.insert(http::header::HOST, "localhost:9001".parse().unwrap());
-        headers.insert("x-amz-security-token", key.session_token.parse().unwrap());
-        let delegated_key =
-            signed_request_with_headers(Signed::Header, Method::GET, LIST, "", &key.access_key, &key.secret_key, headers);
+        let delegated_key = signed_session_request(
+            Signed::Header,
+            Method::GET,
+            LIST,
+            "",
+            &key.access_key,
+            &key.secret_key,
+            Some(&key.session_token),
+            headers,
+        );
         v5_json(answer(edge.clone(), delegated_key).await, StatusCode::FORBIDDEN);
 
         iam.set_policy(OWNER, policy(json!([{"Effect":"Deny","Action":"admin:ListServiceAccounts"}])))

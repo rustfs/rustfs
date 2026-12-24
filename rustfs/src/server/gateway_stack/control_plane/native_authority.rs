@@ -76,6 +76,8 @@ pub(super) async fn authorize(
             | ops::get_v5_rebalance::NAME
             | ops::get_v5_release_info::NAME
             | ops::get_v5_runtime_capabilities::NAME
+            | ops::get_v5_service_accounts::NAME
+            | ops::get_v5_service_accounts_by_service_account::NAME
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
             | ops::get_v5_users::NAME
@@ -271,6 +273,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_runtime_capabilities::NAME => {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_service_accounts::NAME => {
+            Some((ops::get_v5_service_accounts::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
+        }
+        ops::get_v5_service_accounts_by_service_account::NAME => Some((
+            ops::get_v5_service_accounts_by_service_account::AUTH,
+            Some(AdminAction::ListServiceAccountsAdminAction),
+        )),
         ops::get_v5_storage::NAME => Some((ops::get_v5_storage::AUTH, Some(AdminAction::StorageInfoAdminAction))),
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),

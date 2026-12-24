@@ -103,6 +103,8 @@ native_routes!(
     get_v5_rebalance::GetV5Rebalance,
     get_v5_release_info::GetV5ReleaseInfo,
     get_v5_runtime_capabilities::GetV5RuntimeCapabilities,
+    get_v5_service_accounts::GetV5ServiceAccounts,
+    get_v5_service_accounts_by_service_account::GetV5ServiceAccountsByServiceAccount,
     get_v5_storage::GetV5Storage,
     get_v5_storage_units::GetV5StorageUnits,
     get_v5_users::GetV5Users,
