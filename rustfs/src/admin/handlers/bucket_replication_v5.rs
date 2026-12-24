@@ -1,25 +1,37 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read a bucket's replication rules and configured target references from the same metadata revision.
+//! Read replication settings and conditionally remove individual bucket rules.
 
-use super::bucket_settings_v5::{authenticate_settings_request, iam_access, without_nulls};
+use super::admin_v5::read_json_body;
+use super::bucket_settings_v5::{
+    authenticate_settings_request, iam_access, settings_etag_mismatch, valid_settings_etag, without_nulls,
+};
 use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
 use super::system::ReplicationCapabilities;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::app_context_from_envelope;
+use crate::admin::storage_api::StorageError;
 use crate::admin::storage_api::bucket::{
     metadata::BucketMetadata,
     metadata_sys::BucketSettingsSnapshot,
-    replication::{effective_role_target_arn, site_replication_rule_deployment_id},
+    replication::{OperatorRuleContract, effective_role_target_arn, site_replication_rule_deployment_id},
     target::{BucketTarget, BucketTargetType},
     utils::check_valid_bucket_name_strict,
 };
 use crate::admin::utils::owned_json_response;
-use crate::storage::authorization::authorize_bucket_setting_read;
+use crate::app::bucket_usecase::{notify_bucket_metadata_reload_with_context, sr_bucket_meta_item};
+use crate::error::ApiError;
+use crate::site_replication::{acquire_site_removal_read_admission, site_replication_bucket_meta_hook};
+use crate::storage::access_owned::bucket_replication_lifecycle::prepare_replication_config_edit;
+use crate::storage::authorization::{authorize_bucket_setting_read, authorize_bucket_setting_write};
+use crate::storage::storage_api::lock_bucket_targets_metadata;
 use http::StatusCode;
 use matchit::Params;
-use rustfs_gateway_types::persistence::{PersistedReplicationRule, PersistedReplicationTag};
+use rustfs_gateway_types::persistence::{
+    PersistedReplicationConfiguration, PersistedReplicationRule, PersistedReplicationTag, parse_replication,
+};
 use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
@@ -30,9 +42,12 @@ use time::OffsetDateTime;
 
 pub(super) struct GetBucketReplicationV5Handler;
 pub(super) struct ListReplicationTargetsV5Handler;
+pub(super) struct RemoveBucketReplicationRuleV5Handler;
 
 const READ_RULES: S3Action = S3Action::GetReplicationConfigurationAction;
+const WRITE_RULES: S3Action = S3Action::PutReplicationConfigurationAction;
 const LIST_METHOD: &str = "ListReplicationTargets";
+const REMOVE_METHOD: &str = "RemoveBucketReplicationRule";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -40,6 +55,13 @@ struct ListQuery {
     filter: Option<String>,
     page_size: Option<String>,
     page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoveRequest {
+    rule_id: String,
+    etag: String,
 }
 
 fn state(error: &S3Error) -> Value {
@@ -59,7 +81,14 @@ fn tag(value: &PersistedReplicationTag) -> Value {
     without_nulls(json!({"key": value.key, "value": value.value}))
 }
 
-fn rule_entry(rule: &PersistedReplicationRule, id: &str, arn: &str) -> Value {
+fn rule_id(rule: &PersistedReplicationRule, index: usize, etag: &str) -> String {
+    match rule.id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => id.to_owned(),
+        None => format!("anonymous:{index}:{}", etag.trim_matches('"')),
+    }
+}
+
+fn rule_entry(rule: &PersistedReplicationRule, id: &str, arn: &str, read_only: bool) -> Value {
     let filter = rule.filter.as_ref().map(|filter| {
         without_nulls(json!({
             "prefix": filter.prefix,
@@ -72,7 +101,7 @@ fn rule_entry(rule: &PersistedReplicationRule, id: &str, arn: &str) -> Value {
     });
     without_nulls(json!({
         "ruleId": id,
-        "readOnly": true,
+        "readOnly": read_only,
         "targetArn": (!arn.is_empty()).then_some(arn),
         "rule": without_nulls(json!({
             "id": rule.id,
@@ -99,7 +128,7 @@ fn rule_target<'a>(role_target: Option<&'a str>, rule: &'a PersistedReplicationR
     }
 }
 
-fn rules<'a>(row: &'a BucketMetadata, output: &mut Value) -> Option<BTreeMap<&'a str, usize>> {
+fn rules<'a>(row: &'a BucketMetadata, can_remove: bool, output: &mut Value) -> Option<BTreeMap<&'a str, usize>> {
     let name = format!("buckets/{}/replication", row.name);
     let config = row.replication_config.as_ref().filter(|c| !c.rules.is_empty());
     if config.is_none() && !row.replication_config_xml.is_empty() {
@@ -117,27 +146,131 @@ fn rules<'a>(row: &'a BucketMetadata, output: &mut Value) -> Option<BTreeMap<&'a
     }
     let mut refs = BTreeMap::new();
     let role_target = effective_role_target_arn(config);
-    let entries = config
+    let ids = config
         .rules
         .iter()
         .enumerate()
-        .map(|(index, rule)| {
+        .map(|(index, rule)| rule_id(rule, index, &etag))
+        .collect::<Vec<_>>();
+    let mut counts = BTreeMap::new();
+    for id in &ids {
+        *counts.entry(id).or_insert(0usize) += 1;
+    }
+    let mut can_edit = false;
+    let entries = config
+        .rules
+        .iter()
+        .zip(&ids)
+        .map(|(rule, id)| {
             let arn = rule_target(role_target, rule);
             *refs.entry(arn).or_default() += 1;
-            let anonymous;
-            let id = match rule.id.as_deref().filter(|id| !id.is_empty()) {
-                Some(id) => id,
-                None => {
-                    anonymous = format!("anonymous:{index}:{}", etag.trim_matches('"'));
-                    &anonymous
-                }
-            };
-            rule_entry(rule, id, arn)
+            let removable = can_remove && counts[id] == 1 && site_replication_rule_deployment_id(rule).is_none();
+            can_edit |= removable;
+            rule_entry(rule, id, arn, !removable)
         })
         .collect::<Vec<_>>();
-    output["rules"] = json!({"state": "AVAILABLE", "etag": etag, "canEdit": false});
+    output["rules"] = json!({"state": "AVAILABLE", "etag": etag, "canEdit": can_edit});
     output["ruleEntries"] = json!(entries);
     Some(refs)
+}
+
+fn remove_rule(row: &BucketMetadata, id: &str, etag: &str) -> S3Result<Vec<u8>> {
+    let raw = &row.replication_config_xml;
+    let config = row.replication_config.as_ref().ok_or_else(|| {
+        if raw.is_empty() {
+            s3_error!(NoSuchKey, "replication rule not found")
+        } else {
+            s3_error!(ServiceUnavailable)
+        }
+    })?;
+    let mut matches = config
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(index, rule)| rule_id(rule, *index, etag) == id);
+    let (index, rule) = matches
+        .next()
+        .ok_or_else(|| s3_error!(NoSuchKey, "replication rule not found"))?;
+    if matches.next().is_some() {
+        return Err(s3_error!(InvalidArgument, "replication rule identifier is ambiguous"));
+    }
+    if site_replication_rule_deployment_id(rule).is_some() {
+        return Err(s3_error!(InvalidRequest, "site replication rules are managed by the site topology"));
+    }
+    remove_rule_xml(raw, config, index).ok_or_else(|| s3_error!(InvalidRequest, "replication document cannot be edited safely"))
+}
+
+// The typed reader can ignore top-level extensions. Keep everything outside
+// the selected Rule byte-for-byte, and refuse to clear a document with extensions.
+fn remove_rule_xml(raw: &[u8], config: &PersistedReplicationConfiguration, index: usize) -> Option<Vec<u8>> {
+    use quick_xml::events::Event;
+
+    let clear = config.rules.len() == 1;
+    let mut reader = quick_xml::Reader::from_reader(raw);
+    let mut depth = 0usize;
+    let mut rule_count = 0usize;
+    let mut start = None;
+    let mut end = None;
+    let has_extension_attributes = |element: &quick_xml::events::BytesStart<'_>| {
+        element.attributes().any(|attribute| {
+            attribute.map_or(true, |attribute| {
+                let name = attribute.key.as_ref();
+                name != "xmlns" && !name.starts_with("xmlns:")
+            })
+        })
+    };
+    loop {
+        let position = usize::try_from(reader.buffer_position()).ok()?;
+        match reader.read_event().ok()? {
+            Event::Start(element) => {
+                let name = element.local_name();
+                if depth == 1 && name.as_ref() == "Rule" {
+                    if rule_count == index {
+                        start = Some(position);
+                    }
+                    rule_count += 1;
+                } else if clear && depth == 1 && name.as_ref() != "Role" {
+                    return None;
+                }
+                if clear && depth <= 1 && name.as_ref() != "Rule" && has_extension_attributes(&element) {
+                    return None;
+                }
+                depth += 1;
+            }
+            Event::Empty(element)
+                if depth == 1
+                    && (element.local_name().as_ref() == "Rule"
+                        || (clear && (element.local_name().as_ref() != "Role" || has_extension_attributes(&element)))) =>
+            {
+                return None;
+            }
+            Event::Text(text) if clear && depth == 1 && !text.as_ref().bytes().all(|byte| byte.is_ascii_whitespace()) => {
+                return None;
+            }
+            Event::CData(_) | Event::GeneralRef(_) if clear && depth == 1 => return None,
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 1 && start.is_some() && end.is_none() {
+                    end = Some(usize::try_from(reader.buffer_position()).ok()?);
+                }
+            }
+            Event::DocType(_) => return None,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let (start, end) = (start?, end?);
+    if depth != 0 || rule_count != config.rules.len() {
+        return None;
+    }
+    if clear {
+        return Some(Vec::new());
+    }
+    let mut edited = raw.to_vec();
+    edited.drain(start..end);
+    let mut expected = config.clone();
+    expected.rules.remove(index);
+    (parse_replication(&edited).ok()? == expected).then_some(edited)
 }
 
 fn target(row: &BucketMetadata, target: &BucketTarget) -> Value {
@@ -285,7 +418,17 @@ impl Operation for GetBucketReplicationV5Handler {
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
         let mut output = json!({"name": format!("buckets/{bucket}/replication")});
         let refs = match rule_access {
-            Ok(()) => rules(row, &mut output),
+            Ok(()) => {
+                let enabled = req
+                    .disabled_v5_methods
+                    .as_deref()
+                    .is_none_or(|disabled| !disabled.iter().any(|name| name == REMOVE_METHOD));
+                let can_remove = enabled
+                    && authorize_bucket_setting_write(req.envelope_mut(), bucket, WRITE_RULES, &snapshot)
+                        .await
+                        .is_ok();
+                rules(row, can_remove, &mut output)
+            }
             Err(error) => {
                 output["rules"] = state(&error);
                 None
@@ -307,15 +450,83 @@ impl Operation for GetBucketReplicationV5Handler {
                 let capabilities = ReplicationCapabilities::current();
                 output["capabilities"] = json!({"state":"AVAILABLE"});
                 output["replicationCapabilities"] = json!(capabilities);
-                output["supportedActions"] = if output["targets"]["state"] == "AVAILABLE" {
-                    json!(["GetBucketReplication", LIST_METHOD])
-                } else {
-                    json!(["GetBucketReplication"])
-                };
+                let mut actions = vec!["GetBucketReplication"];
+                if output["targets"]["state"] == "AVAILABLE" {
+                    actions.push(LIST_METHOD);
+                }
+                if output["rules"]["canEdit"] == true {
+                    actions.push(REMOVE_METHOD);
+                }
+                output["supportedActions"] = json!(actions);
             }
             Err(error) => output["capabilities"] = state(&error),
         }
         owned_json_response(StatusCode::OK, &output)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for RemoveBucketReplicationRuleV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+        let body: RemoveRequest = read_json_body(&mut req).await?;
+        if body.rule_id.is_empty() || !valid_settings_etag(&body.etag) {
+            return Err(s3_error!(InvalidArgument, "ruleId and a valid etag are required"));
+        }
+        let store = authenticate_settings_request(&mut req).await?;
+        valid_bucket(bucket)?;
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let Ok(snapshot) = BucketSettingsSnapshot::read(store.clone(), bucket).await else {
+            iam_access(&req, bucket, vec![Action::S3Action(WRITE_RULES)]).await?;
+            return Err(s3_error!(ServiceUnavailable));
+        };
+        authorize_bucket_setting_write(req.envelope_mut(), bucket, WRITE_RULES, &snapshot).await?;
+        authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_RULES, &snapshot).await?;
+        let snapshot = snapshot.with_replication_configs();
+        let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+        let name = format!("buckets/{bucket}/replication");
+        if revision(row, &name, row.replication_config_updated_at, &row.replication_config_xml) != body.etag {
+            return Err(settings_etag_mismatch());
+        }
+
+        let _admission = acquire_site_removal_read_admission(store).await?;
+        let (peers, contract) = prepare_replication_config_edit(req.envelope()).await?;
+        if contract == OperatorRuleContract::Legacy {
+            return Err(s3_error!(InvalidRequest, "site peers must support preserving replication rules"));
+        }
+        let data = remove_rule(row, &body.rule_id, &body.etag)?;
+        let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
+        if !peers.is_empty() && !data.is_empty() {
+            item.replication_config = Some(String::from_utf8(data.clone()).map_err(|_| s3_error!(ServiceUnavailable))?);
+        }
+        let targets_guard = lock_bucket_targets_metadata(bucket).await;
+        let updated = snapshot.replace_replication(data).await.map_err(|error| match error {
+            StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => settings_etag_mismatch(),
+            _ => ApiError::from(error).into(),
+        })?;
+        drop(targets_guard);
+
+        notify_bucket_metadata_reload_with_context(
+            bucket.to_owned(),
+            "remove bucket replication rule",
+            req.envelope().request_context().cloned(),
+            true,
+            Some(app),
+        )
+        .await;
+
+        let mut steps = vec![json!({"step":"REMOVE_RULE", "state":"SUCCEEDED"})];
+        let mut state = "SUCCEEDED";
+        if !peers.is_empty() {
+            item.updated_at = Some(updated);
+            if site_replication_bucket_meta_hook(item).await.is_err() {
+                state = "PARTIAL";
+                steps.push(json!({"step":"SITE_REPLICATION", "state":"FAILED", "reason":"PEER_UPDATE_FAILED"}));
+            } else {
+                steps.push(json!({"step":"SITE_REPLICATION", "state":"SUCCEEDED"}));
+            }
+        }
+        owned_json_response(StatusCode::OK, &json!({"state":state, "steps":steps, "ruleId":body.rule_id}))
     }
 }
 
@@ -349,6 +560,68 @@ impl Operation for ListReplicationTargetsV5Handler {
 mod tests {
     use super::*;
     use crate::admin::storage_api::bucket::target::{BucketTargets, Credentials};
+    use proptest::prelude::*;
+
+    fn rule_xml(id: &str, arn: &str) -> String {
+        format!("<Rule><ID>{id}</ID><Destination><Bucket>{arn}</Bucket></Destination><Status>Enabled</Status></Rule>")
+    }
+
+    #[test]
+    fn remove_replication_rule_keeps_role_extensions_and_the_other_rule() {
+        let kept = rule_xml("keep", "arn:rustfs:replication::other:destination");
+        let removed = rule_xml("remove", "arn:rustfs:replication::next:destination");
+        let head = r#"<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Role>arn:rustfs:replication::legacy:destination</Role><LegacyExtension>keep</LegacyExtension>"#;
+        let mut row = BucketMetadata::new("replicated");
+        row.replication_config_xml = format!("{head}{removed}{kept}</ReplicationConfiguration>").into_bytes();
+        row.replication_config = Some(parse_replication(&row.replication_config_xml).unwrap());
+        let remaining = remove_rule(&row, "remove", "\"revision\"").unwrap();
+        assert_eq!(remaining, format!("{head}{kept}</ReplicationConfiguration>").into_bytes());
+        row.replication_config_xml = remaining;
+        row.replication_config = Some(parse_replication(&row.replication_config_xml).unwrap());
+        assert_eq!(
+            remove_rule(&row, "keep", "\"revision\"").unwrap_err().code(),
+            &S3ErrorCode::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn remove_replication_rule_rejects_site_rules_and_duplicate_ids() {
+        let site = rule_xml("site-repl-peer", "arn:rustfs:replication::peer:destination");
+        let duplicate = rule_xml("duplicate", "arn:rustfs:replication::other:destination");
+        let mut row = BucketMetadata::new("replicated");
+        row.replication_config_xml =
+            format!("<ReplicationConfiguration><Role/>{site}{duplicate}{duplicate}</ReplicationConfiguration>").into_bytes();
+        row.replication_config = Some(parse_replication(&row.replication_config_xml).unwrap());
+        assert_eq!(
+            remove_rule(&row, "site-repl-peer", "\"revision\"").unwrap_err().code(),
+            &S3ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            remove_rule(&row, "duplicate", "\"revision\"").unwrap_err().code(),
+            &S3ErrorCode::InvalidArgument
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn remove_replication_xml_preserves_nested_bytes_and_rejects_truncation(
+            ids in prop::collection::vec("[a-zA-Z0-9]{1,30}", 1..8),
+            selector in any::<usize>(),
+            truncate in any::<usize>(),
+        ) {
+            let index = selector % ids.len();
+            let mut rules: Vec<_> = ids.iter().map(|id| rule_xml(id, "arn:rustfs:replication::other:destination")).collect();
+            let wrap = |rules: &[String]| format!("<ReplicationConfiguration>\n<Role/>\n{}\n</ReplicationConfiguration>", rules.join(""));
+            let raw = wrap(&rules);
+            let config = parse_replication(raw.as_bytes()).unwrap();
+            rules.remove(index);
+            let result = remove_rule_xml(raw.as_bytes(), &config, index).unwrap();
+            let expected = if rules.is_empty() { Vec::new() } else { wrap(&rules).into_bytes() };
+            prop_assert_eq!(result, expected);
+            let shortened = &raw.as_bytes()[..truncate % raw.len()];
+            prop_assert!(remove_rule_xml(shortened, &config, index).is_none());
+        }
+    }
 
     #[test]
     fn target_projection_keeps_only_the_endpoint_origin_and_public_fields() {

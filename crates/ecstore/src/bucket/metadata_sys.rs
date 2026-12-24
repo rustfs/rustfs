@@ -3002,6 +3002,24 @@ impl BucketSettingsSnapshot {
         .await
     }
 
+    /// Replace or clear the replication rules without changing the target configuration.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, authorization inputs, or
+    /// replication revision changes. Returns storage errors when the write cannot be confirmed.
+    pub async fn replace_replication(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(super::metadata::BUCKET_REPLICATION_CONFIG, |current, expected| {
+            if current.replication_config_updated_at != expected.replication_config_updated_at
+                || current.replication_config_xml != expected.replication_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
     async fn replace_config<F>(&self, config_file: &str, prepare: F) -> Result<OffsetDateTime>
     where
         F: FnOnce(&BucketMetadata, &BucketMetadata) -> Result<Vec<u8>> + Send,
@@ -6686,6 +6704,57 @@ mod tests {
         current.replace_notification(empty.clone()).await.unwrap();
         let updated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
         assert_eq!(updated.metadata().unwrap().notification_config_xml, empty);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn replication_snapshot_rejects_competing_writers_without_changing_targets() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-replication";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create source bucket");
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket)
+            .await
+            .expect("read empty rules");
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_REPLICATION_CONFIG, NEW_WRITER_REPLICATION_XML.to_vec())
+            .await
+            .expect("set rules using the legacy storage path");
+        let target_data = serde_json::to_vec(&BucketTargets {
+            targets: vec![BucketTarget {
+                arn: "arn:rustfs:replication::site:destination".to_owned(),
+                endpoint: "https://storage.example".to_owned(),
+                target_bucket: "destination".to_owned(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            }],
+        })
+        .expect("serialize target");
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_TARGETS_FILE, target_data.clone())
+            .await
+            .expect("set independent target");
+        assert!(matches!(initial.replace_replication(Vec::new()).await, Err(Error::PreconditionFailed)));
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket)
+            .await
+            .expect("read saved rules");
+        let (first, second) = tokio::join!(current.replace_replication(Vec::new()), current.replace_replication(Vec::new()));
+        assert!(
+            matches!(
+                (&first, &second),
+                (Ok(_), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(_))
+            ),
+            "{first:?}, {second:?}"
+        );
+        let updated = BucketSettingsSnapshot::read(store, bucket)
+            .await
+            .expect("read committed removal");
+        let metadata = updated.metadata().expect("source bucket exists");
+        assert!(metadata.replication_config_xml.is_empty());
+        assert_eq!(metadata.bucket_targets_config_json, target_data);
     }
 
     #[tokio::test]

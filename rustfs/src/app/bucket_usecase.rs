@@ -271,7 +271,7 @@ fn to_internal_error(err: impl Display) -> S3Error {
     S3Error::with_message(S3ErrorCode::InternalError, format!("{err}"))
 }
 
-fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
+pub(crate) fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
     SRBucketMeta {
         bucket,
         r#type: item_type.to_string(),

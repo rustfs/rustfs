@@ -759,7 +759,7 @@
       "/buckets/{bucket}/replication": {
         "get": {
           "operationId": "GetBucketReplication",
-          "description": "Read replication rules, configured targets and capability information from independently authorized sections. Requires bucket replication read or bucket target read. Rules and target details are read-only; runtime capability fields require admin:ServerInfo.",
+          "description": "Read replication rules, configured targets and capability information from independently authorized sections. Requires bucket replication read or bucket target read. Conditional rule removal requires bucket replication write. Runtime capability fields require admin:ServerInfo.",
           "parameters": [
             {
               "name": "bucket",
@@ -785,6 +785,27 @@
             "default": {
               "$ref": "#/components/responses/Error"
             }
+          }
+        }
+      },
+      "/buckets/{bucket}/replication:removeRule": {
+        "post": {
+          "operationId": "RemoveBucketReplicationRule",
+          "description": "Remove one operator-managed rule at the supplied configuration revision with s3:GetReplicationConfiguration and s3:PutReplicationConfiguration. Configured targets are preserved. Stale revisions return 409.",
+          "parameters": [
+            {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}}
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RemoveBucketReplicationRuleRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Committed local removal and peer propagation status when applicable.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReplicationChange"}}}
+            },
+            "409": {"$ref": "#/components/responses/Error"},
+            "default": {"$ref": "#/components/responses/Error"}
           }
         }
       },
@@ -2816,6 +2837,33 @@
         "type": "object",
         "required": ["name", "rules", "targets", "capabilities"],
         "properties": {"name": {"type": "string"}, "rules": {"$ref": "#/components/schemas/SectionStatus"}, "targets": {"$ref": "#/components/schemas/SectionStatus"}, "capabilities": {"$ref": "#/components/schemas/SectionStatus"}, "ruleEntries": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationRule"}}, "targetChoices": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationTarget"}, "maxItems": 50}, "referencedTargets": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationTarget"}}, "role": {"type": "string"}, "replicationCapabilities": {"type": "object"}, "supportedActions": {"type": "array", "items": {"type": "string"}}, "nextTargetPageToken": {"type": "string", "description": "Continue ListReplicationTargets on the same bucket with no filter."}}
+      },
+      "RemoveBucketReplicationRuleRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ruleId", "etag"],
+        "properties": {
+          "ruleId": {"type": "string", "minLength": 1, "description": "The exact ruleId from the snapshot."},
+          "etag": {"type": "string", "minLength": 1, "description": "The rules section etag from the same snapshot."}
+        }
+      },
+      "ReplicationChange": {
+        "type": "object",
+        "required": ["state", "steps", "ruleId"],
+        "properties": {
+          "state": {"type": "string", "enum": ["SUCCEEDED", "PARTIAL"]},
+          "steps": {"type": "array", "items": {"$ref": "#/components/schemas/SetupStep"}},
+          "ruleId": {"type": "string"}
+        }
+      },
+      "SetupStep": {
+        "type": "object",
+        "required": ["step", "state"],
+        "properties": {
+          "step": {"type": "string"},
+          "state": {"type": "string", "enum": ["SUCCEEDED", "FAILED"]},
+          "reason": {"type": "string"}
+        }
       },
       "BucketReplicationRule": {
         "type": "object",
