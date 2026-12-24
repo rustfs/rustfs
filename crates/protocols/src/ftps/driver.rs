@@ -56,7 +56,7 @@ fn parse_s3_path(path_input: &str) -> std::result::Result<(String, Option<String
     let cleaned_path = path::clean(path_input);
     let (bucket, object) = path::path_to_bucket_object(&cleaned_path);
 
-    if object.contains(path::GLOBAL_DIR_SUFFIX) {
+    if path::contains_dir_marker(&object) {
         return Err("internal directory marker is not allowed in FTPS paths".to_string());
     }
 
@@ -1579,7 +1579,7 @@ mod tests {
                         proptest::prop_assert!(!k.chars().any(char::is_control));
                         proptest::prop_assert!(!k.starts_with('/'));
                         proptest::prop_assert!(!k.split('/').any(|segment| segment == ".."));
-                        proptest::prop_assert!(!k.contains(path::GLOBAL_DIR_SUFFIX));
+                        proptest::prop_assert!(!path::contains_dir_marker(k));
                     }
                 }
             }
@@ -1595,7 +1595,16 @@ mod tests {
 
     #[test]
     fn parse_s3_path_rejects_internal_directory_marker() {
-        assert!(parse_s3_path("/bucket/__XLDIR__").is_err());
+        for marker_path in [
+            "/bucket/__XLDIR__",
+            "/bucket/__XLDIR__/",
+            "/bucket/prefix__XLDIR__/file",
+            "/bucket/dir/__XLDIR__/child",
+        ] {
+            assert!(parse_s3_path(marker_path).is_err(), "{marker_path}");
+        }
+        #[cfg(target_os = "windows")]
+        assert!(parse_s3_path("/bucket/__xldir__").is_err());
     }
 }
 
