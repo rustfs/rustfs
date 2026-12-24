@@ -18420,9 +18420,55 @@ async fn test_delete_volume() {
 
     disk.make_volumes(volumes.clone()).await.expect("operation should succeed");
 
-    disk.delete_volume("a", true).await.expect("operation should succeed");
+    disk.delete_volume("a123", true).await.expect("operation should succeed");
 
     let _ = fs::remove_dir_all(&p).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_operations_reject_reserved_control_volumes() {
+    let dir = tempfile::tempdir().expect("disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    let meta = dir.path().join(crate::disk::RUSTFS_META_BUCKET);
+    std::fs::create_dir_all(&meta).expect("meta dir");
+    std::fs::write(meta.join("format.json"), b"{}").expect("format control");
+    std::fs::create_dir_all(dir.path().join(crate::disk::RUSTFS_META_TMP_BUCKET)).expect("tmp dir");
+
+    for volume in [
+        crate::disk::RUSTFS_META_BUCKET,
+        crate::disk::MIGRATING_META_BUCKET,
+        crate::disk::RUSTFS_META_TMP_BUCKET,
+    ] {
+        assert!(
+            disk.delete_volume(volume, true).await.is_err(),
+            "delete_volume must refuse reserved volume {volume}"
+        );
+        assert!(
+            disk.delete_paths(volume, &["format.json".to_string()]).await.is_err(),
+            "delete_paths must refuse reserved volume {volume}"
+        );
+    }
+    assert!(meta.exists(), "reserved metadata directory must survive");
+    assert!(meta.join("format.json").exists(), "metadata file must survive");
+
+    assert!(disk.delete_volume("ab", true).await.is_err());
+    assert!(disk.delete_paths("ab", &["file".to_string()]).await.is_err());
+
+    let hash = "a".repeat(64);
+    let upload = format!("{}x{}", Uuid::new_v4(), Uuid::new_v4());
+    let staging = dir
+        .path()
+        .join(crate::disk::RUSTFS_META_MULTIPART_BUCKET)
+        .join(&hash)
+        .join(&upload);
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("xl.meta"), b"part").expect("staging file");
+    disk.delete_paths(crate::disk::RUSTFS_META_MULTIPART_BUCKET, &[format!("{hash}/{upload}/xl.meta")])
+        .await
+        .expect("multipart staging cleanup must remain allowed");
+    assert!(!staging.join("xl.meta").exists());
 }
 
 #[tokio::test]

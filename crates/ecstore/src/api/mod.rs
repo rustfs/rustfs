@@ -537,7 +537,8 @@ pub mod disk {
         PoolMetaNativeInspection, PoolMetaNativeObject, PoolMetaNativeRecoveryRequest, PoolMetaNativeRecoveryResponse,
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RenameDataResp, STORAGE_FORMAT_FILE, SnapshotLeaseToken,
-        UNCLEAN_SHUTDOWN_MARKER_PATH, UpdateMetadataOpts, VolumeInfo, WalkDirOptions, is_quota_mutation_fence_path, new_disk,
+        UNCLEAN_SHUTDOWN_MARKER_PATH, UpdateMetadataOpts, VolumeInfo, WalkDirOptions, is_multipart_staging_volume,
+        is_quota_mutation_fence_path, is_reserved_control_volume, is_valid_volume_name, new_disk,
         validate_batch_read_version_item_count, validate_format_control_path,
     };
     pub use crate::disk::{BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION, can_coalesce_file_writer_bytes, write_file_writer_bytes};

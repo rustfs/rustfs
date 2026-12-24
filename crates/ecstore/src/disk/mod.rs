@@ -67,6 +67,39 @@ pub const FORMAT_CONFIG_FILE: &str = "format.json";
 pub(crate) const FORMAT_BOOTSTRAP_FILE: &str = "format.json.bootstrap";
 pub(crate) const FORMAT_BOOTSTRAP_DONE_FILE: &str = "format.json.bootstrap.done";
 
+/// Returns true when `volname` is a valid volume-shaped name for disk
+/// mutation RPCs. Volume names must span at least three characters and avoid
+/// Windows-reserved characters.
+pub fn is_valid_volume_name(volname: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        volname.len() >= 3
+            && !volname.contains('|')
+            && !volname.contains('<')
+            && !volname.contains('>')
+            && !volname.contains('?')
+            && !volname.contains('*')
+            && !volname.contains(':')
+            && !volname.contains('"')
+            && !volname.contains('\\')
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        volname.len() >= 3
+    }
+}
+
+/// Returns true when `volume` addresses RustFS metadata or control state.
+pub fn is_reserved_control_volume(volume: &str) -> bool {
+    crate::bucket::utils::is_meta_bucketname(volume)
+}
+
+/// Multipart staging is the only metadata subtree internal DeletePaths callers
+/// may address remotely.
+pub fn is_multipart_staging_volume(volume: &str) -> bool {
+    volume == RUSTFS_META_MULTIPART_BUCKET
+}
+
 /// Validate an internal format control filename for atomic publication.
 ///
 /// # Errors

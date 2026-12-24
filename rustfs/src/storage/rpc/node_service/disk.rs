@@ -18,8 +18,8 @@ use crate::storage::storage_api::ecstore_disk::{
     MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation, MultipartSourceRequest, MultipartSourceV2Operation,
     MultipartSourceV2Request, MultipartSourceV2Response, POOL_META_NATIVE_CAS_METADATA_SUFFIX,
     PoolMetaNativeRecoveryRequest as NativeRecoveryRequest, QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET,
-    RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, is_quota_mutation_fence_path, require_source_condition,
-    validate_format_control_path,
+    RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, is_multipart_staging_volume, is_quota_mutation_fence_path,
+    is_reserved_control_volume, is_valid_volume_name, require_source_condition, validate_format_control_path,
 };
 use crate::storage::storage_api::rpc_consumer::node_service::{
     BatchReadVersionReq, BatchReadVersionResp, ConditionalFileUpdate, DeleteOptions, DiskError, DiskInfoOptions,
@@ -559,6 +559,15 @@ pub(super) enum DeleteVersionRpc {
     FailedOverwrite,
 }
 
+fn validate_delete_volume_request(volume: &str, allow_multipart_staging: bool) -> Result<(), DiskError> {
+    if !is_valid_volume_name(volume)
+        || (is_reserved_control_volume(volume) && !(allow_multipart_staging && is_multipart_staging_volume(volume)))
+    {
+        return Err(DiskError::other("Invalid arguments specified".to_string()));
+    }
+    Ok(())
+}
+
 impl NodeService {
     pub(super) fn quota_store_for_topology<'a>(
         &self,
@@ -802,6 +811,12 @@ impl NodeService {
             "delete_volume",
         )?;
         let request = request.into_inner();
+        if let Err(err) = validate_delete_volume_request(&request.volume, false) {
+            return Ok(Response::new(DeleteVolumeResponse {
+                success: false,
+                error: Some(err.into()),
+            }));
+        }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_volume(&request.volume, request.force).await {
                 Ok(_) => Ok(Response::new(DeleteVolumeResponse {
@@ -1779,6 +1794,12 @@ impl NodeService {
             "delete_paths",
         )?;
         let request = request.into_inner();
+        if let Err(err) = validate_delete_volume_request(&request.volume, true) {
+            return Ok(Response::new(DeletePathsResponse {
+                success: false,
+                error: Some(err.into()),
+            }));
+        }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_paths(&request.volume, &request.paths).await {
                 Ok(_) => Ok(Response::new(DeletePathsResponse {
