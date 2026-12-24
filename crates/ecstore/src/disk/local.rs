@@ -620,7 +620,7 @@ fn read_metadata_only_from_reader<R: std::io::Read>(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -693,7 +693,7 @@ fn read_listing_metadata_bytes_std(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -729,7 +729,7 @@ fn read_listing_metadata_bytes_std(
         let size = usize::try_from(metadata.len()).map_err(|err| ReadAllError::Disk(DiskError::other(err)))?;
         let want = match (major, minor) {
             (1, 0) => Some(size),
-            (1, 1..=3) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
+            (1, 1..) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
                 let header_len = initial_buf.len() - rest.len();
                 let crc_len = if minor >= 2 { 5 } else { 0 };
                 (sz as usize).checked_add(header_len)?.checked_add(crc_len)
