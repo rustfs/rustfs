@@ -879,3 +879,271 @@ async fn enabled_background_worker_drains_one_backlog_batch() {
         20
     );
 }
+
+#[tokio::test]
+async fn durable_drain_retains_transient_failures_and_retries_them_on_the_next_batch() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(20).await;
+    assert_eq!(table.inline(keys.clone()).await.deleted, 16);
+    assert_eq!(table.backlog().await.expect("pending backlog").pending_candidates, keys[16..]);
+
+    // Fail the first delete on keys[16] and the first read on keys[17] during durable drain.
+    table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[16], 1).await;
+    table.backend.fail_next_read(CLEANUP_BUCKET, &keys[17]).await;
+
+    let first = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("first drain with transient errors should succeed");
+    assert_eq!(first.deleted, 2);
+    assert!(first.remaining);
+    assert!(table.exists(&keys[16]).await);
+    assert!(table.exists(&keys[17]).await);
+    assert!(!table.exists(&keys[18]).await);
+    assert!(!table.exists(&keys[19]).await);
+    let retained = table
+        .backlog()
+        .await
+        .expect("transient failures must stay in the backlog")
+        .pending_candidates;
+    assert_eq!(retained, vec![keys[17].clone(), keys[16].clone()]);
+
+    let retry = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("retry drain should delete previously failed objects");
+    assert_eq!(retry.deleted, 2);
+    assert!(!retry.remaining);
+    assert!(table.backlog().await.is_none());
+    for key in &keys[16..] {
+        assert!(!table.exists(key).await, "{key} should be deleted after retry");
+    }
+}
+
+#[tokio::test]
+async fn paged_drain_moves_transient_delete_failure_to_page_tail_and_inline_failure_hands_off() {
+    // 1. Transient inline delete failure hands off to durable backlog and succeeds on drain.
+    let inline_table = CleanupTable::new().await;
+    let inline_keys = inline_table.seed_candidates(2).await;
+    inline_table
+        .backend
+        .fail_delete_attempt(CLEANUP_BUCKET, &inline_keys[0], 1)
+        .await;
+    let inline_result = inline_table.inline(inline_keys.clone()).await;
+    assert_eq!(inline_result.deleted, 1);
+    assert!(inline_result.remaining);
+    assert!(inline_table.exists(&inline_keys[0]).await);
+    assert!(!inline_table.exists(&inline_keys[1]).await);
+    assert_eq!(
+        inline_table
+            .backlog()
+            .await
+            .expect("inline transient failure should enqueue for retry")
+            .pending_candidates,
+        vec![inline_keys[0].clone()]
+    );
+    let retried = inline_table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("drain should retry inline failure");
+    assert_eq!(retried.deleted, 1);
+    assert!(!retried.remaining);
+    assert!(!inline_table.exists(&inline_keys[0]).await);
+    assert!(inline_table.backlog().await.is_none());
+
+    // 2. Paged backlog keeps transient delete failure at the tail without blocking remaining page items.
+    let paged = CleanupTable::new().await;
+    let keys = paged.seed_candidates(276).await;
+    assert_eq!(paged.inline(keys.clone()).await.deleted, 16);
+    // Drain the 256 inline pending_candidates (4 batches of 64) so only the 4-item page remains.
+    for _ in 0..4 {
+        let batch = paged
+            .store
+            .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+            .await
+            .expect("drain inline pending candidates");
+        assert!(batch.remaining);
+    }
+    let backlog = paged.backlog().await.expect("page should remain");
+    assert!(backlog.pending_candidates.is_empty());
+    assert_eq!(backlog.pending_pages.len(), 1);
+
+    let failed_key = &keys[272];
+    paged.backend.fail_delete_attempt(CLEANUP_BUCKET, failed_key, 1).await;
+    let small_budget = PostCommitMetadataCleanupBudget {
+        batch_size: 2,
+        ..PostCommitMetadataCleanupBudget::MAINTENANCE
+    };
+    let batch1 = paged
+        .store
+        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+            CLEANUP_BUCKET,
+            "sales",
+            "orders",
+            small_budget,
+            &PreauthorizedMetadataCleanupAuthorizer,
+        )
+        .await
+        .expect("paged drain with transient failure");
+    assert_eq!(batch1.deleted, 1);
+    assert!(batch1.remaining);
+    assert!(paged.exists(failed_key).await);
+    assert!(!paged.exists(&keys[273]).await);
+
+    // Next batch processes keys[274..276] ahead of the retried tail key (no head-of-line blocking).
+    let batch2 = paged
+        .store
+        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+            CLEANUP_BUCKET,
+            "sales",
+            "orders",
+            small_budget,
+            &PreauthorizedMetadataCleanupAuthorizer,
+        )
+        .await
+        .expect("second paged batch deletes healthy keys first");
+    assert_eq!(batch2.deleted, 2);
+    assert!(batch2.remaining);
+    assert!(paged.exists(failed_key).await);
+
+    // Final batch retries failed_key, deletes it, and cleans up both page and backlog index.
+    let batch3 = paged
+        .store
+        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
+            CLEANUP_BUCKET,
+            "sales",
+            "orders",
+            small_budget,
+            &PreauthorizedMetadataCleanupAuthorizer,
+        )
+        .await
+        .expect("final paged batch retries and succeeds");
+    assert_eq!(batch3.deleted, 1);
+    assert!(!batch3.remaining);
+    assert!(!paged.exists(failed_key).await);
+    assert!(paged.backlog().await.is_none());
+}
+
+#[tokio::test]
+async fn persistent_failure_rotates_behind_healthy_pages_instead_of_starving_them() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(3).await;
+    let namespace = Namespace::parse("sales").expect("namespace");
+    let name = IdentifierSegment::parse("orders").expect("table");
+    let page_1_id = Uuid::new_v4().to_string();
+    let page_2_id = Uuid::new_v4().to_string();
+    for (page_id, key) in [(&page_1_id, &keys[1]), (&page_2_id, &keys[2])] {
+        let page_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+            CLEANUP_BUCKET,
+            &namespace,
+            &name,
+            &table.entry.table_id,
+            page_id,
+        );
+        let page = TableMetadataCleanupBacklogPage {
+            version: TABLE_CATALOG_ENTRY_VERSION,
+            page_id: page_id.clone(),
+            table_bucket: CLEANUP_BUCKET.to_string(),
+            namespace: table.entry.namespace.clone(),
+            table: table.entry.table.clone(),
+            table_id: table.entry.table_id.clone(),
+            table_uuid: table.entry.table_uuid.clone(),
+            candidates: vec![key.clone()],
+        };
+        table
+            .backend
+            .put_json(
+                table.store.catalog_bucket(),
+                &page_path,
+                serde_json::to_value(page).expect("serialize page"),
+            )
+            .await;
+    }
+    let backlog_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_path(
+        CLEANUP_BUCKET,
+        &namespace,
+        &name,
+        &table.entry.table_id,
+    );
+    let backlog = TableMetadataCleanupBacklog {
+        version: TABLE_CATALOG_ENTRY_VERSION,
+        table_bucket: CLEANUP_BUCKET.to_string(),
+        namespace: table.entry.namespace.clone(),
+        table: table.entry.table.clone(),
+        table_id: table.entry.table_id.clone(),
+        table_uuid: table.entry.table_uuid.clone(),
+        authorization: TableMetadataCleanupAuthorization::Authorized,
+        pending_candidates: vec![keys[0].clone()],
+        pending_pages: vec![page_1_id.clone(), page_2_id.clone()],
+    };
+    table
+        .backend
+        .put_json(
+            table.store.catalog_bucket(),
+            &backlog_path,
+            serde_json::to_value(backlog).expect("serialize backlog"),
+        )
+        .await;
+
+    // Inline candidate fails transiently: rotates into a tail page behind page_1 and page_2.
+    table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[0], 1).await;
+    // Page 1 also fails on its first delete: rotates behind page_2 and the retried inline page.
+    table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[1], 1).await;
+
+    let step1 = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("step1 rotates failing inline candidate to tail page");
+    assert_eq!(step1.deleted, 0);
+    assert!(step1.remaining);
+    let after1 = table.backlog().await.expect("backlog after step1");
+    assert!(after1.pending_candidates.is_empty());
+    assert_eq!(after1.pending_pages.len(), 3);
+    assert_eq!(after1.pending_pages[0], page_1_id);
+    assert_eq!(after1.pending_pages[1], page_2_id);
+
+    let step2 = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("step2 rotates failing page_1 behind page_2");
+    assert_eq!(step2.deleted, 0);
+    assert!(step2.remaining);
+    let after2 = table.backlog().await.expect("backlog after step2");
+    assert_eq!(after2.pending_pages[0], page_2_id);
+    assert_eq!(after2.pending_pages.last(), Some(&page_1_id));
+
+    // Healthy page_2 is deleted without being starved by failing keys[0] or keys[1].
+    let step3 = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("step3 deletes healthy page_2");
+    assert_eq!(step3.deleted, 1);
+    assert!(step3.remaining);
+    assert!(!table.exists(&keys[2]).await);
+
+    // Subsequent drains retry keys[0] and keys[1], delete both, and clear the backlog.
+    let step4 = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("step4 retries keys[0]");
+    assert_eq!(step4.deleted, 1);
+    assert!(step4.remaining);
+    assert!(!table.exists(&keys[0]).await);
+
+    let step5 = table
+        .store
+        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .await
+        .expect("step5 retries keys[1] and clears backlog");
+    assert_eq!(step5.deleted, 1);
+    assert!(!step5.remaining);
+    assert!(!table.exists(&keys[1]).await);
+    assert!(table.backlog().await.is_none());
+}
