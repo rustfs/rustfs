@@ -20,6 +20,7 @@ use http::HeaderMap;
 use rustfs_lock::NamespaceLockWrapper;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 pub(crate) mod remote_transport_fixture {
@@ -546,6 +547,10 @@ pub(crate) trait ScannerStorage:
     async fn heal_divergent_bucket_for_scanner(&self, _bucket: &str) -> EcstoreResultType<bool> {
         Ok(false)
     }
+    /// Remove caches that outlived their bucket; backends without buckets have none.
+    async fn reclaim_deleted_bucket_caches(&self, _cancel: &CancellationToken) -> EcstoreResultType<usize> {
+        Ok(0)
+    }
     fn all_set_disks(&self) -> Vec<Arc<EcstoreSetDisks>>;
     async fn scanner_pause_backlog_writable_set_disks(&self) -> Vec<Arc<EcstoreSetDisks>>;
     async fn save_scanner_pause_backlog_replica_for_membership(
@@ -606,6 +611,10 @@ impl ScannerStorage for EcstoreStore {
 
     fn scanner_namespace_mutation_generation(&self) -> u64 {
         EcstoreStore::scanner_namespace_mutation_generation(self)
+    }
+
+    async fn reclaim_deleted_bucket_caches(&self, cancel: &CancellationToken) -> EcstoreResultType<usize> {
+        EcstoreStore::reclaim_deleted_bucket_caches(self, cancel).await
     }
 
     async fn scanner_data_movement_activity(&self) -> (bool, bool, u64) {

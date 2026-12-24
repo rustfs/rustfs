@@ -604,7 +604,7 @@ impl ECStore {
         }
     }
 
-    async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
+    pub(super) async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureReadQuorum);
@@ -5886,6 +5886,94 @@ mod tests {
         }
 
         (temp_dir, ecstore)
+    }
+
+    const DELETED_BUCKET: &str = "deleted-bucket";
+
+    async fn save_scanner_caches(store: &Arc<ECStore>, bucket: &str) {
+        for name in [".usage-cache.bin", ".usage-cache.bin.bkp", ".usage-progress.json"] {
+            crate::config::com::save_config(store.clone(), &format!("{BUCKET_META_PREFIX}/{bucket}/{name}"), b"cache".to_vec())
+                .await
+                .expect("scanner cache fixture");
+        }
+    }
+
+    fn drives_with_metadata_prefix(root: &std::path::Path, bucket: &str) -> usize {
+        (0..4)
+            .filter(|drive| {
+                root.join(format!("pool0-disk{drive}"))
+                    .join(RUSTFS_META_BUCKET)
+                    .join(BUCKET_META_PREFIX)
+                    .join(bucket)
+                    .exists()
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_cache_reclaim_removes_only_scanner_caches_of_deleted_buckets() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket("live-bucket", &MakeBucketOptions::default())
+            .await
+            .expect("live bucket");
+        let kept = ["live-bucket", "unknown-content", crate::disk::HEAL_REPLACEMENT_RECOVERY_DIR];
+        for bucket in kept.into_iter().chain([DELETED_BUCKET]) {
+            save_scanner_caches(&store, bucket).await;
+        }
+        crate::config::com::save_config(
+            store.clone(),
+            &format!("{BUCKET_META_PREFIX}/unknown-content/other.json"),
+            b"{}".to_vec(),
+        )
+        .await
+        .expect("content the scanner does not own");
+        let cancel = CancellationToken::new();
+
+        assert_eq!(store.reclaim_deleted_bucket_caches(&cancel).await.expect("reclaim"), 1);
+
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+        for bucket in kept {
+            assert_eq!(drives_with_metadata_prefix(dirs.path(), bucket), 4, "{bucket}");
+        }
+        assert_eq!(store.reclaim_deleted_bucket_caches(&cancel).await.expect("a second run"), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_cache_reclaim_defers_while_deletion_is_unproven() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        save_scanner_caches(&store, DELETED_BUCKET).await;
+        let cancel = CancellationToken::new();
+
+        let in_use = store
+            .acquire_bucket_lifecycle_read_lock(DELETED_BUCKET)
+            .await
+            .expect("another operation on the name");
+        assert_eq!(
+            store
+                .reclaim_deleted_bucket_caches(&cancel)
+                .await
+                .expect("a busy name is skipped"),
+            0
+        );
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+        drop(in_use);
+
+        let set = store.pools[0].disk_set[0].clone();
+        let offline = take_set_disks_offline(&store, &set, &[0]).await;
+        store
+            .reclaim_deleted_bucket_caches(&cancel)
+            .await
+            .expect_err("a drive that cannot answer could still hold the bucket");
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+        restore_set_disks(&store, &set, offline).await;
+
+        assert_eq!(store.reclaim_deleted_bucket_caches(&cancel).await.expect("reclaim"), 1);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
     }
 
     async fn take_set_disks_offline(
