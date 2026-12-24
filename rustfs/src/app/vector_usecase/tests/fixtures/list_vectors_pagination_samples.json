@@ -274,32 +274,20 @@
         "segment_count": null,
         "segment_index": null
       },
-      "total_pages": 2,
+      "total_pages": 1,
       "total_items": 16,
       "unique_keys": 16,
       "pages": [
         {
           "page_index": 0,
           "requested_max_results": 1000,
-          "item_count": 10,
+          "item_count": 16,
           "first_key": "vec-0000",
-          "last_key": "vec-0009",
-          "serialized_vectors_json_bytes": 960637,
-          "wire_response_body_bytes": 961841,
-          "raw_logical_dataset_bytes": 970657,
-          "projected_raw_column_bytes": 960427,
-          "has_next_token": true
-        },
-        {
-          "page_index": 1,
-          "requested_max_results": 1000,
-          "item_count": 6,
-          "first_key": "vec-0010",
           "last_key": "vec-0015",
-          "serialized_vectors_json_bytes": 576388,
-          "wire_response_body_bytes": 576407,
-          "raw_logical_dataset_bytes": 582400,
-          "projected_raw_column_bytes": 576262,
+          "serialized_vectors_json_bytes": 1537025,
+          "wire_response_body_bytes": 1537054,
+          "raw_logical_dataset_bytes": 1553057,
+          "projected_raw_column_bytes": 1536689,
           "has_next_token": false
         }
       ]
@@ -314,32 +302,20 @@
         "segment_count": null,
         "segment_index": null
       },
-      "total_pages": 2,
+      "total_pages": 1,
       "total_items": 16,
       "unique_keys": 16,
       "pages": [
         {
           "page_index": 0,
           "requested_max_results": 1000,
-          "item_count": 10,
+          "item_count": 16,
           "first_key": "vec-0000",
-          "last_key": "vec-0009",
-          "serialized_vectors_json_bytes": 980265,
-          "wire_response_body_bytes": 981475,
-          "raw_logical_dataset_bytes": 970657,
-          "projected_raw_column_bytes": 970667,
-          "has_next_token": true
-        },
-        {
-          "page_index": 1,
-          "requested_max_results": 1000,
-          "item_count": 6,
-          "first_key": "vec-0010",
           "last_key": "vec-0015",
-          "serialized_vectors_json_bytes": 587991,
-          "wire_response_body_bytes": 588010,
-          "raw_logical_dataset_bytes": 582400,
-          "projected_raw_column_bytes": 582406,
+          "serialized_vectors_json_bytes": 1568256,
+          "wire_response_body_bytes": 1568285,
+          "raw_logical_dataset_bytes": 1553057,
+          "projected_raw_column_bytes": 1553073,
           "has_next_token": false
         }
       ]
@@ -412,32 +388,20 @@
         "segment_count": null,
         "segment_index": null
       },
-      "total_pages": 2,
+      "total_pages": 1,
       "total_items": 17,
       "unique_keys": 17,
       "pages": [
         {
           "page_index": 0,
           "requested_max_results": 1000,
-          "item_count": 16,
+          "item_count": 17,
           "first_key": "vec-0000",
-          "last_key": "vec-0015",
-          "serialized_vectors_json_bytes": 1048576,
-          "wire_response_body_bytes": 1049774,
-          "raw_logical_dataset_bytes": 1052320,
-          "projected_raw_column_bytes": 1048240,
-          "has_next_token": true
-        },
-        {
-          "page_index": 1,
-          "requested_max_results": 1000,
-          "item_count": 1,
-          "first_key": "vec-0016",
           "last_key": "vec-0016",
-          "serialized_vectors_json_bytes": 1024,
-          "wire_response_body_bytes": 1038,
-          "raw_logical_dataset_bytes": 1258,
-          "projected_raw_column_bytes": 1003,
+          "serialized_vectors_json_bytes": 1049600,
+          "wire_response_body_bytes": 1049630,
+          "raw_logical_dataset_bytes": 1053578,
+          "projected_raw_column_bytes": 1049243,
           "has_next_token": false
         }
       ]
@@ -452,32 +416,20 @@
         "segment_count": null,
         "segment_index": null
       },
-      "total_pages": 2,
+      "total_pages": 1,
       "total_items": 16,
       "unique_keys": 16,
       "pages": [
         {
           "page_index": 0,
           "requested_max_results": 1000,
-          "item_count": 15,
+          "item_count": 16,
           "first_key": "vec-0000",
-          "last_key": "vec-0014",
-          "serialized_vectors_json_bytes": 983040,
-          "wire_response_body_bytes": 984242,
-          "raw_logical_dataset_bytes": 986550,
-          "projected_raw_column_bytes": 982725,
-          "has_next_token": true
-        },
-        {
-          "page_index": 1,
-          "requested_max_results": 1000,
-          "item_count": 1,
-          "first_key": "vec-0015",
           "last_key": "vec-0015",
-          "serialized_vectors_json_bytes": 65537,
-          "wire_response_body_bytes": 65551,
-          "raw_logical_dataset_bytes": 65771,
-          "projected_raw_column_bytes": 65516,
+          "serialized_vectors_json_bytes": 1048577,
+          "wire_response_body_bytes": 1048606,
+          "raw_logical_dataset_bytes": 1052321,
+          "projected_raw_column_bytes": 1048241,
           "has_next_token": false
         }
       ]
@@ -505,7 +457,7 @@
           "first_key": "vec-0000",
           "last_key": "vec-0000",
           "serialized_vectors_json_bytes": 98047,
-          "wire_response_body_bytes": 99247,
+          "wire_response_body_bytes": 99222,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -517,7 +469,7 @@
           "first_key": "vec-0001",
           "last_key": "vec-0001",
           "serialized_vectors_json_bytes": 98035,
-          "wire_response_body_bytes": 99235,
+          "wire_response_body_bytes": 99210,
           "raw_logical_dataset_bytes": 97065,
           "projected_raw_column_bytes": 97066,
           "has_next_token": true
@@ -529,7 +481,7 @@
           "first_key": "vec-0002",
           "last_key": "vec-0002",
           "serialized_vectors_json_bytes": 98002,
-          "wire_response_body_bytes": 99202,
+          "wire_response_body_bytes": 99177,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -541,7 +493,7 @@
           "first_key": "vec-0003",
           "last_key": "vec-0003",
           "serialized_vectors_json_bytes": 98020,
-          "wire_response_body_bytes": 99220,
+          "wire_response_body_bytes": 99195,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -553,7 +505,7 @@
           "first_key": "vec-0004",
           "last_key": "vec-0004",
           "serialized_vectors_json_bytes": 98037,
-          "wire_response_body_bytes": 99237,
+          "wire_response_body_bytes": 99212,
           "raw_logical_dataset_bytes": 97065,
           "projected_raw_column_bytes": 97066,
           "has_next_token": true
@@ -565,7 +517,7 @@
           "first_key": "vec-0005",
           "last_key": "vec-0005",
           "serialized_vectors_json_bytes": 97990,
-          "wire_response_body_bytes": 99190,
+          "wire_response_body_bytes": 99165,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -577,7 +529,7 @@
           "first_key": "vec-0006",
           "last_key": "vec-0006",
           "serialized_vectors_json_bytes": 98062,
-          "wire_response_body_bytes": 99262,
+          "wire_response_body_bytes": 99237,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -589,7 +541,7 @@
           "first_key": "vec-0007",
           "last_key": "vec-0007",
           "serialized_vectors_json_bytes": 98013,
-          "wire_response_body_bytes": 99213,
+          "wire_response_body_bytes": 99188,
           "raw_logical_dataset_bytes": 97065,
           "projected_raw_column_bytes": 97066,
           "has_next_token": true
@@ -601,7 +553,7 @@
           "first_key": "vec-0008",
           "last_key": "vec-0008",
           "serialized_vectors_json_bytes": 98025,
-          "wire_response_body_bytes": 99225,
+          "wire_response_body_bytes": 99200,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -613,7 +565,7 @@
           "first_key": "vec-0009",
           "last_key": "vec-0009",
           "serialized_vectors_json_bytes": 98034,
-          "wire_response_body_bytes": 99235,
+          "wire_response_body_bytes": 99210,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -625,7 +577,7 @@
           "first_key": "vec-0010",
           "last_key": "vec-0010",
           "serialized_vectors_json_bytes": 98002,
-          "wire_response_body_bytes": 99203,
+          "wire_response_body_bytes": 99178,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -637,7 +589,7 @@
           "first_key": "vec-0011",
           "last_key": "vec-0011",
           "serialized_vectors_json_bytes": 98035,
-          "wire_response_body_bytes": 99236,
+          "wire_response_body_bytes": 99211,
           "raw_logical_dataset_bytes": 97067,
           "projected_raw_column_bytes": 97068,
           "has_next_token": true
@@ -649,7 +601,7 @@
           "first_key": "vec-0012",
           "last_key": "vec-0012",
           "serialized_vectors_json_bytes": 97985,
-          "wire_response_body_bytes": 99186,
+          "wire_response_body_bytes": 99161,
           "raw_logical_dataset_bytes": 97067,
           "projected_raw_column_bytes": 97068,
           "has_next_token": true
@@ -661,7 +613,7 @@
           "first_key": "vec-0013",
           "last_key": "vec-0013",
           "serialized_vectors_json_bytes": 98013,
-          "wire_response_body_bytes": 99214,
+          "wire_response_body_bytes": 99189,
           "raw_logical_dataset_bytes": 97066,
           "projected_raw_column_bytes": 97067,
           "has_next_token": true
@@ -673,7 +625,7 @@
           "first_key": "vec-0014",
           "last_key": "vec-0014",
           "serialized_vectors_json_bytes": 97972,
-          "wire_response_body_bytes": 99173,
+          "wire_response_body_bytes": 99148,
           "raw_logical_dataset_bytes": 97067,
           "projected_raw_column_bytes": 97068,
           "has_next_token": true
@@ -713,7 +665,7 @@
           "first_key": "vec-0000",
           "last_key": "vec-0004",
           "serialized_vectors_json_bytes": 490141,
-          "wire_response_body_bytes": 491340,
+          "wire_response_body_bytes": 491325,
           "raw_logical_dataset_bytes": 485328,
           "projected_raw_column_bytes": 485333,
           "has_next_token": true
@@ -725,7 +677,7 @@
           "first_key": "vec-0005",
           "last_key": "vec-0009",
           "serialized_vectors_json_bytes": 490124,
-          "wire_response_body_bytes": 491324,
+          "wire_response_body_bytes": 491309,
           "raw_logical_dataset_bytes": 485329,
           "projected_raw_column_bytes": 485334,
           "has_next_token": true
@@ -737,7 +689,7 @@
           "first_key": "vec-0010",
           "last_key": "vec-0014",
           "serialized_vectors_json_bytes": 490007,
-          "wire_response_body_bytes": 491207,
+          "wire_response_body_bytes": 491192,
           "raw_logical_dataset_bytes": 485333,
           "projected_raw_column_bytes": 485338,
           "has_next_token": true
@@ -777,7 +729,7 @@
           "first_key": "vec-0000",
           "last_key": "vec-0007",
           "serialized_vectors_json_bytes": 784206,
-          "wire_response_body_bytes": 785412,
+          "wire_response_body_bytes": 785394,
           "raw_logical_dataset_bytes": 776525,
           "projected_raw_column_bytes": 776533,
           "has_next_token": true
@@ -806,32 +758,20 @@
         "segment_count": null,
         "segment_index": null
       },
-      "total_pages": 2,
+      "total_pages": 1,
       "total_items": 16,
       "unique_keys": 16,
       "pages": [
         {
           "page_index": 0,
           "requested_max_results": null,
-          "item_count": 10,
+          "item_count": 16,
           "first_key": "vec-0000",
-          "last_key": "vec-0009",
-          "serialized_vectors_json_bytes": 980265,
-          "wire_response_body_bytes": 981463,
-          "raw_logical_dataset_bytes": 970657,
-          "projected_raw_column_bytes": 970667,
-          "has_next_token": true
-        },
-        {
-          "page_index": 1,
-          "requested_max_results": null,
-          "item_count": 6,
-          "first_key": "vec-0010",
           "last_key": "vec-0015",
-          "serialized_vectors_json_bytes": 587991,
-          "wire_response_body_bytes": 588010,
-          "raw_logical_dataset_bytes": 582400,
-          "projected_raw_column_bytes": 582406,
+          "serialized_vectors_json_bytes": 1568256,
+          "wire_response_body_bytes": 1568285,
+          "raw_logical_dataset_bytes": 1553057,
+          "projected_raw_column_bytes": 1553073,
           "has_next_token": false
         }
       ]
@@ -857,7 +797,7 @@
           "first_key": "vec-0000",
           "last_key": "vec-0002",
           "serialized_vectors_json_bytes": 294084,
-          "wire_response_body_bytes": 295274,
+          "wire_response_body_bytes": 295266,
           "raw_logical_dataset_bytes": 291197,
           "projected_raw_column_bytes": 291200,
           "has_next_token": true
@@ -869,7 +809,7 @@
           "first_key": "vec-0003",
           "last_key": "vec-0011",
           "serialized_vectors_json_bytes": 882218,
-          "wire_response_body_bytes": 883415,
+          "wire_response_body_bytes": 883407,
           "raw_logical_dataset_bytes": 873593,
           "projected_raw_column_bytes": 873602,
           "has_next_token": true
@@ -908,56 +848,20 @@
             "segment_count": 1,
             "segment_index": 0
           },
-          "total_pages": 4,
+          "total_pages": 1,
           "total_items": 36,
           "unique_keys": 36,
           "pages": [
             {
               "page_index": 0,
               "requested_max_results": 1000,
-              "item_count": 10,
+              "item_count": 36,
               "first_key": "vec-0000",
-              "last_key": "vec-0009",
-              "serialized_vectors_json_bytes": 960637,
-              "wire_response_body_bytes": 961819,
-              "raw_logical_dataset_bytes": 965537,
-              "projected_raw_column_bytes": 960427,
-              "has_next_token": true
-            },
-            {
-              "page_index": 1,
-              "requested_max_results": 1000,
-              "item_count": 10,
-              "first_key": "vec-0010",
-              "last_key": "vec-0019",
-              "serialized_vectors_json_bytes": 960646,
-              "wire_response_body_bytes": 961828,
-              "raw_logical_dataset_bytes": 965546,
-              "projected_raw_column_bytes": 960436,
-              "has_next_token": true
-            },
-            {
-              "page_index": 2,
-              "requested_max_results": 1000,
-              "item_count": 10,
-              "first_key": "vec-0020",
-              "last_key": "vec-0029",
-              "serialized_vectors_json_bytes": 960647,
-              "wire_response_body_bytes": 961829,
-              "raw_logical_dataset_bytes": 965547,
-              "projected_raw_column_bytes": 960437,
-              "has_next_token": true
-            },
-            {
-              "page_index": 3,
-              "requested_max_results": 1000,
-              "item_count": 6,
-              "first_key": "vec-0030",
               "last_key": "vec-0035",
-              "serialized_vectors_json_bytes": 576388,
-              "wire_response_body_bytes": 576407,
-              "raw_logical_dataset_bytes": 579328,
-              "projected_raw_column_bytes": 576262,
+              "serialized_vectors_json_bytes": 3458318,
+              "wire_response_body_bytes": 3458367,
+              "raw_logical_dataset_bytes": 3475958,
+              "projected_raw_column_bytes": 3457562,
               "has_next_token": false
             }
           ]
@@ -985,32 +889,20 @@
             "segment_count": 2,
             "segment_index": 0
           },
-          "total_pages": 2,
+          "total_pages": 1,
           "total_items": 18,
           "unique_keys": 18,
           "pages": [
             {
               "page_index": 0,
               "requested_max_results": 1000,
-              "item_count": 10,
+              "item_count": 18,
               "first_key": "vec-0000",
-              "last_key": "vec-0018",
-              "serialized_vectors_json_bytes": 960642,
-              "wire_response_body_bytes": 961820,
-              "raw_logical_dataset_bytes": 965542,
-              "projected_raw_column_bytes": 960432,
-              "has_next_token": true
-            },
-            {
-              "page_index": 1,
-              "requested_max_results": 1000,
-              "item_count": 8,
-              "first_key": "vec-0020",
               "last_key": "vec-0034",
-              "serialized_vectors_json_bytes": 768517,
-              "wire_response_body_bytes": 768538,
-              "raw_logical_dataset_bytes": 772437,
-              "projected_raw_column_bytes": 768349,
+              "serialized_vectors_json_bytes": 1729159,
+              "wire_response_body_bytes": 1729190,
+              "raw_logical_dataset_bytes": 1737979,
+              "projected_raw_column_bytes": 1728781,
               "has_next_token": false
             }
           ]
@@ -1025,32 +917,20 @@
             "segment_count": 2,
             "segment_index": 1
           },
-          "total_pages": 2,
+          "total_pages": 1,
           "total_items": 18,
           "unique_keys": 18,
           "pages": [
             {
               "page_index": 0,
               "requested_max_results": 1000,
-              "item_count": 10,
+              "item_count": 18,
               "first_key": "vec-0001",
-              "last_key": "vec-0019",
-              "serialized_vectors_json_bytes": 960641,
-              "wire_response_body_bytes": 961818,
-              "raw_logical_dataset_bytes": 965541,
-              "projected_raw_column_bytes": 960431,
-              "has_next_token": true
-            },
-            {
-              "page_index": 1,
-              "requested_max_results": 1000,
-              "item_count": 8,
-              "first_key": "vec-0021",
               "last_key": "vec-0035",
-              "serialized_vectors_json_bytes": 768518,
-              "wire_response_body_bytes": 768539,
-              "raw_logical_dataset_bytes": 772438,
-              "projected_raw_column_bytes": 768350,
+              "serialized_vectors_json_bytes": 1729159,
+              "wire_response_body_bytes": 1729190,
+              "raw_logical_dataset_bytes": 1737979,
+              "projected_raw_column_bytes": 1728781,
               "has_next_token": false
             }
           ]
@@ -1715,16 +1595,16 @@
   ],
   "findings": {
     "local_verified": [
-      "Current RustFS meters cumulative serialized ListOutputVector JSON bytes against 1,048,576 B (1 MiB) per page (`rustfs/src/vector/service.rs:742-751`).",
-      "Return projection flags DO affect current RustFS metering: 16 x 96 KiB records return in 1 page [16] when returnMetadata is omitted/false, and split into 2 pages [10, 6] when returnMetadata=true.",
-      "Boundary attribution is inclusive (`next_bytes <= 1,048,576`): cumulative 1,048,575 B and exact 1,048,576 B keep record #15 on Page 1 with nextToken=None when terminal (and nextToken=Some pointing to #16 when non-terminal); 1,048,577 B defers record #15 to Page 2 as first_key.",
-      "Single-record > 1 MiB overflow is unreachable for valid S3 Vectors records because max key (<= 4,096 B) + max 4,096 float32 dimension + max 102,400 B total metadata is < 160 KiB.",
+      "RustFS meters cumulative raw projected column bytes (`key` UTF-8 + projected `float32` vector + projected raw metadata JSON) against 62,914,560 B (`60 MiB` = `60 * 1024 * 1024`) per page without per-row JSON re-serialization (`rustfs/src/vector/service.rs`).",
+      "Pages exceeding 1 MiB (`ds_16x96k_over_1mib` ~1.55 MB and `ds_36x96k_segmented` ~3.46 MB) no longer split prematurely at 1 MiB: all 4 `(returnData, returnMetadata)` combinations return on 1 page when <= `maxResults` and <= 60 MiB.",
+      "On-demand column projection omits unprojected vector and metadata columns from both storage reads and page metering, and inclusive boundary attribution (`next_bytes <= 62,914,560`) keeps exact-budget terminal pages free of trailing `nextToken` while deferring `60 MiB + 1` rows to the next page.",
+      "Single-record > 60 MiB overflow is unreachable for valid S3 Vectors records because max key (<= 4,096 B) + max 4,096 float32 dimension + max 102,400 B total metadata is < 160 KiB.",
       "Dynamic maxResults changes across continuation pages (e.g. 3 -> 9 -> 1000) are accepted, while changing segmentCount, segmentIndex, returnData, or returnMetadata with nextToken is rejected with 400 ValidationException.",
       "Parallel segmented sweeps (segmentCount = 1, 2, 4, 16) meter bytes per-segment (skipped sibling-segment rows are not charged), produce pairwise disjoint key sets, match the exact 36-key dataset union, and emit no trailing nextToken on terminal pages."
     ],
     "aws_spec_documented": [
-      "Botocore 2025-07-15 (d35cf006) ListVectors documents pagination up to maxResults (default 500, max 1000) or 1 MB of response data / 60 MB of processed dataset, with segmentCount (1..=16) and segmentIndex (0..segmentCount).",
-      "Issue #3557 PR 10 replaces current serialized-JSON 1 MiB accumulation with bounded-memory 60 MB processed-dataset metering while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation."
+      "Botocore 2025-07-15 (d35cf006) ListVectorsInput.maxResults specifies a default of 500 (1..=1000) and stops early with a nextToken if the processed dataset size exceeds 60 MB before reaching maxResults, with segmentCount (1..=16) and segmentIndex (0..segmentCount).",
+      "Issue #3557 PR 10 enforces bounded-memory 60 MiB processed-dataset metering (`ListVectorsMemoryBudget` + bounded 16-row metadata Arrow batches) while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation."
     ],
     "pending_aws_live_confirmation_for_pr10": [
       "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 records) vs binary 60 MiB / 62,914,560 B (642 records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.",

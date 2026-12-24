@@ -22,6 +22,9 @@ use std::sync::RwLock;
 pub const VECTOR_BUCKET_DIRECTORY_VERSION: u16 = 1;
 pub const VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES: usize = 16 * 1024;
 pub const VECTOR_BUCKET_DIRECTORY_ROOT: &str = "s3vectors/catalog/bucket-directory/v1/";
+pub const VECTOR_BUCKET_PENDING_RETIREMENT_VERSION: u16 = 1;
+pub const VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES: usize = 16 * 1024;
+pub const VECTOR_BUCKET_PENDING_RETIREMENT_ROOT: &str = "s3vectors/catalog/bucket-pending-retirements/v1/";
 pub const DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE: StdDuration = StdDuration::from_secs(30);
 
 fn is_lower_ascii_alphanumeric(byte: u8) -> bool {
@@ -289,6 +292,7 @@ pub struct VectorBucketDirectoryRuntime {
     lease_duration: RwLock<StdDuration>,
     active_reservations: Arc<parking_lot::Mutex<BTreeSet<Uuid>>>,
     active_cleanups: ActiveCleanups,
+    bucket_retirement_notify: tokio::sync::Notify,
 }
 
 impl Default for VectorBucketDirectoryRuntime {
@@ -305,7 +309,16 @@ impl VectorBucketDirectoryRuntime {
             lease_duration: RwLock::new(lease_duration),
             active_reservations: Arc::new(parking_lot::Mutex::new(BTreeSet::new())),
             active_cleanups: ActiveCleanups::default(),
+            bucket_retirement_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    pub fn notify_bucket_retirement(&self) {
+        self.bucket_retirement_notify.notify_one();
+    }
+
+    pub fn bucket_retirement_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.bucket_retirement_notify.notified()
     }
 
     pub fn boot_id(&self) -> Uuid {
@@ -1126,6 +1139,530 @@ pub async fn list_pending_vector_buckets<B: TableCatalogObjectBackend>(
     })
 }
 
+pub fn vector_bucket_pending_retirement_scope_prefix(
+    account: &AccountNamespaceId,
+    region: &str,
+) -> TableCatalogStoreResult<String> {
+    Ok(format!(
+        "{VECTOR_BUCKET_PENDING_RETIREMENT_ROOT}{}/",
+        vector_bucket_directory_scope_hash(account, region)?
+    ))
+}
+
+pub fn vector_bucket_pending_retirement_entry_path(handle: &BucketHandle) -> TableCatalogStoreResult<String> {
+    if handle.kind() != BucketKind::Vector {
+        return Err(TableCatalogStoreError::Invalid(
+            "Vector bucket pending retirement requires Vector kind".to_string(),
+        ));
+    }
+    validate_vector_bucket_handle_syntax(handle)
+        .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket pending retirement handle: {err}")))?;
+    Ok(format!(
+        "{}{}/{}.json",
+        vector_bucket_pending_retirement_scope_prefix(handle.account_namespace_id(), handle.region())?,
+        handle.storage_bucket_id().as_str(),
+        handle.incarnation().as_uuid()
+    ))
+}
+
+fn is_valid_pending_retirement_relative_path(relative: &str) -> bool {
+    let Some((storage_id, file)) = relative.split_once('/') else {
+        return false;
+    };
+    !file.contains('/')
+        && BucketMetadata::is_canonical_vector_storage_bucket_id(storage_id)
+        && file
+            .strip_suffix(".json")
+            .and_then(|raw| Uuid::try_parse(raw).ok())
+            .is_some_and(|id| !id.is_nil() && id.hyphenated().to_string() == file[..file.len() - 5])
+}
+
+/// Durable pending physical retirement reference keyed by `(storage_bucket_id, incarnation)`.
+///
+/// Written before the single conditional directory unbind in `DeleteVectorBucket`.
+/// The directory entry itself is the atomic commit point: if a crash occurs before
+/// the directory entry is unbound, the directory still binds `(storage_bucket_id, incarnation)`
+/// in `Committed` phase and recovery discards this staged record while preserving the bucket;
+/// once the conditional directory unbind commits, `(storage_bucket_id, incarnation)` can never
+/// be rebound and background maintenance reclaims the retired physical bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorBucketPendingRetirementRecordV1 {
+    pub version: u16,
+    pub bucket: VectorBucketBindingV1,
+    pub directory_reservation_id: Uuid,
+    pub directory_etag: String,
+    pub requested_at: String,
+}
+
+impl VectorBucketPendingRetirementRecordV1 {
+    pub fn validate(&self) -> TableCatalogStoreResult<BucketHandle> {
+        if self.version != VECTOR_BUCKET_PENDING_RETIREMENT_VERSION {
+            return Err(TableCatalogStoreError::Unsupported(format!(
+                "unsupported Vector bucket pending retirement version: {}",
+                self.version
+            )));
+        }
+        let handle = self.bucket.to_handle()?;
+        validate_vector_bucket_handle_syntax(&handle)
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket retirement handle: {err}")))?;
+        if self.directory_reservation_id.is_nil() || self.directory_etag.is_empty() {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket pending retirement requires non-empty directory reservation and ETag".to_string(),
+            ));
+        }
+        parse_utc_rfc3339(&self.requested_at, "requested_at")?;
+        Ok(handle)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorBucketPendingRetirementSnapshot {
+    pub record: VectorBucketPendingRetirementRecordV1,
+    pub handle: BucketHandle,
+    pub reference: CatalogMetadataRef,
+}
+
+impl VectorBucketPendingRetirementSnapshot {
+    fn from_stored_object(expected_path: &str, object: &TableCatalogObject) -> TableCatalogStoreResult<Self> {
+        let record: VectorBucketPendingRetirementRecordV1 = serde_json::from_slice(&object.data).map_err(|err| {
+            TableCatalogStoreError::Invalid(format!("invalid Vector bucket pending retirement record at {expected_path}: {err}"))
+        })?;
+        let handle = record.validate()?;
+        let canonical_path = vector_bucket_pending_retirement_entry_path(&handle)?;
+        if canonical_path != expected_path {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket pending retirement identity does not match its object path".to_string(),
+            ));
+        }
+        let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(expected_path.to_owned())?, object)?;
+        if reference.etag().is_none_or(str::is_empty) {
+            return Err(TableCatalogStoreError::Unavailable(
+                "Vector bucket pending retirement record has no conditional-write ETag".to_string(),
+            ));
+        }
+        Ok(Self {
+            record,
+            handle,
+            reference,
+        })
+    }
+
+    pub fn bucket_handle(&self) -> &BucketHandle {
+        &self.handle
+    }
+
+    pub fn etag(&self) -> TableCatalogStoreResult<&str> {
+        self.reference.etag().filter(|etag| !etag.is_empty()).ok_or_else(|| {
+            TableCatalogStoreError::Unavailable("Vector bucket pending retirement snapshot lacks an exact ETag".to_string())
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingVectorBucketRetirementStatus {
+    /// No pending retirement record exists for this `(storage_bucket_id, incarnation)`.
+    Absent,
+    /// A staged retirement record from an earlier attempt that crashed before directory
+    /// unbind committed was cleaned up, leaving the live committed bucket intact.
+    RolledBackPreCommit,
+    /// Directory unbind has committed; background cleanup owns physical deletion.
+    Committed(Box<VectorBucketPendingRetirementSnapshot>),
+}
+
+pub struct VectorBucketPendingRetirementPage {
+    pub entries: Vec<TableCatalogStoreResult<VectorBucketPendingRetirementSnapshot>>,
+    pub next_marker: Option<String>,
+}
+
+pub fn lookup_pending_vector_bucket_retirement<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    handle: &'a BucketHandle,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorBucketPendingRetirementSnapshot>>> {
+    Box::pin(async move {
+        let path = vector_bucket_pending_retirement_entry_path(handle)?;
+        let Some(object) = backend
+            .read_object_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(VectorBucketPendingRetirementSnapshot::from_stored_object(&path, &object)?))
+    })
+}
+
+/// Returns `true` when `handle` has a durable pending retirement record AND the
+/// Vector Bucket Directory no longer binds `handle` as `Committed`.
+pub fn is_committed_pending_vector_bucket_retirement<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    handle: &'a BucketHandle,
+) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
+    Box::pin(async move {
+        if handle.kind() != BucketKind::Vector || validate_vector_bucket_handle_syntax(handle).is_err() {
+            return Ok(false);
+        }
+        let Some(_pending) = lookup_pending_vector_bucket_retirement(backend, handle).await? else {
+            return Ok(false);
+        };
+        let directory =
+            lookup_vector_bucket_directory_entry(backend, handle.account_namespace_id(), handle.region(), handle.public_name())
+                .await?;
+        Ok(!directory
+            .as_ref()
+            .is_some_and(|entry| entry.is_committed() && entry.bucket_handle() == handle))
+    })
+}
+
+/// Durably stage the pending retirement record for `expected` keyed by
+/// `(storage_bucket_id, incarnation)` and unbind `(account, region, public_name)`
+/// through one conditional directory `IfMatch` delete under the held bucket
+/// lifecycle guard and directory entry write lock.
+///
+/// Lock order: physical `storage_bucket_id` locks -> `directory_path` write lock
+/// -> `retirement_path` write lock.
+pub fn unbind_vector_bucket_for_retirement<'a, B, F, Fut>(
+    backend: &'a B,
+    expected: &'a BucketHandle,
+    expected_etag: Option<&'a str>,
+    lifecycle: Option<Arc<BucketIncarnationFenceGuard>>,
+    before_directory_unbind: F,
+) -> BoxFuture<'a, TableCatalogStoreResult<VectorBucketPendingRetirementSnapshot>>
+where
+    B: TableCatalogObjectBackend,
+    F: FnOnce(VectorBucketPendingRetirementSnapshot) -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = TableCatalogStoreResult<()>> + Send + 'a,
+{
+    Box::pin(async move {
+        let retirement_path = vector_bucket_pending_retirement_entry_path(expected)?;
+        let directory_path =
+            vector_bucket_directory_entry_path(expected.account_namespace_id(), expected.region(), expected.public_name())?;
+
+        let lifecycle_guard = match lifecycle {
+            Some(native) => Some(backend.reuse_bucket_lifecycle_read(expected, native).await?),
+            None => None,
+        };
+        let directory_lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &directory_path).await?;
+        let fence = TableCatalogObjectMutationFence::from_signals([
+            lifecycle_guard.as_ref().and_then(TableCatalogLockGuard::lock_lost_signal),
+            directory_lock.lock_lost_signal(),
+        ]);
+        fence.ensure_held()?;
+
+        let Some(current_obj) = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &directory_path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+        else {
+            return Err(TableCatalogStoreError::NotFound(format!(
+                "Vector bucket {}",
+                expected.public_name().as_str()
+            )));
+        };
+        let current = VectorBucketDirectorySnapshot::from_stored_object(&directory_path, &current_obj)?;
+        if current.bucket_handle() != expected {
+            return Err(TableCatalogStoreError::NotFound(format!(
+                "Vector bucket {} instance changed",
+                expected.public_name().as_str()
+            )));
+        }
+        if !current.is_committed() {
+            return Err(TableCatalogStoreError::Conflict(
+                "Vector bucket directory entry is not in Committed phase".to_string(),
+            ));
+        }
+        let current_etag = current.etag()?.to_owned();
+        if let Some(expected_etag) = expected_etag
+            && current_etag != expected_etag
+        {
+            return Err(TableCatalogStoreError::Conflict(
+                "Vector bucket directory ETag changed before conditional unbind".to_string(),
+            ));
+        }
+
+        let retirement_snapshot = {
+            let retirement_lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &retirement_path).await?;
+            let mut retirement_fence = fence.clone();
+            retirement_fence.extend_signals([retirement_lock.lock_lost_signal()]);
+            retirement_fence.ensure_held()?;
+
+            let existing = backend
+                .read_object_unlocked_limited(
+                    RUSTFS_META_BUCKET,
+                    &retirement_path,
+                    VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES,
+                )
+                .await?;
+            let precondition = match existing {
+                Some(existing_obj) => {
+                    let parsed = VectorBucketPendingRetirementSnapshot::from_stored_object(&retirement_path, &existing_obj)?;
+                    if parsed.bucket_handle() != expected {
+                        return Err(TableCatalogStoreError::Conflict(
+                            "Vector bucket pending retirement belongs to another handle".to_string(),
+                        ));
+                    }
+                    TableCatalogPutPrecondition::IfMatch(parsed.etag()?.to_owned())
+                }
+                None => TableCatalogPutPrecondition::IfAbsent,
+            };
+
+            let record = VectorBucketPendingRetirementRecordV1 {
+                version: VECTOR_BUCKET_PENDING_RETIREMENT_VERSION,
+                bucket: VectorBucketBindingV1::from_handle(expected)?,
+                directory_reservation_id: current.record.reservation_id,
+                directory_etag: current_etag.clone(),
+                requested_at: format_utc_rfc3339(OffsetDateTime::now_utc())?,
+            };
+            record.validate()?;
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|err| TableCatalogStoreError::Internal(format!("serialize Vector bucket pending retirement: {err}")))?;
+            backend
+                .put_object_unlocked_fenced(
+                    RUSTFS_META_BUCKET,
+                    &retirement_path,
+                    bytes.clone(),
+                    precondition,
+                    retirement_lock.write_commit_guards(),
+                    &retirement_fence,
+                )
+                .await?;
+            let stored = backend
+                .read_object_unlocked_limited(
+                    RUSTFS_META_BUCKET,
+                    &retirement_path,
+                    VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES,
+                )
+                .await?
+                .ok_or_else(|| {
+                    TableCatalogStoreError::Unavailable(
+                        "Vector bucket pending retirement write has no read-back confirmation".to_string(),
+                    )
+                })?;
+            if stored.data != bytes {
+                return Err(TableCatalogStoreError::Conflict(
+                    "Vector bucket pending retirement changed concurrently".to_string(),
+                ));
+            }
+            retirement_fence.ensure_held()?;
+            VectorBucketPendingRetirementSnapshot::from_stored_object(&retirement_path, &stored)?
+        };
+
+        before_directory_unbind(retirement_snapshot.clone()).await?;
+        fence.ensure_held()?;
+
+        backend.set_vector_bucket_retiring_state(expected, true).await?;
+        fence.ensure_held()?;
+
+        backend
+            .delete_object_unlocked_if_match_fenced(
+                RUSTFS_META_BUCKET,
+                &directory_path,
+                &current_etag,
+                directory_lock.write_commit_guards(),
+                &fence,
+            )
+            .await?;
+        fence.ensure_held()?;
+        Ok(retirement_snapshot)
+    })
+}
+
+/// Reconcile a pending bucket retirement record under the physical bucket deletion locks
+/// before touching physical volume or metadata state.
+///
+/// If the directory entry still binds `handle` in `Committed` phase under the exact
+/// `directory_reservation_id` and `directory_etag` recorded in the staged retirement
+/// snapshot, an earlier `DeleteVectorBucket` attempt crashed before its single conditional
+/// directory unbind committed; this method restores the physical bucket's committed flag,
+/// deletes the uncommitted staged record, and returns
+/// [`PendingVectorBucketRetirementStatus::RolledBackPreCommit`]. If a different reservation
+/// or ETag was re-inserted for the same retired `handle` (for example by an older peer),
+/// reconciliation repairs the directory by unbinding that resurrected entry instead of
+/// discarding the committed retirement. Otherwise the directory lock is released immediately
+/// so foreground same-name `CreateVectorBucket` operations proceed without waiting on
+/// physical volume deletion.
+pub fn reconcile_pending_vector_bucket_retirement<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    handle: &'a BucketHandle,
+    lifecycle: Option<Arc<BucketIncarnationFenceGuard>>,
+) -> BoxFuture<'a, TableCatalogStoreResult<PendingVectorBucketRetirementStatus>> {
+    Box::pin(async move {
+        let retirement_path = vector_bucket_pending_retirement_entry_path(handle)?;
+        let directory_path =
+            vector_bucket_directory_entry_path(handle.account_namespace_id(), handle.region(), handle.public_name())?;
+
+        if let Some(native) = &lifecycle
+            && native.is_lock_lost()
+        {
+            return Err(TableCatalogStoreError::Unavailable(
+                "shared managed bucket lifecycle guard was lost".into(),
+            ));
+        }
+        let directory_lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &directory_path).await?;
+        let retirement_lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &retirement_path).await?;
+        let fence = TableCatalogObjectMutationFence::from_signals([
+            lifecycle.as_ref().and_then(|native| native.lock_lost_signal()),
+            directory_lock.lock_lost_signal(),
+            retirement_lock.lock_lost_signal(),
+        ]);
+        fence.ensure_held()?;
+
+        let Some(retirement_obj) = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &retirement_path, VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES)
+            .await?
+        else {
+            fence.ensure_held()?;
+            return Ok(PendingVectorBucketRetirementStatus::Absent);
+        };
+        let pending = VectorBucketPendingRetirementSnapshot::from_stored_object(&retirement_path, &retirement_obj)?;
+
+        if let Some(directory_obj) = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &directory_path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+        {
+            let current = VectorBucketDirectorySnapshot::from_stored_object(&directory_path, &directory_obj)?;
+            if current.is_committed() && current.bucket_handle() == handle {
+                if current.record.reservation_id == pending.record.directory_reservation_id
+                    && current.etag()? == pending.record.directory_etag
+                {
+                    backend.set_vector_bucket_retiring_state(handle, false).await?;
+                    fence.ensure_held()?;
+                    backend
+                        .delete_object_unlocked_if_match_fenced(
+                            RUSTFS_META_BUCKET,
+                            &retirement_path,
+                            pending.etag()?,
+                            retirement_lock.write_commit_guards(),
+                            &fence,
+                        )
+                        .await?;
+                    fence.ensure_held()?;
+                    return Ok(PendingVectorBucketRetirementStatus::RolledBackPreCommit);
+                }
+
+                // A different reservation/ETag for the same handle means the original
+                // directory binding was already unbound and later re-inserted; enforce
+                // the physical retiring marker and unbind the resurrected entry.
+                backend.set_vector_bucket_retiring_state(handle, true).await?;
+                fence.ensure_held()?;
+                backend
+                    .delete_object_unlocked_if_match_fenced(
+                        RUSTFS_META_BUCKET,
+                        &directory_path,
+                        current.etag()?,
+                        directory_lock.write_commit_guards(),
+                        &fence,
+                    )
+                    .await?;
+                fence.ensure_held()?;
+            }
+        }
+
+        fence.ensure_held()?;
+        Ok(PendingVectorBucketRetirementStatus::Committed(Box::new(pending)))
+    })
+}
+
+/// Remove a completed pending bucket retirement record after physical volume deletion,
+/// ECStore bucket retirement, and metadata cleanup have succeeded.
+pub fn finish_pending_vector_bucket_retirement<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    pending: &'a VectorBucketPendingRetirementSnapshot,
+) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+    Box::pin(async move {
+        let handle = pending.bucket_handle();
+        let expected_etag = pending.etag()?;
+        let path = vector_bucket_pending_retirement_entry_path(handle)?;
+        let lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &path).await?;
+        let fence = TableCatalogObjectMutationFence::from_signals([lock.lock_lost_signal()]);
+        fence.ensure_held()?;
+        let Some(current_obj) = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES)
+            .await?
+        else {
+            fence.ensure_held()?;
+            return Ok(());
+        };
+        let current = VectorBucketPendingRetirementSnapshot::from_stored_object(&path, &current_obj)?;
+        if current.bucket_handle() != handle {
+            return Err(TableCatalogStoreError::Conflict(
+                "Vector bucket pending retirement identity changed".into(),
+            ));
+        }
+        if current != *pending {
+            return Err(TableCatalogStoreError::Conflict("Vector bucket pending retirement ETag changed".into()));
+        }
+        match backend
+            .delete_object_unlocked_if_match_fenced(RUSTFS_META_BUCKET, &path, expected_etag, lock.write_commit_guards(), &fence)
+            .await
+        {
+            Ok(()) => fence.ensure_held(),
+            Err(TableCatalogStoreError::Conflict(err)) => {
+                if backend
+                    .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES)
+                    .await?
+                    .is_none()
+                {
+                    fence.ensure_held()
+                } else {
+                    Err(TableCatalogStoreError::Conflict(err))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    })
+}
+
+/// Enumerate pending physical bucket retirement records in one scope page.
+pub async fn list_pending_vector_bucket_retirements<B: TableCatalogObjectBackend>(
+    backend: &B,
+    account: &AccountNamespaceId,
+    region: &str,
+    marker: Option<&str>,
+) -> TableCatalogStoreResult<VectorBucketPendingRetirementPage> {
+    let scope = vector_bucket_pending_retirement_scope_prefix(account, region)?;
+    let limit = NonZeroUsize::new(128).unwrap_or(NonZeroUsize::MIN);
+    let page = backend
+        .list_catalog_objects_page(RUSTFS_META_BUCKET, &scope, marker, limit)
+        .await?;
+    if page.objects.len() > limit.get() || (page.is_truncated && page.objects.is_empty()) {
+        return Err(TableCatalogStoreError::Unavailable(
+            "Invalid Vector bucket pending retirement page".into(),
+        ));
+    }
+    let mut entries = Vec::new();
+    let mut previous = marker.map(str::to_owned);
+    for object in page.objects {
+        if !object.key.starts_with(&scope) || previous.as_ref().is_some_and(|prev| object.key <= *prev) {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket pending retirement scan did not advance".into(),
+            ));
+        }
+        previous = Some(object.key.clone());
+        let read = async {
+            if object.delete_marker
+                || object.version_id.is_some()
+                || !is_valid_pending_retirement_relative_path(&object.key[scope.len()..])
+            {
+                return Err(TableCatalogStoreError::Invalid("Invalid Vector bucket pending retirement object".into()));
+            }
+            backend
+                .read_object_limited(RUSTFS_META_BUCKET, &object.key, VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES)
+                .await?
+                .map(|stored| VectorBucketPendingRetirementSnapshot::from_stored_object(&object.key, &stored))
+                .transpose()
+        }
+        .await;
+        match read {
+            Ok(Some(entry)) => entries.push(Ok(entry)),
+            Ok(None) => {}
+            Err(error) => entries.push(Err(error)),
+        }
+    }
+    Ok(VectorBucketPendingRetirementPage {
+        entries,
+        next_marker: if page.is_truncated { previous } else { None },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,5 +2125,249 @@ mod tests {
                 .is_reservation_abandoned(&active_snap.record, now + Duration::seconds(60), false)
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn pending_bucket_retirement_pre_unbind_rollback_and_multi_generation_queue() {
+        let backend = TestCatalogObjectBackend::default();
+        let account = test_account();
+        let region = "us-east-1";
+        let public_name = BucketPublicName::try_new("retire-recreate-bucket".to_owned()).unwrap();
+        let base_time = OffsetDateTime::from_unix_timestamp(1_710_000_000).unwrap();
+
+        let register_and_publish = |handle: BucketHandle, offset_secs: i64| {
+            let backend = backend.clone();
+            async move {
+                backend
+                    .state
+                    .lock()
+                    .await
+                    .bucket_handles
+                    .insert(handle.storage_bucket_id().as_str().to_owned(), handle.clone());
+                let res = reserve_vector_bucket(&backend, &handle, Uuid::new_v4(), Uuid::new_v4(), StdDuration::from_secs(30))
+                    .await
+                    .unwrap();
+                publish_vector_bucket(&backend, &res, base_time + Duration::seconds(offset_secs))
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let gen1 = allocate_vector_bucket_handle(account.clone(), region.to_owned(), public_name.clone()).unwrap();
+        let gen1_committed = register_and_publish(gen1.clone(), 0).await;
+
+        // 1. Simulated crash after staging pending retirement record, BEFORE single conditional directory unbind.
+        let unbind_err = unbind_vector_bucket_for_retirement(
+            &backend,
+            &gen1,
+            Some(gen1_committed.etag().unwrap()),
+            None,
+            |_staged| async move { Err(TableCatalogStoreError::Unavailable("simulated crash before unbind".to_string())) },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(unbind_err, TableCatalogStoreError::Unavailable(_)));
+
+        // Directory entry remains Committed for gen1, so committed retirement check returns false!
+        assert!(
+            lookup_pending_vector_bucket_retirement(&backend, &gen1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(!is_committed_pending_vector_bucket_retirement(&backend, &gen1).await.unwrap());
+        assert_eq!(
+            resolve_committed_vector_bucket(&backend, &account, region, &public_name)
+                .await
+                .unwrap()
+                .unwrap()
+                .bucket_handle(),
+            &gen1
+        );
+        // Recovery rolls back the uncommitted staged record while leaving gen1 intact.
+        assert_eq!(
+            reconcile_pending_vector_bucket_retirement(&backend, &gen1, None)
+                .await
+                .unwrap(),
+            PendingVectorBucketRetirementStatus::RolledBackPreCommit
+        );
+        assert!(
+            lookup_pending_vector_bucket_retirement(&backend, &gen1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            resolve_committed_vector_bucket(&backend, &account, region, &public_name)
+                .await
+                .unwrap()
+                .unwrap()
+                .bucket_handle(),
+            &gen1
+        );
+
+        // 2. Commit unbind for gen1, immediately recreate gen2 and unbind gen2, then recreate gen3:
+        //    both gen1 and gen2 pending retirement records remain queued independently.
+        let gen1_pending =
+            unbind_vector_bucket_for_retirement(&backend, &gen1, Some(gen1_committed.etag().unwrap()), None, |_| async {
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            resolve_committed_vector_bucket(&backend, &account, region, &public_name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(is_committed_pending_vector_bucket_retirement(&backend, &gen1).await.unwrap());
+
+        let gen2 = allocate_vector_bucket_handle(account.clone(), region.to_owned(), public_name.clone()).unwrap();
+        let gen2_committed = register_and_publish(gen2.clone(), 10).await;
+        let gen2_pending =
+            unbind_vector_bucket_for_retirement(&backend, &gen2, Some(gen2_committed.etag().unwrap()), None, |_| async {
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let gen3 = allocate_vector_bucket_handle(account.clone(), region.to_owned(), public_name.clone()).unwrap();
+        let _gen3_committed = register_and_publish(gen3.clone(), 20).await;
+        assert!(!is_committed_pending_vector_bucket_retirement(&backend, &gen3).await.unwrap());
+
+        let page = list_pending_vector_bucket_retirements(&backend, &account, region, None)
+            .await
+            .unwrap();
+        let mut queued: Vec<BucketHandle> = page.entries.into_iter().map(|entry| entry.unwrap().handle).collect();
+        queued.sort_by(|a, b| a.storage_bucket_id().as_str().cmp(b.storage_bucket_id().as_str()));
+        let mut expected = vec![gen1.clone(), gen2.clone()];
+        expected.sort_by(|a, b| a.storage_bucket_id().as_str().cmp(b.storage_bucket_id().as_str()));
+        assert_eq!(queued, expected);
+
+        assert!(matches!(
+            reconcile_pending_vector_bucket_retirement(&backend, &gen1, None)
+                .await
+                .unwrap(),
+            PendingVectorBucketRetirementStatus::Committed(_)
+        ));
+        finish_pending_vector_bucket_retirement(&backend, &gen1_pending)
+            .await
+            .unwrap();
+        finish_pending_vector_bucket_retirement(&backend, &gen2_pending)
+            .await
+            .unwrap();
+        assert!(
+            list_pending_vector_bucket_retirements(&backend, &account, region, None)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert_eq!(
+            resolve_committed_vector_bucket(&backend, &account, region, &public_name)
+                .await
+                .unwrap()
+                .unwrap()
+                .bucket_handle(),
+            &gen3
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_pending_bucket_retirement_repairs_resurrected_entry_and_classifies_draining_conflicts() {
+        let backend = TestCatalogObjectBackend::default();
+        let account = AccountNamespaceId::empty();
+        let region = "us-east-1";
+        let public_name = BucketPublicName::try_new("legacy-resurrected".to_owned()).unwrap();
+        let legacy_storage_id = StorageBucketId::try_new(format!("rustfs-v-{}", "b".repeat(48))).unwrap();
+        let legacy_handle = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            account.clone(),
+            region.to_owned(),
+            public_name.clone(),
+            legacy_storage_id,
+            BucketIncarnation::try_new(Uuid::new_v4()).unwrap(),
+        )
+        .unwrap();
+
+        backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(legacy_handle.storage_bucket_id().as_str().to_owned(), legacy_handle.clone());
+        let reservation =
+            reserve_vector_bucket(&backend, &legacy_handle, Uuid::new_v4(), Uuid::new_v4(), StdDuration::from_secs(30))
+                .await
+                .unwrap();
+        let committed = publish_vector_bucket(&backend, &reservation, OffsetDateTime::from_unix_timestamp(100).unwrap())
+            .await
+            .unwrap();
+        let pending =
+            unbind_vector_bucket_for_retirement(&backend, &legacy_handle, Some(committed.etag().unwrap()), None, |_| async {
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Simulate a hypothetical older peer re-inserting `legacy_handle` as `Committed`
+        // under a brand-new `reservation_id` after the original directory unbind committed.
+        import_legacy_vector_bucket(
+            &backend,
+            &legacy_handle,
+            OffsetDateTime::from_unix_timestamp(100).unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        let resurrected = resolve_committed_vector_bucket(&backend, &account, region, &public_name)
+            .await
+            .unwrap()
+            .expect("resurrected entry present before reconciliation");
+        assert_ne!(resurrected.record.reservation_id, pending.record.directory_reservation_id);
+
+        // Reconciliation must NOT treat a different reservation/ETag as `RolledBackPreCommit`;
+        // it must repair/unbind the resurrected entry and preserve `Committed` retirement status.
+        let status = reconcile_pending_vector_bucket_retirement(&backend, &legacy_handle, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(status, PendingVectorBucketRetirementStatus::Committed(_)),
+            "expected Committed retirement after repairing resurrected entry, got {status:?}"
+        );
+        assert!(
+            resolve_committed_vector_bucket(&backend, &account, region, &public_name)
+                .await
+                .unwrap()
+                .is_none(),
+            "resurrected directory entry must be unbound by reconciliation"
+        );
+        assert!(
+            lookup_pending_vector_bucket_retirement(&backend, &legacy_handle)
+                .await
+                .unwrap()
+                .is_some(),
+            "pending retirement record must remain durable until physical cleanup finishes"
+        );
+
+        for draining_msg in [
+            "NeedsRecovery:test",
+            "Catalog commit has no complete committed result",
+            "maintenance job remains unfinished or unresolved",
+            "data retirement still has unresolved targets",
+            "Deleted resource lacks retirement binding",
+            "retirement progress is missing",
+        ] {
+            assert!(
+                crate::is_vector_bucket_delete_draining_conflict(&TableCatalogStoreError::Conflict(draining_msg.to_owned())),
+                "expected draining conflict classification for {draining_msg}"
+            );
+        }
+        assert!(!crate::is_vector_bucket_delete_draining_conflict(&TableCatalogStoreError::Conflict(
+            "Vector bucket contains an active index".to_owned()
+        )));
+        assert!(!crate::is_vector_bucket_delete_draining_conflict(&TableCatalogStoreError::Invalid(
+            "corrupt record".to_owned()
+        )));
     }
 }

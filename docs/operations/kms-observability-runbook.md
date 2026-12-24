@@ -127,15 +127,21 @@ Every threshold in that file is a conservative default chosen without a producti
 
 ## Alert response procedures
 
+### Optional Vault Bucket Key reopen
+
+The backend health alerts exclude the optional operation `vault_transit_reopen_bucket_key` and its circuit scope `bucket_key_reopen`. A write-only Vault token can return 403 for reopen while the PUT succeeds with a fresh parent key. This is not a reason to grant decrypt permission to a write-only token. A required Vault encrypt or decrypt failure still feeds the normal alerts.
+
+If later reads are issuing more Vault decrypts than expected, check `rustfs_kms_backend_operations_total{operation="vault_transit_reopen_bucket_key"}` by outcome and the circuit gauge for that scope. Use `rate(rustfs_kms_bucket_key_reopen_timeouts_total[5m])` for attempts that time out. These failures also appear in the operation outcome and count toward the isolated reopen breaker. A `backpressure_rejected` outcome means the optional limit or shared capacity was full. In either case the write uses its fresh key. Reopen metrics do not count other reasons for selecting a fresh key, such as rotation.
+
 ### KmsBackendFatalErrors
 
 Meaning: attempts are failing with `error_class="fatal"` — failures the policy never retries (authentication, permissions, malformed request, or a missing key/version), so callers are seeing errors right now. This is the highest-signal KMS alert: fatal failures do not appear as background noise in a healthy system.
 
-1. Break the rate down by operation: `sum by (operation) (rate(rustfs_kms_backend_attempt_failures_total{error_class="fatal"}[5m]))`.
+1. Break the rate down by operation: `sum by (operation) (rate(rustfs_kms_backend_attempt_failures_total{operation!="vault_transit_reopen_bucket_key",error_class="fatal"}[5m]))`.
 2. If the failing operations are `vault_login` or `vault_token_renew` (`op_class="auth"`), the Vault credentials are invalid or expired. Follow the [Vault KMS authentication runbook](vault-kms-authentication.md) — credential refresh is fail-closed, so a broken credential eventually takes down all Vault-backed operations. Look for the `Vault token renewal failed; falling back to a fresh login` and `Vault credential refresh failed; retrying until the credentials recover` warnings; `rustfs_kms_vault_credentials_fail_closed` at `1`, or `rustfs_kms_vault_token_ttl_seconds` at or near `0`, confirms that state without reading logs.
 3. If the failing operations are `vault_kv2_*` or `vault_transit_*`, check for Vault permission denials: compare the token's policy against the [minimal policy](kms-backend-security.md#minimal-vault-policy-for-the-kv2-backend) (a re-scoped policy produces 403s that classify as fatal), and check the Vault audit log for the denied requests.
 4. A fatal `KeyVersionNotFound` on decrypt-path operations means a DEK envelope references a key version whose record is missing. Decryption deliberately fails closed with no fallback — see the [retention and destruction preconditions](kms-backend-security.md#retention-and-destruction-preconditions) and verify nobody destroyed version records under the key subtree.
-5. Confirm blast radius with the outcome view: `sum by (operation) (rate(rustfs_kms_backend_operations_total{outcome="fatal"}[5m]))`.
+5. Confirm blast radius with the outcome view: `sum by (operation) (rate(rustfs_kms_backend_operations_total{operation!="vault_transit_reopen_bucket_key",outcome="fatal"}[5m]))`.
 
 Related signals: the "Attempt Failure Rate by Error Class" and "Backend Operation Rate by Outcome" dashboard panels; Vault server audit and server logs; S3-level 5xx on encrypted buckets.
 
@@ -143,7 +149,7 @@ Related signals: the "Attempt Failure Rate by Error Class" and "Backend Operatio
 
 Meaning: more than 5% of KMS operations are terminating without success (`fatal`, `budget_exhausted`, `deadline_exceeded`, `backpressure_timeout`, `backpressure_rejected`, or `circuit_open`; `cancelled` is excluded because shutdown windows legitimately produce it). A traffic guard suppresses the alert below ~0.02 ops/s so a single failure on a near-idle cluster does not page.
 
-1. Break the failures down by outcome: `sum by (outcome) (rate(rustfs_kms_backend_operations_total{outcome!~"success|cancelled"}[5m]))`.
+1. Break the failures down by outcome: `sum by (outcome) (rate(rustfs_kms_backend_operations_total{operation!="vault_transit_reopen_bucket_key",outcome!~"success|cancelled"}[5m]))`.
 2. If `fatal` dominates, follow [KmsBackendFatalErrors](#kmsbackendfatalerrors).
 3. If `budget_exhausted` or `deadline_exceeded` dominates, follow [KmsBackendRetryBudgetExhausted](#kmsbackendretrybudgetexhausted).
 4. If `backpressure_timeout` or `backpressure_rejected` dominates, compare `rustfs_kms_backend_in_flight` by `backend` and `scope`; total active capacity is shared by backend identity with one slot reserved for credential refresh, and each configuration generation has fresh scope-local bounded queues.
@@ -157,7 +163,7 @@ Related signals: the "Non-Success Outcome Ratio" dashboard panel; the KMS-relate
 Meaning: the p99 wall-clock duration of KMS operations is sustained above 2s. The histogram includes retries and backoff sleeps, so a high p99 with a healthy p50 usually means a slow retry tail, not a uniform slowdown.
 
 1. Compare p50 and p99 on the "Operation Duration p50 / p99" panel. Flat p50 with elevated p99 points at retries; both elevated points at the backend or network path being uniformly slow.
-2. Split by backend and operation: `histogram_quantile(0.99, sum by (le, backend, operation) (rate(rustfs_kms_backend_operation_duration_seconds_bucket[5m])))`.
+2. Split by backend and operation: `histogram_quantile(0.99, sum by (le, backend, operation) (rate(rustfs_kms_backend_operation_duration_seconds_bucket{operation!="vault_transit_reopen_bucket_key"}[5m])))`.
 3. Check the attempts histogram: an average meaningfully above 1 confirms retry-driven latency; follow [KmsBackendAttemptFailureSpike](#kmsbackendattemptfailurespike) for the failure classes.
 4. If not retry-driven, check the network path to Vault (TLS handshakes, DNS, proxies) and Vault's own telemetry (storage backend latency, load).
 5. This latency sits inside S3 request latency for encrypted objects: sustained p99 near the operation deadline starts converting into `deadline_exceeded` outcomes.
@@ -168,7 +174,7 @@ Related signals: the "Operation Duration p99 by Operation" and "Operation Attemp
 
 Meaning: individual attempts are failing at a sustained rate across all error classes. The retry policy may still be absorbing them — operations can keep succeeding while this fires — but the system is burning retry budget and a small further degradation will surface to callers.
 
-1. Break the rate down by class: `sum by (error_class) (rate(rustfs_kms_backend_attempt_failures_total[5m]))`.
+1. Break the rate down by class: `sum by (error_class) (rate(rustfs_kms_backend_attempt_failures_total{operation!="vault_transit_reopen_bucket_key"}[5m]))`.
 2. `retryable_conn`: network-level failures — check connectivity, TLS, DNS, and whether Vault is down or restarting.
 3. `retryable_status`: the backend answered with a retryable error — check Vault health and seal status (a sealed Vault returns 503), and Vault-side rate limiting.
 4. `attempt_timeout`: attempts are cut off by the per-attempt timeout — either the backend is slow (correlate with [KmsBackendP99LatencyHigh](#kmsbackendp99latencyhigh)) or the configured attempt timeout is too tight for the network path.
@@ -181,7 +187,7 @@ Related signals: the "Attempt Failure Rate by Error Class" panel; the attempts h
 
 Meaning: operations are terminating as `budget_exhausted` or `deadline_exceeded` — every individual failure was retryable, but the backend stayed unhealthy for longer than the retry policy could bridge, so callers received hard failures.
 
-1. Identify the failing operations: `sum by (operation) (rate(rustfs_kms_backend_operations_total{outcome=~"budget_exhausted|deadline_exceeded"}[5m]))`.
+1. Identify the failing operations: `sum by (operation) (rate(rustfs_kms_backend_operations_total{operation!="vault_transit_reopen_bucket_key",outcome=~"budget_exhausted|deadline_exceeded"}[5m]))`.
 2. Establish how long the underlying failure has persisted from the attempt-failure rate history; follow [KmsBackendAttemptFailureSpike](#kmsbackendattemptfailurespike) for the class-specific diagnosis.
 3. By-design case: `mutating_non_idempotent` operations (e.g. `vault_kv2_cas_write_key`, `vault_transit_create_key`) are never replayed, so a single retryable failure terminates them as `budget_exhausted` after one attempt. A spike confined to mutating operations means write-path failures, not an exhausted retry loop.
 4. `deadline_exceeded` clustering with duration p99 near the operation deadline means the budget is spent on slow attempts rather than fast failures — treat as a latency problem first.
@@ -193,9 +199,9 @@ Related signals: the "Backend Operation Rate by Outcome" panel; retry-backoff wa
 
 Meaning: `rustfs_kms_backend_circuit_open` has remained above `0` for a `backend` and `scope` for one minute. This direct gauge alert does not depend on operation traffic: it stays visible while the circuit rejects calls and while the single half-open recovery probe runs.
 
-1. Identify the affected scope with `rustfs_kms_backend_circuit_open > 0`.
-2. Break recent rejections down by operation: `sum by (operation) (rate(rustfs_kms_backend_operations_total{outcome="circuit_open"}[5m]))`.
-3. Check `sum by (error_class) (rate(rustfs_kms_backend_attempt_failures_total{error_class=~"retryable_conn|retryable_status|attempt_timeout"}[5m]))` to distinguish transport failures, retryable backend responses such as a sealed Vault, and attempt timeouts. An attempt timeout counts toward the breaker as a retryable connection failure.
+1. Identify the affected scope with `rustfs_kms_backend_circuit_open{scope!="bucket_key_reopen"} > 0`.
+2. Break recent rejections down by operation: `sum by (operation) (rate(rustfs_kms_backend_operations_total{operation!="vault_transit_reopen_bucket_key",outcome="circuit_open"}[5m]))`.
+3. Check `sum by (error_class) (rate(rustfs_kms_backend_attempt_failures_total{operation!="vault_transit_reopen_bucket_key",error_class=~"retryable_conn|retryable_status|attempt_timeout"}[5m]))` to distinguish transport failures, retryable backend responses such as a sealed Vault, and attempt timeouts. An attempt timeout counts toward the breaker as a retryable connection failure.
 4. After the open interval, the next eligible operation is the only half-open probe. A success or non-retryable failure closes the circuit; a retryable failure reopens it. A non-retryable probe still fails as `fatal`, so follow [KmsBackendFatalErrors](#kmsbackendfatalerrors) even after the gauge clears. Do not restart RustFS just to clear the state.
 5. Each configuration generation has fresh scope-local breaker and queue state, while total active capacity is shared by backend identity with one slot reserved for credential refresh. Check other scopes for capacity pressure even when their circuits remain closed.
 

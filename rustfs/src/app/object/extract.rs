@@ -891,7 +891,7 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = T> + Send + 'static,
 {
-    let handle = spawn_traced_join(task);
+    let handle = spawn_detached_mutation_owner(task);
     async move {
         handle.await.map_err(|error| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("Snowball commit owner task failed: {error}"))
@@ -1103,7 +1103,7 @@ fn spawn_extract_notification_batch<F, Fut>(
     F: Fn(rustfs_notify::EventArgs) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    spawn_background_with_context(request_context, async move {
+    spawn_delivery_with_context(request_context, async move {
         for event in events {
             notify(event).await;
         }
@@ -2340,7 +2340,8 @@ impl DefaultObjectUsecase {
     ) -> futures::future::BoxFuture<'_, S3Result<PutObjectWriteOutput>> {
         async move {
         let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectCreatedPut, S3Operation::PutObject)
-            .suppress_event();
+            .suppress_event()
+            .with_detached_mutation_owner(DetachedMutationOwnerGuard::acquire());
         let request_context = helper.request_context_or_from_view(&envelope.audit_view());
         let is_post_object = envelope.post_object().is_some() || envelope.is_gateway_post();
         let extract_options = resolve_put_object_extract_options(envelope.headers())?;
@@ -3123,6 +3124,8 @@ impl DefaultObjectUsecase {
                 return Err(err);
             }
         };
+        #[cfg(test)]
+        super::super::storage_api::object_usecase::helper::pause_committed_mutation_for_test(&bucket).await;
         let result = Ok(output);
         let _ = helper.complete_owned(&result, http::StatusCode::OK, &HeaderMap::new());
         put_request_guard.finish_ok();

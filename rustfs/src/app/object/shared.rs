@@ -1075,11 +1075,18 @@ pub(crate) fn build_put_like_object_lock_metadata_native(
 
     validate_bucket_object_lock_enabled_state(bucket, object_lock_config_state)?;
 
-    let mut eval_metadata = parse_object_lock_retention_native(retention)?;
-    eval_metadata
-        .extend(parse_object_lock_legal_hold_native(object_lock_legal_hold_status.map(|status| {
-            crate::app::storage_api::object_usecase::access::RequestedObjectLegalHold(Some(status))
-        }))?);
+    // The same parsers serve XML subresources. Here the values came from headers or form fields.
+    let argument_error = |err: S3Error| {
+        if err.code() == &S3ErrorCode::MalformedXML {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid object lock mode or legal hold status")
+        } else {
+            err
+        }
+    };
+    let mut eval_metadata = parse_object_lock_retention_native(retention).map_err(argument_error)?;
+    let legal_hold = object_lock_legal_hold_status
+        .map(|status| crate::app::storage_api::object_usecase::access::RequestedObjectLegalHold(Some(status)));
+    eval_metadata.extend(parse_object_lock_legal_hold_native(legal_hold).map_err(argument_error)?);
 
     if eval_metadata.is_empty() {
         return Ok(None);
@@ -2067,6 +2074,29 @@ mod tests {
 
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some(ERR_OBJECT_LOCK_RETENTION_HEADERS_MUST_BE_PAIRED));
+    }
+
+    #[test]
+    fn put_like_lock_arguments_are_not_xml_documents() {
+        let lock = bucket_default_retention_state("GOVERNANCE");
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        for (hold, mode) in [
+            (Some("on"), None),
+            (Some("UNKNOWN"), None),
+            (None, Some("governance")),
+            (None, Some("ARCHIVE")),
+            (Some("on"), Some("COMPLIANCE")),
+        ] {
+            let err = build_put_like_object_lock_metadata_native(
+                "test-bucket",
+                &lock,
+                hold.map(str::to_owned),
+                mode.map(str::to_owned),
+                mode.map(|_| future),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{hold:?} {mode:?}");
+        }
     }
 
     const NO_BUCKET_LOCK: metadata_sys::ObjectLockConfigState = metadata_sys::ObjectLockConfigState::ConfirmedAbsent;

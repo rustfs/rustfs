@@ -218,6 +218,45 @@ fn validate_vault_local_file_access(
     Ok(())
 }
 
+fn inherit_existing_vault_tls_paths(request: &mut ConfigureKmsRequest, existing_config: Option<&KmsConfig>) {
+    let Some(existing) = existing_config.and_then(vault_connection) else {
+        return;
+    };
+    let Some(existing_tls) = existing.tls else {
+        return;
+    };
+    let (address, namespace, ca_cert_path, client_cert_path, client_key_path) = match request {
+        ConfigureKmsRequest::VaultKv2(req) => (
+            req.address.as_str(),
+            req.namespace.as_deref(),
+            &mut req.ca_cert_path,
+            &mut req.client_cert_path,
+            &mut req.client_key_path,
+        ),
+        ConfigureKmsRequest::VaultTransit(req) => (
+            req.address.as_str(),
+            req.namespace.as_deref(),
+            &mut req.ca_cert_path,
+            &mut req.client_cert_path,
+            &mut req.client_key_path,
+        ),
+        ConfigureKmsRequest::Local(_) | ConfigureKmsRequest::Static(_) | ConfigureKmsRequest::Aws(_) => return,
+    };
+    if address != existing.address || namespace != existing.namespace {
+        return;
+    }
+    let inherit_path = |target: &mut Option<String>, source: Option<&std::path::PathBuf>| {
+        if target.as_deref().is_none_or(|value| value.trim().is_empty())
+            && let Some(path) = source.and_then(|p| p.to_str())
+        {
+            *target = Some(path.to_owned());
+        }
+    };
+    inherit_path(ca_cert_path, existing_tls.ca_cert_path.as_ref());
+    inherit_path(client_cert_path, existing_tls.client_cert_path.as_ref());
+    inherit_path(client_key_path, existing_tls.client_key_path.as_ref());
+}
+
 fn normalize_configure_request_secrets(
     request: &mut ConfigureKmsRequest,
     existing_config: Option<&KmsConfig>,
@@ -251,6 +290,12 @@ fn normalize_configure_request_secrets(
         request.master_key.clone_from(&existing.master_key);
         request.allow_insecure_dev_defaults = Some(*allow_insecure_dev_defaults);
     }
+
+    // `/kms/service-status` redacts server-local Vault TLS file paths to booleans,
+    // so Console updates (e.g., setting default_key_id) omit those path fields.
+    // Carry forward the existing operator-configured paths when targeting the
+    // unchanged Vault connection.
+    inherit_existing_vault_tls_paths(request, existing_config);
 
     let needs_existing_auth = match request {
         ConfigureKmsRequest::VaultKv2(req) => token_is_blank(&req.auth_method),
@@ -2302,5 +2347,46 @@ mod tests {
             !status_block.contains("audit.finish("),
             "GetKmsStatusHandler should only audit authorization denials via gate_admin to avoid polling noise"
         );
+    }
+
+    #[test]
+    fn vault_update_inherits_redacted_tls_paths_when_connection_is_unchanged() {
+        for backend in ["VaultKV2", "VaultTransit"] {
+            let mut initial = vault_request(backend, serde_json::json!({"Token": {"token": VAULT_TOKEN}}));
+            initial["namespace"] = serde_json::json!("tenant-a");
+            initial["ca_cert_path"] = serde_json::json!("/etc/rustfs/vault-ca.pem");
+            initial["client_cert_path"] = serde_json::json!("/etc/rustfs/vault-client.pem");
+            initial["client_key_path"] = serde_json::json!("/etc/rustfs/vault-client.key");
+            let existing = decode_vault_request(initial).to_kms_config();
+
+            // Simulate a Console "Set as Default" update built from /kms/service-status,
+            // where secret token is blank and TLS file paths are redacted to booleans (omitted).
+            let mut update = vault_request(backend, serde_json::json!({"Token": {"token": ""}}));
+            update["namespace"] = serde_json::json!("tenant-a");
+            update["default_key_id"] = serde_json::json!("new-default-key");
+            let mut request = decode_vault_request(update);
+
+            normalize_configure_request_secrets(&mut request, Some(&existing))
+                .expect("unchanged Vault (address, namespace) with omitted redacted TLS paths must inherit existing TLS paths");
+
+            let resulting = request.to_kms_config();
+            let tls = super::vault_connection(&resulting)
+                .expect("vault connection")
+                .tls
+                .expect("inherited TLS config");
+            assert_eq!(tls.ca_cert_path.as_deref(), Some(std::path::Path::new("/etc/rustfs/vault-ca.pem")));
+            assert_eq!(
+                tls.client_cert_path.as_deref(),
+                Some(std::path::Path::new("/etc/rustfs/vault-client.pem"))
+            );
+            assert_eq!(tls.client_key_path.as_deref(), Some(std::path::Path::new("/etc/rustfs/vault-client.key")));
+
+            // Changing skip_tls_verify with omitted TLS paths must still be rejected.
+            let mut downgrade = vault_request(backend, serde_json::json!({"Token": {"token": ""}}));
+            downgrade["namespace"] = serde_json::json!("tenant-a");
+            downgrade["skip_tls_verify"] = serde_json::json!(true);
+            normalize_configure_request_secrets(&mut decode_vault_request(downgrade), Some(&existing))
+                .expect_err("changing skip_tls_verify must remain rejected even when TLS paths are omitted");
+        }
     }
 }

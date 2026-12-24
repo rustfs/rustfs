@@ -321,10 +321,23 @@ pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
         // A validated pre-marker legacy baseline needs an explicit complete
         // identity before acquiring an epoch. Otherwise the v2 reader would
         // reject the fenced value on its next startup.
+        let previous_identity = usage.snapshot_identity();
         if !usage.usage_snapshot_bootstrap_pending {
             usage.usage_snapshot_complete = true;
         }
         usage.scanner_epoch = Some(claimed_epoch);
+        let fenced_identity = usage.snapshot_identity();
+        // Rewrap complete primary observations already bound to the pre-fence
+        // root so restarts and leader handoffs retain valid estimates while
+        // preserving source completion times and clearing local walk windows.
+        usage.usage_snapshot_bucket_observations.retain(|_, observation| {
+            if observation.snapshot_identity != previous_identity {
+                return false;
+            }
+            observation.snapshot_identity = fenced_identity;
+            observation.local_walk_started_at = None;
+            true
+        });
         let data = serde_json::to_vec(&usage)
             .map_err(|err| ScannerError::Other(format!("failed to encode scanner usage epoch fence: {err}")))?;
 

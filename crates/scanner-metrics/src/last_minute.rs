@@ -22,7 +22,7 @@ pub struct AccElem {
 
 impl AccElem {
     pub fn add(&mut self, dur: &Duration) {
-        let dur = dur.as_secs();
+        let dur = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
         self.total = self.total.wrapping_add(dur);
         self.n = self.n.wrapping_add(1);
     }
@@ -35,9 +35,9 @@ impl AccElem {
 
     pub fn avg(&self) -> Duration {
         if self.n >= 1 && self.total > 0 {
-            return Duration::from_secs(self.total / self.n);
+            return Duration::from_nanos(self.total / self.n);
         }
-        Duration::from_secs(0)
+        Duration::from_nanos(0)
     }
 }
 
@@ -66,6 +66,12 @@ impl LastMinuteLatency {
         } else {
             self.forward_to(o.last_sec);
             merged.last_sec = o.last_sec;
+        }
+        if self.totals.len() != 60 {
+            self.totals.resize(60, AccElem::default());
+        }
+        if x.totals.len() != 60 {
+            x.totals.resize(60, AccElem::default());
         }
 
         // Both operands must be read in their forwarded form so aged-out
@@ -107,16 +113,14 @@ impl LastMinuteLatency {
     }
 
     pub fn forward_to(&mut self, t: u64) {
+        if self.totals.len() != 60 {
+            self.totals.resize(60, AccElem::default());
+        }
         if self.last_sec >= t {
             return;
         }
         if t - self.last_sec >= 60 {
-            if self.totals.len() == 60 {
-                self.totals.fill(AccElem::default());
-            } else {
-                self.totals.clear();
-                self.totals.resize(60, AccElem::default());
-            }
+            self.totals.fill(AccElem::default());
             self.last_sec = t;
             return;
         }
@@ -140,7 +144,7 @@ mod tests {
         elem.add(&Duration::from_secs(7));
         elem.add(&Duration::from_secs(2));
 
-        assert_eq!(elem.total, 12);
+        assert_eq!(elem.total, 12_000_000_000);
         assert_eq!(elem.n, 3);
         assert_eq!(elem.size, 0);
     }
@@ -148,12 +152,11 @@ mod tests {
     #[test]
     fn test_acc_elem_add_subsecond_duration() {
         let mut elem = AccElem::default();
-        // Duration less than 1 second should be truncated to 0
         let duration = Duration::from_millis(500);
 
         elem.add(&duration);
 
-        assert_eq!(elem.total, 0); // as_secs() truncates subsecond values
+        assert_eq!(elem.total, 500_000_000);
         assert_eq!(elem.n, 1);
     }
 
@@ -198,7 +201,7 @@ mod tests {
         };
 
         let avg = elem.avg();
-        assert_eq!(avg, Duration::from_secs(3)); // 10 / 3 = 3 (integer division)
+        assert_eq!(avg, Duration::from_nanos(3)); // 10 / 3 = 3 ns (integer division)
     }
 
     #[test]
@@ -280,6 +283,36 @@ mod tests {
         // The slots that were advanced should be cleared
         assert_eq!(latency.totals[41].total, 0); // Cleared during forward
         assert_eq!(latency.totals[42].total, 0); // Cleared during forward
+    }
+
+    #[test]
+    fn test_acc_elem_preserves_subsecond_nanoseconds() {
+        let mut elem = AccElem::default();
+        elem.add(&Duration::from_millis(500));
+        elem.add(&Duration::from_micros(250));
+
+        assert_eq!(elem.total, 500_250_000);
+        assert_eq!(elem.n, 2);
+        assert_eq!(elem.avg(), Duration::from_nanos(250_125_000));
+    }
+
+    #[test]
+    fn test_last_minute_latency_forward_to_small_gap_and_past_restores_short_buffer() {
+        let mut small_gap = LastMinuteLatency {
+            totals: Vec::new(),
+            last_sec: 100,
+        };
+        small_gap.forward_to(102);
+        assert_eq!(small_gap.totals.len(), 60);
+        assert_eq!(small_gap.last_sec, 102);
+
+        let mut past = LastMinuteLatency {
+            totals: vec![AccElem::default(); 5],
+            last_sec: 100,
+        };
+        past.forward_to(50);
+        assert_eq!(past.totals.len(), 60);
+        assert_eq!(past.last_sec, 100);
     }
 
     #[test]

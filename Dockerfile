@@ -14,7 +14,7 @@
 
 ARG BINARY_SOURCE=download
 
-FROM alpine:3.25.1 AS download
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS download
 
 ARG TARGETARCH
 ARG RELEASE=latest
@@ -84,7 +84,7 @@ COPY .release-inputs/${TARGETARCH}/ /build/
 
 FROM ${BINARY_SOURCE} AS build
 
-FROM alpine:3.25.1
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 ARG RELEASE=latest
 ARG BUILD_DATE

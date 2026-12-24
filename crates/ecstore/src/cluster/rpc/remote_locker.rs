@@ -282,34 +282,17 @@ pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch
 /// thundering herd, while a peer recovering from a network partition or volume proxy blackhole
 /// serves the next lock request immediately instead of waiting out stale exponential backoff.
 pub(crate) fn expedite_lock_probe_for_peer(peer_addr: &str) {
-    if peer_addr.is_empty() {
-        return;
-    }
-    let audience = peer_addr
-        .parse::<http::Uri>()
-        .ok()
-        .and_then(|uri| {
-            uri.authority()
-                .map(|authority| crate::cluster::rpc::normalize_tonic_rpc_audience(authority.as_str()))
-        })
-        .and_then(std::result::Result::ok);
-    let now = Instant::now();
+    // Match RemoteClient::new exactly. A TCP recovery on one transport is
+    // not evidence for a different scheme or port with the same host.
+    let key = rustfs_io_metrics::internode_metrics::normalize_peer_key(peer_addr);
     let mut peers = lock_peer_channel_health()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (addr, health) in peers.iter_mut() {
-        let matches = match audience.as_deref() {
-            Some(audience) => endpoint_matches_audience(addr, audience),
-            None => addr == peer_addr,
-        };
-        if matches {
-            health.consecutive_timeouts = 0;
-            health.last_ping_failed = false;
-            if let Some(until) = health.request_backoff_until.as_mut()
-                && *until > now
-            {
-                *until = now;
-            }
+    if let Some(health) = peers.get_mut(key) {
+        health.consecutive_timeouts = 0;
+        health.last_ping_failed = false;
+        if let Some(until) = health.request_backoff_until.as_mut() {
+            *until = (*until).min(Instant::now());
         }
     }
 }
@@ -5025,6 +5008,84 @@ mod tests {
             "successful probe closes the breaker"
         );
         reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test]
+    async fn peer_s3_recovery_expedites_one_lock_probe_only_for_the_recovered_endpoint() {
+        use crate::cluster::rpc::peer_s3_client::RemotePeerS3Client;
+        use crate::cluster::rpc::remote_disk::peer_health_for_addr;
+        use crate::layout::endpoints::Node;
+        use tokio::net::TcpSocket;
+
+        // Reserve the endpoint without accepting connections until the monitor observes the failure.
+        let socket = TcpSocket::new_v4().expect("create loopback socket");
+        socket.bind(([127, 0, 0, 1], 0).into()).expect("reserve peer port");
+        let endpoint = socket.local_addr().expect("peer address");
+        let addr = format!("http://{endpoint}");
+        let other = format!("https://{endpoint}");
+        let disk_peer = peer_health_for_addr(&addr);
+        let other_scheme = peer_health_for_addr(&other);
+        let other_port = peer_health_for_addr(&format!("http://{}:{}", endpoint.ip(), endpoint.port() ^ 1));
+        let probes = disk_peer.subscribe_recovery_probe();
+        let scheme_probes = other_scheme.subscribe_recovery_probe();
+        let port_probes = other_port.subscribe_recovery_probe();
+        let progress = disk_peer.dispatch_progress();
+        let deadline = Instant::now() + LOCK_RPC_REQUEST_BACKOFF_MAX;
+        for key in [&addr, &other] {
+            reset_lock_peer_health_for_test(key);
+            with_lock_peer_health(key, |health| {
+                health.request_backoff_until = Some(deadline);
+                health.request_backoff = LOCK_RPC_REQUEST_BACKOFF_MAX;
+                health.request_consecutive_timeouts = LOCK_RPC_REQUEST_BACKOFF_THRESHOLD;
+            });
+        }
+        let lock = RemoteClient::new(format!("{addr}/data1"));
+        let peer = RemotePeerS3Client::new(
+            Some(Node {
+                url: addr.parse().expect("peer URL"),
+                pools: vec![0],
+                is_local: false,
+                grid_host: addr.clone(),
+            }),
+            Some(vec![0]),
+        );
+        timeout(Duration::from_secs(2), async {
+            while !peer.is_faulty_for_test() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("active peer monitor must observe the partition");
+        assert!(lock.admit_lock_request("lock").is_none(), "an outage cannot open the probe slot");
+        assert!(!probes.has_changed().expect("drive recovery watch is live"));
+
+        let _listener = socket.listen(8).expect("restore peer connectivity");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(2), async {
+            while peer.is_faulty_for_test() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the recovery monitor must observe the listening peer");
+        assert!(Instant::now() < deadline, "must not wait for normal breaker expiry");
+        assert!(probes.has_changed().expect("wake the recovered peer's drives"));
+        assert!(!scheme_probes.has_changed().expect("other scheme watch is live"));
+        assert!(!port_probes.has_changed().expect("other port watch is live"));
+        assert_eq!(disk_peer.dispatch_progress(), progress, "TCP recovery is not a drive RPC reply");
+        let probe = lock
+            .admit_lock_request("lock")
+            .expect("restored transport must expedite a lock probe");
+        assert!(matches!(probe, LockRequestAdmission::Probe(_)));
+        assert!(lock.admit_lock_request("lock_batch").is_none(), "no parallel probes");
+        assert_eq!(lock_peer_health_for_test(&other).request_backoff_until, Some(deadline));
+        lock.record_request_timeout("lock", Duration::from_secs(3), Some(probe));
+        lock.release_lock_request("lock", Some(probe));
+        assert!(lock.admit_lock_request("lock").is_none(), "failed probe must restore backoff");
+        reset_lock_peer_health_for_test(&addr);
+        reset_lock_peer_health_for_test(&other);
     }
 
     #[tokio::test]

@@ -39,6 +39,11 @@ const EVENT_FTPS_STREAM_READ_FAILED: &str = "ftps_stream_read_failed";
 const EVENT_FTPS_OBJECT_GET_FAILED: &str = "ftps_object_get_failed";
 const EVENT_FTPS_OBJECT_PUT_FAILED: &str = "ftps_object_put_failed";
 const EVENT_FTPS_OBJECT_DELETE_STATE: &str = "ftps_object_delete_state";
+fn is_missing_ftps_object_error(error: &impl std::fmt::Display) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    lower.contains("nosuchkey") || lower.contains("notfound") || lower.contains("not found") || lower.contains("status code: 404")
+}
+
 const EVENT_FTPS_DIRECTORY_STATE: &str = "ftps_directory_state";
 const EVENT_FTPS_CWD_FAILED: &str = "ftps_cwd_failed";
 const EVENT_FTPS_RENAME_STATE: &str = "ftps_rename_state";
@@ -679,6 +684,26 @@ where
                 .await
                 .map_err(|_| Error::new(ErrorKind::PermanentFileNotAvailable, "Access denied"))?;
 
+            // DELE of a missing file must report 550 instead of succeeding
+            // through S3's idempotent delete. Callers without HeadObject
+            // permission keep the idempotent delete without an existence probe.
+            if self
+                .storage
+                .authorize_operation(session_context, &S3Action::HeadObject, &bucket, Some(&key))
+                .await
+                .is_ok()
+            {
+                match self.storage.head_object(&bucket, &key, session_context.credentials()).await {
+                    Ok(_) => {}
+                    Err(e) if is_missing_ftps_object_error(&e) => {
+                        return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "No such file or directory"));
+                    }
+                    Err(e) => {
+                        return Err(Error::new(ErrorKind::PermanentFileNotAvailable, format!("Head failed: {}", e)));
+                    }
+                }
+            }
+
             // Delete file
             match self.storage.delete_object(&bucket, &key, session_context.credentials()).await {
                 Ok(_) => Ok(()),
@@ -872,6 +897,10 @@ where
                 Error::new(ErrorKind::PermanentFileNotAvailable, format!("List failed: {e}"))
             })?;
 
+            let has_marker = output
+                .contents
+                .iter()
+                .any(|obj| obj.key.as_str() == prefix_with_slash.as_str());
             let has_content = output
                 .contents
                 .iter()
@@ -879,6 +908,9 @@ where
             let has_subdirs = !output.common_prefixes.is_empty();
             if has_content || has_subdirs || output.is_truncated {
                 return Err(Error::new(ErrorKind::PermanentDirectoryNotEmpty, "Directory not empty"));
+            }
+            if !has_marker {
+                return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "No such directory"));
             }
 
             self.storage
@@ -1387,6 +1419,63 @@ mod tests {
             backend.delete_bucket_calls().is_empty(),
             "RMD below the bucket root must never delete the bucket"
         );
+    }
+
+    #[tokio::test]
+    async fn ftps_dele_missing_file_and_rmd_missing_directory_fail() {
+        use super::FtpsDriver;
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::{ErrorKind, StorageBackend as _};
+
+        let backend = DummyBackend::new();
+        backend.queue_list_objects_v2_ok_empty();
+        let driver = FtpsDriver::new(backend.clone());
+        let user = super::super::server::FtpsUser {
+            username: "member".to_string(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+
+        let error = with_test_auth_override(|_, _, _| true, driver.del(&user, "/bucket/missing.txt"))
+            .await
+            .expect_err("DELE of a missing file must fail with 550");
+        assert_eq!(error.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert!(backend.delete_object_calls().is_empty());
+
+        let error = with_test_auth_override(|_, _, _| true, driver.rmd(&user, "/bucket/missing-dir"))
+            .await
+            .expect_err("RMD of a missing directory must fail with 550");
+        assert_eq!(error.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert!(backend.delete_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ftps_dele_without_read_permission_remains_idempotent() {
+        use super::FtpsDriver;
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::{S3Action, with_test_auth_override};
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::StorageBackend as _;
+
+        let backend = DummyBackend::new();
+        backend.queue_delete_object_ok();
+        let driver = FtpsDriver::new(backend.clone());
+        let user = super::super::server::FtpsUser {
+            username: "member".to_string(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+
+        with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::HeadObject),
+            driver.del(&user, "/bucket/delete-only.txt"),
+        )
+        .await
+        .expect("delete-only caller keeps idempotent DELE");
+        assert!(backend.head_object_calls().is_empty());
+        assert_eq!(backend.delete_object_calls().len(), 1);
     }
 
     /// MKD on a path below a bucket creates a zero-byte directory marker object

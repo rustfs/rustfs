@@ -1029,6 +1029,9 @@ pub struct ScannerBucketScanPlan {
     /// coordinator restart or a maintenance publication does not turn a
     /// resumed sweep into mixed coverage.
     checkpoint_coverage_digest: DataUsageScanPlanDigest,
+    /// Maintenance-aware coverage digest used only for buckets with active
+    /// lifecycle, hourly lifecycle, or replication rules.
+    checkpoint_maintenance_coverage_digest: Option<DataUsageScanPlanDigest>,
     /// Distributed coverage already includes the coordinator's producer generations.
     checkpoint_coverage_tracks_all_producers: bool,
     /// Coordinator's local dirty-usage generation already bound into `bucket_coverage_digest`.
@@ -2336,8 +2339,8 @@ use guards::*;
 
 pub(crate) use cache::{
     DataUsageCacheReuseOptions, DataUsageCacheScanState, ScannerCheckpointPersistContext, ScannerCheckpointPersistResult,
-    acquire_scanner_cache_locks, completed_checkpoint_cycle_floor, current_cache_root_or_prepare_with_generation,
-    log_saved_partial_bucket_cache, persist_scanner_checkpoint,
+    acquire_scanner_cache_locks, bucket_has_active_lifecycle, completed_checkpoint_cycle_floor,
+    current_cache_root_or_prepare_with_generation, log_saved_partial_bucket_cache, persist_scanner_checkpoint,
 };
 pub use dirty_usage::{
     ScannerDirtyUsageAckError, ScannerDirtyUsageBucket, ScannerDirtyUsageClearObserver, ScannerDirtyUsageMutationObserver,

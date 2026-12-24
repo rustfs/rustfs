@@ -43,9 +43,10 @@ pub struct SiteReplicationRetryEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_generation: Option<u64>,
     /// The latest delivery failure happened before an authenticated peer
-    /// response was received (connect, DNS, or TLS). Such failures
-    /// may bypass the expensive replay backoff only after a cheap devnull
-    /// reachability probe proves the peer is back.
+    /// response was received (connect, DNS, TLS, or a connection closed
+    /// without a response, which is how a load balancer in front of a stopped
+    /// site answers). Such failures may bypass the expensive replay backoff
+    /// only after a cheap devnull reachability probe proves the peer is back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub peer_unreachable: bool,
     /// Whether every failure folded into this collapsed IAM entry had its
@@ -351,7 +352,9 @@ pub fn retry_error_indicates_peer_unreachable(error: &str) -> bool {
     let Some((_, failure)) = request.split_once(" failed ") else {
         return false;
     };
-    failure.starts_with("(connect):") || failure.starts_with("(dns resolution):") || failure.starts_with("(tls handshake):")
+    ["(connect):", "(dns resolution):", "(tls handshake):", "(request):"]
+        .iter()
+        .any(|class| failure.starts_with(class))
 }
 
 pub fn retry_stats_for_state(state: &SiteReplicationState) -> Option<SRRetryStats> {

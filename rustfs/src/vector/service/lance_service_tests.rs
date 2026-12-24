@@ -705,15 +705,34 @@ async fn service_list_vectors_does_not_return_incomplete_success_without_a_token
 
     input.return_metadata = Some(true);
     context.request = Request::ListVectors(input.clone());
+    let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(over_one_mib)) =
+        service.execute(&context).await.unwrap()
+    else {
+        panic!("ListVectors >1 MiB single page");
+    };
+    assert_eq!(
+        over_one_mib.vectors.len(),
+        34,
+        ">1 MiB metadata page fits in one response under the 60 MiB processed-dataset budget"
+    );
+    assert!(
+        over_one_mib
+            .vectors
+            .iter()
+            .all(|row| row.data.is_none() && row.metadata.is_some())
+    );
+    assert!(over_one_mib.next_token.is_none());
+
+    input.max_results = Some(20);
+    context.request = Request::ListVectors(input.clone());
     let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(first)) =
         service.execute(&context).await.unwrap()
     else {
-        panic!("ListVectors byte-bounded page");
+        panic!("ListVectors maxResults-bounded page");
     };
-    assert!(first.vectors.len() < 34);
-    assert!(first.vectors.iter().all(|row| row.data.is_none() && row.metadata.is_some()));
+    assert_eq!(first.vectors.len(), 20);
     input.next_token = first.next_token;
-    assert!(input.next_token.is_some(), "returned metadata enforces the 1 MiB response budget");
+    assert!(input.next_token.is_some());
     context.request = Request::ListVectors(input.clone());
     let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(second)) =
         service.execute(&context).await.unwrap()

@@ -166,11 +166,14 @@ impl ResumeManager {
         let Some(identities) = state.replacement_bucket_incarnations.as_ref() else {
             return Err(Error::ReplacementNamespaceChanged);
         };
-        // Buckets created during the pass have nothing the pass could have
-        // missed; only a recorded identity that is gone or replaced fails it.
-        if identities
-            .iter()
-            .any(|(bucket, expected)| current.get(bucket) != Some(expected))
+        // Buckets created during the pass may hold degraded writes targeting the
+        // replacement drive; trigger ReplacementNamespaceChanged so the retry
+        // appends them incrementally without resetting pass progress. Recorded
+        // identities that disappeared or changed also invalidate the pass.
+        if current.keys().any(|bucket| !identities.contains_key(bucket))
+            || identities
+                .iter()
+                .any(|(bucket, expected)| current.get(bucket) != Some(expected))
         {
             return Err(Error::ReplacementNamespaceChanged);
         }
@@ -583,10 +586,10 @@ mod tests {
             .await
             .expect("created identity");
 
-        manager
-            .verify_replacement_bucket_pass(&storage)
-            .await
-            .expect("a bucket created mid-pass does not fail verification");
+        assert!(matches!(
+            manager.verify_replacement_bucket_pass(&storage).await,
+            Err(Error::ReplacementNamespaceChanged)
+        ));
         assert_eq!(
             manager
                 .prepare_replacement_bucket_pass(&storage, None)
@@ -644,5 +647,82 @@ mod tests {
             restarted.verify_replacement_bucket_pass(&storage).await,
             Err(Error::ReplacementNamespaceChanged)
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn verify_replacement_bucket_pass_rejects_unwalked_mid_pass_created_bucket() {
+        let (_directories, store) = Box::pin(isolated_store_over_temp_disks()).await;
+        Box::pin(init_bucket_metadata_sys(store.clone(), Vec::new())).await;
+        let recorded = "pass-recorded-new-check";
+        Box::pin(store.make_bucket(recorded, &MakeBucketOptions::default()))
+            .await
+            .expect("create recorded bucket");
+        let storage = ECStoreHealStorage::new(store.clone());
+        let (_anchor_dir, disk) = super::super::tests::schema_test_disk().await;
+        let task_id = ResumeUtils::generate_task_id();
+        let manager = ResumeManager::new_replacement_intent(
+            disk.clone(),
+            task_id.clone(),
+            "pool_0_set_0".to_string(),
+            vec![recorded.to_owned()],
+            vec!["replacement-a".to_string()],
+            vec![ReplacementTargetIdentity {
+                endpoint: "replacement-a".to_string(),
+                canonical_path: "/mnt/replacement-a".to_string(),
+                physical_device_ids: vec!["device-a".to_string()],
+                filesystem_identity: "1:2:3".to_string(),
+            }],
+        )
+        .await
+        .expect("persist generation");
+        assert_eq!(
+            manager
+                .prepare_replacement_bucket_pass(&storage, None)
+                .await
+                .expect("admit initial pass"),
+            [recorded]
+        );
+        manager
+            .set_resume_cursor(Some("progress-cursor".to_string()))
+            .await
+            .expect("persist cursor");
+        let checkpoint = CheckpointManager::load_from_disk(disk.clone(), &task_id)
+            .await
+            .expect("checkpoint");
+        checkpoint.complete_page(0, 5).await.expect("persist progress");
+
+        let created = "pass-created-mid-walk";
+        Box::pin(store.make_bucket(created, &MakeBucketOptions::default()))
+            .await
+            .expect("create new bucket mid-pass");
+
+        assert!(
+            matches!(
+                manager.verify_replacement_bucket_pass(&storage).await,
+                Err(Error::ReplacementNamespaceChanged)
+            ),
+            "newly created bucket must trigger ReplacementNamespaceChanged instead of completing unhealed"
+        );
+        assert_eq!(
+            manager
+                .prepare_replacement_bucket_pass(&storage, None)
+                .await
+                .expect("incremental append must keep progress"),
+            [recorded, created]
+        );
+        let state = manager.get_state().await;
+        assert_eq!(state.resume_cursor.as_deref(), Some("progress-cursor"));
+        assert!(!state.replacement_bucket_pass_reset_pending);
+        let cp = CheckpointManager::load_from_disk(disk, &task_id)
+            .await
+            .expect("checkpoint")
+            .get_checkpoint()
+            .await;
+        assert_eq!((cp.current_bucket_index, cp.current_object_index), (0, 5));
+        manager
+            .verify_replacement_bucket_pass(&storage)
+            .await
+            .expect("verification passes once appended bucket is recorded");
     }
 }

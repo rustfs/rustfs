@@ -40,7 +40,7 @@ use super::storage_api::multipart_usecase::contract::object::ObjectOperations as
 use super::storage_api::multipart_usecase::contract::range::HTTPRangeSpec;
 use super::storage_api::multipart_usecase::data_usage::quota_object_size;
 use super::storage_api::multipart_usecase::error::{StorageError, is_err_object_not_found, is_err_version_not_found};
-use super::storage_api::multipart_usecase::helper::{OperationHelper, run_owned_mutation};
+use super::storage_api::multipart_usecase::helper::{OperationHelper, run_owned_mutation, spawn_detached_mutation_owner};
 #[cfg(test)]
 use super::storage_api::multipart_usecase::io::{DecryptReader, EncryptReader, HardLimitReader, boxed_reader, wrap_reader};
 use super::storage_api::multipart_usecase::io::{
@@ -51,7 +51,6 @@ use super::storage_api::multipart_usecase::options::{
     get_content_sha256_with_query, get_opts, has_replication_retention_update, namespace_reserved_user_metadata,
     put_opts_with_replication_authorization, validate_archive_content_encoding,
 };
-use super::storage_api::multipart_usecase::request_context::spawn_traced_join;
 use super::storage_api::multipart_usecase::s3_api::multipart::{
     ListMultipartUploadsParams, parse_list_multipart_uploads_params, parse_list_parts_params_with_aws_bounds,
     parse_upload_part_number,

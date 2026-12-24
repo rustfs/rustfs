@@ -51,9 +51,13 @@ impl GetObjectReadCondition for ConditionalRead {
             || self.headers.contains_key(http::header::IF_NONE_MATCH))
             && crate::storage::sse::stored_etag_may_be_sealed(metadata.etag);
         (!etag_decided_later && evaluate_read_preconditions(&self.headers, metadata.etag, metadata.mod_time).is_err())
-            || self
-                .part_number
-                .is_some_and(|number| number > 1 && !metadata.parts.iter().any(|part| part.number == number))
+            || self.part_number.is_some_and(|number| {
+                if metadata.parts.is_empty() {
+                    number != 1
+                } else {
+                    !metadata.parts.iter().any(|part| part.number == number)
+                }
+            })
     }
 }
 use crate::on_demand_migration::{
@@ -3141,12 +3145,56 @@ impl DefaultObjectUsecase {
         })
     }
 
+    pub(super) fn resolve_object_part_slice(info: &ObjectInfo, part_number: usize) -> Option<PartSlice> {
+        if part_number == 0 {
+            return None;
+        }
+        if info.parts.is_empty() {
+            if part_number != 1 {
+                return None;
+            }
+            let total_size = info.get_actual_size().ok().unwrap_or(info.size);
+            if total_size < 0 {
+                return None;
+            }
+            if total_size == 0 {
+                return Some(PartSlice::Empty);
+            }
+            return Some(PartSlice::Range(HTTPRangeSpec {
+                is_suffix_length: false,
+                start: 0,
+                end: total_size - 1,
+            }));
+        }
+        let exact_actual_sizes = info.get_actual_size().ok().is_some_and(|recorded_total| {
+            info.parts
+                .iter()
+                .try_fold(0_i64, |acc, part| (part.actual_size >= 0).then_some(part.actual_size)?.checked_add(acc))
+                == Some(recorded_total)
+        });
+        PartSlice::from_numbered_parts(
+            part_number,
+            info.parts.iter().map(|part| {
+                let size = if exact_actual_sizes || part.actual_size > 0 {
+                    part.actual_size
+                } else {
+                    i64::try_from(part.size).unwrap_or(i64::MAX)
+                };
+                (part.number, size)
+            }),
+        )
+    }
+
     fn validate_get_object_part_number(part_number: Option<usize>, info: &ObjectInfo) -> S3Result<()> {
-        if let Some(part_number) = part_number
-            && part_number > 1
-            && !info.parts.iter().any(|part| part.number == part_number)
-        {
-            return Err(S3Error::with_default_message(S3ErrorCode::InvalidPart));
+        if let Some(part_number) = part_number {
+            let exists = if info.parts.is_empty() {
+                part_number == 1
+            } else {
+                info.parts.iter().any(|part| part.number == part_number)
+            };
+            if !exists {
+                return Err(S3Error::with_default_message(S3ErrorCode::InvalidPart));
+            }
         }
         Ok(())
     }
@@ -3222,7 +3270,7 @@ impl DefaultObjectUsecase {
     ///
     /// s3 reports the part count only on a response to a request that named a
     /// part, and only for an object created by a multipart upload.
-    fn get_object_parts_count(part_number: Option<usize>, info: &ObjectInfo) -> Option<i32> {
+    pub(super) fn get_object_parts_count(part_number: Option<usize>, info: &ObjectInfo) -> Option<i32> {
         if part_number.is_none() || !info.is_multipart() {
             return None;
         }
@@ -3577,7 +3625,7 @@ impl DefaultObjectUsecase {
                 .map_err(map_get_object_reader_error)?;
                 authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
             }
-            if conditional {
+            if conditional || part_number.is_some() {
                 Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
             }
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
@@ -3746,7 +3794,7 @@ impl DefaultObjectUsecase {
         }
         let mut cache_fill_allowed = true;
         let mut legacy_hook_missed = false;
-        if conditional {
+        if conditional || part_number.is_some() {
             Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, initial_metadata.object_info())
                 .await?;
         }
@@ -4142,7 +4190,7 @@ impl DefaultObjectUsecase {
             .await
             .map_err(map_get_object_reader_error)?;
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
-            if conditional {
+            if conditional || part_number.is_some() {
                 Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
             }
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
@@ -4288,26 +4336,26 @@ impl DefaultObjectUsecase {
         };
         let last_modified = info.mod_time;
 
+        let mut empty_part = false;
         if let Some(part_number) = part_number
             && rs.is_none()
         {
-            rs = HTTPRangeSpec::from_part_sizes(
-                info.size,
-                part_number,
-                info.parts.iter().map(|part| {
-                    if part.actual_size > 0 {
-                        part.actual_size
-                    } else {
-                        i64::try_from(part.size).unwrap_or(i64::MAX)
-                    }
-                }),
-            );
+            match Self::resolve_object_part_slice(&info, part_number) {
+                Some(PartSlice::Range(range)) => rs = Some(range),
+                Some(PartSlice::Empty) => {
+                    empty_part = true;
+                }
+                None => return Err(S3Error::with_default_message(S3ErrorCode::InvalidPart)),
+            }
         }
 
         validate_sse_headers_for_read(&info.user_defined, envelope.headers())?;
 
         let mut content_length = info.get_actual_size().map_err(ApiError::from)?;
-        let (resume_range_start, resume_range_end, content_range) = if let Some(rs) = &rs {
+        let (resume_range_start, resume_range_end, content_range) = if empty_part {
+            content_length = 0;
+            (0, -1, None)
+        } else if let Some(rs) = &rs {
             let total_size = content_length;
             let (start, length) = read_range_offsets(rs, total_size)?;
             content_length = length;
@@ -4322,6 +4370,11 @@ impl DefaultObjectUsecase {
             )
         } else {
             (0, -1, None)
+        };
+        let (stream, buffered_body) = if empty_part {
+            (Box::new(tokio::io::empty()) as Box<dyn tokio::io::AsyncRead + Unpin + Send + Sync>, None)
+        } else {
+            (stream, buffered_body)
         };
 
         debug!(

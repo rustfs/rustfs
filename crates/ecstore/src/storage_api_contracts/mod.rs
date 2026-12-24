@@ -145,7 +145,7 @@ pub(crate) mod object {
 }
 
 pub(crate) mod range {
-    pub(crate) use rustfs_storage_api::{HTTPRangeError, HTTPRangeSpec};
+    pub(crate) use rustfs_storage_api::{HTTPRangeError, HTTPRangeSpec, PartSlice};
 }
 
 pub(crate) mod topology {

@@ -459,7 +459,11 @@ impl MaintenanceSource {
                     | VectorMaintenanceJobState::RetryScheduled
             )
         {
-            if !include_optimizations && job.job().kind().is_performance_optimization() {
+            if !include_optimizations
+                && job.job().kind().is_performance_optimization()
+                && (observed.state() == VectorMaintenanceResourceState::Active
+                    || *job.job().state() == VectorMaintenanceJobState::Running)
+            {
                 Ok(None)
             } else {
                 Ok(Some(VectorMaintenanceTarget::ExistingJob {

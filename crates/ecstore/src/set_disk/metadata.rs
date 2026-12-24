@@ -166,12 +166,24 @@ struct FileInfoQuorumKey {
     decode_layout_hash: [u8; 32],
 }
 
+/// What proves that an erasure set holds no version of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyAbsence {
+    /// Every drive answers that it has none.
+    EveryDrive,
+    /// No drive has any, and fewer than half cannot answer. A committed
+    /// version is on at least half of the drives, so one of the others would
+    /// hold it.
+    Quorum,
+}
+
 impl SetDisks {
     /// Read one key's complete version stack without enumerating its parent.
     pub(crate) async fn read_object_version_history(
         &self,
         bucket: &str,
         object: &str,
+        absence: KeyAbsence,
     ) -> disk::error::Result<Option<rustfs_filemeta::MetaCacheEntry>> {
         let disks = self.get_disks_internal().await;
         if disks.len() != self.set_drive_count || disks.is_empty() {
@@ -188,16 +200,20 @@ impl SetDisks {
         // An unavailable disk is not evidence that a version group is absent.
         // Unlike a walk, an exact read must also decide the all-missing case.
         if raw.iter().all(Option::is_none) {
-            return if errors.iter().all(|error| {
-                matches!(
-                    error,
-                    Some(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
-                )
-            }) {
-                Ok(None)
-            } else {
-                Err(DiskError::ErasureReadQuorum)
+            let unanswered = errors
+                .iter()
+                .filter(|error| {
+                    !matches!(
+                        error,
+                        Some(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
+                    )
+                })
+                .count();
+            let absent = match absence {
+                KeyAbsence::EveryDrive => unanswered == 0,
+                KeyAbsence::Quorum => unanswered < self.set_drive_count.div_ceil(2),
             };
+            return if absent { Ok(None) } else { Err(DiskError::ErasureReadQuorum) };
         }
         let entries = rustfs_filemeta::MetaCacheEntries(
             raw.into_iter()
