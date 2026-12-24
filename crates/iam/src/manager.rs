@@ -877,16 +877,16 @@ where
     }
 
     pub async fn list_sts_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {
+        Ok(self.list_sts_accounts_matching(|parent| !access_key.is_empty() && parent == access_key))
+    }
+
+    pub(crate) fn list_sts_accounts_matching(&self, matches_parent: impl Fn(&str) -> bool) -> Vec<Credentials> {
         let cache = self.cache.snapshot();
         let sts_accounts = Arc::clone(&cache.sts_accounts);
-        Ok(sts_accounts
+        sts_accounts
             .values()
             .filter_map(|x| {
-                if !access_key.is_empty()
-                    && x.credentials.parent_user.as_str() == access_key
-                    && x.credentials.is_temp()
-                    && !x.credentials.is_service_account()
-                {
+                if matches_parent(&x.credentials.parent_user) && x.credentials.is_temp() && !x.credentials.is_service_account() {
                     let mut c = x.credentials.clone();
                     c.secret_key = String::new();
                     c.session_token = String::new();
@@ -895,19 +895,20 @@ where
 
                 None
             })
-            .collect())
+            .collect()
     }
 
     pub async fn list_service_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {
+        Ok(self.list_service_accounts_matching(|parent| !access_key.is_empty() && parent == access_key))
+    }
+
+    pub(crate) fn list_service_accounts_matching(&self, matches_parent: impl Fn(&str) -> bool) -> Vec<Credentials> {
         let cache = self.cache.snapshot();
         let users = Arc::clone(&cache.users);
-        Ok(users
+        users
             .values()
             .filter_map(|x| {
-                if !access_key.is_empty()
-                    && x.credentials.parent_user.as_str() == access_key
-                    && x.credentials.is_service_account()
-                {
+                if matches_parent(&x.credentials.parent_user) && x.credentials.is_service_account() {
                     let mut c = x.credentials.clone();
                     c.secret_key = String::new();
                     c.session_token = String::new();
@@ -916,7 +917,7 @@ where
 
                 None
             })
-            .collect())
+            .collect()
     }
 
     /// create a service account and update cache
