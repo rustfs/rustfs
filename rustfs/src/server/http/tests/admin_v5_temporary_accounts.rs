@@ -47,6 +47,7 @@ fn admin_v5_temporary_account_requires_list_permission_and_returns_only_metadata
             assert_eq!(v5_json(get(caller, &path, "").await, StatusCode::OK), expected);
         }
         v5_json(get(READER, &missing, "").await, StatusCode::NOT_FOUND);
+        v5_json(get(READER, &format!("{COLLECTION}/{PARENT}"), "").await, StatusCode::NOT_FOUND);
         v5_json(get(READER, &path, "view=BASIC").await, StatusCode::BAD_REQUEST);
 
         iam.set_policy(READER, policy(json!([allow, {"Effect":"Deny","Action":"admin:ListTemporaryAccounts"}])))

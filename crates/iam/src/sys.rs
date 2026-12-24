@@ -1595,16 +1595,6 @@ where
         Ok((sa, None))
     }
 
-    async fn get_account_with_claims(&self, access_key: &str) -> Result<(UserIdentity, HashMap<String, Value>)> {
-        let Some(acc) = self.store.get_user(access_key).await else {
-            return Err(IamError::NoSuchAccount(access_key.to_string()));
-        };
-
-        let m = extract_jwt_claims(&acc)?;
-
-        Ok((acc, m))
-    }
-
     /// Read stored service-account claims for administrative inspection and
     /// repair. Expired tokens are accepted after signature verification so an
     /// expired account remains readable and renewable; request authentication
@@ -1645,18 +1635,14 @@ where
     }
 
     async fn get_temp_account(&self, access_key: &str) -> Result<(UserIdentity, Option<Policy>)> {
-        let (sa, claims) = match self.get_account_with_claims(access_key).await {
-            Ok(res) => res,
-            Err(err) => {
-                if is_err_no_such_account(&err) {
-                    return Err(IamError::NoSuchTempAccount(access_key.to_string()));
-                }
-
-                return Err(err);
-            }
+        let Some(sa) = self.store.get_user(access_key).await else {
+            return Err(IamError::NoSuchTempAccount(access_key.to_string()));
         };
-
-        if sa.credentials.is_service_account() || !sa.credentials.is_temp() {
+        if sa.credentials.is_service_account() || sa.credentials.session_token.is_empty() {
+            return Err(IamError::NoSuchTempAccount(access_key.to_string()));
+        }
+        let claims = extract_jwt_claims(&sa)?;
+        if !sa.credentials.is_temp() {
             return Err(IamError::NoSuchTempAccount(access_key.to_string()));
         }
 
@@ -7201,23 +7187,28 @@ mod tests {
     async fn temporary_account_lookup_rejects_service_account_credentials() {
         ensure_test_global_credentials();
         let iam_sys = test_iam_sys().await;
-        let mut opts = service_account_opts("expiring-service-key", "serviceAccountSecret123");
-        opts.expiration = Some(OffsetDateTime::now_utc() + time::Duration::hours(1));
-        let (created, _) = iam_sys
-            .new_service_account("svc-parent-user", None, opts)
-            .await
-            .expect("create an expiring service account");
-        assert!(created.is_temp(), "session-token shape alone cannot distinguish service accounts");
-        let error = iam_sys
-            .get_temporary_account(&created.access_key)
-            .await
-            .expect_err("temporary-account permission must not expose service accounts");
-        assert!(matches!(error, Error::NoSuchTempAccount(_)));
-        let (service, _) = iam_sys
-            .get_service_account(&created.access_key)
-            .await
-            .expect("service-account lookup remains available");
-        assert_eq!(service.access_key, created.access_key);
+        for (key, expiration) in [
+            ("expiring-service-key", Some(OffsetDateTime::now_utc() + time::Duration::hours(1))),
+            ("permanent-service-key", None),
+        ] {
+            let mut opts = service_account_opts(key, "serviceAccountSecret123");
+            opts.expiration = expiration;
+            let (created, _) = iam_sys
+                .new_service_account("svc-parent-user", None, opts)
+                .await
+                .expect("create a service account");
+            assert!(created.is_temp(), "session-token shape alone cannot distinguish service accounts");
+            let error = iam_sys
+                .get_temporary_account(&created.access_key)
+                .await
+                .expect_err("temporary-account permission must not expose service accounts");
+            assert!(matches!(error, Error::NoSuchTempAccount(_)));
+            let (service, _) = iam_sys
+                .get_service_account(&created.access_key)
+                .await
+                .expect("service-account lookup remains available");
+            assert_eq!(service.access_key, created.access_key);
+        }
     }
 
     #[tokio::test]
