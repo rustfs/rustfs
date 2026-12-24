@@ -449,26 +449,45 @@ impl OperationCodec for BucketEngineOperation {
     }
 }
 
+/// Parses the client-supplied operation name.
+fn parse_operation(operation: &str) -> S3Result<OperationName> {
+    OperationName::new(operation).map_err(|err| s3_error!(InvalidArgument, "invalid {}: {}", ENGINE_OPERATION_QUERY, err))
+}
+
 /// Resolves the bucket's engine and the declared operation.
-fn resolve(bucket: &str, operation: &str) -> S3Result<(Arc<BoundBucket>, CustomOperationSpec)> {
-    let operation =
-        OperationName::new(operation).map_err(|err| s3_error!(InvalidArgument, "invalid {}: {}", ENGINE_OPERATION_QUERY, err))?;
-    let bound = dispatch::bound_bucket(bucket)?.ok_or_else(|| {
+fn resolve_operation(bucket: &str, operation: &OperationName) -> S3Result<(Arc<BoundBucket>, CustomOperationSpec)> {
+    let bound = dispatch::bound_bucket(bucket)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::ServiceUnavailable, "the bucket engine is unavailable on this node"))?;
+    let bound = bound.ok_or_else(|| {
         S3Error::with_message(S3ErrorCode::NotImplemented, "engine operations need a bucket bound to an engine")
     })?;
     let spec = bound
         .engine
         .descriptor()
         .capabilities
-        .custom_operation(&operation)
+        .custom_operation(operation)
         .cloned()
-        .ok_or_else(|| {
-            S3Error::with_message(
-                S3ErrorCode::NotImplemented,
-                format!("engine {} has no operation {}", bound.context.binding.engine.as_str(), operation.as_str()),
-            )
-        })?;
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::NotImplemented, "the bucket engine does not declare this operation"))?;
     Ok((bound, spec))
+}
+
+fn resolve(bucket: &str, operation: &str) -> S3Result<(Arc<BoundBucket>, CustomOperationSpec)> {
+    let operation = parse_operation(operation)?;
+    resolve_operation(bucket, &operation)
+}
+
+/// Masks engine-resolution failures for callers without bucket access so they
+/// receive the same `AccessDenied` as an unauthorized declared operation and
+/// cannot probe whether a bucket is engine-bound or which operations it has.
+fn mask_resolution_error(
+    is_owner: bool,
+    result: S3Result<(Arc<BoundBucket>, CustomOperationSpec)>,
+) -> S3Result<(Arc<BoundBucket>, CustomOperationSpec)> {
+    match result {
+        Ok(resolved) => Ok(resolved),
+        Err(_) if !is_owner => Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Access Denied")),
+        Err(error) => Err(error),
+    }
 }
 
 fn operation_action(action: OperationAction) -> Action {
@@ -481,7 +500,9 @@ fn operation_action(action: OperationAction) -> Action {
 }
 
 async fn authorize_operation(envelope: &mut RequestEnvelope, input: &EngineOperationInput) -> S3Result<()> {
-    let (_, spec) = resolve(input.bucket.as_str(), &input.operation)?;
+    let operation = parse_operation(&input.operation)?;
+    let is_owner = envelope.req_info().is_some_and(|info| info.is_owner);
+    let (_, spec) = mask_resolution_error(is_owner, resolve_operation(input.bucket.as_str(), &operation))?;
     authorize_bucket_request(envelope, input.bucket.as_str(), operation_action(spec.action)).await
 }
 
@@ -626,9 +647,31 @@ mod tests {
         assert_eq!(spec.action, OperationAction::GetObject);
         assert_eq!(operation_action(spec.action), Action::S3Action(S3Action::GetObjectAction));
 
-        assert_eq!(code(resolve("gateway-resolve", "batch-read")), S3ErrorCode::NotImplemented);
+        let unknown = resolve("gateway-resolve", "batch-read").err().expect("undeclared operation");
+        assert_eq!(unknown.code(), &S3ErrorCode::NotImplemented);
+        assert!(
+            !unknown.to_string().contains("memory") && !unknown.to_string().contains("batch-read"),
+            "resolution error must not echo engine or operation names: {unknown}"
+        );
         assert_eq!(code(resolve("gateway-resolve", "Bad Name")), S3ErrorCode::InvalidArgument);
         assert_eq!(code(resolve("gateway-unbound", PREFIX_QUERY_OPERATION)), S3ErrorCode::NotImplemented);
+    }
+
+    #[tokio::test]
+    async fn non_owner_resolution_failures_are_masked_as_access_denied() {
+        bind_memory_bucket("gateway-mask-bound").await;
+
+        let unbound = resolve("gateway-mask-unbound", PREFIX_QUERY_OPERATION);
+        assert_eq!(code(mask_resolution_error(false, unbound)), S3ErrorCode::AccessDenied);
+
+        let declared = resolve("gateway-mask-bound", PREFIX_QUERY_OPERATION).expect("bound declared operation");
+        assert!(mask_resolution_error(false, Ok(declared)).is_ok());
+
+        let undeclared = resolve("gateway-mask-bound", "batch-read");
+        assert_eq!(code(mask_resolution_error(false, undeclared)), S3ErrorCode::AccessDenied);
+
+        let owner_unbound = resolve("gateway-mask-unbound", PREFIX_QUERY_OPERATION);
+        assert_eq!(code(mask_resolution_error(true, owner_unbound)), S3ErrorCode::NotImplemented);
     }
 
     fn operation(bucket: &str, body: &'static str) -> EngineOperationInput {
