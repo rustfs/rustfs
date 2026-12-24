@@ -63,6 +63,47 @@ pub struct LiveEventBatch {
     pub incarnation_id: String,
 }
 
+/// Optional listener filter pushed to a peer so it can skip retained events
+/// before serializing and returning a batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveEventFilter {
+    pub bucket: Option<String>,
+    pub prefix: Option<String>,
+    pub suffix: Option<String>,
+    pub event_mask: u128,
+}
+
+impl LiveEventFilter {
+    pub fn is_empty(&self) -> bool {
+        self.bucket.is_none() && self.prefix.is_none() && self.suffix.is_none() && self.event_mask == 0
+    }
+
+    pub fn matches(&self, event: &Event) -> bool {
+        if let Some(bucket) = &self.bucket
+            && event.s3.bucket.name != *bucket
+        {
+            return false;
+        }
+        if self.event_mask != 0 && event.event_name.mask() & self.event_mask == 0 {
+            return false;
+        }
+        let object_key = urlencoding::decode(&event.s3.object.key)
+            .map(|decoded| decoded.into_owned())
+            .unwrap_or_else(|_| event.s3.object.key.clone());
+        if let Some(prefix) = &self.prefix
+            && !object_key.starts_with(prefix)
+        {
+            return false;
+        }
+        if let Some(suffix) = &self.suffix
+            && !object_key.ends_with(suffix)
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Notify the system of monitoring indicators
 pub struct NotificationMetrics {
     /// The number of events currently being processed
@@ -293,6 +334,20 @@ impl NotificationSystem {
         self.services
             .pipeline
             .recent_live_events_since(after_sequence, limit, supports_reset_replay, expected_incarnation_id)
+            .await
+    }
+
+    pub async fn recent_live_events_since_filtered(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+        supports_reset_replay: bool,
+        expected_incarnation_id: Option<&str>,
+        filter: Option<&LiveEventFilter>,
+    ) -> LiveEventBatch {
+        self.services
+            .pipeline
+            .recent_live_events_since_filtered(after_sequence, limit, supports_reset_replay, expected_incarnation_id, filter)
             .await
     }
 

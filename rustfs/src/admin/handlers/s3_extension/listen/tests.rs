@@ -17,6 +17,7 @@ use crate::admin::operation::test_support::TestRequest;
 use crate::admin::runtime_sources::ServerContextSlot;
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::contract::bucket::BucketOperations as _;
+use crate::admin::storage_api::runtime::PeerLiveEventsFilter;
 use http::Method;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -297,7 +298,12 @@ async fn fresh_stream_primes_new_peer_at_head_without_pre_subscription_replay_or
         client: peer,
         state: PeerLiveEventCursorState::default(),
     }];
-    let filter = test_listen_filter();
+    let filter = ListenNotificationFilter {
+        bucket: Some("demo-bucket".to_owned()),
+        event_mask: EventName::ObjectCreatedPut.mask(),
+        prefix: Some("logs/".to_owned()),
+        suffix: Some(".json".to_owned()),
+    };
     let mut sink = RecordingListenSink::default();
     let (tx, _rx) = mpsc::channel(16);
 
@@ -310,10 +316,22 @@ async fn fresh_stream_primes_new_peer_at_head_without_pre_subscription_replay_or
         assert_eq!(queries[0].after_sequence, 0);
         assert!(queries[0].supports_reset_replay);
         assert_eq!(queries[0].incarnation_id, "");
+        assert_eq!(queries[0].filter, PeerLiveEventsFilter::default());
         assert!(!queries[1].head_only);
         assert_eq!(queries[1].after_sequence, 5000, "polling starts at the primed head");
         assert!(queries[1].supports_reset_replay);
         assert_eq!(queries[1].incarnation_id, TEST_INCARNATION_A);
+        assert_eq!(queries[1].filter.bucket, "demo-bucket");
+        assert_eq!(queries[1].filter.prefix, "logs/");
+        assert_eq!(queries[1].filter.suffix, ".json");
+        assert_eq!(
+            queries[1].filter.event_mask_lo,
+            u64::try_from(filter.event_mask & u128::from(u64::MAX)).unwrap_or_default()
+        );
+        assert_eq!(
+            queries[1].filter.event_mask_hi,
+            u64::try_from(filter.event_mask >> 64).unwrap_or_default()
+        );
     }
     assert!(
         sink.sent.is_empty(),
@@ -881,6 +899,7 @@ async fn build_listen_notification_response_sets_event_stream_headers() {
         action: Action::S3Action(S3Action::ListenBucketNotificationAction),
         bucket_incarnation: None,
         keystone_credentials: None,
+        principal: "listener-header-test".to_owned(),
         refresh_at: tokio::time::Instant::now(),
     };
     let resp = build_listen_notification_response(&uri, Some("demo-bucket"), authorization)
@@ -892,4 +911,66 @@ async fn build_listen_notification_response_sets_event_stream_headers() {
     assert_eq!(headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("text/event-stream"));
     assert_eq!(headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-cache"));
     assert_eq!(headers.get("x-accel-buffering").and_then(|v| v.to_str().ok()), Some("no"));
+}
+
+static LISTENER_ADMISSION_TEST: ListenNotificationAdmission = ListenNotificationAdmission::const_new(2, 1);
+static LISTENER_SATURATED_TEST: ListenNotificationAdmission = ListenNotificationAdmission::const_new(1, 1);
+
+#[test]
+#[serial_test::serial]
+fn listen_notification_admission_enforces_per_principal_and_node_caps() {
+    {
+        let alice = LISTENER_ADMISSION_TEST
+            .try_acquire("alice")
+            .expect("first principal listener");
+        let error = LISTENER_ADMISSION_TEST
+            .try_acquire("alice")
+            .expect_err("per-principal listener cap");
+        assert_eq!(error.code(), &S3ErrorCode::SlowDown);
+        let bob = LISTENER_ADMISSION_TEST.try_acquire("bob").expect("second principal listener");
+        let error = LISTENER_ADMISSION_TEST.try_acquire("carol").expect_err("node listener cap");
+        assert_eq!(error.code(), &S3ErrorCode::SlowDown);
+        assert_eq!(LISTENER_ADMISSION_TEST.active_total(), 2);
+        assert_eq!(LISTENER_ADMISSION_TEST.active_for_principal("alice"), 1);
+        drop(alice);
+        assert_eq!(LISTENER_ADMISSION_TEST.active_for_principal("alice"), 0);
+        let alice_again = LISTENER_ADMISSION_TEST.try_acquire("alice").expect("released principal slot");
+        assert_eq!(LISTENER_ADMISSION_TEST.active_total(), 2);
+        drop(bob);
+        drop(alice_again);
+    }
+    assert_eq!(LISTENER_ADMISSION_TEST.active_total(), 0);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn build_listen_notification_response_rejects_saturated_node() {
+    let uri: Uri = "/demo-bucket?events=s3:ObjectCreated:Put&ping=1"
+        .parse()
+        .expect("uri should parse");
+    let authorization = || ListenNotificationAuthorization {
+        envelope: TestRequest::new(Method::GET, uri.clone()).build().into_envelope(),
+        action: Action::S3Action(S3Action::ListenBucketNotificationAction),
+        bucket_incarnation: None,
+        keystone_credentials: None,
+        principal: "saturated-listener".to_owned(),
+        refresh_at: tokio::time::Instant::now(),
+    };
+    let first =
+        build_listen_notification_response_with_admission(&uri, Some("demo-bucket"), authorization(), &LISTENER_SATURATED_TEST)
+            .await
+            .expect("first listener admitted");
+    let error = match build_listen_notification_response_with_admission(
+        &uri,
+        Some("demo-bucket"),
+        authorization(),
+        &LISTENER_SATURATED_TEST,
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("saturated listener must be rejected"),
+    };
+    assert_eq!(error.code(), &S3ErrorCode::SlowDown);
+    drop(first);
 }
