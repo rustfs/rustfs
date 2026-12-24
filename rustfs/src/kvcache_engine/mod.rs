@@ -44,8 +44,8 @@ use tracing::{debug, warn};
 use crate::bucket_engine::peer::{PeerCall, call_peer};
 use batch::{
     BATCH_READ, BATCH_WRITE, ContainsReply, KeysRequest, MAX_KEYS_REQUEST_BYTES, MAX_VIEW_REQUEST_BYTES, MAX_WRITE_REQUEST_BYTES,
-    PEER_CONTAINS, PEER_GET_BATCH, PEER_PUT_BATCH, PLACEMENT_HASH, PLACEMENT_VIEW, PREFIX_QUERY, PeerKeys, PeerWrite,
-    PlacementReply, PrefixQueryReply, ValuesHeader, WriteHeader, WriteItem, WriteReply, WriteResult,
+    PEER_CONTAINS, PEER_GET_BATCH, PEER_PUT_BATCH, PEER_READ_SIZES, PLACEMENT_HASH, PLACEMENT_VIEW, PREFIX_QUERY, PeerKeys,
+    PeerWrite, PlacementReply, PrefixQueryReply, ValuesHeader, WriteHeader, WriteItem, WriteReply, WriteResult,
 };
 use config::{CONFIG_VERSION, KvCacheConfig};
 use wire::{EntryHeader, KeyRequest, ListReply, ListRequest, PEER_DELETE, PEER_GET, PEER_HEAD, PEER_LIST, PEER_PUT};
@@ -149,13 +149,10 @@ fn json_response<T: serde::Serialize>(value: &T) -> EngineResult<CustomResponse>
 /// Reads one entry for a batch reply, skipping it as a miss when its size
 /// does not fit the remaining response budget.
 fn read_value_with_budget(store: &KvStore, key: &str, budget: &mut batch::ReadBudget) -> Option<Bytes> {
-    let info = store.head(key)?;
-    if !budget.fits(info.value_len) {
-        return None;
-    }
-    let value = store.get(key).ok().flatten()?;
-    let bytes = Bytes::copy_from_slice(value.as_slice());
-    budget.take(bytes.len() as u64).then_some(bytes)
+    let value = store.get_bounded(key, budget.remaining()).ok().flatten()?;
+    budget
+        .take(value.len() as u64)
+        .then(|| Bytes::copy_from_slice(value.as_slice()))
 }
 
 fn write_result(result: Result<PutOutcome, KvError>) -> WriteResult {
@@ -172,6 +169,31 @@ fn write_result(result: Result<PutOutcome, KvError>) -> WriteResult {
 struct Grouped {
     local: Vec<(usize, u16)>,
     remote: HashMap<String, Vec<usize>>,
+}
+
+// The sizes array uses at most 20 decimal digits plus a comma per key.
+// Include the JSON and protobuf envelopes in the transport limit.
+fn batch_reply_limit(count: usize, payload: u64) -> usize {
+    256 + 21 * count + usize::try_from(payload).expect("batch payload limited to 32 MiB")
+}
+
+struct ReadPlan {
+    local: u64,
+    sizes: Vec<Option<u64>>,
+    legacy: std::collections::HashSet<String>,
+}
+
+impl Grouped {
+    fn reserve_reads(&mut self, mut sizes: Vec<Option<u64>>, legacy: std::collections::HashSet<String>) -> ReadPlan {
+        batch::ReadBudget::new().reserve_sizes(&mut sizes);
+        self.local.retain(|&(index, _)| sizes[index].is_some());
+        let local = self.local.iter().filter_map(|&(index, _)| sizes[index]).sum();
+        self.remote.retain(|_, indices| {
+            indices.retain(|&index| sizes[index].is_some());
+            !indices.is_empty()
+        });
+        ReadPlan { local, sizes, legacy }
+    }
 }
 
 /// A bound bucket incarnation on this node.
@@ -252,6 +274,17 @@ impl KvCacheEngine {
     }
 
     async fn forward(&self, bucket: &BucketContext, node: String, operation: &str, body: Bytes) -> EngineResult<Bytes> {
+        self.forward_bounded(bucket, node, operation, body, None).await
+    }
+
+    async fn forward_bounded(
+        &self,
+        bucket: &BucketContext,
+        node: String,
+        operation: &str,
+        body: Bytes,
+        response_limit: Option<usize>,
+    ) -> EngineResult<Bytes> {
         let call = PeerCall {
             bucket: bucket.bucket.clone(),
             incarnation: bucket.incarnation,
@@ -259,7 +292,7 @@ impl KvCacheEngine {
             operation: operation.to_owned(),
             body,
         };
-        call_peer(&node, call, PEER_TIMEOUT).await
+        call_peer(&node, call, PEER_TIMEOUT, response_limit).await
     }
 
     #[cfg(all(feature = "nixl", target_os = "linux"))]
@@ -387,6 +420,7 @@ impl KvCacheEngine {
             let request = PeerKeys {
                 keys: indices.iter().map(|index| keys[*index].clone()).collect(),
                 view,
+                limit: None,
             };
             let reply = self
                 .forward(bucket, node.clone(), PEER_CONTAINS, wire::encode(&request, &[])?)
@@ -407,11 +441,94 @@ impl KvCacheEngine {
         Ok(present)
     }
 
-    /// Reads every key from its owner in parallel; a miss, an unreachable
-    /// owner or a value past the response budget is `None`.
+    /// Ask owners only for lengths. Older nodes do not know peer-read-sizes;
+    /// use their single-key HEAD with one shared deadline and bounded fanout.
+    async fn plan_reads(
+        &self,
+        bucket: &BucketContext,
+        keys: &[String],
+        grouped: &mut Grouped,
+        view: u64,
+    ) -> EngineResult<ReadPlan> {
+        let mut sizes = vec![None; keys.len()];
+        if !grouped.local.is_empty() {
+            let state = self.bucket(bucket)?;
+            for &(index, _) in &grouped.local {
+                sizes[index] = state.store.head(&keys[index]).map(|info| info.value_len);
+            }
+        }
+        let replies = futures::future::join_all(grouped.remote.iter().map(|(node, indices)| async move {
+            let request = PeerKeys {
+                keys: indices.iter().map(|index| keys[*index].clone()).collect(),
+                view,
+                limit: None,
+            };
+            let reply = self
+                .forward_bounded(
+                    bucket,
+                    node.clone(),
+                    PEER_READ_SIZES,
+                    wire::encode(&request, &[])?,
+                    Some(batch_reply_limit(indices.len(), 0)),
+                )
+                .await;
+            Ok::<_, EngineError>((node, indices, reply))
+        }))
+        .await;
+        let mut legacy = std::collections::HashSet::new();
+        let mut heads = Vec::new();
+        for (node, indices, reply) in replies.into_iter().flatten() {
+            match reply {
+                Ok(reply) => {
+                    if let Ok((header, payload)) = wire::decode::<ValuesHeader>(reply)
+                        && payload.is_empty()
+                        && header.sizes.len() == indices.len()
+                    {
+                        for (&index, size) in indices.iter().zip(header.sizes) {
+                            sizes[index] = size;
+                        }
+                    }
+                }
+                // Unknown operations are reported as InvalidRequest on the wire.
+                Err(EngineError::InvalidRequest(_)) => {
+                    legacy.insert(node.clone());
+                    heads.extend(indices.iter().map(|&index| (node, index)));
+                }
+                Err(_) => {}
+            }
+        }
+        let deadline = tokio::time::Instant::now() + PEER_TIMEOUT;
+        for chunk in heads.chunks(8) {
+            let requests = futures::future::join_all(chunk.iter().map(|&(node, index)| async move {
+                let request = KeyRequest {
+                    key: keys[index].clone(),
+                    view,
+                };
+                let response = self
+                    .forward_bounded(bucket, node.clone(), PEER_HEAD, wire::encode(&request, &[])?, Some(8192))
+                    .await?;
+                let (entry, _) = wire::decode::<EntryHeader>(response)?;
+                Ok::<_, EngineError>((index, entry.size))
+            }));
+            let Ok(replies) = tokio::time::timeout_at(deadline, requests).await else { break };
+            for (index, size) in replies.into_iter().flatten() {
+                sizes[index] = Some(size);
+            }
+        }
+        Ok(grouped.reserve_reads(sizes, legacy))
+    }
+
+    /// Single-owner reads stay one round trip. For multiple owners, reserve
+    /// from one budget in request order before any owner reads its payload.
     async fn read_many(&self, bucket: &BucketContext, keys: &[String]) -> EngineResult<Vec<Option<Bytes>>> {
         let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let grouped = self.group(&refs)?;
+        let mut grouped = self.group(&refs)?;
+        let view = self.environment.placement().version;
+        let plan = if grouped.remote.len() + usize::from(!grouped.local.is_empty()) > 1 {
+            Some(self.plan_reads(bucket, keys, &mut grouped, view).await?)
+        } else {
+            None
+        };
         let mut values: Vec<Option<Bytes>> = vec![None; keys.len()];
         let local_keys: Vec<(usize, String)> = grouped
             .local
@@ -423,8 +540,8 @@ impl KvCacheEngine {
                 return Ok(Vec::new());
             }
             let state = self.bucket(bucket)?;
+            let mut budget = batch::ReadBudget::with_limit(plan.as_ref().map_or(batch::MAX_READ_RESPONSE_BYTES, |p| p.local));
             tokio::task::spawn_blocking(move || {
-                let mut budget = batch::ReadBudget::new();
                 local_keys
                     .into_iter()
                     .map(|(index, key)| (index, read_value_with_budget(&state.store, &key, &mut budget)))
@@ -433,33 +550,40 @@ impl KvCacheEngine {
             .await
             .map_err(join_error)
         };
-        let view = self.environment.placement().version;
+        let plan = plan.as_ref();
         let remote = futures::future::join_all(grouped.remote.iter().map(|(node, indices)| async move {
+            let limit = plan.map_or(batch::MAX_READ_RESPONSE_BYTES, |p| {
+                indices.iter().filter_map(|&index| p.sizes[index]).sum()
+            });
             let request = PeerKeys {
                 keys: indices.iter().map(|index| keys[*index].clone()).collect(),
                 view,
+                limit: plan.filter(|p| !p.legacy.contains(node)).map(|_| limit),
             };
             let reply = self
-                .forward(bucket, node.clone(), PEER_GET_BATCH, wire::encode(&request, &[])?)
+                .forward_bounded(
+                    bucket,
+                    node.clone(),
+                    PEER_GET_BATCH,
+                    wire::encode(&request, &[])?,
+                    Some(batch_reply_limit(indices.len(), limit)),
+                )
                 .await?;
             let (header, payload): (ValuesHeader, Bytes) = wire::decode(reply)?;
+            if payload.len() as u64 > limit || header.sizes.len() != indices.len() {
+                return Err(EngineError::InvalidRequest("invalid batch reply".to_owned()));
+            }
             Ok::<_, EngineError>((indices, batch::unjoin_values(&header, &payload)?))
         }));
         let (local, remote) = tokio::join!(local, remote);
         for (index, value) in local? {
             values[index] = value;
         }
-        for reply in remote.into_iter().flatten() {
-            let (indices, read) = reply;
-            if read.len() == indices.len() {
-                for (index, value) in indices.iter().zip(read) {
-                    values[*index] = value;
-                }
+        for (indices, read) in remote.into_iter().flatten() {
+            for (index, value) in indices.iter().zip(read) {
+                values[*index] = value;
             }
         }
-        // Keep the response bounded: values past the budget become misses
-        // the client fetches in another request.
-        batch::apply_read_budget(&mut values);
         Ok(values)
     }
 
@@ -932,11 +1056,23 @@ impl BucketEngine for KvCacheEngine {
                     .collect();
                 wire::encode(&ContainsReply { present }, &[])
             }
-            PEER_GET_BATCH => {
-                let (request, _): (PeerKeys, Bytes) = wire::decode(body)?;
+            PEER_READ_SIZES | PEER_GET_BATCH => {
+                let (request, payload): (PeerKeys, Bytes) = wire::decode(body)?;
+                let limit = request.limit.unwrap_or(batch::MAX_READ_RESPONSE_BYTES);
+                if request.keys.len() > batch::MAX_BATCH_KEYS || !payload.is_empty() || limit > batch::MAX_READ_RESPONSE_BYTES {
+                    return Err(EngineError::InvalidRequest("invalid peer batch read".to_owned()));
+                }
                 let keys: Vec<&str> = request.keys.iter().map(String::as_str).collect();
                 let drives = self.owned_drives(&keys, request.view)?;
                 let state = self.bucket(bucket)?;
+                if operation.as_str() == PEER_READ_SIZES {
+                    let sizes = keys
+                        .iter()
+                        .zip(drives)
+                        .map(|(key, drive)| drive.and_then(|_| state.store.head(key)).map(|info| info.value_len))
+                        .collect();
+                    return wire::encode(&ValuesHeader { sizes }, &[]);
+                }
                 let owned: Vec<Option<String>> = request
                     .keys
                     .into_iter()
@@ -944,7 +1080,7 @@ impl BucketEngine for KvCacheEngine {
                     .map(|(key, drive)| drive.map(|_| key))
                     .collect();
                 let values = tokio::task::spawn_blocking(move || {
-                    let mut budget = batch::ReadBudget::new();
+                    let mut budget = batch::ReadBudget::with_limit(limit);
                     owned
                         .into_iter()
                         .map(|key| key.and_then(|key| read_value_with_budget(&state.store, &key, &mut budget)))
@@ -1290,6 +1426,37 @@ mod tests {
         assert!(engine.custom_operation(&bucket, custom(BATCH_WRITE, short)).await.is_err());
     }
 
+    #[test]
+    fn batch_read_reserves_interleaved_owners_in_key_order() {
+        let mut grouped = Grouped {
+            local: vec![(1, 0), (4, 1)],
+            remote: HashMap::from([
+                ("b".to_owned(), vec![0, 3, 6]),
+                ("c".to_owned(), vec![2, 5]),
+                ("d".to_owned(), vec![7]),
+            ]),
+        };
+        let limit = batch::MAX_READ_RESPONSE_BYTES;
+        let sizes = vec![
+            Some(limit - 6),
+            Some(4),
+            Some(3),
+            None,
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(limit),
+        ];
+        let plan = grouped.reserve_reads(sizes, Default::default());
+        assert_eq!(plan.local, 5);
+        assert_eq!(grouped.local, [(1, 0), (4, 1)]);
+        assert_eq!(grouped.remote["b"], [0, 6]);
+        assert_eq!(grouped.remote["c"], [5]);
+        assert!(!grouped.remote.contains_key("d"));
+        assert_eq!(plan.sizes.iter().flatten().sum::<u64>(), limit);
+        assert_eq!(plan.sizes, [Some(limit - 6), Some(4), None, None, Some(1), Some(1), Some(0), None]);
+    }
+
     #[tokio::test]
     async fn owners_answer_forwarded_batches_and_skip_keys_they_do_not_own() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1325,6 +1492,7 @@ mod tests {
         let keys = PeerKeys {
             keys: vec![ours.clone(), theirs.clone()],
             view,
+            limit: None,
         };
         let reply = engine
             .handle_peer_call(&bucket, &op(PEER_CONTAINS), wire::encode(&keys, &[]).expect("encode"))
@@ -1341,9 +1509,45 @@ mod tests {
         assert_eq!(header.sizes, [Some(2), None]);
         assert_eq!(&payload[..], b"ab");
 
+        let reply = engine
+            .handle_peer_call(&bucket, &op(PEER_READ_SIZES), wire::encode(&keys, &[]).expect("encode"))
+            .await
+            .expect("peer sizes");
+        let (header, payload) = wire::decode::<ValuesHeader>(reply).expect("sizes");
+        assert_eq!(header.sizes, [Some(2), None]);
+        assert!(payload.is_empty());
+        let mut limited = keys.clone();
+        limited.limit = Some(1);
+        let reply = engine
+            .handle_peer_call(&bucket, &op(PEER_GET_BATCH), wire::encode(&limited, &[]).expect("encode"))
+            .await
+            .expect("limited batch");
+        let (header, payload) = wire::decode::<ValuesHeader>(reply).expect("limited values");
+        assert_eq!(header.sizes, [None, None]);
+        assert!(payload.is_empty());
+        limited.limit = Some(batch::MAX_READ_RESPONSE_BYTES + 1);
+        assert!(matches!(
+            engine
+                .handle_peer_call(&bucket, &op(PEER_GET_BATCH), wire::encode(&limited, &[]).expect("encode"))
+                .await,
+            Err(EngineError::InvalidRequest(_))
+        ));
+        let oversized = PeerKeys {
+            keys: vec![ours.clone(); batch::MAX_BATCH_KEYS + 1],
+            view,
+            limit: None,
+        };
+        assert!(matches!(
+            engine
+                .handle_peer_call(&bucket, &op(PEER_READ_SIZES), wire::encode(&oversized, &[]).expect("encode"))
+                .await,
+            Err(EngineError::InvalidRequest(_))
+        ));
+
         let stale = PeerKeys {
             keys: vec![ours],
             view: view + 1,
+            limit: None,
         };
         assert!(matches!(
             engine

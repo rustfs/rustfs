@@ -556,9 +556,23 @@ impl KvStore {
     /// Reads `key`. A value that fails its checksum is removed from the index
     /// and reported as a miss.
     pub fn get(&self, key: &str) -> KvResult<Option<Value>> {
+        self.get_bounded(key, u64::MAX)
+    }
+
+    /// Reads like [`Self::get`], returning a miss without allocating a value
+    /// buffer when the indexed entry exceeds `max_bytes`. The length check
+    /// and the read use the same location even if the key is replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the segment read fails.
+    pub fn get_bounded(&self, key: &str, max_bytes: u64) -> KvResult<Option<Value>> {
         let Some(location) = self.locate(key) else {
             return Ok(None);
         };
+        if location.value_len > max_bytes {
+            return Ok(None);
+        }
         match location
             .segment
             .read_value(location.offset, location.value_len, location.value_crc)
@@ -787,6 +801,8 @@ mod tests {
         assert_eq!(store.put(0, "a", &value(9, 10_000), 7).expect("put"), PutOutcome::Exists);
         assert_eq!(store.segments(0)[0].live_bytes, offset_before, "an existing key writes nothing");
 
+        assert!(store.get_bounded("a", 9_999).expect("bounded read").is_none());
+        assert_eq!(store.get_bounded("a", 10_000).expect("bounded read").expect("hit").len(), 10_000);
         assert_eq!(store.get("a").expect("get").expect("hit").as_slice(), &value(1, 10_000)[..]);
         assert_eq!(store.get("b").expect("get").expect("hit").as_slice(), &value(2, 3)[..]);
         assert!(store.get("missing").expect("get").is_none());

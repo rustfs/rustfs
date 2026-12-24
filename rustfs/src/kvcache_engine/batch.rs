@@ -15,7 +15,8 @@
 //! Batch operations of the `kv-cache` engine, with values carried inline:
 //! the client-facing custom operations (`prefix-query`, `batch-read`,
 //! `batch-write`) and the per-owner messages they fan out as. Keys of one
-//! request are grouped by owner and every owner is asked once, in parallel.
+//! request are grouped by owner. Multi-owner reads reserve bytes in key
+//! order using a parallel size lookup before fetching the selected values.
 
 use bytes::Bytes;
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub(crate) const PLACEMENT_VIEW: &str = "placement-view";
 pub(crate) const PLACEMENT_HASH: &str = "xxh3-64-rendezvous-v1";
 
 pub(crate) const PEER_CONTAINS: &str = "peer-contains";
+pub(crate) const PEER_READ_SIZES: &str = "peer-read-sizes";
 pub(crate) const PEER_GET_BATCH: &str = "peer-get-batch";
 pub(crate) const PEER_PUT_BATCH: &str = "peer-put-batch";
 
@@ -62,9 +64,12 @@ impl ReadBudget {
         }
     }
 
-    #[cfg(test)]
     pub(crate) const fn with_limit(limit: u64) -> Self {
         Self { remaining: limit }
+    }
+
+    pub(crate) const fn remaining(&self) -> u64 {
+        self.remaining
     }
 
     pub(crate) const fn fits(&self, len: u64) -> bool {
@@ -78,20 +83,13 @@ impl ReadBudget {
         self.remaining -= len;
         true
     }
-}
 
-/// Clears values past the response budget, in request key order.
-pub(crate) fn apply_read_budget(values: &mut [Option<Bytes>]) {
-    apply_read_budget_limit(values, MAX_READ_RESPONSE_BYTES);
-}
-
-fn apply_read_budget_limit(values: &mut [Option<Bytes>], limit: u64) {
-    let mut budget = ReadBudget { remaining: limit };
-    for value in values {
-        if let Some(bytes) = value.as_ref()
-            && !budget.take(bytes.len() as u64)
-        {
-            *value = None;
+    /// Drop entries that do not fit before dispatching any data reads.
+    pub(crate) fn reserve_sizes(&mut self, sizes: &mut [Option<u64>]) {
+        for size in sizes {
+            if size.is_some_and(|len| !self.take(len)) {
+                *size = None;
+            }
         }
     }
 }
@@ -190,6 +188,9 @@ pub(crate) struct WriteReply {
 pub(crate) struct PeerKeys {
     pub keys: Vec<String>,
     pub view: u64,
+    /// A multi-owner read grants each owner only its share of the total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,15 +313,13 @@ mod tests {
 
     #[test]
     fn read_budget_bounds_a_full_batch_of_large_values() {
-        let value = Bytes::from(vec![7u8; 1 << 20]);
-        let mut values = vec![Some(value); MAX_BATCH_KEYS];
-        apply_read_budget(&mut values);
+        let mut sizes = vec![Some(1 << 20); MAX_BATCH_KEYS];
+        ReadBudget::new().reserve_sizes(&mut sizes);
         let kept = MAX_READ_RESPONSE_BYTES as usize / (1 << 20);
-        let retained: u64 = values.iter().flatten().map(|value| value.len() as u64).sum();
-        assert_eq!(retained, MAX_READ_RESPONSE_BYTES);
-        assert_eq!(values.iter().flatten().count(), kept);
-        assert!(values[..kept].iter().all(Option::is_some));
-        assert!(values[kept..].iter().all(Option::is_none));
+        assert_eq!(sizes.iter().flatten().sum::<u64>(), MAX_READ_RESPONSE_BYTES);
+        assert_eq!(sizes.iter().flatten().count(), kept);
+        assert!(sizes[..kept].iter().all(Option::is_some));
+        assert!(sizes[kept..].iter().all(Option::is_none));
     }
 
     #[test]
@@ -333,17 +332,9 @@ mod tests {
         assert!(budget.take(1));
         assert!(!budget.take(1));
 
-        let mut values = vec![
-            Some(Bytes::from(vec![1u8; 4])),
-            None,
-            Some(Bytes::from(vec![2u8; 40])),
-            Some(Bytes::from(vec![3u8; 4])),
-        ];
-        apply_read_budget_limit(&mut values, 10);
-        assert!(values[0].is_some());
-        assert!(values[1].is_none());
-        assert!(values[2].is_none());
-        assert!(values[3].is_some());
+        let mut sizes = [Some(4), None, Some(40), Some(4)];
+        ReadBudget::with_limit(10).reserve_sizes(&mut sizes);
+        assert_eq!(sizes, [Some(4), None, None, Some(4)]);
     }
 
     #[test]

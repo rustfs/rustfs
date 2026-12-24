@@ -2441,9 +2441,27 @@ impl PeerRestClient {
     /// knows whether its operation is idempotent. Engine failures come back
     /// in the response (`success == false`); transport failures as errors.
     pub fn engine_call(&self, request: EngineCallRequest, timeout: Duration) -> BoxFuture<'_, Result<EngineCallResponse>> {
+        self.engine_call_with_limit(request, timeout, None)
+    }
+
+    /// Like [`Self::engine_call`], with an optional byte cap on the decoded
+    /// response message, including its protobuf envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on transport failure, timeout or an oversized response.
+    pub fn engine_call_with_limit(
+        &self,
+        request: EngineCallRequest,
+        timeout: Duration,
+        response_limit: Option<usize>,
+    ) -> BoxFuture<'_, Result<EngineCallResponse>> {
         Box::pin(async move {
             let result = tokio::time::timeout(timeout, async {
                 let mut client = self.get_client().await?;
+                if let Some(limit) = response_limit {
+                    client = client.max_decoding_message_size(limit);
+                }
                 let mut request = Request::new(request);
                 set_tonic_mutation_body_digest(&mut request)?;
                 request.set_timeout(timeout);
