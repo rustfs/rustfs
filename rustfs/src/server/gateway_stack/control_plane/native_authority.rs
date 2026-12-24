@@ -87,6 +87,7 @@ pub(super) async fn authorize(
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
             | ops::post_v5_access_keys_search::NAME
+            | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_check_permissions::NAME
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
@@ -224,6 +225,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_account_mfa::NAME => Some(ops::get_v5_account_mfa::AUTH.action),
         ops::get_v5_account_usage::NAME => Some(ops::get_v5_account_usage::AUTH.action),
         ops::post_v5_account_check_permissions::NAME => Some(ops::post_v5_account_check_permissions::AUTH.action),
+        ops::post_v5_account_begin_mfa_challenge::NAME => Some(ops::post_v5_account_begin_mfa_challenge::AUTH.action),
         _ => None,
     };
     if let Some(action) = v5_caller {
@@ -486,6 +488,10 @@ mod tests {
             (ops::get_v5_account_admin_status::NAME, ops::get_v5_account_admin_status::AUTH),
             (ops::get_v5_account_mfa::NAME, ops::get_v5_account_mfa::AUTH),
             (ops::get_v5_account_usage::NAME, ops::get_v5_account_usage::AUTH),
+            (
+                ops::post_v5_account_begin_mfa_challenge::NAME,
+                ops::post_v5_account_begin_mfa_challenge::AUTH,
+            ),
             (ops::post_v5_account_check_permissions::NAME, ops::post_v5_account_check_permissions::AUTH),
             (discovery::NAME, discovery::AUTH),
             (units::NAME, units::AUTH),
