@@ -961,6 +961,181 @@ impl Operation for GetBucketOnDemandMigrationBackfillHandler {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BucketMigrationRead {
+    Config,
+    Status,
+    Backfill,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum MigrationStatusView {
+    #[default]
+    Basic,
+    Management,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationStatusQuery {
+    #[serde(default)]
+    view: MigrationStatusView,
+}
+
+fn public_migration_config(config: &OnDemandMigrationConfig) -> S3Result<serde_json::Value> {
+    let mut config = config.redacted();
+    config.source.credentials = None;
+    config.source.gcs = None;
+    if let Some(azure) = config.source.azure.as_mut() {
+        azure.account_key = None;
+        azure.sas_token = None;
+    }
+    serde_json::to_value(config).map_err(|_| rustfs_s3_types::s3_error!(InternalError))
+}
+
+fn public_migration_backfill(job: &BackfillCheckpoint) -> S3Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "runId": job.job_id,
+        "state": job.state,
+        "prefix": job.prefix,
+        "dryRun": job.dry_run,
+        "listed": job.listed.to_string(),
+        "enqueued": job.enqueued.to_string(),
+        "pulled": job.pulled.to_string(),
+        "skippedExisting": job.skipped_existing.to_string(),
+        "failed": job.failed.to_string(),
+        "bytes": job.bytes.to_string(),
+        "startedAt": format_updated_at(job.started_at)?,
+        "updatedAt": format_updated_at(job.updated_at)?,
+        "lastError": job.last_error.as_ref().map(|error| -> S3Result<_> {
+            Ok(serde_json::json!({"class": error.class, "at": format_updated_at(error.at)?}))
+        }).transpose()?,
+    }))
+}
+
+fn public_migration_counters(counters: RuntimeCounters) -> serde_json::Value {
+    fn counts(values: BTreeMap<String, u64>) -> BTreeMap<String, String> {
+        values.into_iter().map(|(key, count)| (key, count.to_string())).collect()
+    }
+
+    let latency = counters.source_latency;
+    serde_json::json!({
+        "requestsTotal": counters.requests_total.into_iter().map(|(key, values)| (key, counts(values))).collect::<BTreeMap<_, _>>(),
+        "pulledBytesTotal": counters.pulled_bytes_total.to_string(),
+        "pulledObjectsTotal": counts(counters.pulled_objects_total),
+        "pullFailuresTotal": counts(counters.pull_failures_total),
+        "sourceLatency": {
+            "buckets": latency.buckets.into_iter().map(|bucket| serde_json::json!({
+                "leMs": bucket.le_ms.to_string(),
+                "count": bucket.count.to_string(),
+            })).collect::<Vec<_>>(),
+            "count": latency.count.to_string(),
+            "sumMs": latency.sum_ms.to_string(),
+        },
+    })
+}
+
+#[async_trait::async_trait]
+impl Operation for BucketMigrationRead {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use crate::admin::storage_api::bucket::metadata_sys::BucketSettingsSnapshot;
+        use crate::admin::utils::owned_json_response;
+        use rustfs_s3_types::s3_error;
+        use serde_json::json;
+
+        let query = req.uri().query();
+        let view = if matches!(self, Self::Status) {
+            super::pagination_v5::parse_query::<MigrationStatusQuery>(query)?.view
+        } else {
+            if query.is_some_and(|query| !query.is_empty()) {
+                return Err(s3_error!(InvalidArgument));
+            }
+            MigrationStatusView::Basic
+        };
+        let bucket = bucket_from_params(&params)?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetBucketOnDemandMigrationAction)])
+            .await?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let snapshot = BucketSettingsSnapshot::read(store, &bucket)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "bucket migration metadata unavailable"))?;
+        let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+        let config = row
+            .on_demand_migration_config()
+            .map(|(bytes, updated_at)| {
+                OnDemandMigrationConfig::from_json(bytes)
+                    .map(|config| (config, updated_at))
+                    .map_err(|_| s3_error!(ServiceUnavailable, "bucket migration configuration unreadable"))
+            })
+            .transpose()?;
+        let config_ref = config.as_ref().map(|(config, updated_at)| (config, *updated_at));
+        let configuration = || -> S3Result<_> {
+            Ok(json!({
+                "name": format!("buckets/{bucket}/migration"),
+                "bucketIncarnationId": row.bucket_incarnation_id,
+                "configured": config_ref.is_some(),
+                "config": config_ref.map(|(config, _)| public_migration_config(config)).transpose()?,
+                "updatedAt": config_ref.map(|(_, updated_at)| format_updated_at(updated_at)).transpose()?,
+            }))
+        };
+        if matches!(self, Self::Config) {
+            return owned_json_response(StatusCode::OK, &configuration()?);
+        }
+
+        let backfill = if let (Some(runner), Some((_, updated_at))) = (global_backfill_runner(), config_ref) {
+            runner
+                .status(&bucket)
+                .await
+                .map_err(|err| backfill_error(&bucket, err))?
+                .filter(|job| job.config_updated_at == updated_at)
+        } else {
+            None
+        };
+        let backfill = backfill.as_ref().map(public_migration_backfill).transpose()?;
+        if matches!(self, Self::Backfill) {
+            let job = backfill.ok_or_else(|| s3_error!(NoSuchResource, "no backfill for the current migration configuration"))?;
+            return owned_json_response(
+                StatusCode::OK,
+                &json!({
+                    "name": format!("buckets/{bucket}/backfill"),
+                    "bucketIncarnationId": row.bucket_incarnation_id,
+                    "job": job,
+                }),
+            );
+        }
+
+        let runtime = config_ref.and_then(|(config, _)| {
+            OnDemandMigrationSys::get()
+                .state(&bucket)
+                .and_then(|state| state.filter_incarnation(row.bucket_incarnation_id))
+                .filter(|state| state.config() == config)
+                .map(|state| state.snapshot())
+        });
+        let status = bucket_status(config_ref, runtime, module_enabled())?;
+        let mut response = json!({
+            "name": format!("buckets/{bucket}/migrationStatus"),
+            "bucketIncarnationId": row.bucket_incarnation_id,
+            "configured": status.configured,
+            "enabled": status.enabled,
+            "moduleEnabled": status.module_enabled,
+            "provider": status.provider,
+            "endpointHost": status.endpoint_host,
+            "breaker": status.breaker.map(|breaker| json!({"state": breaker.state, "openedAt": breaker.opened_at})),
+            "counters": status.counters.map(public_migration_counters),
+            "lastSourceError": status.last_source_error,
+            "inflightPulls": status.inflight_pulls.to_string(),
+            "queueDepth": status.queue_depth.to_string(),
+            "updatedAt": status.updated_at,
+            "backfill": backfill,
+        });
+        if matches!(view, MigrationStatusView::Management) {
+            response["migration"] = configuration()?;
+        }
+        owned_json_response(StatusCode::OK, &response)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,6 +1158,28 @@ mod tests {
     const STATUS_WITH_BACKFILL_FIXTURE: &str =
         include_str!("../../../../crates/madmin/fixtures/on_demand_migration/status_with_backfill.json");
     const BACKFILL_JOB_FIXTURE: &str = include_str!("../../../../crates/madmin/fixtures/on_demand_migration/backfill_job.json");
+
+    #[test]
+    fn v5_migration_reads_omit_credentials_and_checkpoint_resume_data() {
+        let config = OnDemandMigrationConfig::from_json(SET_REQUEST_FIXTURE.as_bytes()).unwrap();
+        assert!(config.source.credentials.is_some());
+        let public = public_migration_config(&config).unwrap();
+        assert!(public["source"]["credentials"].is_null());
+        assert_eq!(public["source"]["bucket"], config.source.bucket.as_str());
+
+        let mut fixture: serde_json::Value = serde_json::from_str(BACKFILL_JOB_FIXTURE).unwrap();
+        fixture["job"]["continuation_token"] = serde_json::json!("private-resume-token");
+        fixture["job"]["last_key"] = serde_json::json!("private-source-key");
+        fixture["job"]["bytes"] = serde_json::json!(u64::MAX);
+        let checkpoint = BackfillCheckpoint::from_json(&serde_json::to_vec(&fixture["job"]).unwrap()).unwrap();
+        let public = public_migration_backfill(&checkpoint).unwrap();
+        assert_eq!(public["bytes"], u64::MAX.to_string());
+        assert_eq!(public["runId"], checkpoint.job_id.to_string());
+        assert!(public.get("continuationToken").is_none());
+        assert!(public.get("lastKey").is_none());
+        assert!(!public.to_string().contains("private-"));
+    }
+
     const FIXTURE_UPDATED_AT: &str = "2026-09-02T10:00:00Z";
 
     fn fixture_config() -> OnDemandMigrationConfig {

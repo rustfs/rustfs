@@ -788,6 +788,114 @@
           }
         }
       },
+      "/buckets/{bucket}/migration": {
+        "get": {
+          "operationId": "GetBucketMigration",
+          "description": "Read the active bucket instance and migration configuration with admin:GetBucketOnDemandMigration. Credentials are omitted. An existing bucket without a migration configuration returns configured=false.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Read the active bucket instance and migration configuration with admin:GetBucketOnDemandMigration. Credentials are omitted. An existing bucket without a migration configuration returns configured=false.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketMigration"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/buckets/{bucket}/migrationStatus": {
+        "get": {
+          "operationId": "GetBucketMigrationStatus",
+          "description": "Read the bucket migration status with admin:GetBucketOnDemandMigration. MANAGEMENT also includes the credential-free configuration. Runtime samples apply to the serving node and current bucket instance.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "view",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "BASIC",
+                  "MANAGEMENT"
+                ],
+                "default": "BASIC"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Read the bucket migration status with admin:GetBucketOnDemandMigration. MANAGEMENT also includes the credential-free configuration. Runtime samples apply to the serving node and current bucket instance.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MigrationStatus"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/buckets/{bucket}/backfill": {
+        "get": {
+          "operationId": "GetBucketBackfill",
+          "description": "Read the backfill for the current bucket migration configuration with admin:GetBucketOnDemandMigration. Returns 404 if that configuration has no backfill. Checkpoint tokens, keys and lease details are omitted.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Read the backfill for the current bucket migration configuration with admin:GetBucketOnDemandMigration. Returns 404 if that configuration has no backfill. Checkpoint tokens, keys and lease details are omitted.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketBackfill"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/buckets/{bucket}/replication:removeRule": {
         "post": {
           "operationId": "RemoveBucketReplicationRule",
@@ -2856,6 +2964,42 @@
         "type": "object",
         "required": ["name", "rules", "targets", "capabilities"],
         "properties": {"name": {"type": "string"}, "rules": {"$ref": "#/components/schemas/SectionStatus"}, "targets": {"$ref": "#/components/schemas/SectionStatus"}, "capabilities": {"$ref": "#/components/schemas/SectionStatus"}, "ruleEntries": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationRule"}}, "targetChoices": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationTarget"}, "maxItems": 50}, "referencedTargets": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationTarget"}}, "role": {"type": "string"}, "replicationCapabilities": {"type": "object"}, "supportedActions": {"type": "array", "items": {"type": "string"}}, "nextTargetPageToken": {"type": "string", "description": "Continue ListReplicationTargets on the same bucket with no filter."}}
+      },
+      "BucketMigration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "bucketIncarnationId", "configured", "config", "updatedAt"],
+        "properties": {"name": {"type": "string"}, "bucketIncarnationId": {"type": "string", "format": "uuid"}, "configured": {"type": "boolean"}, "config": {"oneOf": [{"$ref": "#/components/schemas/BucketMigrationConfig"}, {"type": "null"}]}, "updatedAt": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}}
+      },
+      "BucketMigrationConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "enabled", "source", "filter", "policy"],
+        "properties": {"version": {"type": "integer"}, "enabled": {"type": "boolean"}, "source": {"type": "object", "additionalProperties": false, "required": ["provider", "endpoint", "region", "bucket", "path_style", "credentials", "tls"], "properties": {"provider": {"type": "string"}, "endpoint": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "region": {"type": "string"}, "bucket": {"type": "string"}, "path_style": {"type": "string"}, "credentials": {"type": "null"}, "tls": {"type": "object"}, "azure": {"type": "object", "additionalProperties": false, "required": ["account", "account_key", "sas_token"], "properties": {"account": {"type": "string"}, "account_key": {"type": "null"}, "sas_token": {"type": "null"}}}}}, "filter": {"type": "object"}, "policy": {"type": "object"}}
+      },
+      "MigrationStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "bucketIncarnationId", "configured", "enabled", "moduleEnabled", "provider", "endpointHost", "breaker", "counters", "lastSourceError", "inflightPulls", "queueDepth", "updatedAt", "backfill"],
+        "properties": {"name": {"type": "string"}, "bucketIncarnationId": {"type": "string", "format": "uuid"}, "configured": {"type": "boolean"}, "enabled": {"type": "boolean"}, "moduleEnabled": {"type": "boolean"}, "provider": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "endpointHost": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "breaker": {"oneOf": [{"type": "object", "additionalProperties": false, "required": ["state", "openedAt"], "properties": {"state": {"type": "string"}, "openedAt": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}}}, {"type": "null"}]}, "counters": {"oneOf": [{"$ref": "#/components/schemas/MigrationCounters"}, {"type": "null"}]}, "lastSourceError": {"oneOf": [{"type": "object", "additionalProperties": false, "required": ["class", "at"], "properties": {"class": {"type": "string"}, "at": {"type": "string", "format": "date-time"}}}, {"type": "null"}]}, "inflightPulls": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "queueDepth": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "updatedAt": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "backfill": {"oneOf": [{"$ref": "#/components/schemas/MigrationBackfillJob"}, {"type": "null"}]}, "migration": {"$ref": "#/components/schemas/BucketMigration"}}
+      },
+      "MigrationCounters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["requestsTotal", "pulledBytesTotal", "pulledObjectsTotal", "pullFailuresTotal", "sourceLatency"],
+        "properties": {"requestsTotal": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}}, "pulledBytesTotal": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "pulledObjectsTotal": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, "pullFailuresTotal": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, "sourceLatency": {"type": "object", "additionalProperties": false, "required": ["buckets", "count", "sumMs"], "properties": {"buckets": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["leMs", "count"], "properties": {"leMs": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "count": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}}}, "count": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "sumMs": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}}}
+      },
+      "BucketBackfill": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "bucketIncarnationId", "job"],
+        "properties": {"name": {"type": "string"}, "bucketIncarnationId": {"type": "string", "format": "uuid"}, "job": {"$ref": "#/components/schemas/MigrationBackfillJob"}}
+      },
+      "MigrationBackfillJob": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["runId", "state", "prefix", "dryRun", "listed", "enqueued", "pulled", "skippedExisting", "failed", "bytes", "startedAt", "updatedAt", "lastError"],
+        "properties": {"runId": {"type": "string", "format": "uuid"}, "state": {"type": "string", "enum": ["pending", "running", "paused", "cancelled", "completed", "completed_with_failures", "failed"]}, "prefix": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "dryRun": {"type": "boolean"}, "listed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "enqueued": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "pulled": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "skippedExisting": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "failed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "startedAt": {"type": "string", "format": "date-time"}, "updatedAt": {"type": "string", "format": "date-time"}, "lastError": {"oneOf": [{"type": "object", "additionalProperties": false, "required": ["class", "at"], "properties": {"class": {"type": "string"}, "at": {"type": "string", "format": "date-time"}}}, {"type": "null"}]}}
       },
       "RemoveBucketReplicationRuleRequest": {
         "type": "object",

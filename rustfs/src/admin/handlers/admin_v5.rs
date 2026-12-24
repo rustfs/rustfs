@@ -29,6 +29,7 @@ use super::{
     module_switch::GetModuleSwitchesV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
+    on_demand_migration::BucketMigrationRead,
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
@@ -261,6 +262,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/buckets/{bucket}/replication:removeRule",
         AdminOperation(&RemoveBucketReplicationRuleV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/migration",
+        AdminOperation(&BucketMigrationRead::Config),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/migrationStatus",
+        AdminOperation(&BucketMigrationRead::Status),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/backfill",
+        AdminOperation(&BucketMigrationRead::Backfill),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/tiers", AdminOperation(&ListTiersV5Handler))?;
     router.insert(
@@ -512,6 +528,9 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "ClearBucketSetting",
         "GetBucketNotifications",
         "GetBucketReplication",
+        "GetBucketMigration",
+        "GetBucketMigrationStatus",
+        "GetBucketBackfill",
         "ListReplicationTargets",
         "DeleteReplicationTarget",
         "RemoveBucketReplicationRule",
@@ -551,6 +570,9 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     if enabled.contains(&"ListNotificationTargets") {
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));
+    }
+    if enabled.contains(&"GetBucketMigrationStatus") {
+        views.push(json!({"method": "GetBucketMigrationStatus", "views": ["BASIC", "MANAGEMENT"]}));
     }
     if enabled.contains(&"ListTiers") {
         views.push(json!({"method": "ListTiers", "views": ["BASIC", "WITH_STATS"]}));
