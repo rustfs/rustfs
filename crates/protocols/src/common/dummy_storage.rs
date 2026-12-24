@@ -145,6 +145,7 @@ pub struct UploadPartCall {
 pub struct PutObjectCall {
     pub bucket: String,
     pub key: String,
+    pub if_none_match: Option<String>,
     pub metadata: Option<HashMap<String, String>>,
 }
 
@@ -870,6 +871,7 @@ impl StorageBackend for DummyBackend {
             inner.put_object_calls.push(PutObjectCall {
                 bucket: input.bucket.as_str().to_owned(),
                 key: input.key.as_str().to_owned(),
+                if_none_match: input.if_none_match,
                 metadata: (!input.metadata.is_empty()).then(|| input.metadata.into_iter().collect()),
             });
             let stall = inner.stall_put_object;

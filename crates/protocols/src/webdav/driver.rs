@@ -1034,6 +1034,17 @@ where
     }
 }
 
+fn mkcol_write_error(error: &(dyn std::error::Error + 'static)) -> FsError {
+    if error
+        .downcast_ref::<rustfs_s3_types::S3Error>()
+        .is_some_and(|err| matches!(err.code(), S3ErrorCode::PreconditionFailed))
+    {
+        FsError::Exists
+    } else {
+        FsError::GeneralFailure
+    }
+}
+
 impl<S> WebDavDriver<S>
 where
     S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
@@ -1864,6 +1875,7 @@ where
                     .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .key(ObjectKey::new(dir_key.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .content_length(0)
+                    .if_none_match("*".to_owned())
                     .content_type("application/x-directory".to_string())
                     .body(streaming_blob)
                     .build();
@@ -1882,6 +1894,10 @@ where
                         return Ok(());
                     }
                     Err(e) => {
+                        let failure = mkcol_write_error(&e);
+                        if matches!(failure, FsError::Exists) {
+                            return Err(failure);
+                        }
                         error!(
                             event = EVENT_WEBDAV_DIRECTORY_STATE,
                             component = LOG_COMPONENT_PROTOCOLS,
@@ -1892,7 +1908,7 @@ where
                             error = %e,
                             "WebDAV directory marker create failed"
                         );
-                        return Err(FsError::GeneralFailure);
+                        return Err(failure);
                     }
                 }
             }
@@ -2983,6 +2999,31 @@ mod tests {
         let puts = backend.put_object_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0].key, "new-dir/");
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn mkcol_maps_only_precondition_failure_to_exists() {
+        let conflict = rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::PreconditionFailed);
+        assert!(matches!(super::mkcol_write_error(&conflict), FsError::Exists));
+        let other = DummyError::Injected("PreconditionFailed".to_owned());
+        assert!(matches!(super::mkcol_write_error(&other), FsError::GeneralFailure));
+    }
+
+    #[tokio::test]
+    async fn mkcol_write_only_creates_conditionally_without_reading() {
+        let backend = DummyBackend::new();
+        backend.queue_put_object_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/private").expect("path");
+        with_test_auth_override(|action, _, _| matches!(action, S3Action::PutObject), driver.create_dir(&path))
+            .await
+            .expect("write-only caller can create a missing marker");
+        assert!(backend.head_object_calls().is_empty());
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, "private/");
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
     }
 
     #[tokio::test]
