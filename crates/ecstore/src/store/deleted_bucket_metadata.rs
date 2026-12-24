@@ -1,16 +1,20 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reclaims scanner caches that outlived their bucket.
+//! Reclaims bucket metadata that outlived its bucket.
 //!
 //! Bucket deletion removes the bucket's metadata prefix once. A scanner cache
-//! save that was not fenced against the deletion could land afterwards and
-//! recreate the prefix, and no later operation names a bucket that is gone.
-//! Nodes without that fence keep producing such prefixes during a rolling
-//! upgrade, so this runs at every scanner leadership term.
+//! save or a repair of the bucket's identity that was not fenced against the
+//! deletion could land afterwards and recreate the prefix, and no later
+//! operation names a bucket that is gone. An identity that is readable again
+//! even blocks creating a bucket with the same name. Nodes without those fences
+//! keep producing such prefixes during a rolling upgrade, so this runs at every
+//! scanner leadership term.
 
 use super::bucket::await_bucket_namespace_operation;
 use super::*;
+use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, load_bucket_incarnation};
+use crate::bucket::{metadata_sys, retirement};
 use crate::data_usage::DATA_USAGE_CACHE_NAME;
 use crate::disk::error::DiskError;
 use crate::disk::{BUCKET_META_PREFIX, HEAL_REPLACEMENT_RECOVERY_DIR, RUSTFS_META_BUCKET};
@@ -32,15 +36,19 @@ fn is_scanner_cache_entry(entry: &str) -> bool {
         })
 }
 
+fn is_bucket_identity_entry(entry: &str) -> bool {
+    entry.strip_suffix('/') == Some(BUCKET_INCARNATION_FILE)
+}
+
 impl ECStore {
-    /// Remove metadata prefixes that hold nothing but scanner caches of deleted
-    /// buckets, and return how many were removed. Cancellation takes effect
-    /// between buckets, never inside a removal.
+    /// Remove metadata prefixes of deleted buckets that hold nothing but scanner
+    /// caches and the identity of a retired generation, and return how many were
+    /// removed. Cancellation takes effect between buckets, never inside a removal.
     ///
     /// # Errors
     /// Returns an error when the live buckets or the prefixes cannot be listed.
     /// A single bucket that cannot be proven deleted is left for the next run.
-    pub fn reclaim_deleted_bucket_caches<'a>(
+    pub fn reclaim_deleted_bucket_metadata<'a>(
         &'a self,
         cancel: &'a CancellationToken,
     ) -> futures::future::BoxFuture<'a, Result<usize>> {
@@ -78,19 +86,19 @@ impl ECStore {
                 {
                     continue;
                 }
-                match self.reclaim_deleted_bucket_cache(bucket).await {
+                match self.reclaim_deleted_bucket_prefix(bucket).await {
                     Ok(true) => reclaimed += 1,
                     Ok(false) => {}
-                    Err(error) => debug!(bucket, %error, "Deleted bucket cache reclaim deferred"),
+                    Err(error) => debug!(bucket, %error, "Deleted bucket metadata reclaim deferred"),
                 }
             }
             Ok(reclaimed)
         })
     }
 
-    async fn reclaim_deleted_bucket_cache(&self, bucket: &str) -> Result<bool> {
+    async fn reclaim_deleted_bucket_prefix(&self, bucket: &str) -> Result<bool> {
         // The bucket lifecycle write lock excludes creation of the same name and
-        // every fenced cache save. A holder is using the name: leave it alone.
+        // every fenced cache save and repair. A holder is using the name: leave it alone.
         let guard = match self
             .new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
             .await?
@@ -104,27 +112,59 @@ impl ECStore {
         // Every drive must answer: an unreachable one could still hold the bucket.
         self.ensure_bucket_volume_absent_on_all_sets(bucket).await?;
         let prefix = format!("{BUCKET_META_PREFIX}/{bucket}");
-        let mut found = false;
+        let mut entries = BTreeSet::new();
         for set in self.all_set_disks() {
             for disk in set.disk_inventory().await.into_iter().flatten() {
-                let entries = list_metadata_dir(&disk, &prefix).await?;
-                if !entries.iter().all(|entry| is_scanner_cache_entry(entry)) {
-                    return Ok(false);
-                }
-                found |= !entries.is_empty();
+                entries.extend(list_metadata_dir(&disk, &prefix).await?);
             }
         }
-        if !found {
+        if entries.is_empty()
+            || !entries
+                .iter()
+                .all(|entry| is_scanner_cache_entry(entry) || is_bucket_identity_entry(entry))
+        {
+            return Ok(false);
+        }
+        if entries.iter().any(|entry| is_bucket_identity_entry(entry)) && !self.is_leftover_identity_retired(bucket).await? {
             return Ok(false);
         }
         await_bucket_namespace_operation(
             Some(&guard),
             bucket,
-            "deleted bucket cache reclaim",
+            "deleted bucket metadata reclaim",
             self.delete_all(RUSTFS_META_BUCKET, &prefix),
         )
         .await?;
         Ok(true)
+    }
+
+    /// Whether the identity left below a bucket's metadata prefix has a durable
+    /// retirement record. The caller holds the bucket lifecycle write lock and
+    /// has proven that no drive has the bucket.
+    ///
+    /// Without that record the bucket was not deleted through RustFS, and its
+    /// identity is what an administrator needs to recover the name.
+    async fn is_leftover_identity_retired(&self, bucket: &str) -> Result<bool> {
+        let store = metadata_sys::object_store_in(&self.ctx).await?;
+        if let Some(identity) = load_bucket_incarnation(Arc::clone(&store), bucket).await? {
+            return retirement::is_retired(store, bucket, identity).await;
+        }
+        // Too few copies are left to read which generation they name. They grant
+        // no authority any more; a deletion on record explains where they are from.
+        let records = retirement::records_prefix(bucket);
+        let mut generations = BTreeSet::new();
+        for set in self.all_set_disks() {
+            for disk in set.disk_inventory().await.into_iter().flatten() {
+                let entries = list_metadata_dir(&disk, &records).await?;
+                generations.extend(entries.iter().filter_map(|entry| retirement::record_generation(entry)));
+            }
+        }
+        for generation in generations {
+            if retirement::is_retired(Arc::clone(&store), bucket, generation).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -162,6 +202,10 @@ mod tests {
             "",
         ] {
             assert!(!is_scanner_cache_entry(entry), "{entry}");
+        }
+        assert!(is_bucket_identity_entry(".bucket-incarnation/"));
+        for entry in [".bucket-incarnation", ".bucket-incarnation.bkp/", ".metadata.bin/", ""] {
+            assert!(!is_bucket_identity_entry(entry), "{entry}");
         }
     }
 }

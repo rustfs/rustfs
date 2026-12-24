@@ -5933,13 +5933,13 @@ mod tests {
         .expect("content the scanner does not own");
         let cancel = CancellationToken::new();
 
-        assert_eq!(store.reclaim_deleted_bucket_caches(&cancel).await.expect("reclaim"), 1);
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
 
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
         for bucket in kept {
             assert_eq!(drives_with_metadata_prefix(dirs.path(), bucket), 4, "{bucket}");
         }
-        assert_eq!(store.reclaim_deleted_bucket_caches(&cancel).await.expect("a second run"), 0);
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("a second run"), 0);
     }
 
     #[tokio::test]
@@ -5956,7 +5956,7 @@ mod tests {
             .expect("another operation on the name");
         assert_eq!(
             store
-                .reclaim_deleted_bucket_caches(&cancel)
+                .reclaim_deleted_bucket_metadata(&cancel)
                 .await
                 .expect("a busy name is skipped"),
             0
@@ -5967,13 +5967,13 @@ mod tests {
         let set = store.pools[0].disk_set[0].clone();
         let offline = take_set_disks_offline(&store, &set, &[0]).await;
         store
-            .reclaim_deleted_bucket_caches(&cancel)
+            .reclaim_deleted_bucket_metadata(&cancel)
             .await
             .expect_err("a drive that cannot answer could still hold the bucket");
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
         restore_set_disks(&store, &set, offline).await;
 
-        assert_eq!(store.reclaim_deleted_bucket_caches(&cancel).await.expect("reclaim"), 1);
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
     }
 
@@ -6000,6 +6000,36 @@ mod tests {
             .await
             .expect("repair result")
             .error
+    }
+
+    /// Delete a bucket and put its identity file back on `drives`, as a repair
+    /// that outlived the deletion did. Returns the deleted generation.
+    async fn leave_identity_copies(root: &std::path::Path, store: &Arc<ECStore>, drives: &[usize]) -> Uuid {
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let identity = bucket_identity(store, DELETED_BUCKET).await;
+        let copies: Vec<_> = drives
+            .iter()
+            .map(|drive| {
+                let path = drive_metadata_prefix(root, *drive, DELETED_BUCKET)
+                    .join(crate::bucket::metadata::BUCKET_INCARNATION_FILE)
+                    .join(crate::disk::STORAGE_FORMAT_FILE);
+                let content = std::fs::read(&path).expect("identity copy");
+                (path, content)
+            })
+            .collect();
+        store
+            .delete_bucket(DELETED_BUCKET, &DeleteBucketOptions::default())
+            .await
+            .expect("deletion");
+        assert_eq!(drives_with_metadata_prefix(root, DELETED_BUCKET), 0);
+        for (path, content) in copies {
+            std::fs::create_dir_all(path.parent().expect("identity directory")).expect("identity directory");
+            std::fs::write(path, content).expect("identity copy");
+        }
+        identity
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6208,6 +6238,73 @@ mod tests {
             Ok(repair_identity(&store, &bucket).await)
         });
         assert!(heal.await.expect("bucket heal").is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn leftover_identity_is_neither_repaired_nor_kept() {
+        for drives in [&[0][..], &[0, 1]] {
+            let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+            metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+            let retired = leave_identity_copies(dirs.path(), &store, drives).await;
+
+            let error = repair_identity(&store, DELETED_BUCKET).await;
+            assert!(error.as_ref().is_some_and(crate::error::is_err_object_not_found), "{error:?}");
+            assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), drives.len());
+
+            let cancel = CancellationToken::new();
+            assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
+            assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+            assert!(
+                store
+                    .is_bucket_incarnation_retired(DELETED_BUCKET, retired)
+                    .await
+                    .expect("retirement"),
+                "the retirement record outlives the reclaim"
+            );
+            store
+                .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+                .await
+                .expect("the name can be used again");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn identity_of_an_unproven_deletion_is_kept() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let cancel = CancellationToken::new();
+        crate::bucket::metadata::save_bucket_incarnation(store.clone(), DELETED_BUCKET, Uuid::new_v4())
+            .await
+            .expect("identity without a bucket");
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 0);
+
+        // The record of one generation proves nothing about another.
+        crate::bucket::retirement::commit_retirement(
+            store.clone(),
+            DELETED_BUCKET,
+            Uuid::new_v4(),
+            &ObjectOptions {
+                max_parity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("retirement of another generation");
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 0);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+
+        // Too few copies to read, and no record that the name was ever deleted.
+        let unrecorded = "unrecorded-bucket";
+        crate::bucket::metadata::save_bucket_incarnation(store.clone(), unrecorded, Uuid::new_v4())
+            .await
+            .expect("identity without a bucket");
+        for drive in 1..4 {
+            std::fs::remove_dir_all(drive_metadata_prefix(dirs.path(), drive, unrecorded)).expect("lose a copy");
+        }
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 0);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), unrecorded), 1);
     }
 
     async fn take_set_disks_offline(
