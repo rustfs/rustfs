@@ -716,7 +716,7 @@ mod tests {
         let etag = target_etag(&row, arn);
         assert!(check_target_deletion(&row, arn, &etag).is_ok());
 
-        let disabled = rule_xml("disabled", arn).replace(">Enabled<", ">Disabled<");
+        let disabled = format!("<Role/>{}", rule_xml("disabled", arn).replace(">Enabled<", ">Disabled<"));
         let role = format!("<Role>{arn}</Role>{}", rule_xml("legacy", "arn:aws:s3:::destination"));
         for referenced in [disabled, role] {
             row.replication_config_xml =

@@ -44,6 +44,7 @@ pub(super) async fn authorize(
     if matches!(
         request.operation,
         ops::get_v3_storage_units::NAME
+            | ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::get_v5_access_keys::NAME
             | ops::get_v5_access_keys_by_key::NAME
             | ops::get_v5_account::NAME
@@ -358,6 +359,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         };
     }
     let v5_bucket = match request.operation {
+        ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME => {
+            Some(ops::delete_v5_buckets_by_bucket_replication_targets_by_target::AUTH)
+        }
         ops::get_v5_buckets_by_bucket_kv_overview::NAME => Some(ops::get_v5_buckets_by_bucket_kv_overview::AUTH),
         ops::get_v5_buckets_by_bucket_lifecycle::NAME => Some(ops::get_v5_buckets_by_bucket_lifecycle::AUTH),
         ops::get_v5_buckets_by_bucket_notifications::NAME => Some(ops::get_v5_buckets_by_bucket_notifications::AUTH),
@@ -731,6 +735,21 @@ mod tests {
                 assert!(permission(&request).is_err());
             }
         }
+    }
+
+    #[test]
+    fn v5_replication_target_deletion_requires_the_bound_target_write_action() {
+        use ops::delete_v5_buckets_by_bucket_replication_targets_by_target as delete;
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("different").unwrap();
+        let mut request = route(delete::NAME, delete::AUTH, Some(&bucket));
+        assert_eq!(delete::AUTH.actions(), &["admin:SetBucketTarget"]);
+        assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+        request.route_bucket = Some(&other);
+        assert!(permission(&request).is_err());
+        request.route_bucket = Some(&bucket);
+        request.action = "admin:GetBucketTarget";
+        assert!(permission(&request).is_err());
     }
 
     #[test]

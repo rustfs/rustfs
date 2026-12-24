@@ -1121,8 +1121,14 @@ fn v5_openapi_matches_registered_methods_and_paths() {
         assert!(!router.contains_compatible_route(method.parse().unwrap(), path), "{key}");
     }
     router
-        .disable_v5_methods(&["GetServiceAccount".into(), "GetTemporaryAccount".into()])
+        .disable_v5_methods(&[
+            "GetServiceAccount".into(),
+            "GetTemporaryAccount".into(),
+            "DeleteReplicationTarget".into(),
+        ])
         .unwrap();
+    assert!(!router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v5/buckets/photos/replicationTargets/target"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/buckets/photos/replicationTargets"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/temporaryAccounts/example"));

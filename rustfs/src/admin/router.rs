@@ -1005,7 +1005,12 @@ fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
         && query_value_exact(uri, "token").is_some_and(|token| !token.is_empty())
 }
 
-const ADMIN_V5_METHODS: [(&str, Method); 3] = [("get", Method::GET), ("patch", Method::PATCH), ("post", Method::POST)];
+const ADMIN_V5_METHODS: [(&str, Method); 4] = [
+    ("get", Method::GET),
+    ("patch", Method::PATCH),
+    ("post", Method::POST),
+    ("delete", Method::DELETE),
+];
 
 impl<T> S3Router<T> {
     pub(crate) fn console_enabled(&self) -> bool {

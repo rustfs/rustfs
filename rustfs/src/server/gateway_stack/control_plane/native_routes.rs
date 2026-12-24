@@ -59,6 +59,7 @@ macro_rules! native_routes {
 native_routes!(
     delete_v3_bucket_etag_by_bucket::DeleteV3BucketEtagByBucket,
     delete_v3_target_by_target_type_by_target_name::DeleteV3TargetByTargetTypeByTargetName,
+    delete_v5_buckets_by_bucket_replication_targets_by_target::DeleteV5BucketsByBucketReplicationTargetsByTarget,
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
     get_v3_replication_legacy_metadata::GetV3ReplicationLegacyMetadata,
