@@ -679,7 +679,7 @@ struct AccessKeyQuery {
     pub access_key: String,
 }
 
-fn request_user_name(cred: &StoredCredentials) -> &str {
+pub(super) fn request_user_name(cred: &StoredCredentials) -> &str {
     if cred.parent_user.is_empty() {
         &cred.access_key
     } else {

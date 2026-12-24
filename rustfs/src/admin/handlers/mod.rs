@@ -92,6 +92,7 @@ pub(crate) mod runtime_v5;
 pub(crate) mod s3_extension;
 pub mod scanner;
 pub mod service_account;
+mod service_accounts_v5;
 pub mod site_replication;
 pub mod storage_units;
 pub mod sts;

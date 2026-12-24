@@ -179,6 +179,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "ListUsers",
             "GetUser",
             "GetUserMfa",
+            "ListServiceAccounts",
+            "GetServiceAccount",
             "ListIdentityProviders",
             "GetIdentityProvider",
             "ListGroups",
@@ -234,6 +236,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetUser", "views": ["BASIC", "DETAIL"]
+        })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetServiceAccount", "views": ["BASIC"]
         })));
         assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
 

@@ -729,6 +729,108 @@
           }
         }
       },
+      "/serviceAccounts": {
+        "get": {
+          "operationId": "ListServiceAccounts",
+          "description": "List service accounts for the signed caller's parent, or specify a user resource. An explicit user other than the signing key requires admin:ListServiceAccounts. Policy-restricted or delegated credentials require an explicit grant. This read-only index has no policy, secret, token or edit revision.",
+          "parameters": [
+            {
+              "name": "parent",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "pattern": "^users/[^/\\\\]+$"
+              }
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "description": "Use name = \"serviceAccounts/<accessKey>\" or name : \"text\" on an access key.",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 50
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "description": "Opaque token from the previous page. Page size may change.",
+              "schema": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized snapshot.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListServiceAccountsResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/serviceAccounts/{serviceAccount}": {
+        "get": {
+          "operationId": "GetServiceAccount",
+          "description": "Read one authorized service account. An eligible caller may read its own accounts unless explicitly denied. Only an embedded restriction may be included. An inherited policy is never expanded in this view. The quoted revision describes the observed record and does not enable mutations.",
+          "parameters": [
+            {
+              "name": "serviceAccount",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^/\\\\]+$"
+              }
+            },
+            {
+              "name": "view",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "BASIC"
+                ],
+                "default": "BASIC"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized snapshot.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ServiceAccount"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
     "/account": {
       "get": {
         "operationId": "GetAccount",
@@ -2039,6 +2141,117 @@
             "terminalReloadAttemptTime": {
               "type": "string",
               "format": "date-time"
+            }
+          }
+        },
+        "ServiceAccountSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "accessKey",
+            "parent",
+            "enabled",
+            "impliedPolicy"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^serviceAccounts/[^/\\\\]+$"
+            },
+            "accessKey": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/\\\\]+$"
+            },
+            "parent": {
+              "type": "string",
+              "pattern": "^users/[^/\\\\]+$"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "impliedPolicy": {
+              "type": "boolean"
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "expireTime": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "ListServiceAccountsResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceAccounts"
+          ],
+          "properties": {
+            "serviceAccounts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ServiceAccountSummary"
+              }
+            },
+            "nextPageToken": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "ServiceAccount": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "accessKey",
+            "parent",
+            "enabled",
+            "impliedPolicy",
+            "etag"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^serviceAccounts/[^/\\\\]+$"
+            },
+            "accessKey": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/\\\\]+$"
+            },
+            "parent": {
+              "type": "string",
+              "pattern": "^users/[^/\\\\]+$"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "impliedPolicy": {
+              "type": "boolean"
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "expireTime": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            },
+            "policy": {
+              "type": "object",
+              "additionalProperties": true
             }
           }
         },

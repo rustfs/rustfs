@@ -5779,6 +5779,8 @@ mod tests {
         mod admin_v5_quota_stats;
         #[path = "../admin_v5_runtime.rs"]
         mod admin_v5_runtime;
+        #[path = "../admin_v5_service_accounts.rs"]
+        mod admin_v5_service_accounts;
         #[path = "../admin_v5_settings.rs"]
         mod admin_v5_settings;
         #[path = "../admin_v5_summaries.rs"]

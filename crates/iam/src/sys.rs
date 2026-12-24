@@ -156,6 +156,55 @@ fn get_policy_plugin_state() -> &'static arc_swap::ArcSwap<PolicyPluginState> {
 pub type SecretKeyRotationResult = Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)>;
 pub type ServiceAccountWithClaimsResult = Result<(Credentials, OffsetDateTime, HashMap<String, Value>)>;
 
+/// Display metadata for a service account, without credentials, groups or arbitrary claims.
+/// `enabled` is the configured switch. An expired account remains administratively visible.
+pub struct ServiceAccountSummary {
+    pub access_key: String,
+    pub parent_user: String,
+    pub enabled: bool,
+    pub implied_policy: bool,
+    pub expiration: Option<OffsetDateTime>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
+impl ServiceAccountSummary {
+    fn project(key: &str, account: &Credentials, claims: &HashMap<String, Value>) -> Result<Self> {
+        if key.is_empty()
+            || account.access_key != key
+            || account.parent_user.is_empty()
+            || account.parent_user == key
+            || claims.get("parent").and_then(Value::as_str) != Some(account.parent_user.as_str())
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        let implied_policy = match claims
+            .get(rustfs_credentials::IAM_POLICY_CLAIM_NAME_SA)
+            .and_then(Value::as_str)
+        {
+            Some(INHERITED_POLICY_TYPE) if !claims_have_session_policy(claims) => true,
+            Some(EMBEDDED_POLICY_TYPE)
+                if claims
+                    .get(SESSION_POLICY_NAME)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()) =>
+            {
+                false
+            }
+            _ => return Err(IamError::InvalidArgument),
+        };
+        Ok(Self {
+            access_key: key.to_owned(),
+            parent_user: account.parent_user.clone(),
+            enabled: crate::manager::account_status_flag(&account.status) == ACCOUNT_ON,
+            implied_policy,
+            expiration: account.expiration,
+            name: account.name.clone(),
+            description: account.description.clone(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct IamSys<T> {
     store: Arc<IamCache<T>>,
@@ -1398,6 +1447,74 @@ where
             .values()
             .filter(|entry| entry.credentials.parent_user == parent && entry.credentials.is_service_account())
             .count())
+    }
+
+    /// List one authorized parent's accounts from one published IAM index, without loading policies or copying key material.
+    /// The index has no durable object revisions.
+    ///
+    /// # Errors
+    /// Rejects empty parents, unavailable indexes and inconsistent identity or policy markers.
+    pub fn service_account_summaries(&self, parent: &str) -> Result<Vec<ServiceAccountSummary>> {
+        if parent.is_empty() {
+            return Err(IamError::InvalidArgument);
+        }
+        if !self.is_ready() {
+            return Err(IamError::IamSysNotInitialized);
+        }
+        let snapshot = self.store.cache.snapshot();
+        snapshot
+            .users
+            .iter()
+            .filter(|(_, user)| user.credentials.parent_user == parent && user.credentials.is_service_account())
+            .map(|(key, user)| ServiceAccountSummary::project(key, &user.credentials, user.credentials.claims_or_empty()))
+            .collect()
+    }
+
+    /// Read one stored identity, its raw object revision and only its own explicit session policy.
+    /// Callers must authorize the returned parent before disclosing the result. Expired tokens may
+    /// be inspected, but this read never authenticates a request.
+    ///
+    /// # Errors
+    /// Only confirmed absence yields `None`. Storage, signature, parent and policy failures are errors.
+    pub async fn service_account_detail(
+        &self,
+        access_key: &str,
+        root: Option<&Credentials>,
+    ) -> Result<Option<(ServiceAccountSummary, String, Option<Policy>)>> {
+        if !self.is_ready() {
+            return Err(IamError::IamSysNotInitialized);
+        }
+        let Some((mut identity, revision)) = self.store.service_account_revision(access_key).await? else {
+            return Ok(None);
+        };
+        let account = &mut identity.credentials;
+        if account.session_token.is_empty() || account.secret_key.is_empty() || revision.is_empty() || revision == "*" {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        // The revision lookup can hydrate legacy records from stored claims. Verify the same
+        // record's token again, accepting only the account or the serving instance as signer.
+        let verify = |key: &str| extract_claims_allow_expired::<HashMap<String, Value>>(&account.session_token, key);
+        let claims = match verify(&account.secret_key) {
+            Ok(token) => token.claims,
+            Err(_) => {
+                let root = root
+                    .filter(|root| !root.secret_key.is_empty())
+                    .ok_or(IamError::IAMActionNotAllowed)?;
+                verify(&root.secret_key).map_err(|_| IamError::IAMActionNotAllowed)?.claims
+            }
+        };
+        crate::manager::hydrate_expiration_from_claims(account, &claims);
+        let summary = ServiceAccountSummary::project(access_key, account, &claims)?;
+        let policy = if summary.implied_policy {
+            None
+        } else {
+            let encoded = claims
+                .get(SESSION_POLICY_NAME)
+                .and_then(Value::as_str)
+                .ok_or(IamError::InvalidArgument)?;
+            Some(decode_session_policy(encoded).map_err(|_| IamError::InvalidArgument)?)
+        };
+        Ok(Some((summary, revision, policy)))
     }
 
     pub fn list_service_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
@@ -6593,6 +6710,185 @@ mod tests {
             access_key: access_key.to_string(),
             secret_key: secret_key.to_string(),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn service_account_views_keep_one_parent_and_read_one_durable_revision() {
+        ensure_test_global_credentials();
+        let (_, first, second) = shared_iam_caches().await;
+        let reader = IamSys::new(first);
+        let peer = IamSys::new(second);
+        let key = "account-view-key";
+        let restriction = Policy::parse_config(CUSTOM_STS_CLAIM_POLICY_JSON.as_bytes()).expect("session policy");
+        let opts = NewServiceAccountOpts {
+            name: Some("read key".into()),
+            description: Some("configured description".into()),
+            status: Some(STATUS_DISABLED.into()),
+            session_policy: Some(restriction.clone()),
+            ..service_account_opts(key, "first-view-secret")
+        };
+        reader
+            .new_service_account("alice", None, opts)
+            .await
+            .expect("disabled account");
+        reader
+            .new_service_account("unrelated", None, service_account_opts("other-view-key", "other-view-secret"))
+            .await
+            .expect("unrelated account");
+        let rows = reader.service_account_summaries("alice").expect("scoped listing");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].access_key, key);
+        assert_eq!(rows[0].parent_user, "alice");
+        assert_eq!(rows[0].name.as_deref(), Some("read key"));
+        assert_eq!(rows[0].description.as_deref(), Some("configured description"));
+        assert!(!rows[0].enabled);
+        assert!(!rows[0].implied_policy);
+        assert_eq!(reader.count_service_accounts("alice").expect("count"), rows.len());
+        assert!(reader.service_account_summaries("").is_err());
+        assert!(
+            reader
+                .service_account_detail("missing-view-key", None)
+                .await
+                .expect("missing")
+                .is_none()
+        );
+
+        let (first, first_rev, policy) = reader
+            .service_account_detail(key, None)
+            .await
+            .expect("detail")
+            .expect("existing key");
+        assert!(!first.enabled);
+        assert_eq!(first.parent_user, "alice");
+        assert_eq!(
+            serde_json::to_value(policy.expect("explicit policy")).expect("policy"),
+            serde_json::to_value(restriction).expect("original")
+        );
+        assert_eq!(
+            first_rev,
+            reader
+                .get_service_account_revision(key)
+                .await
+                .expect("revision")
+                .expect("record")
+                .1
+        );
+
+        // A different node replaces the key without refreshing this node's directory.
+        peer.store
+            .delete_service_account_with_revision(key)
+            .await
+            .expect("delete old account");
+        peer.new_service_account("bob", None, service_account_opts(key, "replacement-view-secret"))
+            .await
+            .expect("reassigned account");
+        let (second, second_rev, policy) = reader
+            .service_account_detail(key, None)
+            .await
+            .expect("new detail")
+            .expect("replacement");
+        assert_eq!(second.parent_user, "bob");
+        assert_ne!(first_rev, second_rev);
+        assert!(second.enabled && second.implied_policy);
+        assert!(policy.is_none(), "inherited mode must not read or expose a parent policy");
+    }
+
+    #[tokio::test]
+    async fn service_account_views_require_the_serving_signer_and_signed_parent_even_after_expiry() {
+        ensure_test_global_credentials();
+        let (store, first, _) = shared_iam_caches().await;
+        let iam = IamSys::new(first);
+        let key = "expired-view-key";
+        let root = Credentials {
+            secret_key: "scoped-serving-root-secret".into(),
+            ..Default::default()
+        };
+        let mut claims = HashMap::from([
+            ("parent".into(), Value::String("alice".into())),
+            (iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.into())),
+            ("exp".into(), Value::from(1)),
+        ]);
+        let mut account = create_new_credentials_with_metadata(key, "expired-view-secret", &claims, &root.secret_key)
+            .expect("sign expired account for the serving instance");
+        account.parent_user = "alice".into();
+        // A historical record can have a token expiry but no stored bound.
+        account.expiration = None;
+        claims.remove("exp");
+        account.claims = Some(claims);
+        let mut identity = UserIdentity::new(account);
+        store
+            .save_user_identity(key, UserType::Svc, identity.clone(), None)
+            .await
+            .expect("persist legacy record");
+        assert!(iam.service_account_detail(key, None).await.is_err());
+        assert!(
+            iam.service_account_detail(key, crate::root_credentials::credentials().as_ref())
+                .await
+                .is_err()
+        );
+        let (summary, _, _) = iam
+            .service_account_detail(key, Some(&root))
+            .await
+            .expect("verified detail")
+            .expect("expired key");
+        assert_eq!(summary.expiration.map(OffsetDateTime::unix_timestamp), Some(1));
+        assert!(summary.enabled, "expiry must not change the configured switch");
+
+        identity.credentials.parent_user = "bob".into();
+        identity
+            .credentials
+            .claims
+            .as_mut()
+            .expect("stored claims")
+            .insert("parent".into(), Value::String("bob".into()));
+        store
+            .save_user_identity(key, UserType::Svc, identity, None)
+            .await
+            .expect("persist mismatched parent");
+        assert!(iam.service_account_detail(key, Some(&root)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn service_account_views_never_treat_unknown_or_broken_policy_as_inherited() {
+        ensure_test_global_credentials();
+        let (store, first, _) = shared_iam_caches().await;
+        let iam = IamSys::new(first);
+        let key = "bad-policy-view";
+        for (kind, encoded) in [
+            ("unexpected", None),
+            (EMBEDDED_POLICY_TYPE, None),
+            (EMBEDDED_POLICY_TYPE, Some("not-base64!")),
+            (EMBEDDED_POLICY_TYPE, Some("e30")),
+            (INHERITED_POLICY_TYPE, Some("e30")),
+        ] {
+            let mut claims = HashMap::from([
+                ("parent".into(), Value::String("alice".into())),
+                (iam_policy_claim_name_sa(), Value::String(kind.into())),
+            ]);
+            if let Some(encoded) = encoded {
+                claims.insert(SESSION_POLICY_NAME.into(), Value::String(encoded.into()));
+            }
+            let secret = "policy-view-secret";
+            let mut account = create_new_credentials_with_metadata(key, secret, &claims, secret).expect("sign fixture");
+            account.parent_user = "alice".into();
+            account.claims = Some(claims);
+            let identity = UserIdentity::new(account);
+            store
+                .save_user_identity(key, UserType::Svc, identity.clone(), None)
+                .await
+                .expect("persist broken record");
+            iam.store.cache.add_or_update_user(key, &identity, OffsetDateTime::now_utc());
+            assert!(iam.service_account_detail(key, None).await.is_err());
+            if kind == EMBEDDED_POLICY_TYPE && encoded.is_some() {
+                let rows = iam
+                    .service_account_summaries("alice")
+                    .expect("listing does not decode policy documents");
+                assert_eq!(rows.len(), 1);
+                assert!(!rows[0].implied_policy);
+            } else {
+                assert!(iam.service_account_summaries("alice").is_err());
+            }
         }
     }
 

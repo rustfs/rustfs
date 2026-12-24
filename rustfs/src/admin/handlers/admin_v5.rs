@@ -24,6 +24,7 @@ use super::{
     pools_v5::PoolRead,
     quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
+    service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     usage_v5::GetDataUsageV5Handler,
@@ -68,6 +69,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     router.insert(Method::GET, "/rustfs/admin/v5/users", AdminOperation(&ListUsersV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/users/{user}", AdminOperation(&GetUserV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/users/{user}/mfa", AdminOperation(&GetUserMfaV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/serviceAccounts",
+        AdminOperation(&ListServiceAccountsV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}",
+        AdminOperation(&GetServiceAccountV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/identityProviders",
@@ -326,6 +337,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "ListUsers",
         "GetUser",
         "GetUserMfa",
+        "ListServiceAccounts",
+        "GetServiceAccount",
         "ListIdentityProviders",
         "GetIdentityProvider",
         "ListGroups",
@@ -378,6 +391,9 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     if enabled.contains(&"GetUser") {
         views.push(json!({"method": "GetUser", "views": ["BASIC", "DETAIL"]}));
+    }
+    if enabled.contains(&"GetServiceAccount") {
+        views.push(json!({"method": "GetServiceAccount", "views": ["BASIC"]}));
     }
     if enabled.contains(&"ListNotificationTargets") {
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));

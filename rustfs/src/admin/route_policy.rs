@@ -2013,6 +2013,16 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
 
 pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/serviceAccounts",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
         HttpMethod::Post,
         "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys",
         DeferredRoutePolicyReason::S3Action,

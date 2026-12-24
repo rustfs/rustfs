@@ -4,7 +4,7 @@
 //! Shared selectors and request-scoped authorization for the read-only IAM directory.
 
 use super::pagination_v5::{DirectoryPage, parse_query, valid_escapes, valid_id};
-use super::service_account::may_use_owner_self_service_fallback;
+use super::service_account::{may_use_owner_self_service_fallback, request_user_name};
 use super::user::should_check_deny_only;
 use crate::admin::auth::{AdminRequestOrigin, validate_admin_request};
 use crate::admin::operation::AdminRequest;
@@ -65,17 +65,31 @@ impl<'a> DirectoryRequest<'a> {
             .any(|item| item == method)
     }
 
+    pub(super) fn signing_key(&self) -> &str {
+        &self.caller.credentials.access_key
+    }
+
+    pub(super) fn parent_key(&self) -> &str {
+        request_user_name(&self.caller.credentials)
+    }
+
+    fn permits_self_service(&self) -> bool {
+        let claims = self.caller.credentials.claims_or_empty();
+        !self.caller.federated && !claims_have_policy_boundary(claims) && !claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM)
+    }
+
+    pub(super) fn service_account_self_target(&self) -> Option<&str> {
+        (self.permits_self_service() && may_use_owner_self_service_fallback(&self.caller.credentials)).then(|| self.signing_key())
+    }
+
     pub(super) async fn require(&self, action: AdminAction, self_target: Option<&str>) -> S3Result<()> {
         let cred = &self.caller.credentials;
-        let claims = cred.claims_or_empty();
         let deny_only = self_target.is_some_and(|id| match action {
-            AdminAction::GetUserAdminAction => should_check_deny_only(id, cred),
-            // ListServiceAccounts with an explicit user compares the signing key, not its parent.
-            AdminAction::ListServiceAccountsAdminAction => id == cred.access_key && may_use_owner_self_service_fallback(cred),
+            AdminAction::GetUserAdminAction => self.permits_self_service() && should_check_deny_only(id, cred),
+            // An explicit list parent compares to the signing key before resolving the parent.
+            AdminAction::ListServiceAccountsAdminAction => self.service_account_self_target() == Some(id),
             _ => false,
-        }) && !self.caller.federated
-            && !claims_have_policy_boundary(claims)
-            && !claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
+        });
         let owner = self.caller.is_owner && cred.session_token.is_empty() && !cred.is_service_account();
         let root = self
             .context()?
@@ -118,8 +132,9 @@ struct Detail {
 fn parse_member(path: &str, query: Option<&str>, collection: &str) -> S3Result<(String, UserView)> {
     let invalid = || s3_error!(InvalidArgument, "invalid directory resource");
     let detail: Detail = parse_query(query)?;
-    if detail.view.is_some() && collection != "users" {
-        return Err(invalid());
+    match (collection, &detail.view) {
+        (_, None) | ("users", _) | ("serviceAccounts", Some(UserView::Basic)) => {}
+        _ => return Err(invalid()),
     }
     let raw = path
         .strip_prefix("/rustfs/admin/v5/")
@@ -252,9 +267,11 @@ mod tests {
 
     proptest! {
         #[test]
-        fn directory_member_round_trips_one_segment(id in ".{0,256}") {
+        fn directory_member_round_trips_one_segment(id in ".{0,256}", account in any::<bool>()) {
             let raw = percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC);
-            let parsed = parse_member(&format!("/rustfs/admin/v5/groups/{raw}"), None, "groups");
+            let collection = if account { "serviceAccounts" } else { "groups" };
+            let view = account.then_some("view=BASIC");
+            let parsed = parse_member(&format!("/rustfs/admin/v5/{collection}/{raw}"), view, collection);
             if valid_id(&id) {
                 prop_assert_eq!(parsed.unwrap().0, id);
             } else {

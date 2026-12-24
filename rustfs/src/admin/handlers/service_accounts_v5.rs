@@ -1,0 +1,179 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Service account snapshots using the existing IAM directory and self-service rules.
+
+use super::iam_directory_v5::{DirectoryRequest, member, name};
+use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::utils::owned_json_response;
+use http::StatusCode;
+use matchit::Params;
+use rustfs_iam::sys::ServiceAccountSummary;
+use rustfs_policy::policy::{Policy, action::AdminAction};
+use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use time::{UtcOffset, format_description::well_known::Rfc3339};
+
+const COLLECTION: &str = "serviceAccounts";
+const LIST_ACTION: AdminAction = AdminAction::ListServiceAccountsAdminAction;
+
+pub(super) struct ListServiceAccountsV5Handler;
+pub(super) struct GetServiceAccountV5Handler;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ListQuery {
+    parent: Option<String>,
+    filter: Option<String>,
+    page_size: Option<String>,
+    page_token: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Summary {
+    name: String,
+    access_key: String,
+    parent: String,
+    enabled: bool,
+    implied_policy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expire_time: Option<String>,
+}
+
+impl TryFrom<ServiceAccountSummary> for Summary {
+    type Error = rustfs_s3_types::S3Error;
+
+    fn try_from(account: ServiceAccountSummary) -> S3Result<Self> {
+        if !valid_id(&account.access_key) || !valid_id(&account.parent_user) {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        let expire_time = account
+            .expiration
+            .map(|time| time.to_offset(UtcOffset::UTC).format(&Rfc3339))
+            .transpose()
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        Ok(Self {
+            name: name(COLLECTION, &account.access_key),
+            access_key: account.access_key,
+            parent: name("users", &account.parent_user),
+            enabled: account.enabled,
+            implied_policy: account.implied_policy,
+            display_name: account.name,
+            description: account.description,
+            expire_time,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListResponse {
+    service_accounts: Vec<Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Detail {
+    #[serde(flatten)]
+    summary: Summary,
+    etag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<Policy>,
+}
+
+#[async_trait::async_trait]
+impl Operation for ListServiceAccountsV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let directory = DirectoryRequest::resolve(&req).await?;
+        let query: ListQuery = parse_query(req.uri().query())?;
+        let requested = query
+            .parent
+            .as_deref()
+            .map(|parent| {
+                parent
+                    .strip_prefix("users/")
+                    .filter(|id| valid_id(id))
+                    .ok_or_else(|| s3_error!(InvalidArgument, "invalid service account parent"))
+            })
+            .transpose()?
+            .unwrap_or_else(|| directory.signing_key());
+        directory.require(LIST_ACTION, Some(requested)).await?;
+        let parent = if requested == directory.signing_key() {
+            directory.parent_key()
+        } else {
+            requested
+        };
+        let page = DirectoryPage::new(COLLECTION, query.filter.as_deref(), false, query.page_size.as_deref(), query.page_token)?;
+        let rows = directory
+            .context()?
+            .iam()
+            .handle()
+            .service_account_summaries(parent)
+            .map_err(|_| s3_error!(ServiceUnavailable))?
+            .into_iter()
+            .map(|account| Ok((account.access_key.clone(), Summary::try_from(account)?)))
+            .collect::<S3Result<BTreeMap<_, _>>>()?;
+        let (service_accounts, next_page_token) = page.select(&req, "ListServiceAccounts", &parent, rows)?;
+        owned_json_response(
+            StatusCode::OK,
+            &ListResponse {
+                service_accounts,
+                next_page_token,
+            },
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetServiceAccountV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let directory = DirectoryRequest::resolve(&req).await?;
+        let id = member(&req, COLLECTION)?;
+        let owned_only = match directory.require(LIST_ACTION, None).await {
+            Ok(()) => false,
+            Err(error) if error.code() == &S3ErrorCode::AccessDenied => {
+                let target = directory.service_account_self_target().ok_or(error)?;
+                directory.require(LIST_ACTION, Some(target)).await?;
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        let context = directory.context()?;
+        let root = context
+            .action_credentials()
+            .get()
+            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let loaded = context.iam().handle().service_account_detail(&id, Some(&root)).await;
+        if owned_only
+            && !loaded
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_some_and(|(account, _, _)| account.parent_user == directory.parent_key())
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        let (account, revision, policy) = loaded
+            .map_err(|_| s3_error!(ServiceUnavailable))?
+            .ok_or_else(|| s3_error!(NoSuchResource))?;
+        if !revision.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        owned_json_response(
+            StatusCode::OK,
+            &Detail {
+                summary: account.try_into()?,
+                etag: format!("\"{revision}\""),
+                policy,
+            },
+        )
+    }
+}
