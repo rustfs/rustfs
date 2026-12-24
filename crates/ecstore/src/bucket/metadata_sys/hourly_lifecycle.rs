@@ -2,7 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{
-    BucketMetadataSys, acquire_config_write_guard_for_incarnation, acquire_metadata_transaction_guard, bucket_metadata_sys_of,
+    BucketMetadata, BucketMetadataAuthority, BucketMetadataSys, BucketSettingsSnapshot,
+    acquire_config_write_guard_for_incarnation, acquire_metadata_transaction_guard, bucket_metadata_sys_of,
     get_bucket_metadata_sys, require_bucket_metadata_sys_in, validate_bucket_metadata_guard_incarnation,
 };
 use crate::config::com::{read_config_limited_preserve_empty, save_config};
@@ -209,6 +210,54 @@ pub fn replace_hourly_lifecycle_config<'a>(
     expected_topology_generation: u64,
     update: HourlyLifecycleUpdate,
 ) -> BoxFuture<'a, Result<HourlyLifecycleConfiguration>> {
+    replace_hourly_lifecycle_config_checked(
+        store,
+        bucket,
+        incarnation,
+        previous_revision,
+        expected_topology_generation,
+        update,
+        None,
+    )
+}
+
+impl BucketSettingsSnapshot {
+    /// Replace the hourly sidecar from the authorized bucket and revision.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, policy, engine, topology, or
+    /// sidecar revision has changed. Returns validation or storage errors otherwise.
+    pub fn replace_hourly_lifecycle(
+        &self,
+        previous_revision: Uuid,
+        expected_topology_generation: u64,
+        update: HourlyLifecycleUpdate,
+    ) -> BoxFuture<'_, Result<HourlyLifecycleConfiguration>> {
+        Box::pin(async move {
+            let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
+            replace_hourly_lifecycle_config_checked(
+                &self.store,
+                &self.bucket,
+                expected.bucket_incarnation_id,
+                previous_revision,
+                expected_topology_generation,
+                update,
+                Some(expected),
+            )
+            .await
+        })
+    }
+}
+
+fn replace_hourly_lifecycle_config_checked<'a>(
+    store: &'a ECStore,
+    bucket: &'a str,
+    incarnation: Uuid,
+    previous_revision: Uuid,
+    expected_topology_generation: u64,
+    update: HourlyLifecycleUpdate,
+    expected: Option<&'a BucketMetadata>,
+) -> BoxFuture<'a, Result<HourlyLifecycleConfiguration>> {
     Box::pin(async move {
         if crate::bucket::metadata::is_canonical_vector_storage_bucket_id(bucket) {
             return Err(crate::bucket::metadata::identity_config_error(
@@ -223,6 +272,13 @@ pub fn replace_hourly_lifecycle_config<'a>(
         }
         let metadata = require_bucket_metadata_sys_in(&store.ctx)?;
         let metadata_view = metadata.read().await.clone();
+        if expected.is_some()
+            && !metadata_view
+                .object_store_if_live()
+                .is_some_and(|owner| std::ptr::eq(store, owner.as_ref()))
+        {
+            return Err(Error::PreconditionFailed);
+        }
         let (bm, _) = metadata_view.get_config(bucket).await?;
         if bm.bucket_kind()? == crate::storage_api_contracts::bucket::BucketKind::Vector {
             return Err(crate::bucket::metadata::identity_config_error(
@@ -230,6 +286,18 @@ pub fn replace_hourly_lifecycle_config<'a>(
             ));
         }
         let guard = acquire_config_write_guard_for_incarnation(metadata, bucket, Some(incarnation)).await?;
+        if let Some(expected) = expected {
+            let BucketMetadataAuthority::Authoritative(current) = metadata_view
+                .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+                .await?
+            else {
+                return Err(Error::PreconditionFailed);
+            };
+            if !BucketSettingsSnapshot::same_authorization_inputs(&current, expected) {
+                return Err(Error::PreconditionFailed);
+            }
+            guard.ensure_valid(bucket)?;
+        }
         let old = read_config(metadata_view.object_store(), bucket, incarnation).await?;
         if old.revision != previous_revision {
             return Err(Error::PreconditionFailed);
@@ -354,10 +422,17 @@ mod tests {
         assert!(matches!(losing, Err(Error::PreconditionFailed)));
 
         let standard = br#"<LifecycleConfiguration><Rule><ID>daily</ID><Status>Enabled</Status><Filter><Prefix>daily/</Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
+        let before = BucketSettingsSnapshot::read(store.clone(), &bucket)
+            .await
+            .expect("read empty standard configuration");
         store
             .update_bucket_metadata_config(&bucket, BUCKET_LIFECYCLE_CONFIG, standard.to_vec())
             .await
             .expect("persist ordinary S3 metadata write");
+        assert!(matches!(
+            before.replace_standard_lifecycle(Vec::new()).await,
+            Err(Error::PreconditionFailed)
+        ));
         assert_eq!(
             metadata
                 .read_hourly_lifecycle_config(&bucket, incarnation)
@@ -375,6 +450,47 @@ mod tests {
                 .len(),
             1
         );
+        let current = BucketSettingsSnapshot::read(store, &bucket)
+            .await
+            .expect("read current standard configuration");
+        current
+            .replace_standard_lifecycle(Vec::new())
+            .await
+            .expect("conditionally clear standard configuration");
+        assert!(matches!(metadata.get_lifecycle_config(&bucket).await, Err(Error::ConfigNotFound)));
+        assert_eq!(
+            metadata
+                .read_hourly_lifecycle_config(&bucket, incarnation)
+                .await
+                .expect("read untouched hourly configuration"),
+            active
+        );
+        assert!(matches!(
+            current
+                .replace_hourly_lifecycle(
+                    initial.revision,
+                    current.store.topology_generation(),
+                    HourlyLifecycleUpdate {
+                        version: 1,
+                        rules: Vec::new()
+                    },
+                )
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+        let cleared = current
+            .replace_hourly_lifecycle(
+                active.revision,
+                current.store.topology_generation(),
+                HourlyLifecycleUpdate {
+                    version: 1,
+                    rules: Vec::new(),
+                },
+            )
+            .await
+            .expect("remove the last hourly rule");
+        assert!(cleared.rules.is_empty());
+        assert_ne!(cleared.revision, active.revision);
     }
 
     #[tokio::test]

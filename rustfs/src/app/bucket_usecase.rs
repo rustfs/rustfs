@@ -141,7 +141,7 @@ pub(crate) use encryption::replace_bucket_encryption;
 #[cfg(test)]
 mod guards;
 mod lifecycle;
-pub(crate) use lifecycle::{PreparedLifecycleConfiguration, validate_lifecycle_rule_status};
+pub(crate) use lifecycle::{PreparedLifecycleConfiguration, replace_bucket_standard_lifecycle, validate_lifecycle_rule_status};
 mod list_object_versions;
 pub(crate) mod list_objects;
 mod listing;

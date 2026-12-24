@@ -584,6 +584,90 @@
             }
           }
         },
+        "/buckets/{bucket}/lifecycle:saveRule": {
+          "post": {
+            "operationId": "SaveBucketLifecycleRule",
+            "description": "Create or update one rule from its standard or hourly etag. Requires s3:GetBucketLifecycle and s3:PutBucketLifecycle. Other rules and the other kind stay unchanged.",
+            "parameters": [
+              {
+                "name": "bucket",
+                "in": "path",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[^/]+$"
+                },
+                "required": true
+              }
+            ],
+            "requestBody": {
+              "required": true,
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SaveBucketLifecycleRuleRequest"
+                  }
+                }
+              }
+            },
+            "responses": {
+              "200": {
+                "description": "Lifecycle rules and authorized optional sections.",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/BucketLifecycle"
+                    }
+                  }
+                }
+              },
+              "default": {
+                "$ref": "#/components/responses/Error"
+              }
+            }
+          }
+        },
+        "/buckets/{bucket}/lifecycle:removeRule": {
+          "post": {
+            "operationId": "RemoveBucketLifecycleRule",
+            "description": "Remove one rule from its standard or hourly etag. Requires s3:GetBucketLifecycle and s3:PutBucketLifecycle. Removing the last rule clears only its kind.",
+            "parameters": [
+              {
+                "name": "bucket",
+                "in": "path",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[^/]+$"
+                },
+                "required": true
+              }
+            ],
+            "requestBody": {
+              "required": true,
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/RemoveBucketLifecycleRuleRequest"
+                  }
+                }
+              }
+            },
+            "responses": {
+              "200": {
+                "description": "Lifecycle rules and authorized optional sections.",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/BucketLifecycle"
+                    }
+                  }
+                }
+              },
+              "default": {
+                "$ref": "#/components/responses/Error"
+              }
+            }
+          }
+        },
         "/tiers": {
           "get": {
             "operationId": "ListTiers",
@@ -2056,6 +2140,10 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+              "editable": {
+                "type": "boolean",
+                "description": "False when a stored document cannot be rewritten without losing information."
+              },
               "state": {
                 "type": "string",
                 "enum": [
@@ -2078,6 +2166,11 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+              "ruleHandle": {
+                "type": "string",
+                "readOnly": true,
+                "description": "Revision-bound identifier for a rule with no native ID."
+              },
               "id": {
                 "type": "string"
               },
@@ -2239,6 +2332,186 @@
               "status"
             ]
           },
+          "SaveBucketLifecycleRuleRequest": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "STANDARD",
+                  "HOURLY"
+                ]
+              },
+              "intent": {
+                "type": "string",
+                "enum": [
+                  "CREATE",
+                  "UPDATE"
+                ]
+              },
+              "ruleId": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Native rule ID, or the revision-bound ruleHandle for an anonymous standard rule."
+              },
+              "etag": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Current etag of the selected lifecycle kind."
+              },
+              "rule": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/StandardLifecycleRule"
+                  },
+                  {
+                    "$ref": "#/components/schemas/HourlyLifecycleRule"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "intent",
+              "etag",
+              "rule"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "STANDARD"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "rule": {
+                      "$ref": "#/components/schemas/StandardLifecycleRule"
+                    }
+                  }
+                },
+                "else": {
+                  "properties": {
+                    "rule": {
+                      "$ref": "#/components/schemas/HourlyLifecycleRule"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "intent": {
+                      "const": "UPDATE"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "ruleId"
+                  ]
+                },
+                "else": {
+                  "not": {
+                    "required": [
+                      "ruleId"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "RemoveBucketLifecycleRuleRequest": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "STANDARD",
+                  "HOURLY"
+                ]
+              },
+              "ruleId": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Native rule ID, or the revision-bound ruleHandle for an anonymous standard rule."
+              },
+              "etag": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Current etag of the selected lifecycle kind."
+              }
+            },
+            "required": [
+              "kind",
+              "ruleId",
+              "etag"
+            ]
+          },
+          "HourlyLifecycleRule": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "Enabled",
+                  "Disabled"
+                ]
+              },
+              "hours": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "filter": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "prefix": {
+                    "type": "string"
+                  },
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "key": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "key",
+                        "value"
+                      ]
+                    }
+                  },
+                  "objectSizeGreaterThan": {
+                    "type": "integer"
+                  },
+                  "objectSizeLessThan": {
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            "required": [
+              "id",
+              "status",
+              "hours",
+              "filter"
+            ]
+          },
           "HourlyLifecycle": {
             "type": "object",
             "additionalProperties": false,
@@ -2256,64 +2529,7 @@
               "rules": {
                 "type": "array",
                 "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "Enabled",
-                        "Disabled"
-                      ]
-                    },
-                    "hours": {
-                      "type": "integer",
-                      "minimum": 1
-                    },
-                    "filter": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "properties": {
-                        "prefix": {
-                          "type": "string"
-                        },
-                        "tags": {
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                              "key": {
-                                "type": "string"
-                              },
-                              "value": {
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "key",
-                              "value"
-                            ]
-                          }
-                        },
-                        "objectSizeGreaterThan": {
-                          "type": "integer"
-                        },
-                        "objectSizeLessThan": {
-                          "type": "integer"
-                        }
-                      }
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "status",
-                    "hours",
-                    "filter"
-                  ]
+                  "$ref": "#/components/schemas/HourlyLifecycleRule"
                 }
               }
             },

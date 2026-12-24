@@ -8,7 +8,7 @@ use super::{
     account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
-    bucket_lifecycle_v5::GetBucketLifecycleV5Handler,
+    bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
     bucket_notifications_v5::GetBucketNotificationsV5Handler,
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
@@ -215,6 +215,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/lifecycle",
         AdminOperation(&GetBucketLifecycleV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/lifecycle:saveRule",
+        AdminOperation(&SaveBucketLifecycleRuleV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/lifecycle:removeRule",
+        AdminOperation(&RemoveBucketLifecycleRuleV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/tiers", AdminOperation(&ListTiersV5Handler))?;
     router.insert(
@@ -466,6 +476,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "ClearBucketSetting",
         "GetBucketNotifications",
         "GetBucketLifecycle",
+        "SaveBucketLifecycleRule",
+        "RemoveBucketLifecycleRule",
         "ListTiers",
         "GetTierDeletionCheck",
         "SearchObjectVersions",

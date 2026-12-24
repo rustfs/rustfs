@@ -176,6 +176,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/buckets/{bucket}/settings:clear"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/notifications"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/lifecycle"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/lifecycle:saveRule"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/lifecycle:removeRule"),
         admin_route(Method::GET, "/v5/tiers"),
         admin_route_sample(Method::GET, "/v5/tiers/{tier}/deletionCheck", "/v5/tiers/HOT/deletionCheck"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/objectVersions:search"),

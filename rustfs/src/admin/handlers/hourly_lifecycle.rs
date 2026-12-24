@@ -189,7 +189,7 @@ fn fleet_unavailable() -> S3Error {
     error
 }
 
-fn require_hourly_lifecycle_support<'a>(
+pub(super) fn require_hourly_lifecycle_support<'a>(
     context: &'a AppContext,
     store: &'a ECStore,
     server: &'a ServerContextSlot,

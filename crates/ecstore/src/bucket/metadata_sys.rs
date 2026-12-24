@@ -2950,6 +2950,27 @@ impl BucketSettingsSnapshot {
         Ok((updated, xml))
     }
 
+    /// Replace the standard lifecycle document, or clear it with empty data.
+    /// The hourly sidecar is independent of this metadata field.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` when the bucket, authorization inputs,
+    /// standard lifecycle revision, or Object Lock configuration has changed.
+    /// Returns storage errors when the write cannot be confirmed.
+    pub async fn replace_standard_lifecycle(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(BUCKET_LIFECYCLE_CONFIG, |current, expected| {
+            if current.lifecycle_config_updated_at != expected.lifecycle_config_updated_at
+                || current.lifecycle_config_xml != expected.lifecycle_config_xml
+                || current.object_lock_config_xml != expected.object_lock_config_xml
+                || current.lock_enabled != expected.lock_enabled
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
     async fn replace_config<F>(&self, config_file: &str, prepare: F) -> Result<OffsetDateTime>
     where
         F: FnOnce(&BucketMetadata, &BucketMetadata) -> Result<Vec<u8>> + Send,
@@ -2971,10 +2992,7 @@ impl BucketSettingsSnapshot {
                 .boxed()
                 .await?;
         let (updated, ()) = update_config_with_guard(sys, &guard, config_file, |current| {
-            if current.policy_config_json != expected.policy_config_json
-                || current.engine_config_updated_at != expected.engine_config_updated_at
-                || current.engine_config_json != expected.engine_config_json
-            {
+            if !Self::same_authorization_inputs(current, expected) {
                 return Err(Error::PreconditionFailed);
             }
             Ok((prepare(current, expected)?, ()))
@@ -2982,6 +3000,12 @@ impl BucketSettingsSnapshot {
         .boxed()
         .await?;
         Ok(updated)
+    }
+
+    fn same_authorization_inputs(current: &BucketMetadata, expected: &BucketMetadata) -> bool {
+        current.policy_config_json == expected.policy_config_json
+            && current.engine_config_updated_at == expected.engine_config_updated_at
+            && current.engine_config_json == expected.engine_config_json
     }
 
     /// # Errors
