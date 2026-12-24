@@ -3531,6 +3531,57 @@ mod vector_queue_tests {
     }
 
     #[test]
+    fn busy_preferred_compute_preserves_rotation_and_lane_bytes() {
+        let config = VectorMaintenanceRuntimeConfig::default();
+        let budgets = VectorMaintenanceBudgets::new(&config, None).expect("budgets");
+        let queue = SharedVectorMaintenanceQueue {
+            slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone()).expect("queue")),
+        };
+        let preferred = job(1, VectorMaintenanceKind::AnnBuild);
+        let identity = preferred.resource.identity().expect("identity");
+        let busy = budgets
+            .try_admit(&identity, VectorMaintenanceLane::Control)
+            .expect("hold resource");
+        // Put compaction first so the preferred kind must win over insertion order.
+        assert!(
+            queue
+                .push(job(2, VectorMaintenanceKind::Compaction))
+                .expect("enqueue compaction")
+        );
+        assert!(queue.push(preferred).expect("enqueue ANN build"));
+        let bytes = queue.slots.lock().compute_bytes;
+        let lane = VectorMaintenanceLane::Compute;
+        let mut unavailable = Vec::new();
+        assert!(queue.try_admit(lane, &mut unavailable).expect("busy").is_none());
+        {
+            let slots = queue.slots.lock();
+            assert_eq!(slots.next_compute, VectorMaintenanceKind::AnnBuild);
+            assert_eq!(slots.compute_bytes, bytes);
+            assert_eq!(slots.compute.len(), 2);
+        }
+
+        let (other, permit) = queue
+            .try_admit(lane, &mut unavailable)
+            .expect("admission")
+            .expect("ready compaction");
+        assert_eq!(other.target.kind(), Some(VectorMaintenanceKind::Compaction));
+        {
+            let slots = queue.slots.lock();
+            assert_eq!(slots.next_compute, VectorMaintenanceKind::TextBuild);
+            assert_eq!(slots.compute_bytes, bytes - other.bytes);
+        }
+        drop(permit);
+        drop(busy);
+        let (build, _permit) = queue
+            .try_admit(lane, &mut Vec::new())
+            .expect("admission")
+            .expect("unblocked build");
+        assert_eq!(build.target.kind(), Some(VectorMaintenanceKind::AnnBuild));
+        let slots = queue.slots.lock();
+        assert_eq!(slots.compute_bytes, slots.base_bytes);
+    }
+
+    #[test]
     fn busy_resource_preserves_history_before_orphan_gc() {
         let config = VectorMaintenanceRuntimeConfig::default();
         let budgets = VectorMaintenanceBudgets::new(&config, None).expect("budgets");
