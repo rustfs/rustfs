@@ -763,10 +763,10 @@ fn reservation_protocol_migration_noop(quota: &BucketQuota) -> QuotaProtocolMigr
         Some(reservation_protocol) if quota.uses_durable_reservations() => {
             QuotaProtocolMigration::AlreadyDurable { reservation_protocol }
         }
-        Some(_) => QuotaProtocolMigration::Skipped {
+        Some(_) if quota.has_unsupported_reservation_protocol() => QuotaProtocolMigration::Skipped {
             reason: QuotaMigrationSkipReason::UnsupportedReservationProtocol,
         },
-        None => QuotaProtocolMigration::NoQuota,
+        _ => QuotaProtocolMigration::NoQuota,
     }
 }
 
@@ -1573,6 +1573,113 @@ mod tests {
             .await;
         assert!(matches!(downgrade, Err(QuotaError::StorageError(StorageError::PreconditionFailed))));
         assert!(persisted_quota(&store, &bucket).await.uses_sharded_reservations());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_clear_retains_v2_and_prevents_downgrade_when_setting_a_new_limit() {
+        use super::super::QUOTA_RESERVATION_PROTOCOL_V1;
+
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let bucket = format!("quota-retain-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        let checker = QuotaChecker::new(Arc::clone(&sys));
+        checker
+            .migrate_reservation_protocol(&bucket)
+            .await
+            .expect("start with an active v2 quota");
+        let snapshot = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, false)
+            .await
+            .expect("read the revision from disk");
+        assert!(snapshot.config.uses_sharded_reservations());
+        let proof = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().expect("fleet proof");
+        let mut unlimited = snapshot.config;
+        unlimited.quota = None;
+        let data = unlimited.marshal_msg().expect("encode the unlimited quota");
+        update_quota_with_sys_if_incarnation_and_revision(
+            sys,
+            &bucket,
+            data,
+            snapshot.bucket_incarnation,
+            snapshot.quota_revision,
+            &proof,
+        )
+        .await
+        .expect("commit the conditional clear");
+        let current = persisted_quota(&store, &bucket).await;
+        assert_eq!(current.quota, None);
+        assert_eq!(current.reservation_protocol, Some(QUOTA_RESERVATION_PROTOCOL_V2));
+        assert_eq!(
+            checker
+                .migrate_reservation_protocol(&bucket)
+                .await
+                .expect("read unlimited state"),
+            QuotaProtocolMigration::NoQuota
+        );
+
+        let attempt = checker
+            .set_quota_limit_if_incarnation(
+                &bucket,
+                8192,
+                Some(QUOTA_RESERVATION_PROTOCOL_V1),
+                QUOTA_RESERVATION_PROTOCOL_V1,
+                snapshot.bucket_incarnation,
+                &proof,
+            )
+            .await;
+        assert!(matches!(attempt, Err(QuotaError::StorageError(StorageError::PreconditionFailed))));
+        assert_eq!(persisted_quota(&store, &bucket).await, current);
+
+        let (_, quota) = checker
+            .set_quota_limit_if_incarnation(
+                &bucket,
+                8192,
+                None,
+                QUOTA_RESERVATION_PROTOCOL_V1,
+                snapshot.bucket_incarnation,
+                &proof,
+            )
+            .await
+            .expect("restore the quota with its retained v2 protocol");
+        assert_eq!(quota.quota, Some(8192));
+        assert!(quota.uses_sharded_reservations());
+        assert_eq!(persisted_quota(&store, &bucket).await, quota);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn competing_quota_updates_commit_only_one_write_per_revision() {
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let bucket = format!("quota-competing-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        let snapshot = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, false)
+            .await
+            .expect("observe the shared revision");
+        let proof = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().expect("fleet proof");
+        let update = |limit| {
+            update_quota_with_sys_if_incarnation_and_revision(
+                Arc::clone(&sys),
+                &bucket,
+                BucketQuota::new(Some(limit)).marshal_msg().expect("encode candidate quota"),
+                snapshot.bucket_incarnation,
+                snapshot.quota_revision,
+                &proof,
+            )
+        };
+        let (left, right) = tokio::join!(update(8192), update(16384));
+        let (expected_limit, expected_revision) = match (left, right) {
+            (Ok(revision), Err(StorageError::PreconditionFailed)) => (8192, revision),
+            (Err(StorageError::PreconditionFailed), Ok(revision)) => (16384, revision),
+            verdicts => panic!("expected one success and one conflict: {verdicts:?}"),
+        };
+        let persisted = BucketQuotaSnapshot::read(store, &bucket, false)
+            .await
+            .expect("read winning quota");
+        assert_eq!(persisted.config.quota, Some(expected_limit));
+        assert_eq!(persisted.quota_revision, expected_revision);
+        assert_ne!(persisted.quota_revision, snapshot.quota_revision);
     }
 
     /// The first quota read through the instance's registered metadata

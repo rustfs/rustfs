@@ -6733,7 +6733,7 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                             "unsupported bucket quota reservation protocol".to_string(),
                         ));
                     }
-                    if quota.uses_durable_reservations() {
+                    if quota.reservation_protocol.is_some() {
                         let proof = crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
                             .await
                             .ok_or_else(|| {

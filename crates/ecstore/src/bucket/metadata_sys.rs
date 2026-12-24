@@ -1538,7 +1538,9 @@ async fn update_quota_if_incarnation_stamped(
     proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
     updated_at: Option<OffsetDateTime>,
 ) -> Result<OffsetDateTime> {
-    if BucketQuota::unmarshal(&data).is_ok_and(|quota| quota.uses_sharded_reservations()) {
+    if BucketQuota::unmarshal(&data)
+        .is_ok_and(|quota| quota.reservation_protocol == Some(super::quota::QUOTA_RESERVATION_PROTOCOL_V2))
+    {
         let _ = crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof().await;
     }
     let sys = get_bucket_metadata_sys()?;
@@ -4267,13 +4269,13 @@ impl BucketMetadataSys {
         let next = BucketQuota::unmarshal(data).map_err(Error::other)?;
         let previous = metadata.quota_config.as_ref();
 
-        if next.quota.is_some()
-            && previous.is_some_and(BucketQuota::uses_sharded_reservations)
-            && !next.uses_sharded_reservations()
-        {
+        let sharded_protocol = super::quota::QUOTA_RESERVATION_PROTOCOL_V2;
+        let was_sharded = previous.and_then(|quota| quota.reservation_protocol) == Some(sharded_protocol);
+        let selects_sharded = next.reservation_protocol == Some(sharded_protocol);
+        if was_sharded && (next.quota.is_some() || next.reservation_protocol.is_some()) && !selects_sharded {
             return Err(Error::PreconditionFailed);
         }
-        if next.uses_sharded_reservations() && !previous.is_some_and(BucketQuota::uses_sharded_reservations) {
+        if selects_sharded && !was_sharded {
             return crate::services::notification_sys::acquire_sharded_quota_activation()
                 .map(Some)
                 .ok_or_else(|| Error::NamespaceLockQuorumUnavailable {
