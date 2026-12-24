@@ -186,7 +186,7 @@ pub(crate) mod access_consumer {
         has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error, table_data_plane_content_mutation,
     };
     pub(crate) use super::super::authorization_actions::{
-        delete_object_authorize_action, versioned_read_action, versioned_tagging_action,
+        delete_object_authorize_action, versioned_acl_action, versioned_read_action, versioned_tagging_action,
     };
     pub(crate) use super::super::denial_audit::DenialAuditor;
     pub(crate) use super::super::helper::{AuditRequestView, DenialScope};

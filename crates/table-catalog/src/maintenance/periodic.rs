@@ -505,18 +505,17 @@ impl SharedVectorMaintenanceQueue {
         lane: VectorMaintenanceLane,
         unavailable: &mut Vec<VectorMaintenanceResourceV1>,
     ) -> TableCatalogStoreResult<Option<(VectorMaintenanceQueueSlot, VectorMaintenanceTaskPermit)>> {
-        // Keep the slot reserved until admission succeeds. Producers must not fill
-        // a slot that the scheduler is about to restore.
+        // Keep equal-priority work in order while a resource is busy. Moving
+        // HistoryGc to the tail can let OrphanGc run before it.
         let mut queue = self.slots.lock();
-        let Some(slot) = queue.pop_ready_excluding(lane, OffsetDateTime::now_utc(), unavailable) else {
+        let Some((index, slot)) = queue.ready_slot(lane, OffsetDateTime::now_utc(), unavailable) else {
             return Ok(None);
         };
         let resource = slot.target.resource.identity()?;
         match queue.budgets.try_admit(&resource, lane) {
-            Ok(permit) => Ok(Some((slot, permit))),
+            Ok(permit) => Ok(Some((queue.remove_ready(lane, index), permit))),
             Err(_) => {
                 unavailable.push(slot.target.resource.clone());
-                queue.restore(slot);
                 Ok(None)
             }
         }
@@ -764,20 +763,21 @@ impl VectorMaintenanceQueue {
 
     #[cfg(test)]
     fn pop_ready(&mut self, lane: VectorMaintenanceLane, now: OffsetDateTime) -> Option<VectorMaintenanceQueueSlot> {
-        self.pop_ready_excluding(lane, now, &[])
+        let (index, _) = self.ready_slot(lane, now, &[])?;
+        Some(self.remove_ready(lane, index))
     }
 
-    fn pop_ready_excluding(
-        &mut self,
+    fn ready_slot(
+        &self,
         lane: VectorMaintenanceLane,
         now: OffsetDateTime,
         unavailable: &[VectorMaintenanceResourceV1],
-    ) -> Option<VectorMaintenanceQueueSlot> {
-        let (items, used) = match lane {
-            VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
-            VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
+    ) -> Option<(usize, &VectorMaintenanceQueueSlot)> {
+        let items = match lane {
+            VectorMaintenanceLane::Compute => &self.compute,
+            VectorMaintenanceLane::Control => &self.control,
         };
-        let index = items
+        items
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.target.ready(now) && !unavailable.contains(&slot.target.resource))
@@ -785,7 +785,13 @@ impl VectorMaintenanceQueue {
                 VectorMaintenanceLane::Compute => u8::from(slot.target.kind() != Some(self.next_compute)),
                 VectorMaintenanceLane::Control => slot.target.priority(),
             })
-            .map(|(index, _)| index)?;
+    }
+
+    fn remove_ready(&mut self, lane: VectorMaintenanceLane, index: usize) -> VectorMaintenanceQueueSlot {
+        let (items, used) = match lane {
+            VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
+            VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
+        };
         let slot = items.remove(index);
         *used -= slot.bytes;
         if lane == VectorMaintenanceLane::Compute {
@@ -796,18 +802,7 @@ impl VectorMaintenanceQueue {
             };
         }
         self.publish_lane_backlog(lane);
-        Some(slot)
-    }
-
-    fn restore(&mut self, slot: VectorMaintenanceQueueSlot) {
-        let target_lane = slot.target.lane();
-        let (lane, used) = match target_lane {
-            VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
-            VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
-        };
-        *used += slot.bytes;
-        lane.push(slot);
-        self.publish_lane_backlog(target_lane);
+        slot
     }
 
     fn earliest_due(&self, include_overdue: bool) -> Option<OffsetDateTime> {
@@ -3532,6 +3527,97 @@ mod vector_queue_tests {
         };
         assert!(matches!(next(), VectorMaintenanceQueuedAction::TextBuild((id, 1)) if id == build));
         assert!(matches!(next(), VectorMaintenanceQueuedAction::TextBuild((id, 0)) if id == other));
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn busy_preferred_compute_preserves_rotation_and_lane_bytes() {
+        let config = VectorMaintenanceRuntimeConfig::default();
+        let budgets = VectorMaintenanceBudgets::new(&config, None).expect("budgets");
+        let queue = SharedVectorMaintenanceQueue {
+            slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone()).expect("queue")),
+        };
+        let preferred = job(1, VectorMaintenanceKind::AnnBuild);
+        let identity = preferred.resource.identity().expect("identity");
+        let busy = budgets
+            .try_admit(&identity, VectorMaintenanceLane::Control)
+            .expect("hold resource");
+        // Put compaction first so the preferred kind must win over insertion order.
+        assert!(
+            queue
+                .push(job(2, VectorMaintenanceKind::Compaction))
+                .expect("enqueue compaction")
+        );
+        assert!(queue.push(preferred).expect("enqueue ANN build"));
+        let bytes = queue.slots.lock().compute_bytes;
+        let lane = VectorMaintenanceLane::Compute;
+        let mut unavailable = Vec::new();
+        assert!(queue.try_admit(lane, &mut unavailable).expect("busy").is_none());
+        {
+            let slots = queue.slots.lock();
+            assert_eq!(slots.next_compute, VectorMaintenanceKind::AnnBuild);
+            assert_eq!(slots.compute_bytes, bytes);
+            assert_eq!(slots.compute.len(), 2);
+        }
+
+        let (other, permit) = queue
+            .try_admit(lane, &mut unavailable)
+            .expect("admission")
+            .expect("ready compaction");
+        assert_eq!(other.target.kind(), Some(VectorMaintenanceKind::Compaction));
+        {
+            let slots = queue.slots.lock();
+            assert_eq!(slots.next_compute, VectorMaintenanceKind::TextBuild);
+            assert_eq!(slots.compute_bytes, bytes - other.bytes);
+        }
+        drop(permit);
+        drop(busy);
+        let (build, _permit) = queue
+            .try_admit(lane, &mut Vec::new())
+            .expect("admission")
+            .expect("unblocked build");
+        assert_eq!(build.target.kind(), Some(VectorMaintenanceKind::AnnBuild));
+        let slots = queue.slots.lock();
+        assert_eq!(slots.compute_bytes, slots.base_bytes);
+    }
+
+    #[test]
+    fn busy_resource_preserves_history_before_orphan_gc() {
+        let config = VectorMaintenanceRuntimeConfig::default();
+        let budgets = VectorMaintenanceBudgets::new(&config, None).expect("budgets");
+        let queue = SharedVectorMaintenanceQueue {
+            slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone()).expect("queue")),
+        };
+        let lane = VectorMaintenanceLane::Control;
+        let history = job(1, VectorMaintenanceKind::HistoryGc);
+        let identity = history.resource.identity().expect("identity");
+        let mut orphan = job(2, VectorMaintenanceKind::OrphanGc);
+        orphan.resource = history.resource.clone();
+        let busy = budgets
+            .try_admit(&identity, VectorMaintenanceLane::Compute)
+            .expect("hold resource");
+        for target in [history, orphan, job(3, VectorMaintenanceKind::HistoryGc)] {
+            assert!(queue.push(target).expect("enqueue"));
+        }
+
+        let mut unavailable = Vec::new();
+        assert!(queue.try_admit(lane, &mut unavailable).expect("busy").is_none());
+        assert_eq!(queue.len(), 3);
+        let (other, permit) = queue
+            .try_admit(lane, &mut unavailable)
+            .expect("admission")
+            .expect("independent work");
+        assert_eq!(other.target.resource, resource(uuid::Uuid::from_u128(3)));
+        drop(permit);
+        drop(busy);
+
+        for kind in [VectorMaintenanceKind::HistoryGc, VectorMaintenanceKind::OrphanGc] {
+            let (slot, _permit) = queue
+                .try_admit(lane, &mut Vec::new())
+                .expect("admission")
+                .expect("queued work");
+            assert_eq!(slot.target.kind(), Some(kind));
+        }
         assert_eq!(queue.len(), 0);
     }
 

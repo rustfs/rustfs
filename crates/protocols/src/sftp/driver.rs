@@ -946,10 +946,16 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
             .await?;
         let content_length = head.content_length.unwrap_or(0).max(0) as u64;
 
+        // Authorize every mutation before the copy starts so a missing
+        // destination write or source delete grant cannot leave a partial
+        // rename behind.
+        self.authorize(&S3Action::CopyObject, &dst_bucket, Some(&dst_object)).await?;
+        self.authorize(&S3Action::DeleteObject, &src_bucket, Some(&src_object))
+            .await?;
+
         // Copy branch. Single-shot CopyObject for anything up to 5 GiB.
         // Multipart UploadPartCopy above that.
         if content_length <= S3_COPY_OBJECT_MAX_SIZE {
-            self.authorize(&S3Action::CopyObject, &dst_bucket, Some(&dst_object)).await?;
             let input = CopyObjectInput::builder(copy_source_value(&src_bucket, &src_object))
                 .bucket(BucketName::new(dst_bucket.clone()).map_err(|e| s3_error_to_sftp("build_copy_object", e))?)
                 .key(ObjectKey::new(dst_object.clone()).map_err(|e| s3_error_to_sftp("build_copy_object", e))?)
@@ -964,8 +970,6 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
         // Remove the original. If this fails the copy already landed at
         // the destination. The client receives Failure and can retry the
         // delete separately.
-        self.authorize(&S3Action::DeleteObject, &src_bucket, Some(&src_object))
-            .await?;
         self.run_backend("delete_object", self.storage.delete_object(&src_bucket, &src_object, self.credentials()))
             .await?;
 
@@ -1252,6 +1256,27 @@ mod tests {
         let err = <SftpDriver<DummyBackend> as Handler>::unimplemented(&driver);
 
         assert!(matches!(StatusCode::from(err), StatusCode::OpUnsupported));
+    }
+
+    #[tokio::test]
+    async fn rename_denies_missing_source_delete_before_copying() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_object_ok(10, None);
+        let mut driver = build_driver(backend.clone(), TEST_PART_SIZE);
+
+        let result = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::DeleteObject),
+            driver.rename(1, "/bucket/source".to_string(), "/bucket/destination".to_string()),
+        )
+        .await;
+
+        let error = result.expect_err("rename must fail when source delete is denied");
+        assert!(matches!(StatusCode::from(error), StatusCode::PermissionDenied));
+        assert_eq!(backend.head_object_calls().len(), 1);
+        assert!(
+            backend.delete_object_calls().is_empty(),
+            "denied source delete must not reach the backend"
+        );
     }
 
     #[tokio::test]
