@@ -4409,4 +4409,346 @@ mod vector_queue_tests {
             );
         });
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn claim_finalized_superseded_retry_scheduled_job_records_no_work_succeeded_diagnostic() {
+        use crate::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
+        use crate::vector_observability::VectorDiagnostics;
+
+        struct HookObserver {
+            finished: parking_lot::Mutex<Vec<(VectorMaintenanceKind, VectorMaintenanceJobState)>>,
+        }
+        #[async_trait::async_trait]
+        impl<B: TableCatalogObjectBackend> VectorMaintenanceExecutor<B> for HookObserver {
+            async fn recover_native(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+            async fn execute(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
+                panic!("superseded RetryScheduled job must finalize on claim without entering execute()");
+            }
+            async fn prepare(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenancePreparationAction,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+            fn on_job_finished(
+                &self,
+                _: &VectorMaintenanceResourceV1,
+                kind: VectorMaintenanceKind,
+                state: VectorMaintenanceJobState,
+            ) {
+                self.finished.lock().push((kind, state));
+            }
+        }
+
+        struct AllowAllSource;
+        #[async_trait::async_trait]
+        impl VectorMaintenanceSource for AllowAllSource {
+            async fn check_admission(&self, _: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
+                Ok(())
+            }
+            async fn authorize_preparation(
+                &self,
+                _: &VectorMaintenanceExecutionIdentityV1,
+                _: &VectorMaintenanceResourceV1,
+            ) -> TableCatalogStoreResult<()> {
+                Ok(())
+            }
+            async fn next_targets(
+                &self,
+                _: Option<&VectorMaintenanceDiscoveryCursor>,
+                _: NonZeroUsize,
+                _: &VectorMaintenanceDiscoveryBudget,
+            ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+                Ok(VectorMaintenanceTargetPage {
+                    targets: vec![],
+                    failures: vec![],
+                    next_cursor: None,
+                })
+            }
+        }
+
+        run_native_vector_delete_test("vector-claim-finalized-diagnostic", || async {
+            let (store, entry, _fixture) = native_vector_index_fixture().await;
+            let entry = VectorCatalogEntry::from_entry(entry).unwrap();
+            let res_id = entry.head().resource_identity().clone();
+            let entry = store
+                .enroll_vector_maintenance(
+                    &entry,
+                    crate::vector_maintenance_enroll_commit_id(&res_id, &VectorMaintenanceHeadV1::from_entry(&entry).unwrap())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let base_head = VectorMaintenanceHeadV1::from_entry(&entry).unwrap();
+            let resource = VectorMaintenanceResourceV1::try_new(&res_id, entry.head().namespace(), entry.head().name()).unwrap();
+            let policy = crate::VectorMaintenancePolicyV1::try_new(120, 30, 3, 300, 300).unwrap();
+
+            let ann_spec = VectorMaintenanceJobSpec::from_semantic(
+                VectorMaintenanceSemanticSpec::try_new(
+                    resource.clone(),
+                    VectorMaintenanceKind::AnnBuild,
+                    VectorMaintenanceOrigin::Periodic,
+                    VectorMaintenanceInputV1::try_new(Some(base_head.clone()), None, None).unwrap(),
+                    execution_identity(),
+                    None,
+                    policy.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let ann_job_id = ann_spec.job_id();
+            let created = store.create_vector_maintenance_job(ann_spec).await.unwrap();
+            let observed = store
+                .read_vector_maintenance_resource(&res_id, entry.head().namespace(), entry.head().name())
+                .await
+                .unwrap();
+            let worker = VectorMaintenanceWorker::try_new("claim-worker".into(), Uuid::new_v4(), execution_identity()).unwrap();
+            let VectorMaintenanceClaimOutcome::Acquired(ann_work) = store
+                .claim_vector_maintenance_job(
+                    &res_id,
+                    ann_job_id,
+                    crate::VectorMaintenanceClaimCondition::from_snapshot(&created, observed),
+                    worker.clone(),
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected initial claim acquisition");
+            };
+            let ann_guard = store.begin_vector_maintenance_dispatch(ann_work.lease()).await.unwrap();
+            let unresolved = store
+                .finish_vector_maintenance_job(
+                    &ann_guard,
+                    *ann_work.snapshot().job().revision(),
+                    VectorMaintenanceExecutionOutcome::Unknown {
+                        reason: VectorMaintenanceFailureCode::Conflict,
+                    },
+                )
+                .await
+                .unwrap();
+            drop(ann_guard);
+
+            let orig_src = store
+                .copy_vector_maintenance_source(&res_id, unresolved.observed_object())
+                .await
+                .unwrap();
+            let rec_spec = VectorMaintenanceJobSpec::from_semantic(
+                VectorMaintenanceSemanticSpec::try_new(
+                    resource.clone(),
+                    VectorMaintenanceKind::CommitRecovery,
+                    VectorMaintenanceOrigin::Recovery,
+                    VectorMaintenanceInputV1::try_new(
+                        None,
+                        Some(
+                            crate::VectorMaintenanceSourceV1::try_new(
+                                crate::VectorMaintenanceSourceKind::MaintenanceJob,
+                                (&orig_src).into(),
+                            )
+                            .unwrap(),
+                        ),
+                        None,
+                    )
+                    .unwrap(),
+                    execution_identity(),
+                    None,
+                    policy,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let rec_id = rec_spec.job_id();
+            let rec_created = store.create_vector_maintenance_job(rec_spec).await.unwrap();
+            let rec_obs = store
+                .read_vector_maintenance_resource(&res_id, entry.head().namespace(), entry.head().name())
+                .await
+                .unwrap();
+            let VectorMaintenanceClaimOutcome::Acquired(rec_work) = store
+                .claim_vector_maintenance_job(
+                    &res_id,
+                    rec_id,
+                    crate::VectorMaintenanceClaimCondition::from_snapshot(&rec_created, rec_obs),
+                    worker.clone(),
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected CommitRecovery claim acquisition");
+            };
+            let rec_guard = store.begin_vector_maintenance_dispatch(rec_work.lease()).await.unwrap();
+            let stage_id = crate::vector_maintenance_stage_commit_id(ann_job_id, 1, "ann-build").unwrap();
+            let not_prepared = crate::VectorMaintenanceStageResultV1::try_new(
+                "ann-build".into(),
+                stage_id.clone(),
+                Some(base_head),
+                None,
+                crate::VectorMaintenanceStageOutcome::NotPrepared,
+                None,
+            )
+            .unwrap();
+            let completion =
+                crate::VectorMaintenanceOwnedCompletion::try_from_completed_operations(ann_work.lease(), Vec::new(), Vec::new())
+                    .unwrap();
+            let evidence = crate::PreparedVectorMaintenanceRecovery::try_from_verified_parts(
+                orig_src,
+                rec_work.lease().clone(),
+                vec![not_prepared],
+                completion,
+            )
+            .unwrap()
+            .with_absent_candidates(vec![
+                crate::VectorMaintenanceAbsentStageCandidate::try_new(
+                    "ann-build".into(),
+                    crate::CatalogObjectKey::try_new(format!(
+                        "{}_versions/{}/2.manifest",
+                        res_id.dataset_prefix(),
+                        stage_id.as_str()
+                    ))
+                    .unwrap(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+            let retry_scheduled = store
+                .recover_vector_maintenance_job(&rec_guard, &unresolved, evidence)
+                .await
+                .unwrap();
+            assert_eq!(*retry_scheduled.job().state(), VectorMaintenanceJobState::RetryScheduled);
+            let completed_ref = store
+                .read_vector_maintenance_completed_original_with_guard(&rec_guard)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .finish_vector_maintenance_job(
+                    &rec_guard,
+                    *rec_work.snapshot().job().revision(),
+                    VectorMaintenanceExecutionOutcome::Completed {
+                        result: Box::new(
+                            crate::VectorMaintenanceResultV1::try_for_work(
+                                &rec_work,
+                                crate::VectorMaintenanceResultEffect::Recovered,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                vec![(&completed_ref).into()],
+                                None,
+                            )
+                            .unwrap(),
+                        ),
+                    },
+                )
+                .await
+                .unwrap();
+            drop(rec_guard);
+
+            // Delete the index so `base_head` is superseded before `next_retry_at` (300s).
+            let (del_guard, cur_entry) = store
+                .begin_vector_operation(res_id.vector_bucket().unwrap(), entry.head().namespace(), entry.head().name())
+                .await
+                .unwrap();
+            store
+                .delete_vector_index_with_guard(
+                    &del_guard,
+                    &cur_entry,
+                    crate::CatalogCommitId::try_new(Uuid::new_v4().to_string()).unwrap(),
+                )
+                .await
+                .unwrap();
+            drop(del_guard);
+
+            let diagnostics = Arc::new(VectorDiagnostics::default());
+            let config = VectorMaintenanceRuntimeConfig {
+                diagnostics: Some(diagnostics.clone()),
+                ..enabled_config()
+            };
+            let budgets = VectorMaintenanceBudgets::new(&config, None).unwrap();
+            let observer = Arc::new(HookObserver {
+                finished: parking_lot::Mutex::new(Vec::new()),
+            });
+
+            // 1. First worker call transitions `RetryScheduled -> Succeeded` on claim:
+            //    must record `NoWork` + `durable_state = Some(Succeeded)` and fire `on_job_finished`.
+            let ctrl_1 = VectorMaintenanceControl::new(
+                CancellationToken::new(),
+                Instant::now() + StdDuration::from_secs(60),
+                budgets.clone(),
+            )
+            .with_diagnostics(diagnostics.clone())
+            .with_expected_kind(VectorMaintenanceKind::AnnBuild);
+            let res_1 = execute_vector_maintenance_job(
+                store.clone(),
+                resource.clone(),
+                ann_job_id,
+                worker.clone(),
+                VectorMaintenanceExecutionContext {
+                    identity: execution_identity(),
+                    source: Arc::new(AllowAllSource),
+                    executor: observer.clone(),
+                },
+                ctrl_1,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                res_1,
+                VectorMaintenanceWorkerResult::Replay(VectorMaintenanceJobState::Succeeded)
+            ));
+            assert_eq!(
+                *observer.finished.lock(),
+                vec![(VectorMaintenanceKind::AnnBuild, VectorMaintenanceJobState::Succeeded)]
+            );
+            let rec_1 = diagnostics.snapshot().maintenance.last().cloned().unwrap();
+            assert_eq!(rec_1.job_id, Some(ann_job_id));
+            assert_eq!(rec_1.attempt, Some(1));
+            assert_eq!(rec_1.outcome, VectorMaintenanceTaskOutcome::NoWork);
+            assert_eq!(rec_1.durable_state, Some(VectorMaintenanceJobState::Succeeded));
+            assert_eq!(rec_1.failure_code, None);
+
+            // 2. Subsequent duplicate execution on the already-terminal `Succeeded` job must record
+            //    `Skipped` + `durable_state = None` and must not re-fire `on_job_finished`.
+            let ctrl_2 =
+                VectorMaintenanceControl::new(CancellationToken::new(), Instant::now() + StdDuration::from_secs(60), budgets)
+                    .with_diagnostics(diagnostics.clone())
+                    .with_expected_kind(VectorMaintenanceKind::AnnBuild);
+            let res_2 = execute_vector_maintenance_job(
+                store,
+                resource,
+                ann_job_id,
+                worker,
+                VectorMaintenanceExecutionContext {
+                    identity: execution_identity(),
+                    source: Arc::new(AllowAllSource),
+                    executor: observer.clone(),
+                },
+                ctrl_2,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                res_2,
+                VectorMaintenanceWorkerResult::Skipped(crate::VectorMaintenanceNotEligible::Terminal)
+            ));
+            assert_eq!(observer.finished.lock().len(), 1);
+            let rec_2 = diagnostics.snapshot().maintenance.last().cloned().unwrap();
+            assert_eq!(rec_2.outcome, VectorMaintenanceTaskOutcome::Skipped);
+            assert_eq!(rec_2.durable_state, None);
+        });
+    }
 }

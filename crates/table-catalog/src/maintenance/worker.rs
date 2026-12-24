@@ -980,7 +980,6 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
         let mut can_retry = initial_kind == Some(VectorMaintenanceKind::TextBuild);
         let mut observed_no_work = false;
         let mut durable_state: Option<VectorMaintenanceJobState> = None;
-        let mut claim_finalized_state: Option<VectorMaintenanceJobState> = None;
         let mut durable_failure: Option<VectorMaintenanceFailureCode> = None;
         let mut unknown_reason: Option<VectorMaintenanceFailureCode> = None;
         let VectorMaintenanceExecutionContext {
@@ -1044,7 +1043,27 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
                 Ok(VectorMaintenanceClaimOutcome::Replay(snapshot)) => {
                     let replayed_state = *snapshot.job().state();
                     if pre_claim_state != replayed_state {
-                        claim_finalized_state = Some(replayed_state);
+                        durable_state = Some(replayed_state);
+                        durable_failure = *snapshot.job().failure();
+                        let base_gen = snapshot.job().input().base_head().as_ref().map(|head| *head.generation());
+                        control.bind_claimed_job(
+                            *snapshot.job().job_id(),
+                            *snapshot.job().attempt(),
+                            snapshot.job().is_retry_attempt(),
+                            base_gen,
+                        );
+                        observed_no_work = if pre_claim_state == VectorMaintenanceJobState::RetryScheduled
+                            && replayed_state == VectorMaintenanceJobState::Succeeded
+                        {
+                            true
+                        } else {
+                            store
+                                .read_vector_maintenance_job_result(snapshot.job())
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|res| res.effect == VectorMaintenanceResultEffect::NoWork)
+                        };
                     }
                     return Ok(VectorMaintenanceWorkerResult::Replay(replayed_state));
                 }
@@ -1296,7 +1315,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             failure_code,
         );
         let _ = executor;
-        (result, executed_kind.zip(durable_state.or(claim_finalized_state)))
+        (result, executed_kind.zip(durable_state))
     })
 }
 

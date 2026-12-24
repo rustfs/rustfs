@@ -568,6 +568,20 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             Ok(object)
         })
     }
+
+    pub(crate) fn read_vector_maintenance_job_result<'a>(
+        &'a self,
+        job: &'a VectorMaintenanceJobV1,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorMaintenanceResultV1>>> {
+        Box::pin(async move {
+            let Some(result_ref) = job.result_ref() else {
+                return Ok(None);
+            };
+            let exact = CatalogMetadataRef::try_from(result_ref)?;
+            let object = self.maintenance_read_ref(&exact).await?;
+            decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&object.data).map(Some)
+        })
+    }
     fn maintenance_read_job<'a>(
         &'a self,
         resource: &'a CatalogResourceIdentity,
@@ -2739,7 +2753,13 @@ pub fn list_vector_maintenance_buckets<'a, B: TableCatalogObjectBackend>(
         }
         let scan_limit = NonZeroUsize::new(limit.get().max(128)).ok_or_else(|| maintenance_error("invalid scan limit"))?;
         let page = backend
-            .list_catalog_objects_page(RUSTFS_META_BUCKET, &prefix, after.as_deref(), scan_limit)
+            .list_catalog_identifier_tree_leaves_page(
+                RUSTFS_META_BUCKET,
+                &prefix,
+                TABLE_BUCKET_ENTRY_FILE,
+                after.as_deref(),
+                scan_limit,
+            )
             .await?;
         validate_maintenance_page(&page, &prefix, after.as_deref(), scan_limit.get())?;
         let mut stopped_early = false;
@@ -2849,10 +2869,24 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 });
             }
             let scan_limit = NonZeroUsize::new(limit.get().max(128)).ok_or_else(|| maintenance_error("invalid scan limit"))?;
-            let page = self
-                .backend
-                .list_catalog_objects_page(self.catalog_bucket(), &prefix, after.as_deref(), scan_limit)
-                .await?;
+            let page = match phase {
+                VectorMaintenanceResourceDiscoveryPhase::DeleteIntents => {
+                    self.backend
+                        .list_catalog_identifier_tree_leaves_page(
+                            self.catalog_bucket(),
+                            &prefix,
+                            "delete-intent.json",
+                            after.as_deref(),
+                            scan_limit,
+                        )
+                        .await?
+                }
+                VectorMaintenanceResourceDiscoveryPhase::Entries | VectorMaintenanceResourceDiscoveryPhase::CreateIntents => {
+                    self.backend
+                        .list_catalog_objects_page(self.catalog_bucket(), &prefix, after.as_deref(), scan_limit)
+                        .await?
+                }
+            };
             validate_maintenance_page(&page, &prefix, after.as_deref(), scan_limit.get())?;
             let mut stopped_early = false;
             for object in page.objects {

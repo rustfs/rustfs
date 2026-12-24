@@ -1626,7 +1626,7 @@ fn object_maintenance_recovers_partial_compaction_without_repeating_reservation(
             .unwrap();
         let recovery_spec = VectorMaintenanceJobSpec::from_semantic(
             VectorMaintenanceSemanticSpec::try_new(
-                resource_record,
+                resource_record.clone(),
                 VectorMaintenanceKind::CommitRecovery,
                 VectorMaintenanceOrigin::Recovery,
                 VectorMaintenanceInputV1::try_new(
@@ -3487,6 +3487,33 @@ fn superseded_retry_scheduled_optimization_job_resolves_to_succeeded_before_back
             )
             .await
             .expect("enroll vector maintenance");
+        let bucket_budget = VectorMaintenanceDiscoveryBudget::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            std::num::NonZeroUsize::new(256).expect("bucket discovery budget"),
+        );
+        let mut discovered_buckets = Vec::new();
+        let mut bucket_cursor = None;
+        loop {
+            let (page, next) = list_vector_maintenance_buckets(
+                &store.backend,
+                bucket_cursor.as_ref(),
+                std::num::NonZeroU16::new(32).expect("bucket page limit"),
+                &bucket_budget,
+            )
+            .await
+            .expect("list vector maintenance buckets via identifier-tree leaf scan")
+            .into_parts();
+            discovered_buckets.extend(page);
+            match next {
+                Some(cursor) => bucket_cursor = Some(cursor),
+                None => break,
+            }
+        }
+        assert!(
+            discovered_buckets.contains(resource.vector_bucket().expect("vector bucket")),
+            "identifier-tree leaf scan must discover the enrolled vector bucket"
+        );
         let base_head = VectorMaintenanceHeadV1::from_entry(&entry).expect("enrolled v4 head");
         let resource_record = VectorMaintenanceResourceV1::try_new(&resource, entry.head().namespace(), entry.head().name())
             .expect("maintenance resource record");
@@ -3532,7 +3559,7 @@ fn superseded_retry_scheduled_optimization_job_resolves_to_succeeded_before_back
             .expect("copy unresolved ann source");
         let recovery_spec = VectorMaintenanceJobSpec::from_semantic(
             VectorMaintenanceSemanticSpec::try_new(
-                resource_record,
+                resource_record.clone(),
                 VectorMaintenanceKind::CommitRecovery,
                 VectorMaintenanceOrigin::Recovery,
                 VectorMaintenanceInputV1::try_new(
@@ -3665,6 +3692,13 @@ fn superseded_retry_scheduled_optimization_job_resolves_to_succeeded_before_back
             .read_vector_maintenance_resource(&resource, entry.head().namespace(), entry.head().name())
             .await
             .expect("read deleted resource");
+        assert!(
+            store
+                .vector_deleted_resource_has_due_retirement_work(&resource_record, false, OffsetDateTime::now_utc())
+                .await
+                .expect("check deleted resource due work before claim"),
+            "superseded RetryScheduled optimization job on a deleted resource must report due retirement work before next_retry_at"
+        );
         let VectorMaintenanceClaimOutcome::Replay(finished) = store
             .claim_vector_maintenance_job(
                 &resource,

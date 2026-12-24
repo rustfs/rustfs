@@ -3519,6 +3519,15 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                     "superseded RetryScheduled optimization job must resolve to Succeeded even during active TextBuild"
                 );
                 assert!(resolved_superseded_ann.job().result_ref().is_some());
+                assert!(
+                    diagnostics.snapshot().maintenance.iter().any(|rec| {
+                        rec.job_id == Some(conflict_ann_id)
+                            && rec.task_kind == crate::table_catalog::VectorMaintenanceTaskType::AnnBuild
+                            && rec.outcome == VectorMaintenanceTaskOutcome::NoWork
+                            && rec.durable_state == Some(VectorMaintenanceJobState::Succeeded)
+                    }),
+                    "claim-finalized superseded RetryScheduled optimization job must record NoWork + Succeeded diagnostic"
+                );
                 timeout(Duration::from_secs(1), retirement_wakeup)
                     .await
                     .expect("finalizing superseded RetryScheduled optimization job on claim must notify bucket retirement");
