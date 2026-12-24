@@ -118,6 +118,7 @@ pub(crate) mod contract {
     }
 }
 
+pub(crate) use rustfs_ecstore::api::object::CurrentObjectSnapshot;
 pub(crate) type StorageDeletedObject = contract::object::DeletedObject;
 pub(crate) type StorageObjectInfo = super::ObjectInfo;
 pub(crate) type StorageObjectLockDeleteOptions = contract::object::ObjectLockDeleteOptions;
