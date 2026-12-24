@@ -49,7 +49,18 @@ assert_setting SystemCallFilter "@system-service"
 assert_setting SystemCallErrorNumber EPERM
 assert_setting UMask 0077
 assert_setting KeyringMode private
-assert_setting ReadWritePaths "/data/rustfs /var/lib/rustfs /var/log/rustfs /etc/default/rustfs"
+data_root=/data/rustfs
+state_root=/var/lib/rustfs
+assert_setting ReadWritePaths "$data_root $state_root /var/log/rustfs /etc/default/rustfs"
+
+# A relative volume would resolve under the read-only WorkingDirectory.
+example="$repo_root/deploy/config/rustfs.env"
+volumes=$(grep '^RUSTFS_VOLUMES=' "$example" || true)
+[[ "$volumes" == "RUSTFS_VOLUMES=\"$data_root/vol{1...4}\"" ]] ||
+  fail "expected the four example volumes under the writable $data_root"
+queue_root=$(grep '^RUSTFS_TARGET_STORE_DIR=' "$example" || true)
+[[ "$queue_root" == "RUSTFS_TARGET_STORE_DIR=$state_root" ]] ||
+  fail "expected example queues under the writable $state_root"
 
 if command -v systemd-analyze >/dev/null 2>&1; then
   if ! output=$(systemd-analyze security --offline=yes --threshold=50 --no-pager "$unit_file" 2>&1); then
