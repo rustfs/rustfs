@@ -48,17 +48,35 @@ TimeoutStopSec=45s
 
 # security settings
 NoNewPrivileges=true
-ProtectSystem=full
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
+PrivateMounts=true
+PrivateUsers=true
 ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictSUIDSGID=true
+ProtectProc=invisible
+# ProcSubset=pid is intentionally not set: RustFS reads /proc/mounts, /proc/meminfo and /proc/net/tcp.
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
 RestrictRealtime=true
-ReadWritePaths=/data/rustfs /var/log/rustfs /etc/default/rustfs
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+KeyringMode=private
+# /etc/default/rustfs stays writable for direct config hot-reload; the rest of /etc is read-only.
+ReadWritePaths=/data/rustfs /var/lib/rustfs /var/log/rustfs /etc/default/rustfs
 
 [Install]
 WantedBy=multi-user.target
