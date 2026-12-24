@@ -121,7 +121,14 @@ impl Operation for ListServiceAccountsV5Handler {
             .into_iter()
             .map(|account| Ok((account.access_key.clone(), Summary::try_from(account)?)))
             .collect::<S3Result<BTreeMap<_, _>>>()?;
-        let (service_accounts, next_page_token) = page.select(&req, "ListServiceAccounts", &parent, rows)?;
+        let (service_accounts, next_page_token) =
+            page.select_searching(&req, "ListServiceAccounts", &parent, rows, |account, term| {
+                let term = term.to_lowercase();
+                [&account.display_name, &account.description]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| value.to_lowercase().contains(&term))
+            })?;
         owned_json_response(
             StatusCode::OK,
             &ListResponse {

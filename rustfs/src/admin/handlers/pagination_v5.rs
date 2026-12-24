@@ -208,10 +208,21 @@ impl DirectoryPage {
         req: &AdminRequest,
         method: &'static str,
         projection: &impl Serialize,
+        rows: BTreeMap<String, T>,
+    ) -> S3Result<(Vec<T>, Option<String>)> {
+        self.select_searching(req, method, projection, rows, |_, _| false)
+    }
+
+    pub(super) fn select_searching<T: Serialize>(
+        &self,
+        req: &AdminRequest,
+        method: &'static str,
+        projection: &impl Serialize,
         mut rows: BTreeMap<String, T>,
+        matches_text: impl Fn(&T, &str) -> bool,
     ) -> S3Result<(Vec<T>, Option<String>)> {
         if let Some(filter) = &self.filter {
-            rows.retain(|key, _| filter.matches(key));
+            rows.retain(|key, row| filter.matches(key) || matches!(filter, Filter::Contains(term) if matches_text(row, term)));
         }
         // Bind a position to the visible projection. A change to the matching
         // directory invalidates it, but changing page size remains safe.

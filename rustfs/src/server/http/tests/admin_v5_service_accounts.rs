@@ -35,6 +35,7 @@ fn admin_v5_service_accounts_keep_owner_delegation_and_pagination_scoped() {
                         access_key: id.into(),
                         secret_key: "fixture-service-secret".into(),
                         name: Some(id.into()),
+                        description: (id == "sa-read-second").then(|| "Nightly backup".into()),
                         session_policy: restriction,
                         ..Default::default()
                     },
@@ -60,6 +61,8 @@ fn admin_v5_service_accounts_keep_owner_delegation_and_pagination_scoped() {
         let second = v5_json(get(OWNER, LIST, &continuation).await, StatusCode::OK);
         assert_eq!(second["serviceAccounts"][0]["accessKey"], "sa-read-second");
         assert!(second.get("nextPageToken").is_none());
+        let filtered = v5_json(get(OWNER, LIST, "filter=name%20%3A%20%22Nightly%20backup%22").await, StatusCode::OK);
+        assert_eq!(filtered["serviceAccounts"], second["serviceAccounts"]);
         let parent = "parent=users%2Finfo-no-policy";
         let other = "parent=users%2Finfo-allowed";
         v5_json(get(OWNER, LIST, other).await, StatusCode::FORBIDDEN);

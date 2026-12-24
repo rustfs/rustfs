@@ -745,7 +745,7 @@
             {
               "name": "filter",
               "in": "query",
-              "description": "Use name = \"serviceAccounts/<accessKey>\" or name : \"text\" on an access key.",
+              "description": "An exact name matches the resource name. The name : \"text\" filter also searches the display name and description.",
               "schema": {
                 "type": "string"
               }
