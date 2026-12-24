@@ -6114,13 +6114,14 @@ mod tests {
             if FINISHED.contains(&index) {
                 continue;
             }
-            let prefix = disk
-                .as_ref()
-                .expect("disk")
-                .path()
-                .join(RUSTFS_META_BUCKET)
-                .join(BUCKET_META_PREFIX)
-                .join(DELETED_BUCKET);
+            let Some(crate::disk::Disk::Local(local)) = disk.as_deref() else {
+                panic!("local fixture required");
+            };
+            // Linux renames through the mount lease, so the plain drive path never matches.
+            let prefix = local
+                .get_disk()
+                .get_object_path_for_io(RUSTFS_META_BUCKET, &format!("{BUCKET_META_PREFIX}/{DELETED_BUCKET}"))
+                .expect("prefix path");
             let (release, released) = std::sync::mpsc::channel::<()>();
             let arrived_tx = arrived_tx.clone();
             hooks.push(install_at(Stage::Rename, &prefix, move || {
