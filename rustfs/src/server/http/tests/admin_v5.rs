@@ -168,18 +168,22 @@ fn legacy_mfa_mutations_reach_their_handlers_and_enforce_explicit_deny() {
                 )
             };
 
+            let empty = signed_body_request(Method::POST, ENROLL, "", READER, USER_SECRET, Bytes::new());
+            let (status, _, body) = answer(edge.clone(), empty).await;
+            assert_eq!(status, StatusCode::OK, "empty enrollment: {:?}", refusal(&body));
+
             let (status, _, body) = post(ENROLL, json!({})).await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(status, StatusCode::OK, "ENROLL: {:?}", refusal(&body));
             let enrollment: MfaEnrollResponse = serde_json::from_slice(&body).unwrap();
             let factor = TotpSecret::from_base32(&enrollment.secret_base32).unwrap();
             let code = factor.code_at(OffsetDateTime::now_utc().unix_timestamp() as u64);
             let (status, _, body) = post(ACTIVATE, json!({"code": code})).await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(status, StatusCode::OK, "ACTIVATE: {:?}", refusal(&body));
             let active: RecoveryCodesResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(v5_json(challenge().await, StatusCode::OK)["required"], true);
 
             let (status, _, body) = post(REGENERATE, json!({"code": active.recovery_codes[0]})).await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(status, StatusCode::OK, "REGENERATE: {:?}", refusal(&body));
             let replacement: RecoveryCodesResponse = serde_json::from_slice(&body).unwrap();
             let proof = json!({"code": replacement.recovery_codes[0], "current_secret_key": USER_SECRET});
             assert!(post(DISABLE, proof).await.0.is_success());

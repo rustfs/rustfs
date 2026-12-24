@@ -50,7 +50,7 @@ use crate::admin::runtime_sources::{current_token_signing_key, object_store_from
 use crate::admin::service::caller_identity::CallerIdentity;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::storage_api::s3::{self, S3Error, S3ErrorCode, S3Result};
-use crate::admin::utils::{owned_json_response, read_compatible_admin_body};
+use crate::admin::utils::{owned_json_response, read_admin_body, read_compatible_admin_body};
 use crate::app::RequestEnvelope;
 use crate::auth::constant_time_eq;
 use futures::future::BoxFuture;
@@ -285,6 +285,9 @@ impl Operation for AccountMfaEnrollHandler {
             .await?;
             Some(request.code)
         } else {
+            // First-time enrollment has no input fields, but the stream must be
+            // verified before the handler persists the pending factor.
+            read_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE).await?;
             None
         };
 
