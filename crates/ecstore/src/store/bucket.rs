@@ -1802,6 +1802,50 @@ impl ECStore {
             .await
     }
 
+    /// Exclude deletion of `bucket` while its owner writes below the bucket's
+    /// metadata prefix. Deletion removes that prefix once, so an unfenced late
+    /// write would recreate a directory that nothing removes again.
+    ///
+    /// `expected` is the generation the caller read its data from; `None` only
+    /// proves that some generation of a bucket without a persisted identity exists.
+    /// Attach the guard to the write with
+    /// [`super::BucketIncarnationFenceGuard::attach_owner_to_object_options`].
+    ///
+    /// Lock order: bucket lifecycle, then data movement, then object namespace.
+    ///
+    /// # Errors
+    /// Returns `BucketNotFound` once the expected generation is gone, and the
+    /// lock or metadata error when that cannot be decided.
+    pub async fn acquire_bucket_metadata_write_fence(
+        &self,
+        bucket: &str,
+        expected: Option<Uuid>,
+    ) -> Result<super::BucketIncarnationFenceGuard> {
+        let inner = self.acquire_bucket_lifecycle_read_lock(bucket).await?;
+        let mut guard = super::BucketIncarnationFenceGuard::new(
+            Arc::clone(&self.bucket_fence_registry),
+            bucket,
+            inner,
+            expected.is_some() && !self.ctx.lock_manager().is_disabled(),
+        );
+        let Some(expected) = expected else {
+            metadata_sys::find_live_bucket_incarnation_id_in(&self.ctx, bucket).await?;
+            guard.ensure_held()?;
+            return Ok(guard);
+        };
+        let current = guard
+            .validate(true, || async {
+                metadata_sys::find_bucket_incarnation_id_in(&self.ctx, bucket)
+                    .await?
+                    .ok_or_else(|| StorageError::BucketNotFound(bucket.to_owned()))
+            })
+            .await?;
+        if current != expected {
+            return Err(StorageError::BucketNotFound(bucket.to_owned()));
+        }
+        Ok(guard)
+    }
+
     /// Verify that a borrowed lifecycle guard belongs to this store and bucket.
     /// The caller must retain the guard and validate the current persisted identity before I/O.
     /// # Errors

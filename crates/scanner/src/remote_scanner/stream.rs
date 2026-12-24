@@ -1461,7 +1461,7 @@ async fn scan_and_persist_local_bucket_with_store(
         ));
     }
     if let Err(err) = save_result {
-        if crate::scanner_io::scanner_bucket_generation_is_retired(
+        let retired = crate::scanner_io::scanner_bucket_generation_is_retired(
             &set,
             &bucket,
             cache
@@ -1470,13 +1470,15 @@ async fn scan_and_persist_local_bucket_with_store(
                 .map(|identity| identity.bucket_incarnation)
                 .or(expected_incarnation),
         )
-        .await
-        {
-            return Ok(RemoteScannerFrameResult::NamespaceNotFound);
+        .await;
+        if partial_result.is_some() || !crate::scanner_io::bucket_deletion_rejected_save(&err, retired) {
+            if retired {
+                return Ok(RemoteScannerFrameResult::NamespaceNotFound);
+            }
+            return Err(RemoteScannerServerError::worker(format!(
+                "remote namespace scanner cache save failed: {err}"
+            )));
         }
-        return Err(RemoteScannerServerError::worker(format!(
-            "remote namespace scanner cache save failed: {err}"
-        )));
     }
     if scanner_publication_admission_for_epoch(set, expected_publication_epoch)
         .await

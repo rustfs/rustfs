@@ -1961,6 +1961,16 @@ pub(crate) async fn scanner_bucket_generation_is_retired(set: &SetDisks, bucket:
         .is_ok_and(|retired| retired)
 }
 
+/// Whether a finished walk lost only its cache save, to the deletion of its bucket.
+///
+/// Had the save landed first, the deletion would have removed it, so the walk's
+/// result stands either way. The deletion supersedes the cycle through the
+/// namespace activity it reports; a failed bucket would instead leave the cycle
+/// incomplete and repeat it at once.
+pub(crate) fn bucket_deletion_rejected_save(error: &StorageError, generation_retired: bool) -> bool {
+    generation_retired && matches!(error, StorageError::BucketNotFound(_))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScannerCycleDeferReason {
     ActivityBaselineUnavailable,

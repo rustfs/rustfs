@@ -35,6 +35,13 @@ async fn hundred_thousand_real_objects_and_a_nested_wide_directory_resume_from_d
 
     let (checkpoint_dir, backend) = crate::scanner_io::tests::setup_local_scanner_store(1, 1).await;
     let set = backend.pools[0].disk_set[0].clone();
+    // The checkpoint set admits only saves for the live generation of the bucket.
+    backend.make_bucket("bucket", &MakeBucketOptions::default()).await.unwrap();
+    let bucket_incarnation = set.bucket_incarnation_id_from_disk("bucket").await.unwrap();
+    cache.info.scan_identity = cache.info.scan_identity.map(|identity| crate::DataUsageScanIdentity {
+        bucket_incarnation,
+        ..identity
+    });
     let epoch = crate::ScannerConfigObjectDelete::scanner_data_usage_movement_generation(set.as_ref())
         .await
         .unwrap();

@@ -7491,7 +7491,12 @@ impl SetDisks {
             let commit_object_lock_guard = object_lock_guard.take();
             let commit_decommission_object_lock_guard = std::mem::take(&mut decommission_object_lock_guard);
             let commit_publication_guard = publication_commit_guard.take();
-            let commit_bucket_lifecycle_guard = bucket_lifecycle_guard.take();
+            // A caller that fences another bucket's lifecycle, such as a write below
+            // that bucket's metadata prefix, lends its guard until the tail drains.
+            let commit_bucket_lifecycle_guard = bucket_lifecycle_guard
+                .take()
+                .map(Arc::new)
+                .or_else(|| opts.bucket_lifecycle_lock_owner.clone());
             let commit_decommission_capacity_guard = decommission_capacity_guard.take();
             let commit_scanner_publication_scope = opts.scanner_publication_commit_scope.clone();
             // A scanner publication scope owns the movement permit until the
