@@ -2640,8 +2640,8 @@ pub(crate) fn read_scoped_quota_snapshot<'a>(
 fn replace_versioning_xml_status(raw: &[u8], status: &str) -> Option<Vec<u8>> {
     use quick_xml::events::Event;
 
-    let status_element = |root: &[u8]| {
-        let prefix = root.strip_suffix(b"VersioningConfiguration")?;
+    let status_element = |root: &str| {
+        let prefix = root.strip_suffix("VersioningConfiguration")?.as_bytes();
         Some([b"<", prefix, b"Status>", status.as_bytes(), b"</", prefix, b"Status>"].concat())
     };
     let mut reader = quick_xml::Reader::from_reader(raw);
@@ -2659,14 +2659,14 @@ fn replace_versioning_xml_status(raw: &[u8], status: &str) -> Option<Vec<u8>> {
                         b">",
                         &status_element(root)?,
                         b"</",
-                        root,
+                        root.as_bytes(),
                         b">",
                         raw.get(end..)?,
                     ]
                     .concat(),
                 );
             }
-            Event::Start(element) if depth == 1 && element.local_name().as_ref() == b"Status" => {
+            Event::Start(element) if depth == 1 && element.local_name().as_ref() == "Status" => {
                 let span = reader.read_to_end(element.name()).ok()?;
                 let start = usize::try_from(span.start).ok()?;
                 let end = usize::try_from(span.end).ok()?;
