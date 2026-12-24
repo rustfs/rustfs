@@ -148,6 +148,7 @@ fn admin_v5_access_key_list_filters_source_and_rechecks_cross_parent_permission(
         iam.set_policy(OWNER, policy(json!([list, {"Effect":"Deny","Action":"admin:ListServiceAccounts"}])))
             .await
             .unwrap();
+        iam.policy_db_set(OWNER, UserType::Reg, false, OWNER).await.unwrap();
         v5_json(get(OWNER, "").await, StatusCode::FORBIDDEN);
         v5_json(get(ROOT, "provider=invalid").await, StatusCode::BAD_REQUEST);
         v5_json(get(ROOT, "parent=").await, StatusCode::BAD_REQUEST);
