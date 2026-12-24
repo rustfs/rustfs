@@ -636,12 +636,12 @@ mod tests {
         #[test]
         fn bucket_cors_requests_require_named_nested_fields(origin in "[a-z]{1,24}") {
             let rule = json!({"allowedOrigins":[format!("https://{origin}.example")],"allowedMethods":["GET"]});
-            let mut body = json!({"name":"buckets/photos/settings","etag":"a","cors":{"rules":[rule.clone()]}});
+            let mut body = json!({"name":"buckets/photos/settings","etag":"a","cors":{"rules":[rule]}});
             proptest::prop_assert!(serde_json::from_value::<UpdateCorsRequest>(body.clone()).is_ok());
             for invalid in [
-                json!([[rule.clone()]]),
+                json!([[rule]]),
                 json!({"rules":[[[], ["GET"], ["https://example.test"], [], "rule", 0]]}),
-                json!({"rules":[rule.clone()],"extra":true}),
+                json!({"rules":[rule],"extra":true}),
                 json!({"rules":[{"allowedOrigins":["https://example.test"],"allowedMethods":["GET"],"id":null}]}),
             ] {
                 body["cors"] = invalid;
