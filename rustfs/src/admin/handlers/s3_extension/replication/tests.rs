@@ -67,6 +67,24 @@ fn parse_reset_start_target_defaults_reset_before_and_supports_older_than() {
 }
 
 #[test]
+fn parse_reset_start_target_rejects_older_than_out_of_range() {
+    let before = OffsetDateTime::now_utc();
+    let accepted: Uri = "/demo-bucket?replication-reset&older-than=100years"
+        .parse()
+        .expect("uri should parse");
+    let parsed = parse_reset_start_target(&accepted).expect("100 years should be accepted");
+    assert!(parsed.reset_before.expect("reset window") < before - time::Duration::days(36_000));
+
+    for older_than in ["101years", "20000years", "18446744073709551615s"] {
+        let uri: Uri = format!("/demo-bucket?replication-reset&older-than={older_than}")
+            .parse()
+            .expect("uri should parse");
+        let err = parse_reset_start_target(&uri).expect_err("out-of-range duration must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest, "{older_than}");
+    }
+}
+
+#[test]
 fn resolve_replication_reset_target_arn_uses_single_existing_object_target_by_default() {
     let config = PersistedReplicationConfiguration {
         role: String::new(),

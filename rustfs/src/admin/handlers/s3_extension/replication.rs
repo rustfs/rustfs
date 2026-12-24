@@ -366,6 +366,8 @@ fn replication_extension_policy_action(route: ReplicationExtRoute) -> Action {
     }
 }
 
+const MAX_RESET_OLDER_THAN_DAYS: i64 = 36_600;
+
 fn parse_reset_start_target(uri: &Uri) -> S3Result<ReplicationResetStartRequest> {
     let arn = query_value_exact(uri, "arn").filter(|v| !v.is_empty()).unwrap_or_default();
 
@@ -378,7 +380,16 @@ fn parse_reset_start_target(uri: &Uri) -> S3Result<ReplicationResetStartRequest>
             let duration = time::Duration::try_from(duration).map_err(|err| {
                 S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid older-than query parameter: {err}"))
             })?;
-            Some(now - duration)
+            if duration > time::Duration::days(MAX_RESET_OLDER_THAN_DAYS) {
+                return Err(S3Error::with_message(
+                    S3ErrorCode::InvalidRequest,
+                    "invalid older-than query parameter: duration must not exceed 100 years",
+                ));
+            }
+            let reset_before = now.checked_sub(duration).ok_or_else(|| {
+                S3Error::with_message(S3ErrorCode::InvalidRequest, "invalid older-than query parameter: out of range")
+            })?;
+            Some(reset_before)
         }
         None => Some(now),
     };
