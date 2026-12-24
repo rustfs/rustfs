@@ -127,19 +127,35 @@ impl CorsConfig {
             return;
         }
 
-        // Add Access-Control-Allow-Origin
+        // Add Access-Control-Allow-Origin. Credentialed wildcard responses must reflect
+        // the requesting origin because browsers reject `*` with credentials.
+        let mut origin_allowed = false;
         if let Some(allow_origin) = &self.allow_origin {
             if allow_origin == "*" {
-                // Wildcard origin
-                let _ = response
-                    .headers_mut()
-                    .insert("access-control-allow-origin", HeaderValue::from_static("*"));
+                if self.allow_credentials {
+                    if let Some(origin) = request_origin.filter(|origin| !origin.is_empty())
+                        && let Ok(header_value) = HeaderValue::from_str(origin)
+                    {
+                        let _ = response.headers_mut().insert("access-control-allow-origin", header_value);
+                        response.headers_mut().append("vary", HeaderValue::from_static("Origin"));
+                        origin_allowed = true;
+                    }
+                } else {
+                    let _ = response
+                        .headers_mut()
+                        .insert("access-control-allow-origin", HeaderValue::from_static("*"));
+                    origin_allowed = true;
+                }
             } else if let Some(origin) = request_origin {
                 // Check if request origin matches configured origin
                 if allow_origin == origin
                     && let Ok(header_value) = HeaderValue::from_str(origin)
                 {
                     let _ = response.headers_mut().insert("access-control-allow-origin", header_value);
+                    if self.allow_credentials {
+                        response.headers_mut().append("vary", HeaderValue::from_static("Origin"));
+                    }
+                    origin_allowed = true;
                 }
             }
         }
@@ -152,8 +168,8 @@ impl CorsConfig {
             }
         }
 
-        // Add Access-Control-Allow-Credentials
-        if self.allow_credentials {
+        // Add Access-Control-Allow-Credentials only when an origin was allowed.
+        if self.allow_credentials && origin_allowed {
             let _ = response
                 .headers_mut()
                 .insert("access-control-allow-credentials", HeaderValue::from_static("true"));
@@ -341,6 +357,63 @@ mod tests {
 
         let creds = response.headers().get("access-control-allow-credentials");
         assert_eq!(creds.unwrap().to_str().unwrap(), "true");
+    }
+
+    #[test]
+    fn test_cors_config_wildcard_with_credentials_reflects_request_origin() {
+        let config = CorsConfig {
+            allow_origin: Some("*".to_string()),
+            max_age: None,
+            expose_headers: None,
+            allow_credentials: true,
+        };
+
+        let mut response = Response::new(Body::empty());
+        config.inject_headers(&mut response, Some("https://client.example.com"));
+
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://client.example.com")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(
+            response
+                .headers()
+                .get_all("vary")
+                .iter()
+                .any(|value| value.to_str().is_ok_and(|value| value.eq_ignore_ascii_case("Origin"))),
+            "reflected credentialed CORS responses must vary on Origin"
+        );
+
+        let mut missing_origin = Response::new(Body::empty());
+        config.inject_headers(&mut missing_origin, None);
+        assert!(missing_origin.headers().get("access-control-allow-origin").is_none());
+        assert!(missing_origin.headers().get("access-control-allow-credentials").is_none());
+    }
+
+    #[test]
+    fn test_cors_config_specific_origin_mismatch_omits_credentials() {
+        let config = CorsConfig {
+            allow_origin: Some("https://example.com".to_string()),
+            max_age: None,
+            expose_headers: None,
+            allow_credentials: true,
+        };
+
+        let mut response = Response::new(Body::empty());
+        config.inject_headers(&mut response, Some("https://evil.com"));
+
+        assert!(response.headers().get("access-control-allow-origin").is_none());
+        assert!(response.headers().get("access-control-allow-credentials").is_none());
     }
 
     #[test]
