@@ -812,6 +812,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                     return Err(SftpError::code(StatusCode::Failure));
                 }
                 let drained: Vec<u8> = part_buffer.drain(..part_size as usize).collect();
+                // The reservation for the drained part is released after upload,
+                // so drop the buffer's retained allocation instead of keeping it
+                // charged at zero.
+                part_buffer.shrink_to(0);
                 (upload_id.clone(), *abort_authorized, *next_part_number, drained)
             }
             _ => {
@@ -2480,6 +2484,57 @@ mod tests {
             0,
             "flushing a full part must release its reserved bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn flushing_multiple_handles_releases_part_buffer_capacity() {
+        let backend = Arc::new(DummyBackend::new());
+        for tag in ["a", "b"] {
+            backend.queue_create_multipart_upload_ok(format!("UP-{tag}"));
+            backend.queue_upload_part_ok(format!("etag-{tag}"));
+        }
+        let part_size = 1024;
+        let mut driver = build_driver_with_write_budget(backend, part_size, part_size * 2);
+        let handle_a = driver
+            .allocate_handle(write_handle("bucket", "k-a", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate a");
+        let handle_b = driver
+            .allocate_handle(write_handle("bucket", "k-b", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate b");
+        let mut state_a = driver.handles.remove(&handle_a).expect("handle a");
+        let mut state_b = driver.handles.remove(&handle_b).expect("handle b");
+        let shared = Arc::clone(&driver.write_buffer_in_use);
+
+        with_test_auth_override(
+            |_, _, _| true,
+            driver.write_dispatch(&handle_a, &mut state_a, 0, vec![1u8; part_size as usize]),
+        )
+        .await
+        .expect("flush handle a");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
+        with_test_auth_override(
+            |_, _, _| true,
+            driver.write_dispatch(&handle_b, &mut state_b, 0, vec![2u8; part_size as usize]),
+        )
+        .await
+        .expect("flush handle b");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        for (handle, state) in [("a", &state_a), ("b", &state_b)] {
+            let HandleState::Write {
+                phase: WritePhase::Streaming { part_buffer, .. },
+                ..
+            } = state
+            else {
+                panic!("handle {handle} must remain in Streaming phase");
+            };
+            assert!(part_buffer.is_empty(), "handle {handle} drained its full part");
+            assert_eq!(
+                part_buffer.capacity(),
+                0,
+                "handle {handle} must not retain an uncharged part allocation after flush"
+            );
+        }
     }
 
     #[tokio::test]
