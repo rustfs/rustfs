@@ -16,10 +16,9 @@
 //!
 //! Responsible for: [`assemble`], a gateway service that decides each claimed request, once its
 //! signature is verified and before any of its body is read, by the admin router's own access rule
-//! (`S3Router::admit`), and then answers it by the router's route table (`dispatch`), holding at
-//! most legacy RustFS's 1 MiB of its body — the admin, table-catalog and profiling prefixes
-//! as one claimed operation, the STS form at `/`, and the query-discriminated extension and
-//! Object Lambda rows the gateway's RustFS dialect declares.
+//! (`S3Router::admit`), and then answers it by the router's route table (`dispatch`). The legacy
+//! claimed operation, STS form at `/`, and dialect extension and Object Lambda rows use the
+//! legacy 1 MiB body limit. Signed v5 JSON reads use the per-operation bounds.
 //! NOT responsible for: which requests reach it (`server/stack.rs`), any access decision or route
 //! (the admin router), or the ten system reads `admin.rs` serves natively.
 //! Upstream: `server/stack.rs`. Downstream: the gateway signature verifier and the admin router.

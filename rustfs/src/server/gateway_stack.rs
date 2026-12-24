@@ -706,6 +706,7 @@ pub(super) fn service_config(body_read_timeout: Duration, max_buffered_body_byte
         .without_deadline(HandlerDeadlineClass::Extended)
         .without_commit_progress_deadline();
     ServiceConfig::new(max_buffered_body_bytes)
+        .with_signed_admin_json_body_ceiling(8 * 1024 * 1024)
         .with_implicit_sigv4_payload_under(
             rustfs_gateway_dialect_rustfs_admin::TABLE_CATALOG_PREFIXES,
             &[rustfs_gateway::sig::SigService::S3, rustfs_gateway::sig::SigService::S3Tables],
