@@ -20,7 +20,11 @@ ARG TARGETARCH
 ARG RELEASE=latest
 ARG RC_RELEASE=latest
 
-RUN apk add --no-cache ca-certificates curl jq unzip
+COPY scripts/release/install_cosign.sh /usr/local/bin/install_cosign.sh
+COPY scripts/release/verify_release_asset.sh /usr/local/bin/verify_release_asset.sh
+
+RUN apk add --no-cache bash ca-certificates curl jq unzip
+RUN bash /usr/local/bin/install_cosign.sh /usr/local/bin/cosign "$TARGETARCH"
 WORKDIR /build
 
 RUN set -eux; \
@@ -55,7 +59,10 @@ RUN set -eux; \
     DIGEST="$(printf '%s' "$ASSET_JSON" | jq -r '.digest // empty')"; \
     SHA256="$(printf '%s' "$DIGEST" | sed 's/^sha256://')"; \
     if [ -z "$URL" ] || [ -z "$ASSET_NAME" ]; then echo "Failed to locate release asset for $ARCH_SUBSTR at tag $TAG" >&2; exit 1; fi; \
-    if [ -z "$SHA256" ] || [ "$SHA256" = "$DIGEST" ]; then echo "Release asset $ASSET_NAME is missing a sha256 digest" >&2; exit 1; fi; \
+    EXPECTED_SHA256="$(sh /usr/local/bin/verify_release_asset.sh "$TAG" "$ASSET_NAME")"; \
+    if [ -z "$EXPECTED_SHA256" ]; then echo "Failed to verify release digest for $ASSET_NAME" >&2; exit 1; fi; \
+    if [ -n "$SHA256" ] && [ "$SHA256" != "$EXPECTED_SHA256" ]; then echo "Release metadata digest for $ASSET_NAME does not match the verified digest" >&2; exit 1; fi; \
+    SHA256="$EXPECTED_SHA256"; \
     echo "Downloading: $URL"; \
     curl -fL "$URL" -o rustfs.zip; \
     printf '%s  rustfs.zip\n' "$SHA256" | sha256sum -c -; \
