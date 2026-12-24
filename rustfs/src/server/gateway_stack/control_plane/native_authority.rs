@@ -54,8 +54,11 @@ pub(super) async fn authorize(
             | ops::get_v5_api_capabilities::NAME
             | ops::get_v5_audit_targets::NAME
             | ops::get_v5_bucket_summaries::NAME
+            | ops::get_v5_buckets_by_bucket_backfill::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
             | ops::get_v5_buckets_by_bucket_lifecycle::NAME
+            | ops::get_v5_buckets_by_bucket_migration::NAME
+            | ops::get_v5_buckets_by_bucket_migration_status::NAME
             | ops::get_v5_buckets_by_bucket_notifications::NAME
             | ops::get_v5_buckets_by_bucket_object_entries::NAME
             | ops::get_v5_buckets_by_bucket_quota::NAME
@@ -362,8 +365,11 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME => {
             Some(ops::delete_v5_buckets_by_bucket_replication_targets_by_target::AUTH)
         }
+        ops::get_v5_buckets_by_bucket_backfill::NAME => Some(ops::get_v5_buckets_by_bucket_backfill::AUTH),
         ops::get_v5_buckets_by_bucket_kv_overview::NAME => Some(ops::get_v5_buckets_by_bucket_kv_overview::AUTH),
         ops::get_v5_buckets_by_bucket_lifecycle::NAME => Some(ops::get_v5_buckets_by_bucket_lifecycle::AUTH),
+        ops::get_v5_buckets_by_bucket_migration::NAME => Some(ops::get_v5_buckets_by_bucket_migration::AUTH),
+        ops::get_v5_buckets_by_bucket_migration_status::NAME => Some(ops::get_v5_buckets_by_bucket_migration_status::AUTH),
         ops::get_v5_buckets_by_bucket_notifications::NAME => Some(ops::get_v5_buckets_by_bucket_notifications::AUTH),
         ops::get_v5_buckets_by_bucket_object_entries::NAME => Some(ops::get_v5_buckets_by_bucket_object_entries::AUTH),
         ops::get_v5_buckets_by_bucket_quota::NAME => Some(ops::get_v5_buckets_by_bucket_quota::AUTH),
@@ -734,6 +740,32 @@ mod tests {
                 request.action = "s3:GetReplicationConfiguration";
                 assert!(permission(&request).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn v5_migration_reads_require_the_existing_global_action_and_bound_bucket() {
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("different").unwrap();
+        for (name, auth) in [
+            (ops::get_v5_buckets_by_bucket_backfill::NAME, ops::get_v5_buckets_by_bucket_backfill::AUTH),
+            (
+                ops::get_v5_buckets_by_bucket_migration::NAME,
+                ops::get_v5_buckets_by_bucket_migration::AUTH,
+            ),
+            (
+                ops::get_v5_buckets_by_bucket_migration_status::NAME,
+                ops::get_v5_buckets_by_bucket_migration_status::AUTH,
+            ),
+        ] {
+            let mut request = route(name, auth, Some(&bucket));
+            assert_eq!(auth.actions(), &["admin:GetBucketOnDemandMigration"]);
+            assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+            request.route_bucket = Some(&other);
+            assert!(permission(&request).is_err());
+            request.route_bucket = Some(&bucket);
+            request.action = "admin:SetBucketOnDemandMigration";
+            assert!(permission(&request).is_err());
         }
     }
 
