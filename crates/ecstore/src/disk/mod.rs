@@ -67,37 +67,19 @@ pub const FORMAT_CONFIG_FILE: &str = "format.json";
 pub(crate) const FORMAT_BOOTSTRAP_FILE: &str = "format.json.bootstrap";
 pub(crate) const FORMAT_BOOTSTRAP_DONE_FILE: &str = "format.json.bootstrap.done";
 
-/// Returns true when `volname` is a valid volume-shaped name for disk
-/// mutation RPCs. Volume names must span at least three characters and avoid
-/// Windows-reserved characters.
-pub fn is_valid_volume_name(volname: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        volname.len() >= 3
-            && !volname.contains('|')
-            && !volname.contains('<')
-            && !volname.contains('>')
-            && !volname.contains('?')
-            && !volname.contains('*')
-            && !volname.contains(':')
-            && !volname.contains('"')
-            && !volname.contains('\\')
+/// Accept only a bucket name for deletion. Only DeletePaths can also target
+/// the exact multipart staging volume. Validate before filesystem normalization.
+///
+/// # Errors
+/// Returns a disk argument error for reserved volumes, aliases and invalid names.
+pub fn validate_delete_volume(volume: &str, allow_multipart_staging: bool) -> Result<()> {
+    if allow_multipart_staging && volume == RUSTFS_META_MULTIPART_BUCKET {
+        return Ok(());
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        volname.len() >= 3
+    if (cfg!(windows) && volume.contains(':')) || crate::bucket::utils::check_valid_bucket_name(volume).is_err() {
+        return Err(DiskError::other("Invalid arguments specified"));
     }
-}
-
-/// Returns true when `volume` addresses RustFS metadata or control state.
-pub fn is_reserved_control_volume(volume: &str) -> bool {
-    crate::bucket::utils::is_meta_bucketname(volume)
-}
-
-/// Multipart staging is the only metadata subtree internal DeletePaths callers
-/// may address remotely.
-pub fn is_multipart_staging_volume(volume: &str) -> bool {
-    volume == RUSTFS_META_MULTIPART_BUCKET
+    Ok(())
 }
 
 /// Validate an internal format control filename for atomic publication.

@@ -12095,11 +12095,25 @@ mod tests {
         assert!(delete_response.error.is_some());
     }
 
+    const INVALID_DELETE_VOLUMES: &[&str] = &[
+        ".rustfs.sys",
+        ".minio.sys",
+        ".rustfs.sys/tmp",
+        "./.rustfs.sys",
+        "bucket/../.minio.sys",
+        "bucket/child",
+        r"bucket\child",
+        ".RUSTFS.SYS",
+        "./.rustfs.sys/multipart",
+        ".rustfs.sys/multipart/",
+        "ab",
+    ];
+
     #[tokio::test]
     async fn test_delete_volume_rejects_reserved_and_invalid_names() {
         let service = create_test_node_service();
 
-        for volume in [".rustfs.sys", ".minio.sys", ".rustfs.sys/tmp", ".rustfs.sys/multipart", "ab"] {
+        for volume in INVALID_DELETE_VOLUMES.iter().copied().chain([".rustfs.sys/multipart"]) {
             let request = Request::new(DeleteVolumeRequest {
                 disk: "invalid-disk-path".to_string(),
                 volume: volume.to_string(),
@@ -12126,7 +12140,7 @@ mod tests {
     async fn test_delete_paths_rejects_control_volumes_but_allows_multipart_staging() {
         let service = create_test_node_service();
 
-        for volume in [".rustfs.sys", ".minio.sys", ".rustfs.sys/tmp", "ab"] {
+        for &volume in INVALID_DELETE_VOLUMES {
             let request = Request::new(DeletePathsRequest {
                 disk: "invalid-disk-path".to_string(),
                 volume: volume.to_string(),

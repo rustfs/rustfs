@@ -10925,7 +10925,28 @@ impl LocalDisk {
     }
 
     fn is_valid_volname(volname: &str) -> bool {
-        super::is_valid_volume_name(volname)
+        if volname.len() < 3 {
+            return false;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            // Windows volume names must not include reserved characters.
+            // This regular expression matches disallowed characters.
+            if volname.contains('|')
+                || volname.contains('<')
+                || volname.contains('>')
+                || volname.contains('?')
+                || volname.contains('*')
+                || volname.contains(':')
+                || volname.contains('"')
+                || volname.contains('\\')
+            {
+                return false;
+            }
+        }
+
+        true
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -20352,11 +20373,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_paths(&self, volume: &str, paths: &[String]) -> Result<()> {
-        if !Self::is_valid_volname(volume)
-            || (super::is_reserved_control_volume(volume) && !super::is_multipart_staging_volume(volume))
-        {
-            return Err(Error::other("Invalid arguments specified"));
-        }
+        super::validate_delete_volume(volume, true)?;
         for path in paths {
             pool_meta_native::reject_raw_path(&self.root, volume, path)?;
             multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
@@ -20988,9 +21005,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
-        if !Self::is_valid_volname(volume) || super::is_reserved_control_volume(volume) {
-            return Err(Error::other("Invalid arguments specified"));
-        }
+        super::validate_delete_volume(volume, false)?;
         let p = self.io_get_bucket_path(volume)?;
         invalidate_append_directory_synced(&self.append_directory_synced, &p);
         // Deferred cleanup can recheck a retired generation under its metadata

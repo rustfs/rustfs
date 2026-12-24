@@ -636,10 +636,9 @@ pub(crate) mod ecstore_disk {
         PartTransactionAction, PoolMetaNativeRecoveryRequest, PoolMetaNativeRecoveryResponse,
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
-        UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_multipart_staging_volume,
-        is_quota_mutation_fence_path, is_reserved_control_volume, is_valid_volume_name, require_source_condition,
-        validate_batch_read_version_item_count, validate_format_control_path, with_background_resource_unit,
-        with_remote_background_io,
+        UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
+        require_source_condition, validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
+        with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::disk::{

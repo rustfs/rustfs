@@ -18435,11 +18435,19 @@ async fn delete_operations_reject_reserved_control_volumes() {
     std::fs::create_dir_all(&meta).expect("meta dir");
     std::fs::write(meta.join("format.json"), b"{}").expect("format control");
     std::fs::create_dir_all(dir.path().join(crate::disk::RUSTFS_META_TMP_BUCKET)).expect("tmp dir");
+    let child = dir.path().join("bucket/child");
+    std::fs::create_dir_all(&child).expect("bucket child");
+    std::fs::write(child.join("format.json"), b"object").expect("bucket object");
 
     for volume in [
         crate::disk::RUSTFS_META_BUCKET,
         crate::disk::MIGRATING_META_BUCKET,
         crate::disk::RUSTFS_META_TMP_BUCKET,
+        "./.rustfs.sys",
+        "bucket/../.rustfs.sys",
+        ".RUSTFS.SYS",
+        "bucket/child",
+        "./.rustfs.sys/multipart",
     ] {
         assert!(
             disk.delete_volume(volume, true).await.is_err(),
@@ -18452,6 +18460,7 @@ async fn delete_operations_reject_reserved_control_volumes() {
     }
     assert!(meta.exists(), "reserved metadata directory must survive");
     assert!(meta.join("format.json").exists(), "metadata file must survive");
+    assert!(child.join("format.json").exists(), "a nested path cannot be treated as a volume");
 
     assert!(disk.delete_volume("ab", true).await.is_err());
     assert!(disk.delete_paths("ab", &["file".to_string()]).await.is_err());
@@ -18465,6 +18474,11 @@ async fn delete_operations_reject_reserved_control_volumes() {
         .join(&upload);
     std::fs::create_dir_all(&staging).expect("staging dir");
     std::fs::write(staging.join("xl.meta"), b"part").expect("staging file");
+    assert!(
+        disk.delete_volume(crate::disk::RUSTFS_META_MULTIPART_BUCKET, true)
+            .await
+            .is_err()
+    );
     disk.delete_paths(crate::disk::RUSTFS_META_MULTIPART_BUCKET, &[format!("{hash}/{upload}/xl.meta")])
         .await
         .expect("multipart staging cleanup must remain allowed");
