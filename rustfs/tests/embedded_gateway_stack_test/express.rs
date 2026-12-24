@@ -585,6 +585,33 @@ async fn verify_adapter_route_floors_controls_and_session_mode(server: RustFSSer
     let names: Vec<_> = listed.buckets().iter().filter_map(|b| b.name()).collect();
     assert!(names.contains(&GP_CONTROL));
     assert!(names.contains(&LEGACY_SUFFIX_GP));
+    assert!(
+        !names.contains(&LIVE_DIR),
+        "ordinary ListBuckets must not leak directory buckets: {names:?}"
+    );
+
+    // Real AWS SDK custom-endpoint ListDirectoryBuckets (plain Host: 127.0.0.1:<port>, no Express
+    // control host override) alongside ordinary ListBuckets on the same custom endpoint.
+    let dir_listed = root
+        .list_directory_buckets()
+        .customize()
+        .config_override(
+            aws_sdk_s3::Config::builder()
+                .force_path_style(false)
+                .disable_s3_express_session_auth(true),
+        )
+        .send()
+        .await
+        .expect("positive real-SDK custom-endpoint ListDirectoryBuckets");
+    let dir_names: Vec<_> = dir_listed.buckets().iter().filter_map(|b| b.name()).collect();
+    assert!(
+        dir_names.contains(&LIVE_DIR),
+        "custom-endpoint ListDirectoryBuckets must include {LIVE_DIR}, got {dir_names:?}"
+    );
+    assert!(
+        !dir_names.contains(&GP_CONTROL) && !dir_names.contains(&LEGACY_SUFFIX_GP),
+        "custom-endpoint ListDirectoryBuckets must not leak general-purpose buckets, got {dir_names:?}"
+    );
 
     // 3. Negative wire protocol routing: malformed Express host shapes all fail closed (400) and
     //    addressing a general-purpose bucket over an Express Zonal host is rejected cleanly.
