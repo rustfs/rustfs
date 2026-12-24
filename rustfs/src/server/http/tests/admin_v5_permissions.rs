@@ -5,7 +5,6 @@ use super::admin_v5::{signed_json, v5_json};
 use super::*;
 use crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG;
 use crate::app::storage_api::bucket::metadata_sys;
-use crate::app::storage_api::bucket_usecase::contract::bucket::BucketOperations as _;
 use crate::server::gateway_handlers::test_support::signed_body_request;
 use serde_json::{Value, json};
 
@@ -258,7 +257,9 @@ fn admin_v5_permissions_never_authorize_a_later_signed_write_or_change_the_signi
         config.console_enable = true;
         let admin = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
         config.console_enable = false;
-        let data = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let mut data_assembly = assembly(slot);
+        data_assembly.server_domains.clear();
+        let data = assemble_s3_stack(&config, None, data_assembly).unwrap();
         let path = "/permission-checks/publish";
         let put = |content: &'static [u8]| {
             answer(

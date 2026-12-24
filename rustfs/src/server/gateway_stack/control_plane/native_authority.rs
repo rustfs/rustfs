@@ -45,6 +45,9 @@ pub(super) async fn authorize(
         request.operation,
         ops::get_v3_storage_units::NAME
             | ops::get_v5_account::NAME
+            | ops::get_v5_account_admin_status::NAME
+            | ops::get_v5_account_mfa::NAME
+            | ops::get_v5_account_usage::NAME
             | ops::get_v5_api_capabilities::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
@@ -56,10 +59,12 @@ pub(super) async fn authorize(
             | ops::get_v5_cluster_snapshot::NAME
             | ops::get_v5_data_usage::NAME
             | ops::get_v5_health_report::NAME
+            | ops::get_v5_module_switches::NAME
             | ops::get_v5_release_info::NAME
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
+            | ops::post_v5_account_check_permissions::NAME
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
     ) {
@@ -189,6 +194,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_account::NAME => Some(ops::get_v5_account::AUTH.action),
         ops::get_v5_api_capabilities::NAME => Some(ops::get_v5_api_capabilities::AUTH.action),
         ops::get_v5_storage_units::NAME => Some(ops::get_v5_storage_units::AUTH.action),
+        ops::get_v5_account_admin_status::NAME => Some(ops::get_v5_account_admin_status::AUTH.action),
+        ops::get_v5_account_mfa::NAME => Some(ops::get_v5_account_mfa::AUTH.action),
+        ops::get_v5_account_usage::NAME => Some(ops::get_v5_account_usage::AUTH.action),
+        ops::post_v5_account_check_permissions::NAME => Some(ops::post_v5_account_check_permissions::AUTH.action),
         _ => None,
     };
     if let Some(action) = v5_caller {
@@ -214,6 +223,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_cluster_snapshot::NAME => Some((ops::get_v5_cluster_snapshot::AUTH, None)),
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
         ops::get_v5_health_report::NAME => Some((ops::get_v5_health_report::AUTH, Some(AdminAction::HealthInfoAdminAction))),
+        ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_release_info::NAME => Some((ops::get_v5_release_info::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_runtime_capabilities::NAME => {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
@@ -391,6 +401,10 @@ mod tests {
         let bucket = BucketName::new("photos").unwrap();
         for (name, auth) in [
             (account::NAME, account::AUTH),
+            (ops::get_v5_account_admin_status::NAME, ops::get_v5_account_admin_status::AUTH),
+            (ops::get_v5_account_mfa::NAME, ops::get_v5_account_mfa::AUTH),
+            (ops::get_v5_account_usage::NAME, ops::get_v5_account_usage::AUTH),
+            (ops::post_v5_account_check_permissions::NAME, ops::post_v5_account_check_permissions::AUTH),
             (discovery::NAME, discovery::AUTH),
             (units::NAME, units::AUTH),
         ] {
@@ -420,7 +434,11 @@ mod tests {
             assert!(permission(&read).is_err());
             assert!(permission(&route(name, auth, None)).is_err());
         }
-        for (name, auth) in [(runtime::NAME, runtime::AUTH), (release::NAME, release::AUTH)] {
+        for (name, auth) in [
+            (runtime::NAME, runtime::AUTH),
+            (release::NAME, release::AUTH),
+            (ops::get_v5_module_switches::NAME, ops::get_v5_module_switches::AUTH),
+        ] {
             let mut read = route(name, auth, None);
             assert_eq!(
                 permission(&read).unwrap(),

@@ -3,6 +3,7 @@
 
 use super::admin_v5::v5_json;
 use super::*;
+use crate::server::gateway_handlers::test_support::signed_session_request;
 use serde_json::json;
 
 const AUTHORITY: &str = "localhost:9001";
@@ -14,7 +15,7 @@ const USER: &str = "info-allowed";
 #[test]
 #[serial_test::serial]
 fn admin_v5_identity_separates_owner_admin_and_session_policy() {
-    crate::app::gating_test_env::run_large_stack_test("admin-v5-identity", || async {
+    let test = || async {
         let (env, slot, _legacy) = admin_fixture().await;
         let iam = slot.installed_app_context().unwrap().iam().handle();
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
@@ -108,6 +109,9 @@ fn admin_v5_identity_separates_owner_admin_and_session_policy() {
             let request = signed(path, "", AUTHORITY, USER, USER_SECRET, Signed::Header);
             v5_json(answer(disabled.clone(), request).await, StatusCode::NOT_FOUND);
         }
+    };
+    temp_env::with_var(rustfs_iam::keyring::ENV_IAM_MASTER_KEY, Some("account-mfa-fixture-key"), || {
+        crate::app::gating_test_env::run_large_stack_test("admin-v5-identity", test);
     });
 }
 
@@ -159,6 +163,7 @@ fn admin_v5_identity_hides_parent_policies_from_delegated_credentials() {
         let (_env, slot, _legacy) = admin_fixture().await;
         let context = slot.installed_app_context().unwrap();
         let iam = context.iam().handle();
+        let parent = iam.get_user(USER).await.unwrap().credentials;
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
         config.console_enable = true;
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
@@ -179,17 +184,17 @@ fn admin_v5_identity_hides_parent_policies_from_delegated_credentials() {
             }
             let mut session = rustfs_policy::auth::get_new_credentials_with_metadata(&claims, ROOT_SECRET).unwrap();
             session.parent_user = USER.to_owned();
-            iam.set_temp_user(&session.access_key, &session, None).await.unwrap();
+            iam.set_temp_user_from_parent(&session, &parent).await.unwrap();
             let mut headers = HeaderMap::new();
             headers.insert(http::header::HOST, AUTHORITY.parse().unwrap());
-            headers.insert("x-amz-security-token", session.session_token.parse().unwrap());
-            let request = signed_request_with_headers(
+            let request = signed_session_request(
                 Signed::Header,
                 Method::GET,
                 ACCOUNT,
                 "view=SESSION",
                 &session.access_key,
                 &session.secret_key,
+                Some(&session.session_token),
                 headers,
             );
             let profile = v5_json(answer(edge.clone(), request).await, StatusCode::OK);

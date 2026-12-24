@@ -207,8 +207,18 @@ impl Operation for GetAccountUsageV5Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::operation::test_support::TestRequest;
+    use http::Method;
     use rustfs_data_usage::BucketUsageCertification;
+    use rustfs_s3_types::S3ErrorCode;
     use std::time::SystemTime;
+
+    #[tokio::test]
+    async fn account_usage_rejects_repeated_view_parameters() {
+        let req = TestRequest::new(Method::GET, "/rustfs/admin/v5/account/usage?view=SNAPSHOT&view=SNAPSHOT").build();
+        let result = GetAccountUsageV5Handler.call(req, Params::new()).await;
+        assert!(matches!(result, Err(error) if error.code() == &S3ErrorCode::InvalidArgument));
+    }
 
     fn measured(size: u64) -> BucketUsageInfo {
         let mut sample = BucketUsageInfo {

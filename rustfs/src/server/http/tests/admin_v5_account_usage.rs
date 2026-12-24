@@ -60,7 +60,7 @@ fn admin_v5_account_usage_matches_self_service_visibility_and_rechecks_access() 
         for query in ["", "view=SNAPSHOT", "view=snapshot"] {
             assert_eq!(v5_json(get(query).await, StatusCode::OK), expected);
         }
-        for query in ["view=CONFIG", "account=somebody", "view=SNAPSHOT&view=SNAPSHOT"] {
+        for query in ["view=CONFIG", "account=somebody"] {
             v5_json(get(query).await, StatusCode::BAD_REQUEST);
         }
         let now = std::time::SystemTime::now();
