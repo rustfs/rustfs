@@ -482,6 +482,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     {
         features.push("BUCKET_SETTINGS_CORS_WRITE");
         features.push("BUCKET_SETTINGS_ENCRYPTION_WRITE");
+        features.push("BUCKET_SETTINGS_POLICY_WRITE");
     }
     let mut result = json!({
         "name": "apiCapabilities",
@@ -561,7 +562,11 @@ mod tests {
             );
             assert_eq!(
                 advertised["features"],
-                json!(["BUCKET_SETTINGS_CORS_WRITE", "BUCKET_SETTINGS_ENCRYPTION_WRITE"])
+                json!([
+                    "BUCKET_SETTINGS_CORS_WRITE",
+                    "BUCKET_SETTINGS_ENCRYPTION_WRITE",
+                    "BUCKET_SETTINGS_POLICY_WRITE"
+                ])
             );
         }
         assert_eq!(
@@ -569,7 +574,8 @@ mod tests {
             json!([
                 "CLUSTER_SECTIONS",
                 "BUCKET_SETTINGS_CORS_WRITE",
-                "BUCKET_SETTINGS_ENCRYPTION_WRITE"
+                "BUCKET_SETTINGS_ENCRYPTION_WRITE",
+                "BUCKET_SETTINGS_POLICY_WRITE"
             ]),
         );
     }

@@ -1242,10 +1242,10 @@
       },
       "patch": {
         "operationId": "UpdateBucketSettings",
-        "description": "Replaces one complete, nonempty settings section selected by updateMask. Tags require s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. CORS requires s3:PutBucketCors and the current cors etag. Default encryption requires s3:PutBucketEncryption and the current encryption etag. The response includes only the selected section and checks its read permission independently.",
+        "description": "Replaces one complete, nonempty settings section selected by updateMask. Tags require s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. CORS requires s3:PutBucketCors and the current cors etag. Default encryption requires s3:PutBucketEncryption and the current encryption etag. Policy requires s3:PutBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. Policy follows S3 validation and public access block rules. The response includes only the selected section and checks its read permission independently.",
         "parameters": [
           { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
-          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags", "cors", "encryption"] } }
+          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags", "cors", "encryption", "policy"] } }
         ],
         "requestBody": {
           "required": true,
@@ -1264,7 +1264,7 @@
     "/buckets/{bucket}/settings:clear": {
       "post": {
         "operationId": "ClearBucketSetting",
-        "description": "Clears one settings section. Clearing tags preserves Swift metadata and requires s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. Clearing CORS requires s3:DeleteBucketCors and the current cors etag. Clearing default encryption requires s3:PutBucketEncryption and the current encryption etag. The response includes only the selected section and checks its read permission independently.",
+        "description": "Clears one settings section. Clearing tags preserves Swift metadata and requires s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. Clearing CORS requires s3:DeleteBucketCors and the current cors etag. Clearing default encryption requires s3:PutBucketEncryption and the current encryption etag. Clearing policy requires s3:DeleteBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. The response includes only the selected section and checks its read permission independently.",
         "parameters": [
           { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
         ],
@@ -1357,7 +1357,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_SETTINGS_CORS_WRITE and BUCKET_SETTINGS_ENCRYPTION_WRITE identify support for conditional replace and clear of their respective sections. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify support for conditional replace and clear of their respective sections. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -2977,7 +2977,8 @@
         "oneOf": [
           { "$ref": "#/components/schemas/UpdateBucketTagsSettingsRequest" },
           { "$ref": "#/components/schemas/UpdateBucketCorsSettingsRequest" },
-          { "$ref": "#/components/schemas/UpdateBucketEncryptionSettingsRequest" }
+          { "$ref": "#/components/schemas/UpdateBucketEncryptionSettingsRequest" },
+          { "$ref": "#/components/schemas/UpdateBucketPolicySettingsRequest" }
         ]
       },
       "UpdateBucketTagsSettingsRequest": {
@@ -3011,11 +3012,23 @@
           "encryption": { "$ref": "#/components/schemas/BucketEncryptionWrite" }
         }
       },
+      "UpdateBucketPolicySettingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "etag", "policy"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "bindingEtag": { "$ref": "#/components/schemas/Etag" },
+          "policy": { "type": "object", "additionalProperties": true }
+        }
+      },
       "ClearBucketSettingRequest": {
         "oneOf": [
           { "$ref": "#/components/schemas/ClearBucketTagsSettingRequest" },
           { "$ref": "#/components/schemas/ClearBucketCorsSettingRequest" },
-          { "$ref": "#/components/schemas/ClearBucketEncryptionSettingRequest" }
+          { "$ref": "#/components/schemas/ClearBucketEncryptionSettingRequest" },
+          { "$ref": "#/components/schemas/ClearBucketPolicySettingRequest" }
         ]
       },
       "ClearBucketTagsSettingRequest": {
@@ -3044,6 +3057,16 @@
         "properties": {
           "section": { "type": "string", "const": "encryption" },
           "etag": { "$ref": "#/components/schemas/Etag" }
+        }
+      },
+      "ClearBucketPolicySettingRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["section", "etag"],
+        "properties": {
+          "section": { "type": "string", "const": "policy" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "bindingEtag": { "$ref": "#/components/schemas/Etag" }
         }
       },
       "BucketSettings": {

@@ -15,7 +15,7 @@ use crate::admin::storage_api::bucket::{
     metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict,
 };
 use crate::admin::utils::owned_json_response;
-use crate::app::bucket_usecase::{replace_bucket_cors, replace_bucket_encryption, replace_bucket_tags};
+use crate::app::bucket_usecase::{replace_bucket_cors, replace_bucket_encryption, replace_bucket_policy, replace_bucket_tags};
 use crate::storage::authorization::{authorize_bucket_setting_read, authorize_bucket_setting_write};
 use crate::storage::req_info::ReqInfo;
 use http::StatusCode;
@@ -29,6 +29,7 @@ use rustfs_gateway_types::persistence::{
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{marker::PhantomData, sync::Arc};
@@ -113,10 +114,21 @@ struct EncryptionRuleRequest {
     blocked_encryption_types: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdatePolicyRequest {
+    name: String,
+    etag: String,
+    #[serde(default, deserialize_with = "present_value")]
+    binding_etag: Option<String>,
+    policy: Box<RawValue>,
+}
+
 enum SettingsMutation {
     Tags(Option<PersistedTagging>),
     Cors(Option<CorsConfiguration>),
     Encryption(Option<PersistedBucketEncryptionConfiguration>),
+    Policy(Option<Box<RawValue>>),
 }
 
 #[derive(Deserialize)]
@@ -455,7 +467,8 @@ fn update_settings_section(query: Option<&str>) -> S3Result<&'static str> {
         Some("updateMask=tags") => Ok("tags"),
         Some("updateMask=cors") => Ok("cors"),
         Some("updateMask=encryption") => Ok("encryption"),
-        _ => Err(s3_error!(InvalidArgument, "updateMask must select tags, cors or encryption")),
+        Some("updateMask=policy") => Ok("policy"),
+        _ => Err(s3_error!(InvalidArgument, "updateMask must select tags, cors, encryption or policy")),
     }
 }
 
@@ -471,7 +484,7 @@ fn settings_etag_mismatch() -> S3Error {
     error
 }
 
-fn check_tagging_binding(
+fn check_settings_binding(
     row: &BucketMetadata,
     _store: &Arc<crate::admin::storage_api::runtime::ECStore>,
     supplied: Option<&str>,
@@ -543,7 +556,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 })
                 .collect();
             (body.etag, None, SettingsMutation::Cors(Some(CorsConfiguration { cors_rules })))
-        } else {
+        } else if section == "encryption" {
             let body: UpdateEncryptionRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
             if body.name != expected_name || body.encryption.rules.is_empty() {
                 return Err(s3_error!(
@@ -571,6 +584,12 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 None,
                 SettingsMutation::Encryption(Some(PersistedBucketEncryptionConfiguration { rules })),
             )
+        } else {
+            let body: UpdatePolicyRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            if body.name != expected_name || !body.policy.get().trim_start().starts_with('{') {
+                return Err(s3_error!(InvalidArgument, "a matching settings name and a policy object are required"));
+            }
+            (body.etag, body.binding_etag, SettingsMutation::Policy(Some(body.policy)))
         };
         mutate_bucket_settings(&mut req, store, bucket, &etag, binding.as_deref(), mutation).await
     }
@@ -587,8 +606,9 @@ impl Operation for ClearBucketSettingV5Handler {
             "tags" => SettingsMutation::Tags(None),
             "cors" if body.binding_etag.is_none() => SettingsMutation::Cors(None),
             "encryption" if body.binding_etag.is_none() => SettingsMutation::Encryption(None),
-            "cors" | "encryption" => return Err(s3_error!(InvalidArgument, "bindingEtag is only supported for tags")),
-            _ => return Err(s3_error!(InvalidArgument, "only tags, cors and encryption can be cleared")),
+            "policy" => SettingsMutation::Policy(None),
+            "cors" | "encryption" => return Err(s3_error!(InvalidArgument, "bindingEtag is only supported for tags and policy")),
+            _ => return Err(s3_error!(InvalidArgument, "only tags, cors, encryption and policy can be cleared")),
         };
         mutate_bucket_settings(&mut req, store, bucket, &body.etag, body.binding_etag.as_deref(), mutation).await
     }
@@ -612,6 +632,8 @@ async fn mutate_bucket_settings(
         SettingsMutation::Encryption(_) => {
             ("encryption", S3Action::PutBucketEncryptionAction, S3Action::GetBucketEncryptionAction)
         }
+        SettingsMutation::Policy(Some(_)) => ("policy", S3Action::PutBucketPolicyAction, S3Action::GetBucketPolicyAction),
+        SettingsMutation::Policy(None) => ("policy", S3Action::DeleteBucketPolicyAction, S3Action::GetBucketPolicyAction),
     };
     let Ok(snapshot) = BucketSettingsSnapshot::read(store.clone(), bucket).await else {
         return unavailable(req, bucket, &[(section, write_action)]).await;
@@ -626,7 +648,7 @@ async fn mutate_bucket_settings(
     let expected_incarnation = row.bucket_incarnation_id;
     let (revision, revision_of): (_, fn(&BucketMetadata) -> _) = match mutation {
         SettingsMutation::Tags(tags) => {
-            check_tagging_binding(row, &store, binding)?;
+            check_settings_binding(row, &store, binding)?;
             (replace_bucket_tags(req.envelope(), bucket, &snapshot, tags).await?, |row| {
                 row.tagging_config_updated_at
             })
@@ -638,6 +660,13 @@ async fn mutate_bucket_settings(
             (replace_bucket_encryption(req.envelope(), bucket, &snapshot, encryption).await?, |row| {
                 row.encryption_config_updated_at
             })
+        }
+        SettingsMutation::Policy(policy) => {
+            check_settings_binding(row, &store, binding)?;
+            (
+                replace_bucket_policy(req.envelope(), bucket, &snapshot, policy.as_deref().map(RawValue::get)).await?,
+                |row| row.policy_config_updated_at,
+            )
         }
     };
 
@@ -659,7 +688,7 @@ async fn mutate_bucket_settings(
                         result[section] = value;
                     }
                     #[cfg(feature = "bucket-engines")]
-                    if section == "tags"
+                    if matches!(section, "tags" | "policy")
                         && let Some(etag) = settings_binding_etag(row, &store)
                     {
                         result["bindingEtag"] = Value::String(etag);
@@ -699,12 +728,25 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn bucket_settings_update_mask_rejects_additional_query_pairs(extra in ".{0,128}") {
-            for section in ["tags", "cors", "encryption"] {
+            for section in ["tags", "cors", "encryption", "policy"] {
                 let valid = format!("updateMask={section}");
                 let invalid = format!("{valid}&{extra}");
                 proptest::prop_assert_eq!(update_settings_section(Some(&valid)).unwrap(), section);
                 proptest::prop_assert!(update_settings_section(Some(&invalid)).is_err());
             }
+        }
+
+        #[test]
+        fn bucket_policy_requests_preserve_document_and_reject_duplicate_fields(id in "[a-z0-9]{1,32}") {
+            let document = format!(r#"{{ "Id": "{id}", "Statement": [] }}"#);
+            let base = r#""name":"buckets/photos/settings","etag":"a""#;
+            let input = format!(r#"{{{base},"policy":{document}}}"#);
+            let request: UpdatePolicyRequest = serde_json::from_str(&input).unwrap();
+            proptest::prop_assert_eq!(request.policy.get(), document.as_str());
+            let duplicate = format!(r#"{{{base},"policy":{document},"policy":{{}}}}"#);
+            proptest::prop_assert!(serde_json::from_str::<UpdatePolicyRequest>(&duplicate).is_err());
+            let absent = format!("{{{base}}}");
+            proptest::prop_assert!(serde_json::from_str::<UpdatePolicyRequest>(&absent).is_err());
         }
 
         #[test]

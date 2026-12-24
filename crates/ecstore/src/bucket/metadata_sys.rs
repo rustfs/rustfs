@@ -2736,6 +2736,42 @@ impl BucketSettingsSnapshot {
         .await
     }
 
+    /// Reports whether the authoritative bucket configuration blocks a public policy.
+    /// # Errors
+    /// Returns an error for missing bucket metadata or an unreadable configuration.
+    pub fn blocks_public_policy(&self) -> Result<bool> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        if row.public_access_block_config_xml.is_empty() {
+            return Ok(false);
+        }
+        let config: PublicAccessBlockConfiguration =
+            super::utils::deserialize(&row.public_access_block_config_xml).map_err(|_| {
+                unreadable_config_error(
+                    &self.bucket,
+                    super::metadata::BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
+                    row.public_access_block_config_xml.len(),
+                )
+            })?;
+        Ok(config.block_public_policy.unwrap_or(false))
+    }
+
+    /// Replace or clear the policy while the authorized snapshot is current.
+    /// # Errors
+    /// Returns `PreconditionFailed` if the policy, OPA tags, public access block,
+    /// engine binding or bucket identity changed. Returns storage errors otherwise.
+    pub async fn replace_policy(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(super::metadata::BUCKET_POLICY_CONFIG, |current, expected| {
+            if current.policy_config_updated_at != expected.policy_config_updated_at
+                || current.tagging_config_xml != expected.tagging_config_xml
+                || current.public_access_block_config_xml != expected.public_access_block_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
     async fn replace_config<F>(&self, config_file: &str, prepare: F) -> Result<OffsetDateTime>
     where
         F: FnOnce(&BucketMetadata, &BucketMetadata) -> Result<Vec<u8>> + Send,
@@ -6253,6 +6289,31 @@ mod tests {
         assert!(valid.policy_for_authorization(&store, bucket).unwrap().is_some());
         assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
         assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_policy_snapshot_rejects_changed_public_access_block() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-bucket-policy";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(!snapshot.blocks_public_policy().unwrap());
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
+                b"<PublicAccessBlockConfiguration><BlockPublicPolicy>true</BlockPublicPolicy></PublicAccessBlockConfiguration>"
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let policy = br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec();
+        assert!(matches!(snapshot.replace_policy(policy).await, Err(Error::PreconditionFailed)));
+        let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(current.blocks_public_policy().unwrap());
+        assert!(current.metadata().unwrap().policy_config_json.is_empty());
     }
 
     #[tokio::test]

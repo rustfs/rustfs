@@ -18,6 +18,99 @@ use super::*;
 use rustfs_policy::policy::{Validator, resource::Resource, statement::BPStatement};
 use rustfs_s3_types::s3_error;
 
+const EVENT_SITE_REPLICATION_BUCKET_POLICY_HOOK_FAILED: &str = "site_replication_bucket_policy_hook_failed";
+
+struct PreparedBucketPolicy {
+    data: Vec<u8>,
+    document: serde_json::Value,
+    is_public: bool,
+}
+
+fn prepare_bucket_policy(policy: &str) -> S3Result<PreparedBucketPolicy> {
+    let cfg: BucketPolicy = serde_json::from_str(policy).map_err(|_| s3_error!(MalformedPolicy))?;
+    if cfg.is_valid().is_err() {
+        return Err(s3_error!(MalformedPolicy));
+    }
+    if cfg.statements.iter().any(|statement| statement.principal.has_iam_arn()) {
+        return Err(s3_error!(
+            MalformedPolicy,
+            "Use a local access key instead of an IAM ARN in Principal.AWS"
+        ));
+    }
+    let is_public = cfg
+        .statements
+        .iter()
+        .any(|statement| matches!(statement.effect, Effect::Allow) && statement.principal.is_public());
+    let mut document = serde_json::from_str(policy)
+        .map(serde_json::Value::Object)
+        .map_err(|_| s3_error!(MalformedPolicy))?;
+    let data = if BucketPolicy::normalize_cors_actions(&mut document) {
+        serde_json::to_vec(&document).map_err(to_internal_error)?
+    } else {
+        policy.as_bytes().to_vec()
+    };
+    Ok(PreparedBucketPolicy {
+        data,
+        document,
+        is_public,
+    })
+}
+
+pub(crate) async fn replace_bucket_policy(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    snapshot: &metadata_sys::BucketSettingsSnapshot,
+    policy: Option<&str>,
+) -> S3Result<time::OffsetDateTime> {
+    let (data, document) = if let Some(policy) = policy {
+        let policy = prepare_bucket_policy(policy)?;
+        if policy.is_public && snapshot.blocks_public_policy().map_err(ApiError::from)? {
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
+        (policy.data, Some(policy.document))
+    } else {
+        (Vec::new(), None)
+    };
+    let updated = snapshot.replace_policy(data).await.map_err(|error| match error {
+        StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => {
+            let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+            error.set_status_code(StatusCode::CONFLICT);
+            error
+        }
+        _ => s3_error!(ServiceUnavailable, "bucket policy update could not be confirmed"),
+    })?;
+    publish_bucket_policy(bucket, document, Some(updated), envelope.request_context().cloned()).await;
+    Ok(updated)
+}
+
+async fn publish_bucket_policy(
+    bucket: &str,
+    document: Option<serde_json::Value>,
+    updated: Option<time::OffsetDateTime>,
+    request_context: Option<request_context::RequestContext>,
+) {
+    let operation = if document.is_some() {
+        "put bucket policy"
+    } else {
+        "delete bucket policy"
+    };
+    notify_bucket_metadata_reload(bucket.to_owned(), operation, request_context, false).await;
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "policy");
+    item.policy = document;
+    if let Some(updated) = updated {
+        item.updated_at = Some(updated);
+    }
+    if site_replication_bucket_meta_hook(item).await.is_err() {
+        warn!(
+            event = EVENT_SITE_REPLICATION_BUCKET_POLICY_HOOK_FAILED,
+            component = LOG_COMPONENT_APP,
+            subsystem = LOG_SUBSYSTEM_BUCKET,
+            bucket = %bucket,
+            "Site replication bucket policy hook failed"
+        );
+    }
+}
+
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let pattern = pattern.as_bytes();
     let text = text.as_bytes();
@@ -257,12 +350,7 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket policy", request_context, false).await;
-
-                    let item = sr_bucket_meta_item(bucket.to_owned(), "policy");
-                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                        warn!(bucket = %bucket, error = ?err, "site replication bucket policy delete hook failed");
-                    }
+                    publish_bucket_policy(bucket, None, None, request_context).await;
 
                     Ok(())
                 }
@@ -403,29 +491,8 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    let cfg: BucketPolicy = serde_json::from_str(policy).map_err(|_| s3_error!(MalformedPolicy))?;
-
-                    if cfg.is_valid().is_err() {
-                        return Err(s3_error!(MalformedPolicy));
-                    }
-
-                    if cfg.statements.iter().any(|statement| statement.principal.has_iam_arn()) {
-                        return Err(s3_error!(
-                            MalformedPolicy,
-                            "Use a local access key instead of an IAM ARN in Principal.AWS"
-                        ));
-                    }
-
-                    let mut replication_policy = serde_json::from_str(policy)
-                        .map(serde_json::Value::Object)
-                        .map_err(|_| s3_error!(MalformedPolicy))?;
-
-                    let is_public_policy = cfg
-                        .statements
-                        .iter()
-                        .any(|statement| matches!(statement.effect, Effect::Allow) && statement.principal.is_public());
-
-                    if is_public_policy {
+                    let policy = prepare_bucket_policy(policy)?;
+                    if policy.is_public {
                         match metadata_sys::get_public_access_block_config(bucket).await {
                             Ok((config, _)) => {
                                 if config.block_public_policy.unwrap_or(false) {
@@ -448,23 +515,11 @@ impl DefaultBucketUsecase {
                         }
                     }
 
-                    let data = if BucketPolicy::normalize_cors_actions(&mut replication_policy) {
-                        serde_json::to_vec(&replication_policy).map_err(to_internal_error)?
-                    } else {
-                        policy.as_bytes().to_vec()
-                    };
-
-                    update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, data, expected_incarnation_id)
+                    update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, policy.data, expected_incarnation_id)
                         .await
                         .map_err(ApiError::from)?;
 
-                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket policy", request_context, false).await;
-
-                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "policy");
-                    item.policy = Some(replication_policy);
-                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                        warn!(bucket = %bucket, error = ?err, "site replication bucket policy hook failed");
-                    }
+                    publish_bucket_policy(bucket, Some(policy.document), None, request_context).await;
 
                     Ok(())
                 }

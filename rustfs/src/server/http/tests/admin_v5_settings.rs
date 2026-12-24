@@ -5,6 +5,7 @@ use crate::admin::storage_api::bucket::metadata::{
     OBJECT_LOCK_CONFIG,
 };
 use crate::app::storage_api::bucket::metadata_sys;
+use crate::app::storage_api::bucket_usecase::bucket::metadata::BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG;
 use crate::app::storage_api::bucket_usecase::contract::bucket::{BucketOperations as _, DeleteBucketOptions};
 use serde_json::json;
 
@@ -505,5 +506,102 @@ fn admin_v5_bucket_encryption_writes_preserve_s3_fields_and_require_current_revi
         assert_eq!(after["sections"]["encryption"]["state"], "NOT_CONFIGURED");
         assert_ne!(after["sections"]["encryption"]["etag"], removal["etag"]);
         v5_json(clear(WRITER, removal).await, StatusCode::CONFLICT);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_policy_writes_require_current_revision_and_respect_public_access_block() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use http::header::CONTENT_TYPE;
+    use serde_json::Value;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-policy-writes", || async {
+        const CLEAR: &str = "/rustfs/admin/v5/buckets/settings-test/settings:clear";
+        const WRITER: &str = "list-allowed";
+        const DELETER: &str = "info-unrelated";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        env.ecstore
+            .update_bucket_metadata_config(
+                BUCKET,
+                BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
+                b"<PublicAccessBlockConfiguration><BlockPublicPolicy>true</BlockPublicPolicy></PublicAccessBlockConfiguration>"
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, policy, action) in [
+            (READER, "settings-policy-reader", "s3:GetBucketPolicy"),
+            (WRITER, "settings-policy-writer", "s3:PutBucketPolicy"),
+            (DELETER, "settings-policy-deleter", "s3:DeleteBucketPolicy"),
+        ] {
+            let rules = super::admin_v5_users::policy(json!([
+                {"Effect":"Allow","Action":action,"Resource":"arn:aws:s3:::settings-test"}
+            ]));
+            iam.set_policy(policy, rules).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, policy).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let read = || {
+            answer(
+                edge.clone(),
+                signed(SETTINGS, "sections=policy", AUTHORITY, READER, USER_SECRET, Signed::Header),
+            )
+        };
+        let submit = |key: &str, method: Method, path: &str, query: &str, body: Value| {
+            let mut request = signed_body_request(method, path, query, key, USER_SECRET, Bytes::from(body.to_string()));
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+        let patch = |key, body| submit(key, Method::PATCH, SETTINGS, "updateMask=policy", body);
+        let clear = |key, body| submit(key, Method::POST, CLEAR, "", body);
+        let before = v5_json(read().await, StatusCode::OK);
+        assert_eq!(before["sections"]["policy"]["state"], "NOT_CONFIGURED");
+        let mut policy = json!({
+            "Version":"2012-10-17",
+            "Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::settings-test/*"}]
+        });
+        let mut update = json!({
+            "name":"buckets/settings-test/settings","etag":before["sections"]["policy"]["etag"],"policy":policy
+        });
+        v5_json(patch(WRITER, update.clone()).await, StatusCode::FORBIDDEN);
+        assert_eq!(v5_json(read().await, StatusCode::OK), before);
+        policy["Statement"][0]["Principal"] = json!({"AWS":[READER]});
+        update["policy"] = policy.clone();
+        for key in [READER, DELETER] {
+            v5_json(patch(key, update.clone()).await, StatusCode::FORBIDDEN);
+        }
+        let committed = v5_json(patch(WRITER, update.clone()).await, StatusCode::OK);
+        assert_eq!(committed["sections"], json!({"policy":{"state":"PERMISSION_DENIED"}}));
+        assert!(committed.get("policy").is_none());
+        v5_json(patch(WRITER, update).await, StatusCode::CONFLICT);
+
+        let current = v5_json(read().await, StatusCode::OK);
+        assert_eq!(current["policy"], policy);
+        let legacy = answer(
+            edge.clone(),
+            signed("/settings-test", "policy", AUTHORITY, READER, USER_SECRET, Signed::Header),
+        )
+        .await;
+        assert_eq!(legacy.0, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&legacy.2).unwrap(), policy);
+
+        let removal = json!({"section":"policy","etag":current["sections"]["policy"]["etag"]});
+        for key in [READER, WRITER] {
+            v5_json(clear(key, removal.clone()).await, StatusCode::FORBIDDEN);
+        }
+        let cleared = v5_json(clear(DELETER, removal.clone()).await, StatusCode::OK);
+        assert_eq!(cleared["sections"], json!({"policy":{"state":"PERMISSION_DENIED"}}));
+        v5_json(clear(DELETER, removal.clone()).await, StatusCode::CONFLICT);
+        let after = v5_json(read().await, StatusCode::OK);
+        assert_eq!(after["sections"]["policy"]["state"], "NOT_CONFIGURED");
+        assert_ne!(after["sections"]["policy"]["etag"], removal["etag"]);
     });
 }
