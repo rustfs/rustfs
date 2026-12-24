@@ -1461,18 +1461,9 @@ async fn scan_and_persist_local_bucket_with_store(
         ));
     }
     if let Err(err) = save_result {
-        let retired = crate::scanner_io::scanner_bucket_generation_is_retired(
-            &set,
-            &bucket,
-            cache
-                .info
-                .scan_identity
-                .map(|identity| identity.bucket_incarnation)
-                .or(expected_incarnation),
-        )
-        .await;
-        if partial_result.is_some() || !crate::scanner_io::bucket_deletion_rejected_save(&err, retired) {
-            if retired {
+        let gone = crate::scanner_io::rejected_save_bucket_is_gone(&set, &bucket, &cache, expected_incarnation, &err).await;
+        if partial_result.is_some() || !crate::scanner_io::bucket_deletion_rejected_save(&err, gone) {
+            if gone {
                 return Ok(RemoteScannerFrameResult::NamespaceNotFound);
             }
             return Err(RemoteScannerServerError::worker(format!(

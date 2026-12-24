@@ -2347,10 +2347,12 @@ impl ScannerIOCache for SetDisks {
                             match save_result {
                                 Ok(_) => true,
                                 Err(e) => {
-                                    if scanner_bucket_generation_is_retired(
+                                    if rejected_save_bucket_is_gone(
                                         &store_clone_clone,
                                         &bucket.name,
+                                        &cache,
                                         checkpoint_identity.map(|identity| identity.bucket_incarnation),
+                                        &e,
                                     ).await {
                                         done_save();
                                         record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
@@ -2503,14 +2505,16 @@ impl ScannerIOCache for SetDisks {
                     )
                     .await
                     {
-                        let retired = scanner_bucket_generation_is_retired(
+                        let gone = rejected_save_bucket_is_gone(
                             &store_clone_clone,
                             &bucket.name,
+                            &cache,
                             checkpoint_identity.map(|identity| identity.bucket_incarnation),
+                            &e,
                         ).await;
-                        if !bucket_deletion_rejected_save(&e, retired) {
+                        if !bucket_deletion_rejected_save(&e, gone) {
                             done_save();
-                            if retired {
+                            if gone {
                                 record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                                 continue;
                             }
