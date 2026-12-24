@@ -29,18 +29,34 @@ fn usecase_method_source<'a>(source: &'a crate::guard_sources::SourceSet, method
 fn bucket_create_and_delete_use_admitted_fresh_tasks() {
     let sources = bucket_usecase_sources();
     let source = &sources;
-    for (method, operation, inner_call) in [
+    for (method, expected_call) in [
+        ("execute_create_bucket", "execute_create_bucket_with_mode(envelope, input, false).await"),
         (
-            "execute_create_bucket",
-            "bucket creation",
-            "execute_create_bucket_inner(envelope, input, mutation_permit).await",
-        ),
-        (
-            "execute_delete_bucket",
-            "bucket deletion",
-            "execute_delete_bucket_inner(envelope, input).await",
+            "execute_create_bucket_if_absent",
+            "execute_create_bucket_with_mode(envelope, input, true).await",
         ),
     ] {
+        let body = usecase_method_source(source, method);
+        assert!(body.contains(expected_call), "{method} must use the shared admitted bucket creation path");
+    }
+    let create_body: String = usecase_method_source(source, "execute_create_bucket_with_mode")
+        .split_whitespace()
+        .collect();
+    assert!(
+        create_body.contains("await_bucket_usecase_on_fresh_task(\"bucket creation\""),
+        "bucket creation must use bounded detached-task admission"
+    );
+    let create_inner_call: String = "execute_create_bucket_inner(envelope, input, mutation_permit, create_only).await"
+        .split_whitespace()
+        .collect();
+    assert!(
+        create_body.contains(&create_inner_call),
+        "bucket creation must run its mutation inside the admitted task"
+    );
+    {
+        let method = "execute_delete_bucket";
+        let operation = "bucket deletion";
+        let inner_call = "execute_delete_bucket_inner(envelope, input).await";
         let body = usecase_method_source(source, method);
         assert!(
             body.contains(&format!("await_bucket_usecase_on_fresh_task(\"{operation}\"")),

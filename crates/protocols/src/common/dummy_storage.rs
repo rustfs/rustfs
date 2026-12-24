@@ -106,6 +106,8 @@ pub enum DummyError {
     NoSuchBucket(String),
     #[error("AccessDenied: {0}")]
     AccessDenied(String),
+    #[error("BucketAlreadyExists: {0}")]
+    BucketAlreadyExists(String),
     #[error("NoSuchUpload: {0}")]
     NoSuchUpload(String),
     /// Free-form backend failure pre-seeded by a test. SFTP status-code
@@ -218,6 +220,7 @@ struct Inner {
     head_object_calls: Vec<HeadObjectCall>,
     delete_object_calls: Vec<DeleteObjectCall>,
     create_bucket_calls: Vec<String>,
+    create_bucket_if_absent_calls: Vec<String>,
     delete_bucket_calls: Vec<String>,
 
     // Cancellation-test support. When stall_upload_part is true every
@@ -278,6 +281,7 @@ impl Inner {
             head_object_calls: Vec::new(),
             delete_object_calls: Vec::new(),
             create_bucket_calls: Vec::new(),
+            create_bucket_if_absent_calls: Vec::new(),
             delete_bucket_calls: Vec::new(),
             stall_upload_part: false,
             upload_part_entered: None,
@@ -445,6 +449,11 @@ impl DummyBackend {
             .expect("lock")
             .create_bucket
             .push_back(Ok(CreateBucketOutput::default()));
+    }
+
+    /// Queue a create_bucket error response.
+    pub fn queue_create_bucket_err(&self, error: DummyError) {
+        self.inner.lock().expect("lock").create_bucket.push_back(Err(error));
     }
 
     /// Queue a legacy list_buckets response.
@@ -785,6 +794,11 @@ impl DummyBackend {
         self.inner.lock().expect("lock").create_bucket_calls.clone()
     }
 
+    /// Snapshot the buckets passed to create_bucket_if_absent.
+    pub fn create_bucket_if_absent_calls(&self) -> Vec<String> {
+        self.inner.lock().expect("lock").create_bucket_if_absent_calls.clone()
+    }
+
     /// Snapshot the buckets passed to delete_bucket.
     pub fn delete_bucket_calls(&self) -> Vec<String> {
         self.inner.lock().expect("lock").delete_bucket_calls.clone()
@@ -1012,6 +1026,15 @@ impl StorageBackend for DummyBackend {
         match inner.create_bucket.pop_front() {
             Some(r) => r,
             None => Err(DummyError::Unconfigured("create_bucket")),
+        }
+    }
+
+    async fn create_bucket_if_absent(&self, bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.create_bucket_if_absent_calls.push(bucket.to_string());
+        match inner.create_bucket.pop_front() {
+            Some(r) => r,
+            None => Err(DummyError::Unconfigured("create_bucket_if_absent")),
         }
     }
 

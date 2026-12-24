@@ -1035,14 +1035,18 @@ where
 }
 
 fn mkcol_write_error(error: &(dyn std::error::Error + 'static)) -> FsError {
-    if error
+    let s3_exists = error
         .downcast_ref::<rustfs_s3_types::S3Error>()
-        .is_some_and(|err| matches!(err.code(), S3ErrorCode::PreconditionFailed))
-    {
-        FsError::Exists
-    } else {
-        FsError::GeneralFailure
-    }
+        .is_some_and(|err| matches!(err.code(), S3ErrorCode::PreconditionFailed | S3ErrorCode::BucketAlreadyExists));
+    #[cfg(test)]
+    let exists = s3_exists
+        || matches!(
+            error.downcast_ref::<crate::common::dummy_storage::DummyError>(),
+            Some(crate::common::dummy_storage::DummyError::BucketAlreadyExists(_))
+        );
+    #[cfg(not(test))]
+    let exists = s3_exists;
+    if exists { FsError::Exists } else { FsError::GeneralFailure }
 }
 
 impl<S> WebDavDriver<S>
@@ -1948,7 +1952,7 @@ where
                 .await
                 .map_err(|_| FsError::Forbidden)?;
 
-            match self.storage.create_bucket(&bucket, self.credentials()).await {
+            match self.storage.create_bucket_if_absent(&bucket, self.credentials()).await {
                 Ok(_) => {
                     debug!(
                         event = EVENT_WEBDAV_DIRECTORY_STATE,
@@ -1961,6 +1965,10 @@ where
                     Ok(())
                 }
                 Err(e) => {
+                    let failure = mkcol_write_error(&e);
+                    if matches!(failure, FsError::Exists) {
+                        return Err(failure);
+                    }
                     error!(
                         event = EVENT_WEBDAV_DIRECTORY_STATE,
                         component = LOG_COMPONENT_PROTOCOLS,
@@ -1970,7 +1978,7 @@ where
                         error = %e,
                         "WebDAV bucket create failed"
                     );
-                    Err(FsError::GeneralFailure)
+                    Err(failure)
                 }
             }
         }
@@ -2980,7 +2988,26 @@ mod tests {
         with_test_auth_override(|_, _, _| true, driver.create_dir(&path))
             .await
             .expect("missing bucket may be created");
-        assert_eq!(backend.create_bucket_calls(), ["bucket"]);
+        assert_eq!(backend.create_bucket_if_absent_calls(), ["bucket"]);
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_bucket_write_only_create_only_conflict_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_create_bucket_err(DummyError::BucketAlreadyExists("bucket".to_string()));
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+
+        let result =
+            with_test_auth_override(|action, _, _| matches!(action, S3Action::CreateBucket), driver.create_dir(&path)).await;
+
+        assert!(
+            matches!(result, Err(FsError::Exists)),
+            "write-only MKCOL on an existing bucket must fail with 405"
+        );
+        assert_eq!(backend.create_bucket_if_absent_calls(), ["bucket"]);
+        assert!(backend.create_bucket_calls().is_empty());
     }
 
     #[tokio::test]
@@ -3003,9 +3030,11 @@ mod tests {
     }
 
     #[test]
-    fn mkcol_maps_only_precondition_failure_to_exists() {
+    fn mkcol_maps_create_conflicts_to_exists() {
         let conflict = rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::PreconditionFailed);
         assert!(matches!(super::mkcol_write_error(&conflict), FsError::Exists));
+        let bucket_conflict = rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::BucketAlreadyExists);
+        assert!(matches!(super::mkcol_write_error(&bucket_conflict), FsError::Exists));
         let other = DummyError::Injected("PreconditionFailed".to_owned());
         assert!(matches!(super::mkcol_write_error(&other), FsError::GeneralFailure));
     }
