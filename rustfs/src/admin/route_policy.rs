@@ -186,6 +186,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/tiers", LIST_TIER, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/tiers/{tier}/deletionCheck",
+        LIST_TIER,
+        RouteRiskLevel::Sensitive,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/users", LIST_USERS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/users/{user}/mfa", GET_USER, RouteRiskLevel::Sensitive),
     admin(

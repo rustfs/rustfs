@@ -640,6 +640,38 @@
             }
           }
         },
+        "/tiers/{tier}/deletionCheck": {
+          "get": {
+            "operationId": "GetTierDeletionCheck",
+            "description": "Inspect local lifecycle, transition and cleanup blockers with admin:ListTier. The result is advisory. Deletion independently checks current references and tier state.",
+            "parameters": [
+              {
+                "name": "tier",
+                "in": "path",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[^/]+$"
+                }
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "Local deletion evidence, with explicit incomplete scans and no remote check.",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/TierDeletionCheck"
+                    }
+                  }
+                }
+              },
+              "default": {
+                "$ref": "#/components/responses/Error"
+              }
+            }
+          }
+        },
       "/buckets/{bucket}/notifications": {
         "get": {
           "operationId": "GetBucketNotifications",
@@ -2290,6 +2322,35 @@
               "revision",
               "rules"
             ]
+          },
+          "TierDeletionCheck": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "tierName": { "type": "string" },
+              "proofComplete": { "type": "boolean" },
+              "scanStatus": { "enum": ["complete", "stopped_after_blocker", "incomplete"] },
+              "reasons": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "enum": ["LIFECYCLE_REFERENCE", "LIVE_TRANSITIONED_VERSION", "CLEANUP_PENDING", "TRANSITION_PENDING", "PROOF_INCOMPLETE"]
+                    }
+                  },
+                  "required": ["kind"]
+                }
+              },
+              "remote": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "state": { "const": "not_checked" } },
+                "required": ["state"]
+              }
+            },
+            "required": ["tierName", "proofComplete", "scanStatus", "reasons", "remote"]
           },
           "TierChoice": {
             "type": "object",

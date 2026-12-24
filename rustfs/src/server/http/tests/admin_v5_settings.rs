@@ -925,3 +925,36 @@ fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent()
         assert!(reduced.get("tierChoices").is_none());
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_tier_deletion_check_requires_list_tier_and_supports_rollback() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-tier-deletion-check", || async {
+        const PATH: &str = "/rustfs/admin/v5/tiers/MISSING/deletionCheck";
+        const LEGACY: &str = "/rustfs/admin/v3/tier/MISSING/deletion-check";
+        const WRITER: &str = "list-allowed";
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, action) in [(READER, "admin:ListTier"), (WRITER, "admin:SetTier")] {
+            let policy = super::admin_v5_users::policy(json!([{"Effect":"Allow","Action":action}]));
+            iam.set_policy(key, policy).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, key).await.unwrap();
+        }
+
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
+        let request = |key, path, query| signed(path, query, AUTHORITY, key, USER_SECRET, Signed::Header);
+        v5_json(answer(edge.clone(), request(WRITER, PATH, "")).await, StatusCode::FORBIDDEN);
+        v5_json(answer(edge.clone(), request(READER, PATH, "tier=OTHER")).await, StatusCode::BAD_REQUEST);
+        v5_json(answer(edge.clone(), request(READER, PATH, "")).await, StatusCode::NOT_FOUND);
+
+        config.admin_v5_disabled_methods = vec!["GetTierDeletionCheck".into()];
+        let reduced = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let removed = answer(reduced.clone(), request(READER, PATH, "")).await;
+        assert_eq!(removed.0, StatusCode::NOT_FOUND);
+        let (status, _, body) = answer(reduced, request(READER, LEGACY, "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(std::str::from_utf8(&body).unwrap().contains("TierNotFound"));
+    });
+}

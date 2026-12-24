@@ -31,6 +31,7 @@ use super::{
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
+    tier::GetTierDeletionCheckV5Handler,
     tier_lists_v5::ListTiersV5Handler,
     usage_v5::GetDataUsageV5Handler,
     users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler},
@@ -216,6 +217,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetBucketLifecycleV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/tiers", AdminOperation(&ListTiersV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/tiers/{tier}/deletionCheck",
+        AdminOperation(&GetTierDeletionCheckV5Handler),
+    )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/buckets/{bucket}/objectVersions:search",
@@ -461,6 +467,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetBucketNotifications",
         "GetBucketLifecycle",
         "ListTiers",
+        "GetTierDeletionCheck",
         "SearchObjectVersions",
         "InspectObject",
         "CheckVectorKeys",

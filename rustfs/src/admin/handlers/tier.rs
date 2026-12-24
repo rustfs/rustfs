@@ -13,8 +13,10 @@
 // limitations under the License.
 #![allow(unused_variables, unused_mut, unused_must_use)]
 
+use super::tier_lists_v5::authorize_list_tiers;
+use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::runtime_sources::object_store_from_envelope;
+use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
 use crate::admin::storage_api::NotificationSys;
 use crate::admin::storage_api::runtime_sources::TierConfigMgr;
 use crate::admin::storage_api::s3;
@@ -818,6 +820,28 @@ impl Operation for CheckTierDeletion {
         let report = TierConfigMgr::deletion_check(&current_tier_config_handle(), store, &tier)
             .await
             .map_err(|error| tier_admin_custom_error_response(&error))?;
+        tier_diagnostic_response(StatusCode::OK, &report)
+    }
+}
+
+pub(super) struct GetTierDeletionCheckV5Handler;
+
+#[async_trait::async_trait]
+impl Operation for GetTierDeletionCheckV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let input = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+        let (caller, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
+        authorize_list_tiers(&req, &caller, owner).await?;
+        if req.uri().query().is_some_and(|query| !query.is_empty()) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let tier = resolve_tier_name(req.uri(), &params)?;
+        let report = TierConfigMgr::deletion_check(&app.tier_config().handle(), app.object_store(), &tier).await;
+        if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &app)) {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        let report = report.map_err(|error| tier_admin_custom_error_response(&error))?;
         tier_diagnostic_response(StatusCode::OK, &report)
     }
 }
