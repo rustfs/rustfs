@@ -51,7 +51,7 @@ assert_setting UMask 0077
 assert_setting KeyringMode private
 data_root=/data/rustfs
 state_root=/var/lib/rustfs
-assert_setting ReadWritePaths "$data_root $state_root /var/log/rustfs /etc/default/rustfs"
+assert_setting ReadWritePaths "$data_root $state_root /var/log/rustfs /etc/default/rustfs /opt/rustfs"
 
 # A relative volume would resolve under the read-only WorkingDirectory.
 example="$repo_root/deploy/config/rustfs.env"

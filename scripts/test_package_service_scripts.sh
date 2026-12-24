@@ -9,6 +9,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 
 mkdir -p "${test_tmp}/bin"
 mkdir -p "${test_tmp}/run/systemd/system"
+mkdir -p "${test_tmp}/etc/systemd/system/rustfs.service.d"
 cat > "${test_tmp}/bin/getent" <<'SCRIPT'
 #!/bin/sh
 exit 0
@@ -54,6 +55,7 @@ run_script() {
     sed \
       -e "s#/run/systemd/system#${test_tmp}/run/systemd/system#g" \
       -e "s#/run/rustfs-package-upgrade-was-active#${test_tmp}/run/rustfs-package-upgrade-was-active#g" \
+      -e "s#/etc/systemd/system/rustfs.service.d#${test_tmp}/etc/systemd/system/rustfs.service.d#g" \
       -e "s#/etc/default/rustfs#${test_tmp}/etc/default/rustfs#g" \
       > "${test_tmp}/${name}"
   /bin/chmod +x "${test_tmp}/${name}"
@@ -133,6 +135,29 @@ perm_log="${test_tmp}/perms"
 PACKAGE_PERM_LOG="$perm_log" run_script after-install configure
 grep -Fx "chown root:rustfs ${test_tmp}/etc/default/rustfs" "$perm_log" > /dev/null
 grep -Fx "chmod 660 ${test_tmp}/etc/default/rustfs" "$perm_log" > /dev/null
+dropin_file="${test_tmp}/etc/systemd/system/rustfs.service.d/10-rustfs-package-paths.conf"
+[[ ! -e $dropin_file ]]
+
+# Existing custom volume, state, queue, and log paths must stay writable after an upgrade.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_ACCESS_KEY=upgrade-key
+RUSTFS_VOLUMES="/mnt/disk{1...4}/rustfs /srv/rustfs-drive http://node{1...4}:9000/data"
+RUSTFS_TARGET_STORE_DIR=/srv/rustfs-state
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/notify-webhook
+RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
+ENVEOF
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-install configure 1.0.0
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+ReadWritePaths=-/mnt/disk1/rustfs -/mnt/disk2/rustfs -/mnt/disk3/rustfs -/mnt/disk4/rustfs -/srv/notify-webhook -/srv/rustfs-drive -/srv/rustfs-logs -/srv/rustfs-state
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# An unset configuration removes only the managed compatibility drop-in.
+: > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure
+[[ ! -e $dropin_file ]]
 
 # Symlinked /etc/default/rustfs must not have its target ownership/mode mutated
 rm -f "${test_tmp}/etc/default/rustfs"

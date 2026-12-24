@@ -76,7 +76,8 @@ SystemCallErrorNumber=EPERM
 UMask=0077
 KeyringMode=private
 # /etc/default/rustfs stays writable for direct config hot-reload; the rest of /etc is read-only.
-ReadWritePaths=/data/rustfs /var/lib/rustfs /var/log/rustfs /etc/default/rustfs
+# /opt/rustfs keeps the default notification/audit queues and relative volume paths writable.
+ReadWritePaths=/data/rustfs /var/lib/rustfs /var/log/rustfs /etc/default/rustfs /opt/rustfs
 
 [Install]
 WantedBy=multi-user.target

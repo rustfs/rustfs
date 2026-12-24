@@ -51,16 +51,16 @@ sudo systemctl daemon-reload
 
 ### 3.1 Custom mounts and upgrades
 
-`ProtectSystem=strict` makes the service working directory read-only. Before upgrading, check every local volume, queue and log path in the existing configuration. Keep existing data in place. If a volume uses a relative path, resolve it against `/opt/rustfs` and allow that same absolute directory.
+`ProtectSystem=strict` makes most of the filesystem read-only, while the unit keeps `/opt/rustfs` writable so the default `/opt/rustfs/events` and `/opt/rustfs/audit` queues and relative volume paths under the working directory keep working after an upgrade. For DEB and RPM upgrades, the package post-install script reads the existing `/etc/default/rustfs` and writes `/etc/systemd/system/rustfs.service.d/10-rustfs-package-paths.conf` with `ReadWritePaths` entries for configured local volumes, `RUSTFS_TARGET_STORE_DIR`, per-target queue directories, and `RUSTFS_OBS_LOG_DIRECTORY`; paths outside `/opt/rustfs` are prefixed with `-` so a missing mount does not block startup. Check every local volume, queue, and log path in the existing configuration and keep existing data in place.
 
-For example, if `RUSTFS_VOLUMES="/mnt/disk{1...4}/rustfs"`, mount the drives, create each data directory and give the `rustfs` user write access. Run `sudo systemctl edit rustfs.service` and add the following drop-in. Keep the original `/data/rustfs` directory present because the unit lists it as a required path.
+For a manual installation with `RUSTFS_VOLUMES="/mnt/disk{1...4}/rustfs"`, mount the drives, create each data directory, and give the `rustfs` user write access. Run `sudo systemctl edit rustfs.service` and add the following drop-in. Keep the original `/data/rustfs` directory present because the unit lists it as a required path.
 
 ```ini
 [Service]
 ReadWritePaths=/mnt/disk1/rustfs /mnt/disk2/rustfs /mnt/disk3/rustfs /mnt/disk4/rustfs
 ```
 
-Add only the required paths. Existing notification and audit queues using the default directories need `ReadWritePaths=/opt/rustfs/events /opt/rustfs/audit`. Create those directories first. For new installations the example sets `RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs` to use the writable state directory. Run `sudo systemctl daemon-reload` and restart the service during the deployment window to apply the sandbox changes.
+Add only the required paths. The packaged unit already allows `/opt/rustfs`, `/data/rustfs`, `/var/lib/rustfs`, and `/var/log/rustfs`; queue directories stored in cluster target metadata outside those paths still need an explicit `ReadWritePaths` drop-in. For new installations the example sets `RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs` to use the writable state directory. Run `sudo systemctl daemon-reload` and restart the service during the deployment window to apply the sandbox changes.
 
 ## 4. Service Management
 
