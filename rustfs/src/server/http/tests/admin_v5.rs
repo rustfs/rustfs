@@ -419,7 +419,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         explicit_null["reservationProtocol"] = Value::Null;
         for (query, request) in [
             ("", update.clone()),
-            ("updateMask=limitBytes&updateMask=limitBytes", update.clone()),
+            ("updateMask=reservationProtocol", update.clone()),
             ("updateMask=limitBytes%2CreservationProtocol", update.clone()),
             ("updateMask=limitBytes&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6", update.clone()),
             (mask, explicit_null),
