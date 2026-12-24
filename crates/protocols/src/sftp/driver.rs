@@ -25,7 +25,9 @@
 
 use super::attrs;
 use super::constants::limits::S3_COPY_OBJECT_MAX_SIZE;
-use super::errors::{SftpError, auth_err, auth_err_unreachable, is_no_such_upload_error, ok_status, s3_error_to_sftp};
+use super::errors::{
+    SftpError, auth_err, auth_err_unreachable, is_no_such_upload_error, is_not_found_error, ok_status, s3_error_to_sftp,
+};
 use super::lifecycle::SessionDiag;
 use super::paths::{copy_source_value, parse_s3_path, sanitise_control_bytes};
 use super::state::{HandleState, WritePhase};
@@ -455,6 +457,23 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                 );
                 Err(auth_err_unreachable(action.as_str(), bucket, key))
             }
+        }
+    }
+
+    /// Checks that a REMOVE target exists when the caller may read object
+    /// metadata. Callers with only delete permission keep the idempotent
+    /// S3 delete behavior without gaining an existence oracle.
+    pub(super) async fn object_exists_for_remove(&self, bucket: &str, key: &str) -> Result<bool, SftpError> {
+        if !self.is_authorized(&S3Action::HeadObject, bucket, Some(key)).await? {
+            return Ok(true);
+        }
+        match self
+            .run_backend_with_err("head_object", self.storage.head_object(bucket, key, self.credentials()))
+            .await?
+        {
+            Ok(_) => Ok(true),
+            Err(error) if is_not_found_error(&error) => Ok(false),
+            Err(error) => Err(s3_error_to_sftp("head_object", error)),
         }
     }
 }
@@ -919,6 +938,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
 
         self.authorize(&S3Action::DeleteObject, &bucket, Some(&object_key)).await?;
 
+        if !self.object_exists_for_remove(&bucket, &object_key).await? {
+            return Err(SftpError::code(StatusCode::NoSuchFile));
+        }
         self.run_backend("delete_object", self.storage.delete_object(&bucket, &object_key, self.credentials()))
             .await?;
         Ok(ok_status(id))
@@ -1362,6 +1384,39 @@ mod tests {
             backend.delete_object_calls().is_empty(),
             "denied source delete must not reach the backend"
         );
+    }
+
+    #[tokio::test]
+    async fn remove_missing_file_returns_no_such_file_without_deleting() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_object_not_found();
+        let mut driver = build_driver(backend.clone(), TEST_PART_SIZE);
+
+        let error = with_test_auth_override(|_, _, _| true, driver.remove(1, "/bucket/missing.txt".to_string()))
+            .await
+            .expect_err("REMOVE of a missing file must report NoSuchFile");
+
+        assert_eq!(StatusCode::from(error), StatusCode::NoSuchFile);
+        assert_eq!(backend.head_object_calls().len(), 1);
+        assert!(backend.delete_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_without_read_permission_keeps_idempotent_delete() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_delete_object_ok();
+        let mut driver = build_driver(backend.clone(), TEST_PART_SIZE);
+
+        let status = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::HeadObject),
+            driver.remove(2, "/bucket/delete-only.txt".to_string()),
+        )
+        .await
+        .expect("delete-only caller keeps idempotent success");
+
+        assert!(matches!(status.status_code, StatusCode::Ok));
+        assert!(backend.head_object_calls().is_empty(), "delete-only caller must not probe existence");
+        assert_eq!(backend.delete_object_calls().len(), 1);
     }
 
     #[tokio::test]
