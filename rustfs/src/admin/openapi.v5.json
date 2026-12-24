@@ -875,6 +875,35 @@
         }
       }
     },
+    "/accessKeys:search": {
+      "post": {
+        "operationId": "SearchAccessKeys",
+        "description": "Search derived access keys for the selected provider and IAM principals. An empty principals array selects the provider's legacy bulk directory scope. Cross-principal, cross-provider and full-directory searches also require admin:ListUsers.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["provider", "principals"],
+                "properties": {
+                  "provider": {"type": "string", "enum": ["builtin", "ldap", "openid"]},
+                  "principals": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                  "kind": {"type": "string", "enum": ["SERVICE_ACCOUNT", "STS"]},
+                  "pageSize": {"type": "integer", "minimum": 0, "default": 50},
+                  "pageToken": {"type": "string"}
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "Authorized access keys.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccessKeyList"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/account": {
       "get": {
         "operationId": "GetAccount",

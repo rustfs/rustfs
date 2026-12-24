@@ -1538,6 +1538,18 @@ where
         Box::pin(async move { self.store.list_sts_accounts(access_key).await })
     }
 
+    /// List redacted STS credentials whose parent is in the authorized set.
+    pub fn list_sts_accounts_for_parents(&self, parents: &HashSet<String>) -> Vec<Credentials> {
+        self.store
+            .list_sts_accounts_matching(|parent| !parent.is_empty() && parents.contains(parent))
+    }
+
+    /// List redacted service credentials whose parent is in the authorized set.
+    pub fn list_service_accounts_for_parents(&self, parents: &HashSet<String>) -> Vec<Credentials> {
+        self.store
+            .list_service_accounts_matching(|parent| !parent.is_empty() && parents.contains(parent))
+    }
+
     pub fn get_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Credentials, Option<Policy>)>> {
         Box::pin(async move {
             let (mut da, policy) = self.get_service_account_internal(access_key).await?;
