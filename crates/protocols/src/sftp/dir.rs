@@ -303,7 +303,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                 Err(error) => return Err(s3_error_to_sftp("head_bucket", error)),
             }
         }
-        self.run_backend("create_bucket", self.storage.create_bucket(bucket, self.credentials()))
+        self.run_backend("create_bucket", self.storage.create_bucket_if_absent(bucket, self.credentials()))
             .await?;
         Ok(())
     }
@@ -1019,6 +1019,30 @@ mod tests {
         .expect_err("MKDIR on an existing bucket must fail");
 
         assert!(matches!(StatusCode::from(error), StatusCode::Failure));
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkdir_bucket_write_only_uses_create_only_and_reports_conflict() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_create_bucket_ok();
+        backend.queue_create_bucket_err(DummyError::BucketAlreadyExists("bucket".to_string()));
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        with_test_auth_override(|action, _, _| matches!(action, S3Action::CreateBucket), async {
+            driver
+                .mkdir(8, "/bucket".to_string(), russh_sftp::protocol::FileAttributes::default())
+                .await
+                .expect("first bucket create");
+            let error = driver
+                .mkdir(9, "/bucket".to_string(), russh_sftp::protocol::FileAttributes::default())
+                .await
+                .expect_err("conflicting bucket create");
+            assert_eq!(StatusCode::from(error), StatusCode::Failure);
+        })
+        .await;
+
+        assert_eq!(backend.create_bucket_if_absent_calls(), vec!["bucket".to_string(), "bucket".to_string()]);
         assert!(backend.create_bucket_calls().is_empty());
     }
 

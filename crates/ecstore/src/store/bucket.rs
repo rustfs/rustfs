@@ -2424,6 +2424,9 @@ impl ECStore {
             }
         };
         let confirmed_missing = existing_bucket_info.is_none();
+        if opts.create_only && !confirmed_missing {
+            return Err(StorageError::BucketExists(bucket.to_string()));
+        }
         let mut retry_metadata = None;
         if confirmed_missing
             && !opts.no_lock
