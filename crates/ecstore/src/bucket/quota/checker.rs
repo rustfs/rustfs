@@ -68,6 +68,20 @@ impl BucketQuotaSnapshot {
         Self::read_projection(store, bucket, include_usage.then_some(LedgerView::Settled)).await
     }
 
+    /// Replace the quota from this snapshot, preserving its bucket binding.
+    ///
+    /// # Errors
+    /// Returns a precondition or missing bucket error when the snapshot is stale
+    /// and a storage error when the new quota cannot be durably committed.
+    pub async fn replace_if_current(
+        &self,
+        store: &Arc<crate::store::ECStore>,
+        bucket: &str,
+        quota: &BucketQuota,
+    ) -> Result<OffsetDateTime, StorageError> {
+        crate::bucket::metadata_sys::replace_quota_if_current(store, bucket, self, quota).await
+    }
+
     /// Read measurements and reservations separately without initializing a
     /// ledger or migrating the bucket's reservation protocol.
     ///

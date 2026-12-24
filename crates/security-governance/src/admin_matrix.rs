@@ -21,6 +21,7 @@ pub enum HttpMethod {
     Delete,
     Get,
     Head,
+    Patch,
     Post,
     Put,
 }
@@ -31,6 +32,7 @@ impl HttpMethod {
             Self::Delete => "DELETE",
             Self::Get => "GET",
             Self::Head => "HEAD",
+            Self::Patch => "PATCH",
             Self::Post => "POST",
             Self::Put => "PUT",
         }

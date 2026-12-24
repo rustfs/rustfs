@@ -1608,6 +1608,59 @@ pub fn update_quota_with_sys_if_incarnation_and_revision<'a>(
     })
 }
 
+pub(crate) async fn replace_quota_if_current(
+    store: &Arc<ECStore>,
+    bucket: &str,
+    current: &super::quota::checker::BucketQuotaSnapshot,
+    quota: &BucketQuota,
+) -> Result<OffsetDateTime> {
+    let sys = require_bucket_metadata_sys_in(&store.ctx)?;
+    if !sys
+        .read()
+        .await
+        .object_store_if_live()
+        .is_some_and(|owner| Arc::ptr_eq(store, &owner))
+    {
+        return Err(Error::other("bucket quota metadata belongs to another store"));
+    }
+    let proof = if quota.get_quota_limit().is_some() {
+        use crate::services::notification_sys as fleet;
+        if quota.uses_sharded_reservations() && current.config.reservation_protocol != quota.reservation_protocol {
+            let _ = fleet::acquire_or_probe_sharded_quota_fleet_proof().await;
+        }
+        Some(fleet::acquire_or_probe_cross_pool_fence_fleet_proof().await.ok_or_else(|| {
+            Error::NamespaceLockQuorumUnavailable {
+                mode: "quota_capability",
+                bucket: bucket.to_string(),
+                object: rustfs_config::QUOTA_CONFIG_FILE.to_string(),
+                required: 1,
+                achieved: 0,
+            }
+        })?)
+    } else {
+        None
+    };
+    // Acquire the bucket lifecycle fence before the metadata transaction lock.
+    let guard = acquire_config_write_guard_with_migration(sys.clone(), bucket, Some(current.bucket_incarnation), false)
+        .boxed()
+        .await?;
+    let (updated, ()) = update_config_with_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, |metadata| {
+        if metadata.quota_config_updated_at != current.quota_revision
+            || metadata.quota_config.as_ref().unwrap_or(&BucketQuota::default()) != &current.config
+            || (!metadata.quota_config_json.is_empty() && metadata.quota_config.is_none())
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        if let Some(proof) = &proof {
+            validate_quota_fleet_proof(bucket, proof)?;
+        }
+        Ok((serde_json::to_vec(quota).map_err(Error::other)?, ()))
+    })
+    .boxed()
+    .await?;
+    Ok(updated)
+}
+
 pub fn update_bucket_targets_under_transaction_lock<'a>(
     guard: &'a BucketMetadataMutationGuard,
     bucket: &'a str,

@@ -24,7 +24,7 @@ use super::{
     object_versions_v5::SearchObjectVersionsV5Handler,
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pools_v5::PoolRead,
-    quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
+    quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     storage_units::GetStorageUnitsV5Handler,
@@ -55,6 +55,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/quota",
         AdminOperation(&GetBucketQuotaV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/buckets/{bucket}/quota",
+        AdminOperation(&UpdateBucketQuotaV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/quota:clear",
+        AdminOperation(&ClearBucketQuotaV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/account", AdminOperation(&GetAccountV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/account/usage", AdminOperation(&GetAccountUsageV5Handler))?;
@@ -223,11 +233,20 @@ pub(super) async fn read_json_body<T: serde::de::DeserializeOwned>(req: &mut Adm
 }
 
 pub(super) async fn read_limited_json_body<T: serde::de::DeserializeOwned>(req: &mut AdminRequest, limit: usize) -> S3Result<T> {
+    if req.uri().query().is_some_and(|query| !query.is_empty()) {
+        return Err(s3_error!(InvalidRequest));
+    }
+    read_json_body_with_validated_query(req, limit).await
+}
+
+pub(super) async fn read_json_body_with_validated_query<T: serde::de::DeserializeOwned>(
+    req: &mut AdminRequest,
+    limit: usize,
+) -> S3Result<T> {
     let mut types = req.headers().get_all(header::CONTENT_TYPE).iter();
     let media_type = types.next().and_then(|value| value.to_str().ok()).unwrap_or_default();
     let mut parts = media_type.split(';').map(str::trim);
-    if req.uri().query().is_some_and(|query| !query.is_empty())
-        || types.next().is_some()
+    if types.next().is_some()
         || !parts
             .next()
             .is_some_and(|value| value.eq_ignore_ascii_case("application/json"))
@@ -296,6 +315,10 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "EtagMismatch" {
+        let body = error_details(status, "ABORTED", "ETAG_MISMATCH", "The resource has changed. Read its current etag.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::BAD_REQUEST && error.code().as_str() == "InvalidPageToken" {
         let body = error_details(status, "INVALID_ARGUMENT", "INVALID_PAGE_TOKEN", "The page token is invalid.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -312,11 +335,14 @@ pub(crate) fn response(result: Result<AdminResponse, StatusCode>) -> AdminRespon
     AdminResponse::with_headers(status, body, headers)
 }
 
-pub(crate) fn method_not_allowed(allowed: &'static str) -> AdminResponse {
+pub(crate) fn method_not_allowed(allowed: &str) -> Result<AdminResponse, StatusCode> {
     let status = StatusCode::METHOD_NOT_ALLOWED;
     let mut headers = HeaderMap::new();
-    headers.insert(header::ALLOW, HeaderValue::from_static(allowed));
-    AdminResponse::with_headers(status, Body::from(error_body(status)), headers)
+    headers.insert(
+        header::ALLOW,
+        HeaderValue::from_str(allowed).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    Ok(AdminResponse::with_headers(status, Body::from(error_body(status)), headers))
 }
 
 /// Replace only the wire body of an edge rejection. Preserve request IDs, CORS
@@ -349,6 +375,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     let methods = [
         "GetApiCapabilities",
         "GetBucketQuota",
+        "UpdateBucketQuota",
+        "ClearBucketQuota",
         "GetAccount",
         "GetAccountUsage",
         "GetAccountAdminStatus",
@@ -514,21 +542,21 @@ mod tests {
     }
 
     #[test]
-    fn discovery_matches_the_read_only_openapi_contract() {
+    fn discovery_matches_the_openapi_contract() {
         use std::collections::BTreeSet;
         let doc: Value = serde_json::from_str(include_str!("../openapi.v5.json")).expect("v5 OpenAPI document");
         let paths = doc["paths"].as_object().unwrap();
         let mut declared: BTreeSet<_> = paths
             .values()
-            .map(|entry| {
-                assert_eq!(entry.as_object().unwrap().len(), 1);
-                let operation = entry.get("get").or_else(|| entry.get("post")).unwrap();
-                operation["operationId"].as_str().unwrap()
-            })
+            .flat_map(|entry| entry.as_object().unwrap().values())
+            .map(|operation| operation["operationId"].as_str().unwrap())
             .collect();
         let local = capabilities(true, &[]);
         let methods = local["methods"].as_array().unwrap();
-        assert_eq!(declared.len(), paths.len());
+        assert_eq!(
+            declared.len(),
+            paths.values().map(|entry| entry.as_object().unwrap().len()).sum::<usize>()
+        );
         if !cfg!(feature = "bucket-engines") {
             assert!(declared.remove("GetKvOverview"));
             assert!(declared.remove("VerifyKvEntryRead"));

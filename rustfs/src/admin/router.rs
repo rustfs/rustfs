@@ -1005,6 +1005,8 @@ fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
         && query_value_exact(uri, "token").is_some_and(|token| !token.is_empty())
 }
 
+const ADMIN_V5_METHODS: [(&str, Method); 3] = [("get", Method::GET), ("patch", Method::PATCH), ("post", Method::POST)];
+
 impl<T> S3Router<T> {
     pub(crate) fn console_enabled(&self) -> bool {
         self.console_enabled
@@ -1043,7 +1045,7 @@ impl<T> S3Router<T> {
             let (path, verb) = paths
                 .iter()
                 .find_map(|(path, item)| {
-                    [("get", Method::GET), ("post", Method::POST)]
+                    ADMIN_V5_METHODS
                         .into_iter()
                         .find(|(key, _)| item[*key]["operationId"] == method.as_str())
                         .map(|(_, verb)| (path, verb))
@@ -1324,12 +1326,16 @@ pub(crate) fn dispatch<T: OwnedOperation>(
                     .call(request, mat.params)
                     .await
                     .or_else(super::handlers::admin_v5::handler_error)
-            } else if router.table.at(&route_key(&Method::GET, path)).is_ok() {
-                Ok(super::handlers::admin_v5::method_not_allowed("GET"))
-            } else if router.table.at(&route_key(&Method::POST, path)).is_ok() {
-                Ok(super::handlers::admin_v5::method_not_allowed("POST"))
             } else {
-                Err(StatusCode::NOT_FOUND)
+                let allowed: Vec<_> = ADMIN_V5_METHODS
+                    .iter()
+                    .filter_map(|(_, method)| router.table.at(&route_key(method, path)).is_ok().then_some(method.as_str()))
+                    .collect();
+                if allowed.is_empty() {
+                    Err(StatusCode::NOT_FOUND)
+                } else {
+                    super::handlers::admin_v5::method_not_allowed(&allowed.join(", "))
+                }
             };
             return Ok(super::handlers::admin_v5::response(result));
         }

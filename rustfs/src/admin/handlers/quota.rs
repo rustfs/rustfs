@@ -43,7 +43,7 @@ use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_madmin::{SITE_REPL_API_VERSION, SRBucketMeta};
 use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
-use rustfs_s3_types::{Body, S3Error, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json;
 use sha2::{Digest, Sha256};
@@ -428,6 +428,8 @@ impl BucketQuotaProtocolMigrationReport {
 pub struct SetBucketQuotaHandler;
 pub struct GetBucketQuotaHandler;
 pub struct GetBucketQuotaV5Handler;
+pub struct UpdateBucketQuotaV5Handler;
+pub struct ClearBucketQuotaV5Handler;
 pub struct GetBucketQuotaStatsV5Handler;
 pub struct ClearBucketQuotaHandler;
 pub struct GetBucketQuotaStatsHandler;
@@ -605,31 +607,7 @@ impl Operation for SetBucketQuotaHandler {
         let metadata_reload =
             notify_quota_metadata_reload(app_context_from_envelope(req.envelope()), bucket.clone(), "set_bucket_quota").await;
 
-        if !is_vector_storage_bucket(&bucket)
-            && let Err(err) = site_replication_bucket_meta_hook(SRBucketMeta {
-                bucket: bucket.clone(),
-                r#type: "quota-config".to_string(),
-                quota: Some(
-                    serde_json::to_value(&quota)
-                        .map_err(|e| s3_error!(InternalError, "failed to encode quota payload: {}", e))?,
-                ),
-                updated_at: Some(updated_at),
-                api_version: Some(SITE_REPL_API_VERSION.to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            warn!(
-                event = EVENT_ADMIN_QUOTA_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_QUOTA,
-                action = "set_bucket_quota",
-                bucket = %bucket,
-                state = "site_replication_hook_failed",
-                error = ?err,
-                "admin quota state"
-            );
-        }
+        replicate_quota_config(&bucket, &quota, updated_at, "set_bucket_quota").await?;
 
         // Get real-time usage from data usage system
         let current_usage = current_usage_from_context(&bucket).await;
@@ -653,6 +631,39 @@ impl Operation for SetBucketQuotaHandler {
 
         Ok(AdminResponse::new(StatusCode::OK, Body::from(json)))
     }
+}
+
+async fn replicate_quota_config(
+    bucket: &str,
+    quota: &BucketQuota,
+    updated_at: time::OffsetDateTime,
+    action: &'static str,
+) -> S3Result<()> {
+    if !is_vector_storage_bucket(bucket)
+        && let Err(err) = site_replication_bucket_meta_hook(SRBucketMeta {
+            bucket: bucket.to_owned(),
+            r#type: "quota-config".to_string(),
+            quota: Some(
+                serde_json::to_value(quota).map_err(|e| s3_error!(InternalError, "failed to encode quota payload: {}", e))?,
+            ),
+            updated_at: Some(updated_at),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            ..Default::default()
+        })
+        .await
+    {
+        warn!(
+            event = EVENT_ADMIN_QUOTA_STATE,
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_QUOTA,
+            action,
+            bucket = %bucket,
+            state = "site_replication_hook_failed",
+            error = ?err,
+            "admin quota state"
+        );
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -824,8 +835,8 @@ impl BucketQuotaStatsV5 {
 }
 
 impl BucketQuotaV5 {
-    pub(super) fn from_snapshot(bucket: &str, snapshot: BucketQuotaSnapshot) -> S3Result<Self> {
-        let usage = QuotaUsageV5::from_snapshot(&snapshot)?;
+    pub(super) fn from_snapshot(bucket: &str, snapshot: &BucketQuotaSnapshot) -> S3Result<Self> {
+        let usage = QuotaUsageV5::from_snapshot(snapshot)?;
         let limit = snapshot.config.get_quota_limit();
         let name = format!("buckets/{bucket}/quota");
         // Only configuration changes invalidate the etag. The incarnation
@@ -877,15 +888,199 @@ async fn read_quota_v5(req: AdminRequest, params: Params<'_, '_>, view: QuotaVie
         QuotaView::Stats => BucketQuotaSnapshot::read_stats(store, bucket).await,
         QuotaView::Full | QuotaView::Config => BucketQuotaSnapshot::read(store, bucket, view == QuotaView::Full).await,
     }
-    .map_err(|error| match error {
-        StorageError::BucketNotFound(_) => s3_error!(NoSuchBucket, "bucket not found"),
-        _ => s3_error!(ServiceUnavailable, "bucket quota unavailable"),
-    })?;
+    .map_err(quota_read_error_v5)?;
     let json = match view {
         QuotaView::Stats => serde_json::to_vec(&BucketQuotaStatsV5::from_snapshot(bucket, snapshot)?),
-        QuotaView::Full | QuotaView::Config => serde_json::to_vec(&BucketQuotaV5::from_snapshot(bucket, snapshot)?),
+        QuotaView::Full | QuotaView::Config => serde_json::to_vec(&BucketQuotaV5::from_snapshot(bucket, &snapshot)?),
     }
     .map_err(|_| s3_error!(InternalError, "failed to serialize bucket quota"))?;
+    Ok(AdminResponse::new(StatusCode::OK, Body::from(json)))
+}
+
+fn quota_read_error_v5(error: StorageError) -> S3Error {
+    match error {
+        StorageError::BucketNotFound(_) => s3_error!(NoSuchBucket, "bucket not found"),
+        _ => s3_error!(ServiceUnavailable, "bucket quota unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateQuotaV5Request {
+    name: String,
+    etag: String,
+    limit_bytes: String,
+    #[serde(default, deserialize_with = "deserialize_quota_protocol")]
+    reservation_protocol: Option<u32>,
+}
+
+fn deserialize_quota_protocol<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearQuotaV5Request {
+    etag: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaMutationV5 {
+    #[serde(flatten)]
+    quota: BucketQuotaV5,
+    reload_state: &'static str,
+}
+
+fn quota_update_mask(query: Option<&str>) -> S3Result<bool> {
+    let query = query.filter(|query| !query.contains('&')).unwrap_or_default();
+    match form_urlencoded::parse(query.as_bytes()).next() {
+        Some((key, value)) if key == "updateMask" => match value.as_ref() {
+            "limitBytes" => Ok(false),
+            "limitBytes,reservationProtocol" | "reservationProtocol,limitBytes" => Ok(true),
+            _ => Err(s3_error!(InvalidArgument, "invalid quota update mask")),
+        },
+        _ => Err(s3_error!(InvalidArgument, "quota update mask is required")),
+    }
+}
+
+impl UpdateQuotaV5Request {
+    fn parse_limit(&self, bucket: &str, protocol_selected: bool) -> S3Result<u64> {
+        if self.name != format!("buckets/{bucket}/quota")
+            || self.reservation_protocol.is_some() != protocol_selected
+            || self
+                .reservation_protocol
+                .is_some_and(|protocol| !matches!(protocol, QUOTA_RESERVATION_PROTOCOL_V1 | QUOTA_RESERVATION_PROTOCOL_V2))
+            || (is_vector_storage_bucket(bucket) && self.reservation_protocol != Some(QUOTA_RESERVATION_PROTOCOL_V2))
+        {
+            return Err(s3_error!(InvalidArgument, "invalid bucket quota update"));
+        }
+        self.limit_bytes
+            .parse::<u64>()
+            .ok()
+            .filter(|_| !self.limit_bytes.starts_with('0') && self.limit_bytes.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| s3_error!(InvalidArgument, "quota limit must be a positive decimal byte count"))
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for UpdateBucketQuotaV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params
+            .get("bucket")
+            .ok_or_else(|| s3_error!(InvalidArgument, "bucket is required"))?;
+        authorize_quota_write(&req, bucket).await?;
+        let protocol_selected = quota_update_mask(req.uri().query())?;
+        let body: UpdateQuotaV5Request = super::admin_v5::read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
+        let limit = body.parse_limit(bucket, protocol_selected)?;
+        mutate_quota_v5(&req, bucket, &body.etag, Some((limit, body.reservation_protocol))).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for ClearBucketQuotaV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params
+            .get("bucket")
+            .ok_or_else(|| s3_error!(InvalidArgument, "bucket is required"))?;
+        authorize_quota_write(&req, bucket).await?;
+        let body: ClearQuotaV5Request = super::admin_v5::read_json_body(&mut req).await?;
+        mutate_quota_v5(&req, bucket, &body.etag, None).await
+    }
+}
+
+async fn authorize_quota_write(req: &AdminRequest, bucket: &str) -> S3Result<()> {
+    validate_quota_bucket_name(bucket)?;
+    authorize_admin_envelope_with_context_and_scope(
+        req.envelope(),
+        QuotaView::Config.actions(bucket),
+        AdminResourceScope::bucket(bucket),
+    )
+    .await?;
+    Ok(())
+}
+
+fn quota_etag_mismatch() -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+    error.set_status_code(StatusCode::CONFLICT);
+    error
+}
+
+async fn mutate_quota_v5(
+    req: &AdminRequest,
+    bucket: &str,
+    etag: &str,
+    update: Option<(u64, Option<u32>)>,
+) -> S3Result<AdminResponse> {
+    if !etag
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| !s.is_empty() && !s.contains('"'))
+    {
+        return Err(s3_error!(InvalidArgument, "a quota etag is required"));
+    }
+    let store =
+        object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable, "object store unavailable"))?;
+    let mut snapshot = BucketQuotaSnapshot::read(store.clone(), bucket, false)
+        .await
+        .map_err(quota_read_error_v5)?;
+    if BucketQuotaV5::from_snapshot(bucket, &snapshot)?.etag != etag {
+        return Err(quota_etag_mismatch());
+    }
+
+    let (quota, action) = if let Some((limit, requested_protocol)) = update {
+        let previous_protocol = snapshot.config.reservation_protocol;
+        if previous_protocol == Some(QUOTA_RESERVATION_PROTOCOL_V2) && requested_protocol == Some(QUOTA_RESERVATION_PROTOCOL_V1) {
+            return Err(s3_error!(InvalidArgument, "quota reservation protocol cannot be downgraded"));
+        }
+        let quota = match requested_protocol.or(previous_protocol) {
+            Some(QUOTA_RESERVATION_PROTOCOL_V2) => BucketQuota::new_sharded(limit),
+            None if rustfs_utils::get_env_bool("RUSTFS_QUOTA_V2", false) => BucketQuota::new_sharded(limit),
+            _ => BucketQuota::new(Some(limit)),
+        };
+        (quota, "update_bucket_quota")
+    } else {
+        let mut quota = BucketQuota::new(None);
+        quota.reservation_protocol = snapshot.config.reservation_protocol;
+        (quota, "clear_bucket_quota")
+    };
+
+    let updated_at = snapshot
+        .replace_if_current(&store, bucket, &quota)
+        .await
+        .map_err(|error| match error {
+            StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => quota_etag_mismatch(),
+            _ => s3_error!(ServiceUnavailable, "bucket quota could not be confirmed"),
+        })?;
+
+    let reload = notify_quota_metadata_reload(app_context_from_envelope(req.envelope()), bucket.to_owned(), action).await;
+    replicate_quota_config(bucket, &quota, updated_at, action).await?;
+    snapshot.config = quota;
+    snapshot.quota_revision = updated_at;
+    if authorize_admin_envelope_with_context_and_scope(
+        req.envelope(),
+        QuotaView::Full.actions(bucket),
+        AdminResourceScope::bucket(bucket),
+    )
+    .await
+    .is_ok()
+        && let Ok(observation) = BucketQuotaSnapshot::read(store, bucket, true).await
+        && observation.bucket_incarnation == snapshot.bucket_incarnation
+        && observation.quota_revision == updated_at
+        && observation.config == snapshot.config
+    {
+        snapshot.used_bytes = observation.used_bytes;
+    }
+
+    let response = QuotaMutationV5 {
+        quota: BucketQuotaV5::from_snapshot(bucket, &snapshot)?,
+        reload_state: match reload.status {
+            QuotaMetadataReloadStatus::Complete => "COMPLETE",
+            QuotaMetadataReloadStatus::Incomplete => "INCOMPLETE",
+            QuotaMetadataReloadStatus::Unknown => "UNKNOWN",
+        },
+    };
+    let json = serde_json::to_vec(&response).map_err(|_| s3_error!(InternalError, "failed to serialize bucket quota"))?;
     Ok(AdminResponse::new(StatusCode::OK, Body::from(json)))
 }
 
@@ -952,31 +1147,7 @@ impl Operation for ClearBucketQuotaHandler {
         let metadata_reload =
             notify_quota_metadata_reload(app_context_from_envelope(req.envelope()), bucket.clone(), "clear_bucket_quota").await;
 
-        if !is_vector_storage_bucket(&bucket)
-            && let Err(err) = site_replication_bucket_meta_hook(SRBucketMeta {
-                bucket: bucket.clone(),
-                r#type: "quota-config".to_string(),
-                quota: Some(
-                    serde_json::to_value(&quota)
-                        .map_err(|e| s3_error!(InternalError, "failed to encode quota payload: {}", e))?,
-                ),
-                updated_at: Some(updated_at),
-                api_version: Some(SITE_REPL_API_VERSION.to_string()),
-                ..Default::default()
-            })
-            .await
-        {
-            warn!(
-                event = EVENT_ADMIN_QUOTA_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_QUOTA,
-                action = "clear_bucket_quota",
-                bucket = %bucket,
-                state = "site_replication_hook_failed",
-                error = ?err,
-                "admin quota state"
-            );
-        }
+        replicate_quota_config(&bucket, &quota, updated_at, "clear_bucket_quota").await?;
 
         info!(
             event = EVENT_ADMIN_QUOTA_STATE,
@@ -1327,7 +1498,7 @@ mod tests {
                 used_bytes,
                 reserved_bytes: None,
             };
-            BucketQuotaV5::from_snapshot("photos", snapshot).map(|quota| serde_json::to_value(quota).expect("serialize quota"))
+            BucketQuotaV5::from_snapshot("photos", &snapshot).map(|quota| serde_json::to_value(quota).expect("serialize quota"))
         };
         let quota = BucketQuota::new_sharded(u64::MAX);
         let unknown = read(incarnation, revision, quota.clone(), None).expect("unmeasured quota");

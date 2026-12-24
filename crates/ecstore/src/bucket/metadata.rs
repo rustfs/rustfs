@@ -1620,7 +1620,14 @@ impl BucketMetadata {
     /// local clock. This is the entry for edits that originate here: the
     /// local write time is the edit's source time.
     pub fn update_config(&mut self, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
-        self.update_config_at(config_file, data, OffsetDateTime::now_utc())
+        let mut updated = OffsetDateTime::now_utc();
+        if config_file == BUCKET_QUOTA_CONFIG_FILE && updated <= self.quota_config_updated_at {
+            updated = self
+                .quota_config_updated_at
+                .checked_add(time::Duration::nanoseconds(1))
+                .ok_or(Error::PreconditionFailed)?;
+        }
+        self.update_config_at(config_file, data, updated)
     }
 
     /// [`Self::update_config`] with an explicit `updated_at` stamp.

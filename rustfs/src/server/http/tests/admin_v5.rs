@@ -87,9 +87,11 @@ fn admin_v5_method_rollback_updates_discovery_and_existing_signed_clients() {
                     .any(|v| v["method"] == disabled)
             );
         }
-        for disabled in [ACCOUNT, QUOTA] {
-            v5_json(answer(restricted.clone(), request(disabled)).await, StatusCode::NOT_FOUND);
-        }
+        v5_json(answer(restricted.clone(), request(ACCOUNT)).await, StatusCode::NOT_FOUND);
+        let disabled_quota = answer(restricted.clone(), request(QUOTA)).await;
+        assert_eq!(disabled_quota.1[http::header::ALLOW], "PATCH");
+        v5_json(disabled_quota, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(caps["methods"].as_array().unwrap().iter().any(|m| m == "UpdateBucketQuota"));
         v5_json(answer(restricted, request(UNITS)).await, StatusCode::OK);
         v5_json(answer(original, request(ACCOUNT)).await, StatusCode::OK);
     });
@@ -358,8 +360,10 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             v5_json(answer(edge.clone(), request).await, StatusCode::UNAUTHORIZED);
         }
         let headers = HeaderMap::from_iter([(HOST, HeaderValue::from_static(AUTHORITY))]);
-        let patch = signed_request_with_headers(Signed::Header, Method::PATCH, QUOTA, "", ROOT, ROOT_SECRET, headers);
-        v5_json(answer(edge.clone(), patch).await, StatusCode::METHOD_NOT_ALLOWED);
+        let delete = signed_request_with_headers(Signed::Header, Method::DELETE, QUOTA, "", ROOT, ROOT_SECRET, headers);
+        let response = answer(edge.clone(), delete).await;
+        assert_eq!(response.1[http::header::ALLOW], "GET, PATCH");
+        v5_json(response, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(v5_json(get(READER, QUOTA, "").await, StatusCode::OK), full);
 
         let old = "/rustfs/admin/v3/quota/quota-test";
@@ -372,5 +376,52 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         let (status, _, body) = get("quota-denied", old, "").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(refusal(&body).0, "AccessDenied");
+
+        let patch = |key, query, body: Value| {
+            let mut request = crate::server::gateway_handlers::test_support::signed_body_request(
+                Method::PATCH,
+                QUOTA,
+                query,
+                key,
+                USER_SECRET,
+                Bytes::from(body.to_string()),
+            );
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            request
+        };
+        let update = json!({"name": "buckets/quota-test/quota", "etag": full["etag"], "limitBytes": "9007199254740994"});
+        let mask = "updateMask=limitBytes";
+        v5_json(answer(edge.clone(), patch(READER, mask, update.clone())).await, StatusCode::FORBIDDEN);
+        v5_json(
+            answer(edge.clone(), patch("quota-denied", mask, update.clone())).await,
+            StatusCode::FORBIDDEN,
+        );
+        let mut explicit_null = update.clone();
+        explicit_null["reservationProtocol"] = Value::Null;
+        for (query, request) in [
+            ("", update.clone()),
+            ("updateMask=limitBytes&updateMask=limitBytes", update.clone()),
+            ("updateMask=limitBytes,reservationProtocol", update.clone()),
+            ("updateMask=limitBytes&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6", update.clone()),
+            (mask, explicit_null),
+        ] {
+            v5_json(answer(edge.clone(), patch("quota-writer", query, request)).await, StatusCode::BAD_REQUEST);
+        }
+        let saved = v5_json(answer(edge.clone(), patch("quota-writer", mask, update.clone())).await, StatusCode::OK);
+        assert_eq!(saved["limitBytes"], "9007199254740994");
+        assert_eq!(saved["usageState"], "UNKNOWN");
+        assert!(saved.get("usedBytes").is_none());
+        assert!(matches!(saved["reloadState"].as_str(), Some("COMPLETE" | "INCOMPLETE" | "UNKNOWN")));
+        let stale = v5_json(answer(edge.clone(), patch("quota-writer", mask, update)).await, StatusCode::CONFLICT);
+        assert_eq!(stale["error"]["status"], "ABORTED");
+        assert_eq!(stale["error"]["details"][0]["reason"], "ETAG_MISMATCH");
+        let clear_body = json!({"etag": saved["etag"]}).to_string();
+        let clear = signed_json("/rustfs/admin/v5/buckets/quota-test/quota:clear", "quota-writer", clear_body.as_bytes());
+        let cleared = v5_json(answer(edge.clone(), clear).await, StatusCode::OK);
+        assert_eq!(cleared["mode"], "UNLIMITED");
+        assert_eq!(cleared["reservationProtocol"], 1);
+        assert!(cleared.get("limitBytes").is_none() && cleared.get("usedBytes").is_none());
     });
 }

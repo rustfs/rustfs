@@ -208,7 +208,7 @@ async fn quota_section(snapshot: &BucketSettingsSnapshot, bucket: &str) -> Resul
     if quota.config.has_unsupported_reservation_protocol() {
         return Err(UNSUPPORTED);
     }
-    let value = BucketQuotaV5::from_snapshot(bucket, quota).map_err(|_| UNAVAILABLE)?;
+    let value = BucketQuotaV5::from_snapshot(bucket, &quota).map_err(|_| UNAVAILABLE)?;
     let mut status = json!({"state":"AVAILABLE", "etag":value.etag});
     if let Some(time) = sample_time.and_then(|time| jiff::Timestamp::try_from(time).ok()) {
         status["sampleTime"] = json!(time);

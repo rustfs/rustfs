@@ -119,6 +119,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
     vec![
         admin_route(Method::GET, "/v5/apiCapabilities"),
         admin_route_sample(Method::GET, "/v5/buckets/{bucket}/quota", "/v5/buckets/photos/quota"),
+        admin_route_sample(Method::PATCH, "/v5/buckets/{bucket}/quota", "/v5/buckets/photos/quota"),
+        admin_route_sample(Method::POST, "/v5/buckets/{bucket}/quota:clear", "/v5/buckets/photos/quota:clear"),
         admin_route(Method::GET, "/v5/account"),
         admin_route(Method::GET, "/v5/account/usage"),
         admin_route(Method::GET, "/v5/account/adminStatus"),
@@ -1099,7 +1101,8 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     for key in [
         "GET|/minio/admin/v5/account",
         "GET|/rustfs/admin/v5/buckets/photos/quota:clear",
-        "PATCH|/rustfs/admin/v5/buckets/photos/quota",
+        "POST|/rustfs/admin/v5/buckets/photos/quota",
+        "PATCH|/minio/admin/v5/buckets/photos/quota",
     ] {
         let (method, path) = key.split_once('|').unwrap();
         assert!(!router.contains_compatible_route(method.parse().unwrap(), path), "{key}");
@@ -1111,6 +1114,15 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/temporaryAccounts/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/temporary-account-info"));
+    for (disabled, retained) in [("GetBucketQuota", Method::PATCH), ("UpdateBucketQuota", Method::GET)] {
+        let mut quota_router = registered_admin_router();
+        quota_router.disable_v5_methods(&[disabled.into()]).unwrap();
+        let path = "/rustfs/admin/v5/buckets/photos/quota";
+        assert!(quota_router.contains_compatible_route(retained.clone(), path));
+        let removed = if retained == Method::GET { Method::PATCH } else { Method::GET };
+        assert!(!quota_router.contains_compatible_route(removed, path));
+        assert!(quota_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/quota:clear"));
+    }
     router.disable_v5_methods(&["GetAccessKey".into()]).unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/accessKeys/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/info-access-key"));

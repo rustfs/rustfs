@@ -543,6 +543,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Patch,
+        "/rustfs/admin/v5/buckets/{bucket}/quota",
+        SET_BUCKET_QUOTA,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/quota:clear",
+        SET_BUCKET_QUOTA,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Post,
         "/rustfs/admin/v3/quota-migration",
         SET_BUCKET_QUOTA,

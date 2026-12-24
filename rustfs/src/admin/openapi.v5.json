@@ -32,6 +32,47 @@
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
+      },
+      "patch": {
+        "operationId": "UpdateBucketQuota",
+        "description": "Set a positive hard limit using the current configuration etag. Requires admin:SetBucketQuota on the bucket. Vector buckets require explicit protocol 2. A stale etag returns ABORTED.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
+          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["limitBytes", "limitBytes,reservationProtocol", "reservationProtocol,limitBytes"] } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateBucketQuotaRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed quota and this write's reload receipt. Usage requires independent read authorization.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketQuotaMutation" } } }
+          },
+          "409": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/buckets/{bucket}/quota:clear": {
+      "post": {
+        "operationId": "ClearBucketQuota",
+        "description": "Remove the hard limit using the current configuration etag and retain the reservation protocol. Requires admin:SetBucketQuota on the bucket. A stale etag returns ABORTED.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClearBucketQuotaRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Unlimited quota and this write's reload receipt. Usage requires independent read authorization.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketQuotaMutation" } } }
+          },
+          "409": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
       }
     },
     "/moduleSwitches": {
@@ -1301,6 +1342,37 @@
             "if": { "properties": { "usageState": { "const": "MEASURED" } } },
             "then": { "required": ["usedBytes"] },
             "else": { "not": { "required": ["usedBytes"] } }
+          }
+        ]
+      },
+      "UpdateBucketQuotaRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "etag", "limitBytes"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/quota$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "limitBytes": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$", "description": "At most 18446744073709551615 bytes." },
+          "reservationProtocol": { "type": "integer", "enum": [1, 2] }
+        }
+      },
+      "ClearBucketQuotaRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["etag"],
+        "properties": {
+          "etag": { "$ref": "#/components/schemas/Etag" }
+        }
+      },
+      "BucketQuotaMutation": {
+        "allOf": [
+          { "$ref": "#/components/schemas/BucketQuota" },
+          {
+            "type": "object",
+            "required": ["reloadState"],
+            "properties": {
+              "reloadState": { "type": "string", "enum": ["COMPLETE", "INCOMPLETE", "UNKNOWN"] }
+            }
           }
         ]
       },
